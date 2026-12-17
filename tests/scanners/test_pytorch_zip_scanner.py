@@ -5972,6 +5972,25 @@ def test_pytorch_zip_literal_marker_search_work_is_linear(marker: bytes) -> None
     assert CountingBytes.search_bytes <= len(value) * 64
 
 
+def test_pytorch_zip_dense_persid_decoys_skip_repeated_search_of_absent_marker() -> None:
+    class CountedBytes(bytes):
+        searched = 0
+
+        def find(self, sub: Any, start: Any = 0, end: Any = None) -> int:
+            stop = len(self) if end is None else end
+            found = super().find(sub, start, stop)
+            self.searched += (stop if found < 0 else found + 1) - start
+            return found
+
+    noise = CountedBytes(b"Q!" * 2048)
+    budget = [64]
+    assert not PyTorchZipScanner._raw_nested_persistent_id_opcode_seen(noise, budget)
+    assert budget == [64]
+    assert noise.searched <= 2 * len(noise)
+    assert PyTorchZipScanner._raw_nested_persistent_id_opcode_seen(noise + b"Pstorage\n.", budget)
+    assert budget == [63]
+
+
 def test_pytorch_zip_raw_nested_literal_bounds_dense_persid_candidates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

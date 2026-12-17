@@ -24,7 +24,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
 from importlib.machinery import (
     BYTECODE_SUFFIXES,
@@ -1953,24 +1953,37 @@ class _ModuleSourceContext:
     lazy_import_readers: frozenset[tuple[str, int]]
 
 
+@dataclass(frozen=True, eq=False)
+class _ClassScope:
+    """Classes from one module share a namespace at each stage of alias analysis."""
+
+    module_name: str
+    statements: tuple[ast.stmt, ...]
+    aliases: dict[str, str]
+    local_defs: set[str]
+    classes: dict[str, ast.ClassDef]
+
+    @classmethod
+    def from_module(cls, name: str, statements: tuple[ast.stmt, ...], is_package: bool) -> _ClassScope:
+        return cls(
+            name,
+            statements,
+            _collect_import_aliases(statements, name, is_package),
+            _collect_local_defs(statements),
+            {node.name: node for node in statements if isinstance(node, ast.ClassDef)},
+        )
+
+
 @dataclass(frozen=True)
 class _ClassSourceContext:
-    module_name: str
+    scope: _ClassScope
     class_node: ast.ClassDef
-    module_statements: tuple[ast.stmt, ...]
-    aliases: dict[str, str]
-    local_defs: set[str]
-    local_class_nodes: dict[str, ast.ClassDef]
+
+    def base_targets(self) -> tuple[str, ...]:
+        return _class_base_targets(self.class_node, self.scope.module_name, self.scope.aliases, self.scope.local_defs)
 
 
-@dataclass(frozen=True)
-class _InheritedClassMethod:
-    node: ast.FunctionDef | ast.AsyncFunctionDef
-    module_name: str
-    aliases: dict[str, str]
-    local_defs: set[str]
-
-
+_InheritedClassMethod = tuple[ast.FunctionDef | ast.AsyncFunctionDef, _ClassScope]
 _ImportCallPath = tuple[str, str, tuple[str, ...]]
 
 
@@ -7631,14 +7644,9 @@ def _analyze_module(module_name: str) -> _ModuleAnalysis | None:
         return None
 
     export_summary = _collect_module_export_summary(context.module_statements, module_name, context.is_package)
-    import_aliases = _collect_import_aliases(context.module_statements, module_name, context.is_package)
-    local_defs = _collect_local_defs(context.module_statements)
-    local_class_entrypoints = _collect_local_class_entrypoints(
-        context.module_statements,
-        module_name,
-        import_aliases,
-        local_defs,
-    )
+    scope = _ClassScope.from_module(module_name, context.module_statements, context.is_package)
+    import_aliases, local_defs = scope.aliases, scope.local_defs
+    local_class_entrypoints = _collect_local_class_entrypoints(scope)
     local_class_targets = set(local_class_entrypoints)
     aliases = {
         **import_aliases,
@@ -7666,13 +7674,7 @@ def _analyze_module(module_name: str) -> _ModuleAnalysis | None:
     ):
         aliases["_lazy_annotationlib"] = "annotationlib"
     calls_by_function = _collect_function_calls(
-        context.module_statements,
-        module_name,
-        context.is_package,
-        aliases,
-        local_defs,
-        local_class_targets,
-        local_class_entrypoints,
+        replace(scope, aliases=aliases), context.is_package, local_class_targets, local_class_entrypoints
     )
     return _ModuleAnalysis(
         aliases=aliases,
@@ -8332,25 +8334,14 @@ def _collect_local_defs(statements: Iterable[ast.stmt]) -> set[str]:
     return local_defs
 
 
-def _collect_local_class_entrypoints(
-    statements: Iterable[ast.stmt],
-    module_name: str,
-    aliases: dict[str, str],
-    local_defs: set[str],
-) -> dict[str, tuple[str, ...]]:
+def _collect_local_class_entrypoints(scope: _ClassScope) -> dict[str, tuple[str, ...]]:
     class_entrypoints: dict[str, tuple[str, ...]] = {}
-    statement_tuple = tuple(statements)
-    local_class_nodes = _local_class_nodes(statement_tuple)
-    for statement in statement_tuple:
+    for statement in scope.statements:
         if not isinstance(statement, ast.ClassDef):
             continue
-        class_name = f"{module_name}.{statement.name}"
-        method_names = set(_class_method_nodes(statement))
-        inherited_method_names = set(
-            _inherited_class_methods(
-                _ClassSourceContext(module_name, statement, statement_tuple, aliases, local_defs, local_class_nodes)
-            )
-        )
+        class_name = f"{scope.module_name}.{statement.name}"
+        method_names = _class_method_nodes(statement)
+        inherited_method_names = _inherited_class_methods(_ClassSourceContext(scope, statement))
         entrypoints = tuple(
             f"{class_name}.{method_name}"
             for method_name in _CLASS_ENTRYPOINT_METHODS
@@ -8360,10 +8351,6 @@ def _collect_local_class_entrypoints(
         existing = class_entrypoints.get(class_name)
         class_entrypoints[class_name] = entrypoints if existing is None else _dedupe_calls((*existing, *entrypoints))
     return class_entrypoints
-
-
-def _local_class_nodes(statements: Iterable[ast.stmt]) -> dict[str, ast.ClassDef]:
-    return {statement.name: statement for statement in statements if isinstance(statement, ast.ClassDef)}
 
 
 def _class_method_nodes(class_node: ast.ClassDef) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
@@ -8402,7 +8389,8 @@ def _class_lookup_has_source_backed_plain_metaclass(context: _ClassSourceContext
         current = pending.pop()
         class_node = current.class_node
         # Imported class contexts may parse the same definition into distinct AST nodes.
-        class_key = (current.module_name, class_node.lineno, class_node.col_offset)
+        scope = current.scope
+        class_key = (scope.module_name, class_node.lineno, class_node.col_offset)
         if class_key in visited:
             continue
         visited.add(class_key)
@@ -8410,7 +8398,7 @@ def _class_lookup_has_source_backed_plain_metaclass(context: _ClassSourceContext
             return False
         remaining_bases -= len(class_node.bases)
         base_targets = _class_base_targets_for_static_lookup(
-            class_node, current.module_name, current.aliases, current.local_defs
+            class_node, scope.module_name, scope.aliases, scope.local_defs
         )
         if base_targets is None:
             return False
@@ -8442,7 +8430,7 @@ def _class_base_targets_for_static_lookup(
 def _class_attribute_rebound_after_definition(context: _ClassSourceContext, attribute: str) -> bool:
     class_aliases = {context.class_node.name}
     seen_class_definition = False
-    for statement in context.module_statements:
+    for statement in context.scope.statements:
         if statement is context.class_node:
             seen_class_definition = True
             continue
@@ -8562,6 +8550,7 @@ def _inherited_class_methods(
     context: _ClassSourceContext,
     traversal: tuple[set[str], set[str], dict[str, _InheritedClassMethod]] | None = None,
 ) -> dict[str, _InheritedClassMethod]:
+    scope = context.scope
     if traversal is None:
         inherited: dict[str, _InheritedClassMethod] = {}
         direct_method_names = set(_class_method_nodes(context.class_node))
@@ -8569,22 +8558,17 @@ def _inherited_class_methods(
         traversal = visited, direct_method_names, inherited
     else:
         visited, direct_method_names, inherited = traversal
-        base_key = f"{context.module_name}.{context.class_node.name}"
+        base_key = f"{scope.module_name}.{context.class_node.name}"
         if base_key in visited or len(inherited) >= _MAX_INHERITED_CLASS_METHODS:
             return inherited
         visited.add(base_key)
         for method_name, method_node in _class_method_nodes(context.class_node).items():
             if method_name in direct_method_names or method_name in inherited:
                 continue
-            inherited[method_name] = _InheritedClassMethod(
-                node=method_node,
-                module_name=context.module_name,
-                aliases=context.aliases,
-                local_defs=context.local_defs,
-            )
+            inherited[method_name] = method_node, scope
             if len(inherited) >= _MAX_INHERITED_CLASS_METHODS:
                 return inherited
-    for base in _class_base_targets(context.class_node, context.module_name, context.aliases, context.local_defs):
+    for base in context.base_targets():
         base_context = _class_source_context_for_target(base, context)
         if base_context is not None:
             _inherited_class_methods(base_context, traversal)
@@ -8592,16 +8576,9 @@ def _inherited_class_methods(
 
 
 def _class_source_context_for_target(class_target: str, context: _ClassSourceContext) -> _ClassSourceContext | None:
-    local_class_node = _local_class_node_from_target(class_target, context.module_name, context.local_class_nodes)
-    if local_class_node is not None:
-        return _ClassSourceContext(
-            module_name=context.module_name,
-            class_node=local_class_node,
-            module_statements=context.module_statements,
-            aliases=context.aliases,
-            local_defs=context.local_defs,
-            local_class_nodes=context.local_class_nodes,
-        )
+    module, separator, name = class_target.rpartition(".")
+    if separator and module == context.scope.module_name and name in context.scope.classes:
+        return _ClassSourceContext(context.scope, context.scope.classes[name])
     return _source_class_context(class_target)
 
 
@@ -8644,9 +8621,10 @@ def _source_function_context(
     inherited_method = _inherited_class_methods(class_context).get(method_name)
     if inherited_method is None:
         return None
-    inherited_source_path = _resolve_module_source(inherited_method.module_name)
+    method_node, owner = inherited_method
+    inherited_source_path = _resolve_module_source(owner.module_name)
     inherited_is_package = inherited_source_path is not None and inherited_source_path.name == "__init__.py"
-    return inherited_method.module_name, inherited_is_package, inherited_method.node
+    return owner.module_name, inherited_is_package, method_node
 
 
 @_register_source_sensitive_cache
@@ -8665,31 +8643,8 @@ def _find_class_source_context(
     class_node = _find_qualified_class_def(module_statements, qualified_name)
     if class_node is None:
         return None
-    is_package = source_path.name == "__init__.py"
-    aliases = _collect_import_aliases(module_statements, module_name, is_package)
-    local_defs = _collect_local_defs(module_statements)
-    return _ClassSourceContext(
-        module_name=module_name,
-        class_node=class_node,
-        module_statements=module_statements,
-        aliases=aliases,
-        local_defs=local_defs,
-        local_class_nodes=_local_class_nodes(module_statements),
-    )
-
-
-def _local_class_node_from_target(
-    class_target: str,
-    module_name: str,
-    local_class_nodes: dict[str, ast.ClassDef],
-) -> ast.ClassDef | None:
-    prefix = f"{module_name}."
-    if not class_target.startswith(prefix):
-        return None
-    class_name = class_target[len(prefix) :]
-    if "." in class_name:
-        return None
-    return local_class_nodes.get(class_name)
+    scope = _ClassScope.from_module(module_name, module_statements, source_path.name == "__init__.py")
+    return _ClassSourceContext(scope, class_node)
 
 
 def _contains_current_loop_break(nodes: Iterable[ast.stmt]) -> bool:
@@ -9355,15 +9310,21 @@ def _find_qualified_function_def(
 
 
 def _collect_function_calls(
-    statements: Iterable[ast.stmt],
-    module_name: str,
+    scope: _ClassScope,
     is_package: bool,
-    aliases: dict[str, str],
-    local_defs: set[str],
     local_class_targets: set[str],
     local_class_entrypoints: dict[str, tuple[str, ...]],
 ) -> dict[str, tuple[str, ...]]:
     calls_by_function: dict[str, tuple[str, ...]] = {}
+    module_name, aliases = scope.module_name, scope.aliases
+
+    # Scope identity distinguishes import-only and fully resolved aliases. Cache
+    # only bindings, never the calls that depend on each receiving subclass.
+    @lru_cache(maxsize=2)
+    def inherited_aliases(owner: _ClassScope) -> dict[str, str]:
+        bindings = aliases | owner.aliases
+        bindings.update((name, f"{owner.module_name}.{name}") for name in owner.local_defs)
+        return bindings
 
     def record_calls(
         function_name: str,
@@ -9377,7 +9338,7 @@ def _collect_function_calls(
             module_name,
             is_package,
             function_aliases,
-            local_defs,
+            scope.local_defs,
             local_class_targets,
             local_class_entrypoints,
             class_name=class_name,
@@ -9388,28 +9349,19 @@ def _collect_function_calls(
         existing = calls_by_function.get(function_name)
         calls_by_function[function_name] = calls if existing is None else _dedupe_calls((*existing, *calls))
 
-    statement_tuple = tuple(statements)
-    local_class_nodes = _local_class_nodes(statement_tuple)
-    for statement in statement_tuple:
+    for statement in scope.statements:
         if isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef):
-            function_name = f"{module_name}.{statement.name}"
-            record_calls(function_name, statement, aliases)
+            record_calls(f"{module_name}.{statement.name}", statement, aliases)
         elif isinstance(statement, ast.ClassDef):
+            prefix = f"{module_name}.{statement.name}."
             for method_name, child in _class_method_nodes(statement).items():
-                function_name = f"{module_name}.{statement.name}.{method_name}"
-                record_calls(function_name, child, aliases, statement.name)
-            for method_name, method in _inherited_class_methods(
-                _ClassSourceContext(module_name, statement, statement_tuple, aliases, local_defs, local_class_nodes)
-            ).items():
-                function_name = f"{module_name}.{statement.name}.{method_name}"
+                record_calls(prefix + method_name, child, aliases, statement.name)
+            context = _ClassSourceContext(scope, statement)
+            for method_name, (node, owner) in _inherited_class_methods(context).items():
+                function_name = prefix + method_name
                 if function_name in calls_by_function:
                     continue
-                inherited_aliases = {
-                    **aliases,
-                    **method.aliases,
-                    **{local_name: f"{method.module_name}.{local_name}" for local_name in method.local_defs},
-                }
-                record_calls(function_name, method.node, inherited_aliases, statement.name, method.module_name)
+                record_calls(function_name, node, inherited_aliases(owner), statement.name, owner.module_name)
     return calls_by_function
 
 

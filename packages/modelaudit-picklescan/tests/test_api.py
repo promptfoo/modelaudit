@@ -15817,6 +15817,31 @@ def test_raw_nested_extension_reduce_candidate_skips_removed_or_shadowed_callabl
     )
 
 
+def test_nested_extension_search_preserves_candidate_order_and_budget() -> None:
+    unknown = b"\x82\x01\xff"
+    live = b"\x84\x01\x00\x00\x00)R."
+    budget = [64]
+    assert package_api._raw_nested_extension_opcode_candidate_has_structural_signal(
+        unknown * 5 + live + unknown, budget
+    )
+    assert budget == [58]
+    budget = [64]
+    assert not package_api._raw_nested_extension_opcode_candidate_has_structural_signal(unknown * 64, budget)
+    assert budget == [0]
+    assert package_api._raw_nested_extension_opcode_candidate_has_structural_signal(unknown * 65, [64])
+
+
+def test_nested_protocol_search_requires_both_bytes_in_probe() -> None:
+    limit = package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES
+    prefix = b"!" * (limit - 2)
+    signal = b"\x80\x02cos\nsystem\n."
+    budget = [1]
+    assert not package_api._raw_nested_binary_protocol_candidate_has_structural_signal(b"!" + prefix + signal, budget)
+    assert budget == [1]
+    assert package_api._raw_nested_binary_protocol_candidate_has_structural_signal(prefix + signal, budget)
+    assert budget == [0]
+
+
 def test_raw_nested_extension_routes_unknown_opcode_when_fail_closed_requested() -> None:
     assert package_api._raw_nested_extension_opcode_candidate_has_structural_signal(
         b"\x82\x01\xff",

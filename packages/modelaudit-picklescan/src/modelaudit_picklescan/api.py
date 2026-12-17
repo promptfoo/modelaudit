@@ -34,7 +34,6 @@ from .call_graph import (
     UnanalyzedCallGraphReference,
     _begin_shared_source_report,
     _CallGraphAnalysisLimitError,
-    _class_base_targets,
     _ensure_shared_source_snapshot_stable,
     _find_module_spec_without_imports,
     _interpreter_reference_is_trusted,
@@ -73,6 +72,8 @@ _PYTORCH_ZIP_METADATA_BASENAMES = frozenset({"version", "byteorder"})
 _PYTORCH_CHECKPOINT_SUFFIXES = frozenset({".pt", ".pth", ".ckpt"})
 _PICKLE_MEMBER_SUFFIXES = (".pkl", ".pickle")
 _PICKLE_BINARY_PROTOCOL_PREFIXES = (b"\x80\x01", b"\x80\x02", b"\x80\x03", b"\x80\x04", b"\x80\x05")
+# Complete two-byte prefixes cannot overlap. Stop before a partial prefix at the probe boundary.
+_PICKLE_PROTOCOL_RE = re.compile(b"|".join(map(re.escape, _PICKLE_BINARY_PROTOCOL_PREFIXES)))
 _PICKLE_OPCODE_BYTES = frozenset(ord(opcode.code) for opcode in pickletools.opcodes)
 _PICKLE_SECURITY_RELEVANT_OPCODES = frozenset(
     {
@@ -2353,22 +2354,25 @@ def _raw_nested_proto0_global_ref_seen(value: bytes) -> bool:
     return False
 
 
+def _opcode_offsets(value: bytes, markers: bytes) -> Iterator[int]:
+    """Visit markers in byte order, advancing only the marker just consumed."""
+    end = min(len(value), _PICKLE_DISCOVERY_LONG_PROBE_BYTES)
+    # Distinct one-byte opcodes cannot occur at the same position.
+    pending = {pos: marker for marker in markers if (pos := value.find(marker, 0, end)) >= 0}
+    while pending:
+        offset = min(pending)
+        yield offset
+        marker = pending.pop(offset)
+        if (found := value.find(marker, offset + 1, end)) >= 0:
+            pending[found] = marker
+
+
 def _raw_nested_binary_protocol_candidate_has_structural_signal(
     value: bytes, parse_budget_remaining: list[int]
 ) -> bool:
     search_limit = min(len(value), _PICKLE_DISCOVERY_LONG_PROBE_BYTES)
-    search_start = 0
-    while search_start < search_limit:
-        offset = min(
-            (
-                found
-                for prefix in _PICKLE_BINARY_PROTOCOL_PREFIXES
-                if (found := value.find(prefix, search_start, search_limit)) >= 0
-            ),
-            default=-1,
-        )
-        if offset < 0:
-            return False
+    for match in _PICKLE_PROTOCOL_RE.finditer(value, 0, search_limit):
+        offset = match.start()
         if not _consume_raw_nested_structural_parse_budget(parse_budget_remaining):
             return True
         candidate = value[offset : offset + _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
@@ -2377,7 +2381,6 @@ def _raw_nested_binary_protocol_candidate_has_structural_signal(
             _has_security_relevant_pickle_opcode(candidate) or candidate_is_prefix
         ):
             return True
-        search_start = offset + 1
     return False
 
 
@@ -2387,19 +2390,7 @@ def _raw_nested_extension_opcode_candidate_has_structural_signal(
     *,
     fail_closed_on_unknown_after_extension: bool = False,
 ) -> bool:
-    search_limit = min(len(value), _PICKLE_DISCOVERY_LONG_PROBE_BYTES)
-    search_start = 0
-    while search_start < search_limit:
-        offset = min(
-            (
-                found
-                for marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES
-                if (found := value.find(bytes([marker]), search_start, search_limit)) >= 0
-            ),
-            default=-1,
-        )
-        if offset < 0:
-            return False
+    for offset in _opcode_offsets(value, _BINARY_EXTENSION_SECURITY_OPCODE_BYTES):
         candidate_start, exhausted_budget = _raw_nested_extension_candidate_start(
             value,
             offset,
@@ -2424,7 +2415,6 @@ def _raw_nested_extension_opcode_candidate_has_structural_signal(
             return True
         if _raw_nested_binary_candidate_should_scan(candidate, candidate_is_prefix=candidate_is_prefix):
             return True
-        search_start = offset + 1
     return False
 
 
@@ -2537,26 +2527,13 @@ def _parsed_raw_nested_extension_candidate_start(
 
 
 def _raw_nested_binary_opcode_candidate_has_structural_signal(value: bytes, parse_budget_remaining: list[int]) -> bool:
-    search_limit = min(len(value), _PICKLE_DISCOVERY_LONG_PROBE_BYTES)
-    search_start = 0
-    while search_start < search_limit:
-        offset = min(
-            (
-                found
-                for marker in _RAW_NESTED_BINARY_SECURITY_PICKLE_START_BYTES
-                if (found := value.find(bytes([marker]), search_start, search_limit)) >= 0
-            ),
-            default=-1,
-        )
-        if offset < 0:
-            return False
+    for offset in _opcode_offsets(value, _RAW_NESTED_BINARY_SECURITY_PICKLE_START_BYTES):
         if not _consume_raw_nested_structural_parse_budget(parse_budget_remaining):
             return True
         candidate = value[offset : offset + _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
         candidate_is_prefix = offset + len(candidate) < len(value)
         if _raw_nested_binary_candidate_should_scan(candidate, candidate_is_prefix=candidate_is_prefix):
             return True
-        search_start = offset + 1
     return False
 
 
@@ -5281,10 +5258,9 @@ def _checkpoint_is_enum(target: str, depth: int = 0) -> bool:
         return _runtime_module_attribute_without_hooks("enum", "Enum") is Enum
     if depth >= 4 or (context := _source_class_context(target)) is None:
         return False
-    bases = _class_base_targets(context.class_node, context.module_name, context.aliases, context.local_defs)
     return any(
         resolved is not None and _checkpoint_is_enum(resolved, depth + 1)
-        for base in bases
+        for base in context.base_targets()
         if (resolved := _resolve_class_target(base)) not in {"str", "builtins.str"}
     )
 

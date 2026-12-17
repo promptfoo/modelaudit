@@ -370,6 +370,8 @@ _TORCHSCRIPT_UNSAFE_BODY_NODES: tuple[type[ast.AST], ...] = (
     ast.YieldFrom,
 )
 _PICKLE_BINARY_PROTOCOL_PREFIXES = _picklescan_api._PICKLE_BINARY_PROTOCOL_PREFIXES
+# Complete two-byte prefixes cannot overlap. Stop before a partial prefix at the probe boundary.
+_PICKLE_PROTOCOL_RE = re.compile(b"|".join(map(re.escape, _PICKLE_BINARY_PROTOCOL_PREFIXES)))
 _PICKLE_DISCOVERY_SHORT_PROBE_BYTES = 16
 _TRUSTED_STORAGE_PICKLE_PROBE_BYTES = 4 * 1024
 _PICKLE_FRAME_OPCODE = b"\x95"
@@ -465,6 +467,26 @@ _GlobalNameInspection = tuple[bytes, list[int]]
 
 class _StorageProbeLimit(ValueError):
     """A bounded raw-storage probe could not decide whether to route the member."""
+
+
+def _opcode_search(value: bytes, markers: bytes, end: int) -> Callable[[int], int]:
+    """Find the first marker at or after each nondecreasing start, returning end on exhaustion.
+
+    Searches may jump over entire literal spans. Keep one position per marker so an absent
+    marker or one far ahead never forces repeated scans of the same suffix.
+    """
+    positions = {bytes([marker]): -1 for marker in markers}
+
+    def next_offset(start: int) -> int:
+        if start >= end:
+            return end
+        for marker, offset in positions.items():
+            if offset < start:
+                found = value.find(marker, start, end)
+                positions[marker] = end if found < 0 else found
+        return min(positions.values())
+
+    return next_offset
 
 
 class PyTorchZipScanner(BaseScanner):
@@ -3918,17 +3940,8 @@ class PyTorchZipScanner(BaseScanner):
                 return True
             memo_cursor = 0
             search_start_in_window = 0
-            while search_start_in_window < len(window):
-                offset = min(
-                    (
-                        found
-                        for marker in b"ghj"
-                        if (found := window.find(bytes([marker]), search_start_in_window)) >= 0
-                    ),
-                    default=-1,
-                )
-                if offset < 0:
-                    break
+            find_get = _opcode_search(window, b"ghj", len(window))
+            while (offset := find_get(search_start_in_window)) < len(window):
                 while memo_cursor < len(memo_definitions) and memo_definitions[memo_cursor][0] < offset:
                     memo_keys.add(memo_definitions[memo_cursor][1])
                     memo_cursor += 1
@@ -3994,13 +4007,8 @@ class PyTorchZipScanner(BaseScanner):
             value, search_end=search_end, work_budget_remaining=work_budget_remaining
         )
         offset = search_start
-        while offset < search_end:
-            found = min(
-                (pos for byte in b"\x81\x92\x93" if (pos := value.find(bytes([byte]), offset, search_end)) >= 0),
-                default=-1,
-            )
-            if found < 0:
-                break
+        find_stack_op = _opcode_search(value, _BINARY_SECURITY_OPCODE_REQUIRING_EXISTING_STACK_BYTES, search_end)
+        while (found := find_stack_op(offset)) < search_end:
             span = span_at(found)
             if span is not None:
                 offset = PyTorchZipScanner._raw_nested_offset_after_literal_span(value, found, span[2])
@@ -4636,13 +4644,8 @@ class PyTorchZipScanner(BaseScanner):
         span_at = PyTorchZipScanner._raw_nested_literal_span_lookup(
             value, search_end=search_limit, work_budget_remaining=work_budget_remaining
         )
-        while search_start < search_limit:
-            offset = min(
-                (found for marker in b"PQ" if (found := value.find(bytes([marker]), search_start, search_limit)) >= 0),
-                default=-1,
-            )
-            if offset < 0:
-                return False
+        find_persid = _opcode_search(value, b"PQ", search_limit)
+        while (offset := find_persid(search_start)) < search_limit:
             span = span_at(offset)
             if span is not None:
                 search_start = PyTorchZipScanner._raw_nested_offset_after_literal_span(value, offset, span[2])
@@ -4708,23 +4711,13 @@ class PyTorchZipScanner(BaseScanner):
         search_start = literal_start
         search_budget_end = min(literal_end, literal_start + _PICKLE_DISCOVERY_PADDING_PROBE_BUDGET_BYTES)
         non_persid_security_starts = bytes(set(_RAW_NESTED_SECURITY_PICKLE_START_BYTES) - {ord("P"), ord("Q")})
-        persid_markers = b"PQ"
-        while search_start < search_budget_end:
-            offset = min(
-                (
-                    found
-                    for marker in persid_markers
-                    if (found := value.find(bytes([marker]), search_start, search_budget_end)) >= 0
-                ),
-                default=-1,
-            )
-            if offset < 0:
-                return literal_end > search_budget_end
+        find_persid = _opcode_search(value, b"PQ", search_budget_end)
+        while (offset := find_persid(search_start)) < search_budget_end:
             if value[offset] == ord("P"):
                 newline = value.find(b"\n", offset + 1, literal_end)
                 if newline < 0:
                     # No later P can terminate, but Q can still begin an overlapping stream.
-                    persid_markers = b"Q"
+                    find_persid = _opcode_search(value, b"Q", search_budget_end)
                     search_start = offset + 1
                     continue
                 if (newline + 1 < literal_end and value[newline + 1] == ord(".")) or (
@@ -4732,18 +4725,11 @@ class PyTorchZipScanner(BaseScanner):
                 ):
                     return True
             candidate_end = min(literal_end, offset + _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES)
-            if value[offset] == ord("Q"):
-                signal_offset = min(
-                    (
-                        found
-                        for marker in non_persid_security_starts
-                        if (found := value.find(bytes([marker]), offset + 1, candidate_end)) >= 0
-                    ),
-                    default=-1,
-                )
-                if signal_offset < 0:
-                    search_start = candidate_end
-                    continue
+            if value[offset] == ord("Q") and not any(
+                value.find(bytes([marker]), offset + 1, candidate_end) >= 0 for marker in non_persid_security_starts
+            ):
+                search_start = candidate_end
+                continue
             if not PyTorchZipScanner._consume_raw_nested_structural_parse_budget(parse_budget_remaining):
                 return True
             candidate = value[offset:candidate_end]
@@ -6040,18 +6026,8 @@ class PyTorchZipScanner(BaseScanner):
         if work_budget_remaining is None:
             work_budget_remaining = [_PICKLE_DISCOVERY_LONG_PROBE_BYTES]
         search_limit = min(len(value), _PICKLE_DISCOVERY_LONG_PROBE_BYTES)
-        search_start = 0
-        while search_start < search_limit:
-            offset = min(
-                (
-                    found
-                    for prefix in _PICKLE_BINARY_PROTOCOL_PREFIXES
-                    if (found := value.find(prefix, search_start, search_limit)) >= 0
-                ),
-                default=-1,
-            )
-            if offset < 0:
-                return False
+        for match in _PICKLE_PROTOCOL_RE.finditer(value, 0, search_limit):
+            offset = match.start()
             if not PyTorchZipScanner._consume_raw_nested_structural_parse_budget(parse_budget_remaining):
                 return True
             candidate = value[offset : offset + _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
@@ -6072,7 +6048,6 @@ class PyTorchZipScanner(BaseScanner):
                 )
             ):
                 return True
-            search_start = offset + 1
         return False
 
     @staticmethod
@@ -6090,18 +6065,9 @@ class PyTorchZipScanner(BaseScanner):
         search_limit = min(len(value), _PICKLE_DISCOVERY_LONG_PROBE_BYTES)
         if search_end is not None:
             search_limit = min(search_limit, search_end)
+        find_extension = _opcode_search(value, _BINARY_EXTENSION_SECURITY_OPCODE_BYTES, search_limit)
         search_start = 0
-        while search_start < search_limit:
-            offset = min(
-                (
-                    found
-                    for marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES
-                    if (found := value.find(bytes([marker]), search_start, search_limit)) >= 0
-                ),
-                default=-1,
-            )
-            if offset < 0:
-                return False
+        while (offset := find_extension(search_start)) < search_limit:
             candidate_start, exhausted_budget = PyTorchZipScanner._raw_nested_extension_candidate_start(
                 value,
                 offset,

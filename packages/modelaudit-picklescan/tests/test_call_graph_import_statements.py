@@ -9973,3 +9973,42 @@ def __getattr__(name):
     assert returned("selected") == ["selected", "failed", "possible"]
     assert returned("override") == ["replacement"]
     assert returned("fallback") == ["other", "failed", "possible"]
+
+
+def test_inherited_calls_share_declaring_scope_but_keep_the_receiver() -> None:
+    statements = tuple(
+        ast.parse(
+            """
+class Base:
+    def run(self, value):
+        return self.check(value), helper(value)
+
+    @classmethod
+    def load(cls, value):
+        return cls.run(value)
+
+class First(Base): pass
+class Second(Base): pass
+def helper(value): pass
+"""
+        ).body
+    )
+
+    class CountingDefs(set[str]):
+        passes = 0
+
+        def __iter__(self) -> typing.Iterator[str]:
+            self.passes += 1
+            return super().__iter__()
+
+    definitions = CountingDefs(call_graph._collect_local_defs(statements))
+    classes = {node.name: node for node in statements if isinstance(node, ast.ClassDef)}
+    aliases = {"helper": "other.helper"}
+    scope = call_graph._ClassScope("example", statements, aliases, definitions, classes)
+    calls = call_graph._collect_function_calls(scope, False, set(), {})
+    assert calls["example.Base.run"] == ("example.Base.check", "other.helper")
+    for child in ("First", "Second"):
+        assert calls[f"example.{child}.run"] == (f"example.{child}.check", "example.helper")
+        assert calls[f"example.{child}.load"] == (f"example.{child}.run",)
+    assert aliases == {"helper": "other.helper"}
+    assert definitions.passes == 1
