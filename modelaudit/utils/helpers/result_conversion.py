@@ -17,7 +17,8 @@ _STATUSES.update(error=CheckStatus.FAILED, fail=CheckStatus.FAILED)
 
 def _label_key(value: object) -> str:
     """Preserve legacy lowercasing, then use plain text even for an unhashable str subclass."""
-    return str.__str__(str(value).lower())
+    label: object = str(value).lower()
+    return str.__str__(label) if isinstance(label, str) else str(label)
 
 
 def scan_result_from_dict(result_dict: dict[str, Any]) -> ScanResult:

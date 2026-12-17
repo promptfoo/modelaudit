@@ -154,3 +154,20 @@ def test_cache_restores_findings_with_unhashable_text_labels() -> None:
     assert result.issues[0].severity is IssueSeverity.CRITICAL
     assert result.checks[0].status is CheckStatus.FAILED
     assert result.checks[0].severity is IssueSeverity.CRITICAL
+
+
+def test_cache_keeps_text_wrapped_by_a_legacy_label() -> None:
+    from collections import UserString
+    from typing import Any
+
+    class Wrapped(str):
+        def __str__(self) -> str:
+            return self
+
+        def lower(self) -> Any:
+            return UserString(super().lower())
+
+    record = {"severity": Wrapped("CRITICAL"), "status": Wrapped("FAILED"), "rule_code": "S201"}
+    result = scan_result_from_dict({"issues": [record], "checks": [record]})
+    assert result.issues[0].severity is IssueSeverity.CRITICAL
+    assert result.checks[0].status is CheckStatus.FAILED
