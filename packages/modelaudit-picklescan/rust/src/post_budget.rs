@@ -104,10 +104,13 @@ pub(crate) fn post_budget_global_matches(
                 let Some(severity) = post_budget_global_severity(module, name) else {
                     continue;
                 };
+                // Both passes key on the opcode. A raw-only match still reports
+                // the module's first byte, as it did before deduplication.
+                let raw_position = sink.absolute_position(start);
                 let (found, inserted) =
-                    sink.get_or_insert(module, name, sink.absolute_position(start), severity);
-                // Don't change a structured match's proximity on a raw duplicate.
+                    sink.get_or_insert(module, name, sink.absolute_position(index), severity);
                 if inserted {
+                    found.position = raw_position;
                     found.reduce_proximate =
                         has_reduce_class_byte_nearby(payload, mid + name.len() + 2);
                 }
@@ -404,6 +407,15 @@ mod tests {
                 (116, "__main__", "f")
             ]
         );
+    }
+
+    #[test]
+    fn structured_and_raw_hits_share_opcode_keys_but_keep_distinct_offsets() {
+        let payload = b"cos\nsystem\nios\nsystem\n.cos\nsystem\n";
+        let matches = post_budget_global_matches(payload, 0, 100, &[], &HashMap::new());
+        let positions: Vec<_> = matches.iter().map(|m| m.position).collect();
+        assert_eq!(positions, [100, 111, 124]);
+        assert!(matches[1].reduce_proximate); // Structured INST retains its stronger evidence.
     }
 
     #[test]

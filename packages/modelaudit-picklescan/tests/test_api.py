@@ -8337,7 +8337,10 @@ def test_scan_bytes_post_budget_tail_starts_at_budget_boundary() -> None:
     report = scan_bytes(payload, source="budget-tail.pkl", options=ScanOptions(max_opcodes=1))
 
     assert report.status == ScanStatus.INCONCLUSIVE
-    assert any(finding.rule_code == "POST_BUDGET_GLOBAL" for finding in report.findings)
+    hits = [finding for finding in report.findings if finding.rule_code == "POST_BUDGET_GLOBAL"]
+    assert [(hit.details["position"], hit.details["module"], hit.details["name"]) for hit in hits] == [
+        (2, "os", "system")
+    ]
 
 
 def test_scan_bytes_post_budget_tail_records_oversized_frame_tamper() -> None:
