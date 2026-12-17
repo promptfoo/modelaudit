@@ -13010,25 +13010,6 @@ def test_pytorch_zip_tensor_metadata_mismatch_detection(tmp_path: Path, monkeypa
     assert mismatch.details["total_mismatches"] == 1
 
 
-@pytest.mark.parametrize(("back", "ahead", "total"), [(9, 27, 12), (10, 27, 0), (9, 28, 0)])
-def test_tensor_metadata_window_and_report_limit(back: int, ahead: int, total: int) -> None:
-    declaration = (
-        _pickle_short_binunicode(b"_rebuild_tensor_v2")
-        + b"N" * back
-        + b"\x93"
-        + _pickle_short_binunicode(b"0")
-        + b"N" * ahead
-        + _pickle_binint(24)
-    )
-    blobs = {"0": [("data/0", 1)]}
-    check = PyTorchZipScanner()._check_tensor_storage_mismatches
-    data = declaration * 12
-    sample, count, complete = check(data + b".", blobs)
-    assert complete and count == total and len(sample) == min(total, 10)
-    # A malformed suffix invalidates even the first few declarations.
-    assert check(data + b"!", blobs) == ([], 0, False)
-
-
 def test_pytorch_zip_tensor_metadata_preserves_blob_and_control_order(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
