@@ -1626,6 +1626,8 @@ class TestAdvancedFileHandler:
         assert "out_of_scope_model_shards" in result.metadata["scan_outcome_reasons"]
         assert "unreadable_model_shards" in result.metadata["scan_outcome_reasons"]
         assert len(coverage_checks) == 1
+        assert coverage_checks[0].details["scan_outcome_reason"] == "out_of_scope_model_shards"
+        assert "resolving outside the direct scan directory" in coverage_checks[0].message
         assert coverage_checks[0].details["out_of_scope_shard_count"] == 1
         assert coverage_checks[0].details["out_of_scope_shards"] == [str(shard_two)]
         assert coverage_checks[0].details["unreadable_shard_count"] == 1
