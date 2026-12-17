@@ -4833,6 +4833,26 @@ def test_get_cache_manager_reenables_cache_subsystems(tmp_path: Path) -> None:
     assert batch_ops.get_batch_stats()["enabled"] is True
 
 
+@pytest.mark.parametrize("threshold", [1, 10 * 1024 * 1024])
+def test_cache_keys_follow_renames_and_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, threshold: int
+) -> None:
+    cache = ScanResultsCache(str(tmp_path / "cache"))
+    cache.key_generator.CONTENT_HASH_THRESHOLD = threshold
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.chdir(tmp_path)
+    model = _make_cacheable_file(tmp_path, name="weights.bin")
+    original = cache.generate_cache_key(model.name)
+    renamed = model.rename(tmp_path / "weights.pt")
+    updated = cache.generate_cache_key(renamed.name)
+    renamed.rename(other / renamed.name)
+    monkeypatch.chdir(other)
+    moved = cache.generate_cache_key(renamed.name)
+    assert original is not None and updated is not None and moved is not None
+    assert len({original, updated, moved}) == 3
+
+
 def test_repeated_key_generation_sees_changed_content(tmp_path: Path) -> None:
     generator = AdaptiveCacheKeyGenerator()
     generator.CONTENT_HASH_THRESHOLD = 1
