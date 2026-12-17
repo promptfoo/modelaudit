@@ -23,6 +23,7 @@ from ..utils.file.detection import (
     _is_malformed_sentencepiece_model_proto_candidate_file,
     is_sentencepiece_model_proto_file,
 )
+from ..utils.file.handlers import private_scan_directory
 from ..utils.tokenizer_audit import tokenizer_audit_scope
 from ._archive_config import get_archive_depth
 from ._archive_locations import rewrite_extracted_member_location
@@ -533,7 +534,7 @@ class CompressedScanner(BaseScanner):
             codec,
             allow_nonmember_trailing=bool(self.config.get(ALLOW_SAFETENSORS_NONMEMBER_TRAILING_CONFIG_KEY)),
         )
-        with tempfile.TemporaryDirectory() as directory:
+        with private_scan_directory() as directory:
             try:
                 with ExitStack() as files, open(path, "rb") as raw_source:
                     outputs = _DecompressedOutputSink(

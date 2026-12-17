@@ -5,6 +5,7 @@ import json
 import lzma
 import os
 import pickle
+import sys
 import tarfile
 import tempfile
 import zlib
@@ -1249,6 +1250,27 @@ def test_compressed_scanner_corrupt_stream_preserves_exit1_and_is_not_cached(tmp
             assert metadata["scan_outcome_reasons"] == ["compressed_stream_decode_failed"]
             assert any("invalid gzip stream" in issue.message.lower() for issue in aggregate.issues)
         assert get_cache_manager(str(tmp_path / "cache"), enabled=True).get_stats()["total_entries"] == 0
+
+
+@pytest.mark.skipif(sys.platform != "linux" or not Path("/proc/self/fd").is_dir(), reason="needs Linux fd paths")
+def test_compressed_retains_member_alert_near_path_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A regular temporary file fits, but a private directory plus a temporary file does not.
+    scratch = tmp_path
+    while len(os.fsencode(scratch)) < 3900:
+        scratch /= "x" * 99
+    scratch /= "x" * (4071 - len(os.fsencode(scratch)))
+    scratch.mkdir(parents=True)
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+
+    path = tmp_path / "weights.pkl.gz"
+    fixture = Path(__file__).parents[1] / "assets/samples/pickles/malicious_system_call.pkl"
+    path.write_bytes(gzip.compress(b"N.") + gzip.compress(fixture.read_bytes()))
+    result = CompressedScanner().scan(str(path))
+
+    assert any(
+        issue.rule_code == "S201" and issue.location == f"{path} -> weights.pkl#member-2" for issue in result.issues
+    )
+    assert not list(scratch.iterdir())
 
 
 def test_compressed_scanner_keeps_split_pickle_members_clean(tmp_path: Path) -> None:

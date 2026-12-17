@@ -127,6 +127,26 @@ def _descriptor_path_for_open_file(file_fd: int) -> str | None:
 
 
 @contextmanager
+def private_scan_directory(*, dir: str | None = None) -> Iterator[str]:
+    """Keep private extraction within the Linux path budget, including companion files."""
+    with tempfile.TemporaryDirectory(dir=dir) as directory:
+        # Linux path arguments allow 4096 bytes. Leave room for two 255-byte
+        # components plus separators, even when the caller supplies a long TMPDIR.
+        if sys.platform != "linux" or len(os.fsencode(directory)) + 512 < 4096:
+            yield directory
+            return
+
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if info.st_mode & 0o077 or info.st_uid != os.geteuid():
+                raise PermissionError("Unsafe temporary directory")
+            yield _descriptor_path_for_open_file(fd) or directory
+        finally:
+            os.close(fd)
+
+
+@contextmanager
 def _pinned_windows_shard_scan_path(
     resolved_path: str,
     target: dict[str, int | str],

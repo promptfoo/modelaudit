@@ -28,6 +28,7 @@ from modelaudit.core_results import (
 )
 from modelaudit.models import FileMetadataModel, ModelAuditResultModel
 from modelaudit.scanner_results import Check, CheckStatus, IssueSeverity
+from modelaudit.utils.file import handlers
 
 
 @dataclass(frozen=True)
@@ -59,9 +60,11 @@ def _max_rss_bytes() -> int:
 def _extraction_root() -> Iterator[str]:
     # Preserve the normal prefix and filename budget for long archive entries.
     previous = tempfile.tempdir
-    with tempfile.TemporaryDirectory() as root:
+    # CI uses this harness in the baseline checkout, which can predate the helper.
+    directory = getattr(handlers, "private_scan_directory", tempfile.TemporaryDirectory)
+    with directory(dir=os.path.realpath(tempfile.gettempdir())) as root:
         try:
-            tempfile.tempdir = os.path.realpath(root)
+            tempfile.tempdir = root
             yield tempfile.tempdir
         finally:
             tempfile.tempdir = previous
