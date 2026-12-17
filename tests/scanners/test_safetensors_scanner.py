@@ -842,6 +842,35 @@ def test_valid_current_safetensors_dtype(
     assert determine_exit_code(aggregate) == 0
 
 
+def test_missing_shape_is_not_a_scalar(tmp_path: Path) -> None:
+    path = tmp_path / "missing_shape.safetensors"
+    write_raw_safetensors(path, {"weight": {"dtype": "U8", "data_offsets": [0, 1]}}, bytes(1))
+
+    with pytest.raises(SafetensorError):
+        safe_open(str(path), framework="np")
+
+    result = scan_model_directory_or_file(str(path), cache_enabled=False)
+    assert not result.success and not result.has_errors
+    assert determine_exit_code(result) == 2
+    (failure,) = _failed_checks(result, "Tensor Shape Validation")
+    assert failure.message == "Invalid shape for tensor weight"
+    entry = result.file_metadata[str(path)]
+    assert entry["scan_outcome_reasons"] == ["safetensors_structure_validation_failed"]
+    assert entry["analysis"]["status"] == "partial"
+    assert any(check["name"] == failure.name for check in entry["analysis"]["failed_checks"])
+
+
+def test_explicit_empty_shape_is_a_valid_scalar(tmp_path: Path) -> None:
+    path = tmp_path / "scalar.safetensors"
+    write_raw_safetensors(path, {"tensor": {"dtype": "U8", "shape": [], "data_offsets": [0, 1]}}, bytes(1))
+
+    assert load_file(str(path))["tensor"].shape == ()
+    result = scan_model_directory_or_file(str(path), cache_enabled=False)
+    assert result.success
+    assert determine_exit_code(result) == 0
+    assert result.file_metadata[str(path)]["analysis"]["status"] == "full"
+
+
 def test_valid_empty_tensor_offsets(tmp_path: Path) -> None:
     file_path = tmp_path / "empty_tensor.safetensors"
     save_file(

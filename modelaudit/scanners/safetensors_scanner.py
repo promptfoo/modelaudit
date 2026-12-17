@@ -1406,7 +1406,7 @@ class SafeTensorsScanner(BaseScanner):
 
                     raw_offsets = info.get("data_offsets")
                     dtype = info.get("dtype")
-                    shape = info.get("shape", [])
+                    shape = info.get("shape")
 
                     if not isinstance(raw_offsets, list) or len(raw_offsets) != 2:
                         add_tensor_check(
