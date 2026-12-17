@@ -276,11 +276,8 @@ def _source_backed_import_requires_initialization_proof(
 
 
 class _StreamShortReadError(ValueError):
-    def __init__(self, *, expected_size: int, bytes_read: int, partial_payload: bytes) -> None:
+    def __init__(self) -> None:
         super().__init__("Stream ended before the declared size was read")
-        self.expected_size = expected_size
-        self.bytes_read = bytes_read
-        self.partial_payload = partial_payload
 
 
 class _PickleDiscoveryProbeBudgetExceeded(ValueError):
@@ -417,83 +414,56 @@ class PickleScanner:
         _pytorch_zip_storage_member_sizes: Mapping[str, int] | None = None,
     ) -> PickleReport:
         """Scan pickle bytes from the current position of a binary stream."""
-        normalized_size = _normalize_stream_size(size)
+        size = _normalize_stream_size(size)
         try:
             position_offset = stream.tell()
         except (AttributeError, OSError, ValueError):
             position_offset = 0
 
+        limit = (
+            self.options.max_unbounded_stream_read_bytes if size is None else self.options.max_known_stream_read_bytes
+        )
         try:
-            payload, stream_truncated = _read_stream_payload(
-                stream,
-                normalized_size,
-                max_known_read_bytes=self.options.max_known_stream_read_bytes,
-                max_unbounded_read_bytes=self.options.max_unbounded_stream_read_bytes,
+            payload, read_status = _read_stream_payload(
+                stream, size, limit=limit, spool_limit=self.options.max_unbounded_stream_read_bytes
             )
-        except _StreamShortReadError as error:
-            if error.partial_payload:
-                partial_report = _scan_pickle_payload_native(
-                    error.partial_payload,
-                    source=source,
-                    options=self.options,
-                    bytes_total=error.bytes_read,
-                    position_offset=position_offset,
-                    enrich_call_graph=enrich_call_graph,
-                )
-                return _with_short_read_error(
-                    partial_report,
-                    source=source,
-                    error=error,
-                    stream_start_offset=position_offset,
-                )
-            return _scan_error_report(
-                source=source,
-                message=f"Could not read pickle stream: {error!s}",
-                category="short_read",
-                exception=error,
-                bytes_total=error.expected_size,
-            )
+            if read_status == ScanStatus.ERROR and not payload:
+                raise _StreamShortReadError()
         except Exception as error:
             return _scan_error_report(
                 source=source,
                 message=f"Could not read pickle stream: {error!s}",
-                category="io_error",
+                category="short_read" if isinstance(error, _StreamShortReadError) else "io_error",
                 exception=error,
-                bytes_total=normalized_size,
+                bytes_total=size,
             )
-        native_bytes_total = len(payload) if stream_truncated and normalized_size is not None else normalized_size
+
+        # Scan even a partial payload. Only Python knows whether coverage stopped at
+        # a configured limit, a premature EOF or an unverified stream boundary.
         report = _scan_pickle_payload_native(
             payload,
             source=source,
             options=self.options,
-            bytes_total=native_bytes_total,
+            bytes_total=len(payload) if read_status != ScanStatus.COMPLETE and size is not None else size,
             position_offset=position_offset,
             enrich_call_graph=enrich_call_graph,
         )
-        if not stream_truncated and _pytorch_zip_storage_member_sizes is not None:
-            trusted_data_pkl = _trusted_pytorch_data_pkl_from_storage_member_sizes(
-                payload,
-                _pytorch_zip_storage_member_sizes,
-            )
-            if trusted_data_pkl is not None:
-                report = _without_trusted_pytorch_data_pkl_findings(
-                    report,
-                    trusted_data_pkl,
-                    remove_persistent_ids=False,
-                )
-        if stream_truncated:
-            return _with_truncated_stream_notice(
+        if read_status != ScanStatus.COMPLETE:
+            return _with_incomplete_stream(
                 report,
                 source=source,
-                bytes_scanned=len(payload),
-                bytes_total=normalized_size,
-                max_read_bytes=(
-                    self.options.max_unbounded_stream_read_bytes
-                    if normalized_size is None
-                    else self.options.max_known_stream_read_bytes
-                ),
-                stream_start_offset=0 if normalized_size is None else position_offset,
+                bytes_read=len(payload),
+                bytes_total=size,
+                limit=limit,
+                stream_start_offset=0 if size is None else position_offset,
+                status=read_status,
             )
+        if _pytorch_zip_storage_member_sizes is not None:
+            trusted_data_pkl = _trusted_pytorch_data_pkl_from_storage_member_sizes(
+                payload, _pytorch_zip_storage_member_sizes
+            )
+            if trusted_data_pkl is not None:
+                return _without_trusted_pytorch_data_pkl_findings(report, trusted_data_pkl, remove_persistent_ids=False)
         return report
 
     def scan_file(self, path: str | Path, *, enrich_call_graph: bool = True) -> PickleReport:
@@ -515,32 +485,15 @@ class PickleScanner:
                     if container_report is not None:
                         return container_report
                     if _has_pytorch_checkpoint_suffix(path_obj):
-                        return PickleReport(
+                        return _scan_error_report(
                             source=source,
-                            status=ScanStatus.ERROR,
-                            verdict=SafetyVerdict.UNKNOWN,
-                            errors=(
-                                ScanError(
-                                    message=(
-                                        "ZIP archive is not a PyTorch checkpoint and cannot be scanned "
-                                        "as a pickle stream"
-                                    ),
-                                    category="unsupported_zip_container",
-                                    location=source,
-                                    exception_type="ValueError",
-                                    details={"analysis_incomplete": True},
-                                ),
+                            category="unsupported_zip_container",
+                            exception=ValueError(
+                                "ZIP archive is not a PyTorch checkpoint and cannot be scanned as a pickle stream"
                             ),
-                            coverage=CoverageSummary(
-                                bytes_scanned=0,
-                                bytes_total=size,
-                                raw_scan_complete=False,
-                                opcode_scan_complete=False,
-                            ),
-                            metadata={
-                                "container_type": "zip",
-                                "analysis_incomplete": True,
-                            },
+                            bytes_total=size,
+                            details={"analysis_incomplete": True},
+                            metadata={"container_type": "zip", "analysis_incomplete": True},
                         )
                 handle.seek(0)
                 return self.scan_stream(
@@ -4667,94 +4620,58 @@ def _without_unproven_oversized_frame_tamper(
     )
 
 
-def _with_truncated_stream_notice(
+def _with_incomplete_stream(
     report: PickleReport,
     *,
     source: str,
-    bytes_scanned: int,
+    bytes_read: int,
     bytes_total: int | None,
-    max_read_bytes: int,
+    limit: int,
     stream_start_offset: int,
+    status: ScanStatus,
 ) -> PickleReport:
     report = _without_unproven_oversized_frame_tamper(
         report,
         bytes_total=bytes_total,
         stream_start_offset=stream_start_offset,
     )
-    details = {"bytes_scanned": bytes_scanned}
-    if bytes_total is None:
-        message = "Unbounded pickle stream scan stopped at configured byte limit"
-        code = "unbounded_stream_truncated"
-        details["max_unbounded_stream_read_bytes"] = max_read_bytes
-    else:
-        message = "Known-size pickle stream coverage could not be proven complete"
-        code = "known_stream_truncated"
-        details.update(bytes_total=bytes_total, max_known_stream_read_bytes=max_read_bytes)
-    details["analysis_incomplete"] = True
-    notices = (
-        *report.notices,
-        Notice(message=message, severity=Severity.INFO, location=source, code=code, details=details),
-    )
-    verdict = SafetyVerdict.UNKNOWN if report.verdict == SafetyVerdict.CLEAN else report.verdict
-    return replace(
-        report,
-        status=ScanStatus.INCONCLUSIVE,
-        verdict=verdict,
-        notices=notices,
-        coverage=CoverageSummary(
-            bytes_scanned=report.coverage.bytes_scanned,
-            bytes_total=bytes_total,
-            opcode_count=report.coverage.opcode_count,
-            raw_scan_complete=False,
-            opcode_scan_complete=False,
-        ),
-        metadata={**report.metadata, "analysis_incomplete": True},
-    )
-
-
-def _with_short_read_error(
-    report: PickleReport,
-    *,
-    source: str,
-    error: _StreamShortReadError,
-    stream_start_offset: int,
-) -> PickleReport:
-    report = _without_unproven_oversized_frame_tamper(
-        report,
-        bytes_total=error.expected_size,
-        stream_start_offset=stream_start_offset,
-    )
-    errors = (
-        *report.errors,
-        ScanError(
-            message=f"Could not read pickle stream: {error!s}",
+    metadata = {**report.metadata, "analysis_incomplete": True}
+    notices, errors = report.notices, report.errors
+    bytes_scanned = report.coverage.bytes_scanned
+    if status == ScanStatus.ERROR:
+        short_read = _StreamShortReadError()
+        bytes_scanned = max(bytes_scanned, bytes_read)
+        metadata.update(stream_short_read=True, stream_bytes_read=bytes_read, stream_expected_size=bytes_total)
+        error = ScanError(
+            message=f"Could not read pickle stream: {short_read!s}",
             category="short_read",
             location=source,
-            exception_type=type(error).__name__,
-            details={
-                "bytes_read": error.bytes_read,
-                "expected_size": error.expected_size,
-                "analysis_incomplete": True,
-            },
-        ),
-    )
-    verdict = SafetyVerdict.UNKNOWN if report.verdict == SafetyVerdict.CLEAN else report.verdict
-    metadata = {
-        **report.metadata,
-        "analysis_incomplete": True,
-        "stream_short_read": True,
-        "stream_bytes_read": error.bytes_read,
-        "stream_expected_size": error.expected_size,
-    }
+            exception_type=type(short_read).__name__,
+            details={"bytes_read": bytes_read, "expected_size": bytes_total, "analysis_incomplete": True},
+        )
+        errors = (*errors, error)
+    else:
+        details = {"bytes_scanned": bytes_read}
+        if bytes_total is None:
+            message = "Unbounded pickle stream scan stopped at configured byte limit"
+            code = "unbounded_stream_truncated"
+            details["max_unbounded_stream_read_bytes"] = limit
+        else:
+            message = "Known-size pickle stream coverage could not be proven complete"
+            code = "known_stream_truncated"
+            details.update(bytes_total=bytes_total, max_known_stream_read_bytes=limit)
+        details["analysis_incomplete"] = True
+        notices = (*notices, Notice(message=message, location=source, code=code, details=details))
     return replace(
         report,
-        status=ScanStatus.ERROR,
-        verdict=verdict,
+        status=status,
+        verdict=SafetyVerdict.UNKNOWN if report.verdict == SafetyVerdict.CLEAN else report.verdict,
+        notices=notices,
         errors=errors,
-        coverage=CoverageSummary(
-            bytes_scanned=max(report.coverage.bytes_scanned, error.bytes_read),
-            bytes_total=error.expected_size,
-            opcode_count=report.coverage.opcode_count,
+        coverage=replace(
+            report.coverage,
+            bytes_scanned=bytes_scanned,
+            bytes_total=bytes_total,
             raw_scan_complete=False,
             opcode_scan_complete=False,
         ),
@@ -4765,29 +4682,27 @@ def _with_short_read_error(
 def _scan_error_report(
     *,
     source: str,
-    message: str,
     category: str,
     exception: Exception,
     bytes_total: int | None,
+    message: str | None = None,
+    details: Mapping[str, Any] | None = None,
+    metadata: Mapping[str, Any] | None = None,
 ) -> PickleReport:
+    error = ScanError(
+        message=message if message is not None else str(exception),
+        category=category,
+        location=source,
+        exception_type=type(exception).__name__,
+        details=details or {},
+    )
     return PickleReport(
         source=source,
         status=ScanStatus.ERROR,
         verdict=SafetyVerdict.UNKNOWN,
-        errors=(
-            ScanError(
-                message=message,
-                category=category,
-                location=source,
-                exception_type=type(exception).__name__,
-            ),
-        ),
-        coverage=CoverageSummary(
-            bytes_scanned=0,
-            bytes_total=bytes_total,
-            raw_scan_complete=False,
-            opcode_scan_complete=False,
-        ),
+        errors=(error,),
+        coverage=CoverageSummary(bytes_total=bytes_total, raw_scan_complete=False, opcode_scan_complete=False),
+        metadata=metadata or {},
     )
 
 
@@ -6666,35 +6581,25 @@ def _stream_is_seekable(stream: BinaryIO) -> bool:
 
 
 def _read_stream_payload(
-    stream: BinaryIO,
-    size: int | None,
-    *,
-    max_known_read_bytes: int,
-    max_unbounded_read_bytes: int,
-) -> tuple[bytes, bool]:
-    with tempfile.SpooledTemporaryFile(max_size=max_unbounded_read_bytes, mode="w+b") as spool:
-        remaining = max_unbounded_read_bytes if size is None else min(size, max_known_read_bytes)
-        stream_truncated = size is not None and size > max_known_read_bytes
-        bytes_read = 0
+    stream: BinaryIO, size: int | None, *, limit: int, spool_limit: int
+) -> tuple[bytes, ScanStatus]:
+    """Distinguish premature EOF from a read cap or an unverified boundary."""
+    with tempfile.SpooledTemporaryFile(max_size=spool_limit, mode="w+b") as spool:
+        remaining = limit if size is None else min(size, limit)
         while remaining > 0:
             chunk = stream.read(min(_RUST_STREAM_READ_CHUNK_SIZE, remaining))
             if not chunk:
-                if size is None:
-                    break
                 spool.seek(0)
-                raise _StreamShortReadError(expected_size=size, bytes_read=bytes_read, partial_payload=spool.read())
+                return spool.read(), ScanStatus.ERROR if size is not None else ScanStatus.COMPLETE
             spool.write(chunk)
-            if size is not None:
-                bytes_read += len(chunk)
             remaining -= len(chunk)
-        if size is None:
-            if remaining == 0:
-                stream_truncated = bool(stream.read(1)) if _stream_is_seekable(stream) else True
-        elif not stream_truncated and _known_stream_has_uncovered_data(stream):
-            stream_truncated = True
 
+        if size is None:
+            truncated = not _stream_is_seekable(stream) or bool(stream.read(1))
+        else:
+            truncated = size > limit or _known_stream_has_uncovered_data(stream)
         spool.seek(0)
-        return spool.read(), stream_truncated
+        return spool.read(), ScanStatus.INCONCLUSIVE if truncated else ScanStatus.COMPLETE
 
 
 def _known_stream_has_uncovered_data(stream: BinaryIO) -> bool:

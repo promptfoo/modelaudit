@@ -7897,27 +7897,21 @@ def test_stream_report_copy_helpers_preserve_private_metadata() -> None:
             bytes_total=None,
             stream_start_offset=0,
         ),
-        package_api._with_truncated_stream_notice(
-            report,
-            source=report.source,
-            bytes_scanned=8,
-            bytes_total=None,
-            max_read_bytes=8,
-            stream_start_offset=0,
-        ),
-        package_api._with_truncated_stream_notice(
-            report,
-            source=report.source,
-            bytes_scanned=8,
-            bytes_total=16,
-            max_read_bytes=8,
-            stream_start_offset=0,
-        ),
-        package_api._with_short_read_error(
-            report,
-            source=report.source,
-            error=package_api._StreamShortReadError(expected_size=16, bytes_read=8, partial_payload=b"partial"),
-            stream_start_offset=0,
+        *(
+            package_api._with_incomplete_stream(
+                report,
+                source=report.source,
+                bytes_read=8,
+                bytes_total=total,
+                limit=8,
+                stream_start_offset=0,
+                status=status,
+            )
+            for total, status in (
+                (None, ScanStatus.INCONCLUSIVE),
+                (16, ScanStatus.INCONCLUSIVE),
+                (16, ScanStatus.ERROR),
+            )
         ),
     )
 
