@@ -9342,11 +9342,7 @@ def _assignment_alias_value(
 
 def _assignment_alias_target_names(node: ast.AST) -> set[str]:
     if isinstance(node, ast.Assign):
-        targets: set[str] = set()
-        for target in node.targets:
-            if isinstance(target, ast.Name):
-                targets.add(target.id)
-        return targets
+        return {target.id for target in node.targets if isinstance(target, ast.Name)}
     if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
         return {node.target.id}
     return set()
@@ -10028,26 +10024,33 @@ def _collect_function_instance_aliases(
     *,
     class_name: str | None,
 ) -> tuple[dict[str, str], set[str] | None]:
-    receiver_names = _method_call_receiver_names(call_nodes)
-    if not receiver_names:
-        return {}, None
-
-    assignment_candidates = tuple(
-        (node, target_names)
-        for node in _function_assignments(function_node)
-        if isinstance(node, ast.Assign | ast.AnnAssign)
-        and (target_names := _assignment_alias_target_names(node) & receiver_names)
-    )
-    if not assignment_candidates:
+    receiver_calls: dict[str, list[ast.Call]] = {}
+    for call in call_nodes:
+        if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+            receiver_calls.setdefault(call.func.value.id, []).append(call)
+    if not receiver_calls:
         return {}, None
 
     instance_aliases: dict[str, str] = {}
-    controlled_names = _parameter_controlled_names(function_node)
-    for node, target_names in assignment_candidates:
-        if not _function_instance_alias_is_parameter_controlled(node, target_names, call_nodes, controlled_names):
+    controlled_names = None
+    for node in _function_assignments(function_node):
+        if not isinstance(node, ast.Assign | ast.AnnAssign):
+            continue
+        target_names = _assignment_alias_target_names(node) & receiver_calls.keys()
+        if not target_names:
+            continue
+        if controlled_names is None:
+            controlled_names = _parameter_controlled_names(function_node)
+        if not isinstance(node.value, ast.Call):
+            continue
+        if not _call_uses_parameter_controlled_argument(node.value, controlled_names) and not any(
+            _call_uses_parameter_controlled_argument(call, controlled_names)
+            for target in target_names
+            for call in receiver_calls[target]
+        ):
             continue
         resolved = _function_instance_alias_value(
-            node,
+            node.value,
             module_name,
             {**aliases, **instance_aliases},
             local_defs,
@@ -10065,35 +10068,8 @@ def _collect_function_instance_aliases(
     return instance_aliases, controlled_names
 
 
-def _method_call_receiver_names(call_nodes: tuple[ast.Call, ...]) -> set[str]:
-    names: set[str] = set()
-    for call_node in call_nodes:
-        if isinstance(call_node.func, ast.Attribute) and isinstance(call_node.func.value, ast.Name):
-            names.add(call_node.func.value.id)
-    return names
-
-
-def _function_instance_alias_is_parameter_controlled(
-    node: ast.Assign | ast.AnnAssign,
-    target_names: set[str],
-    call_nodes: tuple[ast.Call, ...],
-    controlled_names: set[str],
-) -> bool:
-    value = node.value
-    if isinstance(value, ast.Call) and _call_uses_parameter_controlled_argument(value, controlled_names):
-        return True
-
-    return any(
-        isinstance(call_node.func, ast.Attribute)
-        and isinstance(call_node.func.value, ast.Name)
-        and call_node.func.value.id in target_names
-        and _call_uses_parameter_controlled_argument(call_node, controlled_names)
-        for call_node in call_nodes
-    )
-
-
 def _function_instance_alias_value(
-    node: ast.Assign | ast.AnnAssign,
+    value: ast.Call,
     module_name: str,
     aliases: dict[str, str],
     local_defs: set[str],
@@ -10101,10 +10077,6 @@ def _function_instance_alias_value(
     *,
     class_name: str | None,
 ) -> str | None:
-    value = node.value
-    if not isinstance(value, ast.Call):
-        return None
-
     call_target = _resolve_expr(value.func, module_name, aliases, local_defs, class_name)
     if call_target in local_class_targets:
         return call_target
@@ -10152,18 +10124,34 @@ def _scope_expressions(
 def _propagate_parameter_controlled_names(
     function_node: ast.FunctionDef | ast.AsyncFunctionDef, *, tcl_command: bool = False
 ) -> set[str]:
-    uses_names = _tcl_call_command_uses_names if tcl_command else _expr_uses_names
+    """Propagate control once per assignment, including cycles and forward references."""
     controlled = _initial_parameter_controlled_names(function_node)
-    assignments = _function_assignments(function_node)
+    if not controlled:
+        return controlled
 
-    while True:
-        before = len(controlled)
-        for node in assignments:
-            value = node.iter if isinstance(node, (ast.For, ast.AsyncFor)) else node.value
-            if value is not None and uses_names(value, controlled):
-                controlled.update(_assigned_names(node))
-        if len(controlled) == before:
-            return controlled
+    # Index by assignment, not by (input, output) pairs. A destructuring
+    # assignment can have many names on both sides.
+    assignments = _function_assignments(function_node)
+    readers: dict[str, list[int]] = {}
+    for index, node in enumerate(assignments):
+        value = node.iter if isinstance(node, ast.For | ast.AsyncFor) else node.value
+        if tcl_command:
+            value = _tcl_command_expression(value)
+        if value is not None:
+            for child in ast.walk(value):
+                if isinstance(child, ast.Name):
+                    readers.setdefault(child.id, []).append(index)
+
+    pending = list(controlled)
+    visited: set[int] = set()
+    while pending:
+        for index in readers.get(pending.pop(), ()):
+            if index not in visited:
+                visited.add(index)
+                new = _assigned_names(assignments[index]) - controlled
+                controlled.update(new)
+                pending.extend(new)
+    return controlled
 
 
 _parameter_controlled_names = _register_source_sensitive_cache(
@@ -10172,20 +10160,10 @@ _parameter_controlled_names = _register_source_sensitive_cache(
 
 
 def _initial_parameter_controlled_names(function_node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
-    controlled = {
-        arg.arg
-        for arg in (
-            *function_node.args.posonlyargs,
-            *function_node.args.args,
-            *function_node.args.kwonlyargs,
-        )
-        if arg.arg not in {"self", "cls"}
-    }
-    if function_node.args.vararg is not None:
-        controlled.add(function_node.args.vararg.arg)
-    if function_node.args.kwarg is not None:
-        controlled.add(function_node.args.kwarg.arg)
-
+    args = function_node.args
+    positional = (*args.posonlyargs, *args.args, *args.kwonlyargs)
+    controlled = {arg.arg for arg in positional if arg.arg not in {"self", "cls"}}
+    controlled.update(arg.arg for arg in (args.vararg, args.kwarg) if arg is not None)
     return controlled
 
 
@@ -10214,31 +10192,25 @@ def _tcl_dispatch_uses_parameter_controlled_command(
 ) -> bool:
     if call_name.endswith(_TCL_EVAL_DISPATCH_SUFFIXES):
         return _call_uses_parameter_controlled_argument(call_node, controlled_names)
-    if not call_node.args:
-        return False
-    return _tcl_call_command_uses_names(call_node.args[0], command_controlled_names)
+    command = _tcl_command_expression(call_node.args[0]) if call_node.args else None
+    return command is not None and _expr_uses_names(command, command_controlled_names)
 
 
-def _tcl_call_command_uses_names(expression: ast.AST, names: set[str]) -> bool:
-    if isinstance(expression, ast.Starred):
-        return _expr_uses_names(expression.value, names)
-    if isinstance(expression, ast.Tuple | ast.List):
-        if not expression.elts:
-            return False
-        return _tcl_call_command_uses_names(expression.elts[0], names)
-    if isinstance(expression, ast.BinOp) and isinstance(expression.op, ast.Add):
-        return _tcl_call_command_uses_names(expression.left, names)
-    if isinstance(expression, ast.Call) and _is_flatten_call(expression):
-        return bool(expression.args) and _tcl_call_command_uses_names(expression.args[0], names)
-    return _expr_uses_names(expression, names)
-
-
-def _is_flatten_call(expression: ast.Call) -> bool:
-    if isinstance(expression.func, ast.Name):
-        return expression.func.id == "_flatten"
-    if isinstance(expression.func, ast.Attribute):
-        return expression.func.attr == "_flatten"
-    return False
+def _tcl_command_expression(expression: ast.expr | None) -> ast.expr | None:
+    """Select only the command word. A starred expansion may supply it from any element."""
+    while expression is not None:
+        match expression:
+            case ast.Starred(value=value):
+                return value
+            case ast.Tuple(elts=items) | ast.List(elts=items):
+                expression = items[0] if items else None
+            case ast.BinOp(op=ast.Add(), left=left):
+                expression = left
+            case ast.Call(func=ast.Name(id="_flatten") | ast.Attribute(attr="_flatten"), args=args):
+                expression = args[0] if args else None
+            case _:
+                return expression
+    return None
 
 
 def _expr_uses_names(expression: ast.AST, names: set[str]) -> bool:

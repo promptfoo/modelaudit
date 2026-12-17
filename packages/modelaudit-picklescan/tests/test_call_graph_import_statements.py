@@ -9903,3 +9903,24 @@ finally:
     _assert_isolated_python(
         tmp_path, [sys.executable, "-c", child_code, str(marker), payload.hex(), control.hex(), method_name]
     )
+
+
+def test_parameter_control_propagates_over_cycles_and_distinguishes_tcl_command_words() -> None:
+    bridge = ast.parse(
+        """
+def bridge(source):
+    for item in command:
+        pass
+    command = _flatten([first, 'constant'])
+    arguments = _flatten(['constant', first])
+    first, second = later
+    later = second
+    later = source
+    unrelated = other
+    other = unrelated
+"""
+    ).body[0]
+    assert isinstance(bridge, ast.FunctionDef)
+    expected = {"item", "command", "first", "second", "later", "source"}
+    assert call_graph._propagate_parameter_controlled_names(bridge) == expected | {"arguments"}
+    assert call_graph._propagate_parameter_controlled_names(bridge, tcl_command=True) == expected
