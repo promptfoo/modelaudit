@@ -1301,6 +1301,24 @@ def test_object_dtype_numpy_trailing_bytes_malicious_exit1(tmp_path: Path) -> No
     assert any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
 
 
+def test_structured_v3_pickle_with_tail_keeps_critical_issue_without_execution(tmp_path: Path) -> None:
+    marker = tmp_path / "executed"
+    path = tmp_path / "structured.npy"
+    array = np.empty(2, dtype=[("payload", object)])
+    array["payload"][0] = _MetadataExecPayload(marker)
+    array["payload"][1] = ExecPayload()
+    with path.open("wb") as handle:
+        np.lib.format.write_array(handle, array, version=(3, 0), allow_pickle=True)
+        handle.write(b"trailing")
+
+    result = NumPyScanner().scan(str(path))
+
+    assert not marker.exists()
+    assert not result.success
+    assert "numpy_object_pickle_trailing_bytes" in result.metadata["scan_outcome_reasons"]
+    assert any(issue.rule_code == "S104" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+
+
 def test_object_dtype_numpy_trailing_stream_keeps_unproven_reconstruct_warning(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
