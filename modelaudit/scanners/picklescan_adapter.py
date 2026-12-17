@@ -364,7 +364,7 @@ def _should_suppress_parse_failure_escalation(report: PickleReport) -> bool:
     end = report.metadata.get("first_pickle_end_pos")
     if report.has_security_findings or not isinstance(end, int) or end < 0:
         return False
-    extension = Path(report.source.removesuffix(" (decompressed)")).suffix.lower()
+    extension = Path(str.removesuffix(report.source, " (decompressed)")).suffix.lower()
     if extension not in {".bin", ".pkl", ".pickle", ".joblib", ".dill"}:
         return False
 

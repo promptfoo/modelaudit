@@ -1469,6 +1469,21 @@ def test_pickle_report_to_scan_result_keeps_unicode_decode_tails_as_inconclusive
     )
 
 
+def test_untrusted_source_cannot_spoof_benign_tail_via_removesuffix() -> None:
+    class SourceLabel(str):
+        def removesuffix(self, suffix: str, /) -> str:
+            return "trusted.pkl"
+
+    report = _parse_incomplete_report(
+        SourceLabel("report.txt"),
+        position=20,
+        exception_type="UnicodeDecodeError",
+        exception_message="bad encoding",
+        metadata={"first_pickle_end_pos": 19, "import_references": []},
+    )
+    _assert_untrusted_tail_warning(report)
+
+
 def test_untrusted_module_cannot_spoof_benign_tail_via_partition() -> None:
     class ModuleName(str):
         def partition(self, sep: str, /) -> tuple[str, str, str]:
