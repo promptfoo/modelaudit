@@ -1959,7 +1959,9 @@ def _tensor_checkpoint_metadata(storage: bytes, *, half: bool = False) -> bytes:
     )
 
 
-def _modern_byte_tensor_state_dict(*, rank: int = 4, stride: int = 1, suffix: bytes = b".") -> bytes:
+def _modern_byte_tensor_state_dict(
+    *, rank: int = 4, stride: int = 1, suffix: bytes = b".", device: bytes = b"cpu"
+) -> bytes:
     return (
         b"\x80\x02"
         + _pytorch_empty_ordered_dict_reduce_expr()
@@ -1970,7 +1972,7 @@ def _modern_byte_tensor_state_dict(*, rank: int = 4, stride: int = 1, suffix: by
         + _pickle_binunicode(b"storage")
         + _pickle_global("torch", "ByteStorage")
         + _pickle_binunicode(b"0")
-        + _pickle_binunicode(b"cpu")
+        + _pickle_binunicode(device)
         + _pickle_binint(4)
         + b"tQ"
         + _pickle_binint(0)
@@ -1983,6 +1985,13 @@ def _modern_byte_tensor_state_dict(*, rank: int = 4, stride: int = 1, suffix: by
         + b"tRu"
         + suffix
     )
+
+
+def test_modern_byte_tensor_state_dict_bounds_cuda_device_tags() -> None:
+    valid = _modern_byte_tensor_state_dict(device=b"cuda:127")
+    oversized = _modern_byte_tensor_state_dict(device=b"cuda:" + b"1" * 4096)
+    assert uses_only_raw_tensors(valid, {"0": 4}, lambda: False)
+    assert not uses_only_raw_tensors(oversized, {"0": 4}, lambda: False)
 
 
 @pytest.mark.parametrize("exclude_pickle", [False, True])

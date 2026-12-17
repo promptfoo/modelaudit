@@ -84,7 +84,8 @@ def _tensor(tokens: Iterator[_Token], sizes: Mapping[str, int], *, legacy: bool 
         or sizes.get(key) != size * _STORAGE_WIDTHS[storage_type]
         or loc_op != "BINUNICODE"
         or not isinstance(location, str)
-        or not re.fullmatch(r"cpu|cuda:[0-9]+", location)
+        # PyTorch device indices fit in three digits. Bound work on reused memo strings.
+        or not re.fullmatch(r"cpu|cuda:[0-9]{1,3}", location)
         or (legacy and next(tokens)[0] != "NONE")  # No legacy storage view.
         or next(tokens)[0] != "TUPLE"
         or next(tokens)[0] != "BINPERSID"
