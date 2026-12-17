@@ -21,6 +21,12 @@ from modelaudit.utils.sources.cloud_storage import (
 from .detection import _has_zip_magic
 
 _MAX_STREAM_SOURCE_PATH_DECODE_PASSES = 4
+_PICKLE_SUFFIXES = frozenset({".pkl", ".pickle", ".joblib"})
+_HEADER_PATTERNS = (
+    b"os\nsystem",
+    *b"subprocess eval exec __import__ compile globals locals builtins getattr setattr delattr".split(),
+    *b"open file input raw_input execfile reload __builtin__ __builtins__".split(),
+)
 STREAMING_ANALYSIS_DEFAULT_MAX_BYTES = 512 * 1024 * 1024
 
 
@@ -47,9 +53,7 @@ class StreamedSourceByteAccounting:
 
 def resolve_streaming_max_bytes(max_bytes: object = None) -> int:
     """Return a bounded positive streaming-analysis read limit."""
-    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
-        return STREAMING_ANALYSIS_DEFAULT_MAX_BYTES
-    return max_bytes
+    return max_bytes if _is_positive_int(max_bytes) else STREAMING_ANALYSIS_DEFAULT_MAX_BYTES
 
 
 def _is_positive_int(value: object) -> TypeGuard[int]:
@@ -57,13 +61,11 @@ def _is_positive_int(value: object) -> TypeGuard[int]:
 
 
 def _streaming_max_bytes_from_scanner_config(scanner: "BaseScanner", max_bytes: object = None) -> int:
-    if _is_positive_int(max_bytes):
-        resolved_max = max_bytes
-    else:
-        configured_stream_max = scanner.config.get("streaming_max_bytes")
-        resolved_max = (
-            configured_stream_max if _is_positive_int(configured_stream_max) else STREAMING_ANALYSIS_DEFAULT_MAX_BYTES
-        )
+    resolved_max = (
+        max_bytes
+        if _is_positive_int(max_bytes)
+        else resolve_streaming_max_bytes(scanner.config.get("streaming_max_bytes"))
+    )
 
     for config_key in ("max_file_size", "max_file_read_size"):
         configured_max = scanner.config.get(config_key)
@@ -111,11 +113,7 @@ def _get_streaming_filesystem_config(url: str) -> tuple[str, str, dict[str, Any]
 
 def can_stream_analyze(url: str, scanner: "BaseScanner") -> bool:
     """Check if a file can be analyzed via streaming."""
-    # Currently support streaming for pickle files
-    # Can be extended to other formats that support partial reads
-    path = Path(stream_source_path(url))
-    suffix = path.suffix.lower()
-    return suffix in {".pkl", ".pickle", ".joblib"}
+    return Path(stream_source_path(url)).suffix.lower() in _PICKLE_SUFFIXES
 
 
 def stream_source_path(url: str) -> str:
@@ -192,20 +190,9 @@ def stream_analyze_file(
     scanner: "BaseScanner",
     max_bytes: int | None = None,
 ) -> tuple["ScanResult | None", bool]:
+    """Scan a bounded prefix, returning (None, False) for transport or setup failures only."""
     from modelaudit.scanner_results import Issue, IssueSeverity, ScanResult
 
-    """Stream analyze a file from cloud storage.
-
-    After downloading a configurable chunk of bytes, this function attempts to
-    run the provided ``scanner`` directly on the in-memory data. If the scanner
-    exposes a partial-scan capability, the resulting issues and metadata are
-    merged into the streaming result. When the scanner cannot operate on partial
-    content, limited header checks are performed instead.
-
-    Returns:
-        Tuple of (ScanResult or None, analysis_complete)
-        analysis_complete indicates if scanner-backed analysis covered the entire file
-    """
     try:
         import fsspec
     except ImportError as e:
@@ -218,151 +205,101 @@ def stream_analyze_file(
     fs = fsspec.filesystem(fs_protocol, **fs_args)
 
     try:
-        # Get file info first
-        info = fs.info(fs_url)
-        reported_file_size = info.get("size")
-        known_file_size = (
+        reported_file_size = fs.info(fs_url).get("size")
+        known_size = (
             reported_file_size
             if isinstance(reported_file_size, int)
             and not isinstance(reported_file_size, bool)
             and reported_file_size >= 0
             else None
         )
-
-        resolved_max_bytes = _streaming_max_bytes_from_scanner_config(scanner, max_bytes)
-
-        # Use one spare byte of the budget to detect an object that grew after
-        # the metadata lookup without exceeding the configured read cap.
-        if known_file_size is None:
-            bytes_to_read = resolved_max_bytes
-        elif known_file_size < resolved_max_bytes:
-            bytes_to_read = known_file_size + 1
-        else:
-            bytes_to_read = resolved_max_bytes
-
-        # Read partial content
-        extra_byte_observed = False
-        with fs.open(fs_url, "rb") as f:
-            content = f.read(bytes_to_read)
+        size_disproven = False
+        limit = _streaming_max_bytes_from_scanner_config(scanner, max_bytes)
+        # Only a size strictly below the cap leaves room for an EOF probe.
+        can_verify_eof = known_size is not None and known_size < limit
+        read_size = min(limit, known_size + 1) if known_size is not None else limit
+        with fs.open(fs_url, "rb") as stream:
+            content = stream.read(read_size)
             if not isinstance(content, bytes):
                 raise TypeError("cloud filesystem returned non-bytes content")
-            if known_file_size is not None and known_file_size < resolved_max_bytes and len(content) == known_file_size:
-                # A legal short read can stop at the stale reported size even
-                # when the object grew. Probe EOF separately before treating
-                # exact-size coverage as complete.
-                extra = f.read(1)
+            bytes_read = len(content)
+            bytes_complete = False
+            if can_verify_eof and bytes_read == known_size:
+                # Short reads can end exactly at a stale size. Confirm EOF.
+                extra = stream.read(1)
                 if not isinstance(extra, bytes):
                     raise TypeError("cloud filesystem returned non-bytes content")
-                extra_byte_observed = bool(extra)
-        bytes_read = len(content)
-        reported_size_disproven = known_file_size is not None and (bytes_read > known_file_size or extra_byte_observed)
-        bytes_complete = (
-            known_file_size is not None
-            and known_file_size < resolved_max_bytes
-            and bytes_read == known_file_size
-            and not extra_byte_observed
-        )
+                bytes_complete = not extra
+                size_disproven = bool(extra)
+            elif known_size is not None:
+                size_disproven = bytes_read > known_size
+        if size_disproven:
+            known_size = None
 
         # Create a temporary in-memory file for scanning
         temp_file = io.BytesIO(content)
         source_path = stream_source_path(url)
         temp_file.name = Path(source_path).name
 
+        # Keep scanner calls in this frame. Nested pickle analysis can depend
+        # on the caller's remaining interpreter recursion budget.
+        scan_result: ScanResult | None = None
+        for method_name in ("scan", "scan_stream", "scan_bytes", "scan_fileobj"):
+            if method_name != "scan" and not hasattr(scanner, method_name):
+                continue
+            try:
+                temp_file.seek(0)
+                method = getattr(scanner, method_name)
+                if method_name == "scan_stream":
+                    if _scan_stream_accepts_source_keyword(method):
+                        scan_result = method(temp_file, bytes_read, source=url)
+                    else:
+                        scan_result = method(temp_file, bytes_read)
+                else:
+                    scan_result = method(temp_file)
+            except Exception:
+                continue
+            # A None from the path-oriented scanner permits stream fallback.
+            if scan_result is not None or method_name != "scan":
+                break
+
         issues: list[Issue] = []
         metadata: dict[str, Any] = {}
-
-        # Try to use scanner's partial capabilities if available
-        scan_result: ScanResult | None = None
-        try:
-            temp_file.seek(0)
-            scan_result = scanner.scan(temp_file)  # type: ignore[arg-type]
-        except Exception:
-            scan_result = None
-
-        if scan_result is None:
-            for method_name in ("scan_stream", "scan_bytes", "scan_fileobj"):
-                if hasattr(scanner, method_name):
-                    method = getattr(scanner, method_name)
-                    try:
-                        temp_file.seek(0)
-                        if method_name == "scan_stream":
-                            if _scan_stream_accepts_source_keyword(method):
-                                scan_result = method(temp_file, bytes_read, source=url)
-                            else:
-                                scan_result = method(temp_file, bytes_read)
-                        else:
-                            scan_result = method(temp_file)
-                        break
-                    except Exception:
-                        scan_result = None
-
         if scan_result is not None:
-            scanner_issues = list(scan_result.issues)
+            issues = list(scan_result.issues)
             if not bytes_complete:
-                proof_file_size = (
-                    known_file_size
-                    if known_file_size is not None and bytes_read <= known_file_size and not extra_byte_observed
-                    else None
-                )
-                scanner_issues = [
-                    issue
-                    for issue in scanner_issues
-                    if not _is_unproven_partial_scan_issue(issue, known_file_size=proof_file_size)
+                issues = [
+                    issue for issue in issues if not _is_unproven_partial_scan_issue(issue, known_file_size=known_size)
                 ]
-            issues.extend(scanner_issues)
             metadata.update(scan_result.metadata)
-            if not scanner_issues and metadata.get("pickle_verdict") == "suspicious":
+            if not issues and metadata.get("pickle_verdict") == "suspicious":
                 metadata["pickle_verdict"] = "unknown"
 
-        # Fallback manual checks for pickle headers when scanner doesn't support partial scans
-        if scan_result is None and Path(source_path).suffix.lower() in {".pkl", ".pickle", ".joblib"}:
-            dangerous_patterns = [
-                b"os\nsystem",
-                b"subprocess",
-                b"eval",
-                b"exec",
-                b"__import__",
-                b"compile",
-                b"globals",
-                b"locals",
-                b"builtins",
-                b"getattr",
-                b"setattr",
-                b"delattr",
-                b"open",
-                b"file",
-                b"input",
-                b"raw_input",
-                b"execfile",
-                b"reload",
-                b"__builtin__",
-                b"__builtins__",
-            ]
-
-            for pattern in dangerous_patterns:
-                if pattern in content:
-                    issues.append(
-                        Issue(
-                            message=(
-                                f"Dangerous pattern '{pattern.decode('utf-8', errors='ignore')}' found in file header"
-                            ),
-                            severity=IssueSeverity.CRITICAL,
-                            location=url,
-                            details={
-                                "pattern": pattern.decode("utf-8", errors="ignore"),
-                                "detection_method": "streaming_header_scan",
-                                "bytes_analyzed": bytes_read,
-                                "file_size": reported_file_size,
-                                "analysis_complete": False,
-                            },
-                            type="streaming_security_check",
-                            why=(
-                                f"The file header contains the dangerous pattern "
-                                f"'{pattern.decode('utf-8', errors='ignore')}' which could "
-                                "indicate malicious code execution."
-                            ),
-                        )
+        elif Path(source_path).suffix.lower() in _PICKLE_SUFFIXES:
+            # A header match is useful evidence, never proof of complete analysis.
+            for pattern in _HEADER_PATTERNS:
+                if pattern not in content:
+                    continue
+                name = pattern.decode("ascii")
+                issues.append(
+                    Issue(
+                        message=f"Dangerous pattern '{name}' found in file header",
+                        severity=IssueSeverity.CRITICAL,
+                        location=url,
+                        details={
+                            "pattern": name,
+                            "detection_method": "streaming_header_scan",
+                            "bytes_analyzed": bytes_read,
+                            "file_size": reported_file_size,
+                            "analysis_complete": False,
+                        },
+                        type="streaming_security_check",
+                        why=(
+                            f"The file header contains the dangerous pattern '{name}' which "
+                            "could indicate malicious code execution."
+                        ),
                     )
+                )
 
             if content.startswith(b"\x80"):  # Pickle protocol marker
                 protocol_version = content[1] if len(content) > 1 else 0
@@ -392,25 +329,24 @@ def stream_analyze_file(
         analysis_complete = bytes_complete and scan_result is not None and not scan_result_incomplete
 
         result = ScanResult(scanner_name="streaming")
-        scanned = getattr(scan_result, "bytes_scanned", 0) if scan_result is not None else 0
-        result.bytes_scanned = scanned or bytes_read
+        result.bytes_scanned = getattr(scan_result, "bytes_scanned", 0) or bytes_read
         result.issues = issues
-        result.metadata = dict(metadata)
+        result.metadata = metadata
         result.metadata.update(
             {
                 "streaming_analysis": True,
                 "bytes_analyzed": bytes_read,
                 "bytes_complete": bytes_complete,
                 "analysis_complete": analysis_complete,
-                "file_size": None if reported_size_disproven else reported_file_size,
-                "file_size_known": known_file_size is not None and not reported_size_disproven,
+                "file_size": None if size_disproven else reported_file_size,
+                "file_size_known": known_size is not None,
                 "reported_file_size": reported_file_size,
-                "max_bytes": resolved_max_bytes,
+                "max_bytes": limit,
             }
         )
         if not analysis_complete:
             _mark_streaming_analysis_incomplete(result, header_only_fallback=scan_result is None)
-        scanner_success = bool(getattr(scan_result, "success", True)) if scan_result is not None else True
+        scanner_success = bool(getattr(scan_result, "success", True))
         result.finish(success=analysis_complete and scanner_success)
         return result, analysis_complete
 

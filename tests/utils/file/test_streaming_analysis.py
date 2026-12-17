@@ -884,3 +884,39 @@ def _assert_streaming_short_read_metadata(
     assert was_complete is False
     assert result.metadata["bytes_analyzed"] == case_bytes_analyzed
     assert result.metadata["bytes_complete"] is False
+
+
+def test_fallback_rewinds_after_failed_stream_scanner(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = b"\x80\x04]."
+    _mock_s3_reads(monkeypatch, size=len(payload), payload=payload)
+    calls: list[bytes] = []
+
+    class FallbackScanner(HeaderOnlyScanner):
+        def scan_stream(self, stream: BytesIO, size: int, source: str) -> ScanResult:
+            calls.append(stream.read(size))
+            raise OSError(source)
+
+        def scan_fileobj(self, stream: BytesIO) -> ScanResult:
+            calls.append(stream.read())
+            result = ScanResult(scanner_name=self.name)
+            result.finish(success=True)
+            return result
+
+    result, complete = streaming.stream_analyze_file("s3://bucket/model.pkl", FallbackScanner())
+    assert calls == [payload, payload]
+    assert complete and result is not None and result.success
+    assert result.bytes_scanned == len(payload)
+
+
+def test_header_fallback_preserves_newline_and_overlapping_patterns(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = b"os\nsystem execfile"
+    _mock_s3_reads(monkeypatch, size=len(payload), payload=payload)
+    result, complete = streaming.stream_analyze_file("s3://bucket/model.pkl", HeaderOnlyScanner())
+    assert not complete and result is not None
+    assert [issue.details["pattern"] for issue in result.issues if issue.severity == IssueSeverity.CRITICAL] == [
+        "os\nsystem",
+        "exec",
+        "file",
+        "execfile",
+    ]
+    assert "streaming_header_only_fallback" in result.metadata["scan_outcome_reasons"]
