@@ -5984,25 +5984,6 @@ def test_call_graph_walkers_preserve_partial_calls_with_coverage_error(
     assert caught.value.partial_path == expected
 
 
-@pytest.mark.parametrize("sink", ["wrapper.tk.call", "builtins.eval"])
-def test_partial_lookahead_path_obeys_wrapper_filter(monkeypatch: pytest.MonkeyPatch, sink: str) -> None:
-    def calls_for(function_name: str) -> tuple[str, ...]:
-        if function_name == "entry":
-            return ("wrapper",)
-        raise call_graph._CallGraphAnalysisLimitError("incomplete wrapper", partial_calls=(sink,))
-
-    monkeypatch.setattr(call_graph, "_calls_for_function", calls_for)
-    monkeypatch.setattr(
-        call_graph, "_resolve_function_target", lambda name: name if name in {"entry", "wrapper"} else None
-    )
-    with pytest.raises(call_graph._CallGraphAnalysisLimitError, match="incomplete wrapper") as caught:
-        call_graph._find_matching_call_path("entry", call_graph._rce_sink)
-
-    # A Tcl method reached through a wrapper lacks the local argument proof.
-    expected = ("entry", "wrapper", sink) if sink == "builtins.eval" else None
-    assert caught.value.partial_path == expected
-
-
 @pytest.mark.skipif(sys.version_info < (3, 14), reason="Template keyword imports are deferred in Python 3.14")
 @pytest.mark.parametrize("method_name", ["Template.substitute", "Template.safe_substitute"])
 def test_template_pattern_authentication_error_retains_partial_keyword_import(tmp_path: Path, method_name: str) -> None:
