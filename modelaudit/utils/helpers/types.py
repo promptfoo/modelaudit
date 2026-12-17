@@ -10,5 +10,5 @@ FileFormat: TypeAlias = str
 FileExtension: TypeAlias = str
 MagicBytes: TypeAlias = bytes
 
-ProgressValue: TypeAlias = float  # 0.0 to 1.0
+ProgressValue: TypeAlias = float  # Scan progress is reported as a percentage.
 ProgressCallback: TypeAlias = Callable[[str, ProgressValue], None]

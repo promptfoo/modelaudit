@@ -274,7 +274,7 @@ def pytest_runtest_setup(item):
             "test_pickle_context_filtering.py",  # Pickle context filtering regression tests
             "test_xdist_status.py",  # xdist worker progress reporting tests
             "test_hooks_egress.py",  # progress must remain local
-            "test_progress.py",  # local console reporters and scanner callbacks
+            "test_progress.py",  # file, directory and streaming callbacks
             "test_release_workflow.py",  # release workflow regression tests
             "test_release_notes.py",  # per-package release note assembly and review
             "test_release_publication.py",  # release PR publication reports
