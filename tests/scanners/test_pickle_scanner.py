@@ -869,6 +869,26 @@ def test_expensive_raw_prefilters_preserve_structured_secret_assignments(tmp_pat
     assert not result.metadata.get("pickle_secrets_raw_detector_skipped")
 
 
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (b"001.002.003.255", True),
+        (b"001.002.003.256", False),
+        (b"1000.0.0.1", False),
+        (b".1.2.3.4", False),
+        (b"1.2.3.4.5", False),
+        (b"1." * 2048 + b"1;192.0.2.1", True),
+        (b"a" * 64 + b".example/", False),
+        (b"abc.-example/", False),
+        (b"host.x9/", True),
+        ((b"a" * 63 + b".") * 3 + b"b" * 61 + b"/", True),
+        ((b"a" * 63 + b".") * 3 + b"b" * 62 + b"/", False),
+    ],
+)
+def test_pickle_network_gate_requires_whole_hosts_and_addresses(data: bytes, expected: bool) -> None:
+    assert pickle_scanner._has_domain_or_ip_shape(data) is expected
+
+
 def test_expensive_raw_prefilters_preserve_bare_ipv4_network_findings(tmp_path: Path) -> None:
     path = tmp_path / "bare-ipv4.pkl"
     path.write_bytes(pickle.dumps({"callback": "192.168.1.100"}, protocol=4))

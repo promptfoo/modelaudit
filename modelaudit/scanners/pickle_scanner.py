@@ -64,7 +64,8 @@ _PYTORCH_CONTAINER_EXTENSIONS = frozenset({".bin", ".pt", ".pth", ".ckpt", ".pkl
 _BASE64_TOKEN_RE = re.compile(rb"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{10,}={0,2}(?![A-Za-z0-9+/=])")
 _HEX_TOKEN_RE = re.compile(rb"(?<![A-Fa-f0-9])[A-Fa-f0-9]{20,}(?![A-Fa-f0-9])")
 _ENCODED_TEXT_PREFIX_RE = re.compile(rb"(?i)\b(encoded|base64|hex)\s{0,32}[:=]\s{0,128}$")
-_IPV4_DOT_DIGIT_RE = re.compile(rb"\d\.\d")
+_HOST_BYTES = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-"
+_IPV4_CANDIDATE = re.compile(rb"[0-9][0-9]{0,2}(?:\.[0-9]{1,3}){3}(?![0-9.])")
 _LOCATION_POSITION_RE = re.compile(r"\(pos (?P<position>\d+)\)\s*$")
 _MAX_RAW_ENCODED_TOKENS = 4096
 _MAX_RAW_ENCODED_BYTES = 1024 * 1024
@@ -1885,83 +1886,32 @@ def _has_alnum_secret_shape(
 def _has_domain_or_ip_shape(data: bytes) -> bool:
     if b"://" in data:
         return True
-    if b"/" in data and _has_domain_with_path_shape(data):
-        return True
-    return _IPV4_DOT_DIGIT_RE.search(data) is not None and _has_ipv4_shape(data)
 
+    if b"." not in data:
+        return False
 
-def _has_domain_with_path_shape(data: bytes) -> bool:
     start = 0
-    while True:
-        slash_index = data.find(b"/", start)
-        if slash_index < 0:
-            return False
-        host_start = slash_index
-        while host_start > 0 and _is_domain_host_byte(data[host_start - 1]):
-            host_start -= 1
-        if _is_plausible_domain_host(data[host_start:slash_index]):
+    while (slash := data.find(b"/", start)) != -1:
+        # Include one extra byte to reject overlong hosts, never match a suffix.
+        tail = data[max(start, slash - 254) : slash]
+        start = slash + 1
+        host = tail[len(tail.rstrip(_HOST_BYTES)) :]
+        if not 3 <= len(host) <= 253 or b"." not in host:
+            continue
+        labels = host.split(b".")
+        if any(not label or len(label) > 63 or label.startswith(b"-") or label.endswith(b"-") for label in labels):
+            continue
+        if len(labels[-1]) >= 2 and re.search(rb"[a-zA-Z]", labels[-1]):
             return True
-        start = slash_index + 1
 
-
-def _has_ipv4_shape(data: bytes) -> bool:
-    start = 0
-    while True:
-        dot_index = data.find(b".", start)
-        if dot_index < 0:
-            return False
-        candidate_start = dot_index
-        while candidate_start > 0 and _is_ipv4_candidate_byte(data[candidate_start - 1]):
-            candidate_start -= 1
-        candidate_end = dot_index + 1
-        while candidate_end < len(data) and _is_ipv4_candidate_byte(data[candidate_end]):
-            candidate_end += 1
-        if _is_plausible_ipv4(data[candidate_start:candidate_end]):
+    # Match whole dotted runs only, including leading zeros. Avoid expanding
+    # every dot in a malformed run back to the same unbounded candidate.
+    for match in _IPV4_CANDIDATE.finditer(data):
+        if match.start() and data[match.start() - 1] in b"0123456789.":
+            continue
+        if all(int(part) <= 255 for part in match.group().split(b".")):
             return True
-        start = dot_index + 1
-
-
-def _is_domain_host_byte(byte: int) -> bool:
-    return byte == 45 or byte == 46 or (48 <= byte <= 57) or (65 <= byte <= 90) or (97 <= byte <= 122)
-
-
-def _is_domain_label_byte(byte: int) -> bool:
-    return byte == 45 or (48 <= byte <= 57) or (65 <= byte <= 90) or (97 <= byte <= 122)
-
-
-def _is_ascii_alpha_byte(byte: int) -> bool:
-    return (65 <= byte <= 90) or (97 <= byte <= 122)
-
-
-def _is_plausible_domain_host(host: bytes) -> bool:
-    if not 3 <= len(host) <= 253 or b"." not in host:
-        return False
-    labels = host.split(b".")
-    if len(labels) < 2:
-        return False
-    for label in labels:
-        if not label or len(label) > 63 or label.startswith(b"-") or label.endswith(b"-"):
-            return False
-        if not all(_is_domain_label_byte(byte) for byte in label):
-            return False
-    tld = labels[-1]
-    return len(tld) >= 2 and any(_is_ascii_alpha_byte(byte) for byte in tld)
-
-
-def _is_ipv4_candidate_byte(byte: int) -> bool:
-    return byte == 46 or (48 <= byte <= 57)
-
-
-def _is_plausible_ipv4(candidate: bytes) -> bool:
-    parts = candidate.split(b".")
-    if len(parts) != 4:
-        return False
-    for part in parts:
-        if not 1 <= len(part) <= 3 or not part.isdigit():
-            return False
-        if int(part) > 255:
-            return False
-    return True
+    return False
 
 
 def _looks_like_portable_executable(data: bytes) -> bool:
