@@ -2439,6 +2439,12 @@ def test_cache_manager_forwards_stat_to_existing_cache_api(
         return override_expected, override_identity
 
     monkeypatch.setattr(cache_manager, "get_cached_result_with_identity", legacy_manager_lookup)
+    # An adapter may implement get_cached_result by calling get_cached_result_with_stat.
+    monkeypatch.setattr(
+        cache_manager,
+        "get_cached_result",
+        lambda *_args, **_kwargs: pytest.fail("stat fallback re-entered the adapter"),
+    )
     monkeypatch.setattr(
         "modelaudit.cache.cache_manager.cached_scan_result_dependencies_available",
         lambda _result: False,

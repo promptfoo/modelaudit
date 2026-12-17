@@ -96,9 +96,9 @@ class CacheManager:
             )
             return self._check_dependencies(file_path, cached_result)
 
-        # Legacy overrides accept no stat hint. Use the normal lookup and release its monitor.
-        return self.get_cached_result(
-            file_path, version_context=version_context, include_private_metadata=include_private_metadata
+        # Call the base lookup directly. Subclass lookups may delegate here.
+        return CacheManager.get_cached_result(
+            self, file_path, version_context=version_context, include_private_metadata=include_private_metadata
         )
 
     def get_cached_result_with_identity(
