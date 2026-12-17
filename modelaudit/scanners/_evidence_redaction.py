@@ -2365,19 +2365,22 @@ class _PythonEdits:
             self.replacements.append((*span, repr(redacted)))
 
     def replace_literals(self, node: ast.AST) -> None:
-        if isinstance(node, ast.Constant) and not isinstance(node.value, (bool, type(None))):
-            source = ast.get_source_segment(self.text, node)
-            replacement = _redacted_python_string_source(source) if source is not None else None
-            if replacement is None:
-                replacement = repr(
-                    REDACTED_EVIDENCE_VALUE.encode() if isinstance(node.value, bytes) else REDACTED_EVIDENCE_VALUE
-                )
-            self.replace_node(node, replacement)
-        elif isinstance(node, ast.expr) and _static_string_literal_value(node) is not None:
-            self.replace_node(node, repr(REDACTED_EVIDENCE_VALUE))
-        elif not isinstance(node, ast.JoinedStr):
-            for child in ast.iter_child_nodes(node):
-                self.replace_literals(child)
+        # Walk left-to-right without spending a Python stack frame per attribute or operator.
+        pending = [node]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, ast.Constant) and not isinstance(node.value, (bool, type(None))):
+                source = ast.get_source_segment(self.text, node)
+                replacement = _redacted_python_string_source(source) if source is not None else None
+                if replacement is None:
+                    replacement = repr(
+                        REDACTED_EVIDENCE_VALUE.encode() if isinstance(node.value, bytes) else REDACTED_EVIDENCE_VALUE
+                    )
+                self.replace_node(node, replacement)
+            elif isinstance(node, ast.expr) and _static_string_literal_value(node) is not None:
+                self.replace_node(node, repr(REDACTED_EVIDENCE_VALUE))
+            elif not isinstance(node, ast.JoinedStr):
+                pending.extend(reversed(list(ast.iter_child_nodes(node))))
 
     def replace_value(self, node: ast.expr) -> None:
         if _static_string_literal_value(node) is not None or _ast_contains_dangerous_call(node):
