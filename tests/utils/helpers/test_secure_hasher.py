@@ -1,5 +1,6 @@
 """Content digests for model inventories and cached scan results."""
 
+import hashlib
 import os
 from pathlib import Path
 from unittest.mock import patch
@@ -186,3 +187,19 @@ def test_rejects_growth_during_hash(tmp_path: Path, threshold: int) -> None:
         pytest.raises(ValueError, match="changed during hashing"),
     ):
         SecureFileHasher(threshold).hash_file(str(path))
+
+
+@pytest.mark.parametrize("threshold", [1, 10], ids=["fingerprint", "full"])
+def test_reject_content_beyond_reported_end(tmp_path: Path, threshold: int) -> None:
+    path = tmp_path / "weights.bin"
+    path.write_bytes(b"abc")
+    stale = path.stat()
+    prefix = "secure:" + hashlib.blake2b(b"abc", digest_size=32).hexdigest()
+    path.write_bytes(b"abcdefg")
+    hasher = SecureFileHasher(threshold)
+
+    with patch.object(os, "stat", return_value=stale), patch.object(os, "fstat", return_value=stale):
+        verified_prefix = hasher.verify_hash(str(path), prefix)
+        with pytest.raises(ValueError, match="changed during hashing"):
+            hasher.hash_file(str(path))
+    assert not verified_prefix

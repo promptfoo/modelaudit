@@ -22,7 +22,7 @@ class SecureFileHasher:
 
     def __init__(self, full_hash_threshold: int = 2 * 1024**3):
         self.full_hash_threshold = full_hash_threshold
-        self.chunk_size = 8 * _MIB
+        self.chunk_size = 256 * 1024
 
     def hash_file(self, file_path: str) -> str:
         return self.hash_file_with_stat(file_path, None)
@@ -58,17 +58,22 @@ class SecureFileHasher:
                     raise ValueError(f"File changed before hashing: {file_path}")
 
                 ranges = _fingerprint_ranges(size) if sampled else [(0, size)]
+                # Reuse the same buffer across overlapping samples and long sequential reads.
+                buffer = memoryview(bytearray(min(size, self.chunk_size)))
                 for offset, length in ranges:
                     if sampled:
                         source.seek(offset)
                     remaining = min(length, size - offset)
                     while remaining:
-                        chunk = source.read(min(remaining, self.chunk_size))
-                        if not chunk:
+                        consumed = source.readinto(buffer[:remaining])
+                        if not consumed:
                             raise ValueError(f"File truncated during hashing: {file_path}")
-                        digest.update(chunk)
-                        remaining -= len(chunk)
+                        digest.update(buffer[:consumed])
+                        remaining -= consumed
 
+                # The last sample and full reads both end at the advertised size.
+                if source.read(1):
+                    raise ValueError(f"File changed during hashing: {file_path}")
                 if not _file_stat_matches(opened, os.fstat(source.fileno())) or not _file_stat_matches(
                     expected, os.stat(file_path)
                 ):
