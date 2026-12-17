@@ -1404,34 +1404,36 @@ def _redact_parameterized_authorization_values(
     return "".join(redacted_chunks)
 
 
+def _redact_authorization_text(text: str, *, fstring: bool = False) -> str:
+    for prefix in (PARAMETERIZED_AUTHORIZATION_PREFIX_RE, SENSITIVE_PARAMETERIZED_AUTH_SCHEME_PREFIX_RE):
+        text = _redact_parameterized_authorization_values(
+            text, fstring=fstring, prefix_re=prefix, require_continuation_indent=False
+        )
+    return text if fstring else AUTHORIZATION_VALUE_RE.sub(rf"\1{REDACTED_EVIDENCE_VALUE}", text)
+
+
 def _redact_authorization_literal(literal: str | bytes) -> str | bytes:
     if isinstance(literal, bytes):
-        decoded = literal.decode("latin-1")
-        redacted = _redact_parameterized_authorization_values(decoded, require_continuation_indent=False)
-        redacted = _redact_parameterized_authorization_values(
-            redacted,
-            prefix_re=SENSITIVE_PARAMETERIZED_AUTH_SCHEME_PREFIX_RE,
-            require_continuation_indent=False,
-        )
-        redacted = AUTHORIZATION_VALUE_RE.sub(rf"\1{REDACTED_EVIDENCE_VALUE}", redacted)
-        return redacted.encode("latin-1")
-
-    redacted = _redact_parameterized_authorization_values(literal, require_continuation_indent=False)
-    redacted = _redact_parameterized_authorization_values(
-        redacted,
-        prefix_re=SENSITIVE_PARAMETERIZED_AUTH_SCHEME_PREFIX_RE,
-        require_continuation_indent=False,
-    )
-    return AUTHORIZATION_VALUE_RE.sub(rf"\1{REDACTED_EVIDENCE_VALUE}", redacted)
+        return _redact_authorization_text(literal.decode("latin-1")).encode("latin-1")
+    return _redact_authorization_text(literal)
 
 
-def _append_concatenated_fstring_authorization_replacements(
-    text: str,
-    offsets: list[int],
-    tokens: list[tokenize.TokenInfo],
-    node: ast.BinOp,
-    replacements: list[tuple[int, int, str]],
-) -> bool:
+def _redacted_authorization_fstring(text: str, node: ast.JoinedStr, prefix: str = "") -> str | None:
+    source = ast.get_source_segment(text, node)
+    if source is None:
+        return None
+    match = PYTHON_STRING_QUOTE_RE.match(source)
+    if match is None or "f" not in match.group("prefix").lower():
+        return None
+    quote = match.group("quote")
+    if not source.endswith(quote):
+        return None
+    candidate = prefix + source[match.end() : -len(quote)]
+    redacted = _redact_authorization_text(candidate, fstring=True)
+    return f"{source[: match.end()]}{redacted}{quote}" if redacted != candidate else None
+
+
+def _redact_concatenated_fstring(edits: _PythonEdits, tokens: list[tokenize.TokenInfo], node: ast.BinOp) -> bool:
     prefix = ""
     leaves = _string_expression_leaves(node)
     for index, leaf in enumerate(leaves):
@@ -1447,42 +1449,18 @@ def _append_concatenated_fstring_authorization_replacements(
             prefix += static_value
             continue
 
-        source = ast.get_source_segment(text, leaf)
-        if source is None:
+        redacted_source = _redacted_authorization_fstring(edits.text, leaf, prefix)
+        if redacted_source is None:
             return False
-        string_match = PYTHON_STRING_QUOTE_RE.match(source)
-        if string_match is None or "f" not in string_match.group("prefix").lower():
-            return False
-        quote = string_match.group("quote")
-        if not source.endswith(quote):
-            return False
-        body = source[string_match.end() : -len(quote)]
-        candidate = f"{prefix}{body}"
-        redacted = _redact_parameterized_authorization_values(
-            candidate,
-            fstring=True,
-            require_continuation_indent=False,
-        )
-        redacted = _redact_parameterized_authorization_values(
-            redacted,
-            fstring=True,
-            prefix_re=SENSITIVE_PARAMETERIZED_AUTH_SCHEME_PREFIX_RE,
-            require_continuation_indent=False,
-        )
-        if redacted == candidate:
-            return False
-
         for prior_leaf in leaves[:index]:
-            _append_static_string_token_replacements(text, offsets, tokens, prior_leaf, replacements, "")
-        redacted_source = f"{source[: string_match.end()]}{redacted}{quote}"
-        _append_ast_node_replacement(text, offsets, leaf, replacements, redacted_source)
+            edits.replace_string(tokens, prior_leaf, "")
+        edits.replace_node(leaf, redacted_source)
         return True
     return False
 
 
 def _redact_authorization_in_python_strings(text: str) -> str:
-    offsets = _line_offsets(text)
-    replacements: list[tuple[int, int, str]] = []
+    edits = _PythonEdits(text)
     try:
         tree = ast.parse(text)
     except (MemoryError, RecursionError, SyntaxError, ValueError):
@@ -1497,57 +1475,35 @@ def _redact_authorization_in_python_strings(text: str) -> str:
     for node in ast.walk(tree):
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
             parent = parents.get(node)
-            if isinstance(parent, ast.BinOp) and _authorization_string_expression_value(parent) is not None:
+            if isinstance(parent, ast.BinOp) and _static_string_literal_value(parent, allow_dynamic=True) is not None:
                 continue
-            if _append_concatenated_fstring_authorization_replacements(text, offsets, tokens, node, replacements):
+            if _redact_concatenated_fstring(edits, tokens, node):
                 continue
             literal = _static_string_literal_value(node)
             if literal is None:
                 continue
             redacted = _redact_authorization_literal(literal)
             if redacted != literal:
-                _append_static_string_token_replacements(text, offsets, tokens, node, replacements, redacted)
+                edits.replace_string(tokens, node, redacted)
             continue
         if isinstance(node, ast.JoinedStr):
             if isinstance(parents.get(node), (ast.FormattedValue, ast.JoinedStr)):
                 continue
-            source = ast.get_source_segment(text, node)
-            if source is None:
-                continue
-            string_match = PYTHON_STRING_QUOTE_RE.match(source)
-            if string_match is None or "f" not in string_match.group("prefix").lower():
-                continue
-            quote = string_match.group("quote")
-            if not source.endswith(quote):
-                continue
-            body = source[string_match.end() : -len(quote)]
-            redacted_body = _redact_parameterized_authorization_values(
-                body,
-                fstring=True,
-                require_continuation_indent=False,
-            )
-            redacted_body = _redact_parameterized_authorization_values(
-                redacted_body,
-                fstring=True,
-                prefix_re=SENSITIVE_PARAMETERIZED_AUTH_SCHEME_PREFIX_RE,
-                require_continuation_indent=False,
-            )
-            if redacted_body != body:
-                redacted_source = f"{source[: string_match.end()]}{redacted_body}{quote}"
-                _append_ast_node_replacement(text, offsets, node, replacements, redacted_source)
+            if redacted_source := _redacted_authorization_fstring(text, node):
+                edits.replace_node(node, redacted_source)
             continue
         if not isinstance(node, ast.Constant) or not isinstance(node.value, (str, bytes)):
             continue
         parent = parents.get(node)
         if isinstance(parent, ast.JoinedStr) or (
-            isinstance(parent, ast.BinOp) and _authorization_string_expression_value(parent) is not None
+            isinstance(parent, ast.BinOp) and _static_string_literal_value(parent, allow_dynamic=True) is not None
         ):
             continue
         literal = node.value
         redacted = _redact_authorization_literal(literal)
         if redacted == literal:
             continue
-        _append_static_string_token_replacements(text, offsets, tokens, node, replacements, redacted)
+        edits.replace_string(tokens, node, redacted)
 
     for token in tokens:
         if token.type != tokenize.COMMENT:
@@ -1555,15 +1511,9 @@ def _redact_authorization_in_python_strings(text: str) -> str:
         redacted = _redact_authorization_literal(token.string)
         if redacted == token.string:
             continue
-        replacements.append(
-            (
-                _position_offset(offsets, token.start, len(text)),
-                _position_offset(offsets, token.end, len(text)),
-                str(redacted),
-            )
-        )
+        edits.replace_tokens([token], str(redacted))
 
-    for start, end, replacement in sorted(replacements, reverse=True):
+    for start, end, replacement in sorted(edits.replacements, reverse=True):
         text = f"{text[:start]}{replacement}{text[end:]}"
     return text
 
@@ -1925,13 +1875,7 @@ def _assignment_value_end(
                 return _position_offset(offsets, token.start, text_length), significant
             if token.string == ":" and is_lambda_default:
                 return _position_offset(offsets, token.start, text_length), significant
-        if token.type not in {
-            tokenize.NL,
-            tokenize.NEWLINE,
-            tokenize.INDENT,
-            tokenize.DEDENT,
-            tokenize.COMMENT,
-        }:
+        if token.type not in _IGNORED_TOKENS:
             significant.append(token)
     return text_length, significant
 
@@ -2196,20 +2140,11 @@ def _delimited_item_ranges(
     return []
 
 
+_IGNORED_TOKENS: Final = frozenset({tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.COMMENT})
+
+
 def _significant_tokens(tokens: list[tokenize.TokenInfo]) -> list[tokenize.TokenInfo]:
-    return [
-        token
-        for token in tokens
-        if token.type
-        not in {
-            tokenize.ENDMARKER,
-            tokenize.NL,
-            tokenize.NEWLINE,
-            tokenize.INDENT,
-            tokenize.DEDENT,
-            tokenize.COMMENT,
-        }
-    ]
+    return [token for token in tokens if token.type not in _IGNORED_TOKENS and token.type != tokenize.ENDMARKER]
 
 
 def _argument_keyword_and_value(
@@ -2247,61 +2182,48 @@ def _is_sensitive_literal_key(key: object) -> bool:
     return isinstance(key, str) and SENSITIVE_CONTAINER_KEY_RE.fullmatch(key) is not None
 
 
-def _literal_sensitive_detail_key(tokens: list[tokenize.TokenInfo]) -> bool:
-    significant = _significant_tokens(tokens)
-    if not significant:
-        return False
+def _literal_from_tokens(tokens: list[tokenize.TokenInfo]) -> str | bytes | None:
+    source = "".join(token.string for token in _significant_tokens(tokens))
+    if not source:
+        return None
     try:
-        expression = ast.parse("".join(token.string for token in significant), mode="eval").body
+        expression = ast.parse(source, mode="eval").body
     except (RecursionError, SyntaxError, ValueError):
-        return False
-    key = _static_text_literal_value(expression)
-    return key is not None and _is_sensitive_detail_key(key)
+        return None
+    return _static_string_literal_value(expression)
 
 
-def _static_string_literal_value(expression: ast.expr, depth: int = 0) -> str | bytes | None:
+def _literal_sensitive_detail_key(tokens: list[tokenize.TokenInfo]) -> bool:
+    key = _literal_from_tokens(tokens)
+    if isinstance(key, bytes):
+        try:
+            key = key.decode()
+        except UnicodeDecodeError:
+            return False
+    return isinstance(key, str) and _is_sensitive_detail_key(key)
+
+
+def _static_string_literal_value(
+    expression: ast.expr, depth: int = 0, *, allow_dynamic: bool = False
+) -> str | bytes | None:
+    """Fold only literal concatenation. Authorization grouping can use placeholders for f-string fields."""
     if depth >= 64:
         return None
     if isinstance(expression, ast.Constant) and isinstance(expression.value, (str, bytes)):
         return expression.value
     if isinstance(expression, ast.BinOp) and isinstance(expression.op, ast.Add):
-        left = _static_string_literal_value(expression.left, depth + 1)
-        right = _static_string_literal_value(expression.right, depth + 1)
+        left = _static_string_literal_value(expression.left, depth + 1, allow_dynamic=allow_dynamic)
+        right = _static_string_literal_value(expression.right, depth + 1, allow_dynamic=allow_dynamic)
         if isinstance(left, str) and isinstance(right, str):
             return left + right
         if isinstance(left, bytes) and isinstance(right, bytes):
             return left + right
-        return None
-    if isinstance(expression, ast.JoinedStr):
-        parts: list[str] = []
-        for value in expression.values:
-            if not isinstance(value, ast.Constant) or not isinstance(value.value, str):
-                return None
-            parts.append(value.value)
-        return "".join(parts)
-    return None
-
-
-def _authorization_string_expression_value(expression: ast.expr, depth: int = 0) -> str | bytes | None:
-    if depth >= 64:
-        return None
-    static_value = _static_string_literal_value(expression, depth)
-    if static_value is not None:
-        return static_value
-    if isinstance(expression, ast.BinOp) and isinstance(expression.op, ast.Add):
-        left = _authorization_string_expression_value(expression.left, depth + 1)
-        right = _authorization_string_expression_value(expression.right, depth + 1)
-        if isinstance(left, str) and isinstance(right, str):
-            return left + right
-        if isinstance(left, bytes) and isinstance(right, bytes):
-            return left + right
-        return None
     if isinstance(expression, ast.JoinedStr):
         parts: list[str] = []
         for value in expression.values:
             if isinstance(value, ast.Constant) and isinstance(value.value, str):
                 parts.append(value.value)
-            elif isinstance(value, ast.FormattedValue):
+            elif allow_dynamic and isinstance(value, ast.FormattedValue):
                 parts.append("{dynamic}")
             else:
                 return None
@@ -2338,14 +2260,7 @@ def _subscript_base_supports_identifier_key(expression: ast.expr) -> bool:
 
 
 def _literal_sensitive_key(tokens: list[tokenize.TokenInfo]) -> bool:
-    significant = _significant_tokens(tokens)
-    if not significant:
-        return False
-    try:
-        expression = ast.parse("".join(token.string for token in significant), mode="eval").body
-    except (RecursionError, SyntaxError, ValueError):
-        return False
-    return _is_sensitive_literal_key(_static_string_literal_value(expression))
+    return _is_sensitive_literal_key(_literal_from_tokens(tokens))
 
 
 def _target_contains_sensitive_literal_key(target: str) -> bool:
@@ -2380,14 +2295,7 @@ def _target_supports_regex_redaction(target: str) -> bool:
 
 
 def _literal_sensitive_option(tokens: list[tokenize.TokenInfo]) -> bool:
-    significant = _significant_tokens(tokens)
-    if not significant:
-        return False
-    try:
-        expression = ast.parse("".join(token.string for token in significant), mode="eval").body
-    except (RecursionError, SyntaxError, ValueError):
-        return False
-    option = _static_string_literal_value(expression)
+    option = _literal_from_tokens(tokens)
     return isinstance(option, str) and SENSITIVE_OPTION_KEY_RE.fullmatch(option.lstrip("-")) is not None
 
 
@@ -2399,83 +2307,124 @@ def _ast_position_offset(text: str, offsets: list[int], lineno: int, byte_column
     return line_start + character_column
 
 
-def _append_ast_node_replacement(
-    text: str,
-    offsets: list[int],
-    node: ast.AST,
-    replacements: list[tuple[int, int, str]],
-    replacement: str = REDACTED_EVIDENCE_VALUE,
-) -> None:
-    lineno = getattr(node, "lineno", None)
-    col_offset = getattr(node, "col_offset", None)
-    end_lineno = getattr(node, "end_lineno", None)
-    end_col_offset = getattr(node, "end_col_offset", None)
-    if lineno is None or col_offset is None or end_lineno is None or end_col_offset is None:
-        return
-    replacements.append(
-        (
-            _ast_position_offset(text, offsets, lineno, col_offset),
-            _ast_position_offset(text, offsets, end_lineno, end_col_offset),
-            replacement,
+class _PythonEdits:
+    """Collect source edits against the original text, keeping AST byte and token character offsets distinct."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.offsets = _line_offsets(text)
+        self.replacements: list[tuple[int, int, str]] = []
+        self.literal_replacements: list[tuple[int, int, str]] = []
+
+    def position(self, position: tuple[int, int]) -> int:
+        return _position_offset(self.offsets, position, len(self.text))
+
+    def node_span(self, node: ast.AST) -> tuple[int, int] | None:
+        lineno = getattr(node, "lineno", None)
+        col_offset = getattr(node, "col_offset", None)
+        end_lineno = getattr(node, "end_lineno", None)
+        end_col_offset = getattr(node, "end_col_offset", None)
+        if lineno is None or col_offset is None or end_lineno is None or end_col_offset is None:
+            return None
+        return (
+            _ast_position_offset(self.text, self.offsets, lineno, col_offset),
+            _ast_position_offset(self.text, self.offsets, end_lineno, end_col_offset),
         )
-    )
 
+    def replace_node(self, node: ast.AST, replacement: str = REDACTED_EVIDENCE_VALUE) -> None:
+        if span := self.node_span(node):
+            self.replacements.append((*span, replacement))
 
-def _append_static_string_token_replacements(
-    text: str,
-    offsets: list[int],
-    tokens: list[tokenize.TokenInfo],
-    node: ast.AST,
-    replacements: list[tuple[int, int, str]],
-    redacted: str | bytes,
-) -> None:
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        leaves = _string_expression_leaves(node)
+    def replace_string(self, tokens: list[tokenize.TokenInfo], node: ast.AST, redacted: str | bytes) -> None:
+        # Keep implicit concatenation, comments and whitespace. Only the first literal gets the new value.
         empty_literal = b"" if isinstance(redacted, bytes) else ""
-        for index, leaf in enumerate(leaves):
-            replacement_value = redacted if index == 0 else empty_literal
-            if isinstance(leaf, ast.JoinedStr):
-                _append_ast_node_replacement(text, offsets, leaf, replacements, repr(replacement_value))
-            else:
-                _append_static_string_token_replacements(
-                    text,
-                    offsets,
-                    tokens,
-                    leaf,
-                    replacements,
-                    replacement_value,
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            for leaf in _string_expression_leaves(node):
+                if isinstance(leaf, ast.JoinedStr):
+                    self.replace_node(leaf, repr(redacted))
+                else:
+                    self.replace_string(tokens, leaf, redacted)
+                redacted = empty_literal
+            return
+
+        span = self.node_span(node)
+        if span is None:
+            return
+        start, end = span
+        found = False
+        for token in tokens:
+            if (
+                token.type == tokenize.STRING
+                and self.position(token.start) >= start
+                and self.position(token.end) <= end
+            ):
+                self.replace_tokens([token], repr(redacted))
+                redacted = empty_literal
+                found = True
+        if not found:
+            self.replacements.append((*span, repr(redacted)))
+
+    def replace_literals(self, node: ast.AST) -> None:
+        if isinstance(node, ast.Constant) and not isinstance(node.value, (bool, type(None))):
+            source = ast.get_source_segment(self.text, node)
+            replacement = _redacted_python_string_source(source) if source is not None else None
+            if replacement is None:
+                replacement = repr(
+                    REDACTED_EVIDENCE_VALUE.encode() if isinstance(node.value, bytes) else REDACTED_EVIDENCE_VALUE
                 )
-        return
+            self.replace_node(node, replacement)
+        elif isinstance(node, ast.expr) and _static_string_literal_value(node) is not None:
+            self.replace_node(node, repr(REDACTED_EVIDENCE_VALUE))
+        elif not isinstance(node, ast.JoinedStr):
+            for child in ast.iter_child_nodes(node):
+                self.replace_literals(child)
 
-    lineno = getattr(node, "lineno", None)
-    col_offset = getattr(node, "col_offset", None)
-    end_lineno = getattr(node, "end_lineno", None)
-    end_col_offset = getattr(node, "end_col_offset", None)
-    if lineno is None or col_offset is None or end_lineno is None or end_col_offset is None:
-        return
+    def replace_value(self, node: ast.expr) -> None:
+        if _static_string_literal_value(node) is not None or _ast_contains_dangerous_call(node):
+            self.replace_literals(node)
+        else:
+            self.replace_node(node)
 
-    node_start = _ast_position_offset(text, offsets, lineno, col_offset)
-    node_end = _ast_position_offset(text, offsets, end_lineno, end_col_offset)
-    string_tokens = [
-        token
-        for token in tokens
-        if token.type == tokenize.STRING
-        and _position_offset(offsets, token.start, len(text)) >= node_start
-        and _position_offset(offsets, token.end, len(text)) <= node_end
-    ]
-    if not string_tokens:
-        _append_ast_node_replacement(text, offsets, node, replacements, repr(redacted))
-        return
+    def replace_tokens(self, tokens: list[tokenize.TokenInfo], replacement: str = REDACTED_EVIDENCE_VALUE) -> None:
+        if tokens:
+            self.replacements.append((self.position(tokens[0].start), self.position(tokens[-1].end), replacement))
 
-    empty_literal = "b''" if isinstance(redacted, bytes) else "''"
-    for index, token in enumerate(string_tokens):
-        replacements.append(
-            (
-                _position_offset(offsets, token.start, len(text)),
-                _position_offset(offsets, token.end, len(text)),
-                repr(redacted) if index == 0 else empty_literal,
-            )
-        )
+    def replace_argument(self, tokens: list[tokenize.TokenInfo]) -> None:
+        if _tokens_contain_dangerous_call(tokens):
+            self.replace_token_literals(tokens)
+        else:
+            self.replace_tokens(tokens)
+
+    def replace_token_literals(self, tokens: list[tokenize.TokenInfo]) -> None:
+        for token in tokens:
+            if token.type == tokenize.STRING:
+                replacement = _redacted_python_string_source(token.string) or repr(REDACTED_EVIDENCE_VALUE)
+            elif token.type == tokenize.NUMBER:
+                replacement = repr(REDACTED_EVIDENCE_VALUE)
+            else:
+                continue
+            self.literal_replacements.append((self.position(token.start), self.position(token.end), replacement))
+
+    def render(self) -> str:
+        # Prefer outer spans. If two have the same extent, whole-value edits take precedence over quoted literals.
+        merged: list[tuple[int, int, str]] = []
+        for start, end, value in sorted(
+            self.replacements + self.literal_replacements, key=lambda item: (item[0], -item[1])
+        ):
+            if merged and start < merged[-1][1]:
+                previous_start, previous_end, previous_value = merged[-1]
+                if end > previous_end:
+                    merged[-1] = (previous_start, end, previous_value)
+            else:
+                merged.append((start, end, value))
+
+        parts: list[str] = []
+        cursor = 0
+        for start, end, value in merged:
+            parts.extend((self.text[cursor:start], value))
+            cursor = end
+        parts.append(self.text[cursor:])
+        return "".join(parts)
 
 
 def _string_expression_leaves(expression: ast.expr) -> list[ast.expr]:
@@ -2484,32 +2433,6 @@ def _string_expression_leaves(expression: ast.expr) -> list[ast.expr]:
     if isinstance(expression, (ast.Constant, ast.JoinedStr)):
         return [expression]
     return []
-
-
-def _append_ast_literal_replacements(
-    text: str,
-    offsets: list[int],
-    node: ast.AST,
-    replacements: list[tuple[int, int, str]],
-) -> None:
-    if isinstance(node, ast.Constant) and not isinstance(node.value, (bool, type(None))):
-        source = ast.get_source_segment(text, node)
-        replacement = _redacted_python_string_source(source) if source is not None else None
-        if replacement is None:
-            replacement = (
-                repr(REDACTED_EVIDENCE_VALUE.encode())
-                if isinstance(node.value, bytes)
-                else repr(REDACTED_EVIDENCE_VALUE)
-            )
-        _append_ast_node_replacement(text, offsets, node, replacements, replacement)
-        return
-    if isinstance(node, ast.expr) and _static_string_literal_value(node) is not None:
-        _append_ast_node_replacement(text, offsets, node, replacements, repr(REDACTED_EVIDENCE_VALUE))
-        return
-    if isinstance(node, ast.JoinedStr):
-        return
-    for child in ast.iter_child_nodes(node):
-        _append_ast_literal_replacements(text, offsets, child, replacements)
 
 
 def _redacted_python_string_source(source: str) -> str | None:
@@ -2546,21 +2469,6 @@ def _string_annotation_looks_sensitive(node: ast.AST) -> bool:
     return any(character.isdigit() for character in value) or (
         len(value) >= 12 and any(character.isalpha() for character in value) and value.upper() == value
     )
-
-
-def _append_sensitive_ast_value_replacement(
-    text: str,
-    offsets: list[int],
-    node: ast.AST,
-    replacements: list[tuple[int, int, str]],
-    *,
-    preserve_executable_calls: bool = False,
-) -> None:
-    static_literal = _static_string_literal_value(node) if isinstance(node, ast.expr) else None
-    if preserve_executable_calls and (static_literal is not None or _ast_contains_dangerous_call(node)):
-        _append_ast_literal_replacements(text, offsets, node, replacements)
-    else:
-        _append_ast_node_replacement(text, offsets, node, replacements)
 
 
 def _ast_contains_dangerous_call(node: ast.AST) -> bool:
@@ -2670,8 +2578,7 @@ def _is_literal_container_open(tokens: list[tokenize.TokenInfo], open_index: int
 
 def _redact_sensitive_literal_pairs(text: str) -> str:
     """Redact values in literal two-item containers headed by a credential key."""
-    offsets = _line_offsets(text)
-    replacements: list[tuple[int, int, str]] = []
+    edits = _PythonEdits(text)
     try:
         tree = ast.parse(text.replace("\x00", " "))
     except (RecursionError, SyntaxError, ValueError):
@@ -2682,20 +2589,14 @@ def _redact_sensitive_literal_pairs(text: str) -> str:
             if isinstance(node, ast.JoinedStr):
                 replacement = _redacted_sensitive_fstring(node)
                 if replacement is not None:
-                    _append_ast_node_replacement(text, offsets, node, replacements, replacement)
+                    edits.replace_node(node, replacement)
                 continue
             if (
                 isinstance(node, ast.BinOp)
                 and isinstance(node.op, ast.Mod)
                 and _static_text_contains_sensitive_label(node.left)
             ):
-                _append_sensitive_ast_value_replacement(
-                    text,
-                    offsets,
-                    node.right,
-                    replacements,
-                    preserve_executable_calls=True,
-                )
+                edits.replace_value(node.right)
                 continue
             value_node: ast.expr | None = None
             assignment_targets: list[ast.expr] = []
@@ -2711,9 +2612,9 @@ def _redact_sensitive_literal_pairs(text: str) -> str:
                 _ast_assignment_target_is_sensitive(text, target) for target in assignment_targets
             ):
                 if isinstance(node, ast.AnnAssign) and _string_annotation_looks_sensitive(node.annotation):
-                    _append_ast_literal_replacements(text, offsets, node.annotation, replacements)
+                    edits.replace_literals(node.annotation)
                 if assignment_value is not None and _ast_contains_dangerous_call(assignment_value):
-                    _append_ast_literal_replacements(text, offsets, assignment_value, replacements)
+                    edits.replace_literals(assignment_value)
 
             if isinstance(node, ast.Call):
                 call_name = (
@@ -2727,25 +2628,19 @@ def _redact_sensitive_literal_pairs(text: str) -> str:
                 if call_name == "compare_digest" and any(sensitive_arguments):
                     for argument, is_sensitive in zip(node.args, sensitive_arguments, strict=True):
                         if not is_sensitive:
-                            _append_ast_literal_replacements(text, offsets, argument, replacements)
+                            edits.replace_literals(argument)
                 elif (
                     call_name in {"endswith", "startswith"}
                     and isinstance(node.func, ast.Attribute)
                     and _ast_node_references_sensitive_value(text, node.func.value)
                 ):
                     for argument in node.args:
-                        _append_ast_literal_replacements(text, offsets, argument, replacements)
+                        edits.replace_literals(argument)
                 for index, argument in enumerate(node.args[:-1]):
                     if not _static_text_contains_sensitive_label(argument):
                         continue
                     for candidate_value in node.args[index + 1 :]:
-                        _append_sensitive_ast_value_replacement(
-                            text,
-                            offsets,
-                            candidate_value,
-                            replacements,
-                            preserve_executable_calls=True,
-                        )
+                        edits.replace_value(candidate_value)
                     break
                 if (
                     call_name == "format"
@@ -2753,28 +2648,16 @@ def _redact_sensitive_literal_pairs(text: str) -> str:
                     and _static_text_contains_sensitive_label(node.func.value)
                 ):
                     for argument in node.args:
-                        _append_sensitive_ast_value_replacement(
-                            text,
-                            offsets,
-                            argument,
-                            replacements,
-                            preserve_executable_calls=True,
-                        )
+                        edits.replace_value(argument)
                     for keyword in node.keywords:
-                        _append_sensitive_ast_value_replacement(
-                            text,
-                            offsets,
-                            keyword.value,
-                            replacements,
-                            preserve_executable_calls=True,
-                        )
+                        edits.replace_value(keyword.value)
                 for keyword in node.keywords:
                     if keyword.arg in {"auth", "cookie", "cookies"} and _ast_contains_dangerous_call(keyword.value):
-                        _append_ast_literal_replacements(text, offsets, keyword.value, replacements)
+                        edits.replace_literals(keyword.value)
                 continue
             if isinstance(node, ast.Match) and _ast_node_references_sensitive_value(text, node.subject):
                 for case in node.cases:
-                    _append_ast_literal_replacements(text, offsets, case.pattern, replacements)
+                    edits.replace_literals(case.pattern)
                 continue
             if isinstance(node, (ast.List, ast.Tuple)) and len(node.elts) == 2:
                 key_node, candidate_value_node = node.elts
@@ -2788,13 +2671,7 @@ def _redact_sensitive_literal_pairs(text: str) -> str:
                 ]
                 for key, child in items:
                     if _is_sensitive_detail_key(key):
-                        _append_sensitive_ast_value_replacement(
-                            text,
-                            offsets,
-                            child,
-                            replacements,
-                            preserve_executable_calls=True,
-                        )
+                        edits.replace_value(child)
                 sensitive_descriptor = any(
                     key.lower() in {"name", "key"}
                     and (name := _static_text_literal_value(child)) is not None
@@ -2805,22 +2682,13 @@ def _redact_sensitive_literal_pairs(text: str) -> str:
                     for key, child in items:
                         if key.lower() != "value":
                             continue
-                        _append_sensitive_ast_value_replacement(text, offsets, child, replacements)
+                        edits.replace_node(child)
                 continue
-            if value_node is None:
-                continue
-            if value_node.end_lineno is None or value_node.end_col_offset is None:
-                continue
-            if _ast_contains_dangerous_call(value_node):
-                _append_sensitive_ast_value_replacement(
-                    text,
-                    offsets,
-                    value_node,
-                    replacements,
-                    preserve_executable_calls=True,
-                )
-            else:
-                _append_ast_node_replacement(text, offsets, value_node, replacements)
+            if value_node is not None and value_node.end_lineno is not None and value_node.end_col_offset is not None:
+                if _ast_contains_dangerous_call(value_node):
+                    edits.replace_literals(value_node)
+                else:
+                    edits.replace_node(value_node)
     else:
         token_input = text.replace("\x00", " ").replace("\r", " ")
         try:
@@ -2856,13 +2724,7 @@ def _redact_sensitive_literal_pairs(text: str) -> str:
                         replacement = REDACTED_EVIDENCE_VALUE
                         if len(value_tokens) == 1 and value_tokens[0].type == tokenize.STRING:
                             replacement = _redacted_python_string_source(value_tokens[0].string) or replacement
-                        replacements.append(
-                            (
-                                _position_offset(offsets, value_tokens[0].start, len(text)),
-                                _position_offset(offsets, value_tokens[-1].end, len(text)),
-                                replacement,
-                            )
-                        )
+                        edits.replace_tokens(value_tokens, replacement)
                 continue
             if len(item_ranges) != 2:
                 continue
@@ -2870,36 +2732,9 @@ def _redact_sensitive_literal_pairs(text: str) -> str:
             value_start, value_end = item_ranges[1]
             if not _literal_sensitive_key(tokens[key_start:key_end]):
                 continue
-            value_tokens = _significant_tokens(tokens[value_start:value_end])
-            if not value_tokens:
-                continue
-            replacements.append(
-                (
-                    _position_offset(offsets, value_tokens[0].start, len(text)),
-                    _position_offset(offsets, value_tokens[-1].end, len(text)),
-                    REDACTED_EVIDENCE_VALUE,
-                )
-            )
+            edits.replace_tokens(_significant_tokens(tokens[value_start:value_end]))
 
-    for start, end, replacement in reversed(_merge_ast_replacements(replacements)):
-        text = f"{text[:start]}{replacement}{text[end:]}"
-    return text
-
-
-def _merge_ast_replacements(
-    replacements: list[tuple[int, int, str]],
-) -> list[tuple[int, int, str]]:
-    merged: list[tuple[int, int, str]] = []
-    for replacement in sorted(replacements, key=lambda item: (item[0], -item[1])):
-        start, end, _value = replacement
-        if merged and start < merged[-1][1]:
-            previous_start, previous_end, previous_value = merged[-1]
-            if end <= previous_end:
-                continue
-            merged[-1] = (previous_start, end, previous_value)
-            continue
-        merged.append(replacement)
-    return merged
+    return edits.render()
 
 
 def _comparison_target_start(
@@ -2925,60 +2760,17 @@ def _comparison_target_start(
     return 0
 
 
-def _keyed_call_argument(
-    arguments: list[tuple[str | None, list[tokenize.TokenInfo]]],
-    positional_index: int,
-    keywords: frozenset[str],
-) -> list[tokenize.TokenInfo] | None:
-    for keyword, value_tokens in arguments:
-        if keyword in keywords:
-            return value_tokens
-    positional_arguments = [value_tokens for keyword, value_tokens in arguments if keyword is None]
-    if positional_index >= len(positional_arguments):
-        return None
-    return positional_arguments[positional_index]
-
-
-def _append_token_literal_replacements(
-    text: str,
-    offsets: list[int],
-    tokens: list[tokenize.TokenInfo],
-    replacements: list[tuple[int, int, str]],
-) -> None:
-    for token in _significant_tokens(tokens):
-        if token.type == tokenize.STRING:
-            replacement = _redacted_python_string_source(token.string)
-            replacement = replacement or repr(REDACTED_EVIDENCE_VALUE)
-        elif token.type == tokenize.NUMBER:
-            replacement = repr(REDACTED_EVIDENCE_VALUE)
-        else:
-            continue
-        replacements.append(
-            (
-                _position_offset(offsets, token.start, len(text)),
-                _position_offset(offsets, token.end, len(text)),
-                replacement,
-            )
-        )
-
-
-def _append_token_value_replacement(
-    text: str,
-    offsets: list[int],
-    tokens: list[tokenize.TokenInfo],
-    replacements: list[tuple[int, int]],
-    literal_replacements: list[tuple[int, int, str]],
-) -> None:
-    significant = _significant_tokens(tokens)
-    if _tokens_contain_dangerous_call(significant):
-        _append_token_literal_replacements(text, offsets, significant, literal_replacements)
-        return
-    replacements.append(
-        (
-            _position_offset(offsets, tokens[0].start, len(text)),
-            _position_offset(offsets, tokens[-1].end, len(text)),
-        )
-    )
+# (key position, key keyword, value keyword). The value immediately follows the key.
+_KEYED_CALLS: Final = {
+    "putenv": (0, "key", "value"),
+    "setattr": (1, "name", "value"),
+    "setdefault": (0, "key", "default"),
+    "__setitem__": (0, "key", "value"),
+    "getenv": (0, "key", "default"),
+    "get": (0, "key", "default"),
+    "getattr": (1, "name", "default"),
+    "pop": (0, "key", "default"),
+}
 
 
 def _redact_sensitive_keyed_calls(text: str) -> str:
@@ -2992,41 +2784,16 @@ def _redact_sensitive_keyed_calls(text: str) -> str:
         return text
 
     depths = _token_depths(tokens)
-    offsets = _line_offsets(text)
-    keyed_call_arguments = {
-        "putenv": (0, 1, frozenset({"key"}), frozenset({"value"})),
-        "setattr": (1, 2, frozenset({"name"}), frozenset({"value"})),
-        "setdefault": (0, 1, frozenset({"key"}), frozenset({"default"})),
-        "__setitem__": (0, 1, frozenset({"key"}), frozenset({"value"})),
-        "getenv": (0, 1, frozenset({"key"}), frozenset({"default"})),
-        "get": (0, 1, frozenset({"key"}), frozenset({"default"})),
-        "getattr": (1, 2, frozenset({"name"}), frozenset({"default"})),
-        "pop": (0, 1, frozenset({"key"}), frozenset({"default"})),
-    }
-    ignored_tokens = {tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.COMMENT}
-    previous_significant_tokens: list[tokenize.TokenInfo | None] = []
-    previous_significant: tokenize.TokenInfo | None = None
-    for candidate in tokens:
-        previous_significant_tokens.append(previous_significant)
-        if candidate.type not in ignored_tokens:
-            previous_significant = candidate
-    replacements: list[tuple[int, int]] = []
-    literal_replacements: list[tuple[int, int, str]] = []
+    edits = _PythonEdits(text)
+    previous: tokenize.TokenInfo | None = None
     for index, token in enumerate(tokens):
+        if token.type in _IGNORED_TOKENS:
+            continue
+        prior, previous = previous, token
         if token.type != tokenize.NAME:
             continue
-        previous_significant = previous_significant_tokens[index]
-        if (
-            previous_significant is not None
-            and previous_significant.type == tokenize.NAME
-            and previous_significant.string
-            in {
-                "class",
-                "def",
-            }
-        ):
+        if prior is not None and prior.type == tokenize.NAME and prior.string in {"class", "def"}:
             continue
-        argument_spec = keyed_call_arguments.get(token.string)
         open_paren_index = index + 1
         while open_paren_index < len(tokens) and tokens[open_paren_index].type in {tokenize.NL, tokenize.COMMENT}:
             open_paren_index += 1
@@ -3037,93 +2804,41 @@ def _redact_sensitive_keyed_calls(text: str) -> str:
         ):
             continue
 
-        argument_ranges = _delimited_item_ranges(tokens, depths, open_paren_index)
-        arguments = [
-            _argument_keyword_and_value(tokens[argument_start:argument_end])
-            for argument_start, argument_end in argument_ranges
-        ]
-        for keyword, argument_value_tokens in arguments:
-            if keyword in {"auth", "cookie", "cookies"} and argument_value_tokens:
-                significant_value_tokens = _significant_tokens(argument_value_tokens)
-                if _tokens_contain_dangerous_call(significant_value_tokens):
-                    _append_token_literal_replacements(
-                        text,
-                        offsets,
-                        significant_value_tokens,
-                        literal_replacements,
-                    )
-                    continue
-                replacements.append(
-                    (
-                        _position_offset(offsets, argument_value_tokens[0].start, len(text)),
-                        _position_offset(offsets, argument_value_tokens[-1].end, len(text)),
-                    )
-                )
+        positional: list[list[tokenize.TokenInfo]] = []
+        keywords: dict[str, list[tokenize.TokenInfo]] = {}
+        sensitive_label = False
+        for start, end in _delimited_item_ranges(tokens, depths, open_paren_index):
+            keyword, value = _argument_keyword_and_value(tokens[start:end])
+            if keyword is None:
+                positional.append(value)
+                continue
+            keywords.setdefault(keyword, value)
+            if keyword in {"auth", "cookie", "cookies"}:
+                edits.replace_argument(value)
+            elif not sensitive_label and keyword in {"key", "name"} and _literal_sensitive_key(value):
+                sensitive_label = True
 
-        generic_value_tokens = next(
-            (argument_value_tokens for keyword, argument_value_tokens in arguments if keyword == "value"),
-            None,
-        )
-        generic_key_tokens = next(
-            (
-                argument_value_tokens
-                for keyword, argument_value_tokens in arguments
-                if keyword in {"key", "name"} and _literal_sensitive_key(argument_value_tokens)
-            ),
-            None,
-        )
-        if generic_key_tokens is not None and generic_value_tokens:
-            _append_token_value_replacement(
-                text,
-                offsets,
-                generic_value_tokens,
-                replacements,
-                literal_replacements,
+        if sensitive_label and "value" in keywords:
+            edits.replace_argument(keywords["value"])
+
+        if (
+            token.string in {"add_argument", "option"}
+            and "default" in keywords
+            and any(_literal_sensitive_option(value) for value in positional)
+        ):
+            edits.replace_argument(keywords["default"])
+
+        if spec := _KEYED_CALLS.get(token.string):
+            index_of_key, key_name, value_name = spec
+            key_tokens = keywords.get(key_name, positional[index_of_key] if index_of_key < len(positional) else [])
+            index_of_value = index_of_key + 1
+            value_tokens = keywords.get(
+                value_name, positional[index_of_value] if index_of_value < len(positional) else []
             )
+            if key_tokens and value_tokens and _literal_sensitive_key(key_tokens):
+                edits.replace_argument(value_tokens)
 
-        if token.string in {"add_argument", "option"}:
-            default_tokens = next(
-                (argument_value_tokens for keyword, argument_value_tokens in arguments if keyword == "default"),
-                None,
-            )
-            positional_arguments = [
-                argument_value_tokens for keyword, argument_value_tokens in arguments if keyword is None
-            ]
-            if default_tokens and any(_literal_sensitive_option(value_tokens) for value_tokens in positional_arguments):
-                _append_token_value_replacement(
-                    text,
-                    offsets,
-                    default_tokens,
-                    replacements,
-                    literal_replacements,
-                )
-
-        if argument_spec is None:
-            continue
-        key_index, value_index, key_keywords, value_keywords = argument_spec
-        key_tokens = _keyed_call_argument(arguments, key_index, key_keywords)
-        value_tokens = _keyed_call_argument(arguments, value_index, value_keywords)
-        if key_tokens is None or value_tokens is None:
-            continue
-        if not _literal_sensitive_key(key_tokens):
-            continue
-        if not value_tokens:
-            continue
-        _append_token_value_replacement(
-            text,
-            offsets,
-            value_tokens,
-            replacements,
-            literal_replacements,
-        )
-
-    combined_replacements = [
-        *((start, end, REDACTED_EVIDENCE_VALUE) for start, end in replacements),
-        *literal_replacements,
-    ]
-    for start, end, replacement in reversed(_merge_ast_replacements(combined_replacements)):
-        text = f"{text[:start]}{replacement}{text[end:]}"
-    return text
+    return edits.render()
 
 
 def _comparison_value_end(
@@ -3149,13 +2864,7 @@ def _comparison_value_end(
                 return _position_offset(offsets, token.start, text_length), significant
             if token.type == tokenize.NAME and token.string in {"and", "in", "not", "or"}:
                 return _position_offset(offsets, token.start, text_length), significant
-        if token.type not in {
-            tokenize.NL,
-            tokenize.NEWLINE,
-            tokenize.INDENT,
-            tokenize.DEDENT,
-            tokenize.COMMENT,
-        }:
+        if token.type not in _IGNORED_TOKENS:
             significant.append(token)
     return text_length, significant
 
@@ -3171,11 +2880,9 @@ def _redact_sensitive_comparisons(text: str) -> str:
         return text
 
     depths = _token_depths(tokens)
-    offsets = _line_offsets(text)
+    edits = _PythonEdits(text)
+    offsets = edits.offsets
     text_length = len(text)
-    replacements: list[tuple[int, int]] = []
-    literal_replacements: list[tuple[int, int, str]] = []
-    ignored_value_tokens = {tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.COMMENT}
     for index, token in enumerate(tokens):
         is_symbol_comparison = token.type == tokenize.OP and token.string in PYTHON_SENSITIVE_COMPARISON_OPERATORS
         is_membership_comparison = token.type == tokenize.NAME and token.string == "in"
@@ -3185,7 +2892,7 @@ def _redact_sensitive_comparisons(text: str) -> str:
         operator_start_index = index
         if is_membership_comparison:
             previous_index = index - 1
-            while previous_index >= 0 and tokens[previous_index].type in ignored_value_tokens:
+            while previous_index >= 0 and tokens[previous_index].type in _IGNORED_TOKENS:
                 previous_index -= 1
             if (
                 previous_index >= 0
@@ -3201,7 +2908,7 @@ def _redact_sensitive_comparisons(text: str) -> str:
         left_target_is_sensitive = SENSITIVE_ASSIGNMENT_TARGET_RE.search(target) is not None
 
         value_index = index + 1
-        while value_index < len(tokens) and tokens[value_index].type in ignored_value_tokens:
+        while value_index < len(tokens) and tokens[value_index].type in _IGNORED_TOKENS:
             value_index += 1
         if value_index >= len(tokens) or tokens[value_index].type == tokenize.ENDMARKER:
             continue
@@ -3220,9 +2927,9 @@ def _redact_sensitive_comparisons(text: str) -> str:
             value_token.type in {tokenize.NUMBER, tokenize.STRING} for value_token in significant
         ):
             if _tokens_contain_dangerous_call(significant):
-                _append_token_literal_replacements(text, offsets, significant, literal_replacements)
+                edits.replace_token_literals(significant)
             else:
-                replacements.append((value_start, value_end))
+                edits.replacements.append((value_start, value_end, REDACTED_EVIDENCE_VALUE))
             continue
 
         right_target = text[value_start:value_end]
@@ -3230,20 +2937,9 @@ def _redact_sensitive_comparisons(text: str) -> str:
             continue
         for left_token in _significant_tokens(tokens[target_start_index:index]):
             if left_token.type == tokenize.STRING:
-                replacements.append(
-                    (
-                        _position_offset(offsets, left_token.start, text_length),
-                        _position_offset(offsets, left_token.end, text_length),
-                    )
-                )
+                edits.replace_tokens([left_token])
 
-    combined_replacements = [
-        *((start, end, REDACTED_EVIDENCE_VALUE) for start, end in replacements),
-        *literal_replacements,
-    ]
-    for start, end, replacement in reversed(_merge_ast_replacements(combined_replacements)):
-        text = f"{text[:start]}{replacement}{text[end:]}"
-    return text
+    return edits.render()
 
 
 def _redact_python_expression_assignments(text: str) -> str:
@@ -3266,7 +2962,6 @@ def _redact_python_expression_assignments(text: str) -> str:
     offsets = _line_offsets(text)
     text_length = len(text)
     replacements: list[tuple[int, int]] = []
-    ignored_value_tokens = {tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.COMMENT}
 
     for index, token in enumerate(tokens):
         if token.type != tokenize.OP or token.string not in PYTHON_ASSIGNMENT_OPERATORS:
@@ -3306,7 +3001,7 @@ def _redact_python_expression_assignments(text: str) -> str:
             continue
 
         value_index = index + 1
-        while value_index < len(tokens) and tokens[value_index].type in ignored_value_tokens:
+        while value_index < len(tokens) and tokens[value_index].type in _IGNORED_TOKENS:
             value_index += 1
         if value_index >= len(tokens) or tokens[value_index].type == tokenize.ENDMARKER:
             continue
@@ -3386,14 +3081,6 @@ def _merge_replacement_ranges(replacements: list[tuple[int, int]]) -> list[tuple
     return non_overlapping_replacements
 
 
-def _looks_like_python_evidence(text: str) -> bool:
-    if _is_parseable_python_evidence(text):
-        return True
-    return SENSITIVE_EXPRESSION_ASSIGNMENT_PREFIX_RE.search(text) is not None or (
-        UNPACKING_EXPRESSION_ASSIGNMENT_PREFIX_RE.search(text) is not None
-    )
-
-
 def _is_parseable_python_evidence(text: str) -> bool:
     try:
         ast.parse(textwrap.dedent(text.replace("\x00", " ")))
@@ -3466,14 +3153,13 @@ def _unfinished_value_call_sensitivity(
         pass
     depths = _token_depths(tokens)
     offsets = _line_offsets(lookahead_text)
-    ignored_tokens = {tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.COMMENT}
     checked_open_parens: set[int] = set()
     found_unresolved_value_call = False
     for index, token in enumerate(tokens):
         if token.type != tokenize.NAME or token.string != "value":
             continue
         equals_index = index + 1
-        while equals_index < len(tokens) and tokens[equals_index].type in ignored_tokens:
+        while equals_index < len(tokens) and tokens[equals_index].type in _IGNORED_TOKENS:
             equals_index += 1
         if (
             equals_index >= len(tokens)
@@ -3527,7 +3213,7 @@ def _unfinished_value_call_sensitivity(
             (
                 candidate.string
                 for candidate in reversed(tokens[:open_paren_index])
-                if candidate.type not in ignored_tokens and candidate.type == tokenize.NAME
+                if candidate.type not in _IGNORED_TOKENS and candidate.type == tokenize.NAME
             ),
             "",
         )
@@ -3600,7 +3286,11 @@ def _redact_evidence_content(text: str, *, url_depth: int = 0, decode_percent: b
     if quoted_structured_redaction is not None:
         return quoted_structured_redaction
 
-    python_evidence = _looks_like_python_evidence(text)
+    python_evidence = (
+        parseable_python_evidence
+        or SENSITIVE_EXPRESSION_ASSIGNMENT_PREFIX_RE.search(text) is not None
+        or UNPACKING_EXPRESSION_ASSIGNMENT_PREFIX_RE.search(text) is not None
+    )
     r_evidence = _looks_like_r_evidence(text)
     dedented = textwrap.dedent(text) if python_evidence else text
     python_indent = _common_dedent_prefix(text, dedented) if python_evidence else ""
@@ -3625,7 +3315,7 @@ def _redact_evidence_content(text: str, *, url_depth: int = 0, decode_percent: b
         redacted = _redact_compound_sensitive_assignments(redacted)
     if python_evidence:
         redacted = _redact_python_expression_assignments(redacted)
-    elif not python_evidence:
+    else:
         redacted = _redact_call_assignments(redacted)
         redacted = _redact_container_assignments(redacted)
         redacted = _redact_embedded_structured_containers(redacted)
@@ -3991,31 +3681,15 @@ def redact_evidence_value(value: Any, max_string_chars: int = 180, *, _depth: in
         )
         for key, child in value.items():
             key_label = _structured_evidence_label(key)
-            if not isinstance(key, str):
-                redacted_key = redact_evidence_mapping_key(
-                    key,
-                    redacted_items,
-                    next_occurrences=next_key_occurrences,
-                )
-                if key_label is not None and (
-                    is_sensitive_evidence_key(key_label) or (sensitive_name_value_pair and _is_value_alias(key_label))
-                ):
-                    redacted_items[redacted_key] = REDACTED_EVIDENCE_VALUE
-                else:
-                    redacted_items[redacted_key] = redact_evidence_value(
-                        child,
-                        max_string_chars=max_string_chars,
-                        _depth=_depth + 1,
-                    )
-                continue
-
             redacted_key = redact_evidence_mapping_key(
                 key,
                 redacted_items,
                 max_string_chars,
                 next_occurrences=next_key_occurrences,
             )
-            if is_sensitive_evidence_key(key) or (sensitive_name_value_pair and _is_value_alias(key)):
+            if key_label is not None and (
+                is_sensitive_evidence_key(key_label) or (sensitive_name_value_pair and _is_value_alias(key_label))
+            ):
                 redacted_items[redacted_key] = REDACTED_EVIDENCE_VALUE
             else:
                 redacted_items[redacted_key] = redact_evidence_value(
@@ -4024,29 +3698,23 @@ def redact_evidence_value(value: Any, max_string_chars: int = 180, *, _depth: in
                     _depth=_depth + 1,
                 )
         return redacted_items
-    if isinstance(value, list):
-        label = _structured_evidence_label(value[0]) if len(value) == 2 else None
-        if label is not None and is_sensitive_evidence_key(label):
-            return [
-                redact_evidence_value(value[0], max_string_chars=max_string_chars, _depth=_depth + 1),
-                REDACTED_EVIDENCE_VALUE,
-            ]
-        return [redact_evidence_value(child, max_string_chars=max_string_chars, _depth=_depth + 1) for child in value]
-    if isinstance(value, tuple):
-        label = _structured_evidence_label(value[0]) if len(value) == 2 else None
-        if label is not None and is_sensitive_evidence_key(label):
-            return (
-                redact_evidence_value(value[0], max_string_chars=max_string_chars, _depth=_depth + 1),
-                REDACTED_EVIDENCE_VALUE,
-            )
-        return tuple(
-            redact_evidence_value(child, max_string_chars=max_string_chars, _depth=_depth + 1) for child in value
-        )
     if isinstance(value, set):
         return [
             redact_evidence_value(child, max_string_chars=max_string_chars, _depth=_depth + 1)
             for child in sorted(value, key=repr)
         ]
+    if isinstance(value, (tuple, list)):
+        label = _structured_evidence_label(value[0]) if len(value) == 2 else None
+        if label is not None and is_sensitive_evidence_key(label):
+            items = [
+                redact_evidence_value(value[0], max_string_chars=max_string_chars, _depth=_depth + 1),
+                REDACTED_EVIDENCE_VALUE,
+            ]
+        else:
+            items = [
+                redact_evidence_value(child, max_string_chars=max_string_chars, _depth=_depth + 1) for child in value
+            ]
+        return tuple(items) if isinstance(value, tuple) else items
     return value
 
 
