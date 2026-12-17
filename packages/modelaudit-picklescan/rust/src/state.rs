@@ -9069,8 +9069,7 @@ mod tests {
             (b")R.".as_slice(), 2, vec![2]),
             (b"q\x000h\x00)R.", 4, vec![2]),
             // The second GLOBAL starts at tail index 2, the first GLOBAL's absolute position.
-            // The raw sweep also reports the second GLOBAL's module-name bytes.
-            (collision, 4, vec![second_global, 2, second_global + 1]),
+            (collision, 4, vec![second_global, 2]),
         ] {
             let payload = [prefix.as_slice(), suffix].concat();
             let options = ScanOptions {
