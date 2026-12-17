@@ -2299,105 +2299,6 @@ class _LiteralHeredocStreamFilter:
         return bytes(filtered)
 
 
-def _transfer_arguments(
-    tool: str,
-    tokens: list[tuple[str, int, int]],
-    opaque_value_spans: list[tuple[int, int]],
-    *,
-    allow_single_label: bool,
-) -> tuple[bool, bool, bool, bool]:
-    """Classify one invocation. Return target, remote, parsing stopped, and ambiguous arity."""
-    short = _SHORT_OPTIONS[tool]
-    positional_only = stopped = terminated = ambiguous = False
-    has_target = remote = network_option_remote = False
-    tentative_target = tentative_remote = False
-    args = iter(tokens)
-    for token, start, end in args:
-        if token in {";", "|", "||", "&&"}:
-            stopped = True
-            break
-        if not positional_only and token == "--":
-            positional_only = True
-            continue
-        if positional_only or not token.startswith("-") or token == "-":
-            recognized, is_remote = _classify_transfer_target(token, allow_single_label=allow_single_label)
-            if not recognized:
-                stopped = True
-                break
-            has_target = True
-            remote |= is_remote
-            continue
-
-        long_option = token.startswith("--")
-        if long_option:
-            option, separator, value = token.partition("=")
-            option = option.lower()
-            if option in TRANSFER_TERMINATING_LONG_OPTIONS:
-                stopped = terminated = True
-                break
-            if option in TRANSFER_FLAG_OPTIONS:
-                continue
-            attached = bool(separator)
-            known = attached or option in TRANSFER_VALUE_OPTIONS or option == "--url"
-        else:
-            # The first value-taking option ends the cluster. Its argument
-            # can contain letters that would otherwise terminate the command.
-            unknown_flag = False
-            option = value = ""
-            for position, letter in enumerate(token[1:], 1):
-                if letter in short.terminators:
-                    terminated = True
-                    break
-                if letter in short.values:
-                    ambiguous |= unknown_flag
-                    option = "-" + letter
-                    value = token[position + 1 :]
-                    break
-                unknown_flag |= letter not in short.flags
-            if terminated:
-                stopped = True
-                break
-            known = bool(option)
-            if not known and not unknown_flag:
-                continue
-            attached = bool(value)
-
-        # Attached and separate arguments share the same proxy and target rules.
-        if not attached:
-            argument = next(args, None)
-            if argument is None:
-                if not long_option and known:
-                    opaque_value_spans.append((start, end))
-                elif not long_option:
-                    ambiguous = True
-                continue
-            value, start, end = argument
-        if option == "--url":
-            recognized, is_remote = _classify_transfer_target(value, allow_single_label=True)
-            has_target |= recognized
-            remote |= recognized and is_remote
-            continue
-
-        opaque_value_spans.append((start, end))
-        if not known:
-            recognized, is_remote = _classify_transfer_target(value, allow_single_label=allow_single_label)
-            tentative_target |= recognized
-            tentative_remote |= recognized and is_remote
-        elif tool == "wget" and option in {"--execute", "-e"}:
-            directive, recognized, is_remote = _wget_execute_network_target(value)
-            network_option_remote |= is_remote
-            ambiguous |= directive and not recognized
-        elif tool == "curl" and option == "-x":
-            network_option_remote |= _transfer_network_option_is_remote("--proxy", value)
-        elif option in TRANSFER_NETWORK_VALUE_OPTIONS:
-            network_option_remote |= _transfer_network_option_is_remote(option, value)
-
-    # Unknown options may have swallowed a positional or remote target.
-    ambiguous |= tentative_target and (not has_target or (not remote and tentative_remote))
-    has_target &= not terminated
-    return has_target, has_target and (network_option_remote or remote), stopped, ambiguous
-
-
 def _transfer_invocation_signals(
     text: str,
     *,
@@ -2539,12 +2440,99 @@ def _transfer_invocation_signals(
             if token in {";", "|", "||", "&&"}:
                 break
 
-        invocation_has_target, invocation_is_remote, stopped, ambiguous = _transfer_arguments(
-            command_tool, tokens, opaque_value_spans, allow_single_label=command_executable
-        )
+        # Keep endpoint parsing at this frame depth for nested archives.
+        short = _SHORT_OPTIONS[command_tool]
+        positional_only = stopped = terminated = ambiguous = False
+        has_target = remote = network_option_remote = False
+        tentative_target = tentative_remote = False
+        args = iter(tokens)
+        for token, start, end in args:
+            if token in {";", "|", "||", "&&"}:
+                stopped = True
+                break
+            if not positional_only and token == "--":
+                positional_only = True
+                continue
+            if positional_only or not token.startswith("-") or token == "-":
+                recognized, is_remote = _classify_transfer_target(token, allow_single_label=command_executable)
+                if not recognized:
+                    stopped = True
+                    break
+                has_target = True
+                remote |= is_remote
+                continue
+
+            long_option = token.startswith("--")
+            if long_option:
+                option, separator, value = token.partition("=")
+                option = option.lower()
+                if option in TRANSFER_TERMINATING_LONG_OPTIONS:
+                    stopped = terminated = True
+                    break
+                if option in TRANSFER_FLAG_OPTIONS:
+                    continue
+                attached = bool(separator)
+                known = attached or option in TRANSFER_VALUE_OPTIONS or option == "--url"
+            else:
+                # The first value-taking option ends the cluster. Its argument
+                # can contain letters that would otherwise terminate the command.
+                unknown_flag = False
+                option = value = ""
+                for position, letter in enumerate(token[1:], 1):
+                    if letter in short.terminators:
+                        terminated = True
+                        break
+                    if letter in short.values:
+                        ambiguous |= unknown_flag
+                        option = "-" + letter
+                        value = token[position + 1 :]
+                        break
+                    unknown_flag |= letter not in short.flags
+                if terminated:
+                    stopped = True
+                    break
+                known = bool(option)
+                if not known and not unknown_flag:
+                    continue
+                attached = bool(value)
+
+            # Attached and separate arguments share the same proxy and target rules.
+            if not attached:
+                argument = next(args, None)
+                if argument is None:
+                    if not long_option and known:
+                        opaque_value_spans.append((start, end))
+                    elif not long_option:
+                        ambiguous = True
+                    continue
+                value, start, end = argument
+            if option == "--url":
+                recognized, is_remote = _classify_transfer_target(value, allow_single_label=True)
+                has_target |= recognized
+                remote |= recognized and is_remote
+                continue
+
+            opaque_value_spans.append((start, end))
+            if not known:
+                recognized, is_remote = _classify_transfer_target(value, allow_single_label=command_executable)
+                tentative_target |= recognized
+                tentative_remote |= recognized and is_remote
+            elif command_tool == "wget" and option in {"--execute", "-e"}:
+                directive, recognized, is_remote = _wget_execute_network_target(value)
+                network_option_remote |= is_remote
+                ambiguous |= directive and not recognized
+            elif command_tool == "curl" and option == "-x":
+                network_option_remote |= _transfer_network_option_is_remote("--proxy", value)
+            elif option in TRANSFER_NETWORK_VALUE_OPTIONS:
+                network_option_remote |= _transfer_network_option_is_remote(option, value)
+
+        # Unknown options may have swallowed a positional or remote target.
+        ambiguous |= tentative_target and (not has_target or (not remote and tentative_remote))
+        has_target &= not terminated
+        invocation_is_remote = has_target and (network_option_remote or remote)
         token_scan_limited |= tokens_truncated and not stopped
         option_arity_ambiguous |= ambiguous
-        invocation_seen |= invocation_has_target
+        invocation_seen |= has_target
         remote_target_seen |= invocation_is_remote
         if invocation_is_remote:
             return True, True, token_scan_limited, option_arity_ambiguous, text
