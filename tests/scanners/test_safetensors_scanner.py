@@ -1241,6 +1241,23 @@ def test_license_metadata_passive_links_stay_clean(tmp_path: Path, url: str) -> 
     assert not result.issues
 
 
+def test_mixed_injections_keep_order_counts_and_summary_flags(tmp_path: Path) -> None:
+    metadata = {"comment": "javascript: <script> onclick= eval( ../ password=synthetic " * 10}
+    result = _scan_metadata_tensor(tmp_path / "mixed.safetensors", metadata)
+    findings = [check for check in result.checks if "attack_type" in check.details]
+    assert [(check.details["attack_type"], check.severity, check.details["total_matches"]) for check in findings] == [
+        ("xss_html_injection", IssueSeverity.CRITICAL, 10),
+        ("xss_html_injection", IssueSeverity.CRITICAL, 20),
+        ("code_injection", IssueSeverity.CRITICAL, 10),
+        ("path_traversal", IssueSeverity.WARNING, 10),
+        ("credential_exposure", IssueSeverity.CRITICAL, 10),
+    ]
+    assert all(len(check.details["matches"]) == 5 for check in findings[:-1])
+    assert "matches" not in findings[-1].details
+    summary = SafeTensorsScanner._summarize_custom_metadata(metadata)
+    assert result.metadata["custom_metadata_security_flags"] == summary["custom_metadata_security_flags"]
+
+
 def test_safetensors_metadata_outbound_call_is_reported(tmp_path: Path) -> None:
     file_path = tmp_path / "network_call.safetensors"
     result = _scan_metadata_tensor(
