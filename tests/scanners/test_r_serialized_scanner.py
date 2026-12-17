@@ -764,6 +764,11 @@ def test_scan_allows_benign_json_credential_key_metadata(tmp_path: Path) -> None
     _assert_r_credential_control(path, '{"token": "standard", "client.secret": "metadata"}')
 
 
+def test_r_credential_assignment_after_grouped_prefix_with_trailing_statement() -> None:
+    text = '(x)["secret"=r"(abcdef)"] # note\nbody'
+    assert r_scanner_module._contains_r_credential_assignment(text)
+
+
 def test_r_named_argument_helper_stops_function_body_at_completed_statement() -> None:
     text = 'function(token = "standard") "body"\nvalue'
     equals_position = text.index("=")
