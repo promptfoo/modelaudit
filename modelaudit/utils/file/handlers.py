@@ -72,6 +72,18 @@ class _PinnedShardScan:
     path: str
     changed_during_scan: bool = False
 
+    def verify(self, snapshot: os.stat_result, fd: int) -> None:
+        """Recheck the open descriptor before releasing the staging resources."""
+        try:
+            self.changed_during_scan |= not _file_stat_matches(snapshot, os.fstat(fd))
+        except OSError:
+            self.changed_during_scan = True
+
+
+def _cleanup_staging(remove: Callable[..., None], *args: Any, **kwargs: Any) -> None:
+    with suppress(OSError):
+        remove(*args, **kwargs)
+
 
 def _validated_stat_matches_target(opened_stat: os.stat_result, target: dict[str, int | str]) -> bool:
     """Return whether an opened shard still matches its validated target snapshot."""
@@ -121,14 +133,12 @@ def _pinned_windows_shard_scan_path(
 ) -> Iterator[_PinnedShardScan]:
     """Pin a Windows shard with open handles that prevent rename/delete replacement."""
     source_path = Path(resolved_path)
-    source_fd: int | None = None
-    pinned_fd: int | None = None
-    staging_directory: tempfile.TemporaryDirectory[str] | None = None
+    resources = ExitStack()
     pinned_scan: _PinnedShardScan | None = None
-    pinned_stat: os.stat_result | None = None
     try:
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
         source_fd = os.open(source_path, flags)
+        resources.callback(os.close, source_fd)
         source_stat = os.fstat(source_fd)
         if not _validated_stat_matches_target(source_stat, target):
             raise _ShardPinUnavailableError("validated shard target changed before pinning")
@@ -137,14 +147,17 @@ def _pinned_windows_shard_scan_path(
             prefix=".modelaudit_scan_",
             dir=str(source_path.parent),
         )
+        resources.callback(_cleanup_staging, staging_directory.cleanup)
         pinned_path = Path(staging_directory.name) / source_path.name
         os.link(source_path, pinned_path, follow_symlinks=False)
         pinned_fd = os.open(pinned_path, flags)
+        resources.callback(os.close, pinned_fd)
         pinned_stat = os.fstat(pinned_fd)
         if not os.path.samestat(source_stat, pinned_stat):
             raise _ShardPinUnavailableError("validated shard target changed while pinning")
 
         pinned_scan = _PinnedShardScan(path=str(pinned_path))
+        resources.callback(pinned_scan.verify, pinned_stat, pinned_fd)
         yield pinned_scan
     except _ShardPinUnavailableError:
         raise
@@ -153,18 +166,7 @@ def _pinned_windows_shard_scan_path(
             raise
         raise _ShardPinUnavailableError(str(error)) from error
     finally:
-        if pinned_scan is not None and pinned_stat is not None and pinned_fd is not None:
-            try:
-                pinned_scan.changed_during_scan |= not _file_stat_matches(pinned_stat, os.fstat(pinned_fd))
-            except OSError:
-                pinned_scan.changed_during_scan = True
-        if pinned_fd is not None:
-            os.close(pinned_fd)
-        if staging_directory is not None:
-            with suppress(OSError):
-                staging_directory.cleanup()
-        if source_fd is not None:
-            os.close(source_fd)
+        resources.close()
 
 
 def _macos_clone_id(fd: int) -> int:
@@ -250,14 +252,9 @@ def _pinned_shard_scan_path(
         return
 
     source_path = Path(resolved_path)
-    parent_fd: int | None = None
-    source_fd: int | None = None
-    staging_fd: int | None = None
-    staging_path: Path | None = None
+    resources = ExitStack()
     pinned_name = source_path.name
-    pinned_created = False
     pinned_scan: _PinnedShardScan | None = None
-    pinned_stat: os.stat_result | None = None
     try:
         nofollow = getattr(os, "O_NOFOLLOW", 0)
         directory = getattr(os, "O_DIRECTORY", 0)
@@ -273,11 +270,13 @@ def _pinned_shard_scan_path(
 
         directory_flags = os.O_RDONLY | directory | nofollow | cloexec
         parent_fd = os.open(source_path.parent, directory_flags)
+        resources.callback(os.close, parent_fd)
         source_fd = os.open(
             pinned_name,
             os.O_RDONLY | nofollow | nonblock | cloexec,
             dir_fd=parent_fd,
         )
+        resources.callback(os.close, source_fd)
         source_stat = os.fstat(source_fd)
         if not _validated_stat_matches_target(source_stat, target):
             raise _ShardPinUnavailableError("validated shard target changed before pinning")
@@ -285,8 +284,10 @@ def _pinned_shard_scan_path(
         macos = sys.platform == "darwin"
         temp_root = os.path.realpath(tempfile.gettempdir()) if macos else None
         staging_path = Path(tempfile.mkdtemp(prefix=".modelaudit_scan_", dir=temp_root))
+        resources.callback(_cleanup_staging, staging_path.rmdir)
         initial_staging_stat = os.stat(staging_path, follow_symlinks=False)
         staging_fd = os.open(staging_path, directory_flags)
+        resources.callback(os.close, staging_fd)
         staging_stat = os.fstat(staging_fd)
         effective_uid = getattr(os, "geteuid", lambda: staging_stat.st_uid)()
         if (
@@ -314,9 +315,9 @@ def _pinned_shard_scan_path(
             if clone(source_fd, staging_fd, os.fsencode(pinned_name), 2) != 0:  # CLONE_NOOWNERCOPY
                 error = ctypes.get_errno()
                 raise OSError(error, os.strerror(error))
-            pinned_created = True
-            pinned_stat = source_stat
+            resources.callback(_cleanup_staging, os.unlink, pinned_name, dir_fd=staging_fd)
             with _pinned_macos_shard(source_fd, staging_fd, staging_path / pinned_name) as pinned_scan:
+                resources.callback(pinned_scan.verify, source_stat, source_fd)
                 yield pinned_scan
             return
 
@@ -324,7 +325,7 @@ def _pinned_shard_scan_path(
         if source_descriptor_path is None:
             raise _ShardPinUnavailableError("platform cannot expose the opened shard descriptor")
         os.symlink(source_descriptor_path, pinned_name, dir_fd=staging_fd)
-        pinned_created = True
+        resources.callback(_cleanup_staging, os.unlink, pinned_name, dir_fd=staging_fd)
         pinned_stat = os.stat(pinned_name, dir_fd=staging_fd)
         if not os.path.samestat(source_stat, pinned_stat):
             raise _ShardPinUnavailableError("validated shard target changed while pinning")
@@ -336,6 +337,7 @@ def _pinned_shard_scan_path(
         if not os.path.samestat(source_stat, opened_scan_stat):
             raise _ShardPinUnavailableError("pinned shard scan path resolved to a different file")
         pinned_scan = _PinnedShardScan(path=scan_path)
+        resources.callback(pinned_scan.verify, pinned_stat, source_fd)
         yield pinned_scan
     except _ShardPinUnavailableError:
         raise
@@ -344,23 +346,7 @@ def _pinned_shard_scan_path(
             raise
         raise _ShardPinUnavailableError(str(error)) from error
     finally:
-        if pinned_scan is not None and pinned_stat is not None and source_fd is not None:
-            try:
-                pinned_scan.changed_during_scan |= not _file_stat_matches(pinned_stat, os.fstat(source_fd))
-            except OSError:
-                pinned_scan.changed_during_scan = True
-        if pinned_created and staging_fd is not None:
-            with suppress(OSError):
-                os.unlink(pinned_name, dir_fd=staging_fd)
-        if staging_fd is not None:
-            os.close(staging_fd)
-        if staging_path is not None:
-            with suppress(OSError):
-                staging_path.rmdir()
-        if source_fd is not None:
-            os.close(source_fd)
-        if parent_fd is not None:
-            os.close(parent_fd)
+        resources.close()
 
 
 def _supports_reliable_shard_cache_identity() -> bool:

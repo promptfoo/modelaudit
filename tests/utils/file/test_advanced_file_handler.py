@@ -2540,3 +2540,21 @@ def _recording_scanner(scanned_payloads: list[bytes]) -> type[Any]:
             return result
 
     return RecordingScanner
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Uses descriptor-relative Linux pinning")
+def test_interrupted_shard_scan_cleans_up_and_checks_identity(tmp_path: Path) -> None:
+    shard = tmp_path / "checkpoint_1.pt"
+    shard.write_bytes(b"before")
+    with (
+        pytest.raises(KeyboardInterrupt),
+        handlers._pinned_shard_scan_path(str(shard), _validated_target(shard)) as pin,
+    ):
+        staged = Path(pin.path).resolve(strict=True)
+        assert staged.samefile(shard)
+        staged_dir = Path(pin.path).parent.resolve(strict=True)
+        shard.write_bytes(b"after")
+        raise KeyboardInterrupt
+    assert pin.changed_during_scan
+    assert not staged_dir.exists()
+    assert shard.read_bytes() == b"after"
