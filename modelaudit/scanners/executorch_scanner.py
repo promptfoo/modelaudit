@@ -1072,10 +1072,10 @@ class ExecuTorchScanner(BaseScanner):
         if isinstance(supplemental_scanners, list):
             supplemental_scanners.append("pytorch_binary")
 
-    def _scan_members(
+    def _prepare_members(
         self, result: ScanResult, path: str, archive: zipfile.ZipFile, archive_entries: list[zipfile.ZipInfo]
-    ) -> bool:
-        """Scan safe members and report whether pickle coverage was incomplete."""
+    ) -> tuple[list[zipfile.ZipInfo], bool]:
+        """Filter archive members before opening any pickle streams."""
         safe_entries: list[zipfile.ZipInfo] = []
         temp_base = os.path.join(tempfile.gettempdir(), "extract")
         for entry in archive_entries:
@@ -1102,55 +1102,7 @@ class ExecuTorchScanner(BaseScanner):
         pickle_entries, aggregate_skipped = self._limit_pickle_entries_to_aggregate_budget(result, pickle_entries)
         # Preserve discovery and archive budget failures before merging child metadata.
         pickle_coverage_incomplete = member_skipped or aggregate_skipped or scan_result_has_inconclusive_outcome(result)
-        bytes_scanned = 0
-        pickle_member_failure_count = 0
-        pickle_member_failures: list[dict[str, Any]] = []
-
-        for member_info in pickle_entries:
-            name = member_info.filename
-            if self.pickle_scanner is None:
-                add_scanner_selection_skip_check(
-                    result,
-                    f"{path}:{name}",
-                    "pickle",
-                    self.scanner_selection,
-                    context="embedded ExecuTorch pickle analysis",
-                )
-                continue
-
-            try:
-                with archive.open(member_info, "r") as file_like:
-                    sub_result = self.pickle_scanner.scan_stream(
-                        cast(BinaryIO, file_like),
-                        member_info.file_size,
-                        source=f"{path}:{name}",
-                    )
-            except Exception as exc:
-                pickle_member_failure_count += 1
-                self._sample_member_failure(pickle_member_failures, path, name, exc)
-                continue
-            bytes_scanned += member_info.file_size
-            apply_pickle_member_context(sub_result, archive_path=path, member_name=name)
-            result.merge_member_result(sub_result, name)
-
-        if pickle_member_failure_count:
-            pickle_coverage_incomplete = True
-            noun = "member" if pickle_member_failure_count == 1 else "members"
-            self._record_archive_failure(
-                result,
-                path,
-                check_name="ExecuTorch ZIP Pickle Member Read",
-                message=f"Unable to scan {pickle_member_failure_count} embedded ExecuTorch pickle {noun}",
-                details={
-                    "entries": pickle_member_failures,
-                    "failed_count": pickle_member_failure_count,
-                    "reported_failure_count": len(pickle_member_failures),
-                },
-                reason=self.ZIP_PICKLE_MEMBER_READ_INCONCLUSIVE_REASON,
-                rule_code="S902",
-            )
-        result.bytes_scanned = bytes_scanned
-        return pickle_coverage_incomplete
+        return pickle_entries, pickle_coverage_incomplete
 
     def scan(self, path: str) -> ScanResult:
         result = self._run_preflight_checks(path)
@@ -1221,7 +1173,58 @@ class ExecuTorchScanner(BaseScanner):
                         if not self._check_zip_entry_count(result, path, len(archive_entries), pre_open=False):
                             return result
 
-                        pickle_coverage_incomplete = self._scan_members(result, path, z, archive_entries)
+                        pickle_entries, pickle_coverage_incomplete = self._prepare_members(
+                            result, path, z, archive_entries
+                        )
+                        # Keep scan_stream at its original depth for recursion-limited source analysis.
+                        bytes_scanned = 0
+                        failed_count = 0
+                        pickle_member_failures: list[dict[str, Any]] = []
+
+                        for member_info in pickle_entries:
+                            name = member_info.filename
+                            if self.pickle_scanner is None:
+                                add_scanner_selection_skip_check(
+                                    result,
+                                    f"{path}:{name}",
+                                    "pickle",
+                                    self.scanner_selection,
+                                    context="embedded ExecuTorch pickle analysis",
+                                )
+                                continue
+
+                            try:
+                                with z.open(member_info, "r") as file_like:
+                                    sub_result = self.pickle_scanner.scan_stream(
+                                        cast(BinaryIO, file_like),
+                                        member_info.file_size,
+                                        source=f"{path}:{name}",
+                                    )
+                            except Exception as exc:
+                                failed_count += 1
+                                self._sample_member_failure(pickle_member_failures, path, name, exc)
+                                continue
+                            bytes_scanned += member_info.file_size
+                            apply_pickle_member_context(sub_result, archive_path=path, member_name=name)
+                            result.merge_member_result(sub_result, name)
+
+                        if failed_count:
+                            pickle_coverage_incomplete = True
+                            noun = "member" if failed_count == 1 else "members"
+                            self._record_archive_failure(
+                                result,
+                                path,
+                                check_name="ExecuTorch ZIP Pickle Member Read",
+                                message=f"Unable to scan {failed_count} embedded ExecuTorch pickle {noun}",
+                                details={
+                                    "entries": pickle_member_failures,
+                                    "failed_count": failed_count,
+                                    "reported_failure_count": len(pickle_member_failures),
+                                },
+                                reason=self.ZIP_PICKLE_MEMBER_READ_INCONCLUSIVE_REASON,
+                                rule_code="S902",
+                            )
+                        result.bytes_scanned = bytes_scanned
                 if self._source_changed_after_snapshot(source_handle, opened_stat, path):
                     self._record_archive_failure(
                         result,
