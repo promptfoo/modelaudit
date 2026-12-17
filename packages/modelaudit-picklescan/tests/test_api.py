@@ -6099,6 +6099,17 @@ def test_storage_literal_text_normalization_bounds_fragment_memory(unit: str) ->
     assert peak < 8 * len(text)
 
 
+def test_encoded_nested_pickle_route_bounds_dense_separator_memory() -> None:
+    payload = b"A " * 65536
+    tracemalloc.start()
+    try:
+        assert not package_api._literal_value_has_encoded_nested_security_pickle(payload)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 12 * len(payload)
+
+
 def test_encoded_nested_pickle_route_normalizes_wrapped_tokens() -> None:
     payload = b"cposix\nsystem\n)R."
     base64_token = base64.b64encode(payload)

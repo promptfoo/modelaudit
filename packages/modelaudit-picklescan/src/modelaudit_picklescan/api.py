@@ -25,7 +25,7 @@ from importlib import metadata as importlib_metadata
 from pathlib import Path
 from typing import Any, BinaryIO, cast
 
-from ._storage_literals import StorageLiteralMatcher, base64_token_segments
+from ._storage_literals import _STANDARD_BASE64, StorageLiteralMatcher, base64_token_segments
 from .call_graph import (
     _BUILTIN_SINK_NAMES,
     _PYTORCH_FIXED_STORAGE_ITEM_SIZES,
@@ -157,7 +157,8 @@ _PICKLE_LITERAL_OPCODES = _PROTO0_1_LITERAL_OPCODES | _PICKLE_BINARY_BYTE_LITERA
 _BASE64_NESTED_LITERAL_TOKEN_RE = re.compile(
     rb"[A-Za-z0-9+/_-][A-Za-z0-9+/_=\-\s\r\n\t!\"#$%&'()*.,:;<>?@\[\]\\^`{|}~]{7,}"
 )
-_BASE64_NESTED_LITERAL_SEPARATOR_RE = re.compile(rb"[^A-Za-z0-9+/_=-]+")
+# Drop separators and normalize URL-safe tokens without allocating a fragment per match.
+_BASE64_SEPARATORS = re.sub(rb"[A-Za-z0-9+/_=-]", b"", bytes(range(256)))
 _HEX_NESTED_LITERAL_TOKEN_RE = re.compile(rb"[0-9A-Fa-f][0-9A-Fa-f\s\r\n\t]{15,}")
 _RAW_NESTED_TEXT_SECURITY_PICKLE_START_BYTES = b"\x80(cioRbP\x82\x83\x84"
 _RAW_NESTED_BINARY_SECURITY_PICKLE_START_BYTES = b"\x8c\x8d\x95"
@@ -2630,17 +2631,14 @@ def _literal_value_has_encoded_nested_security_pickle(value: bytes, *, nested_li
     if nested_literal_depth > _MAX_NESTED_LITERAL_SCAN_DEPTH:
         return True
     for match in _BASE64_NESTED_LITERAL_TOKEN_RE.finditer(value):
-        token = _BASE64_NESTED_LITERAL_SEPARATOR_RE.sub(b"", match.group(0)).translate(bytes.maketrans(b"-_", b"+/"))
+        token = match.group().translate(_STANDARD_BASE64, _BASE64_SEPARATORS)
         token_segments = base64_token_segments(token)
         if token_segments is None:
             return True
         for token_start, token_end in token_segments:
-            candidate_token = token[token_start:token_end]
+            candidate_token = token[token_start:token_end].rstrip(b"=")
             for shift in range(min(4, len(candidate_token))):
                 shifted_token = candidate_token[shift:]
-                shifted_token = shifted_token.rstrip(b"=")
-                if not shifted_token:
-                    continue
                 shifted_token += b"=" * (-len(shifted_token) % 4)
                 try:
                     decoded = base64.b64decode(shifted_token, validate=True)
@@ -2653,7 +2651,7 @@ def _literal_value_has_encoded_nested_security_pickle(value: bytes, *, nested_li
                 ):
                     return True
     for match in _HEX_NESTED_LITERAL_TOKEN_RE.finditer(value):
-        compact = re.sub(rb"\s+", b"", match.group(0))
+        compact = match.group().translate(None, b" \t\r\n\v\f")
         for shift in range(min(2, len(compact))):
             shifted_token = compact[shift:]
             shifted_token = shifted_token[: len(shifted_token) - (len(shifted_token) % 2)]
