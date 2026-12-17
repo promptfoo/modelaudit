@@ -241,7 +241,6 @@ class KerasH5Scanner(BaseKerasScanner):
     _HDF5_ATTRIBUTE_WORKER_MEMORY_BYTES: ClassVar[int] = 256 * 1024 * 1024
     _HDF5_ATTRIBUTE_WORKER_TIMEOUT_SECONDS: ClassVar[float] = 15.0
     _MAX_SERIALIZED_CONFIG_NODES: ClassVar[int] = 10_000
-    _WRAPPED_LAYER_SCAN_MODEL: ClassVar[dict[str, Any]] = {"class_name": "Sequential", "config": {"layers": []}}
 
     def __init__(self, config: dict[str, Any] | None = None):
         super().__init__(config)
@@ -1768,8 +1767,13 @@ class KerasH5Scanner(BaseKerasScanner):
                         details={"layer_class": redacted_layer_class, "expected_key": "config.layers"},
                     )
 
-            if not is_lambda_layer:
-                self._scan_wrapped_layer_config(layer_config, result)
+            # Recurse directly so wrapper chains use one frame per layer.
+            if not is_lambda_layer and "layer" in layer_config:
+                nested_layer = layer_config["layer"]
+                if isinstance(nested_layer, dict):
+                    self._scan_model_config({"class_name": "Sequential", "config": {"layers": [nested_layer]}}, result)
+                else:
+                    self._invalid_config_type(result, "wrapped_layer_invalid_type", "wrapped layer", nested_layer, dict)
 
         # Add layer counts to metadata
         result.metadata["layer_counts"] = layer_counts.counts
@@ -1844,22 +1848,6 @@ class KerasH5Scanner(BaseKerasScanner):
                 location=location,
                 details=details,
             )
-
-    def _scan_wrapped_layer_config(self, layer_config: Any, result: ScanResult) -> None:
-        """Scan wrapper-owned nested layer payloads such as `TimeDistributed.config.layer`."""
-        if not isinstance(layer_config, dict) or "layer" not in layer_config:
-            return
-
-        nested_layer = layer_config.get("layer")
-        if isinstance(nested_layer, dict):
-            synthetic_model_config = {
-                "class_name": self._WRAPPED_LAYER_SCAN_MODEL["class_name"],
-                "config": {"layers": [nested_layer]},
-            }
-            self._scan_model_config(synthetic_model_config, result)
-            return
-
-        self._invalid_config_type(result, "wrapped_layer_invalid_type", "wrapped layer", nested_layer, dict)
 
     _CONFIG_SYMBOL_FIELDS = ("config", "registered_name", "function", "function_name")
 
