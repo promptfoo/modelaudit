@@ -1,8 +1,4 @@
-"""Unified caching decorator for ModelAudit scanning operations.
-
-This module provides a single, consistent caching interface that eliminates
-duplicate caching logic between core.py and scanners/base.py.
-"""
+"""Cache complete scans from both core.scan_file and BaseScanner.scan_with_cache."""
 
 import functools
 import io
@@ -63,10 +59,7 @@ def _is_read_failure_aware_scanner_path(file_path: str) -> bool:
 def _is_read_failure_aware_content_route(file_path: str) -> bool:
     try:
         from ..file.detection import _looks_like_renamed_r_serialized_header, read_magic_bytes
-    except Exception:
-        return False
 
-    try:
         return _looks_like_renamed_r_serialized_header(read_magic_bytes(file_path, 16))
     except Exception:
         return False
@@ -74,11 +67,8 @@ def _is_read_failure_aware_content_route(file_path: str) -> bool:
 
 def should_bypass_cache_for_read_failure_aware_file(file_path: str) -> bool:
     """Bypass stale clean cache entries for formats with explicit read-failure outcomes."""
-    extension_is_read_failure_aware = (
-        os.path.splitext(file_path)[1].lower() in _READ_FAILURE_AWARE_CACHE_PROBE_EXTENSIONS
-    )
     return (
-        extension_is_read_failure_aware
+        os.path.splitext(file_path)[1].lower() in _READ_FAILURE_AWARE_CACHE_PROBE_EXTENSIONS
         or _is_read_failure_aware_content_route(file_path)
         or _is_read_failure_aware_scanner_path(file_path)
     )
@@ -157,16 +147,9 @@ def add_optional_dependency_availability_to_version_context(version_context: dic
     }
 
 
-def _hdf5_h5py_availability(file_path: str) -> bool | None:
-    """Return h5py availability for validated HDF5 files."""
-    if find_hdf5_signature_offset(file_path) is None:
-        return None
-    return _h5py_availability()
-
-
 def should_bypass_cache_for_missing_h5py(file_path: str) -> bool:
     """Bypass stale HDF5 cache entries when Keras H5 analysis is unavailable."""
-    return _hdf5_h5py_availability(file_path) is False
+    return find_hdf5_signature_offset(file_path) is not None and _h5py_availability() is False
 
 
 def should_bypass_cache_for_unavailable_hdf5_analysis(file_path: str) -> bool:
@@ -289,17 +272,9 @@ def should_bypass_cache_for_safetensors_header_limit(file_path: str, config: dic
 def _max_file_read_size_for_hash_deferral(config: dict[str, Any]) -> int:
     from ...scanners.base import BaseScanner
 
-    if "max_file_read_size" in config:
-        value = config["max_file_read_size"]
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            return BaseScanner.default_max_file_read_size
+    value = config.get("max_file_read_size")
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
         return value
-
-    if "max_file_size" in config:
-        value = config["max_file_size"]
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            return BaseScanner.default_max_file_read_size
-
     return BaseScanner.default_max_file_read_size
 
 
@@ -376,26 +351,6 @@ def should_defer_hash_for_pytorch_read_limit(
     )
 
 
-def _known_uncacheable_scan_result(result: Any) -> bool:
-    """Return True for ScanResult objects policy will reject without serialization."""
-    try:
-        from ...scanner_results import INCONCLUSIVE_SCAN_OUTCOME, ScanResult, normalize_unclassified_scan_failure
-    except Exception:
-        return False
-
-    if not isinstance(result, ScanResult):
-        return False
-
-    normalize_unclassified_scan_failure(result)
-    metadata = result.metadata
-    return (
-        result.success is False
-        or bool(metadata.get("operational_error"))
-        or bool(metadata.get("analysis_incomplete"))
-        or metadata.get("scan_outcome") == INCONCLUSIVE_SCAN_OUTCOME
-    )
-
-
 def _normalize_uncached_scan_result(result: Any) -> Any:
     """Preserve fail-closed ScanResult metadata on direct cache bypasses."""
     try:
@@ -425,69 +380,51 @@ def should_bypass_cache_for_max_file_size(file_path: str, config: dict[str, Any]
     return not should_use_advanced_handler(file_path)
 
 
-def _can_cache_file(file_path: str, cache_config: CacheConfiguration, raw_config: dict[str, Any]) -> bool:
-    """Check cheap exclusions and bounded format probes before any cache hashing."""
-    file_stat = os.stat(file_path)
-    file_ext = os.path.splitext(file_path)[1]
-
-    if not os.access(file_path, os.R_OK):
-        logger.debug(f"Bypassing cache for unreadable file: {file_path}")
-        return False
-
-    if should_bypass_cache_for_read_failure_aware_file(file_path):
-        logger.debug(f"Bypassing cache for read-failure-aware scanner: {file_path}")
-        return False
-
-    if should_bypass_cache_for_sharded_model(file_path):
-        logger.debug(f"Bypassing cache for sharded model family: {file_path}")
-        return False
-
-    if should_bypass_cache_for_openvino_sidecar(file_path):
-        logger.debug(f"Bypassing cache for OpenVINO sidecar-dependent scan: {file_path}")
-        return False
-
-    if should_bypass_cache_for_zip_entry_preflight(file_path, raw_config or {}):
-        logger.debug(f"Bypassing cache for bounded ZIP entry preflight: {file_path}")
-        return False
-
-    if should_bypass_cache_for_unavailable_hdf5_analysis(file_path):
-        logger.debug(f"Bypassing cache because HDF5 analysis is unavailable: {file_path}")
-        return False
-
-    if should_bypass_cache_for_file_backed_hdf5(file_path):
-        logger.debug(f"Bypassing cache for file-backed HDF5 inspection: {file_path}")
-        return False
-
-    if should_defer_hash_for_file_backed_onnx(file_path, raw_config or {}, file_stat.st_size):
-        logger.debug(f"Bypassing cache for file-backed ONNX inspection: {file_path}")
-        return False
-
-    if not cache_config.should_cache_file(file_stat.st_size, file_ext):
-        logger.debug(f"File {file_path} not suitable for caching, calling function directly")
-        return False
-
-    if should_bypass_cache_for_safetensors_header_limit(file_path, raw_config or {}):
-        logger.debug(f"Bypassing cache for bounded SafeTensors header failure: {file_path}")
-        return False
-    if should_bypass_cache_for_max_file_size(file_path, raw_config or {}, file_stat.st_size):
-        logger.debug(f"Bypassing cache for max_file_size rejection: {file_path}")
-        return False
-    if should_defer_hash_for_pytorch_read_limit(file_path, raw_config or {}, file_stat.st_size):
-        logger.debug(f"Bypassing cache for bounded PyTorch read-limit scan: {file_path}")
-        return False
-
-    return True
+def _cache_bypass_reason(path: str, cache: CacheConfiguration, config: dict[str, Any]) -> str | None:
+    """Stop at the first exclusion. Bounded probes must run before hashing or opening a cached result."""
+    size = os.stat(path).st_size
+    if not os.access(path, os.R_OK):
+        return "unreadable file"
+    if should_bypass_cache_for_read_failure_aware_file(path):
+        return "read-failure-aware scanner"
+    if should_bypass_cache_for_sharded_model(path):
+        return "sharded model family"
+    if should_bypass_cache_for_openvino_sidecar(path):
+        return "OpenVINO sidecar-dependent scan"
+    if should_bypass_cache_for_zip_entry_preflight(path, config):
+        return "bounded ZIP entry preflight"
+    if should_bypass_cache_for_unavailable_hdf5_analysis(path):
+        return "unavailable HDF5 analysis"
+    if should_bypass_cache_for_file_backed_hdf5(path):
+        return "file-backed HDF5 inspection"
+    if should_defer_hash_for_file_backed_onnx(path, config, size):
+        return "file-backed ONNX inspection"
+    if not cache.should_cache_file(size, os.path.splitext(path)[1]):
+        return "file outside cache policy"
+    if should_bypass_cache_for_safetensors_header_limit(path, config):
+        return "bounded SafeTensors header failure"
+    if should_bypass_cache_for_max_file_size(path, config, size):
+        return "max_file_size rejection"
+    if should_defer_hash_for_pytorch_read_limit(path, config, size):
+        return "bounded PyTorch read-limit scan"
+    return None
 
 
 def _cache_payload(result: Any) -> Any:
     """Keep incomplete results in memory and include private evidence in serialized results."""
-    if _known_uncacheable_scan_result(result):
-        return result
-    if hasattr(result, "to_dict"):
-        from ...scanner_results import ScanResult, normalize_unclassified_scan_failure
+    from ...scanner_results import INCONCLUSIVE_SCAN_OUTCOME, ScanResult, normalize_unclassified_scan_failure
 
-        if isinstance(result, ScanResult):
-            normalize_unclassified_scan_failure(result)
+    if isinstance(result, ScanResult):
+        normalize_unclassified_scan_failure(result)
+        metadata = result.metadata
+        if (
+            result.success is False
+            or metadata.get("operational_error")
+            or metadata.get("analysis_incomplete")
+            or metadata.get("scan_outcome") == INCONCLUSIVE_SCAN_OUTCOME
+        ):
+            return result
+    if hasattr(result, "to_dict"):
         return result.to_dict(include_private_metadata=True)
     if isinstance(result, dict):
         return result
@@ -554,28 +491,7 @@ def _lookup_or_scan(file_path: str, cache_config: CacheConfiguration, scan: Call
 
 
 def cached_scan(cache_enabled_key: str = "cache_enabled", cache_dir_key: str = "cache_dir") -> Callable[[F], F]:
-    """
-    Cache decorator for scan functions that take (path, config) arguments.
-
-    This decorator provides unified caching logic that can be applied to both
-    core-level scan functions and scanner-level scan methods.
-
-    Args:
-        cache_enabled_key: Config key to check if caching is enabled (default: "cache_enabled")
-        cache_dir_key: Config key for cache directory (default: "cache_dir")
-
-    Returns:
-        Decorated function with caching support
-
-    Usage:
-        @cached_scan()
-        def scan_file(path: str, config: Optional[dict] = None) -> ScanResult:
-            return scan_model(path, config)
-
-        @cached_scan()
-        def scan(self, path: str) -> ScanResult:
-            return self._actual_scan(path)
-    """
+    """Cache a scan(path, config) function or a scan(self, path) method using its standard cache settings."""
 
     def decorator(func: F) -> F:
         @functools.wraps(func)
@@ -584,26 +500,24 @@ def cached_scan(cache_enabled_key: str = "cache_enabled", cache_dir_key: str = "
             if not file_path:
                 logger.debug("No file path found, calling function directly")
                 return _normalize_uncached_scan_result(func(*args, **kwargs))
-
-            cache_config = CacheConfiguration(raw_config)
-            if not cache_config.enabled:
-                logger.debug(f"Cache disabled for {file_path}, calling function directly")
+            cache = CacheConfiguration(raw_config)
+            if not cache.enabled:
+                logger.debug("Cache disabled for %s, calling function directly", file_path)
                 return _normalize_uncached_scan_result(func(*args, **kwargs))
 
-            # Check if file should be cached based on characteristics
             try:
-                if not _can_cache_file(file_path, cache_config, raw_config):
+                reason = _cache_bypass_reason(file_path, cache, raw_config)
+                if reason is not None:
+                    logger.debug("Bypassing cache for %s: %s", reason, file_path)
                     return _normalize_uncached_scan_result(func(*args, **kwargs))
             except OSError:
-                # File doesn't exist or can't be accessed, call function directly
-                logger.debug(f"Cannot access {file_path}, calling function directly")
+                logger.debug("Cannot access %s, calling function directly", file_path)
                 return _normalize_uncached_scan_result(func(*args, **kwargs))
 
-            # Use cache manager for cache-enabled operations
             try:
-                return _lookup_or_scan(file_path, cache_config, lambda: func(*args, **kwargs))
-            except Exception as e:
-                logger.warning(f"Cache system error for {file_path}: {e}. Falling back to direct execution.")
+                return _lookup_or_scan(file_path, cache, lambda: func(*args, **kwargs))
+            except Exception as exc:
+                logger.warning("Cache system error for %s: %s. Falling back to direct execution.", file_path, exc)
                 return _normalize_uncached_scan_result(func(*args, **kwargs))
 
         return wrapper  # type: ignore[return-value]
@@ -612,15 +526,5 @@ def cached_scan(cache_enabled_key: str = "cache_enabled", cache_dir_key: str = "
 
 
 def scan_with_cache(scan_func: Callable) -> Callable:
-    """
-    Alternative decorator for explicit caching without configuration keys.
-
-    This is a simpler version that assumes standard config structure.
-
-    Args:
-        scan_func: The scan function to wrap with caching
-
-    Returns:
-        Cache-wrapped function
-    """
+    """Apply cached_scan with its default options."""
     return cached_scan()(scan_func)
