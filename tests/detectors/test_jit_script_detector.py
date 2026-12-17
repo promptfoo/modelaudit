@@ -10116,3 +10116,22 @@ def _assert_late_prefix_typed_alias(case_alias_source: bytes) -> None:
 
     assert typed_aliases["wb"] == "webbrowser"
     assert aliases["alias"] == frozenset({("webbrowser", "open", False)})
+
+
+@pytest.mark.parametrize(
+    ("data", "kind", "include_builtin"),
+    [
+        (b"torch.ops.aten.system", "dangerous_operation", True),
+        (b"torch.jit.save exec(", "torchscript_serialization_injection", True),
+        (b"torch.jit.freeze add_module", "torchscript_graph_manipulation", False),
+    ],
+)
+def test_jit_explicit_nulls_in_sparse_reports(data: bytes, kind: str, include_builtin: bool) -> None:
+    findings = JITScriptDetector().scan_model(data, "pytorch")
+    finding = next(f for f in findings if f.type == kind)
+    sparse = finding.model_dump(exclude_unset=True, by_alias=True)
+
+    assert sparse["code_snippet"] is None
+    assert ("builtin" in sparse) == include_builtin
+    assert ("import" in sparse) == include_builtin
+    assert "details" not in sparse

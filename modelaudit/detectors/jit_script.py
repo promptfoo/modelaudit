@@ -17,6 +17,8 @@ import re
 import textwrap
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import suppress
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
 
 from modelaudit.detectors._jit_builtins import (
@@ -43,6 +45,12 @@ def create_jit_finding(**kwargs: Any) -> "JITScriptFinding":
     if "import_" in kwargs:
         kwargs["import"] = kwargs.pop("import_")
     return JITScriptFinding(**kwargs)
+
+
+# Preserve explicit nulls for callers using model_dump(exclude_unset=True).
+_finding = partial(
+    create_jit_finding, pattern=None, framework=None, code_snippet=None, operation=None, builtin=None, import_=None
+)
 
 
 # Dangerous TorchScript operations that can execute arbitrary code
@@ -9630,7 +9638,7 @@ def _embedded_python_analysis_incomplete_finding(
     if candidates_count is not None:
         details["candidate_snippets"] = candidates_count
 
-    return create_jit_finding(
+    return _finding(
         message=message,
         severity="INFO",
         context=context,
@@ -13566,43 +13574,27 @@ def _compact_snippet_typed_print_overwrite_replay(
                         conditional=is_conditionally_evaluated_typed_call(node),
                     )
                     continue
-                if (
-                    active_dict_update_reference(reference)
-                    and node.args
-                    and (
-                        update_owner := owner_name(
-                            node.args[0],
-                            active_mapping_aliases,
-                            active_typed_aliases,
+                # Dict descriptors take the mapping as the first argument. Aliases
+                # can be shadowed, so keep their proof separate from bound methods.
+                if active_dict_update_reference(reference) and node.args:
+                    update_owner = owner_name(node.args[0], active_mapping_aliases, active_typed_aliases)
+                    if update_owner is not None:
+                        record_nested_typed_calls(node, active_typed_aliases)
+                        record_update(
+                            update_owner,
+                            node,
+                            conditional=(
+                                is_conditionally_evaluated_typed_call(node)
+                                or uncertain_dict_mutator_reference(reference)
+                            ),
                         )
-                    )
-                    is not None
-                ):
-                    record_nested_typed_calls(node, active_typed_aliases)
-                    record_update(
-                        update_owner,
-                        node,
-                        conditional=(
-                            is_conditionally_evaluated_typed_call(node) or uncertain_dict_mutator_reference(reference)
-                        ),
-                    )
-                    continue
+                        continue
                 if active_dict_setitem_reference(reference) and len(node.args) >= 3:
-                    if (
-                        setitem_owner := owner_name(
-                            node.args[0],
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    ) is not None:
+                    setitem_owner = owner_name(node.args[0], active_mapping_aliases, active_typed_aliases)
+                    if setitem_owner is not None:
                         member_name = _static_getattr_member_name(node.args[1])
                         if member_name is None:
-                            safe_members.difference_update(
-                                {member for member in safe_members if member[0] == setitem_owner}
-                            )
-                            deleted_members.difference_update(
-                                {member for member in deleted_members if member[0] == setitem_owner}
-                            )
+                            invalidate_owner_state(setitem_owner)
                         else:
                             record_member(
                                 setitem_owner,
@@ -13624,104 +13616,34 @@ def _compact_snippet_typed_print_overwrite_replay(
                         ),
                     )
                     continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "clear"
-                    and (
-                        clear_owner := owner_name(
-                            node.func.value,
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    )
-                    is not None
-                ):
-                    invalidate_owner_state(clear_owner)
+
+                if not isinstance(node.func, ast.Attribute):
                     continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr in {"update", "__ior__"}
-                    and (
-                        update_owner := owner_name(
-                            node.func.value,
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    )
-                    is not None
-                ):
+                method = node.func.attr
+                if method not in {"clear", "update", "__ior__", "__setitem__", "setdefault", "pop", "__delitem__"}:
+                    continue
+                mapping_owner = owner_name(node.func.value, active_mapping_aliases, active_typed_aliases)
+                if mapping_owner is None:
+                    continue
+                if method == "clear":
+                    invalidate_owner_state(mapping_owner)
+                elif method in {"update", "__ior__"}:
                     record_nested_typed_calls(node, active_typed_aliases)
-                    record_update(
-                        update_owner,
-                        node,
-                        conditional=is_conditionally_evaluated_typed_call(node),
-                    )
-                    continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "__setitem__"
-                    and (
-                        setitem_owner := owner_name(
-                            node.func.value,
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    )
-                    is not None
-                    and len(node.args) >= 2
-                ):
+                    record_update(mapping_owner, node, conditional=is_conditionally_evaluated_typed_call(node))
+                elif method in {"__setitem__", "setdefault"} and len(node.args) >= 2:
                     member_name = _static_getattr_member_name(node.args[0])
-                    if member_name is None:
-                        safe_members.difference_update(
-                            {member for member in safe_members if member[0] == setitem_owner}
-                        )
-                        deleted_members.difference_update(
-                            {member for member in deleted_members if member[0] == setitem_owner}
-                        )
+                    if method == "__setitem__" and member_name is None:
+                        invalidate_owner_state(mapping_owner)
                     else:
-                        record_member(
-                            setitem_owner,
+                        write_member = record_member if method == "__setitem__" else record_member_setdefault
+                        write_member(
+                            mapping_owner,
                             member_name,
                             node.args[1],
                             conditional=is_conditionally_evaluated_typed_call(node),
                         )
-                    continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "setdefault"
-                    and (
-                        setdefault_owner := owner_name(
-                            node.func.value,
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    )
-                    is not None
-                    and len(node.args) >= 2
-                ):
-                    record_member_setdefault(
-                        setdefault_owner,
-                        _static_getattr_member_name(node.args[0]),
-                        node.args[1],
-                        conditional=is_conditionally_evaluated_typed_call(node),
-                    )
-                    continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr in {"pop", "__delitem__"}
-                    and (
-                        delete_owner := owner_name(
-                            node.func.value,
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    )
-                    is not None
-                    and node.args
-                    and not is_conditionally_evaluated_typed_call(node)
-                ):
-                    record_member_delete(delete_owner, _static_getattr_member_name(node.args[0]))
-                    continue
+                elif method in {"pop", "__delitem__"} and node.args and not is_conditionally_evaluated_typed_call(node):
+                    record_member_delete(mapping_owner, _static_getattr_member_name(node.args[0]))
             for named_expression in _deterministic_named_expressions(
                 value,
                 eager_generator_consumers=eager_generator_consumers,
@@ -14595,6 +14517,29 @@ _CODE_EXECUTION_PATTERN_BUILTINS = {
 }
 
 
+def _import_names(node: ast.Import | ast.ImportFrom) -> Iterator[str]:
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            yield alias.name
+    elif node.module:
+        yield node.module
+
+
+def _dangerous_imports(node: ast.Import | ast.ImportFrom) -> Iterator[str]:
+    """Map imports to their configured module roots, including dotted names."""
+    for name in _import_names(node):
+        for root in DANGEROUS_IMPORTS:
+            if name == root or name.startswith(f"{root}."):
+                yield root
+
+
+def _operation_text(data: bytes) -> str:
+    try:
+        return data.decode("utf-8", errors="ignore")
+    except Exception:
+        return str(data)
+
+
 def _has_saved_python_function(data: bytes) -> bool:
     return (b"SavedFunction" in data or b"saved_model.pb" in data) and (
         b"python_function" in data or b"function_spec" in data
@@ -14631,10 +14576,8 @@ class JITScriptDetector:
     @staticmethod
     def _looks_like_dangerous_python_source(data: bytes) -> bool:
         """Return whether marker-free bytes look like dangerous embedded Python source."""
-        bounded = data
         try:
-            source = textwrap.dedent(bounded.decode("utf-8"))
-            full_tree = ast.parse(source)
+            full_tree = ast.parse(textwrap.dedent(data.decode("utf-8")))
         except (SyntaxError, UnicodeDecodeError, ValueError):
             return False
 
@@ -14680,46 +14623,24 @@ class JITScriptDetector:
         if JITScriptDetector._dangerous_builtin_calls_in_tree(tree):
             return True
 
-        def is_dangerous_import(module_name: str) -> bool:
-            return any(
-                module_name == dangerous_import or module_name.startswith(f"{dangerous_import}.")
-                for dangerous_import in DANGEROUS_IMPORTS
-            )
-
-        def dotted_name(node: ast.AST) -> str | None:
-            if isinstance(node, ast.Name):
-                return node.id
-            if isinstance(node, ast.Attribute):
-                parent = dotted_name(node.value)
-                return f"{parent}.{node.attr}" if parent else None
-            return None
-
         for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                if any(is_dangerous_import(alias.name) for alias in node.names):
-                    return True
-            elif isinstance(node, ast.ImportFrom):
-                if node.module and is_dangerous_import(node.module):
-                    return True
-            elif isinstance(node, ast.Call):
-                operation = dotted_name(node.func)
-                if operation is None:
-                    continue
-                if operation in {
-                    "socket.socket",
-                    "socket.create_connection",
-                    "urllib.urlopen",
-                    "urllib.request.urlopen",
-                    "requests.get",
-                    "requests.post",
-                    "requests.put",
-                    "requests.delete",
-                    "subprocess.call",
-                    "subprocess.run",
-                    "subprocess.Popen",
-                    "subprocess.check_output",
-                }:
-                    return True
+            if isinstance(node, (ast.Import, ast.ImportFrom)) and any(_dangerous_imports(node)):
+                return True
+            if isinstance(node, ast.Call) and _simple_reference_name(node.func) in {
+                "socket.socket",
+                "socket.create_connection",
+                "urllib.urlopen",
+                "urllib.request.urlopen",
+                "requests.get",
+                "requests.post",
+                "requests.put",
+                "requests.delete",
+                "subprocess.call",
+                "subprocess.run",
+                "subprocess.Popen",
+                "subprocess.check_output",
+            }:
+                return True
         return False
 
     @staticmethod
@@ -14739,11 +14660,9 @@ class JITScriptDetector:
         except RecursionError:
             return visitor.findings
         class_visitor = _ClassInstanceBuiltinVisitor(dangerous_builtins)
-        try:
+        # Keep both visitors' findings up to the recursion limit.
+        with suppress(RecursionError):
             class_visitor.visit(tree)
-        except RecursionError:
-            visitor.findings.update(class_visitor.findings)
-            return visitor.findings
         visitor.findings.update(class_visitor.findings)
         return visitor.findings
 
@@ -14766,20 +14685,38 @@ class JITScriptDetector:
 
     @staticmethod
     def _dangerous_imports_in_tree(tree: ast.AST) -> set[str]:
-        dangerous_imports: set[str] = set()
-        for node in ast.walk(tree):
-            imported_modules: list[str] = []
-            if isinstance(node, ast.Import):
-                imported_modules.extend(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module is not None:
-                imported_modules.append(node.module)
-            for module_name in imported_modules:
-                dangerous_imports.update(
-                    dangerous_import
-                    for dangerous_import in DANGEROUS_IMPORTS
-                    if module_name == dangerous_import or module_name.startswith(f"{dangerous_import}.")
-                )
-        return dangerous_imports
+        return {
+            module
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+            for module in _dangerous_imports(node)
+        }
+
+    def _operation_findings(
+        self, data: bytes, context: str, framework: Literal["TorchScript", "TensorFlow"]
+    ) -> list["JITScriptFinding"]:
+        torchscript = framework == "TorchScript"
+        operations = self.dangerous_torch_ops if torchscript else self.dangerous_tf_ops
+        text = _operation_text(data)
+        return [
+            _finding(
+                message=f"Dangerous {framework} operation found: {op}",
+                severity="CRITICAL",
+                context=context,
+                pattern=op if torchscript else None,
+                recommendation=(
+                    "Review the model source - this operation can execute arbitrary code"
+                    if torchscript
+                    else "This operation can execute arbitrary Python code"
+                ),
+                confidence=1.0 if torchscript else 0.9,
+                framework=framework,
+                type="dangerous_operation",
+                operation=op,
+            )
+            for op in operations
+            if op in text
+        ]
 
     def scan_torchscript(
         self,
@@ -14797,35 +14734,12 @@ class JITScriptDetector:
         Returns:
             List of findings with details
         """
-        findings = []
-
-        # Convert to string for pattern matching
-        try:
-            text_data = data.decode("utf-8", errors="ignore")
-        except Exception:
-            text_data = str(data)
-
-        # Check for dangerous Torch operations
-        for op in self.dangerous_torch_ops:
-            if op in text_data:
-                findings.append(
-                    create_jit_finding(
-                        message=f"Dangerous TorchScript operation found: {op}",
-                        severity="CRITICAL",
-                        context=context,
-                        pattern=op,
-                        recommendation="Review the model source - this operation can execute arbitrary code",
-                        confidence=1.0,
-                        framework="TorchScript",
-                        type="dangerous_operation",
-                        operation=op,
-                    )
-                )
+        findings = self._operation_findings(data, context, "TorchScript")
 
         # Check for TorchScript markers
         if self.strict_mode and (b"TorchScript" in data or b"torch.jit" in data):
             findings.append(
-                create_jit_finding(
+                _finding(
                     message="TorchScript JIT compilation detected",
                     severity="WARNING",
                     context=context,
@@ -14842,13 +14756,12 @@ class JITScriptDetector:
         if source_like_embedded_python is None:
             source_like_embedded_python = _has_source_like_embedded_python_start(data)
         if source_like_embedded_python:
-            code_findings = self._extract_and_check_python_code(data, "TorchScript", context)
-            findings.extend(code_findings)
+            findings.extend(self._extract_and_check_python_code(data, "TorchScript", context))
 
         # Check for pickle within TorchScript (common attack vector)
         if b"GLOBAL" in data and b"torch" in data:
             findings.append(
-                create_jit_finding(
+                _finding(
                     message="Embedded pickle data in TorchScript model",
                     severity="WARNING",
                     context=context,
@@ -14871,36 +14784,14 @@ class JITScriptDetector:
         Returns:
             List of findings with details
         """
-        findings: list[JITScriptFinding] = []
-
-        # Convert to string for pattern matching
-        try:
-            text_data = data.decode("utf-8", errors="ignore")
-        except Exception:
-            text_data = str(data)
-
-        # Check for dangerous TF operations
-        for op in self.dangerous_tf_ops:
-            if op in text_data:
-                findings.append(
-                    create_jit_finding(
-                        message=f"Dangerous TensorFlow operation found: {op}",
-                        severity="CRITICAL",
-                        context=context,
-                        recommendation="This operation can execute arbitrary Python code",
-                        confidence=0.9,
-                        framework="TensorFlow",
-                        type="dangerous_operation",
-                        operation=op,
-                    )
-                )
+        findings = self._operation_findings(data, context, "TensorFlow")
 
         # Check for SavedFunction markers
         if (b"SavedFunction" in data or b"saved_model.pb" in data) and (
             b"py_func" in data or b"numpy_function" in data
         ):
             findings.append(
-                create_jit_finding(
+                _finding(
                     message="TensorFlow py_func/numpy_function allows arbitrary code execution",
                     severity="CRITICAL",
                     context=context,
@@ -14917,7 +14808,7 @@ class JITScriptDetector:
         # Check for Keras Lambda layers (can contain arbitrary code)
         if b"Lambda" in data and b"keras" in data:
             findings.append(
-                create_jit_finding(
+                _finding(
                     message="Keras Lambda layer detected - may contain arbitrary code",
                     severity="WARNING",
                     context=context,
@@ -14940,14 +14831,12 @@ class JITScriptDetector:
         Returns:
             List of findings with details
         """
-        from modelaudit.models import JITScriptFinding
-
         findings: list[JITScriptFinding] = []
 
         # Check for custom operators (potential security risk)
         if b"custom_op" in data or b"ai.onnx.contrib" in data:
             findings.append(
-                create_jit_finding(
+                _finding(
                     message="Custom ONNX operator detected",
                     severity="WARNING",
                     context=context,
@@ -14965,7 +14854,7 @@ class JITScriptDetector:
         )
         if python_op_pattern.search(data):
             findings.append(
-                create_jit_finding(
+                _finding(
                     message="Python operator in ONNX model - can execute arbitrary code",
                     severity="CRITICAL",
                     context=context,
@@ -14979,7 +14868,7 @@ class JITScriptDetector:
         # Check for function extensions
         if b"onnx.function" in data:
             findings.append(
-                create_jit_finding(
+                _finding(
                     message="ONNX function extension detected",
                     severity="INFO",
                     context=context,
@@ -15011,8 +14900,6 @@ class JITScriptDetector:
         Returns:
             List of findings from code analysis
         """
-        from modelaudit.models import JITScriptFinding
-
         findings: list[JITScriptFinding] = []
 
         if not self.check_ast:
@@ -15108,7 +14995,7 @@ class JITScriptDetector:
 
         def report_builtin(builtin: str, source: str) -> None:
             findings.append(
-                create_jit_finding(
+                _finding(
                     message=f"Dangerous builtin '{builtin}' used in embedded code",
                     severity="CRITICAL",
                     context=context,
@@ -15171,7 +15058,7 @@ class JITScriptDetector:
                     )
                     if has_dangerous_import:
                         findings.append(
-                            create_jit_finding(
+                            _finding(
                                 message=f"Dangerous import '{dangerous_import}' in embedded code",
                                 severity="CRITICAL",
                                 context=context,
@@ -15310,7 +15197,7 @@ class JITScriptDetector:
                     continue
             if pattern_match:  # Limit search size
                 findings.append(
-                    create_jit_finding(
+                    _finding(
                         message=description,
                         severity="CRITICAL",
                         context=context,
@@ -15334,39 +15221,37 @@ class JITScriptDetector:
     ) -> list["JITScriptFinding"]:
         """Report exact imports and direct builtin calls in AST traversal order."""
         findings: list[JITScriptFinding] = []
-        if resolved_dangerous_builtins is None:
-            resolved_dangerous_builtins = self._dangerous_builtin_calls_in_tree(tree)
-        dangerous_builtin_calls = resolved_dangerous_builtins
+        dangerous_builtin_calls = (
+            self._dangerous_builtin_calls_in_tree(tree)
+            if resolved_dangerous_builtins is None
+            else resolved_dangerous_builtins
+        )
 
         class DangerousNodeVisitor(ast.NodeVisitor):
-            def report_import(self, name: str, *, from_import: bool = False) -> None:
-                if name in DANGEROUS_IMPORTS:
-                    label = "import from" if from_import else "import"
-                    findings.append(
-                        create_jit_finding(
-                            message=f"AST analysis: Dangerous {label} '{name}'",
-                            severity="CRITICAL",
-                            context=context,
-                            recommendation="Remove dangerous imports to prevent code execution",
-                            confidence=0.9,
-                            framework=framework,
-                            type="ast_dangerous_import",
-                            import_=name,
+            def visit_Import(self, node: ast.Import | ast.ImportFrom) -> None:
+                # AST findings identify exact imports, unlike the broader module root check.
+                label = "import" if isinstance(node, ast.Import) else "import from"
+                for name in _import_names(node):
+                    if name in DANGEROUS_IMPORTS:
+                        findings.append(
+                            _finding(
+                                message=f"AST analysis: Dangerous {label} '{name}'",
+                                severity="CRITICAL",
+                                context=context,
+                                recommendation="Remove dangerous imports to prevent code execution",
+                                confidence=0.9,
+                                framework=framework,
+                                type="ast_dangerous_import",
+                                import_=name,
+                            )
                         )
-                    )
 
-            def visit_Import(self, node: ast.Import) -> None:
-                for alias in node.names:
-                    self.report_import(alias.name)
-
-            def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-                if node.module:
-                    self.report_import(node.module, from_import=True)
+            visit_ImportFrom = visit_Import
 
             def visit_Call(self, node: ast.Call) -> None:
                 if isinstance(node.func, ast.Name) and node.func.id in dangerous_builtin_calls:
                     findings.append(
-                        create_jit_finding(
+                        _finding(
                             message=f"AST analysis: Dangerous function call '{node.func.id}'",
                             severity="CRITICAL",
                             context=context,
@@ -15386,10 +15271,7 @@ class JITScriptDetector:
         """Advanced TorchScript vulnerability scanning for sophisticated attacks"""
         findings: list[JITScriptFinding] = []
 
-        try:
-            text_data = data.decode("utf-8", errors="ignore")
-        except Exception:
-            text_data = str(data)
+        text_data = _operation_text(data)
 
         def scan(
             patterns: tuple[tuple[str, str], ...],
@@ -15400,6 +15282,7 @@ class JITScriptDetector:
             confidence: float,
             recommendation: str,
             flags: int = 0,
+            **fields: None,
         ) -> None:
             for pattern, description in patterns:
                 if re.search(pattern, text_data, re.IGNORECASE | flags):
@@ -15413,6 +15296,9 @@ class JITScriptDetector:
                             recommendation=recommendation,
                             context=context,
                             framework="TorchScript",
+                            code_snippet=None,
+                            operation=None,
+                            **fields,
                         )
                     )
 
@@ -15425,6 +15311,8 @@ class JITScriptDetector:
                 (r"pickle\.loads.*torch", "Unsafe pickle deserialization with torch"),
             ),
             kind="torchscript_serialization_injection",
+            builtin=None,
+            import_=None,
             heading="TorchScript serialization vulnerability",
             severity="CRITICAL",
             confidence=0.9,
@@ -15440,6 +15328,8 @@ class JITScriptDetector:
                 (r"torch\.jit\.unused.*__import__", "Unused decorator bypass"),
             ),
             kind="torchscript_module_manipulation",
+            builtin=None,
+            import_=None,
             heading="TorchScript module manipulation",
             severity="HIGH",
             confidence=0.8,
@@ -15634,7 +15524,7 @@ def detect_jit_script_risks(file_path: str, max_size: int = 500 * 1024 * 1024) -
 
     if not os.path.exists(file_path):
         return [
-            create_jit_finding(
+            _finding(
                 message=f"File not found: {file_path}",
                 severity="WARNING",
                 context=file_path,
@@ -15647,7 +15537,7 @@ def detect_jit_script_risks(file_path: str, max_size: int = 500 * 1024 * 1024) -
     file_size = os.path.getsize(file_path)
     if file_size > max_size:
         return [
-            create_jit_finding(
+            _finding(
                 message=f"File too large: {file_size} bytes (max: {max_size})",
                 severity="INFO",
                 context=file_path,
