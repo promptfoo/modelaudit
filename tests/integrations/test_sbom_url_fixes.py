@@ -10,7 +10,7 @@ import json
 import os
 import sys
 import time
-from collections import ChainMap, UserDict
+from collections import ChainMap, UserDict, UserString
 from contextlib import nullcontext
 from pathlib import Path
 from types import MappingProxyType, ModuleType, SimpleNamespace
@@ -1116,3 +1116,22 @@ def test_legacy_sbom_scores_mapping_issues() -> None:
     ]
     components = json.loads(generate_sbom([a, b], {"issues": issues}))["components"]
     assert _component_property_values(components, "risk_score") == {a: "5", b: "3"}
+
+
+def test_legacy_sbom_scores_string_wrappers_without_hashing_them() -> None:
+    class Label(str):
+        def __eq__(self, other: object) -> bool:
+            return super().__eq__(other)
+
+        def __str__(self) -> str:
+            return f"label: {super().__str__()}"
+
+    path = "s3://example/model.pkl"
+    issues = [
+        UserDict({"location": UserString(path), "severity": Label("critical")}),
+        MappingProxyType({"location": Label(path), "severity": UserString("warning")}),
+        {"location": path, "severity": Label("info")},
+        {"location": path, "severity": IssueSeverity.CRITICAL},
+    ]
+    components = json.loads(generate_sbom([path], {"issues": issues}))["components"]
+    assert _component_property_values(components, "risk_score") == {path: "8"}

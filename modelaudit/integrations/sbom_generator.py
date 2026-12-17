@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import stat
+from collections import UserString
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from importlib.metadata import version as _pkg_version
@@ -457,18 +458,25 @@ def _trusted_metadata_fallback_paths(assets: Iterable[Any] | None) -> set[str]:
     }
 
 
+def _score_key(value: object) -> str | None:
+    """Index by the underlying text, even if a caller customizes __str__ or disables hashing."""
+    if isinstance(value, UserString):
+        value = value.data
+    return str.__str__(value) if isinstance(value, str) else None
+
+
 def _risk_scores(issues: Iterable[Any], *, typed: bool) -> dict[str, int]:
     """Aggregate once by producer location, respecting each entrypoint's severity type."""
     scores: dict[str, int] = {}
     weights = {"critical": 5, "warning": 2, "info": 1}
     for record in issues:
         issue = finding_identity(record)
-        path = issue.location if typed else issue.get("location")
+        path = _score_key(issue.location if typed else issue.get("location"))
         severity = issue.severity if typed else issue.get("severity")
         if typed:
             severity = severity.value if isinstance(severity, IssueSeverity) else None
-        if isinstance(path, str) and isinstance(severity, str):
-            scores[path] = min(10, scores.get(path, 0) + weights.get(severity, 0))
+        if path is not None and (level := _score_key(severity)) is not None:
+            scores[path] = min(10, scores.get(path, 0) + weights.get(level, 0))
     return scores
 
 
