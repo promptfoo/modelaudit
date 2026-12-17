@@ -2,7 +2,7 @@ import itertools
 import json
 import os
 import re
-from collections.abc import Container, Mapping, MutableMapping
+from collections.abc import Callable, Container, Mapping, MutableMapping
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -196,25 +196,12 @@ def load_spdx_license_data(download: bool = False) -> dict[str, Any]:
     return _SPDX_LICENSES
 
 
-# File extensions that commonly contain license information
+# Only LICENSE and LICENCE accept Markdown, the remaining names are plain text.
 LICENSE_FILES = {
-    "license",
-    "license.txt",
-    "license.md",
-    "licence",
-    "licence.txt",
-    "licence.md",
-    "copying",
-    "copying.txt",
-    "copyright",
-    "copyright.txt",
-    "notice",
-    "notice.txt",
-    "legal",
-    "legal.txt",
-    "terms",
-    "terms.txt",
-}
+    name + suffix
+    for name in ("license", "licence", "copying", "copyright", "notice", "legal", "terms")
+    for suffix in ("", ".txt")
+} | {"license.md", "licence.md"}
 
 
 # Dataset file patterns that often lack proper licensing
@@ -265,15 +252,7 @@ def extract_copyright_notices(file_path: str, max_lines: int = 50) -> list[Copyr
 
 
 def find_license_files(directory: str) -> list[str]:
-    """
-    Find license files in a directory.
-
-    Args:
-        directory: Directory to search
-
-    Returns:
-        List of paths to license files
-    """
+    """Find license files through the first three subdirectory levels."""
     license_files: list[str] = []
 
     if not os.path.isdir(directory):
@@ -332,28 +311,8 @@ def detect_unlicensed_datasets(
     return unlicensed
 
 
-def _get_license_info_from_metadata(metadata: Any) -> object | None:
-    if isinstance(metadata, dict):
-        return metadata.get("license_info")
-    if hasattr(metadata, "license_info"):
-        license_info: object | None = metadata.license_info
-        return license_info
-    if hasattr(metadata, "get"):
-        license_info = metadata.get("license_info")
-        return license_info
-    return None
-
-
 def _is_ml_config_file(filename: str) -> bool:
-    """
-    Determine if a filename represents an ML configuration file.
-
-    Args:
-        filename: Lowercase filename to check
-
-    Returns:
-        True if this appears to be an ML configuration file
-    """
+    """Check a lowercase filename for a known ML configuration."""
     return filename in {
         "config.json",
         "model.json",
@@ -377,15 +336,7 @@ def _is_ml_config_file(filename: str) -> bool:
 
 
 def _is_ml_model_directory(file_paths: list[str]) -> bool:
-    """
-    Determine if the file paths represent an ML model directory.
-
-    Args:
-        file_paths: List of file paths to analyze
-
-    Returns:
-        True if this appears to be an ML model directory
-    """
+    """Recognize a model marker or the combination of weights and configuration."""
     ml_indicators = {
         "config.json",
         "model.json",
@@ -419,26 +370,37 @@ def _spdx_id(license_info: Any) -> str | None:
     return spdx_id if isinstance(spdx_id, str) else None
 
 
-def detect_agpl_components(scan_results: dict[str, Any] | Any) -> list[str]:
-    """Find files that declare AGPL, counting each file once."""
+def _files_with_license(file_metadata: Mapping[str, Any], matches: Callable[[Any], bool]) -> list[str]:
+    """Count each file once per warning, preserving the scan order."""
     return [
         path
-        for path, metadata in scan_results.get("file_metadata", {}).items()
-        if any("AGPL" in (_spdx_id(info) or "") for info in metadata.get("license_info", []))
+        for path, metadata in file_metadata.items()
+        if any(matches(info) for info in metadata.get("license_info", []))
     ]
 
 
-def _license_warning(files: list[str], severity: str, message: str, **details: str) -> dict[str, Any]:
-    return {
-        "type": "license_warning",
-        "severity": severity,
-        "message": message,
-        "details": {"files": files[:5], "total_count": len(files), **details},
-    }
+def detect_agpl_components(scan_results: Any) -> list[str]:
+    """Find files that declare AGPL, counting each file once."""
+    return _files_with_license(scan_results.get("file_metadata", {}), lambda info: "AGPL" in (_spdx_id(info) or ""))
+
+
+def _add_license_warning(
+    warnings: list[dict[str, Any]], files: list[str], severity: str, message: str, **details: str
+) -> None:
+    if files:
+        warnings.append(
+            {
+                "type": "license_warning",
+                "severity": severity,
+                "message": message,
+                "details": {"files": files[:5], "total_count": len(files), **details},
+            }
+        )
 
 
 def check_spdx_license_issues(scan_results: dict[str, Any], strict: bool = False) -> list[dict[str, Any]]:
     """Report files that declare deprecated SPDX license identifiers."""
+
     deprecated_files: list[str] = []
     for file_path, metadata in scan_results.get("file_metadata", {}).items():
         for license_info in metadata.get("license_info", []):
@@ -447,64 +409,50 @@ def check_spdx_license_issues(scan_results: dict[str, Any], strict: bool = False
                 deprecated_files.append(file_path)
                 break
 
-    if not deprecated_files:
-        return []
-    return [
-        _license_warning(
-            deprecated_files,
-            "error" if strict else "warning",
-            f"Deprecated licenses detected ({len(deprecated_files)} files).",
-        )
-    ]
+    warnings: list[dict[str, Any]] = []
+    _add_license_warning(
+        warnings,
+        deprecated_files,
+        "error" if strict else "warning",
+        f"Deprecated licenses detected ({len(deprecated_files)} files).",
+    )
+    return warnings
 
 
-def check_commercial_use_warnings(scan_results: dict[str, Any] | Any, *, strict: bool = False) -> list[dict[str, Any]]:
-    """
-    Check for common license warnings related to commercial use.
+def check_commercial_use_warnings(scan_results: Any, *, strict: bool = False) -> list[dict[str, Any]]:
+    """Report potential obligations. Strict mode escalates non-commercial and deprecated licenses."""
+    warnings: list[dict[str, Any]] = []
+    agpl = detect_agpl_components(scan_results)
+    _add_license_warning(
+        warnings,
+        agpl,
+        "warning",
+        f"AGPL-licensed components detected ({len(agpl)} files). Review network use restrictions for SaaS deployment.",
+        license_type="AGPL",
+        impact="Requires source code disclosure for network services",
+    )
 
-    Args:
-        scan_results: Scan results dictionary
-        strict: Report non-commercial licenses and deprecated SPDX identifiers as errors
-
-    Returns:
-        List of warning dictionaries
-    """
-    warnings = []
-
-    # Check for AGPL components
-    agpl_files = detect_agpl_components(scan_results)
-    if agpl_files:
-        warnings.append(
-            _license_warning(
-                agpl_files,
-                "warning",
-                f"AGPL-licensed components detected ({len(agpl_files)} files). Review network use "
-                "restrictions for SaaS deployment.",
-                license_type="AGPL",
-                impact="Requires source code disclosure for network services",
-            )
-        )
-
-    # Check for datasets with unspecified licenses
-    # Only warn if we have multiple files or files that are clearly datasets
     file_metadata = scan_results.get("file_metadata", {})
-    all_files = list(file_metadata.keys())
+    # Preserve completed (possibly empty) scans without rereading headers.
     license_info_by_path = {}
     known_non_dataset_paths = set()
-    for file_path, metadata in file_metadata.items():
+    for path, metadata in file_metadata.items():
         if metadata.get("is_dataset") is False:
-            known_non_dataset_paths.add(file_path)
-        license_info = _get_license_info_from_metadata(metadata)
-        if license_info is not None:
-            license_info_by_path[file_path] = license_info
+            known_non_dataset_paths.add(path)
+        if not isinstance(metadata, dict) and hasattr(metadata, "license_info"):
+            info = metadata.license_info
+        else:
+            info = metadata.get("license_info")
+        if info is not None:
+            license_info_by_path[path] = info
     unlicensed_datasets = detect_unlicensed_datasets(
-        all_files, license_info_by_path=license_info_by_path, known_non_dataset_paths=known_non_dataset_paths
+        list(file_metadata), license_info_by_path=license_info_by_path, known_non_dataset_paths=known_non_dataset_paths
     )
 
     dataset_files = []
     pickle_files = []
     for file_path in unlicensed_datasets:
-        if len(all_files) == 1:
+        if len(file_metadata) == 1:
             # Only report a single candidate when it is substantial.
             try:
                 if os.path.getsize(file_path) <= 100 * 1024:
@@ -520,51 +468,32 @@ def check_commercial_use_warnings(scan_results: dict[str, Any] | Any, *, strict:
         (dataset_files, "Datasets", "Verify data usage rights."),
         (pickle_files, ".pkl files", "Verify usage rights for any data they contain."),
     ):
-        if not files:
-            continue
         file_count = "1 file" if len(files) == 1 else f"{len(files)} files"
-        warnings.append(
-            _license_warning(
-                files,
-                "info",
-                f"{kind} with unspecified licenses detected ({file_count}). {guidance}",
-                impact="May restrict commercial use or redistribution",
-            )
+        _add_license_warning(
+            warnings,
+            files,
+            "info",
+            f"{kind} with unspecified licenses detected ({file_count}). {guidance}",
+            impact="May restrict commercial use or redistribution",
         )
 
-    nc_files = [
-        path
-        for path, metadata in file_metadata.items()
-        if any(_license_field(info, "commercial_allowed") is False for info in metadata.get("license_info", []))
-    ]
-    if nc_files:
-        warnings.append(
-            _license_warning(
-                nc_files,
-                "error" if strict else "warning",
-                f"Non-commercial licensed components detected ({len(nc_files)} files). "
-                "These cannot be used commercially.",
-                impact="Prohibited for commercial use",
-            )
-        )
-
-    copyleft_files = [
-        path
-        for path, metadata in file_metadata.items()
-        if any("GPL-" in (_spdx_id(info) or "") for info in metadata.get("license_info", []))
-    ]
-    if copyleft_files:
-        warnings.append(
-            _license_warning(
-                copyleft_files,
-                "info",
-                f"Strong copyleft licensed components detected ({len(copyleft_files)} files). May "
-                "require derivative works to be open-sourced.",
-                impact="May require making derivative works available under the same license",
-            )
-        )
-
-    # Append SPDX license warnings
+    noncommercial = _files_with_license(file_metadata, lambda info: _license_field(info, "commercial_allowed") is False)
+    _add_license_warning(
+        warnings,
+        noncommercial,
+        "error" if strict else "warning",
+        f"Non-commercial licensed components detected ({len(noncommercial)} files). These cannot be used commercially.",
+        impact="Prohibited for commercial use",
+    )
+    copyleft = _files_with_license(file_metadata, lambda info: "GPL-" in (_spdx_id(info) or ""))
+    _add_license_warning(
+        warnings,
+        copyleft,
+        "info",
+        f"Strong copyleft licensed components detected ({len(copyleft)} files). May "
+        "require derivative works to be open-sourced.",
+        impact="May require making derivative works available under the same license",
+    )
     warnings.extend(check_spdx_license_issues(scan_results, strict=strict))
 
     return warnings
