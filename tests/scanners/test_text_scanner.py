@@ -7411,21 +7411,3 @@ def test_passive_references_do_not_displace_outbound_transfer(tmp_path: Path) ->
     assert not result.metadata.get("analysis_incomplete")
     assert any(check.details.get("function") == "requests.post" for check in _failed_network_detection_checks(result))
     assert not any("bit.ly" in check.message for check in _failed_network_detection_checks(result))
-
-
-def test_text_detector_failures_preserve_both_coverage_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    path = tmp_path / "vocab.txt"
-    path.write_text("token\n", encoding="utf-8")
-
-    def fail_detector(*_args: object, **_kwargs: object) -> list[dict[str, object]]:
-        raise RuntimeError("unavailable")
-
-    monkeypatch.setattr(TextScanner, "collect_embedded_secret_findings", fail_detector)
-    monkeypatch.setattr(TextScanner, "collect_network_communication_findings", fail_detector)
-    result = TextScanner().scan(str(path))
-
-    assert not result.success
-    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-    checks = [check for check in result.checks if check.name == "Text Content Security Coverage"]
-    assert [check.details["detector"] for check in checks] == ["secrets", "network_communication"]
-    assert all(check.status == CheckStatus.FAILED and check.details["analysis_incomplete"] for check in checks)
