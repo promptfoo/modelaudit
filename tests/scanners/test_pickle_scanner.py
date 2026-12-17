@@ -418,6 +418,25 @@ def test_legacy_pytorch_storage_records_reject_zip_style_five_field_id() -> None
     assert pickle_scanner._legacy_pytorch_storage_records(payload, ("0",)) is None
 
 
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (b"(V1\nlV10\na(V2\nV3\ne.", ("1", "10", "2", "3")),
+        (b"]M\x01\x00a.", None),  # integer instead of a decimal string
+        (b"]V1\na(V1\ne.", None),  # duplicate across batches
+        (b"]V2\naV10\na.", None),  # numeric but not lexicographic order
+        (b"]((V1\nle.", None),  # nested list
+        (b"](V1\na.", None),  # unmatched MARK
+        (b"]cos\nsystem\na.", None),
+        (b"]p0\nV1\np0\na.", None),  # invalid memo overwrite
+    ],
+)
+def test_legacy_pytorch_storage_keys_require_flat_ordered_strings(
+    data: bytes, expected: tuple[str, ...] | None
+) -> None:
+    assert pickle_scanner._legacy_pytorch_storage_keys(data) == expected
+
+
 def test_legacy_pytorch_storage_key_parser_stops_at_opcode_budget() -> None:
     append_count = pickle_scanner._PYTORCH_LEGACY_MAX_CONTROL_OPCODES // 2
     payload = b"\x80\x02]" + ((_binunicode(b"0") + b"a") * append_count) + b"."
@@ -2449,6 +2468,21 @@ def test_root_legacy_metadata_detectors_preserve_import_only_and_main_build_rule
     assert {issue.rule_code for issue in result.issues} >= {"S206", "S207"}
     assert any("tests.test_pickle_scanner.__dict__" in issue.message for issue in result.issues)
     assert any("__main__.CustomModel" in issue.message for issue in result.issues)
+
+
+@pytest.mark.parametrize(("suppress", "expected"), [(set(), "S206"), ({"S206"}, "S207")])
+def test_legacy_import_deduplication_only_counts_emitted_issues(
+    monkeypatch: pytest.MonkeyPatch, suppress: set[str], expected: str
+) -> None:
+    from modelaudit.config import ModelAuditConfig
+
+    monkeypatch.setattr("modelaudit.config.get_config", lambda: ModelAuditConfig(suppress=suppress))
+    result = ScanResult(scanner_name="pickle")
+    reference = {"import_reference": "__main__.__dict__", "module": "__main__", "name": "__dict__", "opcode": "GLOBAL"}
+    result.metadata["import_references"] = [dict(reference, position=p) for p in (1, 42)]
+    PickleScanner()._add_root_legacy_metadata_detectors(result, "model.pkl")
+
+    assert [(issue.rule_code, issue.location) for issue in result.issues] == [(expected, "model.pkl (pos 1)")]
 
 
 def test_scan_stream_preserves_copyreg_extension_reduce_detection() -> None:
