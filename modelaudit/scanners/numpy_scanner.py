@@ -370,17 +370,7 @@ class NumPyScanner(BaseScanner):
 
         return total_bytes
 
-    def _scan_object_array(
-        self,
-        f: BinaryIO,
-        path: str,
-        result: ScanResult,
-        file_size: int,
-        header: tuple[tuple[int, ...], bool, Any],
-    ) -> ScanResult:
-        """Object dtypes have a pickle payload instead of fixed-width data."""
-        shape, fortran, dtype = header
-        data_offset = f.tell()
+    def _add_object_dtype_check(self, result: ScanResult, path: str, dtype: Any) -> None:
         result.add_check(
             name=f"{self.CVE_2019_6446_ID}: Object Dtype Pickle Deserialization",
             passed=False,
@@ -423,21 +413,18 @@ class NumPyScanner(BaseScanner):
             ),
         )
 
-        payload_size = file_size - data_offset
-        proof_bytes = f.read(min(payload_size, _NUMPY_OBJECT_SAFE_RECONSTRUCT_PROOF_MAX_BYTES + 1))
-        proof = _numpy_object_payload_has_safe_reconstruct_proof(proof_bytes)
-        f.seek(data_offset)
-        embedded_result = self._scan_embedded_pickle_payload(f, payload_size, path)
-
-        # A proof for the first stream cannot suppress warnings in its tail.
-        end = embedded_result.metadata.get("first_pickle_end_pos")
-        limit = end if isinstance(end, int) and end < file_size else None
-        if limit is not None:
-            prefix_length = limit - data_offset
-            proof = False
-            if 0 <= prefix_length <= len(proof_bytes):
-                proof = _numpy_object_payload_has_safe_reconstruct_proof(proof_bytes[:prefix_length])
-
+    def _finish_object_array(
+        self,
+        result: ScanResult,
+        path: str,
+        file_size: int,
+        header: tuple[tuple[int, ...], bool, Any],
+        embedded_result: ScanResult,
+        proof: bool,
+        limit: int | None,
+    ) -> ScanResult:
+        """Merge static pickle evidence and report any trailing bytes."""
+        shape, fortran, dtype = header
         self._merge_embedded_pickle_private_metadata(result, embedded_result)
         result.issues.extend(
             issue
@@ -615,7 +602,24 @@ class NumPyScanner(BaseScanner):
                     )
 
                     if _requires_pickle(dtype):
-                        return self._scan_object_array(f, path, result, file_size, header)
+                        self._add_object_dtype_check(result, path, dtype)
+                        # Keep the call graph analyzer at the original recursion depth.
+                        payload_size = file_size - data_offset
+                        proof_bytes = f.read(min(payload_size, _NUMPY_OBJECT_SAFE_RECONSTRUCT_PROOF_MAX_BYTES + 1))
+                        proof = _numpy_object_payload_has_safe_reconstruct_proof(proof_bytes)
+                        f.seek(data_offset)
+                        embedded_result = self._scan_embedded_pickle_payload(f, payload_size, path)
+
+                        # A proof for the first stream cannot suppress warnings in its tail.
+                        end = embedded_result.metadata.get("first_pickle_end_pos")
+                        limit = end if isinstance(end, int) and end < file_size else None
+                        if limit is not None:
+                            prefix_length = limit - data_offset
+                            proof = False
+                            if 0 <= prefix_length <= len(proof_bytes):
+                                proof = _numpy_object_payload_has_safe_reconstruct_proof(proof_bytes[:prefix_length])
+
+                        return self._finish_object_array(result, path, file_size, header, embedded_result, proof, limit)
 
                     self._validate_dtype(dtype)
                     result.add_check(
