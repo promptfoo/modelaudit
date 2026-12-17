@@ -464,7 +464,9 @@ def _r_named_argument_equals_positions(
                     and not _r_expression_has_obvious_adjacent_values(source, body_start, body_stop, delimiter_pairs)
                 )
             elif opener == "(":
-                target_validity[target] = _r_open_paren_starts_argument_list(source, target, delimiter_pairs)
+                target_validity[target] = _r_open_paren_starts_argument_list(
+                    source, target, delimiter_pairs, source.unterminated
+                )
             else:
                 target_validity[target] = _r_open_bracket_starts_subscript(source, target, delimiter_pairs)
         if not target_validity[target]:
@@ -834,7 +836,9 @@ def _r_expression_has_obvious_adjacent_values(
                     return True
                 pipe_rhs_call = character == "(" and native_pipe_call_required
                 if character == "(":
-                    starts_argument_list = _r_open_paren_starts_argument_list(source, cursor, delimiter_pairs)
+                    starts_argument_list = _r_open_paren_starts_argument_list(
+                        source, cursor, delimiter_pairs, source.unterminated
+                    )
                     if not starts_argument_list:
                         return True
                     if pipe_rhs_call:
@@ -1080,6 +1084,7 @@ def _r_open_paren_starts_argument_list(
     source: _RSource,
     position: int,
     delimiter_pairs: dict[int, int] | None = None,
+    literal_starts: set[int] | None = None,
 ) -> bool:
     text = source.text
     if _r_function_prefix_before_position(source, position, delimiter_pairs):
@@ -1099,10 +1104,9 @@ def _r_open_paren_starts_argument_list(
         start, end = source.spans[span_index]
         if end != cursor + 1 or text[start] == "#":
             return False
-        # As for subscripts, incomplete fragments need the original parser stack depth.
-        literal_starts = (
-            _r_unterminated_literal_span_starts(text, source.spans) if delimiter_pairs is None else source.unterminated
-        )
+        # Recursive and partial parses must retain the original parser stack depth.
+        if literal_starts is None:
+            literal_starts = _r_unterminated_literal_span_starts(text, source.spans)
         if start in literal_starts:
             return False
     else:
@@ -1129,7 +1133,7 @@ def _r_open_paren_starts_argument_list(
         if text[operator_start] in "$@":
             return not _r_expression_before_position_is_obviously_non_callable(source, operator_start, delimiter_pairs)
         if width in {2, 3}:
-            return _r_namespace_receiver_is_valid(source, operator_start, delimiter_pairs)
+            return _r_namespace_receiver_is_valid(source, operator_start, delimiter_pairs, literal_starts)
         # Only a literal can start a call on the right of a range.
         if not is_literal:
             return False
@@ -1220,11 +1224,7 @@ def _r_namespace_receiver_is_valid(
     if span_index >= 0 and cursor < source.spans[span_index][1]:
         span_start, span_end = source.spans[span_index]
         if literal_starts is None:
-            literal_starts = (
-                _r_unterminated_literal_span_starts(text, source.spans)
-                if delimiter_pairs is None
-                else source.unterminated
-            )
+            literal_starts = _r_unterminated_literal_span_starts(text, source.spans)
         receiver_cursor = span_start - 1
         while receiver_cursor >= 0 and text[receiver_cursor].isspace():
             receiver_cursor -= 1
