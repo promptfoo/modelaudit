@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from itertools import chain
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from modelaudit_picklescan import Finding, Notice, PickleReport, ScanError, ScanOptions, ScanStatus, Severity
 
@@ -161,8 +162,7 @@ def pickle_report_to_scan_result(
     scanner: BaseScanner | None = None,
 ) -> ScanResult:
     """Convert a standalone PickleReport into the repository's ScanResult model."""
-    report_dict = report.to_dict()
-    report_metadata = report_dict["metadata"]
+    report_metadata = _deep_mutable_copy(report.metadata)
     result = ScanResult(scanner_name=scanner_name, scanner=scanner)
     private_metadata = getattr(report, "private_metadata", {})
     fingerprint_metadata = (
@@ -183,7 +183,6 @@ def pickle_report_to_scan_result(
     suppress_parse_failure_escalation = _should_suppress_parse_failure_escalation(report)
     if suppress_parse_failure_escalation:
         result.metadata["trusted_incomplete_tail"] = True
-    has_only_parse_errors = bool(report.errors) and all(error.category == "parse_error" for error in report.errors)
     incomplete_notice_reasons = [
         _legacy_scan_outcome_reason(notice.code)
         for notice in report.notices
@@ -191,25 +190,18 @@ def pickle_report_to_scan_result(
     ]
     has_incomplete_coverage = report.status == ScanStatus.INCONCLUSIVE or bool(incomplete_notice_reasons)
 
-    if has_incomplete_coverage:
+    parse_failed = report.status == ScanStatus.ERROR and any(error.category == "parse_error" for error in report.errors)
+    if has_incomplete_coverage or parse_failed:
         result.metadata["scan_outcome"] = INCONCLUSIVE_SCAN_OUTCOME
         result.metadata["scan_outcome_reasons"] = list(dict.fromkeys(incomplete_notice_reasons)) or [
             "pickle_analysis_incomplete"
         ]
         result.metadata["analysis_incomplete"] = True
-    elif report.status == ScanStatus.ERROR and any(error.category == "parse_error" for error in report.errors):
-        result.metadata["scan_outcome"] = INCONCLUSIVE_SCAN_OUTCOME
-        result.metadata["scan_outcome_reasons"] = ["pickle_analysis_incomplete"]
-        result.metadata["analysis_incomplete"] = True
-        result.metadata.update(_PARSE_FAILURE_METADATA)
+        if not has_incomplete_coverage:
+            result.metadata.update(_PARSE_FAILURE_METADATA)
 
     for finding in report.findings:
-        details = _add_legacy_detail_aliases(
-            {
-                "pickle_source": report.source,
-                **finding.to_dict()["details"],
-            }
-        )
+        details = _add_legacy_detail_aliases({"pickle_source": report.source, **_deep_mutable_copy(finding.details)})
         if finding.rule_code:
             details.setdefault("pickle_rule_code", finding.rule_code)
         severity = _to_issue_severity(finding.severity)
@@ -238,7 +230,7 @@ def pickle_report_to_scan_result(
         details = {
             "pickle_source": report.source,
             "notice_code": notice.code,
-            **notice.to_dict()["details"],
+            **_deep_mutable_copy(notice.details),
         }
         details.setdefault("pickle_notice_code", notice.code)
         notice_is_nested_payload = notice.code in _NESTED_PAYLOAD_NOTICE_CODES
@@ -306,16 +298,16 @@ def pickle_report_to_scan_result(
                 details=_add_legacy_detail_aliases(
                     {
                         "pickle_source": report.source,
-                        **dict(reference),
+                        **reference,
                     }
                 ),
             )
 
-    operational_errors = [error for error in report.errors if error.category != "parse_error"]
-    if operational_errors:
+    operational_error = next((error for error in report.errors if error.category != "parse_error"), None)
+    if operational_error is not None:
         result.metadata["operational_error"] = True
-        result.metadata["operational_error_reason"] = operational_errors[0].category
-        mark_inconclusive_scan_result(result, operational_errors[0].category)
+        result.metadata["operational_error_reason"] = operational_error.category
+        mark_inconclusive_scan_result(result, operational_error.category)
 
     for error in report.errors:
         is_parse_error = error.category == "parse_error"
@@ -331,7 +323,7 @@ def pickle_report_to_scan_result(
                 "exception_type": error.exception_type,
                 "analysis_incomplete": True,
                 **(_PARSE_FAILURE_METADATA if is_parse_error else {}),
-                **error.to_dict()["details"],
+                **_deep_mutable_copy(error.details),
             },
             rule_code="S901" if is_parse_error else "S902",
         )
@@ -345,18 +337,13 @@ def pickle_report_to_scan_result(
             details={"pickle_source": report.source},
         )
 
-    scan_success = (
-        (report.status == ScanStatus.COMPLETE and not has_incomplete_coverage)
-        or (
-            report.has_security_findings
-            and (
-                report.status == ScanStatus.INCONCLUSIVE
-                or (report.status == ScanStatus.COMPLETE and bool(incomplete_notice_reasons))
-            )
+    if report.status == ScanStatus.ERROR:
+        success = bool(report.errors) and operational_error is None
+    else:
+        success = report.status in (ScanStatus.COMPLETE, ScanStatus.INCONCLUSIVE) and (
+            not has_incomplete_coverage or report.has_security_findings
         )
-        or (report.status == ScanStatus.ERROR and has_only_parse_errors)
-    )
-    result.finish(success=scan_success)
+    result.finish(success=success)
     return result
 
 
@@ -369,10 +356,9 @@ def _issue_severity_for_error(error: ScanError) -> IssueSeverity:
 def apply_pickle_member_context(result: ScanResult, *, archive_path: str, member_name: str) -> None:
     """Annotate embedded-pickle checks/issues with archive member context."""
     member_location = f"{archive_path}:{member_name}"
-    for check in result.checks:
-        _apply_member_context_to_record(check, member_name=member_name, member_location=member_location)
-    for issue in result.issues:
-        _apply_member_context_to_record(issue, member_name=member_name, member_location=member_location)
+    records: Iterator[Check | Issue] = chain(result.checks, result.issues)
+    for record in records:
+        _apply_member_context_to_record(record, member_name=member_name, member_location=member_location)
 
 
 def _to_issue_severity(severity: Severity) -> IssueSeverity:
@@ -380,91 +366,48 @@ def _to_issue_severity(severity: Severity) -> IssueSeverity:
 
 
 def _should_suppress_parse_failure_escalation(report: PickleReport) -> bool:
-    """Keep known benign malformed tails as INFO notices while preserving fail-closed truncation."""
-    source_ext = _pickle_source_extension(report.source)
-    if report.has_security_findings:
+    """Keep known benign malformed tails as INFO while preserving fail-closed truncation."""
+    end = report.metadata.get("first_pickle_end_pos")
+    if report.has_security_findings or not isinstance(end, int) or end < 0:
+        return False
+    extension = Path(report.source.removesuffix(" (decompressed)")).suffix.lower()
+    if extension not in {".bin", ".pkl", ".pickle", ".joblib", ".dill"}:
         return False
 
-    first_pickle_end_pos = report.metadata.get("first_pickle_end_pos")
-    has_trusted_pickle_boundary = isinstance(first_pickle_end_pos, int) and first_pickle_end_pos >= 0
-    if not has_trusted_pickle_boundary:
+    imports = report.metadata.get("import_references")
+    if not _is_reference_sequence(imports):
         return False
-
     for notice in report.notices:
         if notice.code != "parse_incomplete":
             continue
-
-        exception_type = notice.details.get("exception_type")
-        exception_message = str(notice.details.get("exception", ""))
-        if (
-            exception_type == "UnicodeDecodeError"
-            and source_ext in {".bin", ".pkl", ".pickle"}
-            and _has_no_or_only_benign_serialization_tail_imports(report)
-        ):
-            return True
-
-        if exception_type not in {"ParseError", "ValueError"}:
+        kind = notice.details.get("exception_type")
+        message = str(notice.details.get("exception", ""))
+        if kind == "UnicodeDecodeError" and extension in {".bin", ".pkl", ".pickle"}:
+            break
+        if kind not in {"ParseError", "ValueError"}:
             continue
-
+        if "opcode b'\\x00' unknown" in message or 'opcode b"\\x00" unknown' in message:
+            break
         if (
-            source_ext in {".bin", ".pkl", ".pickle", ".joblib", ".dill"}
-            and _is_zero_padding_tail_parse_error(exception_message)
-            and _has_no_or_only_benign_serialization_tail_imports(report)
+            imports
+            and extension in {".joblib", ".dill", ".bin"}
+            and "opcode b'" in message
+            and message.endswith(" unknown")
         ):
-            return True
-
-        if (
-            source_ext in {".joblib", ".dill", ".bin"}
-            and "opcode b'" in exception_message
-            and exception_message.endswith(" unknown")
-            and _has_only_benign_serialization_tail_imports(report)
-        ):
-            return True
-
-    return False
-
-
-def _is_zero_padding_tail_parse_error(exception_message: str) -> bool:
-    """Return True when parsing only failed because the trusted tail is zero padding."""
-    return "opcode b'\\x00' unknown" in exception_message or 'opcode b"\\x00" unknown' in exception_message
-
-
-def _pickle_source_extension(source: str) -> str:
-    """Return the pickle payload extension, ignoring synthetic wrapper suffixes."""
-    if source.endswith(" (decompressed)"):
-        source = source[: -len(" (decompressed)")]
-    return Path(source).suffix.lower()
-
-
-def _has_only_benign_serialization_tail_imports(report: PickleReport) -> bool:
-    import_references = report.metadata.get("import_references")
-    if not _is_reference_sequence(import_references) or not import_references:
+            break
+    else:
         return False
 
-    for reference in import_references:
-        if not isinstance(reference, Mapping) or bool(reference.get("is_dangerous")):
+    for reference in imports:
+        if not isinstance(reference, Mapping) or reference.get("is_dangerous"):
             return False
         module = reference.get("module")
-        if not isinstance(module, str):
+        if not isinstance(module, str) or module.partition(".")[0] not in _BENIGN_SERIALIZATION_TAIL_MODULE_PREFIXES:
             return False
-        if module not in _BENIGN_SERIALIZATION_TAIL_MODULE_PREFIXES and not any(
-            module.startswith(f"{prefix}.") for prefix in _BENIGN_SERIALIZATION_TAIL_MODULE_PREFIXES
-        ):
-            return False
-
     return True
 
 
-def _has_no_or_only_benign_serialization_tail_imports(report: PickleReport) -> bool:
-    import_references = report.metadata.get("import_references")
-    if not _is_reference_sequence(import_references):
-        return False
-    if not import_references:
-        return True
-    return _has_only_benign_serialization_tail_imports(report)
-
-
-def _is_reference_sequence(value: object) -> bool:
+def _is_reference_sequence(value: object) -> TypeGuard[Sequence[object]]:
     return isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray)
 
 
