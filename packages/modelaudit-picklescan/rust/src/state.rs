@@ -1882,81 +1882,86 @@ impl<'a> ScanState<'a> {
                 _ => (None, None, None, None),
             };
 
-        self.record_dynamic_type_callable_attribute_finding(
-            callable_value.as_ref(),
-            argument_values.as_deref(),
-            opcode.name,
-            position,
-        );
-        self.apply_callable_tracked_dict_mutation(
-            callable_value.as_ref(),
-            argument_values.as_deref(),
-        );
-        self.apply_dynamic_type_attribute_mutation(
-            callable_value.as_ref(),
-            argument_values.as_deref(),
-            opcode.name,
-            position,
-        );
-
-        let mut invocations = Vec::new();
-        if let Some(reference) = Self::invoked_reference(callable_value.as_ref(), opcode.name) {
-            invocations.push(CallableInvocation {
-                reference,
-                op_name: opcode.name,
-                opcode_position: position,
-                positional_arg_count: argument_values.as_ref().map(Vec::len),
-                build_uses_slot_state,
-                keyword_arg_names,
-                args: argument_values.as_deref().unwrap_or_default().to_vec(),
-            });
-        }
-        // Only these opcodes dispatch through the modeled global consumers.
-        let ("REDUCE" | "OBJ", Some(StackValue::Global(reference)), Some(arguments)) = (
-            opcode.name,
-            callable_value.as_ref(),
-            argument_values.as_deref(),
-        ) else {
-            return invocations;
+        // Model the call using borrowed operands, then move the arguments into
+        // its evidence. Callbacks follow their primary invocation in reports.
+        let mut invocations = match (callable_value.as_ref(), argument_values.as_deref()) {
+            (Some(StackValue::Global(reference)), Some(args)) if !reference.malformed => {
+                self.global_call_effects(reference, args, opcode.name, position)
+            }
+            _ => Vec::new(),
         };
-        if reference.malformed {
-            return invocations;
+        if let Some(reference) = Self::invoked_reference(callable_value.as_ref(), opcode.name) {
+            invocations.insert(
+                0,
+                CallableInvocation {
+                    reference,
+                    op_name: opcode.name,
+                    opcode_position: position,
+                    positional_arg_count: argument_values.as_ref().map(Vec::len),
+                    build_uses_slot_state,
+                    keyword_arg_names,
+                    args: argument_values.unwrap_or_default(),
+                },
+            );
         }
-        invocations.extend(self.protocol_dispatch_invocations(
-            reference,
-            arguments,
-            opcode.name,
-            position,
-        ));
-        invocations.extend(self.callback_dispatch_invocation(
-            reference,
-            arguments,
-            opcode.name,
-            position,
-        ));
-        invocations.extend(self.future_callback_invocations(
-            reference,
-            arguments,
-            opcode.name,
-            position,
-        ));
+        invocations
+    }
+
+    fn global_call_effects(
+        &mut self,
+        reference: &GlobalRef,
+        args: &[StackValue],
+        op: &'static str,
+        position: usize,
+    ) -> Vec<CallableInvocation> {
+        if let Some((name, namespace)) = Self::dynamic_type_fields(reference, args) {
+            let attributes = self.dynamic_type_callable_attributes(namespace);
+            if !attributes.is_empty() {
+                let name = stack_value_string(name, self.payload);
+                for attribute in attributes {
+                    self.add_dynamic_type_callable_attribute_finding(
+                        op,
+                        position,
+                        name.clone(),
+                        attribute,
+                    );
+                }
+            }
+        }
+        self.apply_callable_tracked_dict_mutation(reference, args);
+        if !matches!(op, "REDUCE" | "OBJ") {
+            return Vec::new();
+        }
+        if matches!(
+            (reference.module.as_str(), reference.name.as_str()),
+            (
+                "builtins" | "__builtin__" | "__builtins__",
+                "type.__setattr__"
+            )
+        ) {
+            self.apply_dynamic_type_attribute_mutation(args, op, position);
+        }
+
+        let mut calls = self.protocol_dispatch_invocations(reference, args, op, position);
+        calls.extend(self.callback_dispatch_invocation(reference, args, op, position));
+        calls.extend(self.future_callback_invocations(reference, args, op, position));
         if let Some(callable) =
-            Self::consumed_iterator_callable(&reference.module, &reference.name, arguments)
+            Self::consumed_iterator_callable(&reference.module, &reference.name, args)
         {
-            invocations.push(Self::zero_arg_invocation(callable, opcode.name, position));
+            calls.push(Self::zero_arg_invocation(callable, op, position));
         }
         if Self::is_defaultdict_factory_lookup(&reference.module, &reference.name) {
-            let key = arguments
+            let key = args
                 .get(1)
                 .and_then(|value| stack_value_string(value, self.payload));
-            invocations.extend(self.mapping_lookup_invocations(
-                arguments.first(),
+            calls.extend(self.mapping_lookup_invocations(
+                args.first(),
                 key.as_deref(),
-                opcode.name,
+                op,
                 position,
             ));
         }
-        invocations
+        calls
     }
 
     fn invoked_reference(
@@ -2040,39 +2045,6 @@ impl<'a> ScanState<'a> {
         Some(names)
     }
 
-    fn record_dynamic_type_callable_attribute_finding(
-        &mut self,
-        callable_value: Option<&StackValue>,
-        arguments: Option<&[StackValue]>,
-        op_name: &'static str,
-        position: usize,
-    ) {
-        let Some(arguments) = arguments else {
-            return;
-        };
-        let Some(arguments) = Self::dynamic_type_constructor_arguments(callable_value, arguments)
-        else {
-            return;
-        };
-        let [type_name_value, _, namespace] = arguments else {
-            return;
-        };
-        let attributes = self.dynamic_type_callable_attributes(namespace);
-        if attributes.is_empty() {
-            return;
-        }
-
-        let type_name = stack_value_string(type_name_value, self.payload);
-        for attribute in attributes {
-            self.add_dynamic_type_callable_attribute_finding(
-                op_name,
-                position,
-                type_name.clone(),
-                attribute,
-            );
-        }
-    }
-
     fn add_dynamic_type_callable_attribute_finding(
         &mut self,
         op_name: &'static str,
@@ -2141,38 +2113,29 @@ impl<'a> ScanState<'a> {
         });
     }
 
-    fn dynamic_type_constructor_arguments<'args>(
-        callable_value: Option<&StackValue>,
-        arguments: &'args [StackValue],
-    ) -> Option<&'args [StackValue]> {
-        let Some(StackValue::Global(reference)) = callable_value else {
-            return None;
-        };
-        if reference.malformed
-            || !matches!(
-                reference.module.as_str(),
-                "builtins" | "__builtin__" | "__builtins__"
-            )
-        {
-            return None;
+    // Both type(name, bases, namespace) and its explicit metaclass variants
+    // expose the name and namespace to the stack model and the finding reporter.
+    fn dynamic_type_fields<'b>(
+        reference: &GlobalRef,
+        args: &'b [StackValue],
+    ) -> Option<(&'b StackValue, &'b StackValue)> {
+        match args {
+            [name, _, namespace] if Self::is_builtin_type_reference(reference) => {
+                Some((name, namespace))
+            }
+            [StackValue::Global(base), name, _, namespace]
+                if matches!(
+                    (reference.module.as_str(), reference.name.as_str()),
+                    (
+                        "builtins" | "__builtin__" | "__builtins__",
+                        "type.__new__" | "type.__call__"
+                    )
+                ) && Self::is_builtin_type_reference(base) =>
+            {
+                Some((name, namespace))
+            }
+            _ => None,
         }
-        if arguments.len() == 3 && Self::is_builtin_type_reference(reference) {
-            return Some(arguments);
-        }
-        if matches!(reference.name.as_str(), "type.__new__" | "type.__call__")
-            && arguments.len() == 4
-            && Self::is_builtin_type_value(arguments.first())
-        {
-            return Some(&arguments[1..]);
-        }
-        None
-    }
-
-    fn is_builtin_type_value(value: Option<&StackValue>) -> bool {
-        let Some(StackValue::Global(reference)) = value else {
-            return false;
-        };
-        Self::is_builtin_type_reference(reference)
     }
 
     fn is_builtin_type_reference(reference: &GlobalRef) -> bool {
@@ -2237,24 +2200,13 @@ impl<'a> ScanState<'a> {
         attributes
     }
 
-    fn apply_callable_tracked_dict_mutation(
-        &mut self,
-        callable_value: Option<&StackValue>,
-        arguments: Option<&[StackValue]>,
-    ) {
-        let Some(StackValue::Global(reference)) = callable_value else {
-            return;
-        };
-        let Some([target, key, rest @ ..]) = arguments else {
+    fn apply_callable_tracked_dict_mutation(&mut self, reference: &GlobalRef, args: &[StackValue]) {
+        let [target, key, rest @ ..] = args else {
             return;
         };
         let Some(index) = Self::tracked_dict_memo_index(target) else {
             return;
         };
-        if reference.malformed {
-            return;
-        }
-
         match (reference.module.as_str(), reference.name.as_str(), rest) {
             ("operator" | "_operator", "ior", [])
             | (
@@ -2298,23 +2250,11 @@ impl<'a> ScanState<'a> {
 
     fn apply_dynamic_type_attribute_mutation(
         &mut self,
-        callable_value: Option<&StackValue>,
-        arguments: Option<&[StackValue]>,
+        args: &[StackValue],
         op_name: &'static str,
         position: usize,
     ) {
-        if !matches!(op_name, "REDUCE" | "OBJ") {
-            return;
-        }
-        let Some(StackValue::Global(reference)) = callable_value else {
-            return;
-        };
-        if !Self::is_type_setattr_reference(reference) {
-            return;
-        }
-        let Some([target, key, value]) = arguments else {
-            return;
-        };
+        let [target, key, value] = args else { return };
         let Some(type_name) = self.dynamic_type_name(target) else {
             return;
         };
@@ -2334,17 +2274,6 @@ impl<'a> ScanState<'a> {
             callable,
         };
         self.add_dynamic_type_callable_attribute_finding(op_name, position, type_name, attribute);
-    }
-
-    fn is_type_setattr_reference(reference: &GlobalRef) -> bool {
-        !reference.malformed
-            && matches!(
-                (reference.module.as_str(), reference.name.as_str()),
-                (
-                    "builtins" | "__builtin__" | "__builtins__",
-                    "type.__setattr__"
-                )
-            )
     }
 
     fn dynamic_type_name(&self, value: &StackValue) -> Option<Option<String>> {
@@ -3834,12 +3763,9 @@ impl<'a> ScanState<'a> {
                 .resolved
                 .map(StackValue::Global),
             _ => {
-                let constructor_arguments =
-                    Self::dynamic_type_constructor_arguments(values.first(), arguments)?;
+                let (name, _) = Self::dynamic_type_fields(reference, arguments)?;
                 Some(StackValue::DynamicType {
-                    type_name: constructor_arguments
-                        .first()
-                        .and_then(|value| stack_value_string(value, self.payload)),
+                    type_name: stack_value_string(name, self.payload),
                     memo_index: None,
                 })
             }
@@ -6414,6 +6340,19 @@ mod tests {
     }
 
     #[test]
+    fn global_invocation_precedes_its_callback() {
+        let options = default_test_options();
+        let payload = b"\x80\x04cre\nsub\n\x8c\x01xcbuiltins\nhelp\n\x8c\x01x\x87R.";
+        let scan = run_test_scan("callback.pkl", payload, &options);
+        let names: Vec<_> = scan
+            .callable_invocations
+            .iter()
+            .filter_map(|call| detail_string(call, "import_reference"))
+            .collect();
+        assert_eq!(names, ["re.sub", "builtins.help"]);
+    }
+
+    #[test]
     fn regex_callbacks_only_rule_out_definite_mismatches() {
         let cases = [
             ("one|two", "three", Some(0), false),
@@ -6968,12 +6907,8 @@ mod tests {
                     let mut args = vec![target.clone(), key.clone()];
                     args.extend(default.cloned());
                     scan.apply_callable_tracked_dict_mutation(
-                        Some(&StackValue::Global(GlobalRef::new(
-                            "builtins".into(),
-                            "dict.setdefault".into(),
-                            0,
-                        ))),
-                        Some(&args),
+                        &GlobalRef::new("builtins".into(), "dict.setdefault".into(), 0),
+                        &args,
                     );
                 };
                 set_default(&mut scan, Some(&StackValue::Other));
@@ -6991,12 +6926,8 @@ mod tests {
                 assert_eq!(scan.tracked_state_bytes, before);
                 assert_eq!(scan.tracked_stack_bytes, 0);
                 scan.apply_callable_tracked_dict_mutation(
-                    Some(&StackValue::Global(GlobalRef::new(
-                        "operator".into(),
-                        "setitem".into(),
-                        0,
-                    ))),
-                    Some(&[target.clone(), key.clone(), StackValue::Other]),
+                    &GlobalRef::new("operator".into(), "setitem".into(), 0),
+                    &[target.clone(), key.clone(), StackValue::Other],
                 );
                 set_default(&mut scan, Some(&callable));
                 set_default(&mut scan, None);
