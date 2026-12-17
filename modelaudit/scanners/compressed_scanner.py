@@ -752,19 +752,12 @@ class CompressedScanner(BaseScanner):
         return outputs.aggregate_path, outputs.member_paths, total_out, compressed_payload_size
 
     @staticmethod
-    def _rewrite_wrapper_location(location: str | None, temp_path: str, provenance: str) -> str:
-        return rewrite_extracted_member_location(
-            location,
-            temp_path,
-            provenance,
-            preserve_non_delimited_suffix=False,
-        )
-
-    @staticmethod
     def _rewrite_inner_locations(inner_result: ScanResult, temp_path: str, provenance: str) -> None:
         findings: Iterator[Issue | Check] = chain(inner_result.issues, inner_result.checks)
         for finding in findings:
-            finding.location = CompressedScanner._rewrite_wrapper_location(finding.location, temp_path, provenance)
+            finding.location = rewrite_extracted_member_location(
+                finding.location, temp_path, provenance, preserve_non_delimited_suffix=False
+            )
 
             if finding.details:
                 finding.details["compressed_wrapper"] = provenance

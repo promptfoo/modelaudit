@@ -15,6 +15,7 @@ import tempfile
 import zipfile
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import PurePosixPath
 from typing import Any, ClassVar, Generic, NamedTuple, Protocol, TypeVar
 from urllib.parse import urlparse, urlunparse
@@ -23,7 +24,7 @@ from ..scanner_results import INCONCLUSIVE_SCAN_OUTCOME, mark_inconclusive_scan_
 from ..utils import is_absolute_archive_path, is_critical_system_path, sanitize_archive_path
 from ..utils.file.detection import _normalize_archive_member_name
 from ..utils.helpers.assets import asset_from_scan_result
-from ._archive_locations import rewrite_extracted_member_location
+from ._archive_locations import DEFAULT_CRITICAL_SYSTEM_PATHS, rewrite_extracted_member_location
 from .archive_member_security import (
     _CTYPES_LIBRARY_LOADER_INSTANCE_ROOT,
     _CTYPES_LIBRARY_LOADER_TYPE_ALIASES,
@@ -34,22 +35,9 @@ from .archive_member_security import (
     executable_archive_member_rule_code,
     high_risk_python_calls_in_tree,
 )
-from .base import BaseScanner, IssueSeverity, ScanResult, _scanner_int_config
+from .base import BaseScanner, Check, Issue, IssueSeverity, ScanResult, _scanner_int_config
 
-CRITICAL_SYSTEM_PATHS = [
-    "/etc",
-    "/bin",
-    "/usr",
-    "/var",
-    "/lib",
-    "/boot",
-    "/sys",
-    "/proc",
-    "/dev",
-    "/sbin",
-    "C:\\Windows",
-]
-
+CRITICAL_SYSTEM_PATHS = list(DEFAULT_CRITICAL_SYSTEM_PATHS)
 MANIFEST_ENTRY_PATH = "MAR-INF/MANIFEST.json"
 URL_SCHEME_PATTERN = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
 POPULAR_ML_PACKAGE_TYPOS = {
@@ -4863,22 +4851,10 @@ class TorchServeMarScanner(BaseScanner):
     ) -> None:
         archive_location = f"{archive_path}:{member_name}"
 
-        for issue in file_result.issues:
-            issue.location = rewrite_extracted_member_location(
-                issue.location,
-                temp_path,
-                archive_location,
-                preserve_non_delimited_suffix=True,
+        findings: Iterator[Issue | Check] = chain(file_result.issues, file_result.checks)
+        for finding in findings:
+            finding.location = rewrite_extracted_member_location(
+                finding.location, temp_path, archive_location, preserve_non_delimited_suffix=True
             )
-            issue.details = dict(issue.details or {})
-            issue.details.setdefault("mar_entry", member_name)
-
-        for check in file_result.checks:
-            check.location = rewrite_extracted_member_location(
-                check.location,
-                temp_path,
-                archive_location,
-                preserve_non_delimited_suffix=True,
-            )
-            check.details = dict(check.details or {})
-            check.details.setdefault("mar_entry", member_name)
+            finding.details = dict(finding.details or {})
+            finding.details.setdefault("mar_entry", member_name)

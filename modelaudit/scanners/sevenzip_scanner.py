@@ -17,7 +17,7 @@ from ..utils import sanitize_archive_path
 from ..utils.file.detection import _looks_like_proto0_or_1_pickle, detect_format_from_magic_bytes
 from ..utils.tokenizer_audit import tokenizer_audit_scope
 from ._archive_config import get_archive_depth
-from ._archive_locations import rewrite_extracted_member_location
+from ._archive_locations import rewrite_locations_with_suffixes
 from ._archive_outcomes import mark_archive_scan_incomplete, member_scan_incomplete
 from .archive_dispatch import NESTED_SCAN_CALLBACK_CONFIG_KEY
 from .archive_member_security import (
@@ -1336,31 +1336,6 @@ class SevenZipScanner(BaseScanner):
             return member_size
         return None
 
-    def _rewrite_nested_result_context(
-        self, file_result: ScanResult, extracted_path: str, archive_path: str, original_name: str
-    ) -> None:
-        """Rewrite nested scan locations to preserve archive member context."""
-        archive_location = f"{archive_path}:{original_name}"
-
-        for issue in file_result.issues:
-            issue.location = rewrite_extracted_member_location(
-                issue.location,
-                extracted_path,
-                archive_location,
-                preserve_non_delimited_suffix=True,
-            )
-
-            issue.details["archive_path"] = archive_path
-            issue.details["extracted_from"] = original_name
-
-        for check in file_result.checks:
-            check.location = rewrite_extracted_member_location(
-                check.location,
-                extracted_path,
-                archive_location,
-                preserve_non_delimited_suffix=True,
-            )
-
     def _scan_nested_archive_entry(self, path: str, nested_config: dict[str, Any]) -> ScanResult:
         """Dispatch a nested archive member through an injected callback or registry fallback."""
         nested_scan_callback = self.config.get(NESTED_SCAN_CALLBACK_CONFIG_KEY)
@@ -1426,7 +1401,10 @@ class SevenZipScanner(BaseScanner):
                 nested_config["cache_enabled"] = False
                 file_result = self._scan_nested_archive_entry(scan_path, nested_config)
 
-            self._rewrite_nested_result_context(file_result, scan_path, archive_path, original_name)
+            rewrite_locations_with_suffixes(file_result, scan_path, f"{archive_path}:{original_name}")
+            for issue in file_result.issues:
+                issue.details["archive_path"] = archive_path
+                issue.details["extracted_from"] = original_name
             result.merge_member_result(file_result, original_name)
             return not member_scan_incomplete(file_result)
 

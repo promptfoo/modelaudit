@@ -34,6 +34,7 @@ from ..utils.file.hdf5 import (
     is_hdf5_signature_probe_complete,
 )
 from ._archive_config import get_archive_depth
+from ._archive_locations import rewrite_nested_member
 from ._evidence_redaction import (
     redact_evidence_string,
     redact_evidence_value,
@@ -2674,11 +2675,12 @@ class KerasZipScanner(BaseKerasScanner):
 
                 prefix_result = zip_scanner._scan_nested_archive_entry(temp_path, nested_config)
                 if self._scan_result_has_actionable_security_findings(prefix_result):
-                    zip_scanner._rewrite_nested_result_context(
+                    rewrite_nested_member(
                         prefix_result,
                         temp_path,
                         self.current_file_path,
                         display_weights_entry,
+                        entry_key="zip_entry",
                     )
                     self._annotate_embedded_weights_security_prefix_result(
                         prefix_result,
@@ -2756,11 +2758,12 @@ class KerasZipScanner(BaseKerasScanner):
             if not self._scan_result_has_actionable_security_findings(full_result):
                 return False
 
-            zip_scanner._rewrite_nested_result_context(
+            rewrite_nested_member(
                 full_result,
                 temp_path,
                 self.current_file_path,
                 self._redact_archive_member_name(weights_info.filename),
+                entry_key="zip_entry",
             )
             self._annotate_embedded_weights_security_prefix_result(
                 full_result,

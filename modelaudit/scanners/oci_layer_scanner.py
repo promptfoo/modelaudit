@@ -20,7 +20,8 @@ from ..utils.file.detection import (
     detect_file_format,
 )
 from ..utils.model_extensions import get_model_extensions
-from ._archive_locations import rewrite_extracted_member_location
+from ._archive_config import get_archive_depth
+from ._archive_locations import DEFAULT_CRITICAL_SYSTEM_PATHS, rewrite_locations_with_suffixes
 from .base import BaseScanner, IssueSeverity, ScanResult
 
 # Try to import yaml for YAML manifests
@@ -31,23 +32,10 @@ try:
 except Exception:
     HAS_YAML = False
 
+CRITICAL_SYSTEM_PATHS = list(DEFAULT_CRITICAL_SYSTEM_PATHS)
 _DECOMPRESSION_CHECK = "Layer Decompression Budget Check"
 _EXTRACTION_CHECK = "Layer Extraction Budget Check"
 _TAR_STRUCTURE_CHECK = "Layer TAR Structure Check"
-
-CRITICAL_SYSTEM_PATHS = [
-    "/etc",
-    "/bin",
-    "/usr",
-    "/var",
-    "/lib",
-    "/boot",
-    "/sys",
-    "/proc",
-    "/dev",
-    "/sbin",
-    "C:\\Windows",
-]
 
 
 @dataclass
@@ -1002,11 +990,7 @@ class OciLayerScanner(BaseScanner):
 
             nested_config = dict(self.config)
             nested_config["cache_enabled"] = False
-            try:
-                archive_depth = int(nested_config.get("_archive_depth", 0))
-            except (TypeError, ValueError):
-                archive_depth = 0
-            nested_config["_archive_depth"] = max(archive_depth, 0) + 1
+            nested_config["_archive_depth"] = get_archive_depth(nested_config) + 1
 
             file_result = core.scan_file(tmp_path, nested_config)
             detected_suffix = self._get_detected_format_suffix(tmp_path)
@@ -1015,22 +999,8 @@ class OciLayerScanner(BaseScanner):
                 os.replace(tmp_path, retargeted_path)
                 tmp_path = retargeted_path
                 file_result = core.scan_file(tmp_path, nested_config)
-            for check in file_result.checks:
-                check.location = self._rewrite_embedded_location(
-                    check.location,
-                    manifest_path=manifest_path,
-                    layer_ref=layer_ref,
-                    member_name=name,
-                    extracted_path=tmp_path,
-                )
+            rewrite_locations_with_suffixes(file_result, tmp_path, f"{manifest_path}:{layer_ref}:{name}")
             for issue in file_result.issues:
-                issue.location = self._rewrite_embedded_location(
-                    issue.location,
-                    manifest_path=manifest_path,
-                    layer_ref=layer_ref,
-                    member_name=name,
-                    extracted_path=tmp_path,
-                )
                 if issue.details is None:
                     issue.details = {}
                 issue.details["layer"] = layer_ref
@@ -1110,24 +1080,6 @@ class OciLayerScanner(BaseScanner):
 
         _walk_manifest(manifest_data)
         return layer_paths
-
-    @staticmethod
-    def _rewrite_embedded_location(
-        location: str | None,
-        *,
-        manifest_path: str,
-        layer_ref: str,
-        member_name: str,
-        extracted_path: str,
-    ) -> str:
-        """Replace temporary extraction paths with the original OCI member location."""
-        member_location = f"{manifest_path}:{layer_ref}:{member_name}"
-        return rewrite_extracted_member_location(
-            location,
-            extracted_path,
-            member_location,
-            preserve_non_delimited_suffix=True,
-        )
 
     @classmethod
     def _get_detected_format_suffix(cls, extracted_path: str) -> str | None:

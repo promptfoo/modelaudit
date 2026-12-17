@@ -1,8 +1,28 @@
-"""Shared helpers for rewriting nested scan locations to archive provenance."""
+"""Archive path policy and location handling for nested scans."""
 
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from itertools import chain
+from typing import Literal
+
+from ..scanner_results import Check, Issue, ScanResult
+
+# ZIP, TAR, MAR and OCI keep independent, mutable lists for callers that customize them.
+DEFAULT_CRITICAL_SYSTEM_PATHS: tuple[str, ...] = (
+    "/etc",
+    "/bin",
+    "/usr",
+    "/var",
+    "/lib",
+    "/boot",
+    "/sys",
+    "/proc",
+    "/dev",
+    "/sbin",
+    "C:\\Windows",
+)
 
 
 def rewrite_extracted_member_location(
@@ -28,3 +48,31 @@ def rewrite_extracted_member_location(
             return archive_location
 
     return f"{archive_location} {location}"
+
+
+def rewrite_nested_member(
+    result: ScanResult,
+    extracted_path: str,
+    archive_path: str,
+    member_name: str,
+    *,
+    entry_key: Literal["zip_entry", "tar_entry"],
+) -> None:
+    """Keep the full ZIP or TAR member chain in both the path and finding details."""
+    archive_location = f"{archive_path}:{member_name}"
+    findings: Iterator[Issue | Check] = chain(result.issues, result.checks)
+    for finding in findings:
+        finding.location = rewrite_extracted_member_location(
+            finding.location, extracted_path, archive_location, preserve_non_delimited_suffix=False
+        )
+        child = finding.details.get(entry_key)
+        finding.details[entry_key] = f"{member_name}:{child}" if isinstance(child, str) and child else member_name
+
+
+def rewrite_locations_with_suffixes(result: ScanResult, extracted_path: str, member_location: str) -> None:
+    """OCI layers and 7-Zip preserve all location suffixes from the nested scan."""
+    findings: Iterator[Issue | Check] = chain(result.issues, result.checks)
+    for finding in findings:
+        finding.location = rewrite_extracted_member_location(
+            finding.location, extracted_path, member_location, preserve_non_delimited_suffix=True
+        )

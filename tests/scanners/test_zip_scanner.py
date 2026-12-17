@@ -199,6 +199,22 @@ def _build_malicious_tf_savedmodel() -> bytes:
     return build_tf_savedmodel(None, "PyFunc", "owner")
 
 
+def test_archive_symlink_policies_are_independent() -> None:
+    """A ZIP policy override must not weaken TAR checks or alter another scanner."""
+    from modelaudit.scanners import oci_layer_scanner, pytorch_zip_scanner, tar_scanner, torchserve_mar_scanner
+
+    policies = [
+        zip_scanner_module.CRITICAL_SYSTEM_PATHS,
+        tar_scanner.CRITICAL_SYSTEM_PATHS,
+        oci_layer_scanner.CRITICAL_SYSTEM_PATHS,
+        torchserve_mar_scanner.CRITICAL_SYSTEM_PATHS,
+    ]
+    assert all(
+        isinstance(policy, list) and tuple(policy) == pytorch_zip_scanner.CRITICAL_SYSTEM_PATHS for policy in policies
+    )
+    assert len({id(policy) for policy in policies}) == len(policies)
+
+
 def test_rewrite_extracted_member_location_preserves_scanner_specific_suffix_policy() -> None:
     assert (
         rewrite_extracted_member_location(

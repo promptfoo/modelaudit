@@ -1,28 +1,12 @@
 """Shared recursion, byte limits and member reporting for TAR and ZIP."""
 
-from collections.abc import Iterator
-from itertools import chain
 from typing import Any, ClassVar
 
-from ._archive_locations import rewrite_extracted_member_location
 from ._archive_outcomes import mark_archive_scan_incomplete
 from .archive_dispatch import NESTED_SCAN_CALLBACK_CONFIG_KEY, scan_nested_file
-from .base import BaseScanner, Check, Issue, IssueSeverity, ScanResult
+from .base import BaseScanner, IssueSeverity, ScanResult
 
 ARCHIVE_MEMBER_COPY_CHUNK_BYTES = 64 * 1024
-CRITICAL_SYSTEM_PATHS = [
-    "/etc",
-    "/bin",
-    "/usr",
-    "/var",
-    "/lib",
-    "/boot",
-    "/sys",
-    "/proc",
-    "/dev",
-    "/sbin",
-    "C:\\Windows",
-]
 
 
 class BaseArchiveScanner(BaseScanner):
@@ -70,20 +54,6 @@ class BaseArchiveScanner(BaseScanner):
         if callable(callback):
             return callback(path, nested_config)
         return scan_nested_file(path, nested_config)
-
-    def _rewrite_nested_result_context(
-        self, scan_result: ScanResult, tmp_path: str, archive_path: str, entry_name: str
-    ) -> None:
-        """Replace temporary paths and retain the full chain of nested member names."""
-        archive_location = f"{archive_path}:{entry_name}"
-        key = f"{self.name}_entry"
-        findings: Iterator[Issue | Check] = chain(scan_result.issues, scan_result.checks)
-        for finding in findings:
-            finding.location = rewrite_extracted_member_location(
-                finding.location, tmp_path, archive_location, preserve_non_delimited_suffix=False
-            )
-            child = finding.details.get(key)
-            finding.details[key] = f"{entry_name}:{child}" if isinstance(child, str) and child else entry_name
 
     def _record_entry_error(
         self, result: ScanResult, path: str, name: str, exc: Exception, *, reason: str | None = None

@@ -16,8 +16,9 @@ from ..utils import is_absolute_archive_path, is_critical_system_path, sanitize_
 from ..utils.helpers.assets import asset_from_scan_result
 from ..utils.tokenizer_audit import tokenizer_audit_scope
 from ._archive_config import EXECUTABLE_ARCHIVE_MEMBER_PATH_CONFIG_KEY, get_archive_depth
+from ._archive_locations import DEFAULT_CRITICAL_SYSTEM_PATHS, rewrite_nested_member
 from ._archive_outcomes import mark_archive_scan_incomplete, member_scan_incomplete
-from ._archive_scanner import ARCHIVE_MEMBER_COPY_CHUNK_BYTES, CRITICAL_SYSTEM_PATHS, BaseArchiveScanner
+from ._archive_scanner import ARCHIVE_MEMBER_COPY_CHUNK_BYTES, BaseArchiveScanner
 from .archive_dispatch import (
     KNOWN_UNREADABLE_ARCHIVE_ENTRY_OFFSETS_CONFIG_KEY,
     needs_member_basename,
@@ -25,6 +26,7 @@ from .archive_dispatch import (
 from .archive_member_security import is_executable_archive_member_name, scan_archive_member_for_known_risks
 from .base import IssueSeverity, ScanResult
 
+CRITICAL_SYSTEM_PATHS = list(DEFAULT_CRITICAL_SYSTEM_PATHS)
 ZIP_SECURITY_ONLY_MEMBER_ENTRIES_CONFIG_KEY = "_zip_security_only_member_entries"
 ZIP_CONTENT_ONLY_MEMBER_ENTRIES_CONFIG_KEY = "_zip_content_only_member_entries"
 _ZIP_EOCD_SIGNATURE = b"PK\x05\x06"
@@ -1906,7 +1908,7 @@ class ZipScanner(BaseArchiveScanner):
                         if member_scan_incomplete(file_result):
                             scan_complete = False
 
-                        self._rewrite_nested_result_context(file_result, tmp_path, path, name)
+                        rewrite_nested_member(file_result, tmp_path, path, name, entry_key="zip_entry")
 
                         result.merge_member_result(file_result, name, extracted_size=total_size)
 
