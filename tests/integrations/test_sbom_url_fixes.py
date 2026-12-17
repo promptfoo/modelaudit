@@ -1171,3 +1171,32 @@ def test_legacy_sbom_accepts_iterables_without_truth_values() -> None:
     components = json.loads(generate_sbom([path], report))["components"]
     assert _component_property_values(components, "risk_score") == {path: "5"}
     assert components[0]["licenses"] == [{"expression": "MIT OR Apache-2.0"}]
+
+
+def test_legacy_sbom_respects_location_and_severity_equality() -> None:
+    class Folded(str):
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, str) and self.casefold() == other.casefold()
+
+        def __ne__(self, other: object) -> bool:
+            return not self == other
+
+    path = "s3://example/model.pkl"
+    issues = [
+        UserDict({"location": Folded(path.upper()), "severity": "critical"}),
+        MappingProxyType({"location": path, "severity": Folded("WARNING")}),
+        {"location": path, "severity": "info"},
+    ]
+    components = json.loads(generate_sbom([path], {"issues": issues}))["components"]
+    assert _component_property_values(components, "risk_score") == {path: "8"}
+
+
+def test_legacy_sbom_skips_on_explicit_location_inequality() -> None:
+    class Different(str):
+        def __ne__(self, other: object) -> bool:
+            return True
+
+    path = "s3://example/model.pkl"
+    issues = [{"location": Different(path), "severity": "critical"}]
+    components = json.loads(generate_sbom([path], {"issues": issues}))["components"]
+    assert _component_property_values(components, "risk_score") == {path: "0"}
