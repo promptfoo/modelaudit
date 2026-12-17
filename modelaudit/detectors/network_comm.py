@@ -5140,12 +5140,9 @@ class NetworkCommDetector:
         url_decision = self._url_context_redaction_decision(data, match_start, value)
         if url_decision is not None:
             return url_decision
-        return _is_split_sensitive_url_value(data, match_start) or self._is_redacted_evidence_value(
-            data, match_start, value
+        return _is_split_sensitive_url_value(data, match_start) or _is_redacted_evidence_value(
+            data, match_start, value, reserve=self._reserve_classification
         )
-
-    def _is_redacted_evidence_value(self, data: bytes, match_start: int, value: str) -> bool:
-        return _is_redacted_evidence_value(data, match_start, value, reserve=self._reserve_classification)
 
     def _reserve_classification(self) -> bool:
         if self._evidence_redaction_classifications >= self._evidence_redaction_limit:
@@ -5162,7 +5159,7 @@ class NetworkCommDetector:
             return
         if _is_split_sensitive_url_value(data, match_start):
             return
-        self._is_redacted_evidence_value(data, match_start, value)
+        _is_redacted_evidence_value(data, match_start, value, reserve=self._reserve_classification)
 
     def _lazy_url_context_containing(self, match_start: int) -> tuple[int, int, str] | None:
         """Advance the bounded lazy URL index only far enough to classify one match."""
