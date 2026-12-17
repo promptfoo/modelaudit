@@ -1260,3 +1260,21 @@ def test_tf_metagraph_scanner_records_discovery_assumptions(tmp_path: Path) -> N
     )
 
     assert result.metadata["discovery_assumptions"] == DISCOVERY_ASSUMPTIONS
+
+
+def test_metagraph_oversized_collection_keeps_both_findings_and_redacts_preview(tmp_path: Path) -> None:
+    payload = b"curl https://example.invalid/ PRIVATE_COLLECTION_VALUE " + b" " * (256 * 1024)
+    result = _scan_metagraph(
+        tmp_path / "oversized.meta",
+        graph_nodes=[],
+        collection_bytes={"runtime_auth": [b"benign", payload]},
+    )
+    checks = [check for check in result.checks if check.name.startswith("MetaGraph Collection ")]
+    assert [check.name for check in checks] == [
+        "MetaGraph Collection Size Anomaly",
+        "MetaGraph Collection Executable Pattern",
+    ]
+    assert all(check.details["index"] == 1 for check in checks)
+    assert checks[0].details["entry_size"] == len(payload)
+    assert checks[1].details["value_preview"] == REDACTED_EVIDENCE_VALUE
+    assert "PRIVATE_COLLECTION_VALUE" not in result.to_json()
