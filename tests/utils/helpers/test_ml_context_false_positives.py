@@ -58,3 +58,26 @@ def test_expected_shebangs_in_weights_have_a_diagnostic() -> None:
 def test_header_shebang_without_statistical_evidence_remains_visible() -> None:
     context = {"appears_to_be_weights": True, "weight_confidence": 0.9}
     assert not should_ignore_executable_signature(b"#!/", 0, context, pattern_density=100, total_patterns=1)
+
+
+def test_float_sampling_preserves_chunk_end_and_distribution_boundaries() -> None:
+    # The last float is sampled only when another byte follows it.
+    data = struct.pack("20f", *([0.0] * 19), float("inf"))
+    exact = analyze_binary_for_ml_context(data)
+    trailing = analyze_binary_for_ml_context(data + b"x")
+    assert exact["float_ratio"] == 1
+    assert trailing["float_ratio"] == 19 / 20
+    assert exact["sample_size"] == trailing["sample_size"] == 10
+    assert analyze_binary_for_ml_context(bytes(1024))["sample_size"] == 125
+
+
+def test_shebang_suppression_boundaries() -> None:
+    context = {"weight_confidence": 0.6, "statistical_expectation": 1}
+    assert should_ignore_executable_signature(b"#!/", 0, context, 0.99, 1)
+    assert not should_ignore_executable_signature(b"#!/", 0, context, 1.0, 1)
+    assert not should_ignore_executable_signature(b"#!/", 0, context, 100, 1)
+    assert should_ignore_executable_signature(b"#!/", 0, context, 101, 1)
+    context.update(weight_confidence=0.8, file_size_factor=0.5)
+    assert not should_ignore_executable_signature(b"#!/", 0, context, 2, 8)
+    context.update(file_size_factor=0.51)
+    assert should_ignore_executable_signature(b"#!/", 0, context, 2, 8)
