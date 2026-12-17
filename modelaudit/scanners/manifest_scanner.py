@@ -6,6 +6,7 @@ import os
 import re
 import stat
 import tomllib
+from collections.abc import Iterator
 from dataclasses import dataclass
 from io import IncrementalNewlineDecoder
 from itertools import chain
@@ -115,13 +116,11 @@ HASH_INTEGRITY_KEYS = [
     "sha1",
     "sha256",
     "sha512",
-    "file_hash",
-    "model_hash",
-    "weight_hash",
     "integrity",
 ]
 
 # Regex pattern for hexadecimal strings (used to detect hash values)
+_HASH_ALGORITHMS = {32: "MD5", 40: "SHA1", 64: "SHA256", 128: "SHA512"}
 HEX_PATTERN = re.compile(r"^[a-fA-F0-9]+$")
 JINJA_TEMPLATE_FIELD_NAMES = frozenset({"chat_template", "template", "jinja_template", "custom_chat_template"})
 JINJA_TEMPLATE_INDICATORS = ("{{", "{%", "{#")
@@ -133,8 +132,6 @@ JINJA_TEMPLATE_COLLECTION_MAX_ITEMS_CONFIG_KEY: Final[str] = "jinja_template_col
 DEFAULT_JINJA_TEMPLATE_COLLECTION_MAX_DEPTH: Final[int] = 64
 DEFAULT_JINJA_TEMPLATE_COLLECTION_MAX_ITEMS: Final[int] = 50_000
 JINJA_TEMPLATE_LOCATION_MAX_CHARS: Final[int] = 240
-_JINJA_COLLECTION_MODE_FIELDS: Final[str] = "fields"
-_JINJA_COLLECTION_MODE_CONTAINER: Final[str] = "container"
 
 
 @dataclass
@@ -149,14 +146,11 @@ class _JinjaTemplateCollection:
 
 
 @dataclass
-class _JinjaTraversalFrame:
-    mode: str
+class _JinjaNode:
     value: Any
     path: str
-    depth: int
-    allow_plain_field_scalar: bool = False
-    iterator: Any | None = None
-    visited: bool = False
+    in_template: bool = False
+    direct_field: bool = False
 
 
 # Configuration fields that designate an endpoint or an external model artifact.
@@ -352,7 +346,7 @@ class ManifestScanner(BaseScanner):
                     },
                     rule_code="S902",
                 )
-                self._mark_inconclusive_scan_result(result, "hf_download_artifact_unverified")
+                mark_inconclusive_scan_result(result, "hf_download_artifact_unverified")
             elif content is _PARSE_FAILED:
                 result.add_check(
                     name="Manifest Parse Coverage",
@@ -370,7 +364,7 @@ class ManifestScanner(BaseScanner):
                     ),
                     rule_code="S902",
                 )
-                self._mark_inconclusive_scan_result(result, "manifest_parse_failed")
+                mark_inconclusive_scan_result(result, "manifest_parse_failed")
                 if ext in _YAML_EXTENSIONS and not scan_result_has_operational_error(result):
                     self._scan_embedded_jinja_templates(path, content, result)
             elif isinstance(content, (dict, list)):
@@ -430,10 +424,10 @@ class ManifestScanner(BaseScanner):
                     ),
                     rule_code="S902",
                 )
-                self._mark_inconclusive_scan_result(result, "manifest_unsupported_root_type")
+                mark_inconclusive_scan_result(result, "manifest_unsupported_root_type")
 
         except TimeoutError as e:
-            self._mark_inconclusive_scan_result(result, MANIFEST_SCAN_TIMEOUT_REASON)
+            mark_inconclusive_scan_result(result, MANIFEST_SCAN_TIMEOUT_REASON)
             mark_operational_scan_error(result, MANIFEST_SCAN_TIMEOUT_REASON)
             result.add_check(
                 name="Manifest Scan Timeout",
@@ -467,10 +461,6 @@ class ManifestScanner(BaseScanner):
 
         self._finish_manifest_result(result)
         return result
-
-    def _mark_inconclusive_scan_result(self, result: ScanResult, reason: str) -> None:
-        """Mark a manifest scan as inconclusive when structured analysis is incomplete."""
-        mark_inconclusive_scan_result(result, reason)
 
     def _finish_manifest_result(self, result: ScanResult) -> None:
         """Fail closed for inconclusive manifests unless real security findings were recovered."""
@@ -642,7 +632,7 @@ class ManifestScanner(BaseScanner):
             raise
         except _IniLimitExceeded:
             if result is not None:
-                self._mark_inconclusive_scan_result(result, "manifest_ini_limit_exceeded")
+                mark_inconclusive_scan_result(result, "manifest_ini_limit_exceeded")
                 result.add_check(
                     name="INI Manifest Coverage",
                     passed=False,
@@ -732,125 +722,71 @@ class ManifestScanner(BaseScanner):
     def _collect_jinja_template_fields_with_budget(
         self, value: Any, path: str = "", *, include_inline: bool = False
     ) -> _JinjaTemplateCollection:
-        max_depth = self._get_positive_int_config(
-            JINJA_TEMPLATE_COLLECTION_MAX_DEPTH_CONFIG_KEY,
-            DEFAULT_JINJA_TEMPLATE_COLLECTION_MAX_DEPTH,
-        )
-        max_items = self._get_positive_int_config(
-            JINJA_TEMPLATE_COLLECTION_MAX_ITEMS_CONFIG_KEY,
-            DEFAULT_JINJA_TEMPLATE_COLLECTION_MAX_ITEMS,
-        )
         collection = _JinjaTemplateCollection(
             templates={},
-            max_depth=max_depth,
-            max_items=max_items,
+            max_depth=self._get_positive_int_config(
+                JINJA_TEMPLATE_COLLECTION_MAX_DEPTH_CONFIG_KEY, DEFAULT_JINJA_TEMPLATE_COLLECTION_MAX_DEPTH
+            ),
+            max_items=self._get_positive_int_config(
+                JINJA_TEMPLATE_COLLECTION_MAX_ITEMS_CONFIG_KEY, DEFAULT_JINJA_TEMPLATE_COLLECTION_MAX_ITEMS
+            ),
         )
-        stack = [
-            _JinjaTraversalFrame(
-                mode=_JINJA_COLLECTION_MODE_FIELDS,
-                value=value,
-                path=path,
-                depth=0,
-            )
-        ]
-        expanded_container_depths: dict[tuple[str, bool, int], int] = {}
-
+        # Each iterator lazily supplies one level, even for very wide or deeply nested YAML.
+        stack: list[Iterator[_JinjaNode]] = [iter([_JinjaNode(value, path)])]
+        expanded: dict[tuple[bool, bool, int], int] = {}
         while stack:
             self._check_timeout()
-            frame = stack[-1]
-
-            if not frame.visited:
-                frame.visited = True
-                collection.items_visited += 1
-                if collection.items_visited > max_items:
-                    self._mark_jinja_collection_budget_exceeded(collection, "items", frame.path)
-                    break
-
-                if isinstance(frame.value, (dict, list)):
-                    container_key = (
-                        frame.mode,
-                        "chat_template" in frame.path.lower(),
-                        id(frame.value),
-                    )
-                    expanded_depth = expanded_container_depths.get(container_key)
-                    if expanded_depth is not None and expanded_depth <= frame.depth:
-                        stack.pop()
-                        continue
-
-                if frame.depth > max_depth:
-                    self._mark_jinja_collection_budget_exceeded(collection, "depth", frame.path)
-                    stack.pop()
-                    continue
-
-                if isinstance(frame.value, str):
-                    # YAML configs can embed templates under arbitrary keys, just like standalone YAML.
-                    in_scope = include_inline or frame.mode == _JINJA_COLLECTION_MODE_CONTAINER
-                    if (
-                        in_scope
-                        and (frame.allow_plain_field_scalar or self._looks_like_jinja(frame.value))
-                        and frame.value.strip()
-                    ):
-                        self._record_jinja_template(collection.templates, frame.path, frame.value)
-                    stack.pop()
-                    continue
-
-                if isinstance(frame.value, dict):
-                    expanded_container_depths[(frame.mode, "chat_template" in frame.path.lower(), id(frame.value))] = (
-                        frame.depth
-                    )
-                    if frame.mode == _JINJA_COLLECTION_MODE_FIELDS:
-                        priority_items = (
-                            (field_name, frame.value[field_name])
-                            for field_name in sorted(JINJA_TEMPLATE_FIELD_NAMES)
-                            if field_name in frame.value
-                        )
-                        remaining_items = (
-                            (key, item) for key, item in frame.value.items() if key not in JINJA_TEMPLATE_FIELD_NAMES
-                        )
-                        frame.iterator = chain(priority_items, remaining_items)
-                    else:
-                        frame.iterator = iter(frame.value.items())
-                    continue
-
-                if isinstance(frame.value, list):
-                    expanded_container_depths[(frame.mode, "chat_template" in frame.path.lower(), id(frame.value))] = (
-                        frame.depth
-                    )
-                    frame.iterator = enumerate(frame.value)
-                    continue
-
+            node = next(stack[-1], None)
+            if node is None:
                 stack.pop()
                 continue
 
-            if frame.iterator is None:
-                stack.pop()
+            collection.items_visited += 1
+            if collection.items_visited > collection.max_items:
+                self._mark_jinja_collection_budget_exceeded(collection, "items", node.path)
+                break
+
+            # Revisit YAML aliases only in a new template context or with more depth left.
+            depth = len(stack) - 1
+            is_container = isinstance(node.value, (dict, list))
+            if is_container:
+                identity = (node.in_template, "chat_template" in node.path.lower(), id(node.value))
+                if expanded.get(identity, depth + 1) <= depth:
+                    continue
+            if depth > collection.max_depth:
+                self._mark_jinja_collection_budget_exceeded(collection, "depth", node.path)
                 continue
 
-            try:
-                key, item = next(frame.iterator)
-            except StopIteration:
-                stack.pop()
-                continue
-
-            self._check_timeout()
-            child_path = self._jinja_collection_child_path(frame.path, key, isinstance(frame.value, list))
-            child_mode = frame.mode
-            allow_plain_field_scalar = False
-            if frame.mode == _JINJA_COLLECTION_MODE_FIELDS:
-                is_template_field = isinstance(key, str) and key in JINJA_TEMPLATE_FIELD_NAMES
-                child_mode = _JINJA_COLLECTION_MODE_CONTAINER if is_template_field else _JINJA_COLLECTION_MODE_FIELDS
-                allow_plain_field_scalar = is_template_field
-            stack.append(
-                _JinjaTraversalFrame(
-                    mode=child_mode,
-                    value=item,
-                    path=child_path,
-                    depth=frame.depth + 1,
-                    allow_plain_field_scalar=allow_plain_field_scalar,
-                )
-            )
-
+            if is_container:
+                expanded[identity] = depth
+                stack.append(self._jinja_children(node))
+            elif (
+                isinstance(node.value, str)
+                and (include_inline or node.in_template)
+                and (node.direct_field or self._looks_like_jinja(node.value))
+                and node.value.strip()
+            ):
+                self._record_jinja_template(collection.templates, node.path, node.value)
         return collection
+
+    def _jinja_children(self, node: _JinjaNode) -> Iterator[_JinjaNode]:
+        # Inspect explicit template fields first so metadata cannot exhaust the budget ahead of them.
+        value = node.value
+        items: Iterator[tuple[Any, Any]]
+        if isinstance(value, list):
+            items = enumerate(value)
+        elif node.in_template:
+            items = iter(value.items())
+        else:
+            items = chain(
+                ((key, value[key]) for key in sorted(JINJA_TEMPLATE_FIELD_NAMES) if key in value),
+                ((key, item) for key, item in value.items() if key not in JINJA_TEMPLATE_FIELD_NAMES),
+            )
+        for key, item in items:
+            self._check_timeout()
+            path = self._jinja_collection_child_path(node.path, key, isinstance(value, list))
+            direct = not node.in_template and isinstance(key, str) and key in JINJA_TEMPLATE_FIELD_NAMES
+            yield _JinjaNode(item, path, in_template=node.in_template or direct, direct_field=direct)
 
     _get_positive_int_config = scanner_base._scanner_positive_int_config
 
@@ -866,23 +802,25 @@ class ManifestScanner(BaseScanner):
         collection.limit_type = limit_type
         collection.path = path
 
-    @staticmethod
-    def _jinja_collection_child_path(path: str, key: Any, parent_is_list: bool) -> str:
+    @classmethod
+    def _jinja_collection_child_path(cls, path: str, key: Any, parent_is_list: bool) -> str:
         key_text = str(key)
         if parent_is_list:
-            candidate = f"{path}[{key_text}]" if path else f"[{key_text}]"
+            candidate = f"{path}[{key_text}]"
         else:
             safe_key = redact_evidence_string(key_text, max_chars=JINJA_TEMPLATE_LOCATION_MAX_CHARS)
             candidate = f"{path}.{safe_key}" if path else safe_key
 
-        preserve_chat_template_context = "chat_template" in path.casefold() or "chat_template" in key_text.casefold()
-        context_suffix = ".chat_template" if preserve_chat_template_context else ""
-        safe_path = redact_evidence_string(
-            candidate,
-            max_chars=JINJA_TEMPLATE_LOCATION_MAX_CHARS - len(context_suffix),
+        return cls._template_location(
+            candidate, "chat_template" in path.casefold() or "chat_template" in key_text.casefold()
         )
-        if context_suffix and "chat_template" not in safe_path.casefold():
-            safe_path = f"{safe_path}{context_suffix}"
+
+    @staticmethod
+    def _template_location(path: str, preserve_chat_context: bool) -> str:
+        suffix = ".chat_template" if preserve_chat_context else ""
+        safe_path = redact_evidence_string(path, max_chars=JINJA_TEMPLATE_LOCATION_MAX_CHARS - len(suffix))
+        if suffix and "chat_template" not in safe_path.casefold():
+            return safe_path + suffix
         return safe_path
 
     def _record_jinja_collection_budget_exceeded(
@@ -891,7 +829,7 @@ class ManifestScanner(BaseScanner):
         path: str,
         collection: _JinjaTemplateCollection,
     ) -> None:
-        self._mark_inconclusive_scan_result(result, JINJA_TEMPLATE_COLLECTION_BUDGET_REASON)
+        mark_inconclusive_scan_result(result, JINJA_TEMPLATE_COLLECTION_BUDGET_REASON)
         result.add_check(
             name="Embedded Jinja Collection Budget",
             passed=False,
@@ -923,13 +861,7 @@ class ManifestScanner(BaseScanner):
     def _redact_jinja_template_locations(cls, templates: dict[str, str]) -> dict[str, str]:
         safe_templates: dict[str, str] = {}
         for path, value in templates.items():
-            context_suffix = ".chat_template" if "chat_template" in path.casefold() else ""
-            safe_path = redact_evidence_string(
-                path,
-                max_chars=JINJA_TEMPLATE_LOCATION_MAX_CHARS - len(context_suffix),
-            )
-            if context_suffix and "chat_template" not in safe_path.casefold():
-                safe_path = f"{safe_path}{context_suffix}"
+            safe_path = cls._template_location(path, "chat_template" in path.casefold())
             cls._record_jinja_template(safe_templates, safe_path, value)
         return safe_templates
 
@@ -1119,7 +1051,7 @@ class ManifestScanner(BaseScanner):
         # Omitting redundant pass records does not reduce analysis coverage.
         if chars_left < 0 or findings_left < 0:
             reason = "manifest_model_name_budget_exceeded"
-            self._mark_inconclusive_scan_result(result, reason)
+            mark_inconclusive_scan_result(result, reason)
             result.add_check(
                 name="Model Name Policy Coverage",
                 passed=False,
@@ -1214,102 +1146,53 @@ class ManifestScanner(BaseScanner):
                     )
 
     def _check_weak_hashes(self, content: Any, result: ScanResult) -> None:
-        """Check for weak hash algorithms (MD5, SHA1) used for integrity verification.
+        """Identify MD5 and SHA1 integrity checks by field name and hexadecimal digest length (CWE-328)."""
+        visited: set[int] = set()
 
-        MD5 and SHA1 are cryptographically broken and should not be used for
-        integrity verification of model files. This check detects when these
-        weak algorithms are used in config files.
-
-        CWE-328: Use of Weak Hash
-        """
-
-        def _is_hex_string(value: str) -> bool:
-            """Check if a string is a valid hexadecimal value."""
-            return bool(HEX_PATTERN.match(value))
-
-        def _detect_hash_algorithm(value: str) -> str | None:
-            """Detect hash algorithm based on string length."""
-            if not _is_hex_string(value):
-                return None
-
-            # Map hash length to algorithm name
-            length_to_algorithm = {
-                32: "MD5",
-                40: "SHA1",
-                64: "SHA256",
-                128: "SHA512",
-            }
-            return length_to_algorithm.get(len(value))
-
-        def check_hash_value(key: str, value: Any, path: str) -> None:
-            """Check a single key-value pair for weak hash usage."""
-            if not isinstance(value, str):
-                return
-
-            key_lower = key.lower()
-
-            # Check if this key is likely a hash/checksum field
-            is_hash_key = any(h in key_lower for h in HASH_INTEGRITY_KEYS)
-
-            if not is_hash_key:
-                return
-
-            algorithm = _detect_hash_algorithm(value)
-
-            if algorithm in ("MD5", "SHA1"):
-                # Weak hash detected
-                result.add_check(
-                    name="Weak Hash Detection",
-                    passed=False,
-                    message=f"{algorithm} hash detected for integrity verification: {key}",
-                    severity=IssueSeverity.WARNING,
-                    location=self.current_file_path,
-                    details={
-                        "key": path,
-                        "algorithm": algorithm,
-                        "hash_preview": value[:16] + "..." if len(value) > 16 else value,
-                    },
-                    why=(
-                        f"{algorithm} is cryptographically broken and vulnerable to collision attacks. "
-                        "Use SHA256 or stronger for model integrity verification. "
-                        "See CWE-328: Use of Weak Hash."
-                    ),
-                )
-            elif algorithm in ("SHA256", "SHA512"):
-                # Strong hash - good!
-                result.add_check(
-                    name="Weak Hash Detection",
-                    passed=True,
-                    message=f"Strong hash algorithm ({algorithm}) used for: {key}",
-                    severity=IssueSeverity.DEBUG,
-                    location=self.current_file_path,
-                    details={
-                        "key": path,
-                        "algorithm": algorithm,
-                    },
-                )
-
-        visited_containers: set[int] = set()
-
-        def traverse_for_hashes(value: Any, prefix: str = "", parent_key: str = "") -> None:
-            """Recursively check parsed manifest content for weak hashes."""
+        def visit(value: Any, path: str = "", key: str = "") -> None:
             self._check_timeout()
             if isinstance(value, (dict, list)):
-                container_id = id(value)
-                if container_id in visited_containers:
+                if id(value) in visited:
                     return
-                visited_containers.add(container_id)
+                visited.add(id(value))
 
             if isinstance(value, dict):
-                for key, nested_value in value.items():
-                    key_text = str(key)
-                    full_key = f"{prefix}.{key_text}" if prefix else key_text
-                    traverse_for_hashes(nested_value, full_key, key_text)
+                for field, item in value.items():
+                    name = str(field)
+                    visit(item, f"{path}.{name}" if path else name, name)
             elif isinstance(value, list):
-                for i, item in enumerate(value):
-                    item_path = f"{prefix}[{i}]"
-                    traverse_for_hashes(item, item_path, parent_key)
-            elif isinstance(value, str) and parent_key:
-                check_hash_value(parent_key, value, prefix)
+                for index, item in enumerate(value):
+                    visit(item, f"{path}[{index}]", key)
+            elif isinstance(value, str) and key:
+                algorithm = _HASH_ALGORITHMS.get(len(value))
+                if algorithm and HEX_PATTERN.match(value):
+                    lower_key = key.lower()
+                    if any(term in lower_key for term in HASH_INTEGRITY_KEYS):
+                        report(algorithm, key, path, value)
 
-        traverse_for_hashes(content)
+        def report(algorithm: str, key: str, path: str, value: str) -> None:
+            weak = algorithm in ("MD5", "SHA1")
+            details = {"key": path, "algorithm": algorithm}
+            if weak:
+                details["hash_preview"] = value[:16] + "..."
+            result.add_check(
+                name="Weak Hash Detection",
+                passed=not weak,
+                message=(
+                    f"{algorithm} hash detected for integrity verification: {key}"
+                    if weak
+                    else f"Strong hash algorithm ({algorithm}) used for: {key}"
+                ),
+                severity=IssueSeverity.WARNING if weak else IssueSeverity.DEBUG,
+                location=self.current_file_path,
+                details=details,
+                why=(
+                    f"{algorithm} is cryptographically broken and vulnerable to collision attacks. "
+                    "Use SHA256 or stronger for model integrity verification. "
+                    "See CWE-328: Use of Weak Hash."
+                )
+                if weak
+                else None,
+            )
+
+        visit(content)
