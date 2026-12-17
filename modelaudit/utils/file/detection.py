@@ -959,16 +959,8 @@ def _json_probe_skip_value_with_template_scan(
             state.has_template_evidence = True
         return end
 
-    if first == ord("{"):
-        return _json_probe_skip_object_with_template_scan(
-            probe,
-            offset,
-            state,
-            depth=depth + 1,
-            scan_string_template_indicators=scan_string_template_indicators,
-        )
-    if first == ord("["):
-        return _json_probe_skip_array_with_template_scan(
+    if first in b"[{":
+        return _json_probe_skip_container_with_template_scan(
             probe,
             offset,
             state,
@@ -982,7 +974,7 @@ def _json_probe_skip_value_with_template_scan(
     return next_offset
 
 
-def _json_probe_skip_array_with_template_scan(
+def _json_probe_skip_container_with_template_scan(
     probe: bytes,
     offset: int,
     state: _HFTokenizerJSONProbeState,
@@ -993,13 +985,30 @@ def _json_probe_skip_array_with_template_scan(
     if depth > 64:
         raise _JSONProbeInvalid
 
+    is_object = probe[offset] == ord("{")
+    closing = ord("}") if is_object else ord("]")
     offset = _json_probe_skip_whitespace(probe, offset + 1)
     if offset >= len(probe):
         raise _JSONProbeIncomplete
-    if probe[offset] == ord("]"):
+    if probe[offset] == closing:
         return offset + 1
 
     while True:
+        if is_object:
+            key_end = _json_probe_skip_string_or_raise(probe, offset)
+            key = _json_probe_decode_string(probe, offset, key_end)
+            if key is None:
+                raise _JSONProbeInvalid
+            if scan_string_template_indicators and key in _HF_TOKENIZER_TEMPLATE_KEYS:
+                state.has_template_evidence = True
+
+            offset = _json_probe_skip_whitespace(probe, key_end)
+            if offset >= len(probe):
+                raise _JSONProbeIncomplete
+            if probe[offset] != ord(":"):
+                raise _JSONProbeInvalid
+            offset += 1
+
         offset = _json_probe_skip_value_with_template_scan(
             probe,
             offset,
@@ -1010,58 +1019,7 @@ def _json_probe_skip_array_with_template_scan(
         offset = _json_probe_skip_whitespace(probe, offset)
         if offset >= len(probe):
             raise _JSONProbeIncomplete
-        if probe[offset] == ord("]"):
-            return offset + 1
-        if probe[offset] != ord(","):
-            raise _JSONProbeInvalid
-        offset = _json_probe_skip_whitespace(probe, offset + 1)
-        if offset >= len(probe):
-            raise _JSONProbeIncomplete
-
-
-def _json_probe_skip_object_with_template_scan(
-    probe: bytes,
-    offset: int,
-    state: _HFTokenizerJSONProbeState,
-    *,
-    depth: int,
-    scan_string_template_indicators: bool,
-) -> int:
-    if depth > 64:
-        raise _JSONProbeInvalid
-
-    offset = _json_probe_skip_whitespace(probe, offset + 1)
-    if offset >= len(probe):
-        raise _JSONProbeIncomplete
-    if probe[offset] == ord("}"):
-        return offset + 1
-
-    while True:
-        key_start = offset
-        key_end = _json_probe_skip_string_or_raise(probe, offset)
-        key = _json_probe_decode_string(probe, key_start, key_end)
-        if key is None:
-            raise _JSONProbeInvalid
-        if scan_string_template_indicators and key in _HF_TOKENIZER_TEMPLATE_KEYS:
-            state.has_template_evidence = True
-
-        offset = _json_probe_skip_whitespace(probe, key_end)
-        if offset >= len(probe):
-            raise _JSONProbeIncomplete
-        if probe[offset] != ord(":"):
-            raise _JSONProbeInvalid
-
-        offset = _json_probe_skip_value_with_template_scan(
-            probe,
-            offset + 1,
-            state,
-            depth=depth + 1,
-            scan_string_template_indicators=scan_string_template_indicators,
-        )
-        offset = _json_probe_skip_whitespace(probe, offset)
-        if offset >= len(probe):
-            raise _JSONProbeIncomplete
-        if probe[offset] == ord("}"):
+        if probe[offset] == closing:
             return offset + 1
         if probe[offset] != ord(","):
             raise _JSONProbeInvalid
@@ -2894,7 +2852,7 @@ class _PickleProbeWorkBudget:
 
     remaining_opcodes: int = PROTO0_1_MAX_PROBE_OPCODES
     remaining_frame_branches: int = _PICKLE_FRAME_BRANCH_MAX
-    hashability_cache: dict[int, tuple[Any, bool]] = field(default_factory=dict)
+    hashability_cache: dict[bool, tuple[str, bool]] = field(default_factory=dict)
     saw_frame: bool = False
 
 
@@ -5023,7 +4981,7 @@ def _has_bounded_protocolless_binary_pickle_security_signal(
     saw_alternate_inconclusive = False
     stack: list[Any] = []
     memo: dict[Any, Any] = {}
-    hashability_cache: dict[int, tuple[Any, bool]] = {}
+    hashability_cache: dict[bool, tuple[str, bool]] = {}
 
     def negative_result() -> bool | None:
         return None if saw_alternate_inconclusive else False
@@ -5319,12 +5277,56 @@ def has_safetensors_routing_candidate(path: str) -> bool:
     return safetensors_routing_prefix(path) is not None
 
 
+def _pickle_value_kind(value: Any) -> str | None:
+    if isinstance(value, tuple | list) and value and isinstance(value[0], str):
+        return value[0]
+    if isinstance(value, str):
+        return value
+    return getattr(value, "name", None)
+
+
+def _pickle_value_is_hashable(value: Any) -> bool:
+    kind = _pickle_value_kind(value)
+    if kind == "tuple" and isinstance(value, tuple):
+        return bool(value[1])
+    return kind not in {"bytearray", "dict", "list", "set", "unhashable_buffer"}
+
+
+def _pickle_int_in_range(value: Any, lower: int, upper: int) -> bool:
+    return _pickle_value_kind(value) in {"any", "int_unknown"} or (
+        isinstance(value, tuple) and value[0] == "int" and lower <= value[1] < upper
+    )
+
+
+def _pickle_append(container: Any, items: list[Any]) -> bool:
+    kind = _pickle_value_kind(container)
+    if kind == "any" or not items:
+        return True
+    if kind == "bytearray" and not all(_pickle_int_in_range(item, 0, 256) for item in items):
+        return False
+    if kind not in {"list", "bytearray"}:
+        return False
+    container[1] += len(items)
+    return True
+
+
+def _pickle_setitem(container: Any, key: Any, value: Any) -> bool:
+    kind = _pickle_value_kind(container)
+    if kind == "any":
+        return True
+    if kind == "dict":
+        return _pickle_value_is_hashable(key)
+    if kind not in {"list", "bytearray"} or not _pickle_int_in_range(key, -container[1], container[1]):
+        return False
+    return kind != "bytearray" or _pickle_int_in_range(value, 0, 256)
+
+
 def _apply_pickle_stack_effect(
     opcode: Any,
     argument: Any,
     stack: list[Any],
     memo: dict[Any, Any],
-    hashability_cache: dict[int, tuple[Any, bool]],
+    hashability_cache: dict[bool, tuple[str, bool]],
 ) -> bool:
     """Apply pickle stack semantics, returning False when execution cannot continue."""
     before = opcode.stack_before
@@ -5334,66 +5336,8 @@ def _apply_pickle_stack_effect(
     slice_size = 0
     tuple_values: list[Any] = []
 
-    def value_kind(value: Any) -> str | None:
-        if isinstance(value, tuple | list) and value and isinstance(value[0], str):
-            return value[0]
-        if isinstance(value, str):
-            return value
-        return getattr(value, "name", None)
-
-    def is_known_hashable(value: Any) -> bool:
-        value_id = id(value)
-        cached = hashability_cache.get(value_id)
-        if cached is not None and cached[0] is value:
-            return cached[1]
-
-        pending: list[tuple[Any, bool]] = [(value, False)]
-        while pending:
-            current, expanded = pending.pop()
-            kind = value_kind(current)
-            if kind != "tuple" or not isinstance(current, tuple) or len(current) != 2:
-                continue
-            current_id = id(current)
-            cached = hashability_cache.get(current_id)
-            if cached is not None and cached[0] is current:
-                continue
-
-            if expanded:
-                is_hashable = True
-                for child in current[1]:
-                    child_kind = value_kind(child)
-                    if child_kind in {"bytearray", "dict", "list", "set", "unhashable_buffer"}:
-                        is_hashable = False
-                        break
-                    if child_kind == "tuple" and isinstance(child, tuple):
-                        child_cached = hashability_cache.get(id(child))
-                        if child_cached is not None and child_cached[0] is child and not child_cached[1]:
-                            is_hashable = False
-                            break
-                hashability_cache[current_id] = (current, is_hashable)
-                continue
-
-            pending.append((current, True))
-            pending.extend(
-                (child, False) for child in current[1] if value_kind(child) == "tuple" and isinstance(child, tuple)
-            )
-
-        cached = hashability_cache.get(value_id)
-        return (
-            cached[1]
-            if cached is not None and cached[0] is value
-            else value_kind(value)
-            not in {
-                "bytearray",
-                "dict",
-                "list",
-                "set",
-                "unhashable_buffer",
-            }
-        )
-
     def is_known_invalid_callable_or_instance(value: Any) -> bool:
-        return value_kind(value) in {
+        return _pickle_value_kind(value) in {
             "None",
             "bool",
             "buffer",
@@ -5416,7 +5360,7 @@ def _apply_pickle_stack_effect(
         }
 
     def is_known_invalid_tuple_operand(value: Any) -> bool:
-        return value_kind(value) not in {"any", "tuple"}
+        return _pickle_value_kind(value) not in {"any", "tuple"}
 
     pops_mark = pickletools.markobject in before or (
         opcode.name == "POP" and stack and stack[-1] is pickletools.markobject
@@ -5435,9 +5379,11 @@ def _apply_pickle_stack_effect(
         slice_values = stack[mark_index + 1 :]
         if opcode.name in {"DICT", "SETITEMS"} and slice_size % 2:
             return False
-        if opcode.name in {"DICT", "SETITEMS"} and not all(is_known_hashable(key) for key in slice_values[::2]):
+        if opcode.name in {"DICT", "SETITEMS"} and not all(_pickle_value_is_hashable(key) for key in slice_values[::2]):
             return False
-        if opcode.name in {"ADDITEMS", "FROZENSET"} and not all(is_known_hashable(value) for value in slice_values):
+        if opcode.name in {"ADDITEMS", "FROZENSET"} and not all(
+            _pickle_value_is_hashable(value) for value in slice_values
+        ):
             return False
         if opcode.name == "TUPLE":
             tuple_values = slice_values
@@ -5445,42 +5391,15 @@ def _apply_pickle_stack_effect(
             if mark_index == 0 or stack[mark_index - 1] is pickletools.markobject:
                 return False
             preserved_value = stack[mark_index - 1]
-            container_kind = value_kind(preserved_value)
-            if slice_size == 0:
-                pass
-            elif opcode.name == "APPENDS":
-                if container_kind == "any":
-                    pass
-                elif container_kind == "list" or (
-                    container_kind == "bytearray"
-                    and all(
-                        value_kind(value) in {"any", "int_unknown"}
-                        or (isinstance(value, tuple) and value[0] == "int" and 0 <= value[1] <= 255)
-                        for value in slice_values
-                    )
-                ):
-                    preserved_value[1] += slice_size
-                else:
+            if opcode.name == "APPENDS":
+                if not _pickle_append(preserved_value, slice_values):
                     return False
             elif opcode.name == "SETITEMS":
-                if container_kind in {"any", "dict"}:
-                    pass
-                elif container_kind in {"list", "bytearray"}:
-                    for key, value in zip(slice_values[::2], slice_values[1::2], strict=True):
-                        if value_kind(key) not in {"any", "int_unknown"} and (
-                            not isinstance(key, tuple)
-                            or key[0] != "int"
-                            or not -preserved_value[1] <= key[1] < preserved_value[1]
-                        ):
-                            return False
-                        if container_kind == "bytearray" and not (
-                            value_kind(value) in {"any", "int_unknown"}
-                            or (isinstance(value, tuple) and value[0] == "int" and 0 <= value[1] <= 255)
-                        ):
-                            return False
-                else:
-                    return False
-            elif container_kind not in {"any", "set"}:
+                # SETITEMS also requires hashable keys for unknown containers (checked above).
+                for index in range(0, slice_size, 2):
+                    if not _pickle_setitem(preserved_value, slice_values[index], slice_values[index + 1]):
+                        return False
+            elif slice_size and _pickle_value_kind(preserved_value) not in {"any", "set"}:
                 return False
         if opcode.name == "OBJ" and (slice_size < 1 or is_known_invalid_callable_or_instance(slice_values[0])):
             return False
@@ -5491,15 +5410,15 @@ def _apply_pickle_stack_effect(
         return False
     if not pops_mark and num_to_pop and any(value is pickletools.markobject for value in stack[-num_to_pop:]):
         return False
-    if opcode.name == "REDUCE" and (
+    if opcode.name in {"REDUCE", "NEWOBJ"} and (
         is_known_invalid_callable_or_instance(stack[-2]) or is_known_invalid_tuple_operand(stack[-1])
     ):
         return False
     if opcode.name == "STACK_GLOBAL" and any(
-        value_kind(value) not in {"any", "bytes_or_str", "empty_string", "str"} for value in stack[-2:]
+        _pickle_value_kind(value) not in {"any", "bytes_or_str", "empty_string", "str"} for value in stack[-2:]
     ):
         return False
-    if opcode.name == "READONLY_BUFFER" and value_kind(stack[-1]) not in {
+    if opcode.name == "READONLY_BUFFER" and _pickle_value_kind(stack[-1]) not in {
         "any",
         "buffer",
         "bytearray",
@@ -5508,58 +5427,28 @@ def _apply_pickle_stack_effect(
         "unhashable_buffer",
     }:
         return False
-    if opcode.name == "NEWOBJ" and (
-        is_known_invalid_callable_or_instance(stack[-2]) or is_known_invalid_tuple_operand(stack[-1])
-    ):
-        return False
     if opcode.name == "NEWOBJ_EX" and (
         is_known_invalid_callable_or_instance(stack[-3])
         or is_known_invalid_tuple_operand(stack[-2])
-        or value_kind(stack[-1]) not in {"any", "dict"}
+        or _pickle_value_kind(stack[-1]) not in {"any", "dict"}
     ):
         return False
-    if opcode.name == "BUILD" and value_kind(stack[-1]) != "None" and is_known_invalid_callable_or_instance(stack[-2]):
+    if (
+        opcode.name == "BUILD"
+        and _pickle_value_kind(stack[-1]) != "None"
+        and is_known_invalid_callable_or_instance(stack[-2])
+    ):
         return False
     if opcode.name in {"TUPLE1", "TUPLE2", "TUPLE3"}:
         tuple_values = stack[-num_to_pop:]
 
     if opcode.name == "APPEND":
         preserved_value = stack[-2]
-        item = stack[-1]
-        container_kind = value_kind(preserved_value)
-        if container_kind == "any":
-            pass
-        elif container_kind == "bytearray":
-            if value_kind(item) not in {"any", "int_unknown"} and not (
-                isinstance(item, tuple) and item[0] == "int" and 0 <= item[1] <= 255
-            ):
-                return False
-            preserved_value[1] += 1
-        elif container_kind == "list":
-            preserved_value[1] += 1
-        else:
+        if not _pickle_append(preserved_value, stack[-1:]):
             return False
     elif opcode.name == "SETITEM":
         preserved_value = stack[-3]
-        key = stack[-2]
-        value = stack[-1]
-        container_kind = value_kind(preserved_value)
-        if container_kind == "any":
-            pass
-        elif container_kind == "dict":
-            if not is_known_hashable(key):
-                return False
-        elif container_kind in {"list", "bytearray"}:
-            if value_kind(key) not in {"any", "int_unknown"} and (
-                not isinstance(key, tuple) or key[0] != "int" or not -preserved_value[1] <= key[1] < preserved_value[1]
-            ):
-                return False
-            if container_kind == "bytearray" and not (
-                value_kind(value) in {"any", "int_unknown"}
-                or (isinstance(value, tuple) and value[0] == "int" and 0 <= value[1] <= 255)
-            ):
-                return False
-        else:
+        if not _pickle_setitem(preserved_value, stack[-2], stack[-1]):
             return False
 
     if opcode.name in {"PUT", "BINPUT", "LONG_BINPUT", "MEMOIZE"}:
@@ -5583,7 +5472,7 @@ def _apply_pickle_stack_effect(
         if opcode.name == "NEXT_BUFFER":
             after = ["any"]
         elif opcode.name == "READONLY_BUFFER":
-            input_kind = value_kind(stack[-1])
+            input_kind = _pickle_value_kind(stack[-1])
             if input_kind in {"bytearray", "unhashable_buffer"}:
                 after = ["unhashable_buffer"]
             elif input_kind == "any":
@@ -5614,7 +5503,10 @@ def _apply_pickle_stack_effect(
         elif output_kind in {"dict", "set"}:
             after = [[output_kind, None]]
         elif output_kind == "tuple":
-            after = [("tuple", tuple(tuple_values))]
+            # Tuple elements never change kind. Intern the only property the
+            # probe needs so even nested memo references take constant space per tuple.
+            hashable = all(_pickle_value_is_hashable(item) for item in tuple_values)
+            after = [hashability_cache.setdefault(hashable, ("tuple", hashable))]
         elif output_kind != "any":
             after = [output_kind]
 
@@ -9025,13 +8917,12 @@ def _has_bounded_protobuf_model_text_candidate_signal_bytes(payload: bytes) -> b
     return False
 
 
-def _has_bounded_protobuf_model_text_candidate_signal(file_path: Path, file_size: int) -> bool:
-    """Return whether a text-like protobuf prefix uses known model fields."""
-    try:
-        payload = read_magic_bytes(str(file_path), min(file_size, _CONTENT_ROUTE_PRINTABLE_TEXT_FAST_PATH_BYTES))
-    except OSError:
-        return False
-    return _has_bounded_protobuf_model_text_candidate_signal_bytes(payload)
+def _complete_text_limit(file_path: Path) -> int:
+    if file_path.suffix.lower() in _CONTENT_ROUTE_TEXT_OWNER_SUFFIXES or is_declared_text_content_filename(
+        file_path.name
+    ):
+        return _CONTENT_ROUTE_TEXT_OWNER_COMPLETE_BYTES
+    return _CONTENT_ROUTE_PRINTABLE_TEXT_FAST_PATH_BYTES
 
 
 def _is_complete_bounded_printable_text_content_owner_bytes(
@@ -9040,16 +8931,10 @@ def _is_complete_bounded_printable_text_content_owner_bytes(
     payload: bytes,
 ) -> bool:
     """Return whether printable bytes can safely own this complete file."""
-    suffix = file_path.suffix.lower()
-    declared_text_filename = is_declared_text_content_filename(file_path.name)
-    has_text_owner_window = suffix in _CONTENT_ROUTE_TEXT_OWNER_SUFFIXES or declared_text_filename
-    max_complete_text_bytes = (
-        _CONTENT_ROUTE_TEXT_OWNER_COMPLETE_BYTES
-        if has_text_owner_window
-        else _CONTENT_ROUTE_PRINTABLE_TEXT_FAST_PATH_BYTES
-    )
-    if file_size > max_complete_text_bytes or len(payload) < file_size:
+    if file_size > _complete_text_limit(file_path) or len(payload) < file_size:
         return False
+    declared_text_filename = is_declared_text_content_filename(file_path.name)
+    has_text_owner_window = file_path.suffix.lower() in _CONTENT_ROUTE_TEXT_OWNER_SUFFIXES or declared_text_filename
     payload = payload[:file_size]
     if (
         declared_text_filename
@@ -9058,13 +8943,8 @@ def _is_complete_bounded_printable_text_content_owner_bytes(
         and b"\r" not in payload
     ):
         return False
-    if not payload.translate(None, _CONTENT_ROUTE_PRINTABLE_TEXT_BYTES):
-        if has_text_owner_window and file_size > _CONTENT_ROUTE_PRINTABLE_TEXT_FAST_PATH_BYTES:
-            try:
-                text = payload.decode("utf-8-sig")
-            except UnicodeDecodeError:
-                return False
-            return _has_content_route_text_owner_structure(text)
+    ascii_printable = not payload.translate(None, _CONTENT_ROUTE_PRINTABLE_TEXT_BYTES)
+    if ascii_printable and file_size <= _CONTENT_ROUTE_PRINTABLE_TEXT_FAST_PATH_BYTES:
         return True
     if not has_text_owner_window:
         return False
@@ -9072,9 +8952,9 @@ def _is_complete_bounded_printable_text_content_owner_bytes(
         text = payload.decode("utf-8-sig")
     except UnicodeDecodeError:
         return False
-    return _has_content_route_text_owner_structure(text) and all(
-        char in _CONTENT_ROUTE_TEXT_WHITESPACE_CHARS or char.isprintable() for char in text
-    )
+    if not _has_content_route_text_owner_structure(text):
+        return False
+    return ascii_printable or all(char in _CONTENT_ROUTE_TEXT_WHITESPACE_CHARS or char.isprintable() for char in text)
 
 
 def _is_complete_bounded_text_payload(payload: bytes) -> bool:
@@ -9115,16 +8995,7 @@ def _is_complete_declared_text_asset(file_path: Path, file_size: int) -> bool:
 
 def _is_complete_bounded_printable_text_content_owner(file_path: Path, file_size: int) -> bool:
     """Return whether printable text can safely own this complete file."""
-    suffix = file_path.suffix.lower()
-    has_text_owner_window = suffix in _CONTENT_ROUTE_TEXT_OWNER_SUFFIXES or is_declared_text_content_filename(
-        file_path.name
-    )
-    max_complete_text_bytes = (
-        _CONTENT_ROUTE_TEXT_OWNER_COMPLETE_BYTES
-        if has_text_owner_window
-        else _CONTENT_ROUTE_PRINTABLE_TEXT_FAST_PATH_BYTES
-    )
-    if file_size > max_complete_text_bytes:
+    if file_size > _complete_text_limit(file_path):
         return False
     try:
         payload = read_magic_bytes(str(file_path), file_size)
@@ -9139,16 +9010,7 @@ def _is_complete_bounded_ascii_printable_text_content_owner_bytes(
     payload: bytes,
 ) -> bool:
     """Return whether complete ASCII bytes can safely veto a protobuf candidate."""
-    suffix = file_path.suffix.lower()
-    has_text_owner_window = suffix in _CONTENT_ROUTE_TEXT_OWNER_SUFFIXES or is_declared_text_content_filename(
-        file_path.name
-    )
-    max_complete_text_bytes = (
-        _CONTENT_ROUTE_TEXT_OWNER_COMPLETE_BYTES
-        if has_text_owner_window
-        else _CONTENT_ROUTE_PRINTABLE_TEXT_FAST_PATH_BYTES
-    )
-    if file_size > max_complete_text_bytes or len(payload) < file_size:
+    if file_size > _complete_text_limit(file_path) or len(payload) < file_size:
         return False
     payload = payload[:file_size]
     return not payload.translate(None, _CONTENT_ROUTE_PRINTABLE_TEXT_BYTES)
@@ -9156,16 +9018,7 @@ def _is_complete_bounded_ascii_printable_text_content_owner_bytes(
 
 def _is_complete_bounded_ascii_printable_text_content_owner(file_path: Path, file_size: int) -> bool:
     """Return whether complete ASCII text can safely veto a protobuf candidate."""
-    suffix = file_path.suffix.lower()
-    has_text_owner_window = suffix in _CONTENT_ROUTE_TEXT_OWNER_SUFFIXES or is_declared_text_content_filename(
-        file_path.name
-    )
-    max_complete_text_bytes = (
-        _CONTENT_ROUTE_TEXT_OWNER_COMPLETE_BYTES
-        if has_text_owner_window
-        else _CONTENT_ROUTE_PRINTABLE_TEXT_FAST_PATH_BYTES
-    )
-    if file_size > max_complete_text_bytes:
+    if file_size > _complete_text_limit(file_path):
         return False
     try:
         payload = read_magic_bytes(str(file_path), file_size)
@@ -9182,11 +9035,7 @@ def _preserve_inconclusive_protobuf_model_routing(file_path: Path, file_size: in
         return False
     if _is_complete_structured_json_content_owner(file_path, file_size):
         return False
-    if (
-        file_path.suffix.lower() in _CONTENT_ROUTE_TEXT_OWNER_SUFFIXES
-        and _has_bounded_protobuf_model_text_candidate_signal(file_path, file_size)
-    ):
-        return not _is_complete_bounded_ascii_printable_text_content_owner(file_path, file_size)
+
     return not _is_complete_bounded_ascii_printable_text_content_owner(file_path, file_size)
 
 
@@ -9213,27 +9062,6 @@ def _valid_png_ihdr_position(offset: int, chunk_type: bytes, chunk_length: int) 
     return chunk_type != b"IHDR"
 
 
-def _find_bounded_png_end(sample: bytes) -> int | None:
-    """Return the first byte after a complete bounded PNG stream."""
-    if not sample.startswith(_PNG_SIGNATURE):
-        return None
-
-    offset = len(_PNG_SIGNATURE)
-    while offset + 12 <= len(sample):
-        chunk_length, chunk_type = struct.unpack_from(">I4s", sample, offset)
-        chunk_end = offset + 12 + chunk_length
-        if chunk_end > len(sample) or not _valid_png_ihdr_position(offset, chunk_type, chunk_length):
-            return None
-        expected_crc = struct.unpack_from(">I", sample, chunk_end - 4)[0]
-        actual_crc = zlib.crc32(sample[offset + 4 : chunk_end - 4]) & 0xFFFFFFFF
-        if actual_crc != expected_crc:
-            return None
-        if chunk_type == _PNG_IEND_CHUNK:
-            return chunk_end if chunk_length == 0 else None
-        offset = chunk_end
-    return None
-
-
 def _png_chunk_crc_matches_with_reader(
     chunk_type: bytes,
     chunk_length: int,
@@ -9257,7 +9085,7 @@ def _png_chunk_crc_matches_with_reader(
     return (checksum & 0xFFFFFFFF) == int.from_bytes(expected_crc, "big")
 
 
-def _find_png_end_with_reader(file_size: int, read_at: Callable[[int, int], bytes]) -> int | None:
+def _find_png_end_with_reader(file_size: int, read_at: Callable[[int, int], bytes], *, max_chunks: int) -> int | None:
     """Return the first byte after a complete PNG stream using sparse bounded reads."""
     if file_size < len(_PNG_SIGNATURE) + 12:
         return None
@@ -9267,7 +9095,7 @@ def _find_png_end_with_reader(file_size: int, read_at: Callable[[int, int], byte
 
         offset = len(_PNG_SIGNATURE)
         crc_bytes_checked = 0
-        for _ in range(_MEDIA_ROUTE_MAX_PNG_CHUNKS):
+        for _ in range(max_chunks):
             if offset + 8 > file_size:
                 return None
             chunk_header = read_at(offset, 8)
@@ -9291,7 +9119,9 @@ def _find_png_end_with_reader(file_size: int, read_at: Callable[[int, int], byte
     return None
 
 
-def _find_jpeg_end_with_reader(file_size: int, read_at: Callable[[int, int], bytes]) -> int | None:
+def _find_jpeg_end_with_reader(
+    file_size: int, read_at: Callable[[int, int], bytes], *, sample: bytes | None = None
+) -> int | None:
     """Return the first byte after a complete JPEG stream using bounded reads."""
     if file_size < 4:
         return None
@@ -9347,11 +9177,16 @@ def _find_jpeg_end_with_reader(file_size: int, read_at: Callable[[int, int], byt
                 continue
 
             while offset < file_size:
-                chunk = read_limited(offset, min(_JPEG_SCAN_READ_CHUNK_BYTES, file_size - offset))
-                if not chunk:
-                    return None
-                chunk_start = offset
-                chunk_end = offset + len(chunk)
+                if sample is None:
+                    chunk_start = offset
+                    chunk = read_limited(offset, min(_JPEG_SCAN_READ_CHUNK_BYTES, file_size - offset))
+                    if not chunk:
+                        return None
+                else:
+                    # Search in place so many short scans cannot repeatedly copy the prefix.
+                    chunk_start = 0
+                    chunk = sample
+                chunk_end = chunk_start + len(chunk)
                 while offset < chunk_end:
                     marker_index = chunk.find(b"\xff", offset - chunk_start)
                     if marker_index < 0:
@@ -9373,57 +9208,6 @@ def _find_jpeg_end_with_reader(file_size: int, read_at: Callable[[int, int], byt
                     break  # Resume segment parsing at the unconsumed marker.
     except OSError:
         return None
-    return None
-
-
-def _find_bounded_jpeg_end(sample: bytes) -> int | None:
-    """Return the first byte after a complete bounded JPEG stream."""
-    if not sample.startswith(b"\xff\xd8"):
-        return None
-
-    offset = 2
-    while offset < len(sample):
-        if sample[offset] != 0xFF:
-            return None
-        while offset < len(sample) and sample[offset] == 0xFF:
-            offset += 1
-        if offset >= len(sample):
-            return None
-        marker = sample[offset]
-        offset += 1
-        if marker == 0x00:
-            return None
-        if marker == 0xD9:
-            return offset
-        if marker in _JPEG_STANDALONE_MARKERS:
-            continue
-        if offset + 2 > len(sample):
-            return None
-        segment_length = int.from_bytes(sample[offset : offset + 2], "big")
-        if segment_length < 2:
-            return None
-        segment_end = offset + segment_length
-        if segment_end > len(sample):
-            return None
-        offset = segment_end
-        if marker != 0xDA:
-            continue
-
-        while offset < len(sample):
-            marker_offset = sample.find(b"\xff", offset)
-            if marker_offset < 0 or marker_offset + 1 >= len(sample):
-                return None
-            marker = sample[marker_offset + 1]
-            if marker == 0x00 or 0xD0 <= marker <= 0xD7:
-                offset = marker_offset + 2
-                continue
-            if marker == 0xD9:
-                return marker_offset + 2
-            if marker == 0xFF:
-                offset = marker_offset + 1
-                continue
-            offset = marker_offset
-            break
     return None
 
 
@@ -9489,7 +9273,7 @@ def _read_local_media_range(file_path: Path, sample: bytes, offset: int, size: i
 def _detect_seekable_media_route(prefix: bytes, file_size: int, read_at: Callable[[int, int], bytes]) -> str | None:
     """Require structural proof for each recognized image before classifying its trailing bytes."""
     if prefix.startswith(_PNG_SIGNATURE):
-        media_end = _find_png_end_with_reader(file_size, read_at)
+        media_end = _find_png_end_with_reader(file_size, read_at, max_chunks=_MEDIA_ROUTE_MAX_PNG_CHUNKS)
     elif prefix.startswith(b"\xff\xd8"):
         media_end = _find_jpeg_end_with_reader(file_size, read_at)
     else:
@@ -9527,8 +9311,15 @@ def _detect_bounded_media_route(file_path: Path, file_size: int) -> str | None:
     if not _could_start_bounded_media_route(sample, sample_is_prefix=sample_is_prefix):
         return None
 
-    # A complete in-memory image can exceed the sparse reader's chunk or read budget.
-    media_end = _find_bounded_png_end(sample) if sample.startswith(_PNG_SIGNATURE) else _find_bounded_jpeg_end(sample)
+    def read_sample(offset: int, size: int) -> bytes:
+        return sample[offset : offset + size]
+
+    # Already bounded by MEDIA_ROUTE_READ_BYTES. Every PNG chunk consumes at least
+    # 12 bytes, so in-memory images need no extra sparse-reader chunk limit.
+    if sample.startswith(_PNG_SIGNATURE):
+        media_end = _find_png_end_with_reader(len(sample), read_sample, max_chunks=len(sample) // 12)
+    else:
+        media_end = _find_jpeg_end_with_reader(len(sample), read_sample, sample=sample)
     if media_end is not None:
         return _detect_complete_media_route_from_trailing(sample[media_end:], sample_is_prefix=sample_is_prefix)
     return _detect_seekable_media_route(
@@ -10269,14 +10060,13 @@ def detect_file_format(path: str) -> str:
     ):
         return PROTOBUF_MODEL_CANDIDATE_FORMAT
 
-    # ZIP and other content-derived routes have already taken precedence.
-    if ext in (".pt", ".pth", ".ckpt", ".pkl", ".pickle", ".dill", ".joblib"):
+    # Content probes take precedence. Only these suffixes opt into registry fallback.
+    if ext == ".joblib":
         return "pickle"
+    if ext in _SUFFIX_FALLBACKS:
+        return _EXTENSION_FORMAT_MAP[ext]
     if ext == ".meta" and _is_tensorflow_metagraph_file(path):
         return "tf_metagraph"
-    if ext in (".ptl", ".pte"):
-        return "executorch"
-    # The CNTK and Torch7 signature probes above already covered these suffixes.
     if ext in (".dnn", ".cmf", ".t7", ".th", ".net"):
         return "unknown"
     if ext in (".lgb", ".lightgbm", ".model"):
@@ -10284,44 +10074,10 @@ def detect_file_format(path: str) -> str:
             return "lightgbm"
         if ext != ".model":
             return "unknown"
-    if ext == ".rknn":
-        return "rknn"
-    if ext == ".json" and file_path.name.lower().endswith("-symbol.json"):
+    if ext == ".json" and filename_lower.endswith("-symbol.json"):
         return "mxnet"
-    if ext == ".params":
-        return "mxnet"
-    if ext == ".cbm":
-        return "catboost"
-    if ext == ".llamafile":
-        return "llamafile"
-    if ext == ".h5":
-        return "hdf5"
-    if ext == ".pb":
-        return "protobuf"
-    if ext == ".tflite":
-        return "tflite"
-    if ext in (".engine", ".plan", ".trt"):
-        return "tensorrt"
-    if ext == ".safetensors":
-        return "safetensors"
-    if ext in (".pdmodel", ".pdiparams"):
-        return "paddle"
-    if ext == ".msgpack":
-        return "flax_msgpack"
-    if ext == ".nemo":
-        return "nemo"
-    if ext == ".gguf":
-        return "gguf"
-    if ext in (".ggml", ".ggmf", ".ggjt", ".ggla", ".ggsa"):
-        return "ggml"
-    if ext == ".npy":
-        return "numpy"
     if ext == ".npz":
         return "zip"
-    if ext in (".rds", ".rda", ".rdata"):
-        return "r_serialized"
-    if ext == ".tar":
-        return "tar"
     if _is_safetensors_routing_candidate(file_path, magic8, size):
         return "safetensors"
     return "unknown"
@@ -10343,6 +10099,44 @@ def find_sharded_files(directory: str) -> list[str]:
 
 
 _EXTENSION_FORMAT_MAP = get_extension_format_map()
+_SUFFIX_FALLBACKS = frozenset(
+    {
+        ".pt",
+        ".pth",
+        ".ckpt",
+        ".pkl",
+        ".pickle",
+        ".dill",
+        ".ptl",
+        ".pte",
+        ".rknn",
+        ".params",
+        ".cbm",
+        ".llamafile",
+        ".h5",
+        ".pb",
+        ".tflite",
+        ".engine",
+        ".plan",
+        ".trt",
+        ".safetensors",
+        ".pdmodel",
+        ".pdiparams",
+        ".msgpack",
+        ".nemo",
+        ".gguf",
+        ".ggml",
+        ".ggmf",
+        ".ggjt",
+        ".ggla",
+        ".ggsa",
+        ".npy",
+        ".rds",
+        ".rda",
+        ".rdata",
+        ".tar",
+    }
+)
 
 
 def is_compressed_tokenizer_name(path: str | Path) -> bool:
