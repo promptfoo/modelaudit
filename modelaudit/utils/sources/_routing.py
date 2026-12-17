@@ -59,6 +59,20 @@ def _allows_detected_format(policy: ScannerSelectionPolicy, detected_format: str
     return not policy.active or any(policy.allows(owner) for owner in scanner_ids_for_detected_format(detected_format))
 
 
+def _detect_remote_magic(sample: bytes, *, sample_is_prefix: bool, size_hint: int = 0) -> str:
+    """Use the same header windows and pickle sample for every remote provider."""
+    from modelaudit.utils.file.detection import detect_format_from_magic_bytes
+
+    return detect_format_from_magic_bytes(
+        sample[:4],
+        sample[:8],
+        sample[:16],
+        max(len(sample), size_hint),
+        pickle_probe_sample=sample,
+        pickle_probe_is_prefix=sample_is_prefix,
+    )
+
+
 def _is_remote_safetensors_candidate(
     prefix: bytes,
     file_size: int | None,
