@@ -23,8 +23,6 @@ def _filter_by_name(
 ) -> list[dict[str, Any]]:
     """Keep listing order and caller-supplied suffix spelling after provider path parsing."""
     extensions = SCANNABLE_MODEL_EXTENSIONS if scannable_extensions is None else frozenset(scannable_extensions)
-    # A leading dot anchors each match to a complete suffix, including compound endings.
-    endings = tuple(ext for ext in map(str, extensions) if ext.startswith("."))
     filenames = frozenset(str(filename).lower() for filename in (scannable_filenames or ()))
     selected = []
     for file in files:
@@ -32,9 +30,14 @@ def _filter_by_name(
         if path.name.lower() in filenames:
             selected.append(file)
             continue
-        suffixes = "".join(map(str.lower, path.suffixes))
-        if suffixes.endswith(endings) or (not suffixes and "" in extensions):
+        suffixes = [s.lower() for s in path.suffixes]
+        if not suffixes and "" in extensions:
             selected.append(file)
+            continue
+        for i in range(1, len(suffixes) + 1):
+            if "".join(suffixes[-i:]) in extensions:
+                selected.append(file)
+                break
     return selected
 
 
