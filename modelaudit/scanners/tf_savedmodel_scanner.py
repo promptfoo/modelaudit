@@ -40,7 +40,7 @@ from ._evidence_redaction import (
     redact_evidence_value,
     redact_untrusted_error_message,
 )
-from ._tf_graph import iter_nodes, report_parse_limit, scan_collections
+from ._tf_graph import collection_signals, iter_nodes, report_parse_limit
 from .base import BaseScanner, IssueSeverity, ScanResult
 from .keras_utils import find_case_insensitive_substrings, find_lambda_dangerous_patterns
 
@@ -1309,14 +1309,23 @@ class TensorFlowSavedModelScanner(BaseScanner):
                     )
 
         for graph in saved_model.meta_graphs:
-            scan_collections(
-                graph,
-                result,
-                self.current_file_path,
-                key_preview=_redact_savedmodel_detail_string,
-                value_preview=_safe_decoded_preview,
-                tag=_redact_savedmodel_detail_string(self._get_meta_graph_tag(graph)),
-            )
+            tag = _redact_savedmodel_detail_string(self._get_meta_graph_tag(graph))
+            for key, collection in graph.collection_def.items():
+                evidence_key = None
+                for item in collection_signals(key, collection):
+                    if evidence_key is None:
+                        evidence_key = _redact_savedmodel_detail_string(key)
+                    evidence: dict[str, Any] = {"collection_key": evidence_key, "meta_graph": tag, **item.details}
+                    if item.value is not None:
+                        evidence["value_preview"] = _safe_decoded_preview(item.value, 200)
+                    result.add_check(
+                        name=f"SavedModel {item.name}",
+                        passed=False,
+                        message=item.message,
+                        severity=IssueSeverity.WARNING,
+                        location=self.current_file_path,
+                        details=evidence,
+                    )
 
         # Add operation counts to metadata
         result.metadata["op_counts"] = op_counts

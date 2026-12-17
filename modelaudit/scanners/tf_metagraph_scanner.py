@@ -22,7 +22,7 @@ from ._evidence_redaction import (
     is_sensitive_evidence_key,
     redact_evidence_string,
 )
-from ._tf_graph import COMMAND_RE, NETWORK_RE, iter_nodes, report_parse_limit, scan_collections
+from ._tf_graph import COMMAND_RE, NETWORK_RE, collection_signals, iter_nodes, report_parse_limit
 from .base import BaseScanner, IssueSeverity, ScanResult
 
 # Discovery assumptions for `.meta` support:
@@ -539,14 +539,25 @@ class TensorFlowMetaGraphScanner(BaseScanner):
                         },
                     )
 
-        scan_collections(
-            metagraph,
-            result,
-            path,
-            key_preview=_redact_metagraph_evidence,
-            value_preview=_redact_metagraph_evidence,
-            sensitive_key=_is_sensitive_metagraph_evidence_key,
-        )
+        for key, collection in metagraph.collection_def.items():
+            evidence_key = None
+            sensitive = _is_sensitive_metagraph_evidence_key(key)
+            for item in collection_signals(key, collection):
+                if evidence_key is None:
+                    evidence_key = _redact_metagraph_evidence(key, 200)
+                collection_details: dict[str, Any] = {"collection_key": evidence_key, **item.details}
+                if item.value is not None:
+                    collection_details["value_preview"] = (
+                        REDACTED_EVIDENCE_VALUE if sensitive else _redact_metagraph_evidence(item.value, 200)
+                    )
+                result.add_check(
+                    name=f"MetaGraph {item.name}",
+                    passed=False,
+                    message=item.message,
+                    severity=IssueSeverity.WARNING,
+                    location=path,
+                    details=collection_details,
+                )
 
         detected = {key: values for key, values in examples.items() if values}
         if len(detected) >= 2:
