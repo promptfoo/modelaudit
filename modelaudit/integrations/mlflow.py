@@ -7,13 +7,14 @@ import re
 import shutil
 import stat
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from itertools import islice
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import ParseResult, unquote, urlparse
 
 from ..finding_identity import preserve_finding_identity
 from ..models import (
@@ -125,9 +126,7 @@ def _normalize_max_artifact_entries(value: Any) -> int:
         normalized = int(value)
     except (TypeError, ValueError):
         return _DEFAULT_MLFLOW_MAX_ARTIFACT_ENTRIES
-    if normalized <= 0:
-        return _DEFAULT_MLFLOW_MAX_ARTIFACT_ENTRIES
-    return normalized
+    return normalized if normalized > 0 else _DEFAULT_MLFLOW_MAX_ARTIFACT_ENTRIES
 
 
 def _split_mlflow_artifact_uri(mlflow_module: Any, model_uri: str) -> tuple[str, str | None]:
@@ -182,27 +181,15 @@ def _mlflow_acquisition_failure_result(
         details,
         max_string_chars=_MAX_MLFLOW_ERROR_DISPLAY_CHARS,
     )
-    result.checks.append(
-        Check(
-            name=check_name,
-            status=CheckStatus.FAILED,
-            message=message,
-            severity=IssueSeverity.INFO,
-            location=safe_model_uri,
-            details=safe_details,
-            why=why,
-        )
-    )
-    result.issues.append(
-        Issue(
-            message=message,
-            severity=IssueSeverity.INFO,
-            location=safe_model_uri,
-            details=safe_details,
-            why=why,
-            type=issue_type,
-        )
-    )
+    evidence: dict[str, Any] = {
+        "message": message,
+        "severity": IssueSeverity.INFO,
+        "location": safe_model_uri,
+        "details": safe_details,
+        "why": why,
+    }
+    result.checks.append(Check(name=check_name, status=CheckStatus.FAILED, **evidence))
+    result.issues.append(Issue(type=issue_type, **evidence))
     identity_location = mlflow_source_identity(model_uri)
     for record in [result.issues[-1], result.checks[-1]]:
         preserve_finding_identity(record, "mlflow_acquisition", location=identity_location)
@@ -293,17 +280,8 @@ def _uri_path_is_within_prefix(path: str, prefix: str) -> bool:
 
 
 def _strictly_decode_mlflow_uri_path(path: str) -> str | None:
-    index = 0
-    while index < len(path):
-        if path[index] != "%":
-            index += 1
-            continue
-        if index + 2 >= len(path) or not all(
-            character in "0123456789abcdefABCDEF" for character in path[index + 1 : index + 3]
-        ):
-            return None
-        index += 3
-
+    if re.search(r"%(?![0-9A-Fa-f]{2})", path):
+        return None
     try:
         decoded_path = unquote(path, errors="strict")
     except UnicodeDecodeError:
@@ -349,6 +327,22 @@ def _normalized_mlflow_uri_authority(
     )
 
 
+def _is_local_file_authority(parsed: ParseResult) -> bool:
+    """Only bare or loopback file URIs may identify local repositories."""
+    if not parsed.netloc:
+        return True
+    try:
+        return (
+            parsed.username is None
+            and parsed.password is None
+            and parsed.port is None
+            and parsed.hostname is not None
+            and parsed.hostname.lower().rstrip(".") in {"localhost", "127.0.0.1", "::1"}
+        )
+    except ValueError:
+        return False
+
+
 def _local_path_from_mlflow_artifact_uri(uri: str) -> Path | None:
     try:
         parsed = urlparse(uri)
@@ -360,20 +354,8 @@ def _local_path_from_mlflow_artifact_uri(uri: str) -> Path | None:
     if parsed.scheme == "file":
         if parsed.params or parsed.query or parsed.fragment:
             return None
-        if parsed.netloc:
-            try:
-                hostname = parsed.hostname
-                port = parsed.port
-            except ValueError:
-                return None
-            if (
-                parsed.username is not None
-                or parsed.password is not None
-                or port is not None
-                or hostname is None
-                or hostname.lower().rstrip(".") not in {"localhost", "127.0.0.1", "::1"}
-            ):
-                return None
+        if not _is_local_file_authority(parsed):
+            return None
         path = _strictly_decode_mlflow_uri_path(parsed.path)
         if path is None:
             return None
@@ -685,20 +667,8 @@ def _local_mlflow_artifact_root(artifact_repository: Any) -> Path | None:
             parsed_artifact_uri = urlparse(artifact_uri)
         except ValueError:
             return None
-        if parsed_artifact_uri.scheme == "file" and parsed_artifact_uri.netloc:
-            try:
-                hostname = parsed_artifact_uri.hostname
-                port = parsed_artifact_uri.port
-            except ValueError:
-                return None
-            if (
-                parsed_artifact_uri.username is not None
-                or parsed_artifact_uri.password is not None
-                or port is not None
-                or hostname is None
-                or hostname.lower().rstrip(".") not in {"localhost", "127.0.0.1", "::1"}
-            ):
-                return None
+        if parsed_artifact_uri.scheme == "file" and not _is_local_file_authority(parsed_artifact_uri):
+            return None
         if not parsed_artifact_uri.scheme and artifact_uri.startswith(("//", "\\\\")):
             return None
 
@@ -1049,34 +1019,6 @@ def _verify_local_mlflow_artifact_set(plan: _MlflowLocalSnapshot) -> None:
             raise _MlflowArtifactSizeChangedError(actual_size, artifact_path=path, expected_size=expected.size)
 
 
-def _bounded_artifact_listing(
-    list_artifacts: Any,
-    artifact_path: str | None,
-    remaining_entries: int,
-) -> tuple[list[Any], bool]:
-    """Bound local listing consumption after the repository returns each response.
-
-    Standard MLflow repositories return a materialized sequence, so their own
-    pagination and response allocation cannot be interrupted through this API.
-    Iterable repository plugins are consumed lazily here.
-    """
-    artifact_infos = list_artifacts(artifact_path)
-    if artifact_infos is None:
-        raise ValueError(f"Artifact listing returned no size information for {artifact_path or '<root>'}")
-
-    if isinstance(artifact_infos, Sequence):
-        return list(artifact_infos[: remaining_entries + 1]), len(artifact_infos) > remaining_entries
-
-    bounded_infos = list(islice(iter(artifact_infos), remaining_entries + 1))
-    return bounded_infos, len(bounded_infos) > remaining_entries
-
-
-def _artifact_path_matches(artifact_path: str | None, requested_path: str) -> bool:
-    if artifact_path == requested_path:
-        return True
-    return artifact_path == posixpath.basename(requested_path)
-
-
 def _normalize_mlflow_artifact_path(artifact_path: object) -> str:
     if not isinstance(artifact_path, str) or not artifact_path or "\x00" in artifact_path:
         raise ValueError("Artifact entry did not include a valid path")
@@ -1093,26 +1035,6 @@ def _normalize_mlflow_artifact_path(artifact_path: object) -> str:
     if normalized in {"", ".", ".."} or normalized.startswith("../") or ntpath.splitdrive(normalized)[0]:
         raise ValueError(f"Artifact entry path escapes the repository root: {artifact_path}")
     return normalized
-
-
-def _artifact_path_is_within(path: str, parent: str | None) -> bool:
-    if parent is None:
-        return True
-    return path == parent or path.startswith(f"{parent}/")
-
-
-def _find_single_file_artifact_info(
-    list_artifacts: Any,
-    requested_path: str,
-    remaining_entries: int,
-) -> tuple[Any | None, int, bool]:
-    parent_path = posixpath.dirname(requested_path) or None
-    artifact_infos, listing_exceeded = _bounded_artifact_listing(list_artifacts, parent_path, remaining_entries)
-    for artifact_info in artifact_infos:
-        artifact_path = getattr(artifact_info, "path", None)
-        if not getattr(artifact_info, "is_dir", False) and _artifact_path_matches(artifact_path, requested_path):
-            return artifact_info, len(artifact_infos), listing_exceeded
-    return None, len(artifact_infos), listing_exceeded
 
 
 def _preflight_local_mlflow_sources(
@@ -1369,54 +1291,55 @@ def _validate_mlflow_delegated_artifact_listing(
     if not callable(list_artifacts):
         raise ValueError("MLflow artifact repository does not expose a safe listing API")
 
-    normalized_initial_path = _normalize_mlflow_artifact_path(artifact_path) if artifact_path else None
-    pending_directories: list[str | None] = [normalized_initial_path]
-    visited_directories: set[str | None] = set()
-    entry_count = 0
-    artifact_paths: list[str] = []
+    remaining = max_artifact_entries
 
-    while pending_directories:
-        current_path = pending_directories.pop()
-        if current_path in visited_directories:
-            continue
-        visited_directories.add(current_path)
-        artifact_infos, listing_exceeded = _bounded_artifact_listing(
-            list_artifacts,
-            current_path,
-            max_artifact_entries - entry_count,
-        )
-        if listing_exceeded:
-            raise _MlflowArtifactListingExceededError
-
-        single_file = False
-        if not artifact_infos and current_path:
-            artifact_info, parent_entry_count, parent_listing_exceeded = _find_single_file_artifact_info(
-                list_artifacts,
-                current_path,
-                max_artifact_entries - entry_count,
-            )
-            if parent_listing_exceeded:
+    def listing(path: str | None) -> list[Any]:
+        """Charge the entire response, including parent lookups for individual files."""
+        nonlocal remaining
+        response = list_artifacts(path)
+        if response is None:
+            raise ValueError(f"Artifact listing returned no size information for {path or '<root>'}")
+        # MLflow itself materializes sequences before returning. Bound consumption
+        # here as well, including plugins that return lazy iterables.
+        if isinstance(response, Sequence):
+            if len(response) > remaining:
                 raise _MlflowArtifactListingExceededError
-            entry_count += parent_entry_count
-            artifact_infos = [artifact_info] if artifact_info is not None else []
-            single_file = artifact_info is not None
+            entries = list(response[: remaining + 1])
+        else:
+            entries = list(islice(response, remaining + 1))
+        remaining -= len(entries)
+        if remaining < 0:
+            raise _MlflowArtifactListingExceededError
+        return entries
 
-        for artifact_info in artifact_infos:
-            if not single_file:
-                entry_count += 1
-                if entry_count > max_artifact_entries:
-                    raise _MlflowArtifactListingExceededError
-            listed_path = (
-                current_path
-                if single_file and current_path is not None
-                else _normalize_mlflow_artifact_path(getattr(artifact_info, "path", None))
-            )
-            if not _artifact_path_is_within(listed_path, current_path):
-                raise ValueError(f"Artifact entry path escaped listed directory: {listed_path}")
-            if getattr(artifact_info, "is_dir", False):
-                pending_directories.append(listed_path)
+    pending: list[str | None] = [_normalize_mlflow_artifact_path(artifact_path) if artifact_path else None]
+    visited: set[str | None] = set()
+    artifact_paths: list[str] = []
+    while pending:
+        directory = pending.pop()
+        if directory in visited:
+            continue
+        visited.add(directory)
+        entries = listing(directory)
+        if not entries and directory:
+            # A file's listing can be empty. Only accept its own name in its
+            # parent listing and keep the already validated full relative path.
+            names = (directory, posixpath.basename(directory))
+            for entry in listing(posixpath.dirname(directory) or None):
+                name = getattr(entry, "path", None)
+                if not getattr(entry, "is_dir", False) and name in names:
+                    artifact_paths.append(directory)
+                    break
+            continue
+
+        for entry in entries:
+            path = _normalize_mlflow_artifact_path(getattr(entry, "path", None))
+            if directory and path != directory and not path.startswith(f"{directory}/"):
+                raise ValueError(f"Artifact entry path escaped listed directory: {path}")
+            if getattr(entry, "is_dir", False):
+                pending.append(path)
             else:
-                artifact_paths.append(listed_path)
+                artifact_paths.append(path)
     return tuple(artifact_paths)
 
 
@@ -1433,9 +1356,7 @@ def _download_validated_mlflow_files(
     artifact_paths: tuple[str, ...],
     target_download_dir: Path,
     model_uri: str,
-    download_dir: str,
-    max_artifact_entries: int,
-    expected_download_root: _MlflowDownloadRoot,
+    verify: Callable[[str], str | ModelAuditResultModel],
 ) -> str | ModelAuditResultModel:
     download_file = getattr(artifact_repository, "_download_file", None)
     if not callable(download_file):
@@ -1448,23 +1369,11 @@ def _download_validated_mlflow_files(
     for artifact_path in artifact_paths:
         local_path = target_download_dir.joinpath(*PurePosixPath(artifact_path).parts)
         local_path.parent.mkdir(parents=True, exist_ok=True)
-        parent_check = _resolve_mlflow_download_path(
-            model_uri,
-            str(local_path.parent),
-            download_dir,
-            max_artifact_entries,
-            expected_download_root,
-        )
+        parent_check = verify(str(local_path.parent))
         if isinstance(parent_check, ModelAuditResultModel):
             return parent_check
         download_file(remote_file_path=artifact_path, local_path=str(local_path))
-        file_check = _resolve_mlflow_download_path(
-            model_uri,
-            str(local_path),
-            download_dir,
-            max_artifact_entries,
-            expected_download_root,
-        )
+        file_check = verify(str(local_path))
         if isinstance(file_check, ModelAuditResultModel):
             return file_check
     return str(target_download_dir)
@@ -1477,6 +1386,13 @@ def _download_trusted_mlflow_artifacts(
     max_artifact_entries: int,
     expected_download_root: _MlflowDownloadRoot,
 ) -> str | ModelAuditResultModel:
+    verify = partial(
+        _resolve_mlflow_download_path,
+        model_uri,
+        download_dir=download_dir,
+        max_artifact_entries=max_artifact_entries,
+        expected_download_root=expected_download_root,
+    )
     downloaded_paths: list[str] = []
     for target in plan.targets:
         try:
@@ -1509,25 +1425,13 @@ def _download_trusted_mlflow_artifacts(
         if target.destination_subdirectory:
             target_download_dir /= target.destination_subdirectory
             target_download_dir.mkdir(parents=True, exist_ok=True)
-        destination_check = _resolve_mlflow_download_path(
-            model_uri,
-            str(target_download_dir),
-            download_dir,
-            max_artifact_entries,
-            expected_download_root,
-        )
+        destination_check = verify(str(target_download_dir))
         if isinstance(destination_check, ModelAuditResultModel):
             return destination_check
         try:
             if _is_standard_mlflow_artifact_repository(target.artifact_repository):
                 downloaded_path = _download_validated_mlflow_files(
-                    target.artifact_repository,
-                    artifact_paths,
-                    target_download_dir,
-                    model_uri,
-                    download_dir,
-                    max_artifact_entries,
-                    expected_download_root,
+                    target.artifact_repository, artifact_paths, target_download_dir, model_uri, verify
                 )
                 if isinstance(downloaded_path, ModelAuditResultModel):
                     return downloaded_path
@@ -1542,13 +1446,7 @@ def _download_trusted_mlflow_artifacts(
             raise
         if not isinstance(downloaded_path, str) or not downloaded_path:
             raise RuntimeError("MLflow artifact repository did not return a download path")
-        download_check = _resolve_mlflow_download_path(
-            model_uri,
-            downloaded_path,
-            download_dir,
-            max_artifact_entries,
-            expected_download_root,
-        )
+        download_check = verify(downloaded_path)
         if isinstance(download_check, ModelAuditResultModel):
             return download_check
         downloaded_paths.append(downloaded_path)
@@ -1655,6 +1553,11 @@ def _mlflow_file_identity(path: Path, path_stat: os.stat_result) -> tuple[tuple[
     return (int(path_stat.st_dev), int(path_stat.st_ino)), int(getattr(path_stat, "st_nlink", 1))
 
 
+def _creation_time_ns(info: os.stat_result) -> int | None:
+    birthtime = getattr(info, "st_birthtime_ns", None)
+    return info.st_ctime_ns if birthtime is None and os.name == "nt" else birthtime
+
+
 def _capture_mlflow_download_root(
     model_uri: str,
     download_dir: str,
@@ -1709,10 +1612,9 @@ def _capture_mlflow_download_root(
             },
         )
 
-    creation_time_ns = getattr(download_root_stat, "st_birthtime_ns", None)
-    if creation_time_ns is None and os.name == "nt":
-        creation_time_ns = download_root_stat.st_ctime_ns
-    return _MlflowDownloadRoot(download_root, download_root_stat, root_file_descriptor, creation_time_ns)
+    return _MlflowDownloadRoot(
+        download_root, download_root_stat, root_file_descriptor, _creation_time_ns(download_root_stat)
+    )
 
 
 def _validate_mlflow_download_tree(
@@ -1721,126 +1623,85 @@ def _validate_mlflow_download_tree(
     max_artifact_entries: int,
 ) -> ModelAuditResultModel | None:
     """Fail closed on staged entries that core cannot safely and completely scan."""
-    pending_directories = [download_root]
-    hardlink_counts: dict[tuple[int, int], int] = {}
-    hardlink_totals: dict[tuple[int, int], int] = {}
-    entry_count = 0
 
-    while pending_directories:
-        current_directory = pending_directories.pop()
-        try:
-            with os.scandir(current_directory) as entries:
+    def reject(message: str, reason: str, **details: object) -> ModelAuditResultModel:
+        return _mlflow_download_safety_failure_result(model_uri, message, {"reason": reason, **details})
+
+    pending = [download_root]
+    # Track only real directory entries. A symlink does not contribute to st_nlink.
+    hardlinks: dict[tuple[int, int], tuple[int, int]] = {}
+    entry_count = 0
+    try:
+        while pending:
+            with os.scandir(pending.pop()) as entries:
                 for entry in entries:
                     entry_count += 1
                     if entry_count > max_artifact_entries:
-                        return _mlflow_download_safety_failure_result(
-                            model_uri,
+                        return reject(
                             "MLflow staging validation exceeded the artifact entry budget",
-                            {
-                                "reason": "artifact_download_path_entry_limit",
-                                "max_artifact_entries": max_artifact_entries,
-                            },
+                            "artifact_download_path_entry_limit",
+                            max_artifact_entries=max_artifact_entries,
                         )
 
-                    entry_path = Path(entry.path)
-                    relative_path = entry_path.relative_to(download_root).as_posix()
-                    entry_stat = entry.stat(follow_symlinks=False)
-
-                    if stat.S_ISLNK(entry_stat.st_mode):
-                        resolved_target = entry_path.resolve(strict=True)
-                        if not resolved_target.is_relative_to(download_root):
-                            return _mlflow_download_safety_failure_result(
-                                model_uri,
+                    path = Path(entry.path)
+                    relative = path.relative_to(download_root).as_posix()
+                    info = entry.stat(follow_symlinks=False)
+                    is_link = stat.S_ISLNK(info.st_mode)
+                    if is_link:
+                        path = path.resolve(strict=True)
+                        if not path.is_relative_to(download_root):
+                            return reject(
                                 "MLflow staging contains a link outside the staging directory",
-                                {
-                                    "reason": "artifact_download_path_escape",
-                                    "artifact_path": relative_path,
-                                },
+                                "artifact_download_path_escape",
+                                artifact_path=relative,
                             )
-                        target_stat = resolved_target.stat(follow_symlinks=False)
-                        if _mlflow_entry_is_reparse_point(resolved_target, target_stat):
-                            return _mlflow_download_safety_failure_result(
-                                model_uri,
-                                "MLflow staging contains a link to an unsupported reparse point",
-                                {
-                                    "reason": "artifact_download_path_unsupported",
-                                    "artifact_path": relative_path,
-                                },
-                            )
-                        if stat.S_ISDIR(target_stat.st_mode):
-                            return _mlflow_download_safety_failure_result(
-                                model_uri,
-                                "MLflow staging contains a directory link that would not be scanned",
-                                {
-                                    "reason": "artifact_download_directory_link_unsupported",
-                                    "artifact_path": relative_path,
-                                },
-                            )
-                        if not stat.S_ISREG(target_stat.st_mode):
-                            return _mlflow_download_safety_failure_result(
-                                model_uri,
-                                "MLflow staging contains a link to an unsupported filesystem object",
-                                {
-                                    "reason": "artifact_download_path_unsupported",
-                                    "artifact_path": relative_path,
-                                },
-                            )
-                        continue
+                        info = path.stat(follow_symlinks=False)
 
-                    if stat.S_ISDIR(entry_stat.st_mode):
-                        if _mlflow_entry_is_reparse_point(entry_path, entry_stat):
-                            return _mlflow_download_safety_failure_result(
-                                model_uri,
-                                "MLflow staging contains a directory link that would not be scanned",
-                                {
-                                    "reason": "artifact_download_directory_link_unsupported",
-                                    "artifact_path": relative_path,
-                                },
-                            )
-                        pending_directories.append(entry_path)
-                        continue
-
-                    if _mlflow_entry_is_reparse_point(entry_path, entry_stat):
-                        return _mlflow_download_safety_failure_result(
-                            model_uri,
-                            "MLflow staging contains an unsupported reparse point",
-                            {
-                                "reason": "artifact_download_path_unsupported",
-                                "artifact_path": relative_path,
-                            },
+                    reparse = _mlflow_entry_is_reparse_point(path, info)
+                    if is_link and reparse:
+                        return reject(
+                            "MLflow staging contains a link to an unsupported reparse point",
+                            "artifact_download_path_unsupported",
+                            artifact_path=relative,
                         )
-
-                    if not stat.S_ISREG(entry_stat.st_mode):
-                        return _mlflow_download_safety_failure_result(
-                            model_uri,
-                            "MLflow staging contains an unsupported filesystem object",
-                            {
-                                "reason": "artifact_download_path_unsupported",
-                                "artifact_path": relative_path,
-                            },
+                    if stat.S_ISDIR(info.st_mode):
+                        if is_link or reparse:
+                            return reject(
+                                "MLflow staging contains a directory link that would not be scanned",
+                                "artifact_download_directory_link_unsupported",
+                                artifact_path=relative,
+                            )
+                        pending.append(path)
+                    elif reparse or not stat.S_ISREG(info.st_mode):
+                        if reparse:
+                            message = "MLflow staging contains an unsupported reparse point"
+                        elif is_link:
+                            message = "MLflow staging contains a link to an unsupported filesystem object"
+                        else:
+                            message = "MLflow staging contains an unsupported filesystem object"
+                        return reject(
+                            message,
+                            "artifact_download_path_unsupported",
+                            artifact_path=relative,
                         )
+                    elif not is_link:
+                        key, links = _mlflow_file_identity(path, info)
+                        if links > 1:
+                            count, expected = hardlinks.get(key, (0, links))
+                            if expected != links:
+                                raise OSError("staged hardlink count changed during validation")
+                            hardlinks[key] = (count + 1, links)
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        return reject(
+            "Unable to validate the MLflow staging directory",
+            "artifact_download_path_unavailable",
+            error=_format_mlflow_error(exc),
+        )
 
-                    inode_key, link_count = _mlflow_file_identity(entry_path, entry_stat)
-                    if link_count > 1:
-                        hardlink_counts[inode_key] = hardlink_counts.get(inode_key, 0) + 1
-                        previous_total = hardlink_totals.setdefault(inode_key, link_count)
-                        if previous_total != link_count:
-                            raise OSError("staged hardlink count changed during validation")
-        except (OSError, RuntimeError, TypeError, ValueError) as exc:
-            return _mlflow_download_safety_failure_result(
-                model_uri,
-                "Unable to validate the MLflow staging directory",
-                {
-                    "reason": "artifact_download_path_unavailable",
-                    "error": _format_mlflow_error(exc),
-                },
-            )
-
-    if any(hardlink_counts[inode_key] != link_total for inode_key, link_total in hardlink_totals.items()):
-        return _mlflow_download_safety_failure_result(
-            model_uri,
+    if any(count != expected for count, expected in hardlinks.values()):
+        return reject(
             "MLflow staging contains a file with hardlink aliases outside the staging directory",
-            {"reason": "artifact_download_hardlink_escape"},
+            "artifact_download_hardlink_escape",
         )
     return None
 
@@ -1884,9 +1745,7 @@ def _resolve_mlflow_download_path(
             },
         )
 
-    current_creation_time_ns = getattr(current_download_root_stat, "st_birthtime_ns", None)
-    if current_creation_time_ns is None and os.name == "nt":
-        current_creation_time_ns = current_download_root_stat.st_ctime_ns
+    current_creation_time_ns = _creation_time_ns(current_download_root_stat)
 
     if (
         download_root != expected_download_root.path

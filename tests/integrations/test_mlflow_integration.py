@@ -22,6 +22,7 @@ from modelaudit.integrations.mlflow import (
     _mlflow_budget_failure_result,
     _mlflow_download_safety_failure_result,
     _MlflowArtifact,
+    _MlflowArtifactListingExceededError,
     _MlflowArtifactSizeChangedError,
     _MlflowDelegatedDownloadTarget,
     _MlflowDownloadPlan,
@@ -873,6 +874,28 @@ def test_delegated_mlflow_single_file_listing_uses_parent_metadata(artifact_path
     assert _validate_mlflow_delegated_artifact_listing(repository, artifact_path, 1) == (artifact_path,)
     parent_path = "nested" if "/" in artifact_path else None
     assert [call.args for call in repository.list_artifacts.call_args_list] == [(artifact_path,), (parent_path,)]
+
+
+def test_delegated_listing_counts_siblings_even_after_finding_requested_file() -> None:
+    def parent_listing() -> Iterator[SimpleNamespace]:
+        yield SimpleNamespace(path="model.pkl", is_dir=False)
+        yield SimpleNamespace(path="other.pkl", is_dir=False)
+        pytest.fail("Parent lookup consumed more than the budget plus one entry")
+
+    repository = MagicMock()
+    # The directory uses one of two entries, leaving only one for its parent lookup.
+    repository.list_artifacts.side_effect = [
+        [SimpleNamespace(path="nested/model.pkl", is_dir=True)],
+        [],
+        parent_listing(),
+    ]
+    with pytest.raises(_MlflowArtifactListingExceededError):
+        _validate_mlflow_delegated_artifact_listing(repository, "nested", 2)
+    assert [call.args for call in repository.list_artifacts.call_args_list] == [
+        ("nested",),
+        ("nested/model.pkl",),
+        ("nested",),
+    ]
 
 
 def test_empty_local_directory_fits_a_finite_download_budget(
