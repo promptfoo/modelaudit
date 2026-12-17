@@ -902,7 +902,8 @@ class WeightDistributionScanner(BaseScanner):
                 )
                 self.extraction_unsafe_reason = None
                 return
-            if opcode.name in disallowed:
+            # Cached extension references bypass the restricted reader's find_class.
+            if opcode.name in disallowed or opcode.name in {"EXT1", "EXT2", "EXT4"}:
                 self.extraction_unsafe_reason = "Unsafe to extract weights from data.pkl in PyTorch archive"
                 return
             if opcode.name not in {"PUT", "BINPUT", "LONG_BINPUT", "MEMOIZE"}:

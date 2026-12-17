@@ -2430,3 +2430,22 @@ def test_output_blocks_preserve_partial_tail_indices(monkeypatch: pytest.MonkeyP
     weights[4, 20:25, 1] = 1e6
     findings = WeightDistributionScanner()._analyze_tensor_weight_extremes("uneven", weights, output_axes=(2, 0))
     assert findings[0]["details"]["affected_neurons"] == [4, 5, 9]
+
+
+@pytest.mark.parametrize("reference", [b"\x82\x01", b"\x83\x01\x00", b"\x84\x01\x00\x00\x00"])
+def test_weight_extensions_rejected_before_decoding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, reference: bytes
+) -> None:
+    _install_fake_torch(monkeypatch)
+    path = tmp_path / "extension.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("data.pkl", b"\x80\x02}U\x0clayer.weight" + reference + b"s.")
+
+    class NoDecoder:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pytest.fail("Extension reached the restricted reader")
+
+    monkeypatch.setattr(pickle, "Unpickler", NoDecoder)
+    scanner = WeightDistributionScanner()
+    assert scanner._extract_pytorch_weights(str(path)) == {}
+    assert scanner.extraction_unsafe
