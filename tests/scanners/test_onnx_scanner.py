@@ -5987,3 +5987,21 @@ def test_inline_tensors_require_exact_payload_sizes(tmp_path: Path, location: st
         if count != 1:
             assert ONNX_STRUCTURE_INCONCLUSIVE_REASON in result.metadata["scan_outcome_reasons"]
             assert not should_cache_scan_result(result.to_dict())
+
+
+def test_file_backed_tensor_traversal_stack_exhaustion_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.helpers.file_creators import create_mock_onnx
+
+    path = create_mock_onnx(tmp_path / "bounded.onnx")
+
+    def exhaust_stack(*args: Any) -> None:
+        raise RecursionError("insufficient stack during tensor traversal")
+
+    monkeypatch.setattr(onnx_scanner_module, "_iter_model_external_data_tensor_groups", exhaust_stack)
+    result = OnnxScanner(config={"onnx_raw_detector_max_bytes": 1}).scan(str(path))
+
+    assert not result.success
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert any(issue.details.get("exception_type") == "RecursionError" for issue in result.issues)

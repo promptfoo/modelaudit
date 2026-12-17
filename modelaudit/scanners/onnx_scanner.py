@@ -2042,20 +2042,20 @@ class OnnxScanner(BaseScanner):
         result.metadata["file_hashes"] = hashes
         result.metadata["file_size"] = file_size
 
-    def _validate_schema(self, model: Any, path: str, result: ScanResult, *, file_backed: bool, checker: Any) -> None:
+    def _validate_schema(
+        self,
+        model: Any,
+        path: str,
+        result: ScanResult,
+        *,
+        file_backed: bool,
+        check_model: Any,
+        external_data_present: bool,
+    ) -> None:
         """Only invoke the ONNX checker on a complete in-memory model without external data."""
-        check_model = getattr(checker, "check_model", None)
-        # Keep traversal in this frame so deep scans can still report findings.
-        external_data_present = False
-        checker_available = callable(check_model)
-        if checker_available:
-            for tensor in chain.from_iterable(_iter_model_external_data_tensor_groups(model, self.check_interrupted)):
-                if int(getattr(tensor, "data_location", 0)) == 1:
-                    external_data_present = True
-                    break
         details: dict[str, Any] = {
             "schema_validation_reason": ONNX_SCHEMA_INCONCLUSIVE_REASON,
-            "checker_available": checker_available,
+            "checker_available": callable(check_model),
         }
         if not callable(check_model):
             message = "ONNX schema checker is unavailable; analysis incomplete"
@@ -2096,8 +2096,7 @@ class OnnxScanner(BaseScanner):
             details=details,
         )
 
-    def _report_parse_failure(self, result: ScanResult, path: str, error: Exception) -> None:
-        details: dict[str, Any] = {"exception": str(error), "exception_type": type(error).__name__}
+    def _report_parse_gap(self, result: ScanResult, path: str, error: Exception, details: dict[str, Any]) -> bool:
         reason = error.reason if isinstance(error, _OnnxStructureParseError) else ""
         if reason:
             details["coverage_gap"] = reason
@@ -2113,7 +2112,7 @@ class OnnxScanner(BaseScanner):
                 message=f"ONNX tentative candidate parsing failed; analysis incomplete: {error}",
                 details={**details, "analysis_incomplete": True},
             )
-            return
+            return True
 
         exhausted = reason.endswith(("_limit_exceeded", "_budget_exceeded"))
         if exhausted or reason in {
@@ -2133,16 +2132,9 @@ class OnnxScanner(BaseScanner):
                     "source_changed": reason.startswith("source_changed_"),
                 },
             )
-            return
+            return True
 
-        result.add_check(
-            name="ONNX Model Parsing",
-            passed=False,
-            message=f"Error parsing ONNX model: {error}",
-            severity=IssueSeverity.CRITICAL,
-            location=path,
-            details=details,
-        )
+        return False
 
     def scan(self, path: str) -> ScanResult:
         result = self._run_preflight_checks(path)
@@ -2282,13 +2274,35 @@ class OnnxScanner(BaseScanner):
             # Check for interrupts after loading completes.
             self.check_interrupted()
             result.bytes_scanned = file_size
-        except Exception as e:
+            has_graph = _onnx_has_singular_field(model, "graph")
+            check_model = getattr(getattr(onnx, "checker", None), "check_model", None)
+            # Traverse tensors within the parsing guard. The bounded parser can
+            # finish even when too little Python stack remains for graph traversal.
+            external_data_present = (
+                has_graph
+                and model.ir_version > 0
+                and callable(check_model)
+                and any(
+                    int(getattr(tensor, "data_location", 0)) == 1
+                    for tensors in _iter_model_external_data_tensor_groups(model, self.check_interrupted)
+                    for tensor in tensors
+                )
+            )
+        except Exception as error:
             result.bytes_scanned = file_size
-            self._report_parse_failure(result, path, e)
+            details: dict[str, Any] = {"exception": str(error), "exception_type": type(error).__name__}
+            if not self._report_parse_gap(result, path, error, details):
+                result.add_check(
+                    name="ONNX Model Parsing",
+                    passed=False,
+                    message=f"Error parsing ONNX model: {error}",
+                    severity=IssueSeverity.CRITICAL,
+                    location=path,
+                    details=details,
+                )
             result.finish(success=False)
             return result
 
-        has_graph = _onnx_has_singular_field(model, "graph")
         if not has_graph and self._is_tentative_protobuf_route():
             result.scanner_name = "unknown"
             result.metadata["tentative_protobuf_candidate_rejected"] = True
@@ -2328,7 +2342,12 @@ class OnnxScanner(BaseScanner):
             )
         else:
             self._validate_schema(
-                model, path, result, file_backed=model_data is None, checker=getattr(onnx, "checker", None)
+                model,
+                path,
+                result,
+                file_backed=model_data is None,
+                check_model=check_model,
+                external_data_present=external_data_present,
             )
 
         result.metadata.update(
