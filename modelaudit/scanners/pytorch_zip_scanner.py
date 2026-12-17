@@ -18,12 +18,13 @@ import struct
 import tempfile
 import time
 import zipfile
+from collections import deque
 from collections.abc import Callable, Container, Iterator, Mapping
 from contextlib import suppress
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from functools import partial
-from itertools import chain
+from itertools import chain, islice
 from pathlib import Path
 from typing import Any, BinaryIO, ClassVar, Literal
 
@@ -9542,12 +9543,24 @@ class PyTorchZipScanner(BaseScanner):
         actual storage blob sizes to manipulate heap layout.
         """
 
-        data_blob_sizes = storage.layout_blob_sizes
-        if not data_blob_sizes:
-            return  # No tensor blobs to validate
+        if not storage.layout_blob_sizes:
+            return
+        # A key can occur in multiple roots. Keep mismatches in archive order.
+        blobs: dict[str, list[tuple[str, int]]] = {}
+        for name, size in storage.layout_blob_sizes.items():
+            blobs.setdefault(name.rpartition("/")[2], []).append((name, size))
 
-        # Parse pickle to look for tensor rebuild patterns and cross-reference storage
-        # Use bounded reads to avoid memory spikes on large pickle entries
+        def incomplete(member: str, reason: str, message: str, **details: Any) -> None:
+            mark_inconclusive_scan_result(result, reason)
+            result.add_check(
+                name="CVE-2026-24747 Tensor Metadata Validation",
+                passed=False,
+                message=message,
+                severity=IssueSeverity.INFO,
+                location=f"{path}:{member}",
+                details={"cve_id": self.CVE_2026_24747_ID, "analysis_incomplete": True, **details},
+            )
+
         max_pkl_read = 10 * 1024 * 1024  # 10 MB limit for metadata validation
         for pkl_info in pickle_files:
             pkl_name = self._get_zip_member_name(pkl_info)
@@ -9555,22 +9568,13 @@ class PyTorchZipScanner(BaseScanner):
             try:
                 if pkl_info.file_size > max_pkl_read:
                     if is_layout_control:
-                        mark_inconclusive_scan_result(result, "pytorch_zip_tensor_metadata_validation_truncated")
-                        result.add_check(
-                            name="CVE-2026-24747 Tensor Metadata Validation",
-                            passed=False,
-                            message=(
-                                f"Tensor metadata validation only inspected the first {max_pkl_read} bytes "
-                                f"of oversized pickle member {pkl_name}"
-                            ),
-                            severity=IssueSeverity.INFO,
-                            location=f"{path}:{pkl_name}",
-                            details={
-                                "cve_id": self.CVE_2026_24747_ID,
-                                "analysis_incomplete": True,
-                                "member_size": pkl_info.file_size,
-                                "max_read_bytes": max_pkl_read,
-                            },
+                        incomplete(
+                            pkl_name,
+                            "pytorch_zip_tensor_metadata_validation_truncated",
+                            f"Tensor metadata validation only inspected the first {max_pkl_read} bytes "
+                            f"of oversized pickle member {pkl_name}",
+                            member_size=pkl_info.file_size,
+                            max_read_bytes=max_pkl_read,
                         )
                     pkl_data = self._read_member_prefix(
                         zip_file,
@@ -9586,34 +9590,26 @@ class PyTorchZipScanner(BaseScanner):
                         phase="tensor_metadata_validation",
                         result=result,
                     )
-                mismatches, parse_complete = self._check_tensor_storage_mismatches(pkl_data, data_blob_sizes)
+                mismatches, total, parse_complete = self._check_tensor_storage_mismatches(pkl_data, blobs)
                 if not parse_complete and pkl_info.file_size <= max_pkl_read and is_layout_control:
-                    mark_inconclusive_scan_result(result, "pytorch_zip_tensor_metadata_validation_failed")
-                    result.add_check(
-                        name="CVE-2026-24747 Tensor Metadata Validation",
-                        passed=False,
-                        message=f"Tensor metadata validation could not parse pickle member {pkl_name}",
-                        severity=IssueSeverity.INFO,
-                        location=f"{path}:{pkl_name}",
-                        details={
-                            "cve_id": self.CVE_2026_24747_ID,
-                            "analysis_incomplete": True,
-                        },
+                    incomplete(
+                        pkl_name,
+                        "pytorch_zip_tensor_metadata_validation_failed",
+                        f"Tensor metadata validation could not parse pickle member {pkl_name}",
                     )
                 if mismatches:
                     result.add_check(
                         name="CVE-2026-24747 Tensor Metadata Validation",
                         passed=False,
                         message=(
-                            f"Tensor storage size mismatches detected in {pkl_name}: "
-                            f"{len(mismatches)} inconsistencies found"
+                            f"Tensor storage size mismatches detected in {pkl_name}: {total} inconsistencies found"
                         ),
                         severity=IssueSeverity.WARNING,
                         location=f"{path}:{pkl_name}",
                         details={
                             "cve_id": self.CVE_2026_24747_ID,
-                            "mismatches": mismatches[:10],
-                            "total_mismatches": len(mismatches),
+                            "mismatches": mismatches,
+                            "total_mismatches": total,
                         },
                         why=(
                             "CVE-2026-24747 exploits mismatches between declared tensor metadata "
@@ -9622,114 +9618,82 @@ class PyTorchZipScanner(BaseScanner):
                         ),
                     )
             except Exception as exc:
-                mark_inconclusive_scan_result(result, "pytorch_zip_tensor_metadata_validation_failed")
-                result.add_check(
-                    name="CVE-2026-24747 Tensor Metadata Validation",
-                    passed=False,
-                    message=f"Tensor metadata validation could not be completed for {pkl_name}: {exc}",
-                    severity=IssueSeverity.INFO,
-                    location=f"{path}:{pkl_name}",
-                    details={
-                        "cve_id": self.CVE_2026_24747_ID,
-                        "analysis_incomplete": True,
-                        "exception_type": type(exc).__name__,
-                    },
+                incomplete(
+                    pkl_name,
+                    "pytorch_zip_tensor_metadata_validation_failed",
+                    f"Tensor metadata validation could not be completed for {pkl_name}: {exc}",
+                    exception_type=type(exc).__name__,
                 )
-                continue
 
     def _check_tensor_storage_mismatches(
-        self, pkl_data: bytes, data_blob_sizes: dict[str, int]
-    ) -> tuple[list[dict[str, Any]], bool]:
-        """Check for mismatches between pickle tensor declarations and actual blob sizes.
-
-        Return parsed mismatches plus whether pickle parsing completed.
-        """
-        import pickletools
-
-        mismatches: list[dict[str, Any]] = []
-
+        self, pkl_data: bytes, blobs: dict[str, list[tuple[str, int]]]
+    ) -> tuple[list[dict[str, Any]], int, bool]:
+        """Keep the first ten mismatches and exact count without materializing the pickle."""
+        sample: list[dict[str, Any]] = []
+        total = 0
         try:
-            # Extract storage references and declared sizes from pickle opcodes
-            # Look for _rebuild_tensor_v2 patterns which declare storage key + element count
-            opcodes = list(pickletools.genops(pkl_data))
-            for i, (opcode, arg, _pos) in enumerate(opcodes):
-                # Resolve STACK_GLOBAL args (arg=None) by walking backwards
-                # for the two preceding string-pushing opcodes (module + name).
-                # Wider window handles MEMOIZE, BINGET, and BINUNICODE8 interleaving.
-                resolved_arg = arg
-                if opcode.name == "STACK_GLOBAL" and not arg:
-                    string_ops = ("SHORT_BINUNICODE", "BINUNICODE", "BINUNICODE8")
-                    parts: list[str] = []
-                    for k in range(i - 1, max(0, i - 10) - 1, -1):
-                        kop, karg, _ = opcodes[k]
-                        if kop.name in string_ops and isinstance(karg, str) and karg:
-                            parts.insert(0, karg)
-                            if len(parts) == 2:
-                                break
-                    if parts:
-                        resolved_arg = ".".join(parts)
-                if (
-                    opcode.name in ("GLOBAL", "STACK_GLOBAL")
-                    and resolved_arg
-                    and "_rebuild_tensor" in str(resolved_arg)
-                ):
-                    # Look ahead for the persistent storage reference pattern:
-                    #   GLOBAL 'torch FloatStorage' -> storage_key (BINUNICODE) ->
-                    #   device -> element_count (BININT*) -> TUPLE -> BINPERSID
-                    # The element count is the BININT* that immediately precedes TUPLE/BINPERSID
-                    storage_key = None
-                    declared_size = None
+            ops = pickletools.genops(pkl_data)
+            # STACK_GLOBAL looks back 10 ops, storage declarations look forward 29.
+            history: deque[str] = deque(maxlen=10)
+            ahead = deque(islice(ops, 29))
+            while ahead:
+                op, arg, _ = ahead.popleft()
+                following = next(ops, None)
+                if following is not None:
+                    ahead.append(following)
+                if op.name == "STACK_GLOBAL":
+                    arg = ".".join([text for text in history if text][-2:])
+                is_string = op.name in ("SHORT_BINUNICODE", "BINUNICODE", "BINUNICODE8")
+                history.append(arg if is_string and isinstance(arg, str) else "")
+                if op.name not in ("GLOBAL", "STACK_GLOBAL") or not arg or "_rebuild_tensor" not in arg:
+                    continue
 
-                    # Find the storage GLOBAL (e.g., "torch FloatStorage")
-                    for j in range(i + 1, min(i + 30, len(opcodes))):
-                        next_op, next_arg, _next_pos = opcodes[j]
-                        # Storage keys are small integer strings (e.g., "0", "1", "123")
-                        if next_op.name in ("SHORT_BINUNICODE", "BINUNICODE") and next_arg:
-                            arg_str = str(next_arg)
-                            if self._is_ascii_decimal_digits(arg_str) and storage_key is None:
-                                storage_key = arg_str
-                        # The element count is the integer argument just before
-                        # TUPLE/BINPERSID in the storage constructor call.
-                        # Only capture the FIRST sizable integer after storage_key
-                        # (subsequent small integers are shape/stride values).
+                # First positive element count after the key, 1-8 bytes per element.
+                key = None
+                count = None
+                for operand, value, _ in ahead:
+                    if operand.name == "BINPERSID":
+                        break
+                    if key is None:
                         if (
-                            storage_key is not None
-                            and declared_size is None
-                            and next_op.name in ("BININT", "BININT1", "BININT2", "LONG1", "LONG4")
-                            and isinstance(next_arg, int)
-                            and next_arg > 0
+                            operand.name in ("SHORT_BINUNICODE", "BINUNICODE")
+                            and value
+                            and self._is_ascii_decimal_digits(value)
                         ):
-                            declared_size = next_arg
-                        # Stop scanning at BINPERSID (end of storage reference)
-                        if next_op.name == "BINPERSID":
-                            break
-
-                    if storage_key is not None and declared_size is not None:
-                        # Find matching blob in archive
-                        matching_blobs = [
-                            (name, size) for name, size in data_blob_sizes.items() if name.endswith(f"/{storage_key}")
-                        ]
-                        for blob_name, actual_size in matching_blobs:
-                            # Check if declared element count is wildly inconsistent with blob size
-                            # Each float32 element = 4 bytes, float16 = 2 bytes
-                            # A mismatch of more than 10x is suspicious
-                            min_expected = declared_size  # At least 1 byte per element
-                            max_expected = declared_size * 8  # At most 8 bytes per element (float64)
-                            if actual_size < min_expected or actual_size > max_expected:
-                                mismatches.append(
-                                    {
-                                        "storage_key": storage_key,
-                                        "blob_name": blob_name,
-                                        "declared_elements": declared_size,
-                                        "actual_blob_bytes": actual_size,
-                                        "expected_range": f"{min_expected}-{max_expected} bytes",
-                                    }
-                                )
+                            key = value
+                    elif (
+                        operand.name in ("BININT", "BININT1", "BININT2", "LONG1", "LONG4")
+                        and isinstance(value, int)
+                        and value > 0
+                    ):
+                        count = value
+                        break
+                if key is None or count is None:
+                    continue
+                for name, size in blobs.get(key, ()):
+                    if count <= size <= count * 8:
+                        continue
+                    try:
+                        expected = f"{count}-{count * 8} bytes"
+                    except ValueError:
+                        # Invalid giant integer. Consume the tail to reject partial pickle evidence.
+                        deque(ops, maxlen=0)
+                        return sample, total, False
+                    total += 1
+                    if total <= 10:
+                        sample.append(
+                            {
+                                "storage_key": key,
+                                "blob_name": name,
+                                "declared_elements": count,
+                                "actual_blob_bytes": size,
+                                "expected_range": expected,
+                            }
+                        )
         except Exception as exc:
             logger.debug("Unable to compare PyTorch storage blob sizes: %s", exc)
-            return mismatches, False
-
-        return mismatches, True
+            return [], 0, False
+        return sample, total, True
 
     def _check_safetensors_available(self, model_path: str) -> bool:
         """Check if a SafeTensors alternative exists in the same directory"""
