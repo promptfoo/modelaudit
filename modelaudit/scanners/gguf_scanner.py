@@ -123,7 +123,7 @@ _GGUF_METADATA_COMMAND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     ("backtick_command", re.compile(r"(?i)`\s*(?:rm|curl|wget|bash|sh|python(?:3)?|powershell|pwsh|cmd(?:\.exe)?)\b")),
 )
-_GGUF_DESTRUCTIVE_COMMAND_PREFIXES = ("sudo", "doas", "command", "env", "nohup", "nice", "setsid", "timeout")
+_GGUF_COMMAND_WRAPPERS = ("sudo", "doas", "command", "env", "nohup", "nice", "setsid")
 _GGUF_METADATA_COMMAND_API_PREFILTERS = (
     "`",
     "__import__",
@@ -198,40 +198,22 @@ _GGUF_FETCH_OPTIONS_WITH_VALUE = frozenset(
     }
 )
 _GGUF_FETCH_DESTINATION_OPTIONS_WITH_VALUE = frozenset({"--url", "-uri"})
-_GGUF_CURL_FETCH_SHORT_OPTIONS_WITH_VALUE = frozenset({"A", "a", "d", "e", "F", "H", "K", "m", "o", "u", "x", "X"})
-_GGUF_WGET_FETCH_SHORT_OPTIONS_WITH_VALUE = frozenset({"O", "U", "a", "d", "h", "m", "o", "u", "x"})
-_GGUF_POWERSHELL_FETCH_SHORT_OPTIONS_WITH_VALUE: frozenset[str] = frozenset()
+_GGUF_FETCH_SHORT_OPTIONS_WITH_VALUE = {
+    "curl": frozenset("AadeFHKmouxX"),
+    "wget": frozenset("OUadhmoux"),
+}
 _GGUF_PYTHON_EXEC_CALLS = ("eval", "exec", "__import__")
-_GGUF_METADATA_NETWORK_APIS = (
-    "httpx.get",
-    "httpx.post",
-    "httpx.put",
-    "httpx.patch",
-    "httpx.delete",
-    "httpx.head",
-    "httpx.options",
-    "httpx.request",
-    "httpx.stream",
-    "requests.get",
-    "requests.post",
-    "requests.put",
-    "requests.patch",
-    "requests.delete",
-    "requests.head",
-    "requests.options",
-    "requests.request",
-    "urllib.request.urlopen",
-    "urllib.request.urlretrieve",
-    "urlopen",
-    "urlretrieve",
-    "fetch",
-)
 _GGUF_NETWORK_API_PREFILTERS = ("requests", "httpx", "urllib", "urlopen", "urlretrieve", "fetch")
-_GGUF_NETWORK_CLIENT_ALIAS_METHODS = {
+_GGUF_NETWORK_METHODS = {
     "httpx": ("get", "post", "put", "patch", "delete", "head", "options", "request", "stream"),
     "requests": ("get", "post", "put", "patch", "delete", "head", "options", "request"),
     "urllib.request": ("urlopen", "urlretrieve"),
 }
+_GGUF_METADATA_NETWORK_APIS = (
+    *(f"{module}.{method}" for module, methods in _GGUF_NETWORK_METHODS.items() for method in methods),
+    *_GGUF_NETWORK_METHODS["urllib.request"],
+    "fetch",
+)
 _GGUF_NETWORK_CLIENT_ALIAS_PATTERN = re.compile(
     r"(?is)\bimport\s+(?P<module>requests|httpx|urllib\.request)\s+as\s+(?P<alias>[a-z_][a-z0-9_]*)",
 )
@@ -270,7 +252,7 @@ _GGUF_LITERAL_OUTPUT_START = re.compile(r"""{{[-+]?\s*(?=['"])""")
 _GGUF_TIMEOUT_OPTIONS_WITH_VALUE = frozenset({"-k", "--kill-after"})
 _GGUF_TIMEOUT_DURATION_PATTERN = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
 _GGUF_REMOTE_URL_SCHEMES = ("http://", "https://", "ftp://")
-_GGUF_SHELL_SEGMENT_SEPARATORS = ";&|`()"
+_GGUF_SHELL_SEGMENT_SEPARATORS = ";&|`()\r\n"
 
 
 class _GgufMetadataLimitExceeded(ValueError):
@@ -1298,34 +1280,19 @@ class GgufScanner(BaseScanner):
             if quote is not None:
                 if character == quote:
                     quote = None
-                    continue
-                current_word.append(character)
-                continue
-            if character in {"'", '"'}:
+                else:
+                    current_word.append(character)
+            elif character in {"'", '"'}:
                 quote = character
-                continue
-            if character in "\r\n":
+            elif character.isspace() or character in _GGUF_SHELL_SEGMENT_SEPARATORS:
                 if current_word:
                     current_segment.append("".join(current_word))
-                    current_word = []
-                if current_segment:
+                    current_word.clear()
+                if current_segment and character in _GGUF_SHELL_SEGMENT_SEPARATORS:
                     segments.append(current_segment)
                     current_segment = []
-                continue
-            if character.isspace():
-                if current_word:
-                    current_segment.append("".join(current_word))
-                    current_word = []
-                continue
-            if character in _GGUF_SHELL_SEGMENT_SEPARATORS:
-                if current_word:
-                    current_segment.append("".join(current_word))
-                    current_word = []
-                if current_segment:
-                    segments.append(current_segment)
-                    current_segment = []
-                continue
-            current_word.append(character)
+            else:
+                current_word.append(character)
 
         if current_word:
             current_segment.append("".join(current_word))
@@ -1367,7 +1334,7 @@ class GgufScanner(BaseScanner):
             if lowered.startswith(("```", "~~~")):
                 if in_fence:
                     fenced_text = "\n".join(fenced_lines)
-                    if cls._text_contains_actionable_fenced_evidence(fenced_text):
+                    if cls._has_actionable_evidence(fenced_text):
                         return False
                     doc_lines += len(fenced_lines)
                     fenced_lines = []
@@ -1378,33 +1345,24 @@ class GgufScanner(BaseScanner):
                 fenced_lines.append(line)
                 continue
             if lowered.startswith(("#", "//", "*", "-", ">")) or cls._line_looks_like_documentation(lowered):
-                if cls._line_contains_security_evidence(line):
-                    if cls._text_contains_only_benign_documentation_fetch(line):
-                        doc_lines += 1
-                    else:
-                        possible_evidence_lines.append(line)
-                    continue
-                doc_lines += 1
+                if cls._has_actionable_evidence(line):
+                    possible_evidence_lines.append(line)
+                else:
+                    doc_lines += 1
                 continue
             if cls._line_may_contain_security_evidence(lowered):
                 possible_evidence_lines.append(line)
 
         if in_fence:
             fenced_text = "\n".join(fenced_lines)
-            if cls._text_contains_actionable_fenced_evidence(fenced_text):
+            if cls._has_actionable_evidence(fenced_text):
                 return False
             doc_lines += len(fenced_lines)
 
         if doc_lines <= len(lines) / 2:
             return False
 
-        if not possible_evidence_lines:
-            return True
-
-        possible_evidence_text = "\n".join(possible_evidence_lines)
-        if not cls._line_contains_security_evidence(possible_evidence_text):
-            return True
-        return cls._text_contains_only_benign_documentation_fetch(possible_evidence_text)
+        return not possible_evidence_lines or not cls._has_actionable_evidence("\n".join(possible_evidence_lines))
 
     @classmethod
     def _line_may_contain_security_evidence(cls, lowered_line: str) -> bool:
@@ -1447,33 +1405,13 @@ class GgufScanner(BaseScanner):
         )
 
     @classmethod
-    def _text_contains_actionable_fenced_evidence(cls, text: str) -> bool:
-        if not cls._line_contains_security_evidence(text):
+    def _has_actionable_evidence(cls, text: str) -> bool:
+        """Only a standalone fetch from documentation hosts may be treated as an example."""
+        if cls._contains_path_traversal(text) or cls._command_pattern(text):
+            return True
+        if not cls._remote_fetch_pattern(text):
             return False
-        return not cls._text_contains_only_benign_documentation_fetch(text)
-
-    @classmethod
-    def _line_contains_security_evidence(cls, line: str) -> bool:
-        return (
-            cls._contains_path_traversal(line)
-            or cls._destructive_rm_pattern(line)
-            or cls._shell_remote_fetch_pattern(line) is not None
-            or cls._network_api_remote_fetch_pattern(line) is not None
-            or cls._metadata_command_pattern(line) is not None
-        )
-
-    @classmethod
-    def _text_contains_only_benign_documentation_fetch(cls, text: str) -> bool:
-        if (
-            cls._contains_path_traversal(text)
-            or cls._destructive_rm_pattern(text)
-            or cls._metadata_command_pattern(text) is not None
-            or cls._text_pipes_to_execution_sink(text)
-        ):
-            return False
-        if cls._shell_remote_fetch_pattern(text) is None and cls._network_api_remote_fetch_pattern(text) is None:
-            return False
-        return cls._text_contains_only_documentation_reference_urls(text)
+        return cls._text_pipes_to_execution_sink(text) or not cls._text_contains_only_documentation_reference_urls(text)
 
     @staticmethod
     def _is_documentation_reference_url(url: str) -> bool:
@@ -1526,29 +1464,29 @@ class GgufScanner(BaseScanner):
     def _text_pipes_to_execution_sink(cls, text: str) -> bool:
         for piped_part in text.split("|")[1:]:
             segments = cls._shell_command_segments(piped_part)
-            if segments and cls._segment_starts_with_execution_sink(segments[0]):
-                return True
+            if segments:
+                words = segments[0]
+                index = cls._shell_command_index(words)
+                if index < len(words) and cls._shell_command_name(words[index]) in _GGUF_EXECUTION_SINK_COMMANDS:
+                    return True
         return False
 
     @classmethod
-    def _segment_starts_with_execution_sink(cls, words: list[str]) -> bool:
+    def _shell_command_index(cls, words: list[str]) -> int:
+        """Find the command after assignments and wrappers such as sudo and timeout."""
         index = 0
         while index < len(words):
             word = words[index]
-            command_name = cls._shell_command_name(word)
-            if command_name in _GGUF_DESTRUCTIVE_COMMAND_PREFIXES:
+            command = cls._shell_command_name(word)
+            if command == "timeout":
+                index = cls._skip_timeout_prefix_arguments(words, index + 1)
+            elif command in _GGUF_COMMAND_WRAPPERS:
+                index = cls._skip_command_prefix_arguments(command, words, index + 1)
+            elif "=" in word and not word.startswith("-"):
                 index += 1
-                if command_name == "timeout":
-                    index = cls._skip_timeout_prefix_arguments(words, index)
-                    continue
-                index = cls._skip_command_prefix_arguments(command_name, words, index)
-                continue
-            if "=" in word and not word.startswith("-"):
-                index += 1
-                continue
-            break
-
-        return index < len(words) and cls._shell_command_name(words[index]) in _GGUF_EXECUTION_SINK_COMMANDS
+            else:
+                break
+        return index
 
     @staticmethod
     def _shell_command_name(word: str) -> str:
@@ -1611,22 +1549,7 @@ class GgufScanner(BaseScanner):
 
     @classmethod
     def _destructive_rm_segment(cls, words: list[str]) -> bool:
-        index = 0
-        while index < len(words):
-            word = words[index]
-            command_name = cls._shell_command_name(word)
-            if command_name in _GGUF_DESTRUCTIVE_COMMAND_PREFIXES:
-                index += 1
-                if command_name == "timeout":
-                    index = cls._skip_timeout_prefix_arguments(words, index)
-                    continue
-                index = cls._skip_command_prefix_arguments(command_name, words, index)
-                continue
-            if "=" in word and not word.startswith("-"):
-                index += 1
-                continue
-            break
-
+        index = cls._shell_command_index(words)
         if index >= len(words) or cls._shell_command_name(words[index]) != "rm":
             return False
 
@@ -1701,7 +1624,9 @@ class GgufScanner(BaseScanner):
         return None
 
     @classmethod
-    def _metadata_command_pattern(cls, value: str) -> str | None:
+    def _command_pattern(cls, value: str) -> str | None:
+        if cls._destructive_rm_pattern(value):
+            return "destructive_rm"
         value_lower = value.lower()
         if not any(marker in value_lower for marker in _GGUF_METADATA_COMMAND_API_PREFILTERS) and not (
             cls._text_may_contain_execution_sink(value_lower)
@@ -1728,21 +1653,7 @@ class GgufScanner(BaseScanner):
             return False
 
         for segment in cls._shell_command_segments(value_lower):
-            index = 0
-            while index < len(segment):
-                command_name = cls._shell_command_name(segment[index])
-                if command_name in _GGUF_DESTRUCTIVE_COMMAND_PREFIXES:
-                    index += 1
-                    if command_name == "timeout":
-                        index = cls._skip_timeout_prefix_arguments(segment, index)
-                        continue
-                    index = cls._skip_command_prefix_arguments(command_name, segment, index)
-                    continue
-                if "=" in segment[index] and not segment[index].startswith("-"):
-                    index += 1
-                    continue
-                break
-
+            index = cls._shell_command_index(segment)
             if index + 1 < len(segment):
                 command_name = cls._shell_command_name(segment[index])
                 if command_name in _GGUF_EXECUTION_SINK_COMMANDS and cls._shell_execution_payload_option(
@@ -1767,83 +1678,31 @@ class GgufScanner(BaseScanner):
             return name
         return None
 
-    @classmethod
-    def _shell_url_variable_names(cls, words: list[str]) -> set[str]:
-        names: set[str] = set()
-        for word in words:
-            name = cls._shell_url_variable_name(word)
-            if name is not None:
-                names.add(name)
-        return names
-
     @staticmethod
     def _shell_word_references_variable(word: str, names: set[str]) -> bool:
         if not names:
             return False
 
         token = word.strip("\"'<>[](),")
-        if token.startswith("${"):
-            close_position = token.find("}", 2)
-            if close_position == -1:
-                return False
-            name = token[2:close_position]
-            return name in names
-
-        if not token.startswith("$"):
-            return False
-
-        name_chars: list[str] = []
-        for character in token[1:]:
-            if character.isalnum() or character == "_":
-                name_chars.append(character)
-                continue
-            break
-        return "".join(name_chars) in names
+        match = re.match(r"\$(?:\{([^}]*)\}|(\w+))", token)
+        return match is not None and (match[1] or match[2]) in names
 
     @staticmethod
-    def _fetch_short_options_with_value(command: str) -> frozenset[str]:
-        if command == "curl":
-            return _GGUF_CURL_FETCH_SHORT_OPTIONS_WITH_VALUE
-        if command == "wget":
-            return _GGUF_WGET_FETCH_SHORT_OPTIONS_WITH_VALUE
-        return _GGUF_POWERSHELL_FETCH_SHORT_OPTIONS_WITH_VALUE
-
-    @classmethod
-    def _fetch_option_value_mode(cls, word: str, command: str) -> str:
-        if not word.startswith("-"):
-            return "none"
-        if word in {"-", "--"}:
-            return "none"
-
+    def _fetch_option_value_mode(word: str, command: str) -> str:
         normalized_word = word.lower() if command in _GGUF_POWERSHELL_FETCH_COMMANDS else word
-        if normalized_word.startswith("--"):
-            option_name, separator, _option_value = normalized_word.partition("=")
-            if option_name in _GGUF_FETCH_OPTIONS_WITH_VALUE:
-                return "attached" if separator else "separate"
-            return "none"
-
         option_name, separator, _option_value = normalized_word.partition("=")
         if option_name in _GGUF_FETCH_OPTIONS_WITH_VALUE:
             return "attached" if separator else "separate"
+        if normalized_word.startswith("--"):
+            return "none"
 
         short_options = normalized_word[1:]
-        value_options = cls._fetch_short_options_with_value(command)
+        value_options = _GGUF_FETCH_SHORT_OPTIONS_WITH_VALUE.get(command, frozenset())
         for index, option in enumerate(short_options):
             if option not in value_options:
                 continue
             return "separate" if index == len(short_options) - 1 else "attached"
         return "none"
-
-    @staticmethod
-    def _is_fetch_destination_option_with_value(word: str, command: str) -> bool:
-        option_name = word.split("=", 1)[0]
-        if command in _GGUF_POWERSHELL_FETCH_COMMANDS:
-            option_name = option_name.lower()
-        return option_name in _GGUF_FETCH_DESTINATION_OPTIONS_WITH_VALUE
-
-    @staticmethod
-    def _is_powershell_hashtable_option(word: str, command: str) -> bool:
-        return command in _GGUF_POWERSHELL_FETCH_COMMANDS and word.lower().split("=", 1)[0] == "-headers"
 
     @staticmethod
     def _skip_powershell_hashtable_value(words: list[str], index: int) -> int:
@@ -1865,67 +1724,51 @@ class GgufScanner(BaseScanner):
         same_segment_url_variables: set[str] = set()
         for command_index, word in enumerate(words):
             if cls._shell_command_name(word) != command:
-                name = cls._shell_url_variable_name(word)
-                if name is not None:
+                if name := cls._shell_url_variable_name(word):
                     same_segment_url_variables.add(name)
                 continue
-            available_url_variables = shell_url_variables | same_segment_url_variables
+            available = shell_url_variables | same_segment_url_variables
             index = command_index + 1
             while index < len(words):
                 candidate = words[index]
-                if cls._is_remote_url_token(candidate) or cls._shell_word_references_variable(
-                    candidate,
-                    available_url_variables,
+                index += 1
+                if cls._is_remote_url_token(candidate) or cls._shell_word_references_variable(candidate, available):
+                    return True
+                if not candidate.startswith("-"):
+                    break
+                if not any(character.isalnum() for character in candidate):
+                    continue
+                mode = cls._fetch_option_value_mode(candidate, command)
+                if mode == "none":
+                    if cls._has_remote_url(candidate):
+                        return True
+                    continue
+
+                option, separator, argument = candidate.partition("=")
+                if command in _GGUF_POWERSHELL_FETCH_COMMANDS:
+                    option = option.lower()
+                if not separator:
+                    if mode != "separate" or index >= len(words):
+                        continue
+                    if command in _GGUF_POWERSHELL_FETCH_COMMANDS and option == "-headers":
+                        index = cls._skip_powershell_hashtable_value(words, index)
+                        continue
+                    argument = words[index]
+                    index += 1
+                if option in _GGUF_FETCH_DESTINATION_OPTIONS_WITH_VALUE and (
+                    cls._is_remote_url_token(argument) or cls._shell_word_references_variable(argument, available)
                 ):
                     return True
-                if candidate.startswith("-"):
-                    if not any(character.isalnum() for character in candidate):
-                        index += 1
-                        continue
-                    value_mode = cls._fetch_option_value_mode(candidate, command)
-                    if value_mode == "none" and any(scheme in candidate.lower() for scheme in _GGUF_REMOTE_URL_SCHEMES):
-                        return True
-                    if value_mode != "none":
-                        if "=" in candidate:
-                            _option_name, option_value = candidate.split("=", 1)
-                            if cls._is_fetch_destination_option_with_value(candidate, command) and (
-                                cls._is_remote_url_token(option_value)
-                                or cls._shell_word_references_variable(option_value, available_url_variables)
-                            ):
-                                return True
-                            index += 1
-                            continue
-                        if value_mode == "separate":
-                            index += 1
-                        if (
-                            value_mode == "separate"
-                            and cls._is_fetch_destination_option_with_value(candidate, command)
-                            and index < len(words)
-                            and (
-                                cls._is_remote_url_token(words[index])
-                                or cls._shell_word_references_variable(words[index], available_url_variables)
-                            )
-                        ):
-                            return True
-                        if value_mode == "separate" and cls._is_powershell_hashtable_option(candidate, command):
-                            index = cls._skip_powershell_hashtable_value(words, index)
-                            continue
-                        if value_mode == "attached":
-                            index += 1
-                            continue
-                    index += 1
-                    continue
-                break
         return False
 
     @classmethod
-    def _has_fetch_command_with_url(cls, value: str, commands: tuple[str, ...]) -> bool:
+    def _has_fetch_command_with_url(cls, segments: list[list[str]], commands: tuple[str, ...]) -> bool:
         shell_url_variables: set[str] = set()
-        for segment in cls._shell_command_segments(value):
+        for segment in segments:
             for command in commands:
                 if cls._fetch_segment_has_remote_url(segment, command, shell_url_variables):
                     return True
-            shell_url_variables.update(cls._shell_url_variable_names(segment))
+            shell_url_variables.update(name for word in segment if (name := cls._shell_url_variable_name(word)))
         return False
 
     @staticmethod
@@ -1973,11 +1816,9 @@ class GgufScanner(BaseScanner):
             return not (after and (after.isalnum() or after in "._-"))
         return cls._has_token_boundary(value, position, token)
 
-    @staticmethod
-    def _api_argument_window(value: str, after_position: int) -> str | None:
-        open_position = after_position
-        while open_position < len(value) and value[open_position].isspace():
-            open_position += 1
+    @classmethod
+    def _api_argument_window(cls, value: str, after_position: int) -> str | None:
+        open_position = cls._next_nonspace_position(value, after_position)
         if open_position >= len(value) or value[open_position] != "(":
             return None
         end_limit = min(len(value), open_position + 2048)
@@ -2035,8 +1876,8 @@ class GgufScanner(BaseScanner):
                     return True
         return False
 
-    @staticmethod
-    def _argument_window_variable_names(argument_window: str) -> set[str]:
+    @classmethod
+    def _argument_window_variable_names(cls, argument_window: str) -> set[str]:
         names: set[str] = set()
         quote: str | None = None
         escaped = False
@@ -2062,9 +1903,7 @@ class GgufScanner(BaseScanner):
             if name in {"false", "none", "true"}:
                 cursor = match.end()
                 continue
-            next_position = match.end()
-            while next_position < len(argument_window) and argument_window[next_position].isspace():
-                next_position += 1
+            next_position = cls._next_nonspace_position(argument_window, match.end())
             if next_position < len(argument_window) and argument_window[next_position] in {"=", "("}:
                 cursor = match.end()
                 continue
@@ -2109,26 +1948,24 @@ class GgufScanner(BaseScanner):
                 truncated_tokens.append(token)
             return True
 
-        for match in _GGUF_NETWORK_CLIENT_ALIAS_PATTERN.finditer(value):
-            module = match.group("module")
+        def add_client(match: re.Match[str], module: str) -> None:
+            methods = _GGUF_NETWORK_METHODS[module]
             alias = match.group("alias")
-            alias_was_truncated = False
-            for method in _GGUF_NETWORK_CLIENT_ALIAS_METHODS[module]:
-                alias_was_truncated = add_token(match.start(), f"{alias}.{method}") or alias_was_truncated
-            if alias_was_truncated and len(truncated_client_aliases) < _GGUF_NETWORK_REFERENCE_LIMIT:
-                truncated_client_aliases.append((alias, _GGUF_NETWORK_CLIENT_ALIAS_METHODS[module]))
+            truncated = False
+            for method in methods:
+                if add_token(match.start(), f"{alias}.{method}"):
+                    truncated = True
+            if truncated and len(truncated_client_aliases) < _GGUF_NETWORK_REFERENCE_LIMIT:
+                truncated_client_aliases.append((alias, methods))
 
+        for match in _GGUF_NETWORK_CLIENT_ALIAS_PATTERN.finditer(value):
+            add_client(match, match.group("module"))
         for match in _GGUF_URLLIB_REQUEST_ALIAS_PATTERN.finditer(value):
-            alias = match.group("alias")
-            alias_was_truncated = False
-            for method in _GGUF_NETWORK_CLIENT_ALIAS_METHODS["urllib.request"]:
-                alias_was_truncated = add_token(match.start(), f"{alias}.{method}") or alias_was_truncated
-            if alias_was_truncated and len(truncated_client_aliases) < _GGUF_NETWORK_REFERENCE_LIMIT:
-                truncated_client_aliases.append((alias, _GGUF_NETWORK_CLIENT_ALIAS_METHODS["urllib.request"]))
+            add_client(match, "urllib.request")
 
         for match in _GGUF_NETWORK_FUNCTION_IMPORT_PATTERN.finditer(value):
             module = match.group("module")
-            methods = _GGUF_NETWORK_CLIENT_ALIAS_METHODS[module]
+            methods = _GGUF_NETWORK_METHODS[module]
             for imported_name in match.group("imports").split(","):
                 parts = imported_name.strip().split()
                 if not parts:
@@ -2151,13 +1988,18 @@ class GgufScanner(BaseScanner):
         )
 
     @classmethod
-    def _argument_window_has_remote_variable_evidence(
+    def _api_call_fetches_url(
         cls,
         value: str,
-        argument_window: str,
         assignments: _GgufRemoteUrlAssignments,
         api_position: int,
+        after_position: int,
     ) -> bool:
+        argument_window = cls._api_argument_window(value, after_position)
+        if argument_window is None:
+            return False
+        if cls._has_remote_url(argument_window):
+            return True
         remote_url_variables = cls._remote_url_variable_names_before(assignments, api_position)
         if remote_url_variables and cls._argument_window_uses_variable(argument_window, remote_url_variables):
             return True
@@ -2186,25 +2028,11 @@ class GgufScanner(BaseScanner):
                     continue
                 if not cls._has_network_api_boundary(value, api_position, api_name):
                     continue
-                argument_window = cls._api_argument_window(value, api_position + len(api_name))
-                if argument_window is None:
-                    continue
-                if cls._has_remote_url(argument_window):
+                if cls._api_call_fetches_url(value, assignments, api_position, api_position + len(api_name)):
                     return True
-                if cls._argument_window_has_remote_variable_evidence(value, argument_window, assignments, api_position):
-                    return True
-        return cls._truncated_alias_call_remote_fetch_pattern(value, aliases, assignments)
 
-    @classmethod
-    def _truncated_alias_call_remote_fetch_pattern(
-        cls,
-        value: str,
-        aliases: _GgufNetworkApiAliases,
-        assignments: _GgufRemoteUrlAssignments,
-    ) -> bool:
-        if aliases.truncated_after_position is None:
-            return False
-
+        # A truncated import may reference a method beyond the token cap. Check a
+        # bounded number of calls, including those with whitespace around the dot.
         checked_calls = 0
         patterns: list[re.Pattern[str]] = []
         for alias, methods in aliases.truncated_client_aliases:
@@ -2227,35 +2055,21 @@ class GgufScanner(BaseScanner):
                 checked_calls += 1
                 if checked_calls > _GGUF_NETWORK_REFERENCE_LIMIT:
                     return False
-                argument_window = cls._api_argument_window(value, match.end() - 1)
-                if argument_window is None:
-                    continue
-                if cls._has_remote_url(argument_window):
-                    return True
-                if cls._argument_window_has_remote_variable_evidence(
-                    value, argument_window, assignments, match.start()
-                ):
+                if cls._api_call_fetches_url(value, assignments, match.start(), match.end() - 1):
                     return True
         return False
 
     @classmethod
-    def _shell_remote_fetch_pattern(cls, value: str) -> str | None:
+    def _remote_fetch_pattern(cls, value: str) -> str | None:
         value_lower = value.lower()
         if not cls._has_remote_url(value_lower):
             return None
-        if not _GGUF_SHELL_FETCH_COMMAND_PATTERN.search(value):
-            return None
+        if _GGUF_SHELL_FETCH_COMMAND_PATTERN.search(value):
+            segments = cls._shell_command_segments(value)
+            for pattern_name, commands in _GGUF_METADATA_SHELL_FETCH_COMMANDS:
+                if cls._has_fetch_command_with_url(segments, commands):
+                    return pattern_name
 
-        for pattern_name, commands in _GGUF_METADATA_SHELL_FETCH_COMMANDS:
-            if cls._has_fetch_command_with_url(value, commands):
-                return pattern_name
-        return None
-
-    @classmethod
-    def _network_api_remote_fetch_pattern(cls, value: str) -> str | None:
-        value_lower = value.lower()
-        if not cls._has_remote_url(value_lower):
-            return None
         if not any(marker in value_lower for marker in _GGUF_NETWORK_API_PREFILTERS):
             return None
 
@@ -2277,17 +2091,7 @@ class GgufScanner(BaseScanner):
                     min(len(value_lower), after_position + 2048),
                 ):
                     continue
-                argument_window = cls._api_argument_window(value_lower, after_position)
-                if argument_window is None:
-                    continue
-                if cls._has_remote_url(argument_window):
-                    return "network_api"
-                if cls._argument_window_has_remote_variable_evidence(
-                    value_lower,
-                    argument_window,
-                    remote_url_assignments,
-                    api_position,
-                ):
+                if cls._api_call_fetches_url(value_lower, remote_url_assignments, api_position, after_position):
                     return "network_api"
         if cls._truncated_alias_remote_fetch_pattern(value_lower, api_aliases, remote_url_assignments):
             return "network_api"
@@ -2346,9 +2150,7 @@ class GgufScanner(BaseScanner):
         value_lower = value.lower()
         if any(marker in value_lower for marker in _GGUF_NETWORK_API_PREFILTERS):
             return False
-        if cls._contains_path_traversal(value) or cls._destructive_rm_pattern(value):
-            return False
-        if cls._metadata_command_pattern(value) is not None:
+        if cls._contains_path_traversal(value) or cls._command_pattern(value):
             return False
 
         return not (
@@ -2379,22 +2181,10 @@ class GgufScanner(BaseScanner):
         if cls._contains_path_traversal(value):
             evidence.append({"evidence_type": "path_traversal", "pattern": "dot_dot_path_segment"})
 
-        if cls._destructive_rm_pattern(value):
-            evidence.append({"evidence_type": "command_execution", "pattern": "destructive_rm"})
-        else:
-            command_pattern = cls._metadata_command_pattern(value)
-            if command_pattern is not None:
-                evidence.append({"evidence_type": "command_execution", "pattern": command_pattern})
-
-        shell_remote_fetch_pattern = cls._shell_remote_fetch_pattern(value)
-        if shell_remote_fetch_pattern is not None:
-            evidence.append({"evidence_type": "remote_fetch", "pattern": shell_remote_fetch_pattern})
-            return evidence
-
-        network_remote_fetch_pattern = cls._network_api_remote_fetch_pattern(value)
-        if network_remote_fetch_pattern is not None:
-            evidence.append({"evidence_type": "remote_fetch", "pattern": network_remote_fetch_pattern})
-
+        if command := cls._command_pattern(value):
+            evidence.append({"evidence_type": "command_execution", "pattern": command})
+        if fetch := cls._remote_fetch_pattern(value):
+            evidence.append({"evidence_type": "remote_fetch", "pattern": fetch})
         return evidence
 
     @classmethod
