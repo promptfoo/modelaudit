@@ -2019,7 +2019,7 @@ def find_dangerous_call_graphs(
             if _reference_may_enter_template_method(module, name, reference):
                 invoked_references.discard((module, name))
 
-    analysis_limit_error: _CallGraphAnalysisLimitError | None = None
+    first_error: _CallGraphAnalysisLimitError | None = None
     for reference in _iter_call_graph_references(import_references, callable_references, invoked_references):
         module = str(reference["module"])
         name = str(reference["name"])
@@ -2029,8 +2029,7 @@ def find_dangerous_call_graphs(
         try:
             entrypoints = _call_graph_entrypoints_for_reference(module, name, reference)
         except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
+            first_error = first_error or error
             entrypoints = error.partial_entrypoints
         template_entrypoints = {f"{module}.{name}", *entrypoints} & _TEMPLATE_ENTRYPOINTS
         template_mapping_entrypoints = template_entrypoints & _TEMPLATE_MAPPING_ENTRYPOINTS
@@ -2039,18 +2038,12 @@ def find_dangerous_call_graphs(
             and reference.get("invocation_import_reference")
             and _template_uses_reviewed_lazy_pattern()
         ):
-            if reference.get("template_receiver_state_unmodified") is not True and analysis_limit_error is None:
-                analysis_limit_error = _CallGraphAnalysisLimitError(
-                    "string.Template receiver state cannot be proven unchanged"
-                )
-            if (
-                template_mapping_entrypoints
-                and reference.get("template_mapping_callbacks_complete") is not True
-                and analysis_limit_error is None
-            ):
+            if reference.get("template_receiver_state_unmodified") is not True and first_error is None:
+                first_error = _CallGraphAnalysisLimitError("string.Template receiver state cannot be proven unchanged")
+            if template_mapping_entrypoints and reference.get("template_mapping_callbacks_complete") is not True:
                 # Resolved aliases need the same proof; retain their original report identity.
                 # Missing coverage must not hide independent Template sinks.
-                analysis_limit_error = _CallGraphAnalysisLimitError(
+                first_error = first_error or _CallGraphAnalysisLimitError(
                     "string.Template mapping callbacks cannot be proven covered"
                 )
         if not entrypoints:
@@ -2066,8 +2059,7 @@ def find_dangerous_call_graphs(
             )
             sink_path = _first_matching_path(entrypoints, path_for)
         except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
+            first_error = first_error or error
             sink_path = error.partial_path
         if sink_path is None:
             for entrypoint in entrypoints:
@@ -2082,8 +2074,7 @@ def find_dangerous_call_graphs(
                         allow_non_lifecycle_entrypoint=allow_invoked_non_lifecycle_entrypoint,
                     )
                 except _CallGraphAnalysisLimitError as error:
-                    if analysis_limit_error is None:
-                        analysis_limit_error = error
+                    first_error = first_error or error
                     sink_path = error.partial_path
                 if sink_path is not None:
                     break
@@ -2101,8 +2092,7 @@ def find_dangerous_call_graphs(
                         ),
                     )
                 except _CallGraphAnalysisLimitError as error:
-                    if analysis_limit_error is None:
-                        analysis_limit_error = error
+                    first_error = first_error or error
                     sink_path = error.partial_path
                 if sink_path is not None:
                     break
@@ -2132,11 +2122,8 @@ def find_dangerous_call_graphs(
         )
         if len(findings) >= _MAX_IMPORT_REFERENCES:
             break
-    if analysis_limit_error is not None:
-        raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error),
-            partial_findings=tuple(findings),
-        ) from analysis_limit_error
+    if first_error is not None:
+        raise _CallGraphAnalysisLimitError(str(first_error), partial_findings=tuple(findings)) from first_error
     return tuple(findings)
 
 
@@ -2155,7 +2142,7 @@ def find_startup_hook_write_call_graphs(
     for reference in _iter_callable_invocation_references(callable_invocations):
         key = (str(reference["module"]), str(reference["name"]))
         invocations_by_reference.setdefault(key, []).append(reference)
-    analysis_limit_error: _CallGraphAnalysisLimitError | None = None
+    first_error: _CallGraphAnalysisLimitError | None = None
     for reference in _iter_import_references(import_references):
         module = str(reference.get("module", ""))
         name = str(reference.get("name", ""))
@@ -2175,8 +2162,7 @@ def find_startup_hook_write_call_graphs(
                         require_entrypoint_analysis=True,
                     )
                 except _CallGraphAnalysisLimitError as error:
-                    if analysis_limit_error is None:
-                        analysis_limit_error = error
+                    first_error = first_error or error
                     continue
                 if trusted_constructor:
                     trusted_constructor_references.append(invocation_reference)
@@ -2201,37 +2187,33 @@ def find_startup_hook_write_call_graphs(
                     else _safe_call_graph_entrypoints(f"{module}.{name}")
                 )
             except _CallGraphAnalysisLimitError as error:
-                if analysis_limit_error is None:
-                    analysis_limit_error = error
+                first_error = first_error or error
                 resolved_entrypoints = error.partial_entrypoints
             selected_entrypoints.update(dict.fromkeys(resolved_entrypoints))
         entrypoints = tuple(selected_entrypoints)
         if not entrypoints:
             continue
         try:
-            has_sink_path = _first_matching_path(entrypoints, _find_sink_path) is not None
+            sink_path = _first_matching_path(entrypoints, _find_sink_path)
         except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
-            has_sink_path = error.partial_path is not None
-        if has_sink_path:
+            first_error = first_error or error
+            sink_path = error.partial_path
+        if sink_path is not None:
             continue
         for paths, path_for in ((openers, _find_file_open_path), (writers, _find_file_write_path)):
             try:
                 path = _first_matching_path(entrypoints, path_for)
             except _CallGraphAnalysisLimitError as error:
-                if analysis_limit_error is None:
-                    analysis_limit_error = error
+                first_error = first_error or error
                 path = error.partial_path
             if path is not None:
                 paths.setdefault(f"{module}.{name}", (module, name, path))
 
     findings = _materialize_startup_hook_write_findings(openers, writers)
-    if analysis_limit_error is not None:
+    if first_error is not None:
         raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error),
-            partial_startup_hook_write_findings=findings,
-        ) from analysis_limit_error
+            str(first_error), partial_startup_hook_write_findings=findings
+        ) from first_error
     return findings
 
 
@@ -3386,28 +3368,40 @@ def _safe_call_graph_entrypoints(function_name: str) -> tuple[str, ...]:
         return ()
 
 
+def _finish_path(
+    path: tuple[str, ...] | None, first_error: _CallGraphAnalysisLimitError | None
+) -> tuple[str, ...] | None:
+    """Retain the first coverage error, but only the path accepted by this search."""
+    if first_error is not None:
+        raise _CallGraphAnalysisLimitError(str(first_error), partial_path=path) from first_error
+    return path
+
+
+def _finish_entrypoints(
+    entrypoints: tuple[str, ...], first_error: _CallGraphAnalysisLimitError | RecursionError | None
+) -> tuple[str, ...]:
+    if first_error is not None:
+        raise _CallGraphAnalysisLimitError(str(first_error), partial_entrypoints=entrypoints) from first_error
+    return entrypoints
+
+
 def _first_matching_path(
     entrypoints: Iterable[str],
     path_for: Callable[[str], tuple[str, ...] | None],
 ) -> tuple[str, ...] | None:
-    analysis_limit_error: _CallGraphAnalysisLimitError | None = None
+    first_error: _CallGraphAnalysisLimitError | None = None
     for entrypoint in entrypoints:
         try:
             path = path_for(entrypoint)
         except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
+            first_error = first_error or error
             path = error.partial_path
         except Exception:
             continue
         if path is not None:
-            if analysis_limit_error is not None:
-                raise _CallGraphAnalysisLimitError(
-                    str(analysis_limit_error), partial_path=path
-                ) from analysis_limit_error
-            return path
-    if analysis_limit_error is not None:
-        raise analysis_limit_error
+            return _finish_path(path, first_error)
+    if first_error is not None:
+        raise first_error
     return None
 
 
@@ -3550,11 +3544,11 @@ def _call_graph_entrypoints_for_reference(
     name: str,
     reference: Mapping[str, object],
 ) -> tuple[str, ...]:
-    analysis_limit_error = None
+    first_error = None
     try:
         entrypoints = _resolved_call_graph_entrypoints_for_reference(module, name, reference)
     except _CallGraphAnalysisLimitError as error:
-        analysis_limit_error = error
+        first_error = error
         entrypoints = error.partial_entrypoints
     try:
         context = _module_source_context(module)
@@ -3570,18 +3564,12 @@ def _call_graph_entrypoints_for_reference(
                         module, export_name, analysis, allow_loaded_extension_bypass=not separator
                     )
                     deleted |= getter is not None and getter in entrypoints
-            if deleted and analysis_limit_error is None:
+            if deleted and first_error is None:
                 # Keep existing possible paths; later namespace mutations can restore deleted exports.
-                analysis_limit_error = _CallGraphAnalysisLimitError("module export deletion is not fully analyzed")
+                first_error = _CallGraphAnalysisLimitError("module export deletion is not fully analyzed")
     except (_CallGraphAnalysisLimitError, RecursionError) as error:
-        raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error or error), partial_entrypoints=entrypoints
-        ) from error
-    if analysis_limit_error is not None:
-        raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error), partial_entrypoints=entrypoints
-        ) from analysis_limit_error
-    return entrypoints
+        raise _CallGraphAnalysisLimitError(str(first_error or error), partial_entrypoints=entrypoints) from error
+    return _finish_entrypoints(entrypoints, first_error)
 
 
 def _reference_reads_lazy_import(module: str, name: str) -> bool:
@@ -3616,7 +3604,7 @@ def _resolved_call_graph_entrypoints_for_reference(
             return entrypoints
         if _resolve_class_target(f"{module}.{name}") is not None:
             return _filter_class_entrypoints(entrypoints, methods)
-    analysis_limit_error = None
+    first_error = None
     returned_entrypoints: tuple[str, ...] = ()
     try:
         if (
@@ -3631,18 +3619,14 @@ def _resolved_call_graph_entrypoints_for_reference(
             (*returned_entrypoints, *_module_getattr_returned_class_entrypoints(f"{module}.{name}", methods=methods))
         )
     except (_CallGraphAnalysisLimitError, RecursionError) as error:
-        analysis_limit_error = error
+        first_error = error
         partial_entrypoints = error.partial_entrypoints if isinstance(error, _CallGraphAnalysisLimitError) else ()
         returned_entrypoints = _dedupe_calls((*returned_entrypoints, *partial_entrypoints))
     if methods is not None:
         returned_entrypoints = _filter_class_entrypoints(returned_entrypoints, methods)
     # Resolving an export still executes the hook before invoking its returned class.
     combined = _dedupe_calls((*entrypoints, *returned_entrypoints))
-    if analysis_limit_error is not None:
-        raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error), partial_entrypoints=combined
-        ) from analysis_limit_error
-    return combined
+    return _finish_entrypoints(combined, first_error)
 
 
 def _pickle_entrypoint_positional_arg_count(
@@ -6169,32 +6153,23 @@ def _find_matching_call_path(
     queue: deque[tuple[str, tuple[str, ...]]] = deque([(start, (start,))])
     visited = {start}
     import_execution_fallback_path: tuple[str, ...] | None = None
-    analysis_limit_error: _CallGraphAnalysisLimitError | None = None
+    first_error: _CallGraphAnalysisLimitError | None = None
 
     while queue and len(visited) <= _MAX_VISITED_FUNCTIONS:
         function_name, path = queue.popleft()
         sink = sink_for(function_name)
         if sink is not None:
-            if analysis_limit_error is not None:
-                raise _CallGraphAnalysisLimitError(
-                    str(analysis_limit_error), partial_path=path
-                ) from analysis_limit_error
-            return path
+            return _finish_path(path, first_error)
         resolved_function = _resolve_function_target(function_name)
         if resolved_function is not None and resolved_function != function_name:
             sink = sink_for(resolved_function)
             if sink is not None:
-                if analysis_limit_error is not None:
-                    raise _CallGraphAnalysisLimitError(
-                        str(analysis_limit_error), partial_path=(*path, sink)
-                    ) from analysis_limit_error
-                return (*path, sink)
+                return _finish_path((*path, sink), first_error)
 
         try:
             calls = _calls_for_function(function_name)
         except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
+            first_error = first_error or error
             calls = error.partial_calls
         if calls is None:
             continue
@@ -6213,11 +6188,7 @@ def _find_matching_call_path(
                     if import_execution_fallback_allowed and import_execution_fallback_path is None:
                         import_execution_fallback_path = (*path, sink)
                     continue
-                if analysis_limit_error is not None:
-                    raise _CallGraphAnalysisLimitError(
-                        str(analysis_limit_error), partial_path=(*path, sink)
-                    ) from analysis_limit_error
-                return (*path, sink)
+                return _finish_path((*path, sink), first_error)
 
         if sink_for is _rce_sink:
             for call in sorted(bounded_calls, key=_short_sink_call_priority):
@@ -6226,18 +6197,13 @@ def _find_matching_call_path(
                         call, sink_for, ignored_direct_import_from=ignored_direct_import_from
                     )
                 except _CallGraphAnalysisLimitError as error:
-                    if analysis_limit_error is None:
-                        analysis_limit_error = error
+                    first_error = first_error or error
                     short_sink_path = error.partial_path
                 if short_sink_path is not None:
                     sink = short_sink_path[-1]
                     if _is_tcl_interpreter_dispatch_call(sink) or _is_import_execution_sink(sink):
                         continue
-                    if analysis_limit_error is not None:
-                        raise _CallGraphAnalysisLimitError(
-                            str(analysis_limit_error), partial_path=(*path, *short_sink_path)
-                        ) from analysis_limit_error
-                    return (*path, *short_sink_path)
+                    return _finish_path((*path, *short_sink_path), first_error)
 
         for call in bounded_calls:
             if len(path) > _MAX_CALL_GRAPH_DEPTH:
@@ -6247,11 +6213,7 @@ def _find_matching_call_path(
                 continue
             visited.add(resolved)
             queue.append((resolved, (*path, resolved)))
-    if analysis_limit_error is not None:
-        raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error), partial_path=import_execution_fallback_path
-        ) from analysis_limit_error
-    return import_execution_fallback_path
+    return _finish_path(import_execution_fallback_path, first_error)
 
 
 def _short_sink_call_priority(call_name: str) -> int:
@@ -6271,15 +6233,14 @@ def _find_short_matching_call_path(
 ) -> tuple[str, ...] | None:
     queue: deque[tuple[str, tuple[str, ...], int]] = deque([(start, (start,), 0)])
     visited = {start}
-    analysis_limit_error: _CallGraphAnalysisLimitError | None = None
+    first_error: _CallGraphAnalysisLimitError | None = None
 
     while queue and len(visited) <= _MAX_VISITED_FUNCTIONS:
         function_name, path, depth = queue.popleft()
         try:
             calls = _calls_for_function(function_name)
         except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
+            first_error = first_error or error
             calls = error.partial_calls
         if calls is None:
             continue
@@ -6290,11 +6251,7 @@ def _find_short_matching_call_path(
             if sink is not None:
                 if _is_import_execution_sink(sink):
                     continue
-                if analysis_limit_error is not None:
-                    raise _CallGraphAnalysisLimitError(
-                        str(analysis_limit_error), partial_path=(*path, sink)
-                    ) from analysis_limit_error
-                return (*path, sink)
+                return _finish_path((*path, sink), first_error)
             if depth >= _MAX_SHORT_SINK_DEPTH:
                 continue
             resolved = _resolve_function_target(call)
@@ -6302,8 +6259,8 @@ def _find_short_matching_call_path(
                 continue
             visited.add(resolved)
             queue.append((resolved, (*path, resolved), depth + 1))
-    if analysis_limit_error is not None:
-        raise analysis_limit_error
+    if first_error is not None:
+        raise first_error
     return None
 
 
@@ -7418,30 +7375,30 @@ def _module_getattr_returned_class_entrypoints(
     )
     if getter_target is None or _safe_call_graph_entrypoints(function_name) != (getter_target,):
         return ()
-    analysis_limit_error = None
+    first_error = None
     exporting_context = _module_source_context(module_name)
     if exporting_context is not None:
-        analysis_limit_error = _module_getattr_hook_binding_error(
+        first_error = _module_getattr_hook_binding_error(
             _module_getattr_binding_statements(exporting_context.module_body, "__getattr__")
         )
     module_name, getter_name = _split_function_name(getter_target)
     if module_name is None:
-        if analysis_limit_error is not None:
-            raise analysis_limit_error
+        if first_error is not None:
+            raise first_error
         return ()
     if "." in getter_name:
-        if _find_sink_path(getter_target) is not None and analysis_limit_error is None:
+        if _find_sink_path(getter_target) is not None and first_error is None:
             return ()
         raise _CallGraphAnalysisLimitError("module __getattr__ uses a class-method hook whose returns are not analyzed")
     context = _module_source_context(module_name)
     analysis = _analyze_module(module_name)
     if context is None or analysis is None:
-        if analysis_limit_error is not None:
-            raise analysis_limit_error
+        if first_error is not None:
+            raise first_error
         return ()
     getter_bindings = _module_getattr_binding_statements(context.module_body, getter_name)
-    analysis_limit_error = analysis_limit_error or _module_getattr_hook_binding_error(getter_bindings)
-    if _find_sink_path(getter_target) is not None and analysis_limit_error is None:
+    first_error = first_error or _module_getattr_hook_binding_error(getter_bindings)
+    if _find_sink_path(getter_target) is not None and first_error is None:
         return ()
     entrypoints: dict[str, None] = {}
     for getter in getter_bindings:
@@ -7452,17 +7409,12 @@ def _module_getattr_returned_class_entrypoints(
                 module_name, export_name, getter, context, analysis, member_path=member_path, methods=methods
             )
         except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
+            first_error = first_error or error
             returned_entrypoints = error.partial_entrypoints
         entrypoints.update(dict.fromkeys(returned_entrypoints))
         if len(entrypoints) > _MAX_CALLS_PER_FUNCTION:
             raise _CallGraphAnalysisLimitError("module __getattr__ returned-class entrypoints exceed analysis limit")
-    if analysis_limit_error is not None:
-        raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error), partial_entrypoints=tuple(entrypoints)
-        ) from analysis_limit_error
-    return tuple(entrypoints)
+    return _finish_entrypoints(tuple(entrypoints), first_error)
 
 
 def _module_getattr_decorators_preserve_returns(
@@ -7723,7 +7675,7 @@ def _returned_class_entrypoints_for_getter(
             yield f"{module_name}.{target_name}", before, in_function
 
     entrypoints: dict[str, None] = {}
-    analysis_limit_error = None
+    first_error = None
     returns = _module_getattr_return_statements(getter, condition_parameter, condition_value)
     if len(returns) > _MAX_CALLS_PER_FUNCTION:
         raise _CallGraphAnalysisLimitError("module __getattr__ return statements exceed analysis limit")
@@ -7739,8 +7691,7 @@ def _returned_class_entrypoints_for_getter(
                         continue
                     returned_entrypoints = _returned_class_target_entrypoints(target, member_path, methods)
                 except _CallGraphAnalysisLimitError as error:
-                    if analysis_limit_error is None:
-                        analysis_limit_error = error
+                    first_error = first_error or error
                     returned_entrypoints = error.partial_entrypoints
                 entrypoints.update(dict.fromkeys(returned_entrypoints))
                 if len(entrypoints) > _MAX_CALLS_PER_FUNCTION:
@@ -7748,15 +7699,10 @@ def _returned_class_entrypoints_for_getter(
                         "module __getattr__ returned-class entrypoints exceed analysis limit"
                     )
         except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
+            first_error = first_error or error
         if len(entrypoints) > _MAX_CALLS_PER_FUNCTION:
             raise _CallGraphAnalysisLimitError("module __getattr__ returned-class entrypoints exceed analysis limit")
-    if analysis_limit_error is not None:
-        raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error), partial_entrypoints=tuple(entrypoints)
-        ) from analysis_limit_error
-    return tuple(entrypoints)
+    return _finish_entrypoints(tuple(entrypoints), first_error)
 
 
 def _returned_class_target_entrypoints(
