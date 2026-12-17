@@ -818,17 +818,15 @@ class TextScanner(BaseScanner):
         """Return whether a bounded Python prefix leaves a function call open at the finding."""
         if b"(" not in prefix:
             return False
-        if len(prefix) <= MAX_DOCUMENTATION_CALL_PARSE_BYTES:
-            return TextScanner._documentation_cached_call_prefix(prefix)
-        return TextScanner._documentation_parse_call_prefix(prefix)
+        parser = TextScanner._documentation_cached_call_prefix
+        if len(prefix) > MAX_DOCUMENTATION_CALL_PARSE_BYTES:
+            # Parse oversized prefixes without retaining them in the LRU.
+            return parser.__wrapped__(prefix)
+        return parser(prefix)
 
     @staticmethod
     @lru_cache(maxsize=8)
     def _documentation_cached_call_prefix(prefix: bytes) -> bool:
-        return TextScanner._documentation_parse_call_prefix(prefix)
-
-    @staticmethod
-    def _documentation_parse_call_prefix(prefix: bytes) -> bool:
         budget = _DOCUMENTATION_CALL_BUDGET.get()
         if budget is not None:
             if budget < len(prefix):
