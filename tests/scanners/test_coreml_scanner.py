@@ -930,3 +930,23 @@ def test_empty_coreml_blocks_still_record_layers_and_unknown_custom_model(tmp_pa
     custom = next(check for check in result.checks if check.name == "CoreML Custom Model Class Check")
     assert custom.details["class_name"] == "<unknown>"
     assert custom.severity == IssueSeverity.CRITICAL
+
+
+def test_suppressed_nested_findings_prevent_only_their_own_clean_summaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    child = _build_model(
+        description=_build_description(user_defined={"command": "os.system('example')"}),
+        linked_model=_build_linked_model(file_name="../outside.mlmodel"),
+    )
+    model = _build_model(description=_build_description(), pipeline_wrapper=_build_pipeline_wrapper(child))
+    path = _write_model(tmp_path / "nested.mlmodel", model)
+    monkeypatch.setattr("modelaudit.config.get_config", lambda: ModelAuditConfig(suppress={"S905", "S405"}))
+
+    result = CoreMLScanner().scan(str(path))
+
+    assert not result.issues
+    names = {check.name for check in result.checks}
+    assert "CoreML Metadata Security Check" not in names
+    assert "CoreML Linked Model Path Check" not in names
+    assert "CoreML Custom Code Path Check" in names
