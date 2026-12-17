@@ -1927,15 +1927,17 @@ class Jinja2TemplateScanner(BaseScanner):
             return False
         return detail == "empty_result" or detail.startswith("exitcode=")
 
-    def _template_has_static_preflight_render_budget_risk(self, template_content: str) -> bool:
-        return self._template_has_static_render_budget_risk(template_content, preflight_only=True)
+    def _template_has_static_render_budget_risk(self, template_content: str) -> bool:
+        return self._template_ast_has_static_render_budget_risk(template_content)
 
-    def _template_has_static_render_budget_risk(self, template_content: str, *, preflight_only: bool = False) -> bool:
+    # An extra parser frame here can hide a budget overrun at the Python recursion limit.
+    def _template_has_static_preflight_render_budget_risk(self, template_content: str) -> bool:
         parsed = self._parse_template_ast(template_content)
         if parsed is None:
             return False
         return self._template_ast_has_oversized_sandbox_range_call(
-            parsed, preflight_only=preflight_only
+            parsed,
+            preflight_only=True,
         ) or self._template_ast_has_static_repeated_sequence_budget_risk(parsed)
 
     def _template_has_static_sandbox_risk(self, template_content: str) -> bool:
@@ -2045,6 +2047,15 @@ class Jinja2TemplateScanner(BaseScanner):
             if value.startswith("_") or (not literal_dict and value in risky_public_attrs):
                 return True
         return False
+
+    def _template_ast_has_static_render_budget_risk(self, template_content: str) -> bool:
+        parsed = self._parse_template_ast(template_content)
+        if parsed is None:
+            return False
+
+        if self._template_ast_has_oversized_sandbox_range_call(parsed):
+            return True
+        return self._template_ast_has_static_repeated_sequence_budget_risk(parsed)
 
     def _template_ast_has_static_repeated_sequence_budget_risk(self, parsed: Any) -> bool:
         for node in parsed.find_all(jinja2.nodes.Mul):
