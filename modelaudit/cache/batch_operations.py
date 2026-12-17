@@ -1,8 +1,8 @@
 """Batch cache operations for optimized multi-file scanning."""
 
 import logging
-import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from typing import Any
 
 from .cache_manager import CacheManager
@@ -31,14 +31,10 @@ class BatchCacheOperations:
 
         def lookup(path: str) -> tuple[str, dict[str, Any] | None]:
             try:
-                if cache._path_has_symlink_component(path):
-                    return path, None
-                file_stat = os.stat(path)
-                key = cache.generate_cache_key(path, file_stat=file_stat, version_context=version_context)
+                key = cache.generate_cache_key(path, version_context=version_context)
                 if key:
-                    return path, cache.get_cached_result_by_key(
-                        key, file_path=path, file_stat=file_stat, version_context=version_context
-                    )
+                    result = cache.get_cached_result_by_key(key, file_path=path, version_context=version_context)
+                    return path, self.cache_manager._check_dependencies(path, result)
             except Exception as error:
                 logger.debug("Batch cache lookup failed for %s: %s", path, error)
             return path, None
@@ -93,16 +89,13 @@ class BatchCacheOperations:
 
     def prefetch_cache_metadata(self, file_paths: list[str]) -> None:
         """Warm filesystem caches for the first 50 paths without retaining stale identities."""
-        generator = self.cache_manager.key_generator
         cache = self.cache_manager.cache
-        if not self.cache_manager.enabled or generator is None or cache is None:
+        if not self.cache_manager.enabled or cache is None:
             return
+        # The symlink check lstats every component. No content hash is retained.
         for path in file_paths[:50]:
-            try:
-                if not cache._path_has_symlink_component(path):
-                    generator.generate_key(path)
-            except OSError:
-                continue
+            with suppress(OSError):
+                cache._path_has_symlink_component(path)
 
     def get_batch_stats(self) -> dict[str, Any]:
         """Get performance statistics for batch operations."""

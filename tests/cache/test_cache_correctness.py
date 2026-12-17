@@ -4886,6 +4886,66 @@ def test_batch_lookup_returns_cached_entries(tmp_path: Path) -> None:
     assert cached_results[str(file_path)] == expected
 
 
+def test_cache_stats_and_cleanup_without_metadata_file(tmp_path: Path) -> None:
+    cache = ScanResultsCache(str(tmp_path / "cache"))
+    cache.metadata_file.unlink()
+    stale = cache.cache_dir / "ab" / "cd" / "stale.json"
+    stale.parent.mkdir(parents=True)
+    stale.write_text(json.dumps({"cache_metadata": {"last_access": 0}}))
+    (stale.parent / "broken.json").write_text("{")
+    fresh = cache.cache_dir / "fresh.json"
+    fresh.write_text(json.dumps({"cache_metadata": {"last_access": time.time()}}))
+    other = cache.cache_dir / "other.tmp"
+    other.write_bytes(b"123")
+
+    assert cache.get_cache_stats()["total_entries"] == 3
+    assert cache.cleanup_old_entries() == 2
+    assert not stale.parent.parent.exists()
+    assert fresh.exists() and other.exists()
+    stats = cache.get_cache_stats()
+    assert stats["total_entries"] == 1
+    assert stats["total_size_mb"] == (fresh.stat().st_size + 3) / (1024 * 1024)
+
+
+def test_batch_lookup_skips_identity_capture_on_small_cold_miss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = str(_make_cacheable_file(tmp_path))
+    manager = CacheManager(str(tmp_path / "cache"))
+    assert manager.cache is not None
+    monkeypatch.setattr(manager.cache, "_capture_lookup_identity", lambda *_: pytest.fail("unnecessary digest"))
+    assert BatchCacheOperations(manager).batch_lookup([path]) == {path: None}
+
+
+def test_batch_metadata_prefetch_does_not_read_contents(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = str(_make_cacheable_file(tmp_path))
+    manager = CacheManager(str(tmp_path / "cache"))
+    assert manager.key_generator is not None
+    manager.key_generator.CONTENT_HASH_THRESHOLD = 1
+    monkeypatch.setattr(manager.key_generator.hasher, "hash_file", lambda *_: pytest.fail("unexpected file read"))
+    BatchCacheOperations(manager).prefetch_cache_metadata([str(tmp_path / "missing"), path])
+
+
+@pytest.mark.parametrize("missing", ["zip", "keras_zip"])
+def test_batch_lookup_rechecks_scanner_dependencies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    from modelaudit.scanners import _registry
+
+    path = str(_make_cacheable_file(tmp_path))
+    manager = CacheManager(str(tmp_path / "cache"))
+    assert manager.cache is not None
+    batch = BatchCacheOperations(manager)
+    cached = {"scanner": "zip", "success": True, "metadata": {"scanner_dependency_ids": ["keras_zip"]}}
+    assert manager.store_result(path, cached, **_identity_kwargs(manager.cache, path))
+    assert batch.batch_lookup([path]) == {path: cached}
+
+    original_load = _registry._load_scanner
+    monkeypatch.setattr(_registry, "_load_scanner", lambda name: None if name == missing else original_load(name))
+    assert manager.get_cached_result(path) is None
+    assert batch.batch_lookup([path]) == {path: None}
+
+
 def test_batch_lookup_rejects_transient_clean_hash_for_malicious_final_bytes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

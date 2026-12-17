@@ -1,1 +1,3 @@
 Cache keys now refresh file metadata on repeat requests, so repeated key generation may cost more. The five-second fingerprint memo is gone and `cached_fingerprints` reports zero. Batch lookup counts a repeated path once. The internal `BatchCacheOperations.key_generator` alias was removed. The first scan after upgrading ignores older scan results, even when switching source revisions with the same package version. This prevents reuse of retired native XGBoost checks.
+
+Batch cache lookups now reject hits when a required scanner cannot load, just like ordinary lookups. Batch metadata prefetch no longer reads file contents. Cache statistics count existing entries even if the statistics file is missing. Low-level debug messages for hits now use the key prefix.
