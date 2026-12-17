@@ -10135,3 +10135,21 @@ def test_jit_explicit_nulls_in_sparse_reports(data: bytes, kind: str, include_bu
     assert ("builtin" in sparse) == include_builtin
     assert ("import" in sparse) == include_builtin
     assert "details" not in sparse
+
+
+def test_many_calls_share_assignment_analysis(monkeypatch: pytest.MonkeyPatch) -> None:
+    source = "import webbrowser as wb\n(" + "print(1)," * 64 + "wb.open('payload'))"
+    original = jit_script_module._deterministic_named_expressions
+    visits = 0
+
+    def counted(expression: ast.AST, **kwargs: Any) -> list[ast.NamedExpr]:
+        nonlocal visits
+        if isinstance(expression, ast.Tuple):
+            visits += 1
+        return original(expression, **kwargs)
+
+    monkeypatch.setattr(jit_script_module, "_deterministic_named_expressions", counted)
+    _, detected = jit_script_module._compact_snippet_typed_print_overwrite_replay(source)
+
+    assert ("webbrowser.open", "S109") in detected
+    assert visits <= 2  # The number of replays must not grow with the number of calls.

@@ -8220,27 +8220,6 @@ def _deterministic_named_expressions(
     )
 
 
-def _prior_deterministic_named_expressions(
-    expression: ast.AST,
-    call: ast.Call,
-    *,
-    eager_generator_consumers: dict[str, str] | None = None,
-) -> list[ast.NamedExpr]:
-    call_position = (getattr(call, "lineno", 0), getattr(call, "col_offset", 0))
-    return [
-        node
-        for node in _deterministic_named_expressions(
-            expression,
-            eager_generator_consumers=eager_generator_consumers,
-        )
-        if (
-            getattr(node, "end_lineno", getattr(node, "lineno", 0)),
-            getattr(node, "end_col_offset", getattr(node, "col_offset", 0)),
-        )
-        <= call_position
-    ]
-
-
 class _ModuleAliases(NamedTuple):
     sys: set[str]
     modules: set[str]
@@ -8306,8 +8285,17 @@ class _ModuleAliases(NamedTuple):
 class _CallBindings:
     """Replay only assignments known to execute before this call, in source order."""
 
-    def __init__(self, expression: ast.AST, call: ast.Call, consumers: dict[str, str] | None = None) -> None:
-        self.prior = _prior_deterministic_named_expressions(expression, call, eager_generator_consumers=consumers)
+    def __init__(self, assignments: list[ast.NamedExpr], call: ast.Call) -> None:
+        call_position = (getattr(call, "lineno", 0), getattr(call, "col_offset", 0))
+        self.prior = [
+            node
+            for node in assignments
+            if (
+                getattr(node, "end_lineno", getattr(node, "lineno", 0)),
+                getattr(node, "end_col_offset", getattr(node, "col_offset", 0)),
+            )
+            <= call_position
+        ]
 
     def names(self, before: Mapping[str, _ContainerValue]) -> dict[str, _ContainerValue]:
         aliases = dict(before)
@@ -11095,9 +11083,10 @@ def _compact_snippet_runpy_print_overwrite_calls(
             expression_mapping_aliases = (
                 mapping_aliases_before if isinstance(statement, ast.Assign) else mapping_aliases
             )
+            assignments = _deterministic_named_expressions(value)
             for node in _deterministically_executed_expression_calls(value):
                 reference = _simple_reference_name(node.func)
-                bindings = _CallBindings(value, node)
+                bindings = _CallBindings(assignments, node)
                 active_runpy_alias_ids = bindings.names(expression_runpy_alias_ids)
                 active_mapping_aliases = bindings.names(expression_mapping_aliases)
                 active_modules, active_reload_aliases = bindings.modules(module_aliases_before, reload_aliases_before)
@@ -11181,7 +11170,7 @@ def _compact_snippet_runpy_print_overwrite_calls(
                         suppressed_calls.add((f"runpy.{node.func.attr}", "S108"))
                     elif node.func.attr in _RUNPY_PRIORITY_MEMBER_NAMES:
                         unsafe_called_members.add(node.func.attr)
-            for named_expression in _deterministic_named_expressions(value):
+            for named_expression in assignments:
                 module_aliases.bind(
                     named_expression.target, named_expression.value, module_aliases_before, dotted_importlib=True
                 )
@@ -11838,11 +11827,15 @@ def _compact_snippet_typed_print_overwrite_replay(
 
     def expression_eager_generator_consumer_aliases(expression: ast.AST) -> dict[str, str]:
         consumers = active_eager_generator_consumer_aliases()
+        if not any(isinstance(node, ast.NamedExpr) for node in ast.walk(expression)):
+            return consumers
         aliases_before = dict.fromkeys(active_print_builtins_aliases | eager_builtins_aliases, True)
         for node in ast.walk(expression):
             if not isinstance(node, ast.Call):
                 continue
-            active_aliases = _CallBindings(expression, node, consumers).names(aliases_before)
+            # Earlier calls can add consumer aliases, changing which expressions execute.
+            assignments = _deterministic_named_expressions(expression, eager_generator_consumers=consumers)
+            active_aliases = _CallBindings(assignments, node).names(aliases_before)
             consumers.update(active_eager_generator_consumer_aliases(active_aliases))
         return consumers
 
@@ -11875,9 +11868,10 @@ def _compact_snippet_typed_print_overwrite_replay(
                 expression: ast.AST = outer_call
                 while expression in parents and not isinstance(parents[expression], ast.stmt):
                     expression = parents[expression]
-                bindings = _CallBindings(
-                    expression, outer_call, expression_eager_generator_consumer_aliases(expression)
+                assignments = _deterministic_named_expressions(
+                    expression, eager_generator_consumers=expression_eager_generator_consumer_aliases(expression)
                 )
+                bindings = _CallBindings(assignments, outer_call)
                 active_builtins_aliases: Collection[str] = bindings.names(
                     dict.fromkeys(active_print_builtins_aliases, True)
                 ).keys()
@@ -12297,11 +12291,12 @@ def _compact_snippet_typed_print_overwrite_replay(
     ) -> None:
         payload = ast.Tuple(elts=[*call.args, *(keyword.value for keyword in call.keywords)])
         eager_generator_consumers = active_eager_generator_consumer_aliases()
+        assignments = _deterministic_named_expressions(payload, eager_generator_consumers=eager_generator_consumers)
         for nested_call in _deterministically_executed_expression_calls(
             payload,
             eager_generator_consumers=eager_generator_consumers,
         ):
-            aliases_before_call = _CallBindings(payload, nested_call, eager_generator_consumers).names(active_aliases)
+            aliases_before_call = _CallBindings(assignments, nested_call).names(active_aliases)
             record_typed_call(nested_call, aliases_before_call)
 
     def record_builtins_helper_assignment(
@@ -13319,12 +13314,13 @@ def _compact_snippet_typed_print_overwrite_replay(
                 mapping_aliases_before if isinstance(statement, (ast.Assign, ast.AnnAssign)) else mapping_aliases
             )
             eager_generator_consumers = expression_eager_generator_consumer_aliases(value)
+            assignments = _deterministic_named_expressions(value, eager_generator_consumers=eager_generator_consumers)
             for node in _deterministically_executed_expression_calls(
                 value,
                 eager_generator_consumers=eager_generator_consumers,
             ):
                 reference = _simple_reference_name(node.func)
-                bindings = _CallBindings(value, node, eager_generator_consumers)
+                bindings = _CallBindings(assignments, node)
                 active_typed_aliases = bindings.names(expression_typed_aliases)
                 active_typed_member_callable_aliases = bindings.names(expression_typed_member_callable_aliases)
                 active_mapping_aliases = bindings.names(expression_mapping_aliases)
@@ -13517,10 +13513,7 @@ def _compact_snippet_typed_print_overwrite_replay(
                         )
                 elif method in {"pop", "__delitem__"} and node.args and not is_conditionally_evaluated_typed_call(node):
                     record_member_delete(mapping_owner, _static_getattr_member_name(node.args[0]))
-            for named_expression in _deterministic_named_expressions(
-                value,
-                eager_generator_consumers=eager_generator_consumers,
-            ):
+            for named_expression in assignments:
                 target_name = named_expression.target.id
                 canonical_module = expression_typed_aliases.get(_simple_reference_name(named_expression.value) or "")
                 if canonical_module is None:
@@ -14173,11 +14166,12 @@ def _compact_snippet_inactive_restore_high_risk_calls(
             _update_compact_runpy_aliases(statement, runpy_aliases)
             _update_compact_runpy_aliases(statement, proven_runpy_aliases, for_suppression=True)
             continue
+        assignments = _deterministic_named_expressions(statement)
         for node in ast.walk(statement):
             if not isinstance(node, ast.Call):
                 continue
             conditionally_evaluated = _is_conditionally_evaluated_expression(node, parents)
-            active_runpy_aliases = _CallBindings(statement, node).names({name: name for name in runpy_aliases})
+            active_runpy_aliases = _CallBindings(assignments, node).names({name: name for name in runpy_aliases})
             if isinstance(node.func, ast.Name) and node.func.id in dangerous_runpy_value_names:
                 member_name = dangerous_runpy_value_names[node.func.id]
                 high_risk_calls.add((f"runpy.{member_name}", "S108"))
