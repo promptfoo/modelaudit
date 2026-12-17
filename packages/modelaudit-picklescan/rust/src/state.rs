@@ -453,6 +453,9 @@ struct ActiveFrame {
     position: usize,
     payload_start: usize,
     frame_len: usize,
+    // The initial byte-limit warning may be superseded by a more precise
+    // STOP/FRAME boundary. The two reports are append-only while a frame is active.
+    warning_indices: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Copy)]
@@ -660,7 +663,7 @@ impl<'a> ScanState<'a> {
                             )
                         })
                     {
-                        self.remove_oversized_frame_warning(&format!("{} (pos 0)", self.source));
+                        self.remove_oversized_frame_warning();
                     }
                     self.handle_parse_error(
                         ParseError::new("protocol 0 persistent ID must be ASCII"),
@@ -5209,14 +5212,6 @@ impl<'a> ScanState<'a> {
         });
     }
 
-    fn rebuild_seen_notice_keys(&mut self) {
-        self.seen_notice_keys = self.notices.iter().map(Notice::dedupe_key).collect();
-    }
-
-    fn rebuild_seen_finding_keys(&mut self) {
-        self.seen_finding_keys = self.findings.iter().map(Finding::dedupe_key).collect();
-    }
-
     fn record_structural_opcode(&mut self, opcode: &ParsedOpcode, position: usize) {
         self.record_frame_boundary_opcode(opcode, position);
         if opcode.name != "PROTO" {
@@ -5284,147 +5279,100 @@ impl<'a> ScanState<'a> {
         }
     }
 
-    fn record_oversized_frame_notice(&mut self, opcode: &ParsedOpcode, position: usize) {
-        let ArgValue::UInt(frame_len) = &opcode.arg else {
-            return;
-        };
-        let remaining_bytes = self.payload.len().saturating_sub(opcode.next);
-        if *frame_len <= remaining_bytes {
-            return;
-        }
-
-        let details = vec![
-            ("position", DetailValue::UInt(position)),
-            ("stream_offset", DetailValue::UInt(self.stream_start_offset)),
-            ("frame_length", DetailValue::UInt(*frame_len)),
-            ("remaining_bytes", DetailValue::UInt(remaining_bytes)),
-        ];
-
-        self.add_finding(Finding {
-            message: "Pickle FRAME length exceeds remaining stream bytes".to_string(),
-            severity: "warning",
-            location: Some(format!("{} (pos {})", self.source, position)),
-            rule_code: Some("STRUCTURAL_TAMPER"),
-            details: {
-                let mut finding_details = vec![(
-                    "tamper_type",
-                    DetailValue::String("oversized_frame".to_string()),
-                )];
-                finding_details.extend(details.clone());
-                finding_details
-            },
-            why: Some(
-                "A FRAME length that extends past the available pickle bytes indicates malformed or tampered serialization and can expose parser-differential behavior.",
-            ),
-        });
-
-        self.add_notice(Notice {
-            message: "Pickle FRAME declares more bytes than remain in the stream".to_string(),
-            severity: "info",
-            location: Some(format!("{} (pos {})", self.source, position)),
-            code: Some("oversized_frame"),
-            details,
-        });
-    }
-
     fn record_frame_boundary_opcode(&mut self, opcode: &ParsedOpcode, position: usize) {
-        if let Some(active_frame) = self.active_frame {
-            let frame_end = active_frame
-                .payload_start
-                .saturating_add(active_frame.frame_len);
-            if opcode.pos >= frame_end {
+        if let Some(frame) = self.active_frame {
+            if opcode.pos >= frame.payload_start.saturating_add(frame.frame_len) {
                 self.active_frame = None;
-            } else if opcode.name == "STOP" || opcode.name == "FRAME" {
-                let boundary_end = if opcode.name == "STOP" {
-                    opcode.next
+            } else if matches!(opcode.name, "STOP" | "FRAME") {
+                let (end, boundary) = if opcode.name == "STOP" {
+                    (opcode.next, "stop")
                 } else {
-                    opcode.pos
+                    (opcode.pos, "next_frame")
                 };
-                let remaining_bytes = boundary_end.saturating_sub(active_frame.payload_start);
-                if active_frame.frame_len > remaining_bytes {
-                    let boundary = if opcode.name == "STOP" {
-                        "stop"
-                    } else {
-                        "next_frame"
-                    };
-                    self.record_frame_boundary_overrun(active_frame, remaining_bytes, boundary);
+                let remaining = end.saturating_sub(frame.payload_start);
+                if frame.frame_len > remaining {
+                    self.remove_oversized_frame_warning();
+                    self.record_frame_overrun(frame, remaining, Some(boundary));
                 }
                 self.active_frame = None;
             }
         }
 
-        if opcode.name != "FRAME" {
-            return;
-        }
-        self.record_oversized_frame_notice(opcode, position);
-        if let ArgValue::UInt(frame_len) = &opcode.arg {
-            self.active_frame = Some(ActiveFrame {
+        if let ("FRAME", ArgValue::UInt(frame_len)) = (opcode.name, &opcode.arg) {
+            let mut frame = ActiveFrame {
                 position,
                 payload_start: opcode.next,
                 frame_len: *frame_len,
-            });
+                warning_indices: None,
+            };
+            let remaining = self.payload.len().saturating_sub(opcode.next);
+            if frame.frame_len > remaining {
+                frame.warning_indices = Some((self.findings.len(), self.notices.len()));
+                self.record_frame_overrun(frame, remaining, None);
+            }
+            self.active_frame = Some(frame);
         }
     }
 
-    fn remove_oversized_frame_warning(&mut self, location: &str) {
-        self.findings.retain(|finding| {
-            !(finding.rule_code == Some("STRUCTURAL_TAMPER")
-                && finding.message == "Pickle FRAME length exceeds remaining stream bytes"
-                && finding.location.as_deref() == Some(location))
-        });
-        self.notices.retain(|notice| {
-            !(notice.code == Some("oversized_frame")
-                && notice.message == "Pickle FRAME declares more bytes than remain in the stream"
-                && notice.location.as_deref() == Some(location))
-        });
-        self.rebuild_seen_finding_keys();
-        self.rebuild_seen_notice_keys();
+    fn remove_oversized_frame_warning(&mut self) {
+        // FRAME positions are unique. Only this frame's two reports and dedupe
+        // keys change, even if the stream contains many earlier malformed frames.
+        if let Some((finding, notice)) = self
+            .active_frame
+            .as_mut()
+            .and_then(|f| f.warning_indices.take())
+        {
+            self.seen_finding_keys
+                .remove(&self.findings.remove(finding).dedupe_key());
+            self.seen_notice_keys
+                .remove(&self.notices.remove(notice).dedupe_key());
+        }
     }
 
-    fn record_frame_boundary_overrun(
+    fn record_frame_overrun(
         &mut self,
-        active_frame: ActiveFrame,
+        frame: ActiveFrame,
         remaining_bytes: usize,
-        boundary: &'static str,
+        boundary: Option<&'static str>,
     ) {
-        let boundary_label = if boundary == "stop" {
-            "STOP opcode"
-        } else {
-            "next FRAME opcode"
-        };
-        let location = format!("{} (pos {})", self.source, active_frame.position);
-        self.remove_oversized_frame_warning(&location);
-        let details = vec![
-            ("position", DetailValue::UInt(active_frame.position)),
+        let location = format!("{} (pos {})", self.source, frame.position);
+        let mut details = vec![
+            ("position", DetailValue::UInt(frame.position)),
             ("stream_offset", DetailValue::UInt(self.stream_start_offset)),
-            ("frame_length", DetailValue::UInt(active_frame.frame_len)),
+            ("frame_length", DetailValue::UInt(frame.frame_len)),
             ("remaining_bytes", DetailValue::UInt(remaining_bytes)),
-            (
-                "overrun_boundary",
-                DetailValue::String(boundary.to_string()),
-            ),
         ];
+        let (message, notice, why) = if let Some(boundary) = boundary {
+            let label = if boundary == "stop" {
+                "STOP opcode"
+            } else {
+                "next FRAME opcode"
+            };
+            details.push(text_field("overrun_boundary", Some(boundary)));
+            (
+                format!("Pickle FRAME length crosses the {label}"),
+                format!("Pickle FRAME declares more bytes than remain before the {label}"),
+                "A FRAME that extends across a logical pickle boundary can make runtimes prefetch bytes from a follow-on stream and indicates malformed or tampered serialization.",
+            )
+        } else {
+            (
+                "Pickle FRAME length exceeds remaining stream bytes".to_string(),
+                "Pickle FRAME declares more bytes than remain in the stream".to_string(),
+                "A FRAME length that extends past the available pickle bytes indicates malformed or tampered serialization and can expose parser-differential behavior.",
+            )
+        };
+        let mut finding_details = vec![text_field("tamper_type", Some("oversized_frame"))];
+        finding_details.extend(details.clone());
         self.add_finding(Finding {
-            message: format!("Pickle FRAME length crosses the {boundary_label}"),
+            message,
             severity: "warning",
             location: Some(location.clone()),
             rule_code: Some("STRUCTURAL_TAMPER"),
-            details: {
-                let mut finding_details = vec![(
-                    "tamper_type",
-                    DetailValue::String("oversized_frame".to_string()),
-                )];
-                finding_details.extend(details.clone());
-                finding_details
-            },
-            why: Some(
-                "A FRAME that extends across a logical pickle boundary can make runtimes prefetch bytes from a follow-on stream and indicates malformed or tampered serialization.",
-            ),
+            details: finding_details,
+            why: Some(why),
         });
         self.add_notice(Notice {
-            message: format!(
-                "Pickle FRAME declares more bytes than remain before the {boundary_label}"
-            ),
+            message: notice,
             severity: "info",
             location: Some(location),
             code: Some("oversized_frame"),
@@ -7743,35 +7691,33 @@ mod tests {
     }
 
     #[test]
-    fn notice_dedupe_state_can_be_rebuilt_after_notice_rewrites() {
+    fn notice_dedupe_state_survives_frame_warning_rewrites() {
         let options = default_test_options();
-        let payload = b".";
+        let payload = b"\x95\xff\xff\0\0\0\0\0\0\x80\x04\x95\xff\xff\0\0\0\0\0\0N.";
         let mut scan = new_test_scan("notice-dedupe.pkl", payload, &options);
-        let old_notice = Notice {
-            message: "old notice".to_string(),
-            severity: "info",
-            location: Some("notice-dedupe.pkl (pos 1)".to_string()),
-            code: Some("rewritten_notice"),
-            details: Vec::new(),
-        };
-        let coalesced_notice = Notice {
-            message: "coalesced notice".to_string(),
-            severity: "info",
-            location: Some("notice-dedupe.pkl".to_string()),
-            code: Some("rewritten_notice"),
-            details: Vec::new(),
-        };
-
-        scan.add_notice(old_notice.clone());
-        scan.notices.clear();
-        scan.notices.push(coalesced_notice.clone());
-        scan.rebuild_seen_notice_keys();
-
-        scan.add_notice(old_notice);
-        scan.add_notice(coalesced_notice);
-
+        for position in [0, 9, 11, 20, 21] {
+            let opcode = parse_opcode(payload, position, payload.len()).unwrap();
+            scan.record_structural_opcode(&opcode, position);
+        }
         assert_eq!(scan.notices.len(), 2);
         assert_eq!(scan.seen_notice_keys.len(), 2);
+        assert_eq!(scan.findings.len(), 3);
+        assert_eq!(scan.seen_finding_keys.len(), 3);
+        assert_eq!(
+            detail_string(&scan.findings[0].details, "tamper_type").as_deref(),
+            Some("misplaced_proto")
+        );
+        for (index, boundary) in ["next_frame", "stop"].iter().enumerate() {
+            let notice = scan.notices[index].clone();
+            assert_eq!(
+                detail_string(&notice.details, "overrun_boundary").as_deref(),
+                Some(*boundary)
+            );
+            scan.add_notice(notice);
+            scan.add_finding(scan.findings[index + 1].clone());
+        }
+        assert_eq!(scan.notices.len(), 2);
+        assert_eq!(scan.findings.len(), 3);
     }
 
     #[test]
