@@ -831,6 +831,25 @@ def test_analyze_cloud_target_directory_fails_on_partial_metadata_error(
 
 
 @patch("fsspec.filesystem")
+def test_glob_path_display_is_redacted_before_retaining_metadata_errors(mock_fs: MagicMock) -> None:
+    class Label(str):
+        def __str__(self) -> str:
+            return "s3://bucket/[redacted]"
+
+    class ListingPath:
+        def __str__(self) -> str:
+            return Label("s3://bucket/private/" + "x" * 600)
+
+    fs = make_fs_mock(mock_fs)
+    fs.info.side_effect = [{"type": "directory"}, PermissionError("denied")]
+    fs.glob.return_value = [ListingPath()]
+    result = asyncio.run(analyze_cloud_target("s3://bucket/"))
+    assert result["analysis_incomplete"]
+    assert result["metadata_errors"][0]["path"] == "s3://bucket/[redacted]"
+    assert "private" not in json.dumps(result)
+
+
+@patch("fsspec.filesystem")
 def test_analyze_cloud_target_directory_fails_on_incomplete_listed_object_metadata(
     mock_fs: MagicMock,
 ) -> None:

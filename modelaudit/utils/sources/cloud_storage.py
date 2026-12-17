@@ -149,7 +149,7 @@ def _bound_cloud_metadata_error_display(value: object) -> str:
     return f"{message[: _MAX_CLOUD_METADATA_ERROR_DISPLAY_CHARS - 3]}..."
 
 
-def _cloud_metadata_error_sample(path: object, error: object) -> dict[str, str]:
+def _cloud_metadata_error_sample(path: str, error: object) -> dict[str, str]:
     """Return a bounded metadata failure sample."""
     return {
         "path": _bound_cloud_metadata_error_display(path),
@@ -784,7 +784,7 @@ def _analyze_cloud_target(
             except Exception as exc:
                 metadata_error_count += 1
                 if len(metadata_errors) < _MAX_CLOUD_METADATA_ERROR_SAMPLES:
-                    metadata_errors.append(_cloud_metadata_error_sample(item, exc))
+                    metadata_errors.append(_cloud_metadata_error_sample(str(item), exc))
             if max_size is not None and total_size > max_size:
                 raise ValueError(
                     f"Cloud directory size ({format_size(total_size)}) exceeds maximum allowed size "

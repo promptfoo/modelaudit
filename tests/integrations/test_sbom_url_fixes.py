@@ -1131,6 +1131,19 @@ def test_legacy_sbom_exports_indexed_license_and_ml_context_values() -> None:
     assert _component_property_values(components, "ml:confidence_score") == {path: "0"}
 
 
+def test_legacy_sbom_reads_license_info_before_rendering_license() -> None:
+    class LazyMetadata(dict[str, Any]):
+        def get(self, key: str, default: Any = None) -> Any:
+            if key == "license_info":
+                self["license"].data = "MIT"
+            return super().get(key, default)
+
+    path = "s3://example/model.pkl"
+    metadata = LazyMetadata(license=UserString(""), license_info=[{"spdx_id": "Apache-2.0"}])
+    component = json.loads(generate_sbom([path], {"file_metadata": {path: metadata}}))["components"][0]
+    assert component["licenses"] == [{"expression": "MIT OR Apache-2.0"}]
+
+
 def test_legacy_sbom_scores_mapping_issues() -> None:
     a, b = "s3://example/a.pkl", "s3://example/b.pkl"
     issues = [

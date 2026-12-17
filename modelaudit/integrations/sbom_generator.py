@@ -519,8 +519,9 @@ def _calculate_risk_score(path: str, issues: Iterable[Issue | dict[str, Any]], *
 def _license_expression(metadata: FileMetadataModel | dict[str, Any]) -> LicenseExpression | None:
     """Combine first-seen identifiers, starting with the legacy license field."""
     legacy = _field(metadata, "license")
-    identifiers = [str(legacy)] if legacy else []
+    # Fetch both fields before rendering either one. Lazy providers can finalize them together.
     detected = _field(metadata, "license_info")
+    identifiers = [str(legacy)] if legacy else []
     typed = isinstance(metadata, FileMetadataModel)
     for item in () if detected is None else detected:
         if not typed and not isinstance(item, dict):
