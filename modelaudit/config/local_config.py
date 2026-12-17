@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tomllib
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 
 
@@ -35,7 +36,7 @@ def find_local_config_for_paths(paths: list[str]) -> LocalConfigCandidate | None
 
 def _find_local_config(start_dir: Path) -> LocalConfigCandidate | None:
     """Walk parent directories and return the nearest supported config file."""
-    for current in (start_dir, *start_dir.parents):
+    for current in chain((start_dir,), start_dir.parents):
         modelaudit_toml = current / ".modelaudit.toml"
         if modelaudit_toml.is_file():
             return LocalConfigCandidate(config_dir=current, config_path=modelaudit_toml, source="modelaudit_toml")

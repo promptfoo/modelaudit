@@ -504,3 +504,16 @@ class TestRulePatterns:
             assert match is not None, f"No match for '{message}'"
             code, _ = match
             assert code == expected_code, f"Expected {expected_code} for '{message}', got {code}"
+
+
+def test_local_config_stops_at_same_directory(tmp_path: Path) -> None:
+    """Do not allocate every ancestor when the current directory already has a policy."""
+    from unittest.mock import patch
+
+    path = tmp_path / ".modelaudit.toml"
+    path.write_text('suppress = ["S710"]\n')
+    with patch.object(Path, "parents") as parents:
+        candidate = find_local_config_for_paths([str(tmp_path)])
+
+    assert candidate is not None and candidate.config_path == path.resolve()
+    parents.__iter__.assert_not_called()
