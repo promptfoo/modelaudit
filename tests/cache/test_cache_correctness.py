@@ -5726,11 +5726,12 @@ def test_cache_rejects_incomplete_findings_with_copied_details(tmp_path: Path) -
     _assert_dict_result_cacheability(tmp_path, {"success": True, "metadata": {"findings": findings}}, cacheable=False)
 
 
-def test_cache_declines_repeated_snapshots_of_a_cycle() -> None:
-    from modelaudit.cache.cache_policy import should_cache_scan_result
+@pytest.mark.parametrize("shape", ["cycle", "shared", "collection"])
+def test_cache_bounds_copy_on_read_metadata(shape: str) -> None:
+    from modelaudit.cache.cache_policy import _MAX_DYNAMIC_METADATA, should_cache_scan_result
 
-    # Bound the fixture itself in case a future traversal loses its depth guard.
-    budget = iter(range(sys.getrecursionlimit() + 1))
+    # Raise if the traversal stops enforcing its limit.
+    budget = iter(range(2 * _MAX_DYNAMIC_METADATA + 2))
 
     class Snapshot(dict[str, Any]):
         def get(self, key: str, default: Any = None, /) -> Any:
@@ -5740,6 +5741,27 @@ def test_cache_declines_repeated_snapshots_of_a_cycle() -> None:
                 return Snapshot(value)
             return value
 
-    cycle = Snapshot()
-    cycle["details"] = cycle
-    assert not should_cache_scan_result({"success": True, "metadata": cycle})
+    class Findings(list[dict[str, Any]]):
+        def __iter__(self) -> Iterator[dict[str, Any]]:
+            for item in super().__iter__():
+                next(budget)
+                yield item.copy()
+
+    node: dict[str, Any] = Snapshot()
+    if shape == "cycle":
+        node["details"] = node
+    elif shape == "shared":
+        for _ in range(14):
+            node = Snapshot(details=node, findings=node)
+    else:
+        node = {}
+        node["findings"] = Findings([node])
+
+    assert not should_cache_scan_result({"success": True, "metadata": node})
+
+
+def test_plain_findings_do_not_spend_the_dynamic_metadata_budget() -> None:
+    from modelaudit.cache.cache_policy import _MAX_DYNAMIC_METADATA, should_cache_scan_result
+
+    records: list[dict[str, Any]] = [{} for _ in range(_MAX_DYNAMIC_METADATA + 1)]
+    assert should_cache_scan_result({"success": True, "metadata": {"findings": records}})

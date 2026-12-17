@@ -1,6 +1,5 @@
 """Helpers for deciding which scan results are safe to persist in cache."""
 
-import sys
 from typing import Any
 
 from modelaudit.models import _metadata_has_incomplete_coverage, _record_is_clean_runtime_version_skip
@@ -9,6 +8,10 @@ from modelaudit.scanner_results import (
     SCANNER_DEPENDENCY_IDS_METADATA_KEY,
     SUPPRESSED_FAILED_CHECKS_METADATA_KEY,
 )
+
+# Cache eligibility is optional. A plugin can supply fresh copies on every read.
+_MAX_DYNAMIC_METADATA = 4096
+_FINDING_COLLECTIONS = (list, tuple, set, frozenset)
 
 _OPERATIONAL_ERROR_INDICATORS = (
     "error during scan",
@@ -87,17 +90,18 @@ def should_cache_scan_result(scan_result: dict[str, Any]) -> bool:
 
 def _metadata_disqualifies_cache(metadata: Any) -> bool:
     """Check all result details, even when a finding also has children."""
-    pending = [(metadata, 0)]
-    depth_limit = sys.getrecursionlimit()
+    pending = [metadata]
+    remaining = _MAX_DYNAMIC_METADATA
     # Keep temporary details alive so later copies cannot reuse their IDs.
     seen: dict[int, dict[str, Any]] = {}
     while pending:
-        item, depth = pending.pop()
+        item = pending.pop()
         if not isinstance(item, dict) or id(item) in seen:
             continue
-        # A custom getter can return fresh copies of a cycle. Bail out before JSON serialization.
-        if depth >= depth_limit:
-            return True
+        if type(item) is not dict:
+            remaining -= 1
+            if remaining < 0:
+                return True
         seen[id(item)] = item
         if (
             _metadata_has_incomplete_coverage(item)
@@ -108,12 +112,18 @@ def _metadata_disqualifies_cache(metadata: Any) -> bool:
             or item.get("relaxed_crc") is True
         ):
             return True
-        pending.append((item.get("details"), depth + 1))
+        pending.append(item.get("details"))
         findings = item.get("findings")
-        if isinstance(findings, (list, tuple, set, frozenset)):
-            pending.extend((finding, depth + 1) for finding in findings)
+        if not isinstance(findings, _FINDING_COLLECTIONS):
+            pending.append(findings)
+        elif type(findings) in _FINDING_COLLECTIONS:
+            pending.extend(findings)
         else:
-            pending.append((findings, depth + 1))
+            for finding in findings:
+                remaining -= 1
+                if remaining < 0:
+                    return True
+                pending.append(finding)
     return False
 
 
