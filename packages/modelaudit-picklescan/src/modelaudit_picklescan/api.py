@@ -169,6 +169,19 @@ _RAW_NESTED_SECURITY_PICKLE_START_BYTES = (
 )
 _BINARY_EXTENSION_SECURITY_OPCODE_BYTES = b"\x82\x83\x84"
 _BINARY_EXTENSION_OPCODE_OPERAND_LENGTHS = {0x82: 1, 0x83: 2, 0x84: 4}
+# Byte widths after the opcode: a payload length field or a fixed operand.
+_BINARY_LENGTH_WIDTHS = {
+    **dict.fromkeys(b"CU\x8a\x8c", 1),
+    **dict.fromkeys(b"BTX\x8b", 4),
+    **dict.fromkeys(b"\x8d\x8e\x96", 8),
+}
+_FIXED_OPERAND_WIDTHS = {
+    **_BINARY_EXTENSION_OPCODE_OPERAND_LENGTHS,
+    **dict.fromkeys(b"Khq", 1),
+    ord("M"): 2,
+    **dict.fromkeys(b"Jjr", 4),
+    ord("G"): 8,
+}
 _BINARY_SECURITY_OPCODE_REQUIRING_EXISTING_STACK_BYTES = b"\x81\x92\x93"
 _MAX_RAW_NESTED_PICKLE_CANDIDATES = 64
 _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES = 8 * 1024
@@ -1633,34 +1646,14 @@ def _candidate_starts_with_binary_security_opcode_requiring_existing_stack(candi
 
 
 def _looks_like_truncated_binary_pickle_operand_prefix(candidate: bytes) -> bool:
-    if candidate.startswith((b"B", b"T", b"X", b"\x8b")):
-        if len(candidate) < 5:
-            return True
-        declared_size = int.from_bytes(candidate[1:5], "little")
-        return len(candidate) - 5 < declared_size
-    if candidate.startswith((b"C", b"U", b"\x8a", b"\x8c")):
-        if len(candidate) < 2:
-            return True
-        declared_size = candidate[1]
-        return len(candidate) - 2 < declared_size
-    if candidate.startswith((b"\x8d", b"\x8e", b"\x96")):
-        if len(candidate) < 9:
-            return True
-        declared_size = int.from_bytes(candidate[1:9], "little")
-        return len(candidate) - 9 < declared_size
-    return False
+    if not candidate or candidate[0] not in _BINARY_LENGTH_WIDTHS:
+        return False
+    header = 1 + _BINARY_LENGTH_WIDTHS[candidate[0]]
+    return len(candidate) < header or len(candidate) - header < int.from_bytes(candidate[1:header], "little")
 
 
 def _looks_like_truncated_fixed_width_pickle_operand_prefix(candidate: bytes) -> bool:
-    if candidate.startswith((b"K", b"h", b"q")):
-        return len(candidate) < 2
-    if candidate.startswith(b"M"):
-        return len(candidate) < 3
-    if candidate.startswith((b"J", b"j", b"r")):
-        return len(candidate) < 5
-    if candidate.startswith(b"G"):
-        return len(candidate) < 9
-    return _looks_like_truncated_security_opcode_prefix(candidate)
+    return bool(candidate) and len(candidate) <= _FIXED_OPERAND_WIDTHS.get(candidate[0], 0)
 
 
 def _looks_like_truncated_security_opcode_prefix(candidate: bytes) -> bool:
@@ -2617,24 +2610,10 @@ def _raw_nested_binary_candidate_should_scan(
 def _headerless_binary_byte_literal_has_possible_size(candidate: bytes, *, entry_size: int) -> bool:
     if not candidate or candidate[0] not in _PICKLE_BINARY_BYTE_LITERAL_START_BYTES:
         return True
-    opcode = candidate[0]
-    if opcode == ord("C"):
-        header_bytes = 2
-    elif opcode == ord("B"):
-        header_bytes = 5
-    else:
-        header_bytes = 9
-    if entry_size < header_bytes + 1:
+    header = 1 + _BINARY_LENGTH_WIDTHS[candidate[0]]
+    if entry_size < header + 1:
         return False
-    if len(candidate) < header_bytes:
-        return True
-    if opcode == ord("C"):
-        literal_size = candidate[1]
-    elif opcode == ord("B"):
-        literal_size = int.from_bytes(candidate[1:5], "little")
-    else:
-        literal_size = int.from_bytes(candidate[1:9], "little")
-    return header_bytes + literal_size <= entry_size
+    return len(candidate) < header or header + int.from_bytes(candidate[1:header], "little") <= entry_size
 
 
 def _headerless_binary_pickle_prefix_needs_more_bytes(candidate: bytes, *, candidate_is_prefix: bool) -> bool:
