@@ -17,7 +17,7 @@ from collections import Counter
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
-from typing import Any, TypeGuard, cast
+from typing import Any, TypedDict, TypeGuard, cast
 
 import click
 from pydantic import TypeAdapter
@@ -139,18 +139,19 @@ def _is_positive_int(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
+def _size_in_kb_or_larger(size_bytes: int) -> str:
+    if size_bytes >= 1024**3:
+        return f"{size_bytes / 1024**3:.2f} GB"
+    if size_bytes >= 1024**2:
+        return f"{size_bytes / 1024**2:.2f} MB"
+    return f"{size_bytes / 1024:.2f} KB"
+
+
 def _preview_size_text(size_bytes: object, unknown_size_count: object = None) -> str:
     """Show a lower bound when only some selected file sizes are known."""
     if not _is_positive_int(size_bytes):
         return "Unknown size"
-    if size_bytes >= 1024 * 1024 * 1024:
-        text = f"{size_bytes / (1024 * 1024 * 1024):.2f} GB"
-    elif size_bytes >= 1024 * 1024:
-        text = f"{size_bytes / (1024 * 1024):.2f} MB"
-    elif size_bytes >= 1024:
-        text = f"{size_bytes / 1024:.2f} KB"
-    else:
-        text = f"{size_bytes} bytes"
+    text = _size_in_kb_or_larger(size_bytes) if size_bytes >= 1024 else f"{size_bytes} bytes"
     return f"At least {text}" if _is_positive_int(unknown_size_count) else text
 
 
@@ -185,14 +186,14 @@ def _format_huggingface_dry_run_preview_text(preview: dict[str, Any]) -> str:
         f"📊 Preview for {style_text(target, fg='cyan')}:",
         f"   Source: Hugging Face {source_kind}",
     ]
-    if model_id := preview.get("model_id"):
-        lines.append(f"   Model: {_escape_terminal_text(model_id)}")
-    if filename := preview.get("filename"):
-        lines.append(f"   File: {_escape_terminal_text(filename)}")
-    if revision := preview.get("revision"):
-        lines.append(f"   Revision: {_escape_terminal_text(revision)}")
-    if resolved_revision := preview.get("resolved_revision"):
-        lines.append(f"   Resolved revision: {_escape_terminal_text(resolved_revision)}")
+    for key, label in (
+        ("model_id", "Model"),
+        ("filename", "File"),
+        ("revision", "Revision"),
+        ("resolved_revision", "Resolved revision"),
+    ):
+        if value := preview.get(key):
+            lines.append(f"   {label}: {_escape_terminal_text(value)}")
     if "file_count" in preview:
         lines.append(f"   Files: {_escape_terminal_text(preview['file_count'])}")
     if "total_size_bytes" in preview or "size_bytes" in preview:
@@ -1402,8 +1403,7 @@ class _SourceDispatchResult:
     actual_path: str
     local_scan_required: bool = True
     temp_path: str | None = None
-    source_model_id: str | None = None
-    source_model_source: str | None = None
+    trusted_source_provenance: object | None = None
     repository_file_inventory: tuple[str, ...] = ()
     repository_current_file: str | None = None
 
@@ -1656,13 +1656,6 @@ def _classify_huggingface_acquisition_error(error_msg: str) -> tuple[str, bool, 
     return _HF_ACQUISITION_ERROR_REASON, False, "acquisition_error"
 
 
-def _huggingface_acquisition_source_key(path: str, requested_revision: str | None) -> str:
-    display_path = path
-    if requested_revision and not is_huggingface_file_url(path):
-        return f"{display_path}@{requested_revision}"
-    return display_path
-
-
 def _record_huggingface_acquisition_error(
     audit_result: ModelAuditResultModel,
     *,
@@ -1673,7 +1666,8 @@ def _record_huggingface_acquisition_error(
 ) -> None:
     """Record a Hugging Face source failure while preserving completed scan evidence."""
     requested_revision = _huggingface_requested_revision(path)
-    source_key = _huggingface_acquisition_source_key(path, requested_revision)
+    revision_suffix = f"@{requested_revision}" if requested_revision and not is_huggingface_file_url(path) else ""
+    source_key = path + revision_suffix
     classification_message = (
         _escape_terminal_text(_huggingface_classification_error(classification_error))
         if classification_error is not None
@@ -1719,9 +1713,7 @@ def _record_huggingface_acquisition_error(
             type="huggingface_acquisition_error",
         )
     )
-    identity_source = _huggingface_classification_url(path)
-    if requested_revision and not is_huggingface_file_url(path):
-        identity_source = f"{identity_source}@{requested_revision}"
+    identity_source = _huggingface_classification_url(path) + revision_suffix
     preserve_finding_identity(
         audit_result.issues[-1],
         "huggingface_acquisition",
@@ -2649,11 +2641,8 @@ def _scan_local_or_downloaded_path(
         if is_dvc_pointer:
             config_overrides[DVC_EXTERNAL_COVERED_PATHS_CONFIG_KEY] = tuple(path_state.dvc_covered_paths)
             config_overrides[DVC_EXTERNAL_COVERED_DIRECTORIES_CONFIG_KEY] = tuple(path_state.dvc_covered_directories)
-        if source_result.source_model_id and source_result.source_model_source == "huggingface":
-            config_overrides["_trusted_source_provenance"] = make_trusted_source_provenance(
-                source_result.source_model_id,
-                source_result.source_model_source,
-            )
+        if source_result.trusted_source_provenance is not None:
+            config_overrides["_trusted_source_provenance"] = source_result.trusted_source_provenance
         if source_result.repository_file_inventory:
             config_overrides[REPOSITORY_FILE_INVENTORY_CONFIG_KEY] = source_result.repository_file_inventory
         if source_result.repository_current_file:
@@ -2708,6 +2697,53 @@ def _scan_local_or_downloaded_path(
         path_state.scanned_paths.append(actual_path)
 
 
+class _HuggingFaceDownloadOptions(TypedDict):
+    cache_dir: Path
+    max_size: int | None
+    timeout_seconds: int
+    repository_file_inventory: list[str]
+
+
+def _show_huggingface_preview(
+    path: str, display_path: str, runtime: _ScanRuntimeConfig, filters: dict[str, Any]
+) -> None:
+    """Display best-effort inventory information before a repository download."""
+    click.echo(f"\n📥 Preparing to download from {style_text(display_path, fg='cyan')}")
+
+    try:
+        preview_options: dict[str, Any] = {"timeout_seconds": runtime.timeout}
+        if runtime.scan_and_delete:
+            preview_options.update(filters)
+            preview_options["streaming_selection"] = True
+            preview_options.setdefault("include_all_files", False)
+        model_info = get_model_info(path, **preview_options)
+        size_bytes = int(model_info.get("total_size") or 0)
+        inaccessible_gated_file_count = int(model_info.get("inaccessible_gated_file_count") or 0)
+        unknown_size_count = int(model_info.get("unknown_size_count") or 0)
+        size_str = "Unknown size" if size_bytes == 0 and unknown_size_count else _size_in_kb_or_larger(size_bytes)
+        if size_bytes > 0 and unknown_size_count:
+            size_str = f"At least {size_str}"
+
+        model_id = _escape_terminal_text(str(model_info["model_id"]))
+        file_count = _escape_terminal_text(str(model_info["file_count"]))
+        click.echo(f"   Model: {model_id}")
+        click.echo(f"   Size: {size_str} ({file_count} files)")
+        if inaccessible_gated_file_count:
+            gated_file_count = _escape_terminal_text(str(inaccessible_gated_file_count))
+            click.echo(f"   Access: {gated_file_count} selected file(s) are gated/inaccessible")
+        if unknown_size_count:
+            click.echo(f"   Access: {_escape_terminal_text(str(unknown_size_count))} selected file size(s) unavailable")
+
+        if runtime.scan_and_delete:
+            click.echo(style_text("   Mode: Streaming (temporary files cleaned after each artifact)", fg="cyan"))
+    except Exception as exc:
+        logger.debug(
+            "Unable to display HuggingFace model metadata for %s: %s",
+            display_path,
+            _display_error(exc, path),
+        )
+
+
 def _resolve_scan_source_for_path(
     path: str,
     audit_result: ModelAuditResultModel,
@@ -2739,171 +2775,59 @@ def _resolve_scan_source_for_path(
         return None
 
     is_hf_file = is_huggingface_file_url(path)
-    if dry_run and (is_hf_file or is_huggingface_url(path)):
-        display_path = _display_path(path)
-        source_kind = "file" if is_hf_file else "model"
-        try:
-            preview = (
-                _build_huggingface_file_dry_run_preview(path, runtime)
-                if is_hf_file
-                else _build_huggingface_model_dry_run_preview(path, runtime)
-            )
-            path_state.record_dry_run_preview(preview)
-            return _SourceDispatchResult(actual_path=path, local_scan_required=False)
-        except Exception as exc:
-            raw_error = str(exc)
-            error_msg = _display_error(raw_error, path)
-            logger.error(f"Failed to preview Hugging Face {source_kind} {display_path}: {error_msg}")
-            click.echo(f"Error previewing {source_kind} from {display_path}: {error_msg}", err=True)
-            _record_huggingface_acquisition_error(
-                audit_result,
-                path=path,
-                error_msg=error_msg,
-                classification_error=getattr(exc, "_modelaudit_classification_text", raw_error),
-            )
-            return None
-
-    if is_hf_file:
+    if is_hf_file or is_huggingface_url(path):
         display_path = _display_path(path)
         temp_dir = None
-        if runtime.show_styled_output:
-            click.echo(f"Downloading file from {display_path}...")
-
+        scanned_artifact_count = 0
+        streaming = runtime.scan_and_delete and not is_hf_file
         try:
-            if runtime.cache_enabled and runtime.cache_dir:
-                hf_cache_dir = Path(runtime.cache_dir) / "huggingface"
-            elif runtime.cache_enabled:
-                hf_cache_dir = Path.home() / ".modelaudit" / "cache" / "huggingface"
+            if dry_run:
+                preview = (
+                    _build_huggingface_file_dry_run_preview(path, runtime)
+                    if is_hf_file
+                    else _build_huggingface_model_dry_run_preview(path, runtime)
+                )
+                path_state.record_dry_run_preview(preview)
+                return _SourceDispatchResult(actual_path=path, local_scan_required=False)
+
+            hf_stream_kwargs: dict[str, Any] = {}
+            if streaming:
+                hf_stream_kwargs = _download_filters(runtime)
+                if runtime.scannable_scanner_ids is not None:
+                    hf_stream_kwargs["scannable_scanner_ids"] = runtime.scannable_scanner_ids
+                if runtime.hf_stream_include_all_files:
+                    hf_stream_kwargs["include_all_files"] = True
+            if runtime.show_styled_output:
+                if is_hf_file:
+                    click.echo(f"Downloading file from {display_path}...")
+                else:
+                    _show_huggingface_preview(path, display_path, runtime, hf_stream_kwargs)
+
+            if runtime.cache_enabled:
+                hf_cache_dir = Path(runtime.cache_dir) if runtime.cache_dir else Path.home() / ".modelaudit" / "cache"
+                if is_hf_file:
+                    hf_cache_dir /= "huggingface"
             else:
                 import tempfile
 
                 hf_cache_dir = Path(tempfile.mkdtemp(prefix="modelaudit_hf_"))
+                if not is_hf_file:
+                    hf_cache_dir = hf_cache_dir.resolve(strict=True)
                 temp_dir = str(hf_cache_dir)
 
-            _repo_id, _revision, repository_current_file = parse_huggingface_file_url(path)
-            direct_repository_file_inventory: list[str] = []
-            download_path = download_file_from_hf(
-                path,
-                cache_dir=hf_cache_dir,
-                max_size=runtime.max_download_bytes,
-                repository_file_inventory=direct_repository_file_inventory,
-                timeout_seconds=runtime.timeout,
-            )
             source_model_id, source_model_source = extract_model_id_from_path(path)
-
-            if not runtime.cache_enabled and temp_dir is None:
-                temp_dir = str(hf_cache_dir)
-
-            if runtime.show_styled_output:
-                click.echo(style_text("✅ Download complete", fg="green", bold=True))
-
-            return _SourceDispatchResult(
-                actual_path=str(download_path),
-                temp_path=temp_dir,
-                source_model_id=source_model_id,
-                source_model_source=source_model_source,
-                repository_file_inventory=tuple(direct_repository_file_inventory),
-                repository_current_file=repository_current_file,
-            )
-        except Exception as exc:
-            if runtime.show_styled_output:
-                click.echo(style_text("❌ Download failed", fg="red", bold=True))
-
-            raw_error = str(exc)
-            error_msg = _display_error(raw_error, path)
-            logger.error(f"Failed to download file from {display_path}: {error_msg}")
-            click.echo(f"Error downloading file from {display_path}: {error_msg}", err=True)
-            _record_huggingface_acquisition_error(
-                audit_result,
-                path=path,
-                error_msg=error_msg,
-                classification_error=getattr(exc, "_modelaudit_classification_text", raw_error),
-            )
-            path_state.defer_temp_cleanup(
-                temp_dir,
-                cache_enabled=runtime.cache_enabled,
-                verbose=verbose,
-            )
-            return None
-
-    if is_huggingface_url(path):
-        display_path = _display_path(path)
-        hf_preview_kwargs: dict[str, Any] = {"timeout_seconds": runtime.timeout}
-        if runtime.scan_and_delete:
-            hf_stream_kwargs = _download_filters(runtime)
-            if runtime.scannable_scanner_ids is not None:
-                hf_stream_kwargs["scannable_scanner_ids"] = runtime.scannable_scanner_ids
-            if runtime.hf_stream_include_all_files:
-                hf_stream_kwargs["include_all_files"] = True
-            hf_preview_kwargs.update(hf_stream_kwargs)
-            hf_preview_kwargs["streaming_selection"] = True
-            hf_preview_kwargs.setdefault("include_all_files", False)
-
-        if runtime.show_styled_output:
-            click.echo(f"\n📥 Preparing to download from {style_text(display_path, fg='cyan')}")
-
-            try:
-                model_info = get_model_info(path, **hf_preview_kwargs)
-                size_bytes = int(model_info.get("total_size") or 0)
-                inaccessible_gated_file_count = int(model_info.get("inaccessible_gated_file_count") or 0)
-                unknown_size_count = int(model_info.get("unknown_size_count") or 0)
-                if size_bytes == 0 and unknown_size_count:
-                    size_str = "Unknown size"
-                elif size_bytes >= 1024 * 1024 * 1024:
-                    size_str = f"{size_bytes / (1024 * 1024 * 1024):.2f} GB"
-                elif size_bytes >= 1024 * 1024:
-                    size_str = f"{size_bytes / (1024 * 1024):.2f} MB"
-                else:
-                    size_str = f"{size_bytes / 1024:.2f} KB"
-                if size_bytes > 0 and unknown_size_count:
-                    size_str = f"At least {size_str}"
-
-                model_id = _escape_terminal_text(str(model_info["model_id"]))
-                file_count = _escape_terminal_text(str(model_info["file_count"]))
-                click.echo(f"   Model: {model_id}")
-                click.echo(f"   Size: {size_str} ({file_count} files)")
-                if inaccessible_gated_file_count:
-                    gated_file_count = _escape_terminal_text(str(inaccessible_gated_file_count))
-                    click.echo(f"   Access: {gated_file_count} selected file(s) are gated/inaccessible")
-                if unknown_size_count:
-                    click.echo(
-                        f"   Access: {_escape_terminal_text(str(unknown_size_count))} selected file size(s) unavailable"
-                    )
-
-                if runtime.scan_and_delete:
-                    click.echo(
-                        style_text("   Mode: Streaming (temporary files cleaned after each artifact)", fg="cyan")
-                    )
-            except Exception as exc:
-                logger.debug(
-                    "Unable to display HuggingFace model metadata for %s: %s",
-                    display_path,
-                    _display_error(exc, path),
-                )
-
-        temp_dir = None
-        streaming_result: ModelAuditResultModel | None = None
-        streaming_result_aggregated = False
-        try:
-            source_model_id, source_model_source = extract_model_id_from_path(path)
-            if runtime.cache_enabled and runtime.cache_dir:
-                hf_cache_dir = Path(runtime.cache_dir)
-            elif runtime.cache_enabled:
-                hf_cache_dir = Path.home() / ".modelaudit" / "cache"
-            else:
-                import tempfile
-
-                hf_cache_dir = Path(tempfile.mkdtemp(prefix="modelaudit_hf_")).resolve(strict=True)
-                temp_dir = str(hf_cache_dir)
-
             trusted_source_provenance = None
             if source_model_id and source_model_source == "huggingface":
-                trusted_source_provenance = make_trusted_source_provenance(
-                    source_model_id,
-                    source_model_source,
-                )
+                trusted_source_provenance = make_trusted_source_provenance(source_model_id, source_model_source)
 
-            if runtime.scan_and_delete:
+            inventory: list[str] = []
+            download_options: _HuggingFaceDownloadOptions = {
+                "cache_dir": hf_cache_dir,
+                "max_size": runtime.max_download_bytes,
+                "timeout_seconds": runtime.timeout,
+                "repository_file_inventory": inventory,
+            }
+            if streaming:
                 from .core import scan_model_streaming
                 from .utils.sources.huggingface import (
                     _temporary_hf_streaming_staging_root,
@@ -2913,7 +2837,6 @@ def _resolve_scan_source_for_path(
                 if runtime.show_styled_output:
                     click.echo(style_text("🔄 Starting streaming scan...", fg="cyan"))
 
-                stream_repository_file_inventory: list[str] = []
                 stream_namespace, stream_repo_name, _stream_requested_revision = parse_huggingface_url_with_revision(
                     path
                 )
@@ -2927,11 +2850,8 @@ def _resolve_scan_source_for_path(
                         _track_huggingface_stream_acquisition(
                             download_model_streaming(
                                 path,
-                                cache_dir=hf_cache_dir,
                                 show_progress=runtime.show_progress,
-                                max_size=runtime.max_download_bytes,
-                                timeout_seconds=runtime.timeout,
-                                repository_file_inventory=stream_repository_file_inventory,
+                                **download_options,
                                 scanner_config=runtime.config,
                                 _staging_root=stream_staging_root,
                                 _include_scan_results=True,
@@ -2942,7 +2862,7 @@ def _resolve_scan_source_for_path(
                         streaming_kwargs: dict[str, Any] = {}
                         if trusted_source_provenance is not None:
                             streaming_kwargs["_trusted_source_provenance"] = trusted_source_provenance
-                        streaming_kwargs[REPOSITORY_FILE_INVENTORY_CONFIG_KEY] = stream_repository_file_inventory
+                        streaming_kwargs[REPOSITORY_FILE_INVENTORY_CONFIG_KEY] = inventory
                         streaming_kwargs[REPOSITORY_SCAN_ROOT_CONFIG_KEY] = str(stream_repository_scan_root)
 
                         try:
@@ -2967,7 +2887,7 @@ def _resolve_scan_source_for_path(
                         except Exception as exc:
                             raise _HuggingFaceStreamInterruptedError(str(exc)) from exc
                         audit_result.aggregate_scan_result(streaming_result.model_dump())
-                        streaming_result_aggregated = True
+                        scanned_artifact_count = streaming_result.files_scanned
                         path_state.track_asset_paths_for_sbom(streaming_result, path)
 
                 if runtime.show_styled_output:
@@ -2982,49 +2902,43 @@ def _resolve_scan_source_for_path(
                     temp_path=temp_dir,
                 )
 
-            show_progress = runtime.show_styled_output and sys.stdout.isatty()
-            download_repository_file_inventory: list[str] = []
-            download_path = download_model(
-                path,
-                cache_dir=hf_cache_dir,
-                show_progress=show_progress,
-                max_size=runtime.max_download_bytes,
-                timeout_seconds=runtime.timeout,
-                repository_file_inventory=download_repository_file_inventory,
-            )
-
+            repository_current_file = None
+            if is_hf_file:
+                _, _, repository_current_file = parse_huggingface_file_url(path)
+                download_path = download_file_from_hf(path, **download_options)
+            else:
+                download_path = download_model(
+                    path, show_progress=runtime.show_styled_output and sys.stdout.isatty(), **download_options
+                )
             if runtime.show_styled_output:
                 click.echo(style_text("✅ Download complete", fg="green", bold=True))
 
             return _SourceDispatchResult(
                 actual_path=str(download_path),
                 temp_path=temp_dir,
-                source_model_id=source_model_id,
-                source_model_source=source_model_source,
-                repository_file_inventory=tuple(download_repository_file_inventory),
+                trusted_source_provenance=trusted_source_provenance,
+                repository_file_inventory=tuple(inventory),
+                repository_current_file=repository_current_file,
             )
-        except _HuggingFaceStreamInterruptedError as exc:
-            if runtime.show_styled_output:
-                click.echo(style_text("❌ Download/scan failed", fg="red", bold=True))
-
-            error_msg = _display_error(exc, path)
-            logger.error(f"Streaming scan interrupted for {display_path}: {error_msg}")
-            click.echo(f"Error processing model from {display_path}: {error_msg}", err=True)
-            audit_result.has_errors = True
-            audit_result.success = False
-            path_state.defer_temp_cleanup(
-                temp_dir,
-                cache_enabled=runtime.cache_enabled,
-                verbose=verbose,
-            )
-            return None
         except Exception as exc:
-            if runtime.show_styled_output:
-                click.echo(style_text("❌ Download/scan failed", fg="red", bold=True))
+            if not dry_run and runtime.show_styled_output:
+                failure = "❌ Download failed" if is_hf_file else "❌ Download/scan failed"
+                click.echo(style_text(failure, fg="red", bold=True))
 
+            interrupted = streaming and not dry_run and isinstance(exc, _HuggingFaceStreamInterruptedError)
             raw_error = str(exc)
             error_msg = _display_error(raw_error, path)
-            if "insufficient disk space" in error_msg.lower():
+            if dry_run:
+                source_kind = "file" if is_hf_file else "model"
+                logger.error(f"Failed to preview Hugging Face {source_kind} {display_path}: {error_msg}")
+                click.echo(f"Error previewing {source_kind} from {display_path}: {error_msg}", err=True)
+            elif is_hf_file:
+                logger.error(f"Failed to download file from {display_path}: {error_msg}")
+                click.echo(f"Error downloading file from {display_path}: {error_msg}", err=True)
+            elif interrupted:
+                logger.error(f"Streaming scan interrupted for {display_path}: {error_msg}")
+                click.echo(f"Error processing model from {display_path}: {error_msg}", err=True)
+            elif "insufficient disk space" in error_msg.lower():
                 logger.error(f"Disk space error for {display_path}: {error_msg}")
                 click.echo(style_text(f"\n⚠️  {error_msg}", fg="yellow"), err=True)
                 click.echo(
@@ -3039,22 +2953,18 @@ def _resolve_scan_source_for_path(
                 logger.error(f"Failed to process model from {display_path}: {error_msg}")
                 click.echo(f"Error processing model from {display_path}: {error_msg}", err=True)
 
-            _record_huggingface_acquisition_error(
-                audit_result,
-                path=path,
-                error_msg=error_msg,
-                classification_error=getattr(exc, "_modelaudit_classification_text", raw_error),
-                scanned_artifact_count=(
-                    streaming_result.files_scanned
-                    if streaming_result_aggregated and streaming_result is not None
-                    else 0
-                ),
-            )
-            path_state.defer_temp_cleanup(
-                temp_dir,
-                cache_enabled=runtime.cache_enabled,
-                verbose=verbose,
-            )
+            if interrupted:
+                audit_result.has_errors = True
+                audit_result.success = False
+            else:
+                _record_huggingface_acquisition_error(
+                    audit_result,
+                    path=path,
+                    error_msg=error_msg,
+                    classification_error=getattr(exc, "_modelaudit_classification_text", raw_error),
+                    scanned_artifact_count=scanned_artifact_count,
+                )
+            path_state.defer_temp_cleanup(temp_dir, cache_enabled=runtime.cache_enabled, verbose=verbose)
             return None
 
     if is_cloud_url(path):
