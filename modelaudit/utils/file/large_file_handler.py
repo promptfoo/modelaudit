@@ -172,34 +172,29 @@ def scan_large_file(
 ) -> "ScanResult":
     """Scan with caching only when header, preflight and dependency checks permit it."""
     config = getattr(scanner, "config", {})
+    # As in scan_advanced_large_file, deferred cache settings can populate read limits.
+    cache_enabled = config.get("cache_enabled", True)
+    cache_dir = config.get("cache_dir")
 
     if should_bypass_cache_for_safetensors_header_limit(file_path, config):
         logger.debug(f"Bypassing large-file cache for bounded SafeTensors header failure: {file_path}")
         return scanner.scan(file_path)  # type: ignore[no-any-return]
 
-    if should_bypass_cache_for_file_backed_hdf5(file_path):
-        logger.debug(f"Bypassing large-file cache for file-backed HDF5 inspection: {file_path}")
-        return _scan_large_file_internal(file_path, scanner, progress_callback, timeout)
-
-    if should_defer_hash_for_file_backed_onnx(file_path, config):
-        logger.debug(f"Bypassing large-file cache for file-backed ONNX inspection: {file_path}")
-        return _scan_large_file_internal(file_path, scanner, progress_callback, timeout)
-
-    # If caching is disabled, proceed with direct scan
-    if not config.get("cache_enabled", True):
-        return _scan_large_file_internal(file_path, scanner, progress_callback, timeout)
-    if should_bypass_cache_for_zip_entry_preflight(file_path, config):
-        logger.debug(f"Bypassing large-file cache for bounded ZIP entry preflight: {file_path}")
-        return _scan_large_file_internal(file_path, scanner, progress_callback, timeout)
-    if should_bypass_cache_for_unavailable_hdf5_analysis(file_path):
-        logger.debug(f"Bypassing large-file cache because HDF5 analysis is unavailable: {file_path}")
+    if (
+        should_bypass_cache_for_file_backed_hdf5(file_path)
+        or should_defer_hash_for_file_backed_onnx(file_path, config)
+        or not cache_enabled
+        or should_bypass_cache_for_zip_entry_preflight(file_path, config)
+        or should_bypass_cache_for_unavailable_hdf5_analysis(file_path)
+    ):
+        logger.debug("Bypassing large-file cache for %s", file_path)
         return _scan_large_file_internal(file_path, scanner, progress_callback, timeout)
 
     try:
         from ...cache import get_cache_manager
         from ...cache.optimized_config import build_cache_version_context
 
-        cache_manager = get_cache_manager(config.get("cache_dir"), enabled=True)
+        cache_manager = get_cache_manager(cache_dir, enabled=True)
         version_context = add_optional_dependency_availability_to_version_context(build_cache_version_context(config))
 
         def cached_large_scan_wrapper(fpath: str) -> dict:

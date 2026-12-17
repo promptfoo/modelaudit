@@ -676,7 +676,7 @@ def test_read_zlib_stream_uses_bounded_decompression(monkeypatch: pytest.MonkeyP
         lambda: fake_decompressor,
     )
 
-    CompressedScanner._stream_reader("zlib")(
+    CompressedScanner()._stream_reader("zlib")(
         source=io.BytesIO(b"compressed"),
         destination=io.BytesIO(),
         max_decompressed_bytes=1024,
@@ -790,7 +790,7 @@ def test_read_gzip_stream_preserves_buffered_input_when_probe_cap_is_hit() -> No
     payload = b"x" * 64
     destination = io.BytesIO()
 
-    total_out = CompressedScanner._stream_reader("gzip")(
+    total_out = CompressedScanner()._stream_reader("gzip")(
         source=io.BytesIO(gzip.compress(payload)),
         destination=destination,
         max_decompressed_bytes=1024,
@@ -901,7 +901,7 @@ def test_read_zlib_stream_allows_exact_limit_real_stream() -> None:
     compressed = zlib.compress(payload)
     destination = io.BytesIO()
 
-    total_out = CompressedScanner._stream_reader("zlib")(
+    total_out = CompressedScanner()._stream_reader("zlib")(
         source=io.BytesIO(compressed),
         destination=destination,
         max_decompressed_bytes=len(payload),
@@ -1575,3 +1575,23 @@ def test_lz4_chunk_reader_retries_partial_headers() -> None:
     )
     assert count == 2
     assert output.getvalue() == b"ab"
+
+
+def test_compressed_scanner_uses_custom_lz4_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A supplied decoder must still inspect the member when the default is unavailable."""
+
+    class CustomScanner(CompressedScanner):
+        @staticmethod
+        def _get_lz4_frame_module() -> _FakeLz4FrameModule:
+            return _FakeLz4FrameModule({b"M": b"cos\nsystem\n."})
+
+    def missing() -> None:
+        raise _MissingOptionalDependencyError("No system decoder")
+
+    monkeypatch.setattr(CompressedScanner, "_get_lz4_frame_module", staticmethod(missing))
+    path = tmp_path / "payload.pkl.lz4"
+    path.write_bytes(_LZ4_FRAME_MAGIC + b"M")
+
+    result = CustomScanner().scan(str(path))
+
+    assert any(issue.rule_code == "S201" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)

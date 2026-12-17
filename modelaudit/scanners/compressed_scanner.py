@@ -450,8 +450,7 @@ class CompressedScanner(BaseScanner):
             raise _CorruptStreamError(f"Invalid {codec} stream: missing end-of-stream marker")
         return total_out
 
-    @staticmethod
-    def _stream_reader(codec: str, *, allow_nonmember_trailing: bool = False) -> Callable[..., int]:
+    def _stream_reader(self, codec: str, *, allow_nonmember_trailing: bool = False) -> Callable[..., int]:
         """Bind codec-specific decoding to the common bounded reader."""
         factory: Callable[[], Any]
         errors: tuple[type[BaseException], ...]
@@ -464,9 +463,8 @@ class CompressedScanner(BaseScanner):
         elif codec == "bzip2":
             factory, errors = bz2.BZ2Decompressor, (OSError, EOFError)
         elif codec == "lz4":
-            return partial(
-                CompressedScanner._read_lz4_stream_with_limits, lz4_frame=CompressedScanner._get_lz4_frame_module()
-            )
+            lz4_frame = self._get_lz4_frame_module()
+            return partial(self._read_lz4_stream_with_limits, lz4_frame=lz4_frame)
         else:
             raise _CorruptStreamError(f"Unsupported compression codec: {codec}")
         return partial(

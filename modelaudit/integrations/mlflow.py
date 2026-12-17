@@ -1267,9 +1267,9 @@ def _validate_mlflow_delegated_artifact_listing(
         # MLflow itself materializes sequences before returning. Bound consumption
         # here as well, including plugins that return lazy iterables.
         if isinstance(response, Sequence):
+            entries = list(response[: remaining + 1])
             if len(response) > remaining:
                 raise _MlflowArtifactListingExceededError
-            entries = list(response[: remaining + 1])
         else:
             entries = list(islice(response, remaining + 1))
         remaining -= len(entries)
@@ -1293,7 +1293,9 @@ def _validate_mlflow_delegated_artifact_listing(
             for entry in listing(posixpath.dirname(directory) or None):
                 name = getattr(entry, "path", None)
                 if not getattr(entry, "is_dir", False) and name in names:
-                    artifact_paths.append(directory)
+                    # A parent lookup can refresh deferred metadata. Confirm this is still a file.
+                    if not getattr(entry, "is_dir", False):
+                        artifact_paths.append(directory)
                     break
             continue
 
