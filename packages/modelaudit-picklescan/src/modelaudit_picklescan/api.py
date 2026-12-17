@@ -5260,7 +5260,7 @@ def _checkpoint_is_enum(target: str, depth: int = 0) -> bool:
         return False
     return any(
         resolved is not None and _checkpoint_is_enum(resolved, depth + 1)
-        for base in context.base_targets()
+        for base in context.scope.base_targets(context.class_node)
         if (resolved := _resolve_class_target(base)) not in {"str", "builtins.str"}
     )
 

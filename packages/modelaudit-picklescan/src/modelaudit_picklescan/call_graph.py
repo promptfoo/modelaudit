@@ -1973,14 +1973,20 @@ class _ClassScope:
             {node.name: node for node in statements if isinstance(node, ast.ClassDef)},
         )
 
+    def base_targets(self, node: ast.ClassDef) -> tuple[str, ...]:
+        # Resolve directly here to preserve the stack available to deep class hierarchies.
+        targets: list[str] = []
+        for base in node.bases:
+            resolved = _resolve_expr(base, self.module_name, self.aliases, self.local_defs)
+            if resolved is not None:
+                targets.append(resolved)
+        return tuple(targets)
+
 
 @dataclass(frozen=True)
 class _ClassSourceContext:
     scope: _ClassScope
     class_node: ast.ClassDef
-
-    def base_targets(self) -> tuple[str, ...]:
-        return _class_base_targets(self.class_node, self.scope.module_name, self.scope.aliases, self.scope.local_defs)
 
 
 _InheritedClassMethod = tuple[ast.FunctionDef | ast.AsyncFunctionDef, _ClassScope]
@@ -7658,24 +7664,15 @@ def _analyze_module(module_name: str) -> _ModuleAnalysis | None:
             local_class_targets,
         ),
     }
-    aliases.update(
-        _collect_class_instance_default_aliases(
-            context.module_statements,
-            module_name,
-            aliases,
-            local_defs,
-            local_class_targets,
-        )
-    )
+    scope = replace(scope, aliases=aliases)
+    aliases.update(_collect_class_instance_default_aliases(scope, local_class_targets))
     if (
         module_name == "typing"
         and aliases.get("_lazy_annotationlib") == "typing._LazyAnnotationLib"
         and _typing_uses_reviewed_annotationlib_proxy(context)
     ):
         aliases["_lazy_annotationlib"] = "annotationlib"
-    calls_by_function = _collect_function_calls(
-        replace(scope, aliases=aliases), context.is_package, local_class_targets, local_class_entrypoints
-    )
+    calls_by_function = _collect_function_calls(scope, context.is_package, local_class_targets, local_class_entrypoints)
     return _ModuleAnalysis(
         aliases=aliases,
         direct_names=export_summary.direct_names,
@@ -8568,7 +8565,7 @@ def _inherited_class_methods(
             inherited[method_name] = method_node, scope
             if len(inherited) >= _MAX_INHERITED_CLASS_METHODS:
                 return inherited
-    for base in context.base_targets():
+    for base in scope.base_targets(context.class_node):
         base_context = _class_source_context_for_target(base, context)
         if base_context is not None:
             _inherited_class_methods(base_context, traversal)
@@ -9083,15 +9080,9 @@ def _is_stdlib_source_path(source_path: str) -> bool:
     )
 
 
-def _collect_class_instance_default_aliases(
-    statements: Iterable[ast.stmt],
-    module_name: str,
-    aliases: dict[str, str],
-    local_defs: set[str],
-    local_class_targets: set[str],
-) -> dict[str, str]:
+def _collect_class_instance_default_aliases(scope: _ClassScope, local_class_targets: set[str]) -> dict[str, str]:
     instance_aliases: dict[str, str] = {}
-    for statement in statements:
+    for statement in scope.statements:
         if not isinstance(statement, ast.ClassDef):
             continue
         init_node = next(
@@ -9106,9 +9097,9 @@ def _collect_class_instance_default_aliases(
             continue
         default_aliases = _parameter_default_sink_aliases(
             init_node,
-            module_name,
-            aliases,
-            local_defs,
+            scope.module_name,
+            scope.aliases,
+            scope.local_defs,
             local_class_targets,
         )
         if not default_aliases:
@@ -9132,7 +9123,7 @@ def _collect_class_instance_default_aliases(
             forwarded_defaults = _super_init_forwarded_sink_defaults(call_node, default_aliases)
             if not forwarded_defaults:
                 continue
-            for base_target in _class_base_targets(statement, module_name, aliases, local_defs):
+            for base_target in scope.base_targets(statement):
                 for parameter_name, resolved in forwarded_defaults.items():
                     for target_name in _constructor_parameter_self_attribute_targets(base_target, parameter_name):
                         instance_aliases[f"{statement.name}.{target_name}"] = resolved
@@ -9215,20 +9206,6 @@ def _super_init_forwarded_sink_defaults(call_node: ast.Call, default_aliases: di
         if resolved is not None:
             forwarded[keyword.arg] = resolved
     return forwarded
-
-
-def _class_base_targets(
-    class_node: ast.ClassDef,
-    module_name: str,
-    aliases: dict[str, str],
-    local_defs: set[str],
-) -> tuple[str, ...]:
-    targets: list[str] = []
-    for base in class_node.bases:
-        resolved = _resolve_expr(base, module_name, aliases, local_defs)
-        if resolved is not None:
-            targets.append(resolved)
-    return tuple(targets)
 
 
 @_register_source_sensitive_cache

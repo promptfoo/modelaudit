@@ -2619,8 +2619,10 @@ class PickleScanner(BaseScanner):
             result, layout.storage_persistent_ids, position_offset=offset
         )
 
-    def _scan_legacy_pytorch_control(
+    # Call _scan_standalone_bytes directly in each caller to preserve recursion-limited source analysis.
+    def _record_legacy_pytorch_control(
         self,
+        result: ScanResult,
         control: bytes,
         layout: _LegacyPyTorchStreamLayout,
         source: str,
@@ -2629,17 +2631,14 @@ class PickleScanner(BaseScanner):
         size_limit_deferred: bool,
         position_offset: int = 0,
         stream_read: _RootStreamPayloadRead | None = None,
-    ) -> tuple[ScanResult, int | None]:
+    ) -> int | None:
         """Return a suffix offset only when both storage and control coverage were verified."""
-        result = self._scan_standalone_bytes(
-            control[: layout.pickle_end], source=source, position_offset=position_offset
-        )
         if layout.storage_end is None or not self._legacy_pytorch_control_coverage_complete(result):
             self._mark_legacy_pytorch_layout_incomplete(result, source, layout, position_offset=position_offset)
-            return result, None
+            return None
         if stream_read is not None and stream_read.short_read:
             self._add_stream_short_read_check(stream_read, result, source, file_size)
-            return result, None
+            return None
 
         result.metadata["legacy_pytorch_container"] = True
         self._record_legacy_storage_layout(result, layout, position_offset)
@@ -2655,7 +2654,7 @@ class PickleScanner(BaseScanner):
             self._mark_legacy_pytorch_storage_payload_incomplete(
                 result, layout, source, file_size=file_size, position_offset=position_offset
             )
-        return result, layout.storage_end
+        return layout.storage_end
 
     def _resolve_legacy_tensor_rebuild(
         self,
@@ -3441,20 +3440,6 @@ class PickleScanner(BaseScanner):
             rule_code="S902",
         )
         result.finish(success=False)
-
-    def _scan_raw_windows(
-        self,
-        result: ScanResult,
-        source: str,
-        prefix: bytes,
-        suffix: bytes,
-        storage_end: int | None,
-        position_offset: int = 0,
-    ) -> None:
-        """Check the bounded windows before and after tensor storage, preserving absolute offsets."""
-        self._run_root_raw_detectors(prefix, result, source, position_offset=position_offset)
-        if suffix and storage_end is not None:
-            self._run_root_raw_detectors(suffix, result, source, position_offset=position_offset + storage_end)
 
     def _run_root_raw_detectors(
         self,
@@ -4470,7 +4455,11 @@ class PickleScanner(BaseScanner):
                     "stream_raw_read_failed",
                 )
             if legacy_layout is not None:
-                result, storage_end = self._scan_legacy_pytorch_control(
+                result = self._scan_standalone_bytes(
+                    control_probe[: legacy_layout.pickle_end], source=source, position_offset=start_position
+                )
+                storage_end = self._record_legacy_pytorch_control(
+                    result,
                     control_probe,
                     legacy_layout,
                     source,
@@ -4569,7 +4558,9 @@ class PickleScanner(BaseScanner):
                 total_size=standalone_size,
             )
             if legacy_layout is not None:
-                result, storage_end = self._scan_legacy_pytorch_control(
+                result = self._scan_standalone_bytes(payload[: legacy_layout.pickle_end], source=source)
+                storage_end = self._record_legacy_pytorch_control(
+                    result,
                     payload,
                     legacy_layout,
                     source,
@@ -4644,7 +4635,12 @@ class PickleScanner(BaseScanner):
             binary_tail_payload = payload
             raw_position_offset = 0
         base_success = result.success
-        self._scan_raw_windows(result, source, raw_data, suffix_raw_data, storage_end, raw_position_offset)
+        # Keep detector calls at the same depth for recursion-limited embedded Python analysis.
+        self._run_root_raw_detectors(raw_data, result, source, position_offset=raw_position_offset)
+        if suffix_raw_data and storage_end is not None:
+            self._run_root_raw_detectors(
+                suffix_raw_data, result, source, position_offset=raw_position_offset + storage_end
+            )
         if allow_binary_tail_scan and stream_is_seekable and start_position is not None:
             self._scan_seekable_stream_binary_tail_if_needed(file_obj, start_position, standalone_size, result, source)
         elif allow_binary_tail_scan and binary_tail_payload is not None:
@@ -4738,7 +4734,9 @@ class PickleScanner(BaseScanner):
             else:
                 self.add_file_integrity_check(path, result)
             if legacy_layout is not None:
-                scan_result, storage_end = self._scan_legacy_pytorch_control(
+                scan_result = self._scan_standalone_bytes(control_probe[: legacy_layout.pickle_end], source=path)
+                storage_end = self._record_legacy_pytorch_control(
+                    scan_result,
                     control_probe,
                     legacy_layout,
                     path,
@@ -4767,7 +4765,9 @@ class PickleScanner(BaseScanner):
                     legacy_control_incomplete = True
                 detector_data = raw_data
             result.merge(scan_result)
-            self._scan_raw_windows(result, path, detector_data, suffix_raw_data, storage_end)
+            self._run_root_raw_detectors(detector_data, result, path)
+            if suffix_raw_data and storage_end is not None:
+                self._run_root_raw_detectors(suffix_raw_data, result, path, position_offset=storage_end)
             if (legacy_layout is None and not legacy_control_incomplete) or storage_end is not None:
                 self._scan_file_binary_tail_if_needed(path, file_size, result)
         except OSError as error:
