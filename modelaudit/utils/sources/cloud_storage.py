@@ -140,8 +140,10 @@ def is_stream_url(url: str) -> bool:
     return url[:9].casefold() == "stream://"
 
 
-def _bound_cloud_metadata_error_display(message: str) -> str:
+def _bound_cloud_metadata_error_display(value: object) -> str:
     """Limit model-controlled cloud metadata diagnostics retained in memory."""
+    # Slicing a provider path can discard its redacted display.
+    message = str(value)
     if len(message) <= _MAX_CLOUD_METADATA_ERROR_DISPLAY_CHARS:
         return message
     return f"{message[: _MAX_CLOUD_METADATA_ERROR_DISPLAY_CHARS - 3]}..."
@@ -150,8 +152,8 @@ def _bound_cloud_metadata_error_display(message: str) -> str:
 def _cloud_metadata_error_sample(path: object, error: object) -> dict[str, str]:
     """Return a bounded metadata failure sample."""
     return {
-        "path": _bound_cloud_metadata_error_display(str(path)),
-        "error": _bound_cloud_metadata_error_display(str(error)),
+        "path": _bound_cloud_metadata_error_display(path),
+        "error": _bound_cloud_metadata_error_display(error),
     }
 
 
@@ -559,7 +561,7 @@ def get_cloud_object_size(fs: Any, url: str, strict: bool = False) -> int | None
         info = fs.info(url)
     except Exception as exc:
         if strict:
-            display_error = _bound_cloud_metadata_error_display(str(exc))
+            display_error = _bound_cloud_metadata_error_display(exc)
             raise ValueError(f"Unable to read cloud object info for {url}: {display_error}") from exc
         return None
 

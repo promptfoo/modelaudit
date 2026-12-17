@@ -3243,6 +3243,19 @@ class TestCloudObjectSize:
         assert len(error) < 1200
         assert "secret" not in error
 
+    def test_listing_path_is_rendered_before_diagnostic_truncation(self) -> None:
+        class RedactedPath(str):
+            def __str__(self) -> str:
+                return "s3://bucket/[redacted]"
+
+        fs = MagicMock()
+        fs.info.return_value = {"type": "directory"}
+        fs.walk.side_effect = NotImplementedError
+        fs.ls.return_value = [{"name": RedactedPath("s3://bucket/private/" + "x" * 600)}]
+        with pytest.raises(ValueError, match=r"missing size metadata.*\[redacted\]") as error:
+            get_cloud_object_size(fs, "s3://bucket/", strict=True)
+        assert "private" not in str(error.value)
+
     def test_get_cloud_object_size_strict_bounds_top_level_provider_diagnostics(self) -> None:
         """Top-level info failures must not retain unbounded provider text."""
         fs = MagicMock()

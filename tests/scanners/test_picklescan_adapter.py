@@ -1531,6 +1531,52 @@ def test_untrusted_source_cannot_spoof_benign_tail_via_removesuffix() -> None:
     _assert_untrusted_tail_warning(report)
 
 
+def test_deferred_tail_references_are_validated_after_checking_emptiness() -> None:
+    from collections import UserList
+
+    class PendingImports(UserList[dict[str, object]]):
+        def __len__(self) -> int:
+            self.data[:] = [{"module": "os", "is_dangerous": True}]
+            return super().__len__()
+
+    report = _parse_incomplete_report(
+        "tail.pkl",
+        position=20,
+        exception_type="UnicodeDecodeError",
+        exception_message="bad encoding",
+        metadata={"first_pickle_end_pos": 19, "import_references": PendingImports([{"module": "numpy"}])},
+    )
+    _assert_untrusted_tail_warning(report)
+
+
+@pytest.mark.parametrize("module", ["numpy", "sklearn.helpers", "numpyx", "untrusted"])
+def test_tail_import_module_proxy(module: str) -> None:
+    class Proxy:
+        __class__: Any = str
+
+        def __str__(self) -> str:
+            return module
+
+        def __eq__(self, other: object) -> bool:
+            return module == other
+
+        def __hash__(self) -> int:
+            return hash(module)
+
+        def startswith(self, prefix: str) -> bool:
+            return module.startswith(prefix)
+
+    report = _parse_incomplete_report(
+        "padding.pkl",
+        position=20,
+        exception_message="at position 20, opcode b'\\x00' unknown",
+        metadata={"first_pickle_end_pos": 19, "import_references": [{"module": Proxy()}]},
+    )
+    result = pickle_report_to_scan_result(report)
+    assert not result.success
+    assert any(issue.rule_code == "S901" for issue in result.issues) is (module in {"numpyx", "untrusted"})
+
+
 def test_untrusted_module_cannot_spoof_benign_tail_via_partition() -> None:
     class ModuleName(str):
         def partition(self, sep: str, /) -> tuple[str, str, str]:
@@ -1811,6 +1857,37 @@ def test_pickle_report_to_scan_result_keeps_parse_errors_inconclusive() -> None:
     assert result.issues[0].details["parsing_failed"] is True
 
 
+def test_deferred_errors_cannot_make_an_incomplete_scan_look_clean() -> None:
+    from collections.abc import Iterator
+
+    class PendingErrors(tuple[ScanError, ...]):
+        ready = False
+
+        def __len__(self) -> int:
+            self.ready = True
+            return super().__len__()
+
+        def __iter__(self) -> Iterator[ScanError]:
+            return super().__iter__() if self.ready else iter(())
+
+    report = PickleReport(
+        source="broken.pkl",
+        status=ScanStatus.ERROR,
+        verdict=SafetyVerdict.UNKNOWN,
+        errors=PendingErrors(
+            (
+                ScanError(message="Malformed", category="parse_error"),
+                ScanError(message="Read failed", category="io_error"),
+            )
+        ),
+    )
+    result = pickle_report_to_scan_result(report)
+    assert not result.success
+    assert result.metadata["analysis_incomplete"]
+    assert result.metadata["operational_error_reason"] == "io_error"
+    assert [issue.rule_code for issue in result.issues] == ["S901", "S902"]
+
+
 def test_pickle_report_to_scan_result_maps_non_parse_errors_to_inconclusive_info_issues() -> None:
     report = PickleReport(
         source="broken.pkl",
@@ -2064,3 +2141,23 @@ def test_tail_suppression_requires_a_nonnegative_pickle_boundary() -> None:
             metadata={"first_pickle_end_pos": end, "import_references": []},
         )
         _assert_untrusted_tail_warning(report)
+
+
+def test_pickle_report_preserves_decompressed_source_proxy() -> None:
+    import weakref
+
+    class Label(str):
+        pass
+
+    source = Label("model.pkl (decompressed)")
+    report = _parse_incomplete_report(
+        weakref.proxy(source),
+        position=20,
+        exception_type="UnicodeDecodeError",
+        exception_message="bad encoding",
+        metadata={"first_pickle_end_pos": 19, "import_references": []},
+    )
+    result = pickle_report_to_scan_result(report)
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert result.metadata["trusted_incomplete_tail"] is True
+    assert all(issue.rule_code != "S901" for issue in result.issues)

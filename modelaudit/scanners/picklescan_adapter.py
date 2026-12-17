@@ -68,8 +68,7 @@ _LEGACY_RULE_CODE_RE = re.compile(r"^S\d+$")
 # Every supported Python integer-string limit permits at least 640 decimal digits.
 _MAX_DISPLAY_POSITION_DIGITS = 640
 _LOCATION_POSITION_RE = re.compile(r"\(pos\s+(?P<position>\d+)\)\s*$")
-# Match only the package component without copying the untrusted module suffix.
-_BENIGN_TAIL_MODULE = re.compile(r"(?:collections|joblib|numpy|sklearn)(?:\.|\Z)")
+_BENIGN_TAIL_MODULES = frozenset({"collections", "joblib", "numpy", "sklearn"})
 
 
 def _notice_marks_incomplete_coverage(notice: Notice) -> bool:
@@ -178,6 +177,8 @@ def pickle_report_to_scan_result(
     suppress_parse_failure_escalation = _should_suppress_parse_failure_escalation(report)
     if suppress_parse_failure_escalation:
         result.metadata["trusted_incomplete_tail"] = True
+    # Check for errors before iterating. Providers may materialize deferred records here.
+    has_only_parse_errors = bool(report.errors) and all(error.category == "parse_error" for error in report.errors)
     incomplete_notice_reasons = [
         _legacy_scan_outcome_reason(notice.code)
         for notice in report.notices
@@ -185,8 +186,9 @@ def pickle_report_to_scan_result(
     ]
     has_incomplete_coverage = report.status == ScanStatus.INCONCLUSIVE or bool(incomplete_notice_reasons)
 
-    parse_failed = report.status == ScanStatus.ERROR and any(error.category == "parse_error" for error in report.errors)
-    if has_incomplete_coverage or parse_failed:
+    if has_incomplete_coverage or (
+        report.status == ScanStatus.ERROR and any(error.category == "parse_error" for error in report.errors)
+    ):
         result.metadata["scan_outcome"] = INCONCLUSIVE_SCAN_OUTCOME
         result.metadata["scan_outcome_reasons"] = list(dict.fromkeys(incomplete_notice_reasons)) or [
             "pickle_analysis_incomplete"
@@ -333,7 +335,7 @@ def pickle_report_to_scan_result(
         )
 
     if report.status == ScanStatus.ERROR:
-        success = bool(report.errors) and operational_error is None
+        success = has_only_parse_errors
     else:
         success = report.status in (ScanStatus.COMPLETE, ScanStatus.INCONCLUSIVE) and (
             not has_incomplete_coverage or report.has_security_findings
@@ -360,47 +362,77 @@ def _to_issue_severity(severity: Severity) -> IssueSeverity:
     return IssueSeverity(severity.value)
 
 
+def _tail_text(value: str) -> str:
+    """Ignore str subclass overrides while preserving proxy slicing and prefix checks."""
+    return str.__str__(value) if issubclass(type(value), str) else value
+
+
 def _should_suppress_parse_failure_escalation(report: PickleReport) -> bool:
     """Keep known benign malformed tails as INFO while preserving fail-closed truncation."""
+    source = _tail_text(report.source)
+    suffix = " (decompressed)"
+    if source.endswith(suffix):
+        source = source[: -len(suffix)]
+    extension = Path(source).suffix.lower()
+    if report.has_security_findings:
+        return False
     end = report.metadata.get("first_pickle_end_pos")
-    if report.has_security_findings or not (isinstance(end, int) and end >= 0):
+    if not (isinstance(end, int) and end >= 0):
         return False
     # A subclass can override the comparison. Check the integer itself, excluding proxy objects.
     if issubclass(type(end), int) and int.__lt__(end, 0):
         return False
-    extension = Path(str.removesuffix(report.source, " (decompressed)")).suffix.lower()
-    if extension not in {".bin", ".pkl", ".pickle", ".joblib", ".dill"}:
-        return False
 
-    imports = report.metadata.get("import_references")
-    if not _is_reference_sequence(imports):
-        return False
     for notice in report.notices:
         if notice.code != "parse_incomplete":
             continue
         kind = notice.details.get("exception_type")
         message = str(notice.details.get("exception", ""))
-        if kind == "UnicodeDecodeError" and extension in {".bin", ".pkl", ".pickle"}:
-            break
+        if (
+            kind == "UnicodeDecodeError"
+            and extension in {".bin", ".pkl", ".pickle"}
+            and _benign_tail_imports(report, allow_empty=True)
+        ):
+            return True
         if kind not in {"ParseError", "ValueError"}:
             continue
-        if "opcode b'\\x00' unknown" in message or 'opcode b"\\x00" unknown' in message:
-            break
         if (
-            imports
-            and extension in {".joblib", ".dill", ".bin"}
+            extension in {".bin", ".pkl", ".pickle", ".joblib", ".dill"}
+            and ("opcode b'\\x00' unknown" in message or 'opcode b"\\x00" unknown' in message)
+            and _benign_tail_imports(report, allow_empty=True)
+        ):
+            return True
+        if (
+            extension in {".joblib", ".dill", ".bin"}
             and "opcode b'" in message
             and message.endswith(" unknown")
+            and _benign_tail_imports(report, allow_empty=False)
         ):
-            break
-    else:
-        return False
+            return True
+    return False
 
+
+def _benign_tail_imports(report: PickleReport, *, allow_empty: bool) -> bool:
+    # A deferred provider may finalize references when checking for an empty tail.
+    if allow_empty:
+        initial = report.metadata.get("import_references")
+        if not _is_reference_sequence(initial):
+            return False
+        if not initial:
+            return True
+    imports = report.metadata.get("import_references")
+    if not _is_reference_sequence(imports) or not imports:
+        return False
     for reference in imports:
         if not isinstance(reference, Mapping) or reference.get("is_dangerous"):
             return False
         module = reference.get("module")
-        if not isinstance(module, str) or not _BENIGN_TAIL_MODULE.match(module):
+        if not isinstance(module, str):
+            return False
+        module = _tail_text(module)
+        if module not in _BENIGN_TAIL_MODULES and not any(
+            module.startswith(f"{name}.") for name in _BENIGN_TAIL_MODULES
+        ):
             return False
     return True
 
