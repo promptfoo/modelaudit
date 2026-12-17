@@ -297,6 +297,31 @@ def test_scanner_descriptors_match_class_extension_metadata(scanner_id: str) -> 
     assert not (content_routed_extensions & explicitly_routed_extensions)
 
 
+def test_registry_instances_have_independent_descriptor_lists() -> None:
+    registry = ScannerRegistry()
+    info = registry.get_scanner_info("pickle")
+    assert info is not None
+    info["scanner_only_extensions"].clear()
+    assert SCANNER_REGISTRY_METADATA["pickle"]["scanner_only_extensions"] == [".joblib"]
+
+
+@pytest.mark.parametrize("dangerous", [True, False])
+def test_compound_pickle_suffix_respects_selection_and_distinguishes_data(tmp_path: Path, dangerous: bool) -> None:
+    path = tmp_path / "weights.v1.pkl"
+    payload = b"cposix\nsystem\n." if dangerous else pickle.dumps({"platform": "posix", "role": "system"})
+    path.write_bytes(payload)
+
+    assert get_scanner_for_file(str(path), {"exclude_scanners": ["pickle"]}) is None
+    scanner = get_scanner_for_file(str(path), {"scanners": ["pickle"]})
+    assert scanner is not None and scanner.name == "pickle"
+    result = scanner.scan(str(path))
+    assert result.success
+    if dangerous:
+        assert any(issue.rule_code == "S206" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+    else:
+        assert not result.issues
+
+
 def test_extension_format_map_is_backed_by_scanner_descriptors() -> None:
     """Extension-only validation policy must stay inside scanner metadata."""
     extension_format_map = get_extension_format_map()

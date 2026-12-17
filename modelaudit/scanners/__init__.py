@@ -13,35 +13,21 @@ from .base import BaseScanner, Check, CheckStatus, Issue, IssueSeverity, ScanRes
 
 logger = logging.getLogger(__name__)
 
-_READ_FAILURE_AWARE_EXTENSION_SCANNERS = frozenset(
-    {
-        "cntk",
-        "coreml",
-        "lightgbm",
-        "manifest",
-        "metadata",
-        "numpy",
-        "paddle",
-        "pytorch_binary",
-        "r_serialized",
-        "safetensors",
-        "tensorrt",
-        "text",
-        "tf_metagraph",
-        "tf_savedmodel",
-        "zip",
-    }
-)
-_READ_FAILURE_AWARE_UNREADABLE_EXTENSION_OWNERS = {
+# Only these scanners report an incomplete scan on read failures. Empty sets
+# require a positive can_handle() probe even when the path is unreadable.
+_UNREADABLE_EXTENSION_OWNERS: dict[str, frozenset[str]] = {
     "cntk": frozenset({".cmf", ".dnn"}),
     "coreml": frozenset({".mlmodel"}),
     "lightgbm": frozenset({".lgb", ".lightgbm"}),
+    "manifest": frozenset(),
+    "metadata": frozenset(),
     "numpy": frozenset({".npy"}),
     "paddle": frozenset({".pdiparams", ".pdmodel"}),
     "pytorch_binary": frozenset({".bin"}),
     "r_serialized": frozenset({".rda", ".rdata", ".rds"}),
     "safetensors": frozenset({".safetensors"}),
     "tensorrt": frozenset({".engine", ".plan", ".trt"}),
+    "text": frozenset(),
     "tf_metagraph": frozenset({".meta"}),
     "tf_savedmodel": frozenset({".pb"}),
     "zip": frozenset({".npz", ".zip"}),
@@ -64,26 +50,23 @@ def _binary_incompatibility(message: str) -> Literal["numpy", "other"] | None:
 
 
 class ScannerRegistry:
-    """
-    Lazy-loading registry for model scanners
-
-    This registry manages scanner loading and selection. For security patterns
-    used by scanners, see modelaudit.suspicious_symbols module.
-    """
+    """Lazy-load scanner classes on demand in descriptor priority order."""
 
     def __init__(self) -> None:
-        self._scanners: dict[str, dict[str, Any]] = {}
-        self._loaded_scanners: dict[str, type[BaseScanner]] = {}
-        self._failed_scanners: dict[str, str] = {}  # Track failed scanner loads
-        self._lock = threading.Lock()
-        self._numpy_status: tuple[bool, str] | None = None
-        self._init_registry()
-
-    def _init_registry(self) -> None:
-        """Initialize the scanner registry from descriptor metadata."""
         self._scanners = get_scanner_registry_metadata()
         if not self._scanners:
             raise RuntimeError("Scanner registry metadata is empty")
+        self._loaded_scanners: dict[str, type[BaseScanner]] = {}
+        self._failed_scanners: dict[str, str] = {}
+        self._lock = threading.Lock()
+        self._numpy_status: tuple[bool, str] | None = None
+
+    def _candidates(self, selection: ScannerSelectionPolicy | None = None) -> list[tuple[str, dict[str, Any]]]:
+        """Filter before loading any optional scanner modules."""
+        return sorted(
+            (item for item in self._scanners.items() if selection is None or selection.allows(item[0])),
+            key=lambda item: item[1]["priority"],
+        )
 
     def _load_scanner(self, scanner_id: str) -> type[BaseScanner] | None:
         """Lazy load a scanner class (thread-safe) with enhanced error handling"""
@@ -155,14 +138,7 @@ class ScannerRegistry:
                 return None
 
     def has_scanner_class(self, class_name: str) -> bool:
-        """Check if a scanner class is available without loading it.
-
-        Args:
-            class_name: Name of the scanner class to check for
-
-        Returns:
-            True if the scanner is registered and can potentially be loaded
-        """
+        """Check registration without importing the scanner."""
         return self.get_scanner_id_for_class(class_name) is not None
 
     def get_scanner_id_for_class(self, class_name: str) -> str | None:
@@ -185,13 +161,18 @@ class ScannerRegistry:
 
     def get_scanner_id_for_content_routed_filename(self, path: str) -> str | None:
         """Resolve a scanner from an exact descriptor-owned filename route."""
-        filename = Path(path).name.lower()
-        for scanner_id, scanner_info in sorted(self._scanners.items(), key=lambda item: item[1]["priority"]):
-            if not self._is_content_routed_filename(filename, scanner_info):
-                continue
-            scanner_class = self._load_scanner(scanner_id)
-            if scanner_class and scanner_class.can_handle(path):
-                return scanner_id
+        match = self._filename_match(path, Path(path).name, self._candidates())
+        return match[0] if match else None
+
+    def _filename_match(
+        self, path: str, filename: str, candidates: list[tuple[str, dict[str, Any]]]
+    ) -> tuple[str, type[BaseScanner]] | None:
+        filename = filename.lower()
+        for scanner_id, info in candidates:
+            if self._is_content_routed_filename(filename, info):
+                scanner = self._load_scanner(scanner_id)
+                if scanner and scanner.can_handle(path):
+                    return scanner_id, scanner
         return None
 
     def get_header_format_to_scanner_ids(self) -> dict[str, str]:
@@ -207,18 +188,11 @@ class ScannerRegistry:
         scanner_selection: ScannerSelectionPolicy | None = None,
     ) -> list[type[BaseScanner]]:
         """Get all available scanner classes in priority order"""
-        scanner_classes = []
-        # Sort by priority
-        sorted_scanners = sorted(self._scanners.items(), key=lambda x: x[1]["priority"])
-
-        for scanner_id, _ in sorted_scanners:
-            if scanner_selection is not None and not scanner_selection.allows(scanner_id):
-                continue
-            scanner_class = self._load_scanner(scanner_id)
-            if scanner_class:
-                scanner_classes.append(scanner_class)
-
-        return scanner_classes
+        return [
+            scanner
+            for scanner_id, _ in self._candidates(scanner_selection)
+            if (scanner := self._load_scanner(scanner_id))
+        ]
 
     def get_scanner_for_path(
         self,
@@ -228,14 +202,9 @@ class ScannerRegistry:
         """Get the best scanner for a given path (lazy loaded)"""
         import os
 
-        # Sort by priority
-        sorted_scanners = sorted(self._scanners.items(), key=lambda x: x[1]["priority"])
-
-        filename = os.path.basename(path).lower()
+        candidates = self._candidates(scanner_selection)
         if os.path.isdir(path):
-            for scanner_id, scanner_info in sorted_scanners:
-                if scanner_selection is not None and not scanner_selection.allows(scanner_id):
-                    continue
+            for scanner_id, scanner_info in candidates:
                 if "" not in scanner_info.get("extensions", []):
                     continue
                 scanner_class = self._load_scanner(scanner_id)
@@ -247,15 +216,9 @@ class ScannerRegistry:
         # before the generic compressed wrapper scanner can claim the .gz suffix.
         file_ext = os.path.splitext(path)[1].lower()
         suffixes = [suffix.lower() for suffix in Path(path).suffixes]
-        candidate_extensions: list[str] = []
-        for i in range(len(suffixes), 0, -1):
-            candidate = "".join(suffixes[-i:])
-            if candidate and candidate not in candidate_extensions:
-                candidate_extensions.append(candidate)
+        candidate_extensions = ["".join(suffixes[i:]) for i in range(len(suffixes))]
         if file_ext and file_ext not in candidate_extensions:
             candidate_extensions.append(file_ext)
-        if not candidate_extensions:
-            candidate_extensions.append("")
 
         try:
             read_probe_failed = os.path.isfile(path) and not os.access(path, os.R_OK)
@@ -270,12 +233,14 @@ class ScannerRegistry:
             # owned inputs into an operationally incomplete outcome.
             zip_probe_failed = True
 
-        for candidate_extension in candidate_extensions:
-            for scanner_id, scanner_info in sorted_scanners:
-                if scanner_selection is not None and not scanner_selection.allows(scanner_id):
-                    continue
-                if (read_probe_failed or zip_probe_failed) and scanner_id not in _READ_FAILURE_AWARE_EXTENSION_SCANNERS:
-                    continue
+        probe_failed = read_probe_failed or zip_probe_failed
+        if probe_failed:
+            # Preserve filename-only routes while restricting both passes to
+            # scanners that report unreadable files as operational failures.
+            candidates = [item for item in candidates if item[0] in _UNREADABLE_EXTENSION_OWNERS]
+
+        for candidate_extension in candidate_extensions or [""]:
+            for scanner_id, scanner_info in candidates:
                 extensions = scanner_info.get("extensions", [])
                 content_routed_extensions = scanner_info.get("content_routed_extensions", [])
                 if candidate_extension not in extensions and candidate_extension not in content_routed_extensions:
@@ -298,8 +263,7 @@ class ScannerRegistry:
 
                 scanner_class = self._load_scanner(scanner_id)
                 unreadable_extension_owner = (
-                    read_probe_failed
-                    and candidate_extension in _READ_FAILURE_AWARE_UNREADABLE_EXTENSION_OWNERS.get(scanner_id, ())
+                    read_probe_failed and candidate_extension in _UNREADABLE_EXTENSION_OWNERS.get(scanner_id, ())
                 )
                 if scanner_class and (scanner_class.can_handle(path) or unreadable_extension_owner):
                     if scanner_id != "llamafile" and (
@@ -320,21 +284,9 @@ class ScannerRegistry:
                                 return torch7_class
                     return scanner_class
 
-        # Filename-owned scanners still need to retain ownership when an
-        # unreadable file prevents later content-routing fallback.
-        if read_probe_failed or zip_probe_failed:
-            for scanner_id, scanner_info in sorted_scanners:
-                if scanner_selection is not None and not scanner_selection.allows(scanner_id):
-                    continue
-                if scanner_id not in _READ_FAILURE_AWARE_EXTENSION_SCANNERS:
-                    continue
-                if not self._is_content_routed_filename(filename, scanner_info):
-                    continue
-
-                scanner_class = self._load_scanner(scanner_id)
-                if scanner_class and scanner_class.can_handle(path):
-                    return scanner_class
-            return None
+        if probe_failed:
+            match = self._filename_match(path, os.path.basename(path), candidates)
+            return match[1] if match else None
 
         # Some ZIP-backed artifacts intentionally use pickle/checkpoint suffixes.
         # If stricter extension-specific scanners all decline, fall back to the
@@ -380,21 +332,12 @@ class ScannerRegistry:
 
         # Manifest-like config files sometimes intentionally use generic or
         # missing extensions, so keep the descriptor-owned filename fallback.
-        for scanner_id, scanner_info in sorted_scanners:
-            if scanner_selection is not None and not scanner_selection.allows(scanner_id):
-                continue
-            if not self._is_content_routed_filename(filename, scanner_info):
-                continue
-
-            scanner_class = self._load_scanner(scanner_id)
-            if scanner_class and scanner_class.can_handle(path):
-                return scanner_class
-
-        return None
+        match = self._filename_match(path, os.path.basename(path), candidates)
+        return match[1] if match else None
 
     def get_available_scanners(self) -> list[str]:
         """Get list of available scanner IDs"""
-        return list(self._scanners.keys())
+        return list(self._scanners)
 
     def get_scanner_info(self, scanner_id: str) -> dict[str, Any] | None:
         """Get metadata about a scanner without loading it"""
@@ -466,30 +409,17 @@ class ScannerRegistry:
         if not filename:
             return False
 
-        content_routed_filenames = {
-            str(routed_name).lower() for routed_name in scanner_info.get("content_routed_filenames", [])
-        }
-        if filename in content_routed_filenames:
+        names = {str(name).lower() for name in scanner_info.get("content_routed_filenames", ())}
+        prefixes = tuple(str(prefix).lower() for prefix in scanner_info.get("content_routed_filename_prefixes", ()))
+        if filename in names or filename.startswith(prefixes):
             return True
-
-        if any(
-            filename.startswith(str(prefix).lower())
-            for prefix in scanner_info.get("content_routed_filename_prefixes", [])
-        ):
-            return True
-
-        allowed_extensions = {str(extension).lower() for extension in scanner_info.get("extensions", [])}
-        allowed_extensions.discard("")
-        if not allowed_extensions:
-            return False
-
-        for routed_name in content_routed_filenames:
-            if "".join(Path(routed_name).suffixes):
-                continue
-            if any(filename == f"{routed_name}{extension}" for extension in allowed_extensions):
-                return True
-
-        return False
+        return any(
+            filename == name + str(extension).lower()
+            for name in names
+            if not Path(name).suffixes
+            for extension in scanner_info.get("extensions", ())
+            if extension
+        )
 
 
 # Global registry instance
@@ -505,13 +435,7 @@ class _LazyList:
         self._lock = threading.Lock()
 
     def _get_list(self) -> list[type[BaseScanner]]:
-        # Fast path without lock
-        if self._cached_list is not None:
-            return self._cached_list
-
-        # Use lock for initialization
         with self._lock:
-            # Double-check after acquiring lock
             if self._cached_list is None:
                 self._cached_list = self._registry.get_scanner_classes()
             return self._cached_list
@@ -524,9 +448,6 @@ class _LazyList:
 
     def __getitem__(self, index: int) -> type[BaseScanner]:
         return self._get_list()[index]
-
-    def __contains__(self, item: Any) -> bool:
-        return item in self._get_list()
 
 
 # Legacy interface - SCANNER_REGISTRY as a lazy list

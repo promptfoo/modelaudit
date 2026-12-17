@@ -16,7 +16,7 @@ from functools import cache, lru_cache
 from pathlib import PurePath
 from typing import Any, Literal
 
-from .scanner_registry_metadata import get_scanner_registry_metadata
+from .scanner_registry_metadata import declared_extensions, get_scanner_registry_metadata
 from .scanner_results import IssueSeverity, ScanResult
 
 ScannerSelectionSkipKind = Literal["preferred", "embedded"]
@@ -56,14 +56,7 @@ def scanner_catalog() -> list[dict[str, Any]]:
     """Return scanner metadata suitable for CLI discovery output."""
     catalog: list[dict[str, Any]] = []
     for scanner_id, scanner_info in sorted(get_scanner_registry_metadata().items()):
-        extensions = sorted(
-            {
-                str(extension)
-                for key in ("extensions", "content_routed_extensions", "scanner_only_extensions")
-                for extension in scanner_info.get(key, [])
-                if str(extension)
-            }
-        )
+        extensions = sorted(set(declared_extensions(scanner_info)) - {""})
         catalog.append(
             {
                 "id": scanner_id,
@@ -380,11 +373,7 @@ def selected_scanner_extensions(
             if conservative
             else set()
         )
-        for key in ("extensions", "content_routed_extensions", "scanner_only_extensions"):
-            for extension in scanner_info.get(key, []):
-                extension_text = str(extension).lower()
-                if extension_text not in remote_excluded_extensions:
-                    extensions.add(extension_text)
+        extensions.update({ext.lower() for ext in declared_extensions(scanner_info)} - remote_excluded_extensions)
     return frozenset(extensions)
 
 
