@@ -795,12 +795,13 @@ class TensorFlowSavedModelScanner(BaseScanner):
 
                 for context in self._dangerous_operations(saved_model):
                     op = context.node.op
-                    self._report_operation(
-                        result,
-                        context,
-                        "TensorFlow Operation Security Check",
-                        f"Dangerous TensorFlow operation: {op}",
-                        DANGEROUS_TF_OPERATIONS[op],
+                    result.add_check(
+                        name="TensorFlow Operation Security Check",
+                        passed=False,
+                        message=f"Dangerous TensorFlow operation: {op}",
+                        severity=DANGEROUS_TF_OPERATIONS[op],
+                        location=self._build_node_location(context),
+                        details=self._build_node_details(context, {"op_type": op}),
                         why=get_tf_op_explanation(op),
                     )
 
@@ -1233,29 +1234,6 @@ class TensorFlowSavedModelScanner(BaseScanner):
         except Exception as e:  # pragma: no cover
             logger.warning("Failed to iterate TensorFlow graph: %s", redact_untrusted_error_message(e))
 
-    def _report_operation(
-        self,
-        result: ScanResult,
-        context: SavedModelNodeContext,
-        name: str,
-        message: str,
-        severity: IssueSeverity,
-        *,
-        why: str | None,
-        rule_code: str | None = None,
-        **details: Any,
-    ) -> None:
-        result.add_check(
-            name=name,
-            passed=False,
-            message=message,
-            severity=severity,
-            rule_code=rule_code,
-            location=self._build_node_location(context),
-            details=self._build_node_details(context, {"op_type": context.node.op, **details}),
-            why=why,
-        )
-
     def _analyze_saved_model(self, saved_model: Any, result: ScanResult) -> None:
         """Analyze operations, collections, then all protobuf strings in report order."""
         suspicious_op_found = False
@@ -1285,12 +1263,13 @@ class TensorFlowSavedModelScanner(BaseScanner):
                 if node.op in PYTHON_OPS:
                     self._check_python_op(node_context, result)
                 elif node.op not in DANGEROUS_TF_OPERATIONS:
-                    self._report_operation(
-                        result,
-                        node_context,
-                        "TensorFlow Operation Security Check",
-                        f"Suspicious TensorFlow operation: {redacted_op}",
-                        IssueSeverity.CRITICAL,
+                    result.add_check(
+                        name="TensorFlow Operation Security Check",
+                        passed=False,
+                        message=f"Suspicious TensorFlow operation: {redacted_op}",
+                        severity=IssueSeverity.CRITICAL,
+                        location=self._build_node_location(node_context),
+                        details=self._build_node_details(node_context, {"op_type": node.op}),
                         rule_code="S703",
                         why=get_tf_op_explanation(node.op),
                     )
@@ -1298,14 +1277,17 @@ class TensorFlowSavedModelScanner(BaseScanner):
             if node.op == "StatefulPartitionedCall" and "f" in node.attr:
                 target = node.attr["f"].func.name
                 if pattern := self._match_suspicious_function_name(target):
-                    self._report_operation(
-                        result,
-                        node_context,
-                        "StatefulPartitionedCall Security Check",
-                        f"StatefulPartitionedCall with suspicious function: {_redact_savedmodel_detail_string(target)}",
-                        IssueSeverity.WARNING,
-                        stateful_call_target=target,
-                        suspicious_pattern=pattern,
+                    redacted_name = _redact_savedmodel_detail_string(target)
+                    result.add_check(
+                        name="StatefulPartitionedCall Security Check",
+                        passed=False,
+                        message=f"StatefulPartitionedCall with suspicious function: {redacted_name}",
+                        severity=IssueSeverity.WARNING,
+                        location=self._build_node_location(node_context),
+                        details=self._build_node_details(
+                            node_context,
+                            {"op_type": node.op, "stateful_call_target": target, "suspicious_pattern": pattern},
+                        ),
                         why="StatefulPartitionedCall can execute custom functions that may contain arbitrary code.",
                     )
 
@@ -1313,13 +1295,13 @@ class TensorFlowSavedModelScanner(BaseScanner):
                 layer = match.group(0).rstrip("/")
                 if layer not in reported_layers:
                     reported_layers.add(layer)
-                    self._report_operation(
-                        result,
-                        node_context,
-                        "Lambda Layer Detection",
-                        "Lambda layer detected in graph",
-                        IssueSeverity.WARNING,
-                        layer_prefix=layer,
+                    result.add_check(
+                        name="Lambda Layer Detection",
+                        passed=False,
+                        message="Lambda layer detected in graph",
+                        severity=IssueSeverity.WARNING,
+                        location=self._build_node_location(node_context),
+                        details=self._build_node_details(node_context, {"op_type": node.op, "layer_prefix": layer}),
                         why=(
                             "Lambda layers can execute arbitrary Python code during model inference, "
                             "which poses a security risk."
@@ -1374,61 +1356,51 @@ class TensorFlowSavedModelScanner(BaseScanner):
         """Check PyFunc/PyCall operations for embedded Python code"""
         node = node_context.node
 
-        def report(name: str, message: str, **details: Any) -> None:
-            self._report_operation(
-                result,
-                node_context,
-                name,
-                f"{node.op} operation {message}",
-                IssueSeverity.CRITICAL,
-                rule_code="S902",
-                why=get_tf_op_explanation(node.op),
-                **details,
-            )
-
-        attrs = getattr(node, "attr", {})
-
-        def string_attr(name: str) -> bytes:
-            value: bytes = getattr(attrs[name], "s", b"") if name in attrs else b""
+        def string_attr(key: str) -> bytes:
+            value: bytes = node.attr[key].s if key in node.attr else b""
             return value
 
+        name = "PyFunc Code Extraction Check"
+        message = "detected (unable to extract Python code)"
+        details: dict[str, Any] = {"op_type": node.op}
         # Prefer embedded code over function references, including undecodable bodies.
         raw_code = string_attr("func") or string_attr("body")
-        if not raw_code:
-            for name in ("function_name", "f", "fn"):
-                if not (raw_reference := string_attr(name)):
+        python_code = raw_code.decode("utf-8", errors="ignore")
+        if python_code:
+            valid, error = validate_python_syntax(python_code)
+            if valid:
+                dangerous, risk = is_code_potentially_dangerous(python_code, "low")
+                name = "PyFunc Python Code Analysis"
+                message = f"contains {'dangerous' if dangerous else 'executable'} Python code"
+                details.update(
+                    code_analysis=risk if dangerous else "Contains executable code",
+                    code_preview=_safe_decoded_preview(python_code, 200),
+                    validation_status="valid_python",
+                )
+            else:
+                name = "PyFunc Code Validation"
+                message = "contains suspicious data (possibly obfuscated code)"
+                details.update(validation_error=error, data_preview=_safe_decoded_preview(python_code, 100))
+        elif not raw_code:
+            for key in ("function_name", "f", "fn"):
+                if not (raw_reference := string_attr(key)):
                     continue
                 reference = raw_reference.decode("utf-8", errors="ignore")
                 if matched := self._match_pyfunc_reference_token(reference):
-                    report(
-                        "PyFunc Function Reference Check",
-                        f"references dangerous function: {_redact_savedmodel_detail_string(reference)}",
-                        function_reference=reference,
-                        suspicious_pattern=matched,
-                    )
-                    return
-        python_code = raw_code.decode("utf-8", errors="ignore")
-        if not python_code:
-            report("PyFunc Code Extraction Check", "detected (unable to extract Python code)")
-            return
+                    name = "PyFunc Function Reference Check"
+                    message = f"references dangerous function: {_redact_savedmodel_detail_string(reference)}"
+                    details.update(function_reference=reference, suspicious_pattern=matched)
+                    break
 
-        is_valid, error = validate_python_syntax(python_code)
-        if not is_valid:
-            report(
-                "PyFunc Code Validation",
-                "contains suspicious data (possibly obfuscated code)",
-                validation_error=error,
-                data_preview=_safe_decoded_preview(python_code, 100),
-            )
-            return
-
-        dangerous, risk = is_code_potentially_dangerous(python_code, "low")
-        report(
-            "PyFunc Python Code Analysis",
-            f"contains {'dangerous' if dangerous else 'executable'} Python code",
-            code_analysis=risk if dangerous else "Contains executable code",
-            code_preview=_safe_decoded_preview(python_code, 200),
-            validation_status="valid_python",
+        result.add_check(
+            name=name,
+            passed=False,
+            message=f"{node.op} operation {message}",
+            rule_code="S902",
+            severity=IssueSeverity.CRITICAL,
+            location=self._build_node_location(node_context),
+            details=self._build_node_details(node_context, details),
+            why=get_tf_op_explanation(node.op),
         )
 
     def _scan_keras_metadata(self, path: str, result: ScanResult, *, add_integrity_check: bool = False) -> None:
