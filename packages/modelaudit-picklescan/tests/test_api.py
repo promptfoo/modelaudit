@@ -709,11 +709,12 @@ def ultralytics_head(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _getattr_invocation(report: PickleReport) -> Mapping[str, Any]:
-    return next(
+    invocation: Mapping[str, Any] = next(
         invocation
         for invocation in report.metadata["callable_invocations"]
         if invocation.get("import_reference") == "__builtin__.getattr"
     )
+    return invocation
 
 
 @pytest.mark.parametrize(
