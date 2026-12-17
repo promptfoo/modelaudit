@@ -4789,3 +4789,24 @@ def test_source_stability_diagnostics_preserve_public_fail_closed_report() -> No
     assert report.errors[-1].details["analysis_incomplete"] is True
     assert report.errors[-1].details["source_stability_reason"] == "resolution_fingerprint_changed"
     assert report.errors[-1].details["source_stability_details"] == details
+
+
+def test_nested_global_paths_are_distinct_from_referenced_names() -> None:
+    # Compile but never evaluate. A call result is not an attribute of its factory.
+    code = compile(
+        "top = package.factory().result\n"
+        "def outer():\n"
+        "    def inner():\n"
+        "        return package.child.value, other.child\n"
+        "    return package.factory, inner\n",
+        "<test>",
+        "exec",
+    )
+
+    assert [item.co_name for item in call_graph._iter_code_objects(code)] == ["<module>", "outer", "inner"]
+    assert call_graph._code_loaded_global_names(code) == {"package", "other"}
+    assert {"factory", "result", "value"} <= call_graph._code_referenced_names(code)
+    assert call_graph._code_global_attribute_paths(code) == {
+        "package": (("child", "value"), ("factory",)),
+        "other": (("child",),),
+    }

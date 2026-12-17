@@ -207,105 +207,19 @@ _SRE_COMPILE = _sre.compile
 # r"\$(?:(?P<escaped>\$)|(?P<named>(?a:[_a-z][_a-z0-9]*))|"
 # r"{(?P<braced>(?a:[_a-z][_a-z0-9]*))}|(?P<invalid>))", flags=98.
 # Keep the reference independent of mutable Python compiler functions and caches.
+# Both the named and braced alternatives match the same ASCII identifier.
+_TEMPLATE_NAME_START = (31, 7, 16, 95, 22, 97, 122, 0)
+_TEMPLATE_NAME_REST = (24, 16, 0, 4294967295, 31, 11, 9, 0, 67043328, 2147483648, 134217726, 0, 0, 0, 0, 0, 1)
+_TEMPLATE_IDENTIFIER = (*_TEMPLATE_NAME_START, *_TEMPLATE_NAME_REST)
 _TEMPLATE_PATTERN_CODE = (
-    14,
-    8,
-    1,
-    1,
-    4294967295,
-    1,
-    1,
-    36,
-    0,
-    16,
-    36,
-    7,
-    9,
-    17,
-    0,
-    16,
-    36,
-    17,
-    1,
-    15,
-    77,
-    32,
-    17,
-    2,
-    31,
-    7,
-    16,
-    95,
-    22,
-    97,
-    122,
-    0,
-    24,
-    16,
-    0,
-    4294967295,
-    31,
-    11,
-    9,
-    0,
-    67043328,
-    2147483648,
-    134217726,
-    0,
-    0,
-    0,
-    0,
-    0,
-    1,
-    17,
-    3,
-    15,
-    45,
-    36,
-    16,
-    123,
-    17,
-    4,
-    31,
-    7,
-    16,
-    95,
-    22,
-    97,
-    122,
-    0,
-    24,
-    16,
-    0,
-    4294967295,
-    31,
-    11,
-    9,
-    0,
-    67043328,
-    2147483648,
-    134217726,
-    0,
-    0,
-    0,
-    0,
-    0,
-    1,
-    17,
-    5,
-    16,
-    125,
-    15,
-    9,
-    7,
-    17,
-    6,
-    17,
-    7,
-    15,
-    2,
-    0,
-    1,
+    # Prefix and escaped dollar.
+    *(14, 8, 1, 1, 4294967295, 1, 1, 36, 0, 16, 36, 7),
+    *(9, 17, 0, 16, 36, 17, 1, 15, 77),
+    # Named and braced groups.
+    *(32, 17, 2, *_TEMPLATE_IDENTIFIER, 17, 3, 15, 45),
+    *(36, 16, 123, 17, 4, *_TEMPLATE_IDENTIFIER, 17, 5, 16, 125, 15, 9),
+    # Empty invalid group, end of branch and success.
+    *(7, 17, 6, 17, 7, 15, 2, 0, 1),
 )
 _REGEX_SUB_METHOD_TYPE = type(re.compile("").sub)
 _CONTROLLED_GETATTR_DISPATCH_SINK = "builtins.getattr.__call__"
@@ -469,90 +383,78 @@ _FROZEN_IMPORTLIB_EXTERNAL_NAMESPACE = (
 _IMPORT_RUNTIME_BUILTINS = _FROZEN_IMPORTLIB_NAMESPACE.get("__builtins__")
 
 
+def _iter_code_objects(code: CodeType) -> Iterator[CodeType]:
+    """Visit code constants in definition order without recursing through nested functions."""
+    pending = [code]
+    while pending:
+        current = pending.pop()
+        yield current
+        pending.extend(value for value in reversed(current.co_consts) if isinstance(value, CodeType))
+
+
 def _code_referenced_names(code: CodeType) -> set[str]:
-    names = set(code.co_names)
-    for value in code.co_consts:
-        if isinstance(value, CodeType):
-            names.update(_code_referenced_names(value))
-    return names
+    return {name for nested in _iter_code_objects(code) for name in nested.co_names}
 
 
 def _code_loaded_global_names(code: CodeType) -> set[str]:
-    names = {
+    return {
         instruction.argval
-        for instruction in dis.get_instructions(code)
+        for nested in _iter_code_objects(code)
+        for instruction in dis.get_instructions(nested)
         if instruction.opname in {"LOAD_GLOBAL", "LOAD_NAME"} and type(instruction.argval) is str
     }
-    for value in code.co_consts:
-        if isinstance(value, CodeType):
-            names.update(_code_loaded_global_names(value))
-    return names
 
 
-def _module_missing_loaded_global_names(
-    namespace: dict[str, object],
-) -> frozenset[str]:
-    names: set[str] = set()
+def _namespace_functions(namespace: dict[str, object]) -> Iterator[FunctionType]:
+    """Inspect importlib functions and class members without binding descriptors."""
     for value in namespace.values():
-        functions: tuple[FunctionType, ...] = ()
         if isinstance(value, FunctionType):
-            functions = (value,)
+            yield value
         elif type(value) is type:
-            functions = tuple(
-                function
-                for member in type.__getattribute__(value, "__dict__").values()
-                for function in (member.__func__ if isinstance(member, classmethod | staticmethod) else member,)
-                if isinstance(function, FunctionType)
-            )
-        for function in functions:
-            if function.__globals__ is namespace:
-                names.update(_code_loaded_global_names(function.__code__))
-    return frozenset(name for name in names if name not in namespace)
+            for member in type.__getattribute__(value, "__dict__").values():
+                function = member.__func__ if isinstance(member, classmethod | staticmethod) else member
+                if isinstance(function, FunctionType):
+                    yield function
+
+
+def _module_missing_loaded_global_names(namespace: dict[str, object]) -> frozenset[str]:
+    return frozenset(
+        name
+        for function in _namespace_functions(namespace)
+        if function.__globals__ is namespace
+        for name in _code_loaded_global_names(function.__code__)
+        if name not in namespace
+    )
 
 
 def _code_global_attribute_paths(code: CodeType) -> Mapping[str, tuple[tuple[str, ...], ...]]:
     paths: dict[str, set[tuple[str, ...]]] = {}
-    instructions = tuple(dis.get_instructions(code))
-    for index, instruction in enumerate(instructions):
-        if instruction.opname not in {"LOAD_GLOBAL", "LOAD_NAME"} or type(instruction.argval) is not str:
-            continue
-        attributes: list[str] = []
-        for following in instructions[index + 1 :]:
-            if following.opname not in {"LOAD_ATTR", "LOAD_METHOD"} or type(following.argval) is not str:
-                break
-            attributes.append(following.argval)
-        if attributes:
-            paths.setdefault(instruction.argval, set()).add(tuple(attributes))
-    for value in code.co_consts:
-        if not isinstance(value, CodeType):
-            continue
-        for name, nested_paths in _code_global_attribute_paths(value).items():
-            paths.setdefault(name, set()).update(nested_paths)
+    for nested in _iter_code_objects(code):
+        instructions = tuple(dis.get_instructions(nested))
+        for index, instruction in enumerate(instructions):
+            if instruction.opname not in {"LOAD_GLOBAL", "LOAD_NAME"} or type(instruction.argval) is not str:
+                continue
+            attributes: list[str] = []
+            for next_index in range(index + 1, len(instructions)):
+                following = instructions[next_index]
+                if following.opname not in {"LOAD_ATTR", "LOAD_METHOD"} or type(following.argval) is not str:
+                    break
+                attributes.append(following.argval)
+            if attributes:
+                paths.setdefault(instruction.argval, set()).add(tuple(attributes))
     return MappingProxyType({name: tuple(sorted(name_paths)) for name, name_paths in paths.items()})
 
 
 def _import_runtime_builtin_names() -> tuple[str, ...]:
     if type(_IMPORT_RUNTIME_BUILTINS) is not dict:
         return ()
-    names: set[str] = set()
-    for module_namespace in (_FROZEN_IMPORTLIB_NAMESPACE, _FROZEN_IMPORTLIB_EXTERNAL_NAMESPACE):
-        for value in module_namespace.values():
-            functions: tuple[FunctionType, ...] = ()
-            if isinstance(value, FunctionType):
-                functions = (value,)
-            elif type(value) is type:
-                functions = tuple(
-                    function
-                    for member in type.__getattribute__(value, "__dict__").values()
-                    for function in (member.__func__ if isinstance(member, classmethod | staticmethod) else member,)
-                    if isinstance(function, FunctionType)
-                )
-            for function in functions:
-                names.update(
-                    name
-                    for name in _code_referenced_names(function.__code__)
-                    if name not in module_namespace and name in _IMPORT_RUNTIME_BUILTINS
-                )
+    names = {
+        name
+        for namespace in (_FROZEN_IMPORTLIB_NAMESPACE, _FROZEN_IMPORTLIB_EXTERNAL_NAMESPACE)
+        for function in _namespace_functions(namespace)
+        for name in _code_referenced_names(function.__code__)
+        if name not in namespace and name in _IMPORT_RUNTIME_BUILTINS
+    }
     return tuple(sorted(names))
 
 
@@ -861,25 +763,12 @@ _LoadedInterpreterModuleState = tuple[
     object | None,
 ]
 _LoadedInterpreterReferenceState = tuple[bool, object | None]
+_AttributeDependency = tuple[tuple[str, ...], _RuntimeValueSnapshot, tuple[_RuntimeValueSnapshot, ...]]
+_GlobalSnapshot = tuple[str, _RuntimeValueSnapshot, tuple[_AttributeDependency, ...], bool]
 _FunctionReferencedGlobalsSnapshot = tuple[
     FunctionType,
     object,
-    tuple[
-        tuple[
-            str,
-            _RuntimeValueSnapshot,
-            tuple[
-                tuple[
-                    tuple[str, ...],
-                    _RuntimeValueSnapshot,
-                    tuple[_RuntimeValueSnapshot, ...],
-                ],
-                ...,
-            ],
-            bool,
-        ],
-        ...,
-    ],
+    tuple[_GlobalSnapshot, ...],
     object,
     tuple[tuple[str, _RuntimeValueSnapshot], ...],
 ]
@@ -1099,31 +988,11 @@ def _trusted_executable_value_snapshot(value: object) -> _TrustedExecutableValue
         globals_seen += len(global_names) + len(builtin_names)
         if globals_seen > _MAX_TRUSTED_REFERENCE_GLOBALS:
             return _runtime_value_snapshot(value), tuple(referenced_globals), False
-        global_snapshots: list[
-            tuple[
-                str,
-                _RuntimeValueSnapshot,
-                tuple[
-                    tuple[
-                        tuple[str, ...],
-                        _RuntimeValueSnapshot,
-                        tuple[_RuntimeValueSnapshot, ...],
-                    ],
-                    ...,
-                ],
-                bool,
-            ]
-        ] = []
+        global_snapshots: list[_GlobalSnapshot] = []
         for name in global_names:
             global_value = globals_namespace[name]
             mutable_state_safe = _trusted_mutable_global_state_is_safe(function, name, global_value)
-            dependency_snapshots: list[
-                tuple[
-                    tuple[str, ...],
-                    _RuntimeValueSnapshot,
-                    tuple[_RuntimeValueSnapshot, ...],
-                ]
-            ] = []
+            dependency_snapshots: list[_AttributeDependency] = []
             for path in () if mutable_state_safe else attribute_paths.get(name, ()):
                 resolved, dependency, dispatch_dependencies = _runtime_attribute_path_without_hooks(global_value, path)
                 if not resolved:
@@ -3230,13 +3099,6 @@ def _trusted_source_code_objects(source_path: str) -> tuple[CodeType, ...]:
     except Exception:
         return ()
     return tuple(_iter_code_objects(module_code))
-
-
-def _iter_code_objects(code: CodeType) -> Iterator[CodeType]:
-    yield code
-    for constant in code.co_consts:
-        if isinstance(constant, CodeType):
-            yield from _iter_code_objects(constant)
 
 
 def _trusted_python_module_source_path(module_name: str) -> Path | None:
