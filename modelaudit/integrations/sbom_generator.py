@@ -623,8 +623,8 @@ def _generate_sbom(
         for path, digest in _component_files(source, trusted_metadata_paths):
             metadata = file_meta.get(path)
             if not typed:
-                if metadata is not None and hasattr(metadata, "model_dump"):
-                    metadata = metadata.model_dump()
+                # A false metadata record means absent, except when explicitly serialized.
+                metadata = metadata.model_dump() if hasattr(metadata, "model_dump") else metadata or {}
                 if not isinstance(metadata, dict):
                     metadata = {}
 

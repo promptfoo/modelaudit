@@ -1274,3 +1274,19 @@ def test_legacy_sbom_source_can_match_an_issue_without_a_location() -> None:
     report = {"file_metadata": {path: metadata}, "issues": issues}
     components = json.loads(generate_sbom([path], report))["components"]
     assert _component_property_values(components, "risk_score") == {path: "6"}
+
+
+def test_legacy_sbom_treats_false_metadata_as_absent() -> None:
+    class MissingMetadata(dict[str, Any]):
+        def __bool__(self) -> bool:
+            return False
+
+    path, other = "s3://example/original.pkl", "s3://example/other.pkl"
+    meta = MissingMetadata(source_identity={"producer": "stream", "path": other}, file_size=456)
+    report = {
+        "file_metadata": {path: meta},
+        "issues": [MappingProxyType({"location": path, "severity": "critical"})],
+    }
+    components = json.loads(generate_sbom([path], report))["components"]
+    assert _component_property_values(components, "risk_score") == {path: "5"}
+    assert _component_property_values(components, "size") == {path: "0"}
