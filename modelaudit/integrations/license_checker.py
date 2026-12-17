@@ -237,7 +237,7 @@ def _licenses(content: str, lowered: str) -> list[LicenseInfo]:
     if not any(term in lowered for term in _LICENSE_PREFILTER_TERMS):
         return []
     return [
-        LicenseInfo(**info, source="file_header", confidence=0.8)
+        LicenseInfo(**info, source="file_header", confidence=0.8, url=None, text=None)
         for pattern, info in _COMPILED_LICENSE_PATTERNS
         if pattern.search(content)
     ]

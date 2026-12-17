@@ -67,6 +67,8 @@ class TestLicenseDetection:
         path = tmp_path / "header"
         path.write_text(header)
         [license_info] = scan_for_license_headers(str(path))
+        exported = license_info.model_dump(exclude_unset=True)
+        assert exported["url"] is None and exported["text"] is None
         assert license_info.spdx_id == identifier
         assert license_info.commercial_allowed is commercial
         assert (license_info.source, license_info.confidence) == ("file_header", 0.8)
