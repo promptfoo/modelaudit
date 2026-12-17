@@ -16,8 +16,8 @@ from modelaudit.detectors.suspicious_symbols import (
     SUSPICIOUS_LAYER_TYPES,
 )
 
-from ..config.explanations import get_cve_2025_1550_explanation
-from ._evidence_redaction import redact_evidence_string, redact_evidence_value
+from ..config.explanations import get_cve_2024_3660_explanation, get_cve_2025_1550_explanation
+from ._evidence_redaction import redact_evidence_mapping_key, redact_evidence_string, redact_evidence_value
 from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, IssueSeverity, ScanResult
 
 # Importable module roots that are explicitly dangerous when referenced in config.json.
@@ -740,9 +740,28 @@ class KerasConfigScope(Enum):
         return KerasConfigScope.CONFIG
 
 
+class LayerCounts:
+    """Keep distinct class identities even if their displayed names collide."""
+
+    def __init__(self) -> None:
+        self.counts: dict[str, int] = {}
+        self._keys: dict[tuple[bool, str], str] = {}
+        self._next: dict[str, int] = {}
+
+    def add(self, layer_class: Any) -> None:
+        valid = isinstance(layer_class, str)
+        label = layer_class if valid else f"<invalid:{type(layer_class).__name__}>"
+        identity = (valid, label)
+        if identity not in self._keys:
+            self._keys[identity] = redact_evidence_mapping_key(label, self.counts, next_occurrences=self._next)
+        key = self._keys[identity]
+        self.counts[key] = self.counts.get(key, 0) + 1
+
+
 class BaseKerasScanner(BaseScanner):
     """Security checks on serialized Keras configuration in H5 and ZIP containers."""
 
+    _MODEL_CONTAINER_CLASSES: ClassVar[frozenset[str]] = frozenset({"Model", "Functional", "Sequential"})
     _CONFIG_SYMBOL_FIELDS: ClassVar[tuple[str, ...]] = ("config", "registered_name", "function_name")
 
     def __init__(self, config: dict[str, Any] | None = None):
@@ -784,6 +803,167 @@ class BaseKerasScanner(BaseScanner):
         scope: KerasConfigScope = KerasConfigScope.CONFIG,
     ) -> None:
         """Inspect nested objects within the container's traversal budget."""
+
+    def _invalid_config_type(
+        self,
+        result: ScanResult,
+        reason: str,
+        field: str,
+        value: Any,
+        expected: type,
+        *,
+        location: str | None = None,
+        check: str | None = None,
+        index: int | None = None,
+        **details: Any,
+    ) -> None:
+        """Report malformed input without losing the first incomplete-scan reason."""
+        self._mark_inconclusive_scan_result(result, f"{self.name}_{reason}")
+        if location is None:
+            location = self.current_file_path
+            if self.name == "keras_zip":
+                location += "/config.json"
+        details.update(actual_type=type(value).__name__, expected_type=expected.__name__)
+        if index is not None:
+            details["index"] = index
+        result.add_check(
+            name=check or f"{field.replace('_', ' ').title()} Type Validation",
+            passed=False,
+            message=f"Invalid {field} type: expected {expected.__name__}, got {type(value).__name__}",
+            rule_code="S902",
+            severity=IssueSeverity.WARNING if expected is str else IssueSeverity.INFO,
+            location=location,
+            details=details,
+        )
+
+    def _check_model_class(self, model_config: dict[str, Any], result: ScanResult) -> str | None:
+        model_class = model_config.get("class_name", "")
+        if isinstance(model_class, str):
+            result.metadata["model_class"] = redact_evidence_string(model_class)
+            check_subclassed_model(model_class, result, self.current_file_path)
+        else:
+            result.metadata["model_class"] = f"<invalid:{type(model_class).__name__}>"
+            self._invalid_config_type(result, "model_class_invalid_type", "model class", model_class, str)
+            model_class = None
+        # Root configs can themselves be serialized callables.
+        self._check_layer_module_references(model_config, result, "model_config", scope=None)
+        return model_class
+
+    def _model_layers(self, model_config: dict[str, Any], result: ScanResult, model_class: str | None) -> list[Any]:
+        """ZIP accepts a single layer, while H5 containers require a layers list."""
+        config = model_config.get("config")
+        h5 = self.name == "keras_h5"
+        if isinstance(config, dict):
+            if "layers" in config:
+                layers = config["layers"]
+                if isinstance(layers, list):
+                    return layers
+                self._invalid_config_type(result, "model_layers_invalid_type", "layers", layers, list)
+                return []
+            if not h5 and "layer" in config:
+                layer = config["layer"]
+                if isinstance(layer, dict):
+                    return [layer]
+                self._invalid_config_type(
+                    result, "model_layer_invalid_type", "layer", layer, dict, check="Single Layer Type Validation"
+                )
+        elif "config" in model_config and not (h5 and config is None):
+            self._invalid_config_type(
+                result,
+                "model_config_structure_invalid",
+                "model config.config" if h5 else "model config",
+                config,
+                dict,
+                check="Model Config Structure Validation",
+            )
+            return []
+
+        if h5 and model_class in self._MODEL_CONTAINER_CLASSES:
+            self._mark_inconclusive_scan_result(result, "keras_h5_model_layers_missing")
+            result.add_check(
+                name="Layers Presence Validation",
+                passed=False,
+                message=f"Model config for {result.metadata['model_class']} is missing required layers list",
+                rule_code="S902",
+                severity=IssueSeverity.INFO,
+                location=self.current_file_path,
+                details={"model_class": result.metadata["model_class"], "expected_key": "config.layers"},
+            )
+        elif h5 and config is None:
+            result.add_check(
+                name="Model Config Structure Validation",
+                passed=True,
+                message="Keras model config has no layer configuration",
+                location=self.current_file_path,
+                details={"model_class": result.metadata["model_class"]},
+            )
+        return []
+
+    @staticmethod
+    def _format_keras_version_context(keras_version: Any) -> str:
+        if isinstance(keras_version, str):
+            return f"keras_version '{keras_version}' is non-canonical"
+        return "keras_version is unavailable"
+
+    def _report_lambda_injection(self, result: ScanResult, layer_name: str, vulnerable: bool | None) -> None:
+        """Report CVE-2024-3660 using the format-specific version assessment."""
+        h5 = self.name == "keras_h5"
+        version = result.metadata.get("keras_version")
+        location = f"{self.current_file_path} (layer: {layer_name})"
+        details = {"layer_name": layer_name, "layer_class": "Lambda", "keras_version": version}
+        if vulnerable is False:
+            if not h5:
+                result.add_check(
+                    name="Lambda Version Risk Check",
+                    passed=True,
+                    message=(
+                        f"Lambda layer '{layer_name}' detected with Keras {version}; "
+                        "outside known CVE-2024-3660 vulnerable range (<2.13.0)"
+                    ),
+                    location=location,
+                    details=details,
+                )
+            return
+
+        if vulnerable is None:
+            details["parse_status"] = "unknown"
+        details.update(
+            {
+                "cve_id": "CVE-2024-3660",
+                "cvss": 9.8,
+                "cwe": "CWE-94",
+                "description": "Lambda layer deserialization can enable arbitrary code injection.",
+            }
+        )
+        if vulnerable is None:
+            details["affected_versions"] = "Keras < 2.13" if h5 else "Keras < 2.13.0"
+        details["remediation"] = "Remove Lambda layers or upgrade Keras to >= 2.13"
+        if vulnerable:
+            result.add_check(
+                name="CVE-2024-3660: Lambda Layer Code Injection",
+                passed=False,
+                message=(
+                    f"CVE-2024-3660: Lambda layer '{layer_name}' in Keras {version} enables "
+                    "arbitrary code injection during model loading"
+                ),
+                severity=IssueSeverity.CRITICAL,
+                location=location,
+                details=details,
+                why=get_cve_2024_3660_explanation("lambda_code_injection"),
+            )
+        else:
+            context = " in H5 model" if h5 else ""
+            result.add_check(
+                name="Lambda Layer Code Injection Risk (Version Unknown)" if h5 else "Lambda Risk (Version Unknown)",
+                passed=False,
+                message=(
+                    f"Lambda layer '{layer_name}' detected{context} but {self._format_keras_version_context(version)}; "
+                    "cannot confidently attribute CVE-2024-3660 without reliable version context"
+                ),
+                severity=IssueSeverity.WARNING,
+                location=location,
+                details=details,
+            )
 
     def _check_training_objects(
         self, config: dict[str, Any], result: ScanResult, context: str, optimizer_key: str

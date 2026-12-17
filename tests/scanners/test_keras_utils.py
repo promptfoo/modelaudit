@@ -15,6 +15,7 @@ from modelaudit.scanners.keras_utils import (
     find_lambda_dangerous_patterns,
     is_known_safe_keras_layer_class,
 )
+from modelaudit.scanners.keras_zip_scanner import KerasZipScanner
 from tests.helpers.text import LowerCountingText as _LowerCountingText
 
 
@@ -231,3 +232,24 @@ def test_subclassed_model_finding_redacts_secret_assignment_without_redacting_id
     assert secret_result.checks[0].details["model_class"] == "token=<redacted>"
     assert secret not in secret_result.checks[0].message
     assert benign_result.checks[0].details["model_class"] == "CustomTokenLayer"
+
+
+@pytest.mark.parametrize("scanner_class", [KerasH5Scanner, KerasZipScanner])
+def test_malformed_layer_cannot_hide_following_lambda(
+    scanner_class: type[KerasH5Scanner] | type[KerasZipScanner],
+) -> None:
+    scanner = scanner_class()
+    result = ScanResult(scanner.name)
+    layers = [
+        {"class_name": []},
+        {"class_name": "<invalid:list>"},
+        {"class_name": "Lambda", "config": {"function": {"module": "os", "config": "system"}}},
+    ]
+    scanner._scan_model_config({"class_name": "Sequential", "config": {"layers": layers}}, result)
+
+    assert f"{scanner.name}_layer_class_invalid_type" in result.metadata["scan_outcome_reasons"]
+    assert result.metadata["layer_counts"] == {"<invalid:list>": 1, "<invalid:list>[2]": 1, "Lambda": 1}
+    assert any(
+        issue.severity is IssueSeverity.CRITICAL and "potentially dangerous module or function" in issue.message
+        for issue in result.issues
+    )

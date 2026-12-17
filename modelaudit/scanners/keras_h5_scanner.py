@@ -17,14 +17,12 @@ from modelaudit.utils.helpers.code_validation import (
 )
 
 from ..config.explanations import (
-    get_cve_2024_3660_explanation,
     get_cve_2025_9905_explanation,
     get_cve_2026_1669_explanation,
     get_pattern_explanation,
 )
 from ..utils.file.hdf5 import find_hdf5_signature_offset
 from ._evidence_redaction import (
-    redact_evidence_mapping_key,
     redact_evidence_string,
     redact_evidence_value,
     redact_untrusted_error_message,
@@ -34,9 +32,9 @@ from .base import DEFAULT_MAX_FILE_READ_SIZE, IssueSeverity, ScanResult
 from .keras_utils import (
     BaseKerasScanner,
     KerasConfigScope,
+    LayerCounts,
     check_lambda_dict_function,
     check_lambda_list_function,
-    check_subclassed_model,
     is_known_safe_keras_layer_class,
 )
 
@@ -427,7 +425,6 @@ class KerasH5Scanner(BaseKerasScanner):
     _HDF5_ATTRIBUTE_WORKER_MEMORY_BYTES: ClassVar[int] = 256 * 1024 * 1024
     _HDF5_ATTRIBUTE_WORKER_TIMEOUT_SECONDS: ClassVar[float] = 15.0
     _MAX_SERIALIZED_CONFIG_NODES: ClassVar[int] = 10_000
-    _MODEL_CONTAINER_CLASSES: ClassVar[frozenset[str]] = frozenset({"Model", "Functional", "Sequential"})
     _WRAPPED_LAYER_SCAN_MODEL: ClassVar[dict[str, Any]] = {"class_name": "Sequential", "config": {"layers": []}}
 
     def __init__(self, config: dict[str, Any] | None = None):
@@ -2107,15 +2104,13 @@ class KerasH5Scanner(BaseKerasScanner):
     def _scan_training_config(self, training_config: Any, result: ScanResult) -> None:
         """Inspect training_config for custom metrics and losses."""
         if not isinstance(training_config, dict):
-            self._mark_inconclusive_scan_result(result, "keras_h5_training_config_invalid_type")
-            result.add_check(
-                name="Training Config Type Validation",
-                passed=False,
-                message=f"Invalid training config type: expected dict, got {type(training_config).__name__}",
-                severity=IssueSeverity.INFO,
+            self._invalid_config_type(
+                result,
+                "training_config_invalid_type",
+                "training config",
+                training_config,
+                dict,
                 location=f"{self.current_file_path} (training_config)",
-                details={"actual_type": type(training_config).__name__, "expected_type": "dict"},
-                rule_code="S902",
             )
             return
 
@@ -2128,110 +2123,13 @@ class KerasH5Scanner(BaseKerasScanner):
     ) -> None:
         """Scan the model configuration for suspicious elements"""
 
-        # Check model class name
-        model_class = model_config.get("class_name", "")
-        model_class_is_string = isinstance(model_class, str)
-        redacted_model_class = (
-            redact_evidence_string(model_class) if model_class_is_string else f"<invalid:{type(model_class).__name__}>"
-        )
-        result.metadata["model_class"] = redacted_model_class
-
-        # Check for subclassed models (custom class names)
-        if model_class_is_string:
-            check_subclassed_model(model_class, result, self.current_file_path)
-        else:
-            self._mark_inconclusive_scan_result(result, "keras_h5_model_class_invalid_type")
-            result.add_check(
-                name="Model Class Type Validation",
-                passed=False,
-                message=f"Invalid model class type: expected str, got {type(model_class).__name__}",
-                rule_code="S902",
-                severity=IssueSeverity.WARNING,
-                location=self.current_file_path,
-                details={"actual_type": type(model_class).__name__, "expected_type": "str"},
-            )
-        self._check_layer_module_references(model_config, result, "model_config", scope=None)
-
-        # Collect all layers
-        layers = []
-        config_value = model_config.get("config")
-        if config_value is None:
-            if model_class_is_string and model_class in self._MODEL_CONTAINER_CLASSES:
-                self._mark_inconclusive_scan_result(result, "keras_h5_model_layers_missing")
-                result.add_check(
-                    name="Layers Presence Validation",
-                    passed=False,
-                    message=f"Model config for {redacted_model_class} is missing required layers list",
-                    rule_code="S902",
-                    severity=IssueSeverity.INFO,
-                    location=self.current_file_path,
-                    details={"model_class": redacted_model_class, "expected_key": "config.layers"},
-                )
-            else:
-                result.add_check(
-                    name="Model Config Structure Validation",
-                    passed=True,
-                    message="Keras model config has no layer configuration",
-                    location=self.current_file_path,
-                    details={"model_class": redacted_model_class},
-                )
-        elif not isinstance(config_value, dict):
-            self._mark_inconclusive_scan_result(result, "keras_h5_model_config_structure_invalid")
-            result.add_check(
-                name="Model Config Structure Validation",
-                passed=False,
-                message=f"Invalid model config.config type: expected dict, got {type(config_value).__name__}",
-                rule_code="S902",
-                severity=IssueSeverity.INFO,
-                location=self.current_file_path,
-                details={"actual_type": type(config_value).__name__, "expected_type": "dict"},
-            )
-        elif "layers" in config_value:
-            layers_value = config_value["layers"]
-            if isinstance(layers_value, list):
-                layers = layers_value
-            else:
-                self._mark_inconclusive_scan_result(result, "keras_h5_model_layers_invalid_type")
-                result.add_check(
-                    name="Layers Type Validation",
-                    passed=False,
-                    message=f"Invalid layers type: expected list, got {type(layers_value).__name__}",
-                    rule_code="S902",
-                    severity=IssueSeverity.INFO,
-                    location=self.current_file_path,
-                    details={"actual_type": type(layers_value).__name__, "expected_type": "list"},
-                )
-        elif model_class_is_string and model_class in self._MODEL_CONTAINER_CLASSES:
-            self._mark_inconclusive_scan_result(result, "keras_h5_model_layers_missing")
-            result.add_check(
-                name="Layers Presence Validation",
-                passed=False,
-                message=f"Model config for {redacted_model_class} is missing required layers list",
-                rule_code="S902",
-                severity=IssueSeverity.INFO,
-                location=self.current_file_path,
-                details={"model_class": redacted_model_class, "expected_key": "config.layers"},
-            )
-
-        # Count of each layer type
-        layer_counts: dict[str, int] = {}
-        layer_count_display_keys: dict[str, str] = {}
-        layer_count_next_occurrences: dict[str, int] = {}
+        model_class = self._check_model_class(model_config, result)
+        layers = self._model_layers(model_config, result, model_class)
+        layer_counts = LayerCounts()
         lambda_layer_count = 0
-
-        # Check each layer
         for index, layer in enumerate(layers):
             if not isinstance(layer, dict):
-                self._mark_inconclusive_scan_result(result, "keras_h5_model_layer_invalid_type")
-                result.add_check(
-                    name="Layer Type Validation",
-                    passed=False,
-                    message=f"Invalid layer type: expected dict, got {type(layer).__name__}",
-                    rule_code="S902",
-                    severity=IssueSeverity.INFO,
-                    location=self.current_file_path,
-                    details={"actual_type": type(layer).__name__, "expected_type": "dict"},
-                )
+                self._invalid_config_type(result, "model_layer_invalid_type", "layer", layer, dict)
                 continue
             layer_class = layer.get("class_name", "")
             layer_class_is_string = isinstance(layer_class, str)
@@ -2241,34 +2139,16 @@ class KerasH5Scanner(BaseKerasScanner):
                 else f"<invalid:{type(layer_class).__name__}>"
             )
             if not layer_class_is_string:
-                self._mark_inconclusive_scan_result(result, "keras_h5_layer_class_invalid_type")
-                result.add_check(
-                    name="Layer Class Type Validation",
-                    passed=False,
-                    message=f"Invalid layer class type: expected str, got {type(layer_class).__name__}",
-                    rule_code="S902",
-                    severity=IssueSeverity.WARNING,
-                    location=self.current_file_path,
-                    details={"actual_type": type(layer_class).__name__, "expected_type": "str"},
-                )
+                self._invalid_config_type(result, "layer_class_invalid_type", "layer class", layer_class, str)
             layer_config = layer.get("config", {})
             is_lambda_layer = layer_class_is_string and self._is_lambda_layer_class(layer_class)
-            layer_count_key = "Lambda" if is_lambda_layer else layer_class
             if not isinstance(layer_config, dict):
-                self._mark_inconclusive_scan_result(result, "keras_h5_layer_config_invalid_type")
-                result.add_check(
-                    name="Layer Config Type Validation",
-                    passed=False,
-                    message=f"Invalid layer config type: expected dict, got {type(layer_config).__name__}",
-                    rule_code="S902",
-                    severity=IssueSeverity.INFO,
-                    location=self.current_file_path,
-                    details={"actual_type": type(layer_config).__name__, "expected_type": "dict"},
-                )
+                self._invalid_config_type(result, "layer_config_invalid_type", "layer config", layer_config, dict)
                 layer_config = {}
 
             if is_lambda_layer:
-                layer_reference_name = f"lambda_{lambda_layer_count + 1}"
+                lambda_layer_count += 1
+                layer_reference_name = f"lambda_{lambda_layer_count}"
             else:
                 serialized_layer_name = layer.get("name")
                 config_layer_name = layer_config.get("name")
@@ -2287,180 +2167,25 @@ class KerasH5Scanner(BaseKerasScanner):
                 scope=KerasConfigScope.LEGACY_LAMBDA if is_lambda_layer else KerasConfigScope.CONFIG,
             )
 
-            # Update layer count
-            layer_count_identity = (
-                f"str:{layer_count_key}"
-                if isinstance(layer_count_key, str)
-                else f"invalid:{type(layer_count_key).__name__}"
-            )
-            redacted_layer_count_key = layer_count_display_keys.get(layer_count_identity)
-            if redacted_layer_count_key is None:
-                display_key = (
-                    layer_count_key
-                    if isinstance(layer_count_key, str)
-                    else f"<invalid:{type(layer_count_key).__name__}>"
+            layer_counts.add("Lambda" if is_lambda_layer else layer_class)
+
+            if is_lambda_layer:
+                self._check_lambda_layer(layer_config, result, layer_reference_name)
+                self._check_lambda_version(result, layer_reference_name)
+            elif layer_class_is_string and layer_class in self.suspicious_layer_types:
+                result.add_check(
+                    name="Suspicious Layer Type Detection",
+                    passed=False,
+                    message=f"Suspicious layer type found: {redacted_layer_class}",
+                    severity=IssueSeverity.CRITICAL,
+                    location=self.current_file_path,
+                    details={
+                        "layer_class": redacted_layer_class,
+                        "description": self.suspicious_layer_types[layer_class],
+                        "layer_config": redact_evidence_value(layer_config, max_string_chars=200),
+                    },
+                    rule_code="S902",
                 )
-                redacted_layer_count_key = redact_evidence_mapping_key(
-                    display_key,
-                    layer_counts,
-                    next_occurrences=layer_count_next_occurrences,
-                )
-                layer_count_display_keys[layer_count_identity] = redacted_layer_count_key
-            layer_counts[redacted_layer_count_key] = layer_counts.get(redacted_layer_count_key, 0) + 1
-
-            # Check for suspicious layer types
-            if (layer_class_is_string and layer_class in self.suspicious_layer_types) or is_lambda_layer:
-                # Special handling for Lambda layers - validate Python code
-                if is_lambda_layer:
-                    lambda_layer_count += 1
-                    layer_name = f"lambda_{lambda_layer_count}"
-                    self._check_lambda_layer(layer_config, result, layer_name)
-                    keras_version = result.metadata.get("keras_version")
-                    classification_keras_version = self._current_h5_keras_version
-
-                    # CVE-2024-3660: Lambda layers enable arbitrary code injection
-                    cve_2024_3660_status = (
-                        self._is_vulnerable_to_cve_2024_3660(classification_keras_version)
-                        if isinstance(classification_keras_version, str)
-                        else None
-                    )
-                    if cve_2024_3660_status is True:
-                        result.add_check(
-                            name="CVE-2024-3660: Lambda Layer Code Injection",
-                            passed=False,
-                            message=(
-                                f"CVE-2024-3660: Lambda layer '{layer_name}' in Keras {keras_version} enables "
-                                "arbitrary code injection during model loading"
-                            ),
-                            severity=IssueSeverity.CRITICAL,
-                            location=f"{self.current_file_path} (layer: {layer_name})",
-                            details={
-                                "layer_name": layer_name,
-                                "layer_class": "Lambda",
-                                "keras_version": keras_version,
-                                "cve_id": "CVE-2024-3660",
-                                "cvss": 9.8,
-                                "cwe": "CWE-94",
-                                "description": "Lambda layer deserialization can enable arbitrary code injection.",
-                                "remediation": "Remove Lambda layers or upgrade Keras to >= 2.13",
-                            },
-                            why=get_cve_2024_3660_explanation("lambda_code_injection"),
-                        )
-                    elif cve_2024_3660_status is None:
-                        result.add_check(
-                            name="Lambda Layer Code Injection Risk (Version Unknown)",
-                            passed=False,
-                            message=(
-                                f"Lambda layer '{layer_name}' detected in H5 model but "
-                                f"{self._format_keras_version_context(keras_version)}; cannot confidently "
-                                "attribute CVE-2024-3660 without reliable version context"
-                            ),
-                            severity=IssueSeverity.WARNING,
-                            location=f"{self.current_file_path} (layer: {layer_name})",
-                            details={
-                                "layer_name": layer_name,
-                                "layer_class": "Lambda",
-                                "keras_version": keras_version,
-                                "parse_status": "unknown",
-                                "cve_id": "CVE-2024-3660",
-                                "cvss": 9.8,
-                                "cwe": "CWE-94",
-                                "description": "Lambda layer deserialization can enable arbitrary code injection.",
-                                "affected_versions": "Keras < 2.13",
-                                "remediation": "Remove Lambda layers or upgrade Keras to >= 2.13",
-                            },
-                        )
-
-                    # CVE-2025-9905: safe_mode=True is silently ignored for H5 format
-                    vuln_status = (
-                        self._is_vulnerable_to_cve_2025_9905(classification_keras_version)
-                        if isinstance(classification_keras_version, str)
-                        else None
-                    )
-                    if vuln_status is True:
-                        result.add_check(
-                            name="CVE-2025-9905: H5 safe_mode Bypass",
-                            passed=False,
-                            message=(
-                                f"CVE-2025-9905: Lambda layer '{layer_name}' in H5 format with Keras {keras_version} - "
-                                "safe_mode=True is silently ignored for .h5/.hdf5 files"
-                            ),
-                            severity=IssueSeverity.CRITICAL,
-                            location=f"{self.current_file_path} (layer: {layer_name})",
-                            details={
-                                "layer_class": "Lambda",
-                                "layer_name": layer_name,
-                                "keras_version": keras_version,
-                                "cve_id": "CVE-2025-9905",
-                                "cvss": 7.3,
-                                "cwe": "CWE-693",
-                                "description": (
-                                    "Keras H5 format can ignore safe_mode=True for Lambda layers, "
-                                    "allowing arbitrary code execution during model load."
-                                ),
-                                "affected_versions": "Keras >= 3.0.0, < 3.11.3",
-                                "remediation": "Upgrade Keras to >= 3.11.3 or convert to .keras format",
-                            },
-                            why=get_cve_2025_9905_explanation("h5_safe_mode_bypass"),
-                        )
-                    elif vuln_status is False:
-                        result.add_check(
-                            name="H5 Lambda Version Risk Check",
-                            passed=True,
-                            message=(
-                                f"Lambda layer '{layer_name}' detected with Keras {keras_version}; "
-                                "outside known CVE-2025-9905 vulnerable range (>=3.0.0, <3.11.3)"
-                            ),
-                            location=f"{self.current_file_path} (layer: {layer_name})",
-                            details={"layer_class": "Lambda", "layer_name": layer_name, "keras_version": keras_version},
-                        )
-                    elif vuln_status is None:
-                        version_context = (
-                            self._format_keras_version_context(keras_version)
-                            if isinstance(keras_version, str)
-                            else "keras_version is unavailable"
-                        )
-                        result.add_check(
-                            name="H5 Lambda Risk (Version Unknown)",
-                            passed=False,
-                            message=(
-                                f"Lambda layer '{layer_name}' detected in H5 model but "
-                                f"{version_context}; cannot confidently attribute "
-                                "CVE-2025-9905 without reliable version context"
-                            ),
-                            severity=IssueSeverity.WARNING,
-                            location=f"{self.current_file_path} (layer: {layer_name})",
-                            details={
-                                "layer_class": "Lambda",
-                                "layer_name": layer_name,
-                                "keras_version": keras_version,
-                                "parse_status": "unknown",
-                                "cve_id": "CVE-2025-9905",
-                                "cvss": 7.3,
-                                "cwe": "CWE-693",
-                                "description": (
-                                    "Keras H5 format can ignore safe_mode=True for Lambda layers; "
-                                    "version context could not be parsed confidently."
-                                ),
-                                "affected_versions": "Keras >= 3.0.0, < 3.11.3",
-                                "remediation": "Upgrade Keras to >= 3.11.3 or convert to .keras format",
-                            },
-                        )
-                else:
-                    result.add_check(
-                        name="Suspicious Layer Type Detection",
-                        passed=False,
-                        message=f"Suspicious layer type found: {redacted_layer_class}",
-                        severity=IssueSeverity.CRITICAL,
-                        location=self.current_file_path,
-                        details={
-                            "layer_class": redacted_layer_class,
-                            "description": self.suspicious_layer_types[layer_class],
-                            "layer_config": redact_evidence_value(layer_config, max_string_chars=200),
-                        },
-                        why=get_pattern_explanation("lambda_layer") if is_lambda_layer else None,
-                        rule_code="S902",
-                    )
 
             # Detect unknown/custom layer classes not in the standard Keras set
             elif layer_class_is_string and layer_class and not is_known_safe_keras_layer_class(layer_class):
@@ -2508,7 +2233,78 @@ class KerasH5Scanner(BaseKerasScanner):
                 self._scan_wrapped_layer_config(layer_config, result)
 
         # Add layer counts to metadata
-        result.metadata["layer_counts"] = layer_counts
+        result.metadata["layer_counts"] = layer_counts.counts
+
+    def _check_lambda_version(self, result: ScanResult, layer_name: str) -> None:
+        version = self._current_h5_keras_version
+        self._report_lambda_injection(
+            result,
+            layer_name,
+            self._is_vulnerable_to_cve_2024_3660(version) if isinstance(version, str) else None,
+        )
+
+        # CVE-2025-9905: H5 deserialization can silently ignore safe_mode=True.
+        vulnerable = self._is_vulnerable_to_cve_2025_9905(version) if isinstance(version, str) else None
+        keras_version = result.metadata.get("keras_version")
+        location = f"{self.current_file_path} (layer: {layer_name})"
+        details = {"layer_class": "Lambda", "layer_name": layer_name, "keras_version": keras_version}
+        if vulnerable is False:
+            result.add_check(
+                name="H5 Lambda Version Risk Check",
+                passed=True,
+                message=(
+                    f"Lambda layer '{layer_name}' detected with Keras {keras_version}; "
+                    "outside known CVE-2025-9905 vulnerable range (>=3.0.0, <3.11.3)"
+                ),
+                location=location,
+                details=details,
+            )
+            return
+
+        if vulnerable is None:
+            details["parse_status"] = "unknown"
+        details.update(
+            {
+                "cve_id": "CVE-2025-9905",
+                "cvss": 7.3,
+                "cwe": "CWE-693",
+                "description": (
+                    "Keras H5 format can ignore safe_mode=True for Lambda layers, "
+                    "allowing arbitrary code execution during model load."
+                    if vulnerable
+                    else "Keras H5 format can ignore safe_mode=True for Lambda layers; "
+                    "version context could not be parsed confidently."
+                ),
+                "affected_versions": "Keras >= 3.0.0, < 3.11.3",
+                "remediation": "Upgrade Keras to >= 3.11.3 or convert to .keras format",
+            }
+        )
+        if vulnerable:
+            result.add_check(
+                name="CVE-2025-9905: H5 safe_mode Bypass",
+                passed=False,
+                message=(
+                    f"CVE-2025-9905: Lambda layer '{layer_name}' in H5 format with Keras {keras_version} - "
+                    "safe_mode=True is silently ignored for .h5/.hdf5 files"
+                ),
+                severity=IssueSeverity.CRITICAL,
+                location=location,
+                details=details,
+                why=get_cve_2025_9905_explanation("h5_safe_mode_bypass"),
+            )
+        else:
+            result.add_check(
+                name="H5 Lambda Risk (Version Unknown)",
+                passed=False,
+                message=(
+                    f"Lambda layer '{layer_name}' detected in H5 model but "
+                    f"{self._format_keras_version_context(keras_version)}; cannot confidently attribute "
+                    "CVE-2025-9905 without reliable version context"
+                ),
+                severity=IssueSeverity.WARNING,
+                location=location,
+                details=details,
+            )
 
     def _scan_wrapped_layer_config(self, layer_config: Any, result: ScanResult) -> None:
         """Scan wrapper-owned nested layer payloads such as `TimeDistributed.config.layer`."""
@@ -2524,16 +2320,7 @@ class KerasH5Scanner(BaseKerasScanner):
             self._scan_model_config(synthetic_model_config, result)
             return
 
-        self._mark_inconclusive_scan_result(result, "keras_h5_wrapped_layer_invalid_type")
-        result.add_check(
-            name="Wrapped Layer Type Validation",
-            passed=False,
-            message=f"Invalid wrapped layer type: expected dict, got {type(nested_layer).__name__}",
-            rule_code="S902",
-            severity=IssueSeverity.INFO,
-            location=self.current_file_path,
-            details={"actual_type": type(nested_layer).__name__, "expected_type": "dict"},
-        )
+        self._invalid_config_type(result, "wrapped_layer_invalid_type", "wrapped layer", nested_layer, dict)
 
     _CONFIG_SYMBOL_FIELDS = ("config", "registered_name", "function", "function_name")
 
@@ -2953,12 +2740,6 @@ class KerasH5Scanner(BaseKerasScanner):
             or (3, 13, 0) <= version_tuple < (3, 13, 2)
             or (version_tuple == (3, 13, 2) and is_prerelease)
         )
-
-    @staticmethod
-    def _format_keras_version_context(keras_version: Any) -> str:
-        if isinstance(keras_version, str):
-            return f"keras_version '{keras_version}' is non-canonical"
-        return "keras_version is unavailable"
 
     @staticmethod
     def _is_vulnerable_to_cve_2025_9905(version: str) -> bool | None:
