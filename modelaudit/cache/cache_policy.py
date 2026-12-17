@@ -1,5 +1,6 @@
 """Helpers for deciding which scan results are safe to persist in cache."""
 
+import sys
 from typing import Any
 
 from modelaudit.models import _metadata_has_incomplete_coverage, _record_is_clean_runtime_version_skip
@@ -86,13 +87,18 @@ def should_cache_scan_result(scan_result: dict[str, Any]) -> bool:
 
 def _metadata_disqualifies_cache(metadata: Any) -> bool:
     """Check all result details, even when a finding also has children."""
-    pending = [metadata]
-    seen: set[int] = set()
+    pending = [(metadata, 0)]
+    depth_limit = sys.getrecursionlimit()
+    # Keep temporary details alive so later copies cannot reuse their IDs.
+    seen: dict[int, dict[str, Any]] = {}
     while pending:
-        item = pending.pop()
+        item, depth = pending.pop()
         if not isinstance(item, dict) or id(item) in seen:
             continue
-        seen.add(id(item))
+        # A custom getter can return fresh copies of a cycle. Bail out before JSON serialization.
+        if depth >= depth_limit:
+            return True
+        seen[id(item)] = item
         if (
             _metadata_has_incomplete_coverage(item)
             or item.get("operational_error")
@@ -102,12 +108,12 @@ def _metadata_disqualifies_cache(metadata: Any) -> bool:
             or item.get("relaxed_crc") is True
         ):
             return True
-        pending.append(item.get("details"))
+        pending.append((item.get("details"), depth + 1))
         findings = item.get("findings")
         if isinstance(findings, (list, tuple, set, frozenset)):
-            pending.extend(findings)
+            pending.extend((finding, depth + 1) for finding in findings)
         else:
-            pending.append(findings)
+            pending.append((findings, depth + 1))
     return False
 
 

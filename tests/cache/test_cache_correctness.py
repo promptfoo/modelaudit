@@ -5713,3 +5713,33 @@ def test_darwin_read_attribute_queue_tracks_new_descriptor_after_capture_retry(
 def test_cached_scan_rechecks_incomplete_members(tmp_path: Path, details: dict[str, Any]) -> None:
     record = {"status": "skipped", "details": details, "message": "Incomplete probe"}
     _assert_dict_result_cacheability(tmp_path, {"success": True, "checks": [record]}, cacheable=False)
+
+
+def test_cache_rejects_incomplete_findings_with_copied_details(tmp_path: Path) -> None:
+    class Finding(dict[str, Any]):
+        def get(self, key: str, default: Any = None, /) -> Any:
+            value = super().get(key, default)
+            return value.copy() if key == "details" else value
+
+    # Earlier temporary copies can release their IDs before the next lookup.
+    findings = [Finding(details={"analysis_incomplete": True}), Finding(details={})]
+    _assert_dict_result_cacheability(tmp_path, {"success": True, "metadata": {"findings": findings}}, cacheable=False)
+
+
+def test_cache_declines_repeated_snapshots_of_a_cycle() -> None:
+    from modelaudit.cache.cache_policy import should_cache_scan_result
+
+    # Bound the fixture itself in case a future traversal loses its depth guard.
+    budget = iter(range(sys.getrecursionlimit() + 1))
+
+    class Snapshot(dict[str, Any]):
+        def get(self, key: str, default: Any = None, /) -> Any:
+            value = super().get(key, default)
+            if isinstance(value, dict):
+                next(budget)
+                return Snapshot(value)
+            return value
+
+    cycle = Snapshot()
+    cycle["details"] = cycle
+    assert not should_cache_scan_result({"success": True, "metadata": cycle})
