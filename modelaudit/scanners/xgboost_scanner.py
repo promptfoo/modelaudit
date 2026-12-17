@@ -1005,227 +1005,130 @@ class XGBoostScanner(BaseScanner):
             self._mark_inconclusive_scan_result(result, reason)
             return
 
-        # Check learner parameters for sanity
-        self._validate_learner_parameters(learner, result, path)
-
-    def _validate_learner_parameters(self, learner: dict[str, Any], result: ScanResult, path: str) -> None:
-        """Validate XGBoost learner parameters for suspicious values."""
-        # Check for gradient booster
-        gradient_booster = learner.get("gradient_booster")
-        if "gradient_booster" in learner and not isinstance(gradient_booster, dict):
-            self._record_invalid_json_structure(
-                result,
-                path,
-                field="learner.gradient_booster",
-                expected_type="dict",
-                value=gradient_booster,
-            )
-        elif isinstance(gradient_booster, dict):
-            model = gradient_booster.get("model")
-            if "model" in gradient_booster and not isinstance(model, dict):
-                self._record_invalid_json_structure(
-                    result,
-                    path,
-                    field="learner.gradient_booster.model",
-                    expected_type="dict",
-                    value=model,
-                )
-            elif isinstance(model, dict):
-                # Check number of trees
-                trees = model.get("trees", [])
-                if not isinstance(trees, list):
-                    self._record_invalid_json_structure(
-                        result,
-                        path,
-                        field="learner.gradient_booster.model.trees",
-                        expected_type="list",
-                        value=trees,
-                    )
-                else:
-                    num_trees = len(trees)
-                    if num_trees > self.max_num_trees:
-                        result.add_check(
-                            name="Tree Count Validation",
-                            passed=False,
-                            message=f"Large number of trees detected: {num_trees} (threshold: {self.max_num_trees})",
-                            severity=IssueSeverity.INFO,
-                            location=path,
-                            details={"num_trees": num_trees, "max_trees": self.max_num_trees},
-                            why=(
-                                "Large tree counts may impact performance but are often legitimate in production models"
-                            ),
-                        )
-
-                    self._validate_tree_structures(trees, result, path)
-
-        # Check learner model parameters
-        params = learner.get("learner_model_param", {})
+        self._validate_booster(learner, result, path)
+        params = learner.get("learner_model_param")
         if isinstance(params, dict):
             self._validate_model_parameters(params, result, path)
 
-    def _validate_tree_structures(self, trees: list[Any], result: ScanResult, path: str) -> None:
-        """Validate individual tree structures for anomalies."""
-        invalid_tree_count = 0
-        invalid_tree_examples: list[dict[str, str]] = []
-        over_depth_trees: list[tuple[int, int]] = []
-        for i, tree in enumerate(trees):
-            if not isinstance(tree, dict):
-                invalid_tree_count = self._collect_invalid_tree_structure(
-                    invalid_tree_examples,
-                    invalid_tree_count,
-                    field=f"learner.gradient_booster.model.trees[{i}]",
-                    expected_type="dict",
-                    value=tree,
-                )
-                continue
+    def _validate_booster(self, learner: dict[str, Any], result: ScanResult, path: str) -> None:
+        """Validate each optional level before descending to the trees."""
+        parent = learner
+        field = "learner"
+        for key in ("gradient_booster", "model"):
+            if key not in parent:
+                return
+            field += f".{key}"
+            parent = parent[key]
+            if not isinstance(parent, dict):
+                self._record_invalid_structure(result, path, field, "dict", parent)
+                return
 
-            left_children = tree.get("left_children")
-            right_children = tree.get("right_children")
-            if not isinstance(left_children, list) or not isinstance(right_children, list):
-                invalid_tree_count = self._collect_invalid_tree_structure(
-                    invalid_tree_examples,
-                    invalid_tree_count,
-                    field=f"learner.gradient_booster.model.trees[{i}].children",
-                    expected_type="list",
-                    value={"left_children": left_children, "right_children": right_children},
-                )
-                continue
-            if len(left_children) != len(right_children) or len(left_children) == 0:
-                invalid_tree_count = self._collect_invalid_tree_structure(
-                    invalid_tree_examples,
-                    invalid_tree_count,
-                    field=f"learner.gradient_booster.model.trees[{i}].children",
-                    expected_type="same-length non-empty lists",
-                    value={"left_children": left_children, "right_children": right_children},
-                )
-                continue
-
-            if not self._child_indices_are_valid(left_children, right_children):
-                invalid_tree_count = self._collect_invalid_tree_structure(
-                    invalid_tree_examples,
-                    invalid_tree_count,
-                    field=f"learner.gradient_booster.model.trees[{i}].children",
-                    expected_type="in-range integer child indices",
-                    value={"left_children": left_children, "right_children": right_children},
-                )
-                continue
-
-            depth = self._compute_tree_depth(cast(list[int], left_children), cast(list[int], right_children))
-            if depth > self.max_tree_depth:
-                over_depth_trees.append((i, depth))
-
-        if invalid_tree_count:
-            self._record_invalid_tree_structures(result, path, invalid_tree_count, invalid_tree_examples)
-
-        if not over_depth_trees:
+        trees = parent.get("trees", [])
+        if not isinstance(trees, list):
+            self._record_invalid_structure(result, path, f"{field}.trees", "list", trees)
             return
 
-        first_tree_index, first_depth = over_depth_trees[0]
-        max_observed_depth = max(depth for _, depth in over_depth_trees)
-        example_trees = [{"tree_index": tree_index, "depth": depth} for tree_index, depth in over_depth_trees[:10]]
-        result.add_check(
-            name="Tree Depth Validation",
-            passed=False,
-            message=(
-                f"{len(over_depth_trees)} tree(s) have deep structure; "
-                f"first is tree {first_tree_index} at depth {first_depth} "
-                f"(threshold: {self.max_tree_depth})"
-            ),
-            severity=IssueSeverity.INFO,
-            location=path,
-            details={
-                "tree_index": first_tree_index,
-                "depth": first_depth,
-                "max_depth": self.max_tree_depth,
-                "max_observed_depth": max_observed_depth,
-                "tree_count": len(over_depth_trees),
-                "examples": example_trees,
-                "aggregated": True,
-            },
-            why="Deep trees may impact performance but can be legitimate in complex models",
-        )
+        num_trees = len(trees)
+        if num_trees > self.max_num_trees:
+            result.add_check(
+                name="Tree Count Validation",
+                passed=False,
+                message=f"Large number of trees detected: {num_trees} (threshold: {self.max_num_trees})",
+                severity=IssueSeverity.INFO,
+                location=path,
+                details={"num_trees": num_trees, "max_trees": self.max_num_trees},
+                why="Large tree counts may impact performance but are often legitimate in production models",
+            )
+        self._validate_tree_structures(trees, result, path)
 
-    @staticmethod
-    def _child_indices_are_valid(left_children: list[Any], right_children: list[Any]) -> bool:
-        child_count = len(left_children)
-        for children in (left_children, right_children):
+    def _validate_tree_structures(self, trees: list[Any], result: ScanResult, path: str) -> None:
+        """Check every tree but retain only the first ten examples of each problem."""
+        invalid_count = deep_count = max_depth = 0
+        invalid: list[dict[str, str]] = []
+        deep: list[dict[str, int]] = []
+        for index, tree in enumerate(trees):
+            depth_or_error = self._validated_tree_depth(tree)
+            if isinstance(depth_or_error, str):
+                invalid_count += 1
+                if len(invalid) < 10:
+                    field = f"learner.gradient_booster.model.trees[{index}]"
+                    actual = type(tree).__name__
+                    if isinstance(tree, dict):
+                        field += ".children"
+                        actual = "dict"  # The pair of child arrays is reported as a mapping.
+                    invalid.append({"field": field, "expected_type": depth_or_error, "actual_type": actual})
+            elif depth_or_error > self.max_tree_depth:
+                deep_count += 1
+                max_depth = max(max_depth, depth_or_error)
+                if len(deep) < 10:
+                    deep.append({"tree_index": index, "depth": depth_or_error})
+
+        if invalid:
+            self._report_structure_error(
+                result,
+                path,
+                {**invalid[0], "invalid_count": invalid_count, "examples": invalid, "aggregated": invalid_count > 1},
+            )
+        if deep:
+            first = deep[0]
+            result.add_check(
+                name="Tree Depth Validation",
+                passed=False,
+                message=(
+                    f"{deep_count} tree(s) have deep structure; "
+                    f"first is tree {first['tree_index']} at depth {first['depth']} "
+                    f"(threshold: {self.max_tree_depth})"
+                ),
+                severity=IssueSeverity.INFO,
+                location=path,
+                details={
+                    **first,
+                    "max_depth": self.max_tree_depth,
+                    "max_observed_depth": max_depth,
+                    "tree_count": deep_count,
+                    "examples": deep,
+                    "aggregated": True,
+                },
+                why="Deep trees may impact performance but can be legitimate in complex models",
+            )
+
+    @classmethod
+    def _validated_tree_depth(cls, tree: Any) -> int | str:
+        """Return the depth or the expected structure for the first invalid field."""
+        if not isinstance(tree, dict):
+            return "dict"
+        left = tree.get("left_children")
+        right = tree.get("right_children")
+        if not isinstance(left, list) or not isinstance(right, list):
+            return "list"
+        if not left or len(left) != len(right):
+            return "same-length non-empty lists"
+        child_count = len(left)
+        for children in (left, right):
             for child in children:
-                if type(child) is not int:
-                    return False
-                if child < -1 or child >= child_count:
-                    return False
-        return True
+                if type(child) is not int or not -1 <= child < child_count:
+                    return "in-range integer child indices"
+        return cls._compute_tree_depth(left, right)
 
-    @staticmethod
-    def _invalid_json_structure_detail(*, field: str, expected_type: str, value: Any) -> dict[str, str]:
-        return {
-            "field": field,
-            "expected_type": expected_type,
-            "actual_type": type(value).__name__,
-        }
+    def _record_invalid_structure(self, result: ScanResult, path: str, field: str, expected: str, value: Any) -> None:
+        self._report_structure_error(
+            result, path, {"field": field, "expected_type": expected, "actual_type": type(value).__name__}
+        )
 
-    def _collect_invalid_tree_structure(
-        self,
-        examples: list[dict[str, str]],
-        invalid_count: int,
-        *,
-        field: str,
-        expected_type: str,
-        value: Any,
-    ) -> int:
-        if len(examples) < 10:
-            examples.append(self._invalid_json_structure_detail(field=field, expected_type=expected_type, value=value))
-        return invalid_count + 1
-
-    def _record_invalid_tree_structures(
-        self,
-        result: ScanResult,
-        path: str,
-        invalid_count: int,
-        examples: list[dict[str, str]],
-    ) -> None:
-        first_invalid = examples[0]
+    def _report_structure_error(self, result: ScanResult, path: str, details: dict[str, Any]) -> None:
+        count = details.get("invalid_count", 1)
+        field = details["field"]
         result.add_check(
             name="XGBoost JSON Structure Validation",
             passed=False,
             message=(
-                f"Invalid XGBoost JSON structure at {first_invalid['field']}"
-                if invalid_count == 1
-                else (f"{invalid_count} invalid XGBoost tree structure(s); first at {first_invalid['field']}")
+                f"Invalid XGBoost JSON structure at {field}"
+                if count == 1
+                else f"{count} invalid XGBoost tree structure(s); first at {field}"
             ),
             severity=IssueSeverity.INFO,
             location=path,
-            details={
-                **first_invalid,
-                "invalid_count": invalid_count,
-                "examples": examples,
-                "aggregated": invalid_count > 1,
-            },
-            why="Malformed XGBoost JSON structure prevents complete model validation",
-        )
-        self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["json_structure_invalid"])
-
-    def _record_invalid_json_structure(
-        self,
-        result: ScanResult,
-        path: str,
-        *,
-        field: str,
-        expected_type: str,
-        value: Any,
-    ) -> None:
-        detail = self._invalid_json_structure_detail(
-            field=field,
-            expected_type=expected_type,
-            value=value,
-        )
-        result.add_check(
-            name="XGBoost JSON Structure Validation",
-            passed=False,
-            message=f"Invalid XGBoost JSON structure at {field}",
-            severity=IssueSeverity.INFO,
-            location=path,
-            details=detail,
+            details=details,
             why="Malformed XGBoost JSON structure prevents complete model validation",
         )
         self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["json_structure_invalid"])

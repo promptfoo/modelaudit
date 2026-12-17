@@ -857,6 +857,10 @@ class TestXGBoostJSONScanning:
             copy.deepcopy(deep_tree) for _ in range(25)
         ]
 
+        # The maximum must include trees beyond the ten retained examples.
+        last_tree = valid_xgboost_json["learner"]["gradient_booster"]["model"]["trees"][-1]
+        last_tree.update(left_children=[1, 2, 3, 4, -1], right_children=[-1] * 5)
+
         json_file = temp_dir / "many_deep_trees.json"
         json_file.write_text(json.dumps(valid_xgboost_json), encoding="utf-8")
 
@@ -867,7 +871,7 @@ class TestXGBoostJSONScanning:
         assert checks[0].status == CheckStatus.FAILED
         assert checks[0].details["tree_count"] == 25
         assert checks[0].details["tree_index"] == 0
-        assert checks[0].details["max_observed_depth"] == 3
+        assert checks[0].details["max_observed_depth"] == 4
         assert checks[0].details["examples"] == [{"tree_index": tree_index, "depth": 3} for tree_index in range(10)]
 
     def test_invalid_json_fails(self, temp_dir: Path, xgboost_scanner: XGBoostScanner) -> None:
