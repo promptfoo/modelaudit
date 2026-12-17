@@ -170,13 +170,10 @@ def _records_have_incomplete_coverage(
     """Return True when any issue/check details identify incomplete scan coverage."""
     if not isinstance(records, list):
         return False
-    for record in records:
-        if _record_has_incomplete_coverage(
-            record,
-            allow_skipped_check_exemption=allow_skipped_check_exemption,
-        ):
-            return True
-    return False
+    return any(
+        _record_has_incomplete_coverage(record, allow_skipped_check_exemption=allow_skipped_check_exemption)
+        for record in records
+    )
 
 
 def _record_has_incomplete_coverage(
@@ -229,23 +226,6 @@ class JITScriptFinding(DetectorFinding):
     operation: str | None = Field(None, description="Detected operation or pattern")
     builtin: str | None = Field(None, description="Detected builtin function")
     import_: str | None = Field(None, description="Detected import statement", alias="import")
-
-
-class NetworkCommFinding(DetectorFinding):
-    """Pydantic model for network communication detector findings"""
-
-    url: str | None = Field(None, description="Detected URL")
-    ip_address: str | None = Field(None, description="Detected IP address")
-    domain: str | None = Field(None, description="Detected domain")
-    protocol: str | None = Field(None, description="Detected protocol")
-
-
-class SecretsFinding(DetectorFinding):
-    """Pydantic model for secrets detector findings"""
-
-    secret_type: str | None = Field(None, description="Type of secret detected")
-    location: str | None = Field(None, description="Location in file/data")
-    masked_value: str | None = Field(None, description="Masked version of detected secret")
 
 
 class DictCompatMixin:
@@ -620,13 +600,12 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
     # Legacy compatibility
     success: bool = Field(default=True, description="Whether the scan completed successfully")
 
-    def aggregate_scan_result(self, results: "dict[str, Any] | ModelAuditResultModel") -> None:
-        """Efficiently aggregate scan results into this model.
+    def _add_scanner_name(self, name: str) -> None:
+        if name and name != "unknown" and name not in self.scanner_names:
+            self.scanner_names.append(name)
 
-        This method updates the current model in-place for performance.
-        Accepts either a dict or another ModelAuditResultModel.
-        """
-        # Handle ModelAuditResultModel input by converting to dict
+    def aggregate_scan_result(self, results: "dict[str, Any] | ModelAuditResultModel") -> None:
+        """Merge a saved report or child aggregate, retaining earlier failures."""
         results_dict = results.model_dump() if isinstance(results, ModelAuditResultModel) else results
 
         # Update scalar fields
@@ -667,50 +646,21 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
         ):
             self.success = False
 
-        # Convert and extend issues
-        new_issues = convert_issues_to_models(results_dict.get("issues", []))
-        self.issues.extend(new_issues)
+        self.issues.extend(convert_issues_to_models(incoming_issues))
+        self.checks.extend(convert_checks_to_models(incoming_checks))
+        self.assets.extend(convert_assets_to_models(results_dict.get("assets", [])))
 
-        # Convert and extend checks
-        new_checks = convert_checks_to_models(results_dict.get("checks", []))
-        self.checks.extend(new_checks)
-
-        # Convert and extend assets
-        new_assets = convert_assets_to_models(results_dict.get("assets", []))
-        self.assets.extend(new_assets)
-
-        # Merge file metadata
         for path, metadata in results_dict.get("file_metadata", {}).items():
-            if isinstance(metadata, dict):
-                # Convert ml_context if present
-                ml_context = metadata.get("ml_context")
-                if ml_context and isinstance(ml_context, dict):
-                    metadata = metadata.copy()
-                    metadata["ml_context"] = MLContextModel(**ml_context)
-                self.file_metadata[path] = FileMetadataModel(**metadata)
-            else:
-                self.file_metadata[path] = metadata
+            self.file_metadata[path] = FileMetadataModel(**metadata) if isinstance(metadata, dict) else metadata
 
-        # Track scanner names (avoid duplicates)
-        def _normalize_scanner_names(value: Any) -> list[str]:
-            """Coerce scanner metadata into a list of scanner names."""
-            if value is None:
-                return []
-            if isinstance(value, str):
-                return [value]
-            if isinstance(value, list | tuple):
-                return [scanner for scanner in value if isinstance(scanner, str)]
-            if isinstance(value, set):
-                return sorted(scanner for scanner in value if isinstance(scanner, str))
-            return []
-
-        merged_scanners = [
-            *_normalize_scanner_names(results_dict.get("scanners")),
-            *_normalize_scanner_names(results_dict.get("scanner_names")),
-        ]
-        for scanner in merged_scanners:
-            if scanner and scanner not in self.scanner_names and scanner != "unknown":
-                self.scanner_names.append(scanner)
+        for key in ("scanners", "scanner_names"):
+            names = results_dict.get(key)
+            if isinstance(names, str):
+                self._add_scanner_name(names)
+            elif isinstance(names, (list, tuple, set)):
+                strings = [name for name in names if isinstance(name, str)]
+                for scanner in sorted(strings) if isinstance(names, set) else strings:
+                    self._add_scanner_name(scanner)
 
         # Merge content_hash if present (for streaming mode)
         if "content_hash" in results_dict and results_dict["content_hash"] is not None:
@@ -753,57 +703,17 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
             if self.scanner_selection is None and isinstance(scanner_selection, dict):
                 self.scanner_selection = scanner_selection
 
-            metadata_dict = metadata.copy()
-            if "ml_context" in metadata_dict and isinstance(metadata_dict["ml_context"], dict):
-                metadata_dict["ml_context"] = MLContextModel(**metadata_dict["ml_context"])
             metadata_path = (
                 getattr(scan_result, "file_path", None)
-                or metadata_dict.get("file_path")
-                or metadata_dict.get("source_path")
+                or metadata.get("file_path")
+                or metadata.get("source_path")
                 or f"<{scan_result.scanner_name or 'unknown'}:{self.files_scanned}>"
             )
-            self.file_metadata[str(metadata_path)] = FileMetadataModel(**metadata_dict)
+            self.file_metadata[str(metadata_path)] = FileMetadataModel(**metadata)
 
-        # Convert and extend issues directly from ScanResult objects
-        for issue in scan_result.issues:
-            self.issues.append(
-                Issue(
-                    message=issue.message,
-                    severity=issue.severity,
-                    location=issue.location,
-                    details=issue.details,
-                    timestamp=issue.timestamp,
-                    why=issue.why,
-                    type=getattr(issue, "type", None),  # Include type if available
-                    rule_code=getattr(issue, "rule_code", None),
-                    **({"finding_identity": issue.finding_identity} if hasattr(issue, "finding_identity") else {}),
-                )
-            )
-
-        # Convert and extend checks directly from ScanResult objects
-        for check in scan_result.checks:
-            self.checks.append(
-                Check(
-                    name=check.name,
-                    status=check.status.value,
-                    message=check.message,
-                    location=check.location,
-                    details=check.details,
-                    timestamp=check.timestamp,
-                    severity=check.severity if check.severity else None,
-                    why=check.why,
-                    rule_code=getattr(check, "rule_code", None),
-                    **({"finding_identity": check.finding_identity} if hasattr(check, "finding_identity") else {}),
-                )
-            )
-
-        # Track scanner names
-        if (
-            scan_result.scanner_name
-            and scan_result.scanner_name not in self.scanner_names
-            and scan_result.scanner_name != "unknown"
-        ):
-            self.scanner_names.append(scan_result.scanner_name)
+        self.issues.extend(_copy_finding(issue, Issue) for issue in scan_result.issues)
+        self.checks.extend(_copy_finding(check, Check) for check in scan_result.checks)
+        self._add_scanner_name(scan_result.scanner_name)
 
     def finalize_statistics(self) -> None:
         """Calculate final statistics after all scan results are aggregated."""
@@ -865,22 +775,12 @@ def create_audit_result_model(aggregated_results: dict[str, Any]) -> ModelAuditR
         elif hasattr(check, "to_dict"):
             checks.append(Check(**check.to_dict()))
 
-    # Convert assets to AssetModel instances
-    assets = []
-    for asset in aggregated_results.get("assets", []):
-        if isinstance(asset, dict):
-            assets.append(AssetModel(**asset))
-
-    # Convert file_metadata to FileMetadataModel instances
-    file_metadata = {}
-    for path, metadata in aggregated_results.get("file_metadata", {}).items():
-        if isinstance(metadata, dict):
-            # Convert ml_context if present
-            ml_context = metadata.get("ml_context")
-            if ml_context and isinstance(ml_context, dict):
-                metadata = metadata.copy()
-                metadata["ml_context"] = MLContextModel(**ml_context)
-            file_metadata[path] = FileMetadataModel(**metadata)
+    assets = [AssetModel(**asset) for asset in aggregated_results.get("assets", []) if isinstance(asset, dict)]
+    file_metadata = {
+        path: FileMetadataModel(**metadata)
+        for path, metadata in aggregated_results.get("file_metadata", {}).items()
+        if isinstance(metadata, dict)
+    }
 
     # Create the result model with all fields from aggregated_results
     return ModelAuditResultModel(
@@ -903,6 +803,14 @@ def create_audit_result_model(aggregated_results: dict[str, Any]) -> ModelAuditR
 
 
 _FindingModel = TypeVar("_FindingModel", Issue, Check)
+
+
+def _copy_finding(record: _FindingModel, model: type[_FindingModel]) -> _FindingModel:
+    """Validate a fresh finding without serializing details or propagating unrelated extras."""
+    fields = {key: getattr(record, key, None) for key in model.model_fields}
+    if hasattr(record, "finding_identity"):
+        fields["finding_identity"] = record.finding_identity
+    return model(**fields)
 
 
 def _convert_finding_models(records: list[Any], model_type: Callable[[], type[_FindingModel]]) -> list[_FindingModel]:
@@ -937,16 +845,11 @@ def convert_checks_to_models(checks: list[Any]) -> list["Check"]:
 
 def convert_assets_to_models(assets: list[Any]) -> list[AssetModel]:
     """Convert list of asset dicts to AssetModel instances."""
-    result = []
-    for asset in assets:
-        if isinstance(asset, dict):
-            result.append(AssetModel(**asset))
-        elif isinstance(asset, AssetModel):
-            result.append(asset)
-        else:
-            # Skip unknown asset types
-            continue
-    return result
+    return [
+        AssetModel(**asset) if isinstance(asset, dict) else asset
+        for asset in assets
+        if isinstance(asset, (dict, AssetModel))
+    ]
 
 
 def create_initial_audit_result() -> ModelAuditResultModel:
@@ -1005,40 +908,6 @@ class ScanConfigModel(BaseModel):
     def from_dict(cls, data: dict[str, Any]) -> "ScanConfigModel":
         """Create from dictionary with validation"""
         return cls(**data)
-
-
-class NetworkPatternModel(BaseModel):
-    """Pydantic model for network communication pattern detection"""
-
-    model_config = ConfigDict(
-        validate_assignment=True,
-        frozen=True,  # Make patterns immutable for performance
-    )
-
-    pattern: str = Field(..., description="The regex pattern or string to match")
-    category: str = Field(..., description="Category of pattern (url, ip, domain, library, function)")
-    severity: str = Field(default="warning", description="Severity level for matches")
-    description: str = Field(..., description="Human-readable description of what this pattern detects")
-
-    # Note: In a real implementation, these would be better as Enums, but keeping as strings for simplicity
-
-
-class ScannerCapabilities(BaseModel):
-    """Model for scanner capability information"""
-
-    model_config = ConfigDict(validate_assignment=True)
-
-    can_stream: bool = Field(default=False, description="Can handle streaming analysis")
-    can_partial_scan: bool = Field(default=False, description="Can perform partial file scans")
-    supports_metadata_only: bool = Field(default=False, description="Can extract just metadata")
-    parallel_safe: bool = Field(default=True, description="Safe to run in parallel")
-    memory_efficient: bool = Field(default=True, description="Uses memory efficiently")
-
-    # Analysis capabilities
-    detects_malicious_code: bool = Field(default=True, description="Detects malicious code patterns")
-    extracts_metadata: bool = Field(default=True, description="Extracts file metadata")
-    validates_format: bool = Field(default=True, description="Validates file format")
-    analyzes_structure: bool = Field(default=False, description="Performs structural analysis")
 
 
 class ScannerPerformanceMetrics(BaseModel):

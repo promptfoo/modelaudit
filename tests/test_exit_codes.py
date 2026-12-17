@@ -728,3 +728,33 @@ def test_mixed_check_summary_preserves_security_evidence_in_either_order() -> No
     [summary] = result.checks
     assert summary.message == active.message
     assert summary.location == active.location
+
+
+@pytest.mark.parametrize(
+    ("location", "file_gap", "directory_gap"),
+    [
+        (None, True, True),
+        ("models/file.pkl:member", True, True),
+        ("models/file.pkl.bak", False, True),
+        ("models2/file.pkl", False, False),
+    ],
+)
+def test_nested_coverage_gaps_respect_path_boundaries(
+    location: str | None, file_gap: bool, directory_gap: bool
+) -> None:
+    from modelaudit.core_results import (
+        records_have_incomplete_coverage_for_path,
+        results_have_incomplete_coverage_under_directory,
+    )
+
+    check = Check(
+        name="Read",
+        message="Bounded read",
+        status=CheckStatus.FAILED,
+        location=location,
+        details={"findings": [{"details": {"analysis_incomplete": True}}]},
+    )
+    result = _create_result_model(checks=[check])
+    assert records_have_incomplete_coverage_for_path(result.checks, "models/file.pkl") is file_gap
+    assert results_have_incomplete_coverage_under_directory(result, "models") is directory_gap
+    assert determine_exit_code(result) == 2
