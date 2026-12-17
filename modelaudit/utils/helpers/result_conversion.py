@@ -15,10 +15,15 @@ _STATUSES = {status.value: status for status in CheckStatus}
 _STATUSES.update(error=CheckStatus.FAILED, fail=CheckStatus.FAILED)
 
 
-def _label_key(value: object) -> str:
-    """Preserve legacy lowercasing, then use plain text even for an unhashable str subclass."""
-    label: object = str(value).lower()
-    return str.__str__(label) if isinstance(label, str) else str(label)
+def _label_key(value: object, labels: dict[str, Any]) -> str:
+    """Use legacy equality for string wrappers without relying on their hash."""
+    text = str(value).lower()
+    if type(text) is str:
+        return text
+    for key in labels:
+        if key == text:
+            return key
+    return ""
 
 
 def scan_result_from_dict(result_dict: dict[str, Any]) -> ScanResult:
@@ -51,7 +56,7 @@ def scan_result_from_dict(result_dict: dict[str, Any]) -> ScanResult:
             status = check.get("status")
             if not isinstance(status, CheckStatus):
                 # Missing, legacy "ok"/"success" and unknown values default to passed.
-                status = _STATUSES.get(_label_key(status), CheckStatus.PASSED)
+                status = _STATUSES.get(_label_key(status, _STATUSES), CheckStatus.PASSED)
             result.checks.append(Check(name=check.get("name", ""), status=status, **_fields(check, check=True)))
         except Exception as exc:
             logger.debug("Could not reconstruct check from cache (name=%s): %s", check.get("name", ""), exc)
@@ -63,7 +68,7 @@ def _fields(record: dict[str, Any], *, check: bool) -> dict[str, Any]:
     if check and not severity:
         severity = None
     elif not isinstance(severity, IssueSeverity):
-        severity = _SEVERITIES.get(_label_key(severity), IssueSeverity.INFO)
+        severity = _SEVERITIES.get(_label_key(severity, _SEVERITIES), IssueSeverity.INFO)
     return {
         "message": record.get("message", ""),
         "severity": severity,

@@ -141,7 +141,7 @@ def test_cache_preserves_legacy_details_and_distinct_missing_severities() -> Non
 def test_cache_restores_findings_with_unhashable_text_labels() -> None:
     class Label(str):
         def __eq__(self, other: object) -> bool:
-            return super().__eq__(other)
+            return {"danger": "critical", "stop": "failed"}.get(super().__str__(), super().__str__()) == other
 
         def __str__(self) -> str:
             return self
@@ -154,6 +154,11 @@ def test_cache_restores_findings_with_unhashable_text_labels() -> None:
     assert result.issues[0].severity is IssueSeverity.CRITICAL
     assert result.checks[0].status is CheckStatus.FAILED
     assert result.checks[0].severity is IssueSeverity.CRITICAL
+
+    wrapped = {"severity": Label("DANGER"), "status": Label("STOP")}
+    restored = scan_result_from_dict({"issues": [wrapped], "checks": [wrapped]})
+    assert restored.issues[0].severity is IssueSeverity.CRITICAL
+    assert restored.checks[0].status is CheckStatus.FAILED
 
 
 def test_cache_keeps_text_wrapped_by_a_legacy_label() -> None:
