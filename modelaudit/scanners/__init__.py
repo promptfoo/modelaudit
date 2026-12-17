@@ -455,6 +455,9 @@ class _LazyList:
     def __getitem__(self, index: int) -> type[BaseScanner]:
         return self._get_list()[index]
 
+    def __contains__(self, item: Any) -> bool:
+        return item in self._get_list()
+
 
 # Legacy interface - SCANNER_REGISTRY as a lazy list
 SCANNER_REGISTRY = _LazyList(_registry)
