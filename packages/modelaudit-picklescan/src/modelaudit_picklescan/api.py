@@ -3194,7 +3194,7 @@ def _canonical_pytorch_tensor_rebuild_invocations_match(
     return bool(observed_invocations) and observed_invocations <= canonical_invocations
 
 
-def _complete_pickle_stream_payloads(payload: bytes) -> tuple[tuple[int, bytes], ...] | None:
+def _complete_pickle_stream_payloads(payload: bytes) -> list[tuple[int, bytes]] | None:
     streams: list[tuple[int, bytes]] = []
     opcode_count = 0
     stream = io.BytesIO(payload)
@@ -3211,37 +3211,7 @@ def _complete_pickle_stream_payloads(payload: bytes) -> tuple[tuple[int, bytes],
             streams.append((start, payload[start : stream.tell()]))
     except Exception:
         return None
-    return tuple(streams)
-
-
-def _merge_pytorch_storage_reference_parses(
-    parses: tuple[_PytorchStorageReferenceParse, ...],
-) -> _PytorchStorageReferenceParse:
-    referenced_keys: set[str] = set()
-    storage_refs_by_key: dict[str, _PytorchStorageRef] = {}
-    storage_global_positions: set[int] = set()
-    for parsed in parses:
-        if not parsed.parse_complete:
-            return _PytorchStorageReferenceParse()
-        for key, storage_ref in parsed.storage_refs_by_key.items():
-            existing_storage_ref = storage_refs_by_key.get(key)
-            if existing_storage_ref is not None and existing_storage_ref != storage_ref:
-                return _PytorchStorageReferenceParse()
-            storage_refs_by_key[key] = storage_ref
-        referenced_keys.update(parsed.referenced_keys)
-        storage_global_positions.update(parsed.storage_global_positions)
-    return _PytorchStorageReferenceParse(
-        referenced_keys=referenced_keys,
-        storage_refs_by_key=storage_refs_by_key,
-        storage_global_positions=storage_global_positions,
-        # Rebuild context is stream-local; only storage PID structure composes safely.
-        canonical_tensor_rebuild_invocations=set(),
-        parse_complete=True,
-        all_persistent_ids_are_pytorch_storage=all(parsed.all_persistent_ids_are_pytorch_storage for parsed in parses),
-        discarded_tracked_storage_references=any(parsed.discarded_tracked_storage_references for parsed in parses),
-        used_streaming_batch_compaction=any(parsed.used_streaming_batch_compaction for parsed in parses),
-        accepted_oversized_state_batch=any(parsed.accepted_oversized_state_batch for parsed in parses),
-    )
+    return streams
 
 
 def _pytorch_storage_keys_from_pickle_bytes(
@@ -3254,25 +3224,56 @@ def _pytorch_storage_keys_from_pickle_bytes(
     pickle_streams = _complete_pickle_stream_payloads(pickle_data)
     if pickle_streams is None:
         return _PytorchStorageReferenceParse()
-    if len(pickle_streams) > 1:
-        return _merge_pytorch_storage_reference_parses(
-            tuple(
-                _pytorch_storage_keys_from_pickle_bytes(
-                    stream_payload,
-                    opcode_budget_remaining=opcode_budget_remaining,
-                    deadline=deadline,
-                    position_offset=position_offset + stream_offset,
-                )
-                for stream_offset, stream_payload in pickle_streams
-            )
+    if len(pickle_streams) <= 1:
+        return _parse_single_pytorch_storage_stream(
+            pickle_data,
+            opcode_budget_remaining=opcode_budget_remaining,
+            max_opcodes=_PYTORCH_STORAGE_TRUST_MAX_OPCODES,
+            deadline=deadline,
+            position_offset=position_offset,
         )
 
-    return _parse_single_pytorch_storage_stream(
-        pickle_data,
-        opcode_budget_remaining=opcode_budget_remaining,
-        max_opcodes=_PYTORCH_STORAGE_TRUST_MAX_OPCODES,
-        deadline=deadline,
-        position_offset=position_offset,
+    # Retain only cumulative PID evidence. Rebuild context is local to each stream.
+    parses = (
+        _pytorch_storage_keys_from_pickle_bytes(
+            payload,
+            opcode_budget_remaining=opcode_budget_remaining,
+            deadline=deadline,
+            position_offset=position_offset + offset,
+        )
+        for offset, payload in pickle_streams
+    )
+    references: dict[str, _PytorchStorageRef] = {}
+    keys: set[str] = set()
+    positions: set[int] = set()
+    complete = all_storage = True
+    discarded = compacted = oversized = False
+    for parsed in parses:
+        # Continue charging the shared opcode budget even after a failed proof.
+        if not complete or not parsed.parse_complete:
+            complete = False
+            continue
+        for key, reference in parsed.storage_refs_by_key.items():
+            if references.setdefault(key, reference) != reference:
+                complete = False
+                break
+        keys.update(parsed.referenced_keys)
+        positions.update(parsed.storage_global_positions)
+        all_storage &= parsed.all_persistent_ids_are_pytorch_storage
+        discarded |= parsed.discarded_tracked_storage_references
+        compacted |= parsed.used_streaming_batch_compaction
+        oversized |= parsed.accepted_oversized_state_batch
+    if not complete:
+        return _PytorchStorageReferenceParse()
+    return _PytorchStorageReferenceParse(
+        referenced_keys=keys,
+        storage_refs_by_key=references,
+        storage_global_positions=positions,
+        parse_complete=True,
+        all_persistent_ids_are_pytorch_storage=all_storage,
+        discarded_tracked_storage_references=discarded,
+        used_streaming_batch_compaction=compacted,
+        accepted_oversized_state_batch=oversized,
     )
 
 
