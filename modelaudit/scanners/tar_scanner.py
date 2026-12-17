@@ -542,8 +542,9 @@ class TarScanner(BaseArchiveScanner):
 
     def _get_max_entry_size(self) -> int:
         # Larger file caps must never raise TAR's bounded per-entry default.
-        entry_limit = self._archive_limit("max_entry_size", DEFAULT_MAX_TAR_ENTRY_SIZE)
+        # Lazy configurations may resolve both limits when the file cap is requested.
         file_limit = self.config.get("max_file_size")
+        entry_limit = self._archive_limit("max_entry_size", DEFAULT_MAX_TAR_ENTRY_SIZE)
         if file_limit is None or file_limit == 0:
             return entry_limit
         return min(entry_limit, self._normalize_positive_int_config(file_limit, DEFAULT_MAX_TAR_ENTRY_SIZE))

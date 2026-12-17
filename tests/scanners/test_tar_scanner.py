@@ -1372,6 +1372,21 @@ class TestTarScanner:
         finally:
             os.unlink(extracted_path)
 
+    def test_scan_honors_entry_limit_resolved_with_file_limit(self, tmp_path: Path) -> None:
+        class LazyLimits(dict[str, Any]):
+            def get(self, key: str, default: Any = None) -> Any:
+                if key == "max_file_size":
+                    self["max_entry_size"] = 64
+                return super().get(key, default)
+
+        archive_path = tmp_path / "limits.tar"
+        with tarfile.open(archive_path, "w") as archive:
+            _add_tar_bytes(archive, "payload.txt", b"B" * 128)
+
+        result = TarScanner(config=LazyLimits(max_file_size=32768)).scan(str(archive_path))
+        assert not result.success
+        assert "tar_entry_extraction_incomplete" in result.metadata["scan_outcome_reasons"]
+
     def test_scan_rejects_oversized_tar_member(self, tmp_path: Path) -> None:
         """Entries exceeding the configured limit should fail the scan before full extraction."""
         scanner = TarScanner(config={"max_entry_size": 64})
