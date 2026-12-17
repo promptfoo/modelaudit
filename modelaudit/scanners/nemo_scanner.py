@@ -1631,9 +1631,8 @@ class NemoScanner(BaseScanner):
         archive_path: str,
         result: ScanResult,
         declared_size: int | None = None,
-        references: dict[str, str] | None = None,
     ) -> bool:
-        """Inspect Hydra targets, optionally gathering artifact references for NeMo dispatch."""
+        """Analyze root NeMo config bytes reached by a generic TAR scan."""
         config = self._parse_yaml_config_bytes(
             raw,
             config_file=config_file,
@@ -1641,6 +1640,17 @@ class NemoScanner(BaseScanner):
             result=result,
             declared_size=declared_size,
         )
+        return self._analyze_yaml_config(config, config_file, archive_path, result)
+
+    def _analyze_yaml_config(
+        self,
+        config: dict[Any, Any] | list[Any] | None,
+        config_file: str,
+        archive_path: str,
+        result: ScanResult,
+        references: dict[str, str] | None = None,
+    ) -> bool:
+        """Inspect Hydra targets and optionally gather artifact references."""
         if config is None:
             return False
 
@@ -1699,15 +1709,13 @@ class NemoScanner(BaseScanner):
             with member_file:
                 raw = member_file.read(self.MAX_CONFIG_SIZE + 1)
 
+        # Parse at the same stack depth as the generic TAR route. A wrapper
+        # here could exhaust PyYAML's recursion budget before we inspect targets.
+        config = self._parse_yaml_config_bytes(
+            raw, config_file=config_file, archive_path=archive_path, result=result, declared_size=member.size
+        )
         referenced_members: dict[str, str] = {}
-        if not self.scan_reachable_root_config_bytes(
-            raw,
-            config_file=config_file,
-            archive_path=archive_path,
-            result=result,
-            declared_size=member.size,
-            references=referenced_members,
-        ):
+        if not self._analyze_yaml_config(config, config_file, archive_path, result, referenced_members):
             return False
 
         nemo_owned_entries.update(referenced_members)
@@ -1718,16 +1726,31 @@ class NemoScanner(BaseScanner):
                 break
             if referenced_member_name in scanned_member_entries:
                 continue
-            referenced_member_scanned = self._scan_config_referenced_member(
-                tar,
-                referenced_member_name,
-                archive_path,
-                result,
-                config_file=config_file,
-                config_path=config_path,
-                scanned_regular_checkpoint_sources=scanned_regular_checkpoint_sources,
-            )
-            if referenced_member_scanned:
+            try:
+                source = tar.getmember(referenced_member_name)
+                if (
+                    source.isfile()
+                    and referenced_member_name.lower().endswith(tuple(NEMO_CHECKPOINT_MEMBER_EXTENSIONS))
+                    and self._tar_member_identity(source) in scanned_regular_checkpoint_sources
+                ):
+                    scanned_member_entries.add(referenced_member_name)
+                    continue
+                if source.issym() or source.islnk():
+                    target = self._resolve_archive_link_member_name(source)
+                    if target is None:
+                        continue
+                    source = tar.getmember(target)
+            except KeyError:
+                continue
+            if source.isfile():
+                self._scan_nested_member(
+                    tar,
+                    source,
+                    archive_path,
+                    result,
+                    entry_name=referenced_member_name,
+                    reference=(config_file, config_path),
+                )
                 scanned_member_entries.add(referenced_member_name)
         return True
 
@@ -2614,50 +2637,6 @@ class NemoScanner(BaseScanner):
                 os.unlink(extracted_path)
             except OSError:
                 logger.debug("Failed to remove temporary NeMo %s scan file: %s", kind, extracted_path)
-
-    def _scan_config_referenced_member(
-        self,
-        tar: tarfile.TarFile,
-        referenced_member_name: str,
-        archive_path: str,
-        result: ScanResult,
-        *,
-        config_file: str,
-        config_path: str,
-        scanned_regular_checkpoint_sources: set[tuple[str, int]],
-    ) -> bool:
-        """Scan `nemo:`-referenced archive members through content-based nested dispatch."""
-        if _tar_shared_scan_budget_exhausted(self.config):
-            return False
-
-        try:
-            member = tar.getmember(referenced_member_name)
-        except KeyError:
-            return False
-
-        if (
-            member.isfile()
-            and referenced_member_name.lower().endswith(tuple(NEMO_CHECKPOINT_MEMBER_EXTENSIONS))
-            and self._tar_member_identity(member) in scanned_regular_checkpoint_sources
-        ):
-            return True
-
-        if member.issym() or member.islnk():
-            resolved_name = self._resolve_archive_link_member_name(member)
-            if resolved_name is None:
-                return False
-            try:
-                member = tar.getmember(resolved_name)
-            except KeyError:
-                return False
-
-        if not member.isfile():
-            return False
-
-        self._scan_nested_member(
-            tar, member, archive_path, result, entry_name=referenced_member_name, reference=(config_file, config_path)
-        )
-        return True
 
     @staticmethod
     def _merge_nested_security_findings(
