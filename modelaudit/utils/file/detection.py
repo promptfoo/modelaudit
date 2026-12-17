@@ -2074,7 +2074,8 @@ def _hf_tokenizer_json_eof_proves_ownership_for_identity(key: _HFTokenizerEOFPro
             context.mode = "colon"
             return
         if tekken and key not in _TEKKEN_FIELDS[context.path]:
-            reject_tekken("unexpected_key", [key])
+            # JSON can decode lone surrogate escapes that cannot be emitted as UTF-8 in a report.
+            reject_tekken("unexpected_key", [key.encode("utf-8", errors="backslashreplace").decode("utf-8")])
         if context.seen_keys is not None:
             if key in context.seen_keys or len(context.seen_keys) >= _HF_TOKENIZER_STREAM_MAX_TRACKED_KEYS:
                 raise _JSONProbeInvalid
