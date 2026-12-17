@@ -5989,12 +5989,18 @@ def test_inline_tensors_require_exact_payload_sizes(tmp_path: Path, location: st
             assert not should_cache_scan_result(result.to_dict())
 
 
+@pytest.mark.parametrize("valid_version", [True, False])
 def test_file_backed_tensor_traversal_stack_exhaustion_fails_closed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, valid_version: bool
 ) -> None:
     from tests.helpers.file_creators import create_mock_onnx
 
-    path = create_mock_onnx(tmp_path / "bounded.onnx")
+    path = create_mock_onnx(tmp_path / "bounded.onnx", op_type="PythonOp", domain="custom")
+    if not valid_version:
+        # An invalid IR version skips schema validation but still runs operator and tensor checks.
+        model = onnx.load_model_from_string(path.read_bytes())
+        model.ir_version = 0
+        path.write_bytes(model.SerializeToString())
 
     def exhaust_stack(*args: Any) -> None:
         raise RecursionError("insufficient stack during tensor traversal")
@@ -6004,4 +6010,8 @@ def test_file_backed_tensor_traversal_stack_exhaustion_fails_closed(
 
     assert not result.success
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-    assert any(issue.details.get("exception_type") == "RecursionError" for issue in result.issues)
+    failure = next(issue for issue in result.issues if issue.details.get("exception_type") == "RecursionError")
+    assert failure.severity == IssueSeverity.CRITICAL
+    if not valid_version:
+        assert failure.rule_code == "S902"
+        assert any(issue.details.get("op_type") == "PythonOp" for issue in result.issues)

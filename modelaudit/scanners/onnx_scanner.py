@@ -1944,6 +1944,7 @@ def _add_coverage_gap(
     message: str,
     details: dict[str, Any],
     reason: str = ONNX_STRUCTURE_INCONCLUSIVE_REASON,
+    severity: IssueSeverity = IssueSeverity.INFO,
 ) -> None:
     """Pair an incomplete-coverage check with its fail-closed scan outcome."""
     _mark_inconclusive_scan_result(result, reason)
@@ -1951,7 +1952,7 @@ def _add_coverage_gap(
         name=name,
         passed=False,
         message=message,
-        severity=IssueSeverity.INFO,
+        severity=severity,
         location=path,
         rule_code="S902",
         details={"scan_outcome_reason": reason, **details},
@@ -2375,9 +2376,19 @@ class OnnxScanner(BaseScanner):
         if check_net:
             self._check_network(model, path, result, file_backed=model_data is None)
 
-        self._check_custom_ops(model, path, result)
-        self._check_external_data(model, path, result)
-        self._check_tensor_sizes(model, path, result)
+        try:
+            self._check_custom_ops(model, path, result)
+            self._check_external_data(model, path, result)
+            self._check_tensor_sizes(model, path, result)
+        except RecursionError:
+            _add_coverage_gap(
+                result,
+                path,
+                name="ONNX Graph Traversal",
+                message="ONNX graph inspection reached the recursion limit",
+                severity=IssueSeverity.CRITICAL,
+                details={"analysis_incomplete": True, "exception_type": "RecursionError"},
+            )
         if _onnx_format_integrity_validated(result):
             result.metadata[VALIDATED_FORMAT_METADATA_KEY] = self.name
 
