@@ -4589,3 +4589,17 @@ def test_cloud_unknown_size_progress_filters_controls(
     output = capsys.readouterr().out
     assert "disk check" in output
     assert "\x1b" not in output and "\x07" not in output
+
+
+def test_cloud_random_access_merges_ranges_without_recharging() -> None:
+    from modelaudit.utils.sources.cloud_storage import _BudgetedCloudContentReader
+
+    data = bytes(range(32))
+    budget = _CloudDownloadBudget(len(data))
+    reader = _BudgetedCloudContentReader(BytesIO(data), budget, "s3://bucket/a.zip", len(data))
+
+    # Disjoint segments, then bridge them with a read starting and ending in the gaps.
+    for offset, length, remaining in [(16, 4, 28), (8, 4, 24), (6, 16, 16), (0, 32, 0), (4, 24, 0)]:
+        reader.seek(offset)
+        assert reader.read(length) == data[offset : offset + length]
+        assert budget.remaining_bytes == remaining
