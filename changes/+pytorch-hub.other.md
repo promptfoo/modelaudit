@@ -1,0 +1,1 @@
+ModelAudit no longer discovers or downloads weights from PyTorch Hub web pages, including in streaming mode. The CLI rejects these pages with exit code 2. Download the model files without running Hub code and scan the files locally. The Python helpers `download_pytorch_hub_model` and `download_pytorch_hub_model_streaming` have also been removed.

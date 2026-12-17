@@ -4678,186 +4678,30 @@ def test_scan_mixed_paths_and_urls(tmp_path: Path) -> None:
     assert any(issue["rule_code"] == "S201" for issue in parsed["issues"])
 
 
-@patch("modelaudit.cli.download_pytorch_hub_model")
-@patch("modelaudit.cli.scan_model_directory_or_file")
-@patch("shutil.rmtree")
-def test_scan_pytorchhub_url_success(
-    mock_rmtree: MagicMock, mock_scan: MagicMock, mock_download: MagicMock, tmp_path: Path
-) -> None:
-    """Test scanning a PyTorch Hub URL successfully."""
-    test_dir = tmp_path / "hub"
-    test_dir.mkdir()
-    (test_dir / "model.pt").write_text("dummy")
-    mock_download.return_value = test_dir
-    mock_scan.return_value = create_mock_scan_result(
-        bytes_scanned=1, issues=[], files_scanned=1, assets=[], has_errors=False, scanners=["test"]
-    )
-
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "https://pytorch.org/hub/pytorch_vision_resnet/"])
-
-    assert result.exit_code == 0
-    mock_download.assert_called_once()
-    mock_scan.assert_called_once()
-    # With automatic defaults, PyTorch Hub URLs enable caching by default, so no cleanup
-    mock_rmtree.assert_not_called()
-
-
-@patch("modelaudit.cli.download_pytorch_hub_model")
-@patch("modelaudit.cli.scan_model_directory_or_file")
-def test_scan_pytorchhub_url_passes_max_download_bytes(
-    mock_scan: MagicMock,
-    mock_download: MagicMock,
-    tmp_path: Path,
-) -> None:
-    test_dir = tmp_path / "hub"
-    test_dir.mkdir()
-    (test_dir / "model.pt").write_text("dummy")
-    mock_download.return_value = test_dir
-    mock_scan.return_value = create_mock_scan_result(
-        bytes_scanned=1,
-        issues=[],
-        files_scanned=1,
-        assets=[],
-        has_errors=False,
-        scanners=["test"],
-    )
-
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "https://pytorch.org/hub/pytorch_vision_resnet/", "--max-size", "5KB"])
-
-    assert result.exit_code == 0
-    assert mock_download.call_args.kwargs["max_size"] == 5 * 1024
-
-
-@pytest.mark.parametrize(
-    "selection_args",
-    [
-        ["--scanners", "pickle"],
-        ["--exclude-scanner", "onnx", "--exclude-scanner", "weight_distribution"],
-    ],
-)
-@patch("modelaudit.cli.download_pytorch_hub_model")
-@patch("modelaudit.cli.scan_model_directory_or_file")
-def test_scan_pytorchhub_url_passes_selected_scanner_extensions(
-    mock_scan: MagicMock,
-    mock_download: MagicMock,
-    selection_args: list[str],
-    tmp_path: Path,
-) -> None:
-    test_dir = tmp_path / "hub"
-    test_dir.mkdir()
-    mock_download.return_value = test_dir
-    mock_scan.return_value = create_mock_scan_result(files_scanned=1, issues=[])
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli,
-        ["scan", *selection_args, "--quiet", "https://pytorch.org/hub/pytorch_vision_resnet/"],
-    )
-
-    assert result.exit_code == 0
-    extensions = mock_download.call_args.kwargs["scannable_extensions"]
-    assert ".pkl" in extensions
-    assert ".onnx" not in extensions
-
-
-@pytest.mark.parametrize("scanner_id", ["keras_h5", "zip"])
-@patch("modelaudit.cli.download_pytorch_hub_model")
-@patch("modelaudit.cli.scan_model_directory_or_file")
-def test_scan_pytorchhub_url_preserves_header_routed_artifacts(
-    mock_scan: MagicMock,
-    mock_download: MagicMock,
-    scanner_id: str,
-    tmp_path: Path,
-) -> None:
-    test_dir = tmp_path / "hub"
-    test_dir.mkdir()
-    mock_download.return_value = test_dir
-    mock_scan.return_value = create_mock_scan_result(files_scanned=1, issues=[])
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli,
-        ["scan", "--scanners", scanner_id, "--quiet", "https://pytorch.org/hub/pytorch_vision_resnet/"],
-    )
-
-    assert result.exit_code == 0
-    assert mock_download.call_args.kwargs["scannable_extensions"] is None
-
-
-@patch("modelaudit.utils.sources.pytorch_hub.download_pytorch_hub_model_streaming")
-@patch("modelaudit.core.scan_model_streaming")
-def test_scan_pytorchhub_stream_passes_max_download_bytes(
-    mock_scan_streaming: MagicMock,
-    mock_download_streaming: MagicMock,
-) -> None:
-    mock_scan_streaming.return_value = create_mock_scan_result(
-        bytes_scanned=1,
-        issues=[],
-        files_scanned=1,
-        assets=[],
-        has_errors=False,
-        scanners=["test"],
-    )
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli,
-        ["scan", "https://pytorch.org/hub/pytorch_vision_resnet/", "--stream", "--max-size", "5KB"],
-    )
-
-    assert result.exit_code == 0
-    assert mock_download_streaming.call_args.kwargs["max_size"] == 5 * 1024
-    assert mock_download_streaming.call_args.kwargs["timeout"] > 0
-    assert mock_scan_streaming.call_args.kwargs["shard_family_group"].startswith("stream-invocation:")
-
-
-@pytest.mark.parametrize(
-    "selection_args",
-    [
-        ["--scanners", "pickle"],
-        ["--exclude-scanner", "onnx", "--exclude-scanner", "weight_distribution"],
-    ],
-)
-@patch("modelaudit.utils.sources.pytorch_hub.download_pytorch_hub_model_streaming")
-@patch("modelaudit.core.scan_model_streaming")
-def test_scan_pytorchhub_stream_passes_selected_scanner_extensions(
-    mock_scan_streaming: MagicMock,
-    mock_download_streaming: MagicMock,
-    selection_args: list[str],
-) -> None:
-    mock_download_streaming.return_value = iter(())
-    mock_scan_streaming.return_value = create_mock_scan_result(files_scanned=1, issues=[])
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli,
-        [
-            "scan",
-            "--stream",
-            *selection_args,
-            "--quiet",
-            "https://pytorch.org/hub/pytorch_vision_resnet/",
-        ],
-    )
-
-    assert result.exit_code == 0
-    extensions = mock_download_streaming.call_args.kwargs["scannable_extensions"]
-    assert ".pkl" in extensions
-    assert ".onnx" not in extensions
-
-
-@patch("modelaudit.cli.download_pytorch_hub_model")
-def test_scan_pytorchhub_url_download_failure(mock_download: MagicMock) -> None:
-    """Test download failure for PyTorch Hub URL."""
-    mock_download.side_effect = Exception("boom")
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "https://pytorch.org/hub/pytorch_vision_resnet/"])
+@pytest.mark.parametrize("options", [[], ["--stream"], ["--dry-run"]])
+def test_scan_rejects_pytorch_hub_pages_without_downloading(options: list[str]) -> None:
+    url = "https://pytorch.org/hub/pytorch_vision_resnet/"
+    with patch("requests.sessions.Session.request") as request:
+        result = CliRunner().invoke(cli, ["scan", *options, url])
 
     assert result.exit_code == 2
-    mock_download.assert_called_once()
-    assert "Error downloading model" in result.output
+    assert "PyTorch Hub pages are no longer supported" in result.stderr
+    assert "scan the local files" in result.stderr
+    request.assert_not_called()
+
+
+def test_rejected_pytorch_hub_page_preserves_local_detections() -> None:
+    model = Path(__file__).parent / "assets/samples/pytorch/malicious_eval.pt"
+    result = CliRunner().invoke(
+        cli,
+        ["scan", "--no-cache", "--format", "json", "https://pytorch.org/hub/pytorch_vision_resnet/", str(model)],
+    )
+
+    assert result.exit_code == 2, result.output
+    parsed = json.loads(result.stdout)
+    assert parsed["has_errors"] is True
+    assert parsed["files_scanned"] == 1
+    assert any(issue["rule_code"] == "S104" and issue["severity"] == "critical" for issue in parsed["issues"])
 
 
 @patch("modelaudit.utils.sources.huggingface.download_model_streaming")
@@ -6539,7 +6383,7 @@ def test_scan_rejects_cleartext_cloud_url_without_leaking_credentials(mock_downl
     mock_download.assert_not_called()
 
 
-@patch("modelaudit.cli.download_pytorch_hub_model")
+@patch("requests.sessions.Session.request")
 def test_scan_rejects_cleartext_pytorch_hub_url_without_downloading(mock_download: MagicMock) -> None:
     url = "HTTP://PYTORCH.ORG:80/hub/pytorch_vision_resnet/?token=hub-secret"
 
