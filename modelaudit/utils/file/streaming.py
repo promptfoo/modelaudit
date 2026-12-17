@@ -2,6 +2,7 @@
 
 import inspect
 import io
+import operator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeGuard
@@ -206,13 +207,11 @@ def stream_analyze_file(
 
     try:
         reported_file_size = fs.info(fs_url).get("size")
-        known_size = (
-            reported_file_size
-            if isinstance(reported_file_size, int)
-            and not isinstance(reported_file_size, bool)
-            and reported_file_size >= 0
-            else None
-        )
+        known_size = None
+        if isinstance(reported_file_size, int) and not isinstance(reported_file_size, bool):
+            # Do byte arithmetic with a Python int so provider types cannot wrap the EOF probe.
+            size = operator.index(reported_file_size)
+            known_size = size if size >= 0 else None
         size_disproven = False
         limit = _streaming_max_bytes_from_scanner_config(scanner, max_bytes)
         # Only a size strictly below the cap leaves room for an EOF probe.
@@ -243,25 +242,31 @@ def stream_analyze_file(
 
         # Keep scanner calls in this frame. Nested pickle analysis can depend
         # on the caller's remaining interpreter recursion budget.
-        scan_result: ScanResult | None = None
-        for method_name in ("scan", "scan_stream", "scan_bytes", "scan_fileobj"):
-            if method_name != "scan" and not hasattr(scanner, method_name):
-                continue
-            try:
-                temp_file.seek(0)
+        try:
+            scan_result: ScanResult | None = scanner.scan(temp_file)  # type: ignore[arg-type]
+        except Exception:
+            scan_result = None
+
+        if scan_result is None:
+            for method_name in ("scan_stream", "scan_bytes", "scan_fileobj"):
+                if not hasattr(scanner, method_name):
+                    continue
+                # A lookup failure must not fall through to a less capable scanner.
                 method = getattr(scanner, method_name)
-                if method_name == "scan_stream":
-                    if _scan_stream_accepts_source_keyword(method):
+                try:
+                    # Both signature inspection and scanning need the original header.
+                    temp_file.seek(0)
+                    with_source = method_name == "scan_stream" and _scan_stream_accepts_source_keyword(method)
+                    temp_file.seek(0)
+                    if with_source:
                         scan_result = method(temp_file, bytes_read, source=url)
-                    else:
+                    elif method_name == "scan_stream":
                         scan_result = method(temp_file, bytes_read)
-                else:
-                    scan_result = method(temp_file)
-            except Exception:
-                continue
-            # A None from the path-oriented scanner permits stream fallback.
-            if scan_result is not None or method_name != "scan":
-                break
+                    else:
+                        scan_result = method(temp_file)
+                    break
+                except Exception:
+                    continue
 
         issues: list[Issue] = []
         metadata: dict[str, Any] = {}

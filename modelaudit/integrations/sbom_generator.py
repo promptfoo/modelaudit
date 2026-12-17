@@ -395,10 +395,11 @@ def _recorded_digest(metadata: FileMetadataModel | dict[str, Any] | None) -> tup
         sha256 = metadata.file_hashes.sha256 if metadata.file_hashes and metadata.file_hashes.sha256 else ""
         return file_size, sha256
     if isinstance(metadata, dict):
-        size = metadata.get("file_size")
+        raw_size = metadata.get("file_size")
+        size = raw_size if isinstance(raw_size, int) else 0
         hashes = metadata.get("file_hashes")
         digest = hashes.get("sha256") if isinstance(hashes, dict) else None
-        return size if isinstance(size, int) else 0, digest if isinstance(digest, str) else ""
+        return size, digest if isinstance(digest, str) else ""
     return 0, ""
 
 
@@ -586,16 +587,13 @@ def _append_metadata_properties(props: list[Property], metadata: FileMetadataMod
 def _component_for_file(
     path: str,
     metadata: FileMetadataModel | dict[str, Any] | None,
-    digest: tuple[int, str],
-    score: int,
+    sha256: str,
+    props: list[Property],
     identity_path: str,
     bom_ref_state: _BomRefState,
     *,
     reported_path: str | None,
 ) -> Component:
-    size, sha256 = digest
-    props = [Property(name="size", value=str(size)), Property(name="risk_score", value=str(score))]
-
     # Legacy records count even when empty. Typed providers can expire while resolving properties.
     license_expression = None
     if isinstance(metadata, dict) or metadata:
@@ -669,25 +667,22 @@ def _generate_sbom(
 
             # Recheck after resolving all providers before using recorded evidence.
             if (missing_stream and not os.path.lexists(path)) or (not missing_stream and local is None):
-                digest = _recorded_digest(metadata)
+                size, sha256 = _recorded_digest(metadata)
             elif local is None:
                 # A path with no verifiable parent became accessible. Trust neither source.
-                digest = (0, "")
+                size, sha256 = 0, ""
             else:
-                digest = _local_digest(path, *local, new_stream=missing_stream)
+                size, sha256 = _local_digest(path, *local, new_stream=missing_stream)
+            # Rendering size can finish resolving the producer and its findings.
+            props = [Property(name="size", value=str(size))]
             if identity_path is None:
                 identity_path = _source_identity_path(path, metadata)
+            props.append(Property(name="risk_score", value=str(score_for(identity_path))))
             # A legacy wrapper may yield a typed record for digest and producer identity only.
             if not typed and not isinstance(metadata, dict):
                 metadata = {}
             component = _component_for_file(
-                path,
-                metadata,
-                digest,
-                score_for(identity_path),
-                identity_path,
-                refs,
-                reported_path=reported_path,
+                path, metadata, sha256, props, identity_path, refs, reported_path=reported_path
             )
             bom.components.add(component)
     outputter = make_outputter(bom, OutputFormat.JSON, SchemaVersion.V1_6)

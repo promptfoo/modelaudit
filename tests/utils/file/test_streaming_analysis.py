@@ -1,7 +1,8 @@
 import pickle
+from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, PropertyMock
 from urllib.parse import urlsplit, urlunsplit
 
 import click
@@ -908,6 +909,40 @@ def test_fallback_rewinds_after_failed_stream_scanner(monkeypatch: pytest.Monkey
     assert result.bytes_scanned == len(payload)
 
 
+def test_fallback_rewinds_after_method_lookup_probes_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = b"cos\nsystem\n.N."
+    _mock_s3_reads(monkeypatch, size=len(payload), payload=payload)
+
+    class ProbingScanner(HeaderOnlyScanner):
+        def scan_stream(self, stream: BytesIO, size: int) -> ScanResult:
+            self.stream = stream
+            raise OSError("try the file object scanner")
+
+        @property
+        def scan_fileobj(self) -> Callable[[BytesIO], ScanResult]:
+            self.stream.seek(0)
+            self.stream.read(12)
+            return lambda file: PickleScanner().scan_stream(file, None)
+
+    result, complete = streaming.stream_analyze_file("s3://bucket/model.pkl", ProbingScanner())
+    assert complete and result is not None
+    assert any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+
+
+def test_fallback_lookup_failure_is_not_a_clean_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = b"cos\nsystem\n."
+    _mock_s3_reads(monkeypatch, size=len(payload), payload=payload)
+
+    class ExpiringScanner(HeaderOnlyScanner):
+        scan_bytes = PropertyMock(side_effect=[MagicMock(), OSError("backend unavailable")])
+        scan_fileobj = MagicMock()
+
+    scanner = ExpiringScanner()
+    result, complete = streaming.stream_analyze_file("s3://bucket/model.pkl", scanner)
+    scanner.scan_fileobj.assert_not_called()
+    assert result is None and not complete
+
+
 def test_header_fallback_preserves_newline_and_overlapping_patterns(monkeypatch: pytest.MonkeyPatch) -> None:
     payload = b"os\nsystem execfile"
     _mock_s3_reads(monkeypatch, size=len(payload), payload=payload)
@@ -920,3 +955,18 @@ def test_header_fallback_preserves_newline_and_overlapping_patterns(monkeypatch:
         "execfile",
     ]
     assert "streaming_header_only_fallback" in result.metadata["scan_outcome_reasons"]
+
+
+@pytest.mark.parametrize(("cap", "expected_reads"), [(8, [8]), (128, [128, 1])])
+def test_streaming_size_arithmetic_does_not_wrap(
+    monkeypatch: pytest.MonkeyPatch, cap: int, expected_reads: list[int]
+) -> None:
+    class SignedByte(int):
+        def __add__(self, other: int) -> int:
+            return (int(self) + other + 128) % 256 - 128
+
+    reads = _mock_s3_reads(monkeypatch, size=SignedByte(127), payload=b"x" * 127)
+    result, complete = streaming.stream_analyze_file("s3://bucket/model.pkl", RecordingStreamScanner(), max_bytes=cap)
+    assert reads == expected_reads
+    assert complete is (cap > 127)
+    assert result is not None and result.metadata["bytes_analyzed"] == min(cap, 127)

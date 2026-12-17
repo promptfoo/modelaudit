@@ -1149,6 +1149,26 @@ def test_typed_license_lookup_resolves_evidence_before_scoring_the_next_componen
     assert _component_property_values(components, "risk_score")[second] == "5"
 
 
+def test_legacy_sbom_resolves_size_proxy_before_reading_hashes() -> None:
+    path = "s3://example/model.pkl"
+    metadata: dict[str, Any] = {}
+
+    class SizeProxy:
+        # A lazy proxy loads the file metadata on the first isinstance check.
+        def __getattribute__(self, name: str) -> Any:
+            if name == "__class__":
+                metadata["file_hashes"] = {"sha256": "a" * 64}
+                return int
+            return super().__getattribute__(name)
+
+        def __str__(self) -> str:
+            return "9"
+
+    metadata["file_size"] = SizeProxy()
+    component = json.loads(generate_sbom([path], {"file_metadata": {path: metadata}}))["components"][0]
+    assert component["hashes"] == [{"alg": "SHA-256", "content": "a" * 64}]
+
+
 def test_legacy_sbom_reads_license_info_before_rendering_license() -> None:
     class LazyMetadata(dict[str, Any]):
         def get(self, key: str, default: Any = None) -> Any:
@@ -1171,6 +1191,20 @@ def test_legacy_sbom_scores_mapping_issues() -> None:
     ]
     components = json.loads(generate_sbom([a, b], {"issues": issues}))["components"]
     assert _component_property_values(components, "risk_score") == {a: "5", b: "3"}
+
+
+def test_legacy_sbom_renders_recorded_size_before_scoring() -> None:
+    path = "s3://example/model.pkl"
+    issue = {"location": "pending", "severity": "critical"}
+
+    class DeferredSize(int):
+        def __str__(self) -> str:
+            issue["location"] = path
+            return super().__str__()
+
+    report = {"issues": [MappingProxyType(issue)], "file_metadata": {path: {"file_size": DeferredSize(23)}}}
+    components = json.loads(generate_sbom([path], report))["components"]
+    assert _component_property_values(components, "risk_score") == {path: "5"}
 
 
 def test_legacy_sbom_indexes_locations_after_enumerating_sources() -> None:
