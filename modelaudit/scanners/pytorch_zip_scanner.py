@@ -22,9 +22,10 @@ from collections.abc import Callable, Container, Iterator, Mapping
 from contextlib import suppress
 from copy import copy, deepcopy
 from dataclasses import dataclass
+from functools import partial
 from itertools import chain
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import Any, BinaryIO, ClassVar, Literal
 
 from modelaudit_picklescan import api as _picklescan_api
 from modelaudit_picklescan._storage_literals import (
@@ -2173,24 +2174,13 @@ class PyTorchZipScanner(BaseScanner):
         result: ScanResult,
     ) -> bool:
         """Return True when a bounded ZIP member prefix structurally resembles pickle."""
-        data_start = self._read_member_prefix(
-            zip_file,
-            entry,
-            _PICKLE_DISCOVERY_SHORT_PROBE_BYTES,
-            phase="pickle_discovery",
-            result=result,
-        )
+        read_prefix = partial(self._read_member_prefix, zip_file, entry, phase="pickle_discovery", result=result)
+        data_start = read_prefix(_PICKLE_DISCOVERY_SHORT_PROBE_BYTES)
         if not data_start:
             return False
 
-        if any(data_start.startswith(magic) for magic in _PICKLE_BINARY_PROTOCOL_PREFIXES):
-            sample = self._read_member_prefix(
-                zip_file,
-                entry,
-                _PICKLE_DISCOVERY_LONG_PROBE_BYTES,
-                phase="pickle_discovery",
-                result=result,
-            )
+        if data_start.startswith(_PICKLE_BINARY_PROTOCOL_PREFIXES):
+            sample = read_prefix(_PICKLE_DISCOVERY_LONG_PROBE_BYTES)
             return self._looks_like_binary_pickle_prefix(sample, sample_is_prefix=entry.file_size > len(sample))
 
         if data_start[0] not in PROTO0_1_START_BYTES:
@@ -2198,13 +2188,7 @@ class PyTorchZipScanner(BaseScanner):
 
         sample = data_start
         if entry.file_size > len(data_start):
-            sample = self._read_member_prefix(
-                zip_file,
-                entry,
-                PROTO0_1_MAX_PROBE_BYTES,
-                phase="pickle_discovery",
-                result=result,
-            )
+            sample = read_prefix(PROTO0_1_MAX_PROBE_BYTES)
         return _looks_like_proto0_or_1_pickle(
             sample,
             sample_is_prefix=entry.file_size > len(sample),
@@ -2258,54 +2242,32 @@ class PyTorchZipScanner(BaseScanner):
         """Return True only for parse-confirmed pickle payloads in referenced tensor storage."""
         if work_budget_remaining is None:
             work_budget_remaining = [_PICKLE_DISCOVERY_LONG_PROBE_BYTES]
-        data_start = self._read_member_prefix(
-            zip_file,
-            entry,
-            _PICKLE_DISCOVERY_SHORT_PROBE_BYTES,
-            phase="pickle_discovery",
-            result=result,
-        )
+        read_prefix = partial(self._read_member_prefix, zip_file, entry, phase="pickle_discovery", result=result)
+        data_start = read_prefix(_PICKLE_DISCOVERY_SHORT_PROBE_BYTES)
         if not data_start:
             return False
+        charge_padding = partial(PyTorchZipScanner._charge_padding_probe_budget, padding_probe_bytes_remaining)
         if entry.file_size > len(data_start) and not data_start.strip(PROTO0_1_IGNORABLE_TRAILING_BYTES):
-            data_start = self._read_member_prefix(
-                zip_file,
-                entry,
-                min(entry.file_size, _TRUSTED_STORAGE_PICKLE_PROBE_BYTES),
-                phase="pickle_discovery",
-                result=result,
-            )
+            data_start = read_prefix(min(entry.file_size, _TRUSTED_STORAGE_PICKLE_PROBE_BYTES))
             if entry.file_size > len(data_start) and not data_start.strip(PROTO0_1_IGNORABLE_TRAILING_BYTES):
                 expanded_probe_bytes = min(entry.file_size, max_probe_bytes)
                 if expanded_probe_bytes > len(data_start):
-                    PyTorchZipScanner._charge_padding_probe_budget(
-                        padding_probe_bytes_remaining,
-                        expanded_probe_bytes - len(data_start),
-                    )
-                    data_start = self._read_member_prefix(
+                    charge_padding(expanded_probe_bytes - len(data_start))
+                    data_start = read_prefix(expanded_probe_bytes)
+            if entry.file_size > len(data_start) and not data_start.strip(PROTO0_1_IGNORABLE_TRAILING_BYTES):
+                if defer_padding_probe is not None:
+                    defer_padding_probe[0] = True
+                    return False
+                if not data_start.strip(b"\x00"):
+                    data_start = self._verified_nul_padding_storage_probe_sample(
                         zip_file,
                         entry,
-                        expanded_probe_bytes,
-                        phase="pickle_discovery",
+                        data_start,
+                        verified_prefix_bytes=len(data_start),
                         result=result,
+                        padding_probe_bytes_remaining=padding_probe_bytes_remaining,
+                        nul_padding_verify_bytes_remaining=nul_padding_verify_bytes_remaining,
                     )
-            if entry.file_size > len(data_start) and not data_start.strip(PROTO0_1_IGNORABLE_TRAILING_BYTES):
-                if not data_start.strip(b"\x00"):
-                    if defer_padding_probe is not None:
-                        defer_padding_probe[0] = True
-                        return False
-                    try:
-                        data_start = self._verified_nul_padding_storage_probe_sample(
-                            zip_file,
-                            entry,
-                            data_start,
-                            verified_prefix_bytes=len(data_start),
-                            result=result,
-                            padding_probe_bytes_remaining=padding_probe_bytes_remaining,
-                            nul_padding_verify_bytes_remaining=nul_padding_verify_bytes_remaining,
-                        )
-                    except ValueError:
-                        raise
                     if not data_start.strip(b"\x00"):
                         return False
                     data_start_is_prefix = entry.file_size > len(data_start)
@@ -2320,9 +2282,6 @@ class PyTorchZipScanner(BaseScanner):
                         work_budget_remaining=work_budget_remaining,
                     ):
                         raise _StorageProbeLimit("trusted PyTorch storage prefix exceeds pickle discovery probe")
-                    return False
-                if defer_padding_probe is not None:
-                    defer_padding_probe[0] = True
                     return False
                 if PyTorchZipScanner._trivial_complete_pickle_prefix_has_only_nul_padding(data_start):
                     return self._verified_nul_padding_storage_probe_should_scan(
@@ -2382,18 +2341,12 @@ class PyTorchZipScanner(BaseScanner):
                 padding_probe_bytes_remaining[0] = 0
                 detection_probe_budget_charge_bytes = 0
                 return
-            PyTorchZipScanner._charge_padding_probe_budget(
-                padding_probe_bytes_remaining,
-                detection_probe_budget_charge_bytes,
-            )
+            charge_padding(detection_probe_budget_charge_bytes)
             detection_probe_budget_charge_bytes = 0
 
         def charge_deferred_probe_budget_before_skip() -> bool:
             if charge_deferred_probe_budget_on_skip and detection_probe_budget_charge_bytes:
-                PyTorchZipScanner._charge_padding_probe_budget(
-                    padding_probe_bytes_remaining,
-                    detection_probe_budget_charge_bytes,
-                )
+                charge_padding(detection_probe_budget_charge_bytes)
             return False
 
         def impossible_prefix_tail_decision() -> bool | None:
@@ -2406,17 +2359,8 @@ class PyTorchZipScanner(BaseScanner):
                 return None
             if entry.file_size > len(sample):
                 charge_detection_probe_budget()
-                PyTorchZipScanner._charge_padding_probe_budget(
-                    padding_probe_bytes_remaining,
-                    entry.file_size - len(sample),
-                )
-                sample = self._read_member_prefix(
-                    zip_file,
-                    entry,
-                    entry.file_size,
-                    phase="pickle_discovery",
-                    result=result,
-                )
+                charge_padding(entry.file_size - len(sample))
+                sample = read_prefix(entry.file_size)
                 impossible_prefix_header_end = PyTorchZipScanner._impossible_declared_storage_prefix_header_end(
                     sample,
                     entry_size=entry.file_size,
@@ -2457,17 +2401,8 @@ class PyTorchZipScanner(BaseScanner):
                 else:
                     detection_probe_budget_charge_bytes = min(entry.file_size, probe_bytes)
             if probe_budget_charge_bytes:
-                PyTorchZipScanner._charge_padding_probe_budget(
-                    padding_probe_bytes_remaining,
-                    probe_budget_charge_bytes,
-                )
-            sample = self._read_member_prefix(
-                zip_file,
-                entry,
-                probe_bytes,
-                phase="pickle_discovery",
-                result=result,
-            )
+                charge_padding(probe_budget_charge_bytes)
+            sample = read_prefix(probe_bytes)
         if is_binary_pickle_candidate:
             should_scan = (
                 self._binary_pickle_probe_should_scan(sample, sample_is_prefix=entry.file_size > len(sample))
@@ -2491,33 +2426,20 @@ class PyTorchZipScanner(BaseScanner):
             return charge_deferred_probe_budget_before_skip()
         if is_headerless_binary_pickle_candidate:
             short_sample = sample[:_TRUSTED_STORAGE_PICKLE_PROBE_BYTES]
-            should_scan = (
-                PyTorchZipScanner._raw_nested_binary_candidate_should_scan(
-                    sample,
-                    candidate_is_prefix=entry.file_size > len(sample),
-                    work_budget_remaining=work_budget_remaining,
-                )
-                or (
-                    len(short_sample) < len(sample)
-                    and PyTorchZipScanner._raw_nested_binary_candidate_should_scan(
-                        short_sample,
-                        candidate_is_prefix=entry.file_size > len(short_sample),
-                        work_budget_remaining=work_budget_remaining,
-                    )
-                )
-                or PyTorchZipScanner._headerless_extension_candidate_should_scan_trusted_storage_sample(
-                    sample, work_budget_remaining=work_budget_remaining
-                )
-                or (
-                    len(short_sample) < len(sample)
-                    and PyTorchZipScanner._headerless_extension_candidate_should_scan_trusted_storage_sample(
-                        short_sample, work_budget_remaining=work_budget_remaining
-                    )
-                )
-            )
-            if should_scan:
-                charge_detection_probe_budget()
-                return True
+            probes = (sample, short_sample) if len(short_sample) < len(sample) else (sample,)
+            # Preserve detector order: both binary probes share a work budget with extension probes.
+            for probe in probes:
+                if PyTorchZipScanner._raw_nested_binary_candidate_should_scan(
+                    probe, candidate_is_prefix=entry.file_size > len(probe), work_budget_remaining=work_budget_remaining
+                ):
+                    charge_detection_probe_budget()
+                    return True
+            for probe in probes:
+                if PyTorchZipScanner._headerless_extension_candidate_should_scan_trusted_storage_sample(
+                    probe, work_budget_remaining=work_budget_remaining
+                ):
+                    charge_detection_probe_budget()
+                    return True
             if (
                 max_probe_bytes == _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
                 and defer_padding_probe is not None
@@ -2571,17 +2493,8 @@ class PyTorchZipScanner(BaseScanner):
                 defer_padding_probe[0] = True
                 return charge_deferred_probe_budget_before_skip()
             expanded_probe_bytes = min(entry.file_size, _PICKLE_DISCOVERY_LONG_PROBE_BYTES)
-            PyTorchZipScanner._charge_padding_probe_budget(
-                padding_probe_bytes_remaining,
-                max(0, expanded_probe_bytes - len(sample)),
-            )
-            expanded_sample = self._read_member_prefix(
-                zip_file,
-                entry,
-                expanded_probe_bytes,
-                phase="pickle_discovery",
-                result=result,
-            )
+            charge_padding(max(0, expanded_probe_bytes - len(sample)))
+            expanded_sample = read_prefix(expanded_probe_bytes)
             if is_frame_first_candidate and self._frame_first_trusted_storage_probe_should_scan(
                 expanded_sample, work_budget_remaining=work_budget_remaining
             ):
@@ -2606,27 +2519,19 @@ class PyTorchZipScanner(BaseScanner):
             impossible_prefix_decision = impossible_prefix_tail_decision()
             if impossible_prefix_decision is not None:
                 return impossible_prefix_decision
-        if (
-            entry.file_size > len(sample)
-            and len(sample) >= _PICKLE_DISCOVERY_LONG_PROBE_BYTES
-            and PyTorchZipScanner._trivial_complete_pickle_prefix_has_only_padding(sample)
-        ):
+
+        if entry.file_size <= len(sample) or len(sample) < _PICKLE_DISCOVERY_LONG_PROBE_BYTES:
+            return charge_deferred_probe_budget_before_skip()
+
+        has_padding = PyTorchZipScanner._trivial_complete_pickle_prefix_has_only_padding(sample)
+        if has_padding:
             if defer_padding_probe is not None:
                 defer_padding_probe[0] = True
                 return charge_deferred_probe_budget_before_skip()
             padding_probe_bytes = min(entry.file_size, _PICKLE_DISCOVERY_PADDING_PROBE_BYTES)
             if padding_probe_bytes > len(sample):
-                PyTorchZipScanner._charge_padding_probe_budget(
-                    padding_probe_bytes_remaining,
-                    padding_probe_bytes - len(sample),
-                )
-                padding_sample = self._read_member_prefix(
-                    zip_file,
-                    entry,
-                    padding_probe_bytes,
-                    phase="pickle_discovery",
-                    result=result,
-                )
+                charge_padding(padding_probe_bytes - len(sample))
+                padding_sample = read_prefix(padding_probe_bytes)
                 if is_frame_first_candidate and self._frame_first_trusted_storage_probe_should_scan(
                     padding_sample, work_budget_remaining=work_budget_remaining
                 ):
@@ -2639,47 +2544,35 @@ class PyTorchZipScanner(BaseScanner):
                 ):
                     return True
                 sample = padding_sample
-            if PyTorchZipScanner._trivial_complete_pickle_prefix_has_only_padding(sample):
-                if entry.file_size > len(sample):
-                    if PyTorchZipScanner._trivial_complete_pickle_prefix_has_only_nul_padding(sample):
-                        return self._verified_nul_padding_storage_probe_should_scan(
-                            zip_file,
-                            entry,
-                            sample,
-                            result,
-                            padding_probe_bytes_remaining,
-                            nul_padding_verify_bytes_remaining,
-                            is_frame_first_candidate=is_frame_first_candidate,
-                            work_budget_remaining=work_budget_remaining,
-                        )
-                    raise ValueError("trusted PyTorch storage padding probe limit reached")
+            has_padding = PyTorchZipScanner._trivial_complete_pickle_prefix_has_only_padding(sample)
+            if entry.file_size <= len(sample):
                 return charge_deferred_probe_budget_before_skip()
-        if (
-            entry.file_size > len(sample)
-            and len(sample) >= _PICKLE_DISCOVERY_LONG_PROBE_BYTES
-            and PyTorchZipScanner._proto0_or_1_trusted_storage_probe_needs_expanded_sample(
-                sample,
-                entry_size=entry.file_size,
-            )
-        ):
+        if not has_padding:
+            if (
+                len(sample) < _PICKLE_DISCOVERY_LONG_PROBE_BYTES
+                or not PyTorchZipScanner._proto0_or_1_trusted_storage_probe_needs_expanded_sample(
+                    sample, entry_size=entry.file_size
+                )
+            ):
+                return charge_deferred_probe_budget_before_skip()
             impossible_prefix_decision = impossible_prefix_tail_decision()
             if impossible_prefix_decision is not None:
                 return impossible_prefix_decision
-            if PyTorchZipScanner._trivial_complete_pickle_prefix_has_only_padding(sample):
-                if PyTorchZipScanner._trivial_complete_pickle_prefix_has_only_nul_padding(sample):
-                    return self._verified_nul_padding_storage_probe_should_scan(
-                        zip_file,
-                        entry,
-                        sample,
-                        result,
-                        padding_probe_bytes_remaining,
-                        nul_padding_verify_bytes_remaining,
-                        is_frame_first_candidate=is_frame_first_candidate,
-                        work_budget_remaining=work_budget_remaining,
-                    )
-                raise ValueError("trusted PyTorch storage padding probe limit reached")
-            raise _StorageProbeLimit("trusted PyTorch storage prefix exceeds pickle discovery probe")
-        return charge_deferred_probe_budget_before_skip()
+            if not PyTorchZipScanner._trivial_complete_pickle_prefix_has_only_padding(sample):
+                raise _StorageProbeLimit("trusted PyTorch storage prefix exceeds pickle discovery probe")
+
+        if not PyTorchZipScanner._trivial_complete_pickle_prefix_has_only_nul_padding(sample):
+            raise ValueError("trusted PyTorch storage padding probe limit reached")
+        return self._verified_nul_padding_storage_probe_should_scan(
+            zip_file,
+            entry,
+            sample,
+            result,
+            padding_probe_bytes_remaining,
+            nul_padding_verify_bytes_remaining,
+            is_frame_first_candidate=is_frame_first_candidate,
+            work_budget_remaining=work_budget_remaining,
+        )
 
     def _verified_nul_padding_storage_probe_should_scan(
         self,
@@ -3367,6 +3260,31 @@ class PyTorchZipScanner(BaseScanner):
         return work_budget_remaining[0] < 0
 
     @staticmethod
+    def _decode_proto0_string_literal(sample: bytes) -> bytes | None:
+        """Recover one complete quoted STRING and STOP when pickletools rejects non-ASCII bytes."""
+        if not sample.startswith(b"S"):
+            return None
+        line_end = sample.find(b"\n", 1)
+        if line_end < 0:
+            return None
+        literal = sample[1:line_end]
+        if len(literal) < 2 or literal[:1] not in {b"'", b'"'} or literal[-1:] != literal[:1]:
+            return None
+        trailing = sample[line_end + 1 :]
+        if not trailing.startswith(b".") or trailing[1:].strip(PROTO0_1_IGNORABLE_TRAILING_BYTES):
+            return None
+        try:
+            escape_decode: Any = codecs.escape_decode
+            decoded_literal = escape_decode(literal[1:-1])[0]
+        except Exception:
+            return None
+        return (
+            decoded_literal
+            if isinstance(decoded_literal, bytes)
+            else PyTorchZipScanner._literal_str_to_scan_bytes(decoded_literal)
+        )
+
+    @staticmethod
     def _complete_proto0_string_literal_has_nested_security_pickle(
         sample: bytes,
         *,
@@ -3377,27 +3295,9 @@ class PyTorchZipScanner(BaseScanner):
             work_budget_remaining = [_PICKLE_DISCOVERY_LONG_PROBE_BYTES]
         if nested_literal_depth > _MAX_NESTED_LITERAL_SCAN_DEPTH:
             return True
-        if not sample.startswith(b"S"):
+        literal_value = PyTorchZipScanner._decode_proto0_string_literal(sample)
+        if literal_value is None:
             return False
-        line_end = sample.find(b"\n", 1)
-        if line_end < 0:
-            return False
-        literal = sample[1:line_end]
-        if len(literal) < 2 or literal[:1] not in {b"'", b'"'} or literal[-1:] != literal[:1]:
-            return False
-        trailing = sample[line_end + 1 :]
-        if not trailing.startswith(b".") or trailing[1:].strip(PROTO0_1_IGNORABLE_TRAILING_BYTES):
-            return False
-        try:
-            escape_decode: Any = codecs.escape_decode
-            decoded_literal = escape_decode(literal[1:-1])[0]
-        except Exception:
-            return False
-        literal_value = (
-            decoded_literal
-            if isinstance(decoded_literal, bytes)
-            else PyTorchZipScanner._literal_str_to_scan_bytes(decoded_literal)
-        )
         return PyTorchZipScanner._literal_value_has_storage_scan_signal(
             literal_value,
             nested_literal_depth=nested_literal_depth + 1,
@@ -7384,10 +7284,9 @@ class PyTorchZipScanner(BaseScanner):
                     if trusted_storage_keys is not None:
                         self._downgrade_trusted_storage_persistent_ids(sub_result, trusted_storage_keys)
                     spool.seek(0)
-                    self._preserve_literal_suspicious_text_finding_from_stream(
+                    self._preserve_literal_suspicious_text_finding(
                         sub_result,
-                        spool,
-                        member_size,
+                        (spool, member_size),
                         pickle_source=pickle_source,
                         pickle_filename=name,
                     )
@@ -7618,27 +7517,9 @@ class PyTorchZipScanner(BaseScanner):
     def _complete_proto0_string_literal_has_line_continuation_suspicious_text(
         sample: bytes, *, url_work_budget_remaining: list[int] | None = None
     ) -> bool:
-        if not sample.startswith(b"S"):
+        literal_value = PyTorchZipScanner._decode_proto0_string_literal(sample)
+        if literal_value is None:
             return False
-        line_end = sample.find(b"\n", 1)
-        if line_end < 0:
-            return False
-        literal = sample[1:line_end]
-        if len(literal) < 2 or literal[:1] not in {b"'", b'"'} or literal[-1:] != literal[:1]:
-            return False
-        trailing = sample[line_end + 1 :]
-        if not trailing.startswith(b".") or trailing[1:].strip(PROTO0_1_IGNORABLE_TRAILING_BYTES):
-            return False
-        try:
-            escape_decode: Any = codecs.escape_decode
-            decoded_literal = escape_decode(literal[1:-1])[0]
-        except Exception:
-            return False
-        literal_value = (
-            decoded_literal
-            if isinstance(decoded_literal, bytes)
-            else PyTorchZipScanner._literal_str_to_scan_bytes(decoded_literal)
-        )
         return PyTorchZipScanner._literal_value_has_line_continuation_suspicious_text(
             literal_value, url_work_budget_remaining=url_work_budget_remaining
         )
@@ -7646,7 +7527,7 @@ class PyTorchZipScanner(BaseScanner):
     @staticmethod
     def _preserve_literal_suspicious_text_finding(
         member_result: ScanResult,
-        pickle_data: bytes,
+        pickle_data: bytes | tuple[BinaryIO, int],
         *,
         pickle_source: str,
         pickle_filename: str,
@@ -7656,9 +7537,16 @@ class PyTorchZipScanner(BaseScanner):
         if any(issue.severity == IssueSeverity.CRITICAL for issue in member_result.issues):
             return
         try:
-            has_suspicious_literal = (
-                PyTorchZipScanner._complete_pickle_literal_member_has_line_continuation_suspicious_text(pickle_data)
-            )
+            if isinstance(pickle_data, bytes):
+                has_suspicious_literal = (
+                    PyTorchZipScanner._complete_pickle_literal_member_has_line_continuation_suspicious_text(pickle_data)
+                )
+            else:
+                has_suspicious_literal = (
+                    PyTorchZipScanner._complete_pickle_literal_stream_has_line_continuation_suspicious_text(
+                        *pickle_data
+                    )
+                )
         except _PickleLiteralPreservationBudgetExceeded:
             PyTorchZipScanner._mark_literal_preservation_incomplete(
                 member_result,
@@ -7672,41 +7560,6 @@ class PyTorchZipScanner(BaseScanner):
                 pickle_source=pickle_source,
                 pickle_filename=pickle_filename,
             )
-
-    @staticmethod
-    def _preserve_literal_suspicious_text_finding_from_stream(
-        member_result: ScanResult,
-        pickle_stream: Any,
-        pickle_size: int,
-        *,
-        pickle_source: str,
-        pickle_filename: str,
-    ) -> None:
-        if PyTorchZipScanner._result_has_suspicious_string_finding(member_result):
-            return
-        if any(issue.severity == IssueSeverity.CRITICAL for issue in member_result.issues):
-            return
-        try:
-            has_suspicious_literal = (
-                PyTorchZipScanner._complete_pickle_literal_stream_has_line_continuation_suspicious_text(
-                    pickle_stream,
-                    pickle_size,
-                )
-            )
-        except _PickleLiteralPreservationBudgetExceeded:
-            PyTorchZipScanner._mark_literal_preservation_incomplete(
-                member_result,
-                pickle_source=pickle_source,
-                pickle_filename=pickle_filename,
-            )
-            return
-        if not has_suspicious_literal:
-            return
-        PyTorchZipScanner._add_preserved_suspicious_literal_finding(
-            member_result,
-            pickle_source=pickle_source,
-            pickle_filename=pickle_filename,
-        )
 
     @staticmethod
     def _mark_literal_preservation_incomplete(
