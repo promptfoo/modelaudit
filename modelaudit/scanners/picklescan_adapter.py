@@ -68,14 +68,8 @@ _LEGACY_RULE_CODE_RE = re.compile(r"^S\d+$")
 # Every supported Python integer-string limit permits at least 640 decimal digits.
 _MAX_DISPLAY_POSITION_DIGITS = 640
 _LOCATION_POSITION_RE = re.compile(r"\(pos\s+(?P<position>\d+)\)\s*$")
-_BENIGN_SERIALIZATION_TAIL_MODULE_PREFIXES = frozenset(
-    {
-        "collections",
-        "joblib",
-        "numpy",
-        "sklearn",
-    }
-)
+# Match only the package component without copying the untrusted module suffix.
+_BENIGN_TAIL_MODULE = re.compile(r"(?:collections|joblib|numpy|sklearn)(?:\.|\Z)")
 
 
 def _notice_marks_incomplete_coverage(notice: Notice) -> bool:
@@ -402,7 +396,7 @@ def _should_suppress_parse_failure_escalation(report: PickleReport) -> bool:
         if not isinstance(reference, Mapping) or reference.get("is_dangerous"):
             return False
         module = reference.get("module")
-        if not isinstance(module, str) or module.partition(".")[0] not in _BENIGN_SERIALIZATION_TAIL_MODULE_PREFIXES:
+        if not isinstance(module, str) or not _BENIGN_TAIL_MODULE.match(module):
             return False
     return True
 

@@ -1469,6 +1469,20 @@ def test_pickle_report_to_scan_result_keeps_unicode_decode_tails_as_inconclusive
     )
 
 
+def test_untrusted_module_cannot_spoof_benign_tail_via_partition() -> None:
+    class ModuleName(str):
+        def partition(self, sep: str, /) -> tuple[str, str, str]:
+            return ("numpy", ".", "array")
+
+    report = _parse_incomplete_report(
+        "padding.pkl",
+        position=20,
+        exception_message="at position 20, opcode b'\\x00' unknown",
+        metadata={"first_pickle_end_pos": 19, "import_references": [{"module": ModuleName("untrusted")}]},
+    )
+    _assert_untrusted_tail_warning(report)
+
+
 def test_pickle_report_to_scan_result_keeps_zero_padding_tails_as_inconclusive_notices() -> None:
     report = _parse_incomplete_report(
         "padding.pkl",
