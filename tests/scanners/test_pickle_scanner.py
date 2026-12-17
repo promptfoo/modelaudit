@@ -5186,6 +5186,31 @@ def test_legacy_pytorch_storage_bytes_do_not_trigger_pickle_cve_patterns(tmp_pat
     assert not any(issue.details.get("cve_id") == "CVE-2024-5480" for issue in result.issues)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Replacing an open file requires POSIX semantics")
+def test_legacy_pytorch_suffix_scan_keeps_the_probed_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    payload, pickle_end = _make_legacy_pytorch_container(b"A" * 4096)
+    suffix = b"\x80\x02cos\nsystem\n(Vnever-run\ntR."
+    path = tmp_path / "checkpoint.pt"
+    path.write_bytes(payload + suffix)
+    replacement = tmp_path / "replacement.pt"
+    replacement.write_bytes(payload + b"N." + bytes(len(suffix) - 2))
+    probe = pickle_scanner._legacy_pytorch_suffix_pickle_offset
+
+    def swap_after_probe(data: bytes) -> int | None:
+        offset = probe(data)
+        assert data == suffix
+        replacement.replace(path)
+        return offset
+
+    monkeypatch.setattr(pickle_scanner, "_legacy_pytorch_suffix_pickle_offset", swap_after_probe)
+    with _isolated_runtime_import_path():
+        result = PickleScanner(config={"pickle_root_raw_scan_limit_bytes": pickle_end}).scan(str(path))
+
+    assert not replacement.exists()
+    assert result.metadata["pickle_verdict"] == "malicious"
+    assert any(issue.details.get("import_reference") == "os.system" for issue in result.issues)
+
+
 def test_legacy_pytorch_container_scans_pickle_after_large_storage(tmp_path: Path) -> None:
     payload, pickle_end = _make_legacy_pytorch_container(b"A" * 4096)
     storage_end = len(payload)
