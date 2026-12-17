@@ -9924,3 +9924,33 @@ def bridge(source):
     expected = {"item", "command", "first", "second", "later", "source"}
     assert call_graph._propagate_parameter_controlled_names(bridge) == expected | {"arguments"}
     assert call_graph._propagate_parameter_controlled_names(bridge, tcl_command=True) == expected
+
+
+def test_module_getattr_finally_overrides_and_partial_returns() -> None:
+    getter = ast.parse(
+        """
+def __getattr__(name):
+    try:
+        if name == 'selected':
+            return selected
+    except Exception:
+        return failed
+    else:
+        return other
+    finally:
+        if name == 'override':
+            return replacement
+        if unknown:
+            return possible
+    return unreachable
+"""
+    ).body[0]
+    assert isinstance(getter, ast.FunctionDef)
+
+    def returned(name: str) -> list[str]:
+        nodes = call_graph._module_getattr_return_statements(getter, "name", name)
+        return [node.value.id for node in nodes if isinstance(node.value, ast.Name)]
+
+    assert returned("selected") == ["selected", "failed", "possible"]
+    assert returned("override") == ["replacement"]
+    assert returned("fallback") == ["other", "failed", "possible"]

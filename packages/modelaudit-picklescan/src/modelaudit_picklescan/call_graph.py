@@ -1339,29 +1339,26 @@ def _site_package_root_from_pth_value(value: str, trusted_root: Path) -> Path | 
 
 
 def _pth_site_directory_value(argument: ast.expr) -> str | None:
-    if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
-        return argument.value
-    if not isinstance(argument, ast.Call) or len(argument.args) != 1 or argument.keywords:
-        return None
-    function = argument.func
-    if not isinstance(function, ast.Attribute) or function.attr != "fsdecode":
-        return None
-    imported_module = function.value
-    if (
-        not isinstance(imported_module, ast.Call)
-        or not isinstance(imported_module.func, ast.Name)
-        or imported_module.func.id != "__import__"
-        or len(imported_module.args) != 1
-        or imported_module.keywords
-        or not isinstance(imported_module.args[0], ast.Constant)
-        or imported_module.args[0].value not in _REVIEWED_INERT_STDLIB_IMPORTS
-    ):
-        return None
-    encoded_path = argument.args[0]
-    if not isinstance(encoded_path, ast.Constant) or type(encoded_path.value) is not bytes:
-        return None
+    match argument:
+        case ast.Constant(value=str() as path):
+            return path
+        case ast.Call(
+            func=ast.Attribute(value=module, attr="fsdecode"),
+            args=[ast.Constant(value=encoded)],
+            keywords=[],
+        ) if type(encoded) is bytes:
+            pass
+        case _:
+            return None
+
+    match module:
+        case ast.Call(func=ast.Name(id="__import__"), args=[ast.Constant(value=name)], keywords=[]):
+            if name not in _REVIEWED_INERT_STDLIB_IMPORTS:
+                return None
+        case _:
+            return None
     try:
-        return encoded_path.value.decode(sys.getfilesystemencoding(), errors=sys.getfilesystemencodeerrors())
+        return encoded.decode(sys.getfilesystemencoding(), errors=sys.getfilesystemencodeerrors())
     except (LookupError, UnicodeError):
         return None
 
@@ -1386,23 +1383,17 @@ def _pth_delegated_site_package_paths(pth_path: Path, trusted_root: Path) -> tup
             except SyntaxError:
                 continue
             for statement in tree.body:
-                if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
-                    continue
-                node = statement.value
-                if len(node.args) != 1 or node.keywords:
-                    continue
-                function = node.func
-                argument = node.args[0]
-                if not (
-                    isinstance(function, ast.Attribute)
-                    and isinstance(function.value, ast.Name)
-                    and function.value.id == "site"
-                    and function.attr == "addsitedir"
-                ):
-                    continue
-                value = _pth_site_directory_value(argument)
-                if value is not None:
-                    values.append(value)
+                match statement:
+                    case ast.Expr(
+                        value=ast.Call(
+                            func=ast.Attribute(value=ast.Name(id="site"), attr="addsitedir"),
+                            args=[argument],
+                            keywords=[],
+                        )
+                    ):
+                        value = _pth_site_directory_value(argument)
+                        if value is not None:
+                            values.append(value)
         else:
             values.append(line)
 
@@ -7258,60 +7249,47 @@ def _module_getattr_loop_body_is_unreachable(
 def _module_getattr_return_statements(
     getter: ast.FunctionDef, parameter_name: str, export_name: object
 ) -> tuple[ast.Return, ...]:
-    def visit(statements: Iterable[ast.stmt]) -> tuple[list[ast.Return], bool]:
-        returns: list[ast.Return] = []
+    def visit(statements: Iterable[ast.stmt], returns: list[ast.Return]) -> bool:
+        """Collect possible returns in source order, stopping when all paths terminate."""
         for statement in statements:
             if isinstance(statement, ast.Return):
                 returns.append(statement)
-                return returns, True
+                return True
             if isinstance(statement, ast.Raise):
-                return returns, True
+                return True
             if isinstance(statement, ast.For | ast.While) and _module_getattr_loop_body_is_unreachable(
                 statement, parameter_name, export_name
             ):
-                loop_returns, loop_terminated = visit(statement.orelse)
-                returns.extend(loop_returns)
-                if loop_terminated:
-                    return returns, True
+                if visit(statement.orelse, returns):
+                    return True
             elif isinstance(statement, ast.If):
                 condition = _module_getattr_condition_value(statement.test, parameter_name, export_name)
-                branches: tuple[list[ast.stmt], ...]
-                if condition is None:
-                    branches = (statement.body, statement.orelse)
-                else:
-                    branches = (statement.body if condition else statement.orelse,)
-                terminated = []
-                for branch in branches:
-                    branch_returns, branch_terminated = visit(branch)
-                    returns.extend(branch_returns)
-                    terminated.append(branch_terminated)
-                if all(terminated):
-                    return returns, True
+                # Visit both feasible branches even when the first can fall through.
+                body_stops = condition is False or visit(statement.body, returns)
+                else_stops = condition is True or visit(statement.orelse, returns)
+                if body_stops and else_stops:
+                    return True
             elif isinstance(statement, ast.Try):
-                final_returns, final_terminated = visit(statement.finalbody)
-                if final_terminated:
-                    returns.extend(final_returns)
-                    return returns, True
-                body_returns, body_terminated = visit(statement.body)
-                returns.extend(body_returns)
-                if not body_terminated:
-                    else_returns, body_terminated = visit(statement.orelse)
-                    returns.extend(else_returns)
-                handlers_terminated = []
+                # A terminating finally block supersedes all returns in the try.
+                final: list[ast.Return] = []
+                if visit(statement.finalbody, final):
+                    returns.extend(final)
+                    return True
+                stops = visit(statement.body, returns) or visit(statement.orelse, returns)
                 for handler in statement.handlers:
-                    handler_returns, handler_terminated = visit(handler.body)
-                    returns.extend(handler_returns)
-                    handlers_terminated.append(handler_terminated)
-                returns.extend(final_returns)
-                if body_terminated and all(handlers_terminated):
-                    return returns, True
+                    if not visit(handler.body, returns):
+                        stops = False
+                returns.extend(final)
+                if stops:
+                    return True
             else:
                 for body in _definition_scope_child_bodies(statement):
-                    body_returns, _ = visit(body)
-                    returns.extend(body_returns)
-        return returns, False
+                    visit(body, returns)
+        return False
 
-    return tuple(visit(getter.body)[0])
+    returns: list[ast.Return] = []
+    visit(getter.body, returns)
+    return tuple(returns)
 
 
 def _module_getattr_binding_statements(
@@ -8194,19 +8172,13 @@ def _typing_extensions_runtime_guard_value(
     statement: ast.If,
     module_name: str | None,
 ) -> bool | None:
-    test = statement.test
-    if (
-        module_name != "typing_extensions"
-        or not isinstance(test, ast.Call)
-        or not isinstance(test.func, ast.Name)
-        or test.func.id != "hasattr"
-        or len(test.args) != 2
-        or test.keywords
-        or not isinstance(test.args[0], ast.Name)
-        or not isinstance(test.args[1], ast.Constant)
-    ):
+    if module_name != "typing_extensions":
         return None
-    guard = (test.args[0].id, test.args[1].value)
+    match statement.test:
+        case ast.Call(func=ast.Name(id="hasattr"), args=[ast.Name(id=owner), ast.Constant(value=name)], keywords=[]):
+            guard = (owner, name)
+        case _:
+            return None
     if guard not in {("typing", "ReadOnly"), ("builtins", "sentinel")}:
         return None
 
@@ -8318,13 +8290,11 @@ def _module_initialization_statement_is_inert(statement: ast.stmt) -> bool:
     if isinstance(statement, ast.Import):
         return all(_stdlib_import_is_reviewed_inert(alias.name) for alias in statement.names)
     if isinstance(statement, ast.ImportFrom):
-        if statement.level == 0 and statement.module == "__future__":
-            return all(alias.name != "*" for alias in statement.names)
         return (
             statement.level == 0
             and statement.module is not None
             and all(alias.name != "*" for alias in statement.names)
-            and _stdlib_import_is_reviewed_inert(statement.module)
+            and (statement.module == "__future__" or _stdlib_import_is_reviewed_inert(statement.module))
         )
     if isinstance(statement, ast.Assign):
         return all(_inert_assignment_target(target) for target in statement.targets) and _inert_definition_expression(
@@ -8360,14 +8330,9 @@ def _statement_binds_name(statement: ast.stmt, name: str, *, class_body: bool = 
         return any((alias.asname or alias.name.split(".")[0]) == name for alias in statement.names)
     if isinstance(statement, ast.ImportFrom):
         return any((alias.asname or alias.name) == name for alias in statement.names)
-    if isinstance(statement, ast.Assign):
+    if isinstance(statement, ast.Assign) or (class_body and isinstance(statement, ast.Delete)):
         return any(_assignment_target_binds_name(target, name) for target in statement.targets)
-    if class_body:
-        if isinstance(statement, ast.AnnAssign | ast.AugAssign):
-            return _assignment_target_binds_name(statement.target, name)
-        if isinstance(statement, ast.Delete):
-            return any(_assignment_target_binds_name(target, name) for target in statement.targets)
-    elif isinstance(statement, ast.AnnAssign):
+    if isinstance(statement, ast.AnnAssign) or (class_body and isinstance(statement, ast.AugAssign)):
         return _assignment_target_binds_name(statement.target, name)
     return False
 
@@ -8749,20 +8714,14 @@ def _target_writes_class_attribute(target: ast.AST, class_aliases: set[str], att
 
 
 def _call_may_set_class_attribute(call: ast.Call, class_aliases: set[str], attribute: str) -> bool:
-    if not _is_setattr_like_call(call.func) or len(call.args) < 2:
-        return False
-    receiver, name_arg = call.args[0], call.args[1]
-    if not isinstance(receiver, ast.Name) or receiver.id not in class_aliases:
-        return False
-    return not isinstance(name_arg, ast.Constant) or name_arg.value == attribute
-
-
-def _is_setattr_like_call(func: ast.AST) -> bool:
-    if isinstance(func, ast.Name):
-        return func.id == "setattr"
-    if isinstance(func, ast.Attribute):
-        return func.attr in {"setattr", "__setattr__"}
-    return False
+    match call:
+        case ast.Call(
+            func=ast.Name(id="setattr") | ast.Attribute(attr="setattr" | "__setattr__"),
+            args=[ast.Name(id=receiver), name, *_],
+        ):
+            return receiver in class_aliases and (not isinstance(name, ast.Constant) or name.value == attribute)
+        case _:
+            return False
 
 
 def _statement_contains_runtime_call(statement: ast.stmt) -> bool:
@@ -9571,13 +9530,11 @@ def _self_attribute_assignment_target_names(node: ast.Assign | ast.AnnAssign) ->
 
 
 def _is_super_init_call(expression: ast.AST) -> bool:
-    return (
-        isinstance(expression, ast.Attribute)
-        and expression.attr == "__init__"
-        and isinstance(expression.value, ast.Call)
-        and isinstance(expression.value.func, ast.Name)
-        and expression.value.func.id == "super"
-    )
+    match expression:
+        case ast.Attribute(value=ast.Call(func=ast.Name(id="super")), attr="__init__"):
+            return True
+        case _:
+            return False
 
 
 def _super_init_forwarded_sink_defaults(call_node: ast.Call, default_aliases: dict[str, str]) -> dict[str, str]:
