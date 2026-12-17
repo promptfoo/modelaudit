@@ -8,7 +8,7 @@ import shutil
 import tarfile
 import tempfile
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
@@ -215,6 +215,10 @@ class _TarStreamMetrics:
                 self._record_entry()
 
 
+class _GzipFailure(Exception):
+    """Malformed or over-budget gzip framing."""
+
+
 @dataclass
 class _GzipStreamMetrics:
     """Security-relevant metrics for a validated gzip stream."""
@@ -235,6 +239,7 @@ class _LayerMetadataState:
     seen_paths: set[str] = field(default_factory=set)
     duplicate_reported: bool = False
     invalid_whiteout_reported: bool = False
+    complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -395,22 +400,15 @@ class OciLayerScanner(BaseScanner):
             return default
         return normalized_value if math.isfinite(normalized_value) else default
 
-    def _gzip_stream_metrics(
-        self,
-        layer_path: str,
-    ) -> _GzipStreamMetrics:
-        metrics = _GzipStreamMetrics(
-            tar=_TarStreamMetrics(
-                max_metadata_bytes=self._MAX_TAR_METADATA_BYTES,
-                max_entries=self.max_layer_entries,
-            )
-        )
+    def _gzip_stream_metrics(self, layer_path: str) -> _GzipStreamMetrics:
+        """Count only consumed deflate bytes and inspect TAR headers within the decoded budget."""
+        metrics = _GzipStreamMetrics(_TarStreamMetrics(self._MAX_TAR_METADATA_BYTES, self.max_layer_entries))
         pending = bytearray()
-        gzip_metadata_bytes = 0
+        metadata_bytes = padding_bytes = 0
 
         with open(layer_path, "rb") as layer_file:
 
-            def _fill(size: int) -> bool:
+            def fill(size: int) -> bool:
                 while len(pending) < size:
                     chunk = layer_file.read(max(self._GZIP_CHUNK_BYTES, size - len(pending)))
                     if not chunk:
@@ -418,182 +416,219 @@ class OciLayerScanner(BaseScanner):
                     pending.extend(chunk)
                 return True
 
-            def _take(size: int) -> bytes | None:
-                if not _fill(size):
-                    return None
+            def take(size: int, failure: str = "truncated_header") -> bytes:
+                if not fill(size):
+                    raise _GzipFailure(failure)
                 value = bytes(pending[:size])
                 del pending[:size]
                 return value
 
-            def _take_terminated(header: bytearray) -> bool:
-                while len(header) < self._MAX_GZIP_HEADER_BYTES:
-                    if not _fill(1):
-                        metrics.failure = "truncated_header"
-                        return False
-                    remaining = self._MAX_GZIP_HEADER_BYTES - len(header)
-                    search_size = min(len(pending), remaining)
-                    terminator = pending.find(0, 0, search_size)
-                    consumed = terminator + 1 if terminator >= 0 else search_size
-                    header.extend(pending[:consumed])
-                    del pending[:consumed]
-                    if terminator >= 0:
-                        return True
-                metrics.failure = "header_limit_exceeded"
-                return False
-
-            def _parse_header() -> bool:
-                nonlocal gzip_metadata_bytes
-                fixed = _take(self._GZIP_HEADER_BYTES)
-                if fixed is None:
-                    metrics.failure = "truncated_header"
-                    return False
-                if fixed[:3] != b"\x1f\x8b\x08" or fixed[3] & 0xE0:
-                    metrics.failure = "invalid_header"
-                    return False
-
-                flags = fixed[3]
-                header = bytearray(fixed)
-                if flags & 0x04:
-                    extra_size_bytes = _take(2)
-                    if extra_size_bytes is None:
-                        metrics.failure = "truncated_header"
-                        return False
-                    header.extend(extra_size_bytes)
-                    extra_size = int.from_bytes(extra_size_bytes, "little")
-                    if len(header) + extra_size > self._MAX_GZIP_HEADER_BYTES:
-                        metrics.failure = "header_limit_exceeded"
-                        return False
-                    extra = _take(extra_size)
-                    if extra is None:
-                        metrics.failure = "truncated_header"
-                        return False
-                    header.extend(extra)
-                if flags & 0x08 and not _take_terminated(header):
-                    return False
-                if flags & 0x10 and not _take_terminated(header):
-                    return False
-                if flags & 0x02:
-                    expected_crc = _take(2)
-                    if expected_crc is None:
-                        metrics.failure = "truncated_header"
-                        return False
-                    if int.from_bytes(expected_crc, "little") != zlib.crc32(header) & 0xFFFF:
-                        metrics.failure = "header_checksum_mismatch"
-                        return False
-                    header.extend(expected_crc)
-                gzip_metadata_bytes += len(header) + self._GZIP_TRAILER_BYTES
-                if gzip_metadata_bytes > self._MAX_GZIP_METADATA_BYTES:
-                    metrics.failure = "metadata_limit_exceeded"
-                    return False
-                return True
-
-            padding_bytes = 0
-            while True:
-                if metrics.member_count:
-                    while True:
-                        if not pending:
-                            chunk = layer_file.read(self._GZIP_CHUNK_BYTES)
-                            if not chunk:
-                                return metrics
-                            pending.extend(chunk)
-                        first_nonzero = next((index for index, value in enumerate(pending) if value), len(pending))
-                        padding_bytes += first_nonzero
-                        del pending[:first_nonzero]
-                        if padding_bytes > self._MAX_GZIP_PADDING_BYTES:
-                            metrics.failure = "padding_limit_exceeded"
-                            return metrics
-                        if pending:
+            def header_size() -> int:
+                header = bytearray(take(self._GZIP_HEADER_BYTES))
+                flags = header[3]
+                if header[:3] != b"\x1f\x8b\x08" or flags & 0xE0:
+                    raise _GzipFailure("invalid_header")
+                if flags & 0x04:  # FEXTRA
+                    header.extend(take(2))
+                    length = int.from_bytes(header[-2:], "little")
+                    if len(header) + length > self._MAX_GZIP_HEADER_BYTES:
+                        raise _GzipFailure("header_limit_exceeded")
+                    header.extend(take(length))
+                for flag in (0x08, 0x10):  # FNAME and FCOMMENT are NUL-terminated.
+                    if not flags & flag:
+                        continue
+                    while len(header) < self._MAX_GZIP_HEADER_BYTES:
+                        if not fill(1):
+                            raise _GzipFailure("truncated_header")
+                        remaining = self._MAX_GZIP_HEADER_BYTES - len(header)
+                        end = pending.find(0, 0, remaining)
+                        header.extend(take(end + 1 if end >= 0 else min(len(pending), remaining)))
+                        if end >= 0:
                             break
-                    if not _fill(2) or pending[:2] != b"\x1f\x8b":
-                        metrics.failure = "trailing_data"
-                        return metrics
-
-                metrics.member_count += 1
-                if metrics.member_count > self._MAX_GZIP_MEMBERS:
-                    metrics.failure = "member_count_exceeded"
-                    return metrics
-                if not _parse_header():
-                    return metrics
-
-                decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
-                member_compressed = 0
-                member_decompressed = 0
-                member_crc = 0
-                while not decompressor.eof:
-                    if pending:
-                        data = bytes(pending)
-                        pending.clear()
                     else:
-                        data = layer_file.read(self._GZIP_CHUNK_BYTES)
-                    if not data:
-                        metrics.failure = "truncated_deflate_stream"
-                        return metrics
+                        raise _GzipFailure("header_limit_exceeded")
+                if flags & 0x02:  # FHCRC
+                    checksum = take(2)
+                    if int.from_bytes(checksum, "little") != zlib.crc32(header) & 0xFFFF:
+                        raise _GzipFailure("header_checksum_mismatch")
+                    header.extend(checksum)
+                return len(header)
 
-                    while data and not decompressor.eof:
+            try:
+                while True:
+                    if metrics.member_count:
+                        while fill(1):
+                            zeros = next((i for i, byte in enumerate(pending) if byte), len(pending))
+                            padding_bytes += zeros
+                            del pending[:zeros]
+                            if padding_bytes > self._MAX_GZIP_PADDING_BYTES:
+                                raise _GzipFailure("padding_limit_exceeded")
+                            if pending:
+                                break
+                        else:
+                            return metrics
+                        if not fill(2) or pending[:2] != b"\x1f\x8b":
+                            raise _GzipFailure("trailing_data")
+
+                    metrics.member_count += 1
+                    if metrics.member_count > self._MAX_GZIP_MEMBERS:
+                        raise _GzipFailure("member_count_exceeded")
+                    metadata_bytes += header_size() + self._GZIP_TRAILER_BYTES
+                    if metadata_bytes > self._MAX_GZIP_METADATA_BYTES:
+                        raise _GzipFailure("metadata_limit_exceeded")
+
+                    stream = zlib.decompressobj(-zlib.MAX_WBITS)
+                    compressed = metrics.compressed_size
+                    member_start = metrics.decompressed_size
+                    crc = 0
+                    data = bytes(pending)
+                    pending.clear()
+                    while not stream.eof:
+                        data = data or layer_file.read(self._GZIP_CHUNK_BYTES)
+                        if not data:
+                            raise _GzipFailure("truncated_deflate_stream")
                         try:
-                            output = decompressor.decompress(data, self._GZIP_OUTPUT_CHUNK_BYTES)
-                        except zlib.error:
-                            metrics.failure = "invalid_deflate_stream"
-                            return metrics
-
-                        remaining = max(
-                            len(decompressor.unconsumed_tail),
-                            len(decompressor.unused_data),
-                        )
-                        consumed = len(data) - remaining
-                        member_compressed += consumed
-                        member_decompressed += len(output)
-                        decompressed_before = metrics.decompressed_size
+                            output = stream.decompress(data, self._GZIP_OUTPUT_CHUNK_BYTES)
+                        except zlib.error as exc:
+                            raise _GzipFailure("invalid_deflate_stream") from exc
+                        consumed = len(data) - max(len(stream.unconsumed_tail), len(stream.unused_data))
+                        compressed += consumed
+                        remaining = max(0, self.max_decompressed_bytes - metrics.decompressed_size)
                         metrics.decompressed_size += len(output)
-                        member_crc = zlib.crc32(output, member_crc)
+                        crc = zlib.crc32(output, crc)
+                        metrics.tar.feed(output[:remaining])
 
-                        ratio_compressed_size = metrics.compressed_size + member_compressed
-                        if metrics.decompressed_size > self.max_decompressed_bytes:
-                            safe_output_size = max(0, self.max_decompressed_bytes - decompressed_before)
-                            metrics.tar.feed(output[:safe_output_size])
-                            metrics.compressed_size = ratio_compressed_size
+                        # Include the consumed prefix on failure. Subsequent padding, empty
+                        # members and incompressible tails cannot dilute the ratio.
+                        if len(output) > remaining:
                             metrics.size_exceeded = True
+                        elif (
+                            compressed > 0
+                            and metrics.decompressed_size >= self._MIN_PREFIX_RATIO_BYTES
+                            and metrics.decompressed_size / compressed > self.max_decompression_ratio
+                        ):
+                            metrics.ratio_exceeded = True
+                        if metrics.size_exceeded or metrics.ratio_exceeded:
+                            metrics.compressed_size = compressed
                             return metrics
+                        if not stream.eof and not consumed and not output:
+                            raise _GzipFailure("stalled_deflate_stream")
+                        data = stream.unconsumed_tail
 
-                        metrics.tar.feed(output)
-                        if ratio_compressed_size > 0:
-                            ratio = metrics.decompressed_size / ratio_compressed_size
-                            if (
-                                metrics.decompressed_size >= self._MIN_PREFIX_RATIO_BYTES
-                                and ratio > self.max_decompression_ratio
-                            ):
-                                # A prefix limit includes the consumed part of the current member.
-                                metrics.compressed_size = ratio_compressed_size
-                                metrics.ratio_exceeded = True
-                                return metrics
-
-                        if decompressor.eof:
-                            pending.extend(decompressor.unused_data)
-                            break
-                        if consumed == 0 and not output:
-                            metrics.failure = "stalled_deflate_stream"
+                    pending.extend(stream.unused_data)
+                    trailer = take(self._GZIP_TRAILER_BYTES, "truncated_trailer")
+                    member_size = metrics.decompressed_size - member_start
+                    if int.from_bytes(trailer[:4], "little") != crc & 0xFFFFFFFF:
+                        raise _GzipFailure("checksum_mismatch")
+                    if int.from_bytes(trailer[4:], "little") != member_size & 0xFFFFFFFF:
+                        raise _GzipFailure("size_mismatch")
+                    if member_size:
+                        metrics.compressed_size = compressed
+                        if metrics.decompressed_size / compressed > self.max_decompression_ratio:
+                            metrics.ratio_exceeded = True
                             return metrics
-                        data = decompressor.unconsumed_tail
+            except _GzipFailure as exc:
+                metrics.failure = str(exc)
+                return metrics
 
-                trailer = _take(self._GZIP_TRAILER_BYTES)
-                if trailer is None:
-                    metrics.failure = "truncated_trailer"
-                    return metrics
-                expected_crc = int.from_bytes(trailer[:4], "little")
-                expected_size = int.from_bytes(trailer[4:], "little")
-                if expected_crc != member_crc & 0xFFFFFFFF:
-                    metrics.failure = "checksum_mismatch"
-                    return metrics
-                if expected_size != member_decompressed & 0xFFFFFFFF:
-                    metrics.failure = "size_mismatch"
-                    return metrics
+    def _preflight_member_limit(
+        self,
+        result: ScanResult,
+        location: str,
+        layer_ref: str,
+        layer_name: str,
+        layer_size: int,
+        gzip: _GzipStreamMetrics,
+    ) -> int | None:
+        """Return None for a complete layer, or the number of safe prefix members (possibly zero)."""
+        tar = gzip.tar
+        limit: int | None = None
 
-                if member_decompressed:
-                    metrics.compressed_size += member_compressed
-                    ratio = metrics.decompressed_size / metrics.compressed_size
-                    if ratio > self.max_decompression_ratio:
-                        metrics.ratio_exceeded = True
-                        return metrics
+        def report(reason: str, message: str, *, name: str = _DECOMPRESSION_CHECK, **details: Any) -> int:
+            _add_inconclusive_format_check(
+                result,
+                location,
+                name=name,
+                context={"layer": layer_ref},
+                reason=reason,
+                message=f"Layer {layer_name} {message}",
+                details=details,
+            )
+            return tar.visible_entries_completed
+
+        if gzip.failure is not None:
+            failure = gzip.failure.replace("_", " ")
+            if gzip.failure not in {
+                "header_limit_exceeded",
+                "member_count_exceeded",
+                "metadata_limit_exceeded",
+                "padding_limit_exceeded",
+            }:
+                raise tarfile.ReadError(f"gzip preflight failed: {failure}")
+            report(
+                "oci_layer_gzip_structure_limit_exceeded",
+                f"gzip structure exceeded safety limits: {failure}",
+                gzip_members=gzip.member_count,
+                failure=gzip.failure,
+            )
+            return 0
+
+        # Report successive violations only while a completed prefix remains scannable.
+        if tar.pax_size_override_seen:
+            limit = report(
+                "oci_layer_tar_size_override_unsupported",
+                "uses a PAX size override that cannot be reconciled safely with bounded TAR preflight",
+                name=_TAR_STRUCTURE_CHECK,
+                raw_entries=tar.raw_entries,
+                hidden_entries=tar.hidden_entries,
+            )
+        if limit != 0 and tar.metadata_limit_exceeded:
+            limit = report(
+                "oci_layer_tar_metadata_limit_exceeded",
+                f"TAR metadata exceeded limit ({tar.metadata_bytes} > {tar.max_metadata_bytes})",
+                metadata_bytes=tar.metadata_bytes,
+                max_metadata_bytes=tar.max_metadata_bytes,
+                raw_entries=tar.raw_entries,
+                hidden_entries=tar.hidden_entries,
+            )
+        if limit != 0 and gzip.size_exceeded:
+            limit = report(
+                "oci_layer_decompressed_size_exceeded",
+                f"decompressed size exceeded limit ({gzip.decompressed_size} > {self.max_decompressed_bytes})",
+                decompressed_size=gzip.decompressed_size,
+                compressed_size=gzip.compressed_size or layer_size,
+                max_decompressed_size=self.max_decompressed_bytes,
+            )
+        if limit != 0 and gzip.ratio_exceeded:
+            ratio = gzip.decompressed_size / gzip.compressed_size
+            limit = report(
+                "oci_layer_decompression_ratio_exceeded",
+                f"decompression ratio exceeded limit ({ratio:.1f}x > {self.max_decompression_ratio:.1f}x)",
+                decompressed_size=gzip.decompressed_size,
+                compressed_size=gzip.compressed_size,
+                max_ratio=self.max_decompression_ratio,
+                actual_ratio=ratio,
+            )
+        if limit is None and not tar.is_complete:
+            limit = report(
+                "oci_layer_tar_structure_incomplete",
+                "bounded TAR preflight ended with incomplete or inconsistent structure",
+                name=_TAR_STRUCTURE_CHECK,
+                raw_entries=tar.raw_entries,
+                hidden_entries=tar.hidden_entries,
+            )
+        if limit != 0 and tar.raw_entries > self.max_layer_entries:
+            report(
+                "oci_layer_entry_count_exceeded",
+                f"contains too many entries/raw TAR entries ({tar.raw_entries} > {self.max_layer_entries})",
+                entries=tar.raw_entries,
+                hidden_entries=tar.hidden_entries,
+                max_entries=self.max_layer_entries,
+            )
+            if tar.hidden_entries > max(self.max_layer_entries, self._MIN_MAX_HIDDEN_TAR_ENTRIES):
+                return 0
+            return tar.visible_entries_within_limit
+        return limit
 
     def _validate_layer_member_metadata(
         self,
@@ -606,128 +641,92 @@ class OciLayerScanner(BaseScanner):
     ) -> tuple[bool, bool]:
         """Return whether metadata is valid and whether to consider the member for scanning."""
         name = member.name
+
+        def violation(check: str, rule: str, message: str, **details: Any) -> None:
+            result.add_check(
+                name=check,
+                passed=False,
+                message=message,
+                severity=IssueSeverity.CRITICAL,
+                location=f"{manifest_path}:{layer_ref}:{name}",
+                details={"layer": layer_ref, "member": name, **details},
+                rule_code=rule,
+            )
+
         temp_base = os.path.join(tempfile.gettempdir(), "extract_oci_layer")
         resolved_name, is_safe = sanitize_archive_path(name, temp_base)
         if not is_safe:
-            result.add_check(
-                name="Path Traversal Protection",
-                passed=False,
-                message=f"Layer member {name} attempted path traversal outside the layer",
-                severity=IssueSeverity.CRITICAL,
-                location=f"{manifest_path}:{layer_ref}:{name}",
-                details={"layer": layer_ref, "member": name},
-                rule_code="S405",
+            violation(
+                "Path Traversal Protection", "S405", f"Layer member {name} attempted path traversal outside the layer"
             )
             return False, member.isfile()
 
-        metadata_valid = True
         normalized_name = posixpath.normpath(name.replace("\\", "/"))
-        if normalized_name in state.seen_paths:
-            metadata_valid = False
-            if not state.duplicate_reported:
-                result.add_check(
-                    name="OCI Layer Metadata Validation",
-                    passed=False,
-                    message=f"Layer member {name} duplicates normalized path {normalized_name}",
-                    severity=IssueSeverity.CRITICAL,
-                    location=f"{manifest_path}:{layer_ref}:{name}",
-                    details={"layer": layer_ref, "member": name, "normalized_path": normalized_name},
-                    rule_code="S902",
-                )
-                state.duplicate_reported = True
-        else:
-            state.seen_paths.add(normalized_name)
-
-        raw_path_components = [component for component in name.replace("\\", "/").split("/") if component]
-        reserved_whiteout_parent = next(
-            (component for component in raw_path_components[:-1] if component.startswith(".wh.")),
-            None,
-        )
-        if reserved_whiteout_parent is not None:
-            metadata_valid = False
-            if not state.invalid_whiteout_reported:
-                result.add_check(
-                    name="OCI Layer Metadata Validation",
-                    passed=False,
-                    message=(
-                        f"Layer member {name} uses reserved OCI whiteout path component {reserved_whiteout_parent}"
-                    ),
-                    severity=IssueSeverity.CRITICAL,
-                    location=f"{manifest_path}:{layer_ref}:{name}",
-                    details={
-                        "layer": layer_ref,
-                        "member": name,
-                        "reserved_component": reserved_whiteout_parent,
-                    },
-                    rule_code="S902",
-                )
-                state.invalid_whiteout_reported = True
-
-        basename = posixpath.basename(normalized_name)
-        if basename.startswith(".wh."):
-            whiteout_target = basename.removeprefix(".wh.")
-            valid_whiteout_target = basename == ".wh..wh..opq" or (
-                whiteout_target not in {"", ".", ".."} and not whiteout_target.startswith(".wh.")
+        metadata_valid = normalized_name not in state.seen_paths
+        state.seen_paths.add(normalized_name)
+        if not metadata_valid and not state.duplicate_reported:
+            violation(
+                "OCI Layer Metadata Validation",
+                "S902",
+                f"Layer member {name} duplicates normalized path {normalized_name}",
+                normalized_path=normalized_name,
             )
-            valid_whiteout = valid_whiteout_target and member.isfile() and member.size == 0
-            if not valid_whiteout:
+            state.duplicate_reported = True
+
+        # A parent whiteout is reserved even when a later '..' hides it in the normalized path.
+        parts = [part for part in name.replace("\\", "/").split("/") if part]
+        reserved = next((part for part in parts[:-1] if part.startswith(".wh.")), None)
+        basename = posixpath.basename(normalized_name)
+        whiteout = basename.startswith(".wh.")
+        if whiteout or reserved is not None:
+            target = basename.removeprefix(".wh.")
+            valid_target = basename == ".wh..wh..opq" or (
+                target not in {"", ".", ".."} and not target.startswith(".wh.")
+            )
+            valid_whiteout = valid_target and member.isfile() and member.size == 0
+            if reserved is not None or not valid_whiteout:
                 metadata_valid = False
                 if not state.invalid_whiteout_reported:
-                    result.add_check(
-                        name="OCI Layer Metadata Validation",
-                        passed=False,
-                        message=f"Layer member {name} is not a valid empty OCI whiteout file",
-                        severity=IssueSeverity.CRITICAL,
-                        location=f"{manifest_path}:{layer_ref}:{name}",
-                        details={
-                            "layer": layer_ref,
-                            "member": name,
-                            "member_type": member.type.decode("ascii", errors="replace"),
-                            "size": member.size,
-                        },
-                        rule_code="S902",
-                    )
+                    if reserved is not None:
+                        violation(
+                            "OCI Layer Metadata Validation",
+                            "S902",
+                            f"Layer member {name} uses reserved OCI whiteout path component {reserved}",
+                            reserved_component=reserved,
+                        )
+                    else:
+                        violation(
+                            "OCI Layer Metadata Validation",
+                            "S902",
+                            f"Layer member {name} is not a valid empty OCI whiteout file",
+                            member_type=member.type.decode("ascii", errors="replace"),
+                            size=member.size,
+                        )
                     state.invalid_whiteout_reported = True
-            return metadata_valid, not valid_whiteout and member.isfile() and member.size > 0
+            if whiteout:
+                return metadata_valid, member.isfile() and member.size > 0
 
-        if member.issym() or member.islnk():
-            target = member.linkname
-            details = {"layer": layer_ref, "member": name, "target": target}
-            if not target:
-                result.add_check(
-                    name="Symlink Safety Validation",
-                    passed=False,
-                    message=f"Layer link {name} has an empty target",
-                    severity=IssueSeverity.CRITICAL,
-                    location=f"{manifest_path}:{layer_ref}:{name}",
-                    details=details,
-                    rule_code="S406",
-                )
-                return False, False
-            _target_resolved, target_safe = self._resolve_link_target(
+        if not (member.issym() or member.islnk()):
+            return metadata_valid, member.isfile()
+
+        target = member.linkname
+        if not target:
+            message = f"Layer link {name} has an empty target"
+        else:
+            _, safe = self._resolve_link_target(
                 target,
                 resolved_member_name=resolved_name,
                 extraction_root=temp_base,
                 is_symlink=member.issym(),
             )
-            if not target_safe:
-                if is_absolute_archive_path(target) and is_critical_system_path(target, CRITICAL_SYSTEM_PATHS):
-                    message = f"Layer link {name} points to critical system path: {target}"
-                else:
-                    message = f"Layer link {name} resolves outside extraction directory"
-                result.add_check(
-                    name="Symlink Safety Validation",
-                    passed=False,
-                    message=message,
-                    severity=IssueSeverity.CRITICAL,
-                    location=f"{manifest_path}:{layer_ref}:{name}",
-                    details=details,
-                    rule_code="S406",
-                )
-                return False, False
-            return metadata_valid, True
-
-        return metadata_valid, member.isfile()
+            if safe:
+                return metadata_valid, True
+            if is_absolute_archive_path(target) and is_critical_system_path(target, CRITICAL_SYSTEM_PATHS):
+                message = f"Layer link {name} points to critical system path: {target}"
+            else:
+                message = f"Layer link {name} resolves outside extraction directory"
+        violation("Symlink Safety Validation", "S406", message, target=target)
+        return False, False
 
     @staticmethod
     def _resolve_link_target(
@@ -1087,6 +1086,113 @@ class OciLayerScanner(BaseScanner):
         detected_format = detect_file_format(extracted_path)
         return cls._DETECTED_FORMAT_SUFFIXES.get(detected_format)
 
+    def _layer_payloads(
+        self,
+        tar: tarfile.TarFile,
+        result: ScanResult,
+        path: str,
+        layer_ref: str,
+        state: _LayerMetadataState,
+        limit: int | None,
+        match_extension: Callable[[str], str | None],
+    ) -> Iterator[tuple[tarfile.TarInfo, tarfile.TarInfo | None, str | None]]:
+        """Yield regular members immediately, then resolve links against the admitted prefix only."""
+        layer_location = f"{path}:{layer_ref}"
+        normalized_layer_ref = self._normalize_layer_ref(layer_ref)
+        members_by_name: dict[str, tarfile.TarInfo] = {}
+        ambiguous_member_names: set[str] = set()
+        deferred_links: list[tuple[tarfile.TarInfo, str]] = []
+        scanned_payloads: set[tuple[int, str | None]] = set()
+        layer_entry_count = 0
+        while limit is None or layer_entry_count < limit:
+            member = tar.next()
+            if member is None:
+                break
+            layer_entry_count += 1
+            if layer_entry_count > self.max_layer_entries:
+                state.complete = False
+                _add_inconclusive_format_check(
+                    result,
+                    layer_location,
+                    name=_DECOMPRESSION_CHECK,
+                    context={"layer": layer_ref},
+                    reason="oci_layer_entry_count_exceeded",
+                    message=(
+                        f"Layer {normalized_layer_ref} contains too many entries "
+                        f"({layer_entry_count} > {self.max_layer_entries})"
+                    ),
+                    details={"entries": layer_entry_count, "max_entries": self.max_layer_entries},
+                )
+                break
+
+            metadata_valid, should_scan_member = self._validate_layer_member_metadata(
+                result,
+                manifest_path=path,
+                layer_ref=layer_ref,
+                member=member,
+                state=state,
+            )
+            if not metadata_valid:
+                state.complete = False
+            normalized_member_name = posixpath.normpath(member.name.replace("\\", "/"))
+            if normalized_member_name in ambiguous_member_names:
+                pass
+            elif normalized_member_name in members_by_name:
+                # Duplicate archive paths are ambiguous: do not let a link
+                # silently select one payload after metadata validation failed.
+                members_by_name.pop(normalized_member_name)
+                ambiguous_member_names.add(normalized_member_name)
+            elif metadata_valid:
+                members_by_name[normalized_member_name] = member
+            if not should_scan_member:
+                continue
+            matched_ext = match_extension(member.name)
+            if member.issym() or member.islnk():
+                if matched_ext is not None:
+                    deferred_links.append((member, matched_ext))
+                continue
+            yield member, member, matched_ext
+            scanned_payloads.add((member.offset_data, matched_ext))
+
+        resolved_payload_cache: dict[tarfile.TarInfo, tarfile.TarInfo | None] = {}
+        resolved_member_path_cache: dict[str, tarfile.TarInfo | None] = {}
+        link_resolution_state = _LayerLinkResolutionState(
+            max_steps=max(1, self.max_layer_entries * self._LINK_RESOLUTION_STEPS_PER_ENTRY)
+        )
+        for link_member, matched_ext in deferred_links:
+            payload_member = self._resolve_link_payload_member(
+                link_member,
+                members_by_name,
+                resolved_payload_cache,
+                resolved_member_path_cache,
+                link_resolution_state,
+            )
+            if link_resolution_state.exhausted:
+                state.complete = False
+                _add_inconclusive_format_check(
+                    result,
+                    f"{layer_location}:{link_member.name}",
+                    name="Layer Link Resolution Budget Check",
+                    reason="oci_link_resolution_limit_exceeded",
+                    message=(
+                        f"Layer {normalized_layer_ref} link resolution exceeded "
+                        f"the bounded work limit ({link_resolution_state.max_steps} steps)"
+                    ),
+                    context={
+                        "layer": layer_ref,
+                        "member": link_member.name,
+                        "resolution_steps": link_resolution_state.steps,
+                        "max_resolution_steps": link_resolution_state.max_steps,
+                    },
+                )
+                break
+            if payload_member is not None:
+                key = (payload_member.offset_data, matched_ext)
+                if key in scanned_payloads:
+                    continue
+                scanned_payloads.add(key)
+            yield link_member, payload_member, matched_ext
+
     def scan(self, path: str) -> ScanResult:
         result = self._run_preflight_checks(path)
         if not result.success or result.has_errors:
@@ -1188,239 +1294,38 @@ class OciLayerScanner(BaseScanner):
                     )
                     continue
 
-                gzip_metrics = self._gzip_stream_metrics(layer_path)
-                gzip_structure_budget_failures = {
-                    "header_limit_exceeded",
-                    "member_count_exceeded",
-                    "metadata_limit_exceeded",
-                    "padding_limit_exceeded",
-                }
-                if gzip_metrics.failure in gzip_structure_budget_failures:
+                preflight_member_limit = self._preflight_member_limit(
+                    result,
+                    layer_location,
+                    layer_ref,
+                    normalized_layer_ref,
+                    layer_size,
+                    self._gzip_stream_metrics(layer_path),
+                )
+                if preflight_member_limit is not None:
                     scan_complete = False
-                    _add_inconclusive_format_check(
-                        result,
-                        layer_location,
-                        name=_DECOMPRESSION_CHECK,
-                        context={"layer": layer_ref},
-                        reason="oci_layer_gzip_structure_limit_exceeded",
-                        message=(
-                            f"Layer {normalized_layer_ref} gzip structure exceeded safety limits: "
-                            f"{gzip_metrics.failure.replace('_', ' ')}"
-                        ),
-                        details={
-                            "gzip_members": gzip_metrics.member_count,
-                            "failure": gzip_metrics.failure,
-                        },
-                    )
-                    continue
-                if gzip_metrics.failure is not None:
-                    raise tarfile.ReadError(f"gzip preflight failed: {gzip_metrics.failure.replace('_', ' ')}")
-
-                tar_metrics = gzip_metrics.tar
-                preflight_member_limit: int | None = None
-                if tar_metrics.pax_size_override_seen:
-                    scan_complete = False
-                    _add_inconclusive_format_check(
-                        result,
-                        layer_location,
-                        name=_TAR_STRUCTURE_CHECK,
-                        context={"layer": layer_ref},
-                        reason="oci_layer_tar_size_override_unsupported",
-                        message=(
-                            f"Layer {normalized_layer_ref} uses a PAX size override that cannot be "
-                            "reconciled safely with bounded TAR preflight"
-                        ),
-                        details={
-                            "raw_entries": tar_metrics.raw_entries,
-                            "hidden_entries": tar_metrics.hidden_entries,
-                        },
-                    )
-                    preflight_member_limit = tar_metrics.visible_entries_completed
-                    if preflight_member_limit == 0:
-                        continue
-                if tar_metrics.metadata_limit_exceeded:
-                    scan_complete = False
-                    _add_inconclusive_format_check(
-                        result,
-                        layer_location,
-                        name=_DECOMPRESSION_CHECK,
-                        context={"layer": layer_ref},
-                        reason="oci_layer_tar_metadata_limit_exceeded",
-                        message=(
-                            f"Layer {normalized_layer_ref} TAR metadata exceeded limit "
-                            f"({tar_metrics.metadata_bytes} > {tar_metrics.max_metadata_bytes})"
-                        ),
-                        details={
-                            "metadata_bytes": tar_metrics.metadata_bytes,
-                            "max_metadata_bytes": tar_metrics.max_metadata_bytes,
-                            "raw_entries": tar_metrics.raw_entries,
-                            "hidden_entries": tar_metrics.hidden_entries,
-                        },
-                    )
-                    preflight_member_limit = tar_metrics.visible_entries_completed
                     if preflight_member_limit == 0:
                         continue
 
-                if gzip_metrics.size_exceeded:
-                    scan_complete = False
-                    _add_inconclusive_format_check(
-                        result,
-                        layer_location,
-                        name=_DECOMPRESSION_CHECK,
-                        context={"layer": layer_ref},
-                        reason="oci_layer_decompressed_size_exceeded",
-                        message=(
-                            f"Layer {normalized_layer_ref} decompressed size exceeded limit "
-                            f"({gzip_metrics.decompressed_size} > {self.max_decompressed_bytes})"
-                        ),
-                        details={
-                            "decompressed_size": gzip_metrics.decompressed_size,
-                            "compressed_size": gzip_metrics.compressed_size or layer_size,
-                            "max_decompressed_size": self.max_decompressed_bytes,
-                        },
-                    )
-                    preflight_member_limit = tar_metrics.visible_entries_completed
-                    if preflight_member_limit == 0:
-                        continue
-
-                if gzip_metrics.ratio_exceeded:
-                    scan_complete = False
-                    ratio = gzip_metrics.decompressed_size / gzip_metrics.compressed_size
-                    _add_inconclusive_format_check(
-                        result,
-                        layer_location,
-                        name=_DECOMPRESSION_CHECK,
-                        context={"layer": layer_ref},
-                        reason="oci_layer_decompression_ratio_exceeded",
-                        message=(
-                            f"Layer {normalized_layer_ref} decompression ratio exceeded limit "
-                            f"({ratio:.1f}x > {self.max_decompression_ratio:.1f}x)"
-                        ),
-                        details={
-                            "decompressed_size": gzip_metrics.decompressed_size,
-                            "compressed_size": gzip_metrics.compressed_size,
-                            "max_ratio": self.max_decompression_ratio,
-                            "actual_ratio": ratio,
-                        },
-                    )
-                    preflight_member_limit = tar_metrics.visible_entries_completed
-                    if preflight_member_limit == 0:
-                        continue
-
-                if preflight_member_limit is None and not tar_metrics.is_complete:
-                    scan_complete = False
-                    _add_inconclusive_format_check(
-                        result,
-                        layer_location,
-                        name=_TAR_STRUCTURE_CHECK,
-                        context={"layer": layer_ref},
-                        reason="oci_layer_tar_structure_incomplete",
-                        message=(
-                            f"Layer {normalized_layer_ref} bounded TAR preflight ended with "
-                            "incomplete or inconsistent structure"
-                        ),
-                        details={
-                            "raw_entries": tar_metrics.raw_entries,
-                            "hidden_entries": tar_metrics.hidden_entries,
-                        },
-                    )
-                    preflight_member_limit = tar_metrics.visible_entries_completed
-                    if preflight_member_limit == 0:
-                        continue
-
-                if tar_metrics.raw_entries > self.max_layer_entries:
-                    scan_complete = False
-                    _add_inconclusive_format_check(
-                        result,
-                        layer_location,
-                        name=_DECOMPRESSION_CHECK,
-                        context={"layer": layer_ref},
-                        reason="oci_layer_entry_count_exceeded",
-                        message=(
-                            f"Layer {normalized_layer_ref} contains too many entries/raw TAR entries "
-                            f"({tar_metrics.raw_entries} > {self.max_layer_entries})"
-                        ),
-                        details={
-                            "entries": tar_metrics.raw_entries,
-                            "hidden_entries": tar_metrics.hidden_entries,
-                            "max_entries": self.max_layer_entries,
-                        },
-                    )
-                    if tar_metrics.hidden_entries > max(self.max_layer_entries, self._MIN_MAX_HIDDEN_TAR_ENTRIES):
-                        continue
-                    # Only now narrow the completed prefix to entries within the raw header budget.
-                    preflight_member_limit = tar_metrics.visible_entries_within_limit
-                    if preflight_member_limit == 0:
-                        continue
-
-                layer_entry_count = 0
                 extracted_member_bytes = 0
                 metadata_state = _LayerMetadataState()
                 with tarfile.open(layer_path, "r:gz") as tar:
-                    members_by_name: dict[str, tarfile.TarInfo] = {}
-                    ambiguous_member_names: set[str] = set()
-                    deferred_links: list[tuple[tarfile.TarInfo, str]] = []
-                    scanned_payloads: set[tuple[int, str | None]] = set()
-                    resolved_payload_cache: dict[tarfile.TarInfo, tarfile.TarInfo | None] = {}
-                    resolved_member_path_cache: dict[str, tarfile.TarInfo | None] = {}
-                    link_resolution_state = _LayerLinkResolutionState(
-                        max_steps=max(1, self.max_layer_entries * self._LINK_RESOLUTION_STEPS_PER_ENTRY)
-                    )
-                    layer_extraction_budget_exhausted = False
-                    while preflight_member_limit is None or layer_entry_count < preflight_member_limit:
-                        member = tar.next()
-                        if member is None:
-                            break
-                        layer_entry_count += 1
-                        if layer_entry_count > self.max_layer_entries:
-                            scan_complete = False
-                            _add_inconclusive_format_check(
-                                result,
-                                layer_location,
-                                name=_DECOMPRESSION_CHECK,
-                                context={"layer": layer_ref},
-                                reason="oci_layer_entry_count_exceeded",
-                                message=(
-                                    f"Layer {normalized_layer_ref} contains too many entries "
-                                    f"({layer_entry_count} > {self.max_layer_entries})"
-                                ),
-                                details={"entries": layer_entry_count, "max_entries": self.max_layer_entries},
-                            )
-                            break
-
-                        metadata_valid, should_scan_member = self._validate_layer_member_metadata(
-                            result,
-                            manifest_path=path,
-                            layer_ref=layer_ref,
-                            member=member,
-                            state=metadata_state,
-                        )
-                        if not metadata_valid:
-                            scan_complete = False
-                        normalized_member_name = posixpath.normpath(member.name.replace("\\", "/"))
-                        if normalized_member_name in ambiguous_member_names:
-                            pass
-                        elif normalized_member_name in members_by_name:
-                            # Duplicate archive paths are ambiguous: do not let a link
-                            # silently select one payload after metadata validation failed.
-                            members_by_name.pop(normalized_member_name)
-                            ambiguous_member_names.add(normalized_member_name)
-                        elif metadata_valid:
-                            members_by_name[normalized_member_name] = member
-                        if not should_scan_member:
-                            continue
-                        matched_ext = match_extension(member.name)
-                        if member.issym() or member.islnk():
-                            if matched_ext is not None:
-                                deferred_links.append((member, matched_ext))
-                            continue
+                    for member, payload, matched_ext in self._layer_payloads(
+                        tar,
+                        result,
+                        path,
+                        layer_ref,
+                        metadata_state,
+                        preflight_member_limit,
+                        match_extension,
+                    ):
                         outcome = self._scan_layer_payload_member(
                             tar,
                             result,
                             manifest_path=path,
                             layer_ref=layer_ref,
                             display_member=member,
-                            payload_member=member,
+                            payload_member=payload,
                             matched_ext=matched_ext,
                             extracted_member_bytes=extracted_member_bytes,
                             total_extracted_member_bytes=total_extracted_member_bytes,
@@ -1429,69 +1334,11 @@ class OciLayerScanner(BaseScanner):
                             scan_complete = False
                         extracted_member_bytes += outcome.extracted_bytes
                         total_extracted_member_bytes += outcome.extracted_bytes
-                        scanned_payloads.add((member.offset_data, matched_ext))
                         if outcome.layer_budget_exhausted or outcome.total_budget_exhausted:
-                            layer_extraction_budget_exhausted = True
-                            total_extraction_budget_exhausted = (
-                                total_extraction_budget_exhausted or outcome.total_budget_exhausted
-                            )
+                            total_extraction_budget_exhausted = outcome.total_budget_exhausted
                             break
-
-                    if not layer_extraction_budget_exhausted:
-                        for link_member, matched_ext in deferred_links:
-                            payload_member = self._resolve_link_payload_member(
-                                link_member,
-                                members_by_name,
-                                resolved_payload_cache,
-                                resolved_member_path_cache,
-                                link_resolution_state,
-                            )
-                            if link_resolution_state.exhausted:
-                                scan_complete = False
-                                _add_inconclusive_format_check(
-                                    result,
-                                    f"{layer_location}:{link_member.name}",
-                                    name="Layer Link Resolution Budget Check",
-                                    reason="oci_link_resolution_limit_exceeded",
-                                    message=(
-                                        f"Layer {normalized_layer_ref} link resolution exceeded "
-                                        f"the bounded work limit ({link_resolution_state.max_steps} steps)"
-                                    ),
-                                    context={
-                                        "layer": layer_ref,
-                                        "member": link_member.name,
-                                        "resolution_steps": link_resolution_state.steps,
-                                        "max_resolution_steps": link_resolution_state.max_steps,
-                                    },
-                                )
-                                break
-                            payload_key = (
-                                (payload_member.offset_data, matched_ext) if payload_member is not None else None
-                            )
-                            if payload_key is not None and payload_key in scanned_payloads:
-                                continue
-                            outcome = self._scan_layer_payload_member(
-                                tar,
-                                result,
-                                manifest_path=path,
-                                layer_ref=layer_ref,
-                                display_member=link_member,
-                                payload_member=payload_member,
-                                matched_ext=matched_ext,
-                                extracted_member_bytes=extracted_member_bytes,
-                                total_extracted_member_bytes=total_extracted_member_bytes,
-                            )
-                            if not outcome.success:
-                                scan_complete = False
-                            extracted_member_bytes += outcome.extracted_bytes
-                            total_extracted_member_bytes += outcome.extracted_bytes
-                            if payload_key is not None:
-                                scanned_payloads.add(payload_key)
-                            if outcome.layer_budget_exhausted or outcome.total_budget_exhausted:
-                                total_extraction_budget_exhausted = (
-                                    total_extraction_budget_exhausted or outcome.total_budget_exhausted
-                                )
-                                break
+                if not metadata_state.complete:
+                    scan_complete = False
             except Exception as e:
                 scan_complete = False
                 _add_inconclusive_format_check(

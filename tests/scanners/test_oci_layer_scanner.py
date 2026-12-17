@@ -6,6 +6,7 @@ import pickle
 import shutil
 import tarfile
 import tempfile
+import zlib
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -1233,6 +1234,30 @@ class TestOciLayerScanner:
         assert result.success is False
         assert mock_copy.call_count == 1
         assert "oci_layer_decompressed_size_exceeded" in result.metadata["scan_outcome_reasons"]
+
+    def test_optional_gzip_fields_and_header_checksum_cross_chunk_boundaries(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Check all optional fields before accepting a member, even after a valid prefix."""
+        monkeypatch.setattr(OciLayerScanner, "_GZIP_CHUNK_BYTES", 3)
+        layer = tmp_path / "optional.tar.gz"
+        prefix = gzip.compress(b"") + b"\0"
+        member = gzip.compress(bytes(1024))
+        header = bytearray(member[:10])
+        header[3] = 0x1E  # FHCRC, FEXTRA, FNAME, FCOMMENT
+        header.extend(b"\x04\x00AB\0\0model.tar\0container layer\0")
+        header.extend((zlib.crc32(header) & 0xFFFF).to_bytes(2, "little"))
+        layer.write_bytes(prefix + header + member[10:])
+
+        scanner = OciLayerScanner()
+        metrics = scanner._gzip_stream_metrics(str(layer))
+        assert metrics.failure is None
+        assert metrics.member_count == 2
+        assert metrics.decompressed_size == 1024
+
+        header[-1] ^= 1
+        layer.write_bytes(prefix + header + member[10:])
+        assert scanner._gzip_stream_metrics(str(layer)).failure == "header_checksum_mismatch"
 
     @pytest.mark.parametrize("corruption", ["checksum", "truncated"])
     def test_scan_layer_rejects_corrupt_gzip_before_tar_parsing(self, tmp_path: Path, corruption: str) -> None:
