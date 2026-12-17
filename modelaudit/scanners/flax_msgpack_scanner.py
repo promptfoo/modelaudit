@@ -415,39 +415,32 @@ def _matching_jax_transforms(key_str: str, value_str: str) -> list[str]:
     return [transform for transform in _DANGEROUS_JAX_TRANSFORMS if transform in key_str or transform in value_lower]
 
 
-def _contains_suspicious_getattr(value: str) -> bool:
-    """Match the default unbounded getattr rule without catastrophic regex backtracking."""
-    lowered = value.lower()
-    search_offset = 0
-    has_getattr_call = False
-    while search_offset < len(value):
-        getattr_index = lowered.find("getattr", search_offset)
-        comma_index = value.find(",", search_offset)
-        if getattr_index == -1 and comma_index == -1:
-            return False
-        if getattr_index != -1 and (comma_index == -1 or getattr_index < comma_index):
-            open_index = getattr_index + len("getattr")
-            while open_index < len(value) and value[open_index].isspace():
-                open_index += 1
-            if open_index < len(value) and value[open_index] == "(":
-                has_getattr_call = True
-            search_offset = getattr_index + len("getattr")
-            continue
+_OPEN_PAREN = re.compile(r"\s*\(")
+_DUNDER_ARGUMENT = re.compile(r""",\s*(['"])__""")
 
-        if comma_index == -1:
-            return False
-        if has_getattr_call:
-            quote_index = comma_index + 1
-            while quote_index < len(value) and value[quote_index].isspace():
-                quote_index += 1
-            if quote_index < len(value) and value[quote_index] in {'"', "'"}:
-                quote = value[quote_index]
-                end_quote = value.find(quote, quote_index + 1)
-                if end_quote != -1:
-                    attribute = value[quote_index + 1 : end_quote]
-                    if attribute.startswith("__") and attribute.endswith("__"):
-                        return True
-        search_offset = comma_index + 1
+
+def _contains_suspicious_getattr(value: str) -> bool:
+    """Walk call tokens and quoted arguments once, preserving the original lowercased offsets."""
+    # Lowercasing can expand characters. Preserve the existing precedence of a
+    # comma over a token at the same offset, and a token over commas inside it.
+    lowered = value.lower()
+    token = lowered.find("getattr")
+    has_call = False
+    for argument in _DUNDER_ARGUMENT.finditer(value):
+        while 0 <= token < argument.start():
+            end = token + len("getattr")
+            if not value.startswith(",", token):
+                if end > argument.start():
+                    break
+                if _OPEN_PAREN.match(value, end):
+                    has_call = True
+            token = lowered.find("getattr", end)
+        if not has_call or 0 <= token < argument.start():
+            continue
+        # Same-quote candidates never search past the next opening quote.
+        end = value.find(argument[1], argument.end())
+        if end != -1 and value.startswith("__", end - 2):
+            return True
     return False
 
 

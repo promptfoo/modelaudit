@@ -1118,6 +1118,20 @@ def test_flax_msgpack_large_binary_fails_closed_when_optional_regex_anchor_is_ab
     assert coverage_check.details["pattern"] == pattern
 
 
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_flax_msgpack_getattr_after_dense_separators(tmp_path: Path, quote: str) -> None:
+    path = tmp_path / "dense_separators.msgpack"
+    payload = "GETATTR \t(model" + "," * 32000 + f"{quote}__ordinary{quote}, {quote}__custom_hook__{quote})"
+    create_msgpack_file(path, {"params": {"blob": payload.ljust(2 * _STREAM_TEXT_CHUNK_BYTES)}})
+
+    result = FlaxMsgpackScanner().scan(str(path))
+
+    assert any(
+        check.name == "Code Pattern Security Check" and check.details["pattern"] == _UNBOUNDED_GETATTR_PATTERN
+        for check in result.checks
+    )
+
+
 def test_flax_msgpack_does_not_execute_stream_unsafe_regex_on_large_values(tmp_path: Path) -> None:
     class FailIfSearched:
         def search(self, _value: str) -> None:
