@@ -1893,7 +1893,7 @@ def test_llamafile_failed_structural_read_preserves_later_torch7_candidate(
         nonlocal failed
         if offset == blob.index(first) and not failed:
             failed = True
-            with patch.object(Path, "open", side_effect=[OSError("transient"), io.BytesIO(first)]):
+            with patch.object(Path, "open", side_effect=[OSError("transient"), io.BytesIO(blob)]):
                 return read_prefix(path, offset)
         return read_prefix(path, offset)
 
