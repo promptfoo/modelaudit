@@ -20776,3 +20776,24 @@ def test_ordinary_archive_skips_torchscript_storage_probes(tmp_path: Path, monke
             members["model/data.pkl"],
             picklescan_api._declared_torchscript_global_positions,
         )
+
+
+@pytest.mark.parametrize("scanner_only", [False, True])
+def test_protocol0_storage_reference_override_preserves_executable_alerts(tmp_path: Path, scanner_only: bool) -> None:
+    class RejectStorageScanner(PyTorchZipScanner):
+        @classmethod
+        def _storage_ref_from_protocol0_persid_text(
+            cls, pid_text: Any, trusted_storage_keys: set[str] | None = None
+        ) -> None:
+            return None
+
+    path = tmp_path / "checkpoint.pt"
+    metadata = b"P('storage', <class 'torch.FloatStorage'>, '0', 'cpu', 4)\n."
+    _write_referenced_float_storage(path, b"\x7fELF\x02\x01\x01" + bytes(9), metadata=metadata)
+    config = {"scanners": ["pytorch_zip"]} if scanner_only else {}
+    result = RejectStorageScanner(config=config).scan(str(path))
+
+    assert any(issue.rule_code == "S502" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+    assert not any(check.details.get("trusted_pytorch_archive_context") for check in result.checks)
+    if not scanner_only:
+        assert any(issue.rule_code == "S212" and issue.severity == IssueSeverity.WARNING for issue in result.issues)

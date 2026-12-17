@@ -171,11 +171,16 @@ class ZipScanner(BaseArchiveScanner):
         return min(configured_limit, cls.DEFAULT_MAX_CENTRAL_DIRECTORY_SIZE)
 
     def _get_max_entry_size(self) -> int:
-        # ZIP uses max_file_size in preference to the per-entry override.
+        # Resolve both settings before copying a lazy policy into nested scans.
         file_limit = self.config.get("max_file_size")
+        entry_limit = self.config.get("max_entry_size")
         if file_limit is not None and file_limit != 0:
             return self._normalize_positive_int_config(file_limit, self.DEFAULT_MAX_ENTRY_SIZE)
-        return self._archive_limit("max_entry_size", self.DEFAULT_MAX_ENTRY_SIZE)
+        if entry_limit is None:
+            return self.DEFAULT_MAX_ENTRY_SIZE
+        if entry_limit == 0:
+            return self.UNLIMITED_ARCHIVE_SIZE
+        return self._normalize_positive_int_config(entry_limit, self.DEFAULT_MAX_ENTRY_SIZE)
 
     def _get_max_total_uncompressed_size(self) -> int:
         return self._archive_limit(

@@ -7771,14 +7771,16 @@ class PyTorchZipScanner(BaseScanner):
 
     @classmethod
     def _parse_storage_id(
-        cls, pid: Any, trusted_storage_keys: set[str] | None, *, protocol0: bool
+        cls, pid: Any, trusted_storage_keys: set[str] | None, *, protocol0: bool, key_only: bool = False
     ) -> tuple[str, _PytorchStorageRef] | str | None:
         """Return a proven reference, a structural key with no size proof, or no storage evidence."""
         fields = None
         if protocol0:
             text = cls._coerce_pickle_string_arg(pid)
             fields = cls._split_protocol0_persid_fields(text) if text is not None else None
-            if fields is None or len(fields) < 4 or cls._quoted_protocol0_field_value(fields[0]) != "storage":
+            if fields is None or (len(fields) < 4 if key_only else len(fields) != 5):
+                return None
+            if cls._quoted_protocol0_field_value(fields[0]) != "storage":
                 return None
             kind = fields[1]
             if not kind.startswith("<class '") or not kind.endswith("'>"):
@@ -7806,7 +7808,9 @@ class PyTorchZipScanner(BaseScanner):
 
         # Keep malformed sizes visible to coverage checks without treating them as trusted storage.
         if fields is not None:
-            size = cls._parse_pytorch_storage_element_count_text(fields[4]) if len(fields) == 5 else None
+            if key_only:
+                return key
+            size = cls._parse_pytorch_storage_element_count_text(fields[4])
             if size is None:
                 return key
         else:
@@ -7825,6 +7829,13 @@ class PyTorchZipScanner(BaseScanner):
     ) -> tuple[str, _PytorchStorageRef] | None:
         parsed = cls._parse_storage_id(pid_text, trusted_storage_keys, protocol0=True)
         return parsed if isinstance(parsed, tuple) else None
+
+    @classmethod
+    def _structural_storage_key_from_protocol0_persid_text(
+        cls, pid_text: Any, trusted_storage_keys: set[str] | None = None
+    ) -> str | None:
+        parsed = cls._parse_storage_id(pid_text, trusted_storage_keys, protocol0=True, key_only=True)
+        return parsed if isinstance(parsed, str) else None
 
     @classmethod
     def _storage_key_from_protocol0_persid_text(
@@ -7951,9 +7962,15 @@ class PyTorchZipScanner(BaseScanner):
                     if stack:
                         stack.append(stack[-1])
                 elif opcode_name in {"BINPERSID", "PERSID"}:
-                    protocol0 = opcode_name == "PERSID"
-                    pid = arg if protocol0 else (stack.pop() if stack else None)
-                    parsed = cls._parse_storage_id(pid, trusted_storage_keys, protocol0=protocol0)
+                    if opcode_name == "BINPERSID":
+                        parsed = cls._parse_storage_id(
+                            stack.pop() if stack else None, trusted_storage_keys, protocol0=False
+                        )
+                    else:
+                        # Honor scanner-specific trust decisions before collecting structural evidence.
+                        parsed = cls._storage_ref_from_protocol0_persid_text(arg, trusted_storage_keys)
+                        if parsed is None:
+                            parsed = cls._structural_storage_key_from_protocol0_persid_text(arg, trusted_storage_keys)
                     if isinstance(parsed, tuple):
                         storage_key, ref = parsed
                         referenced_keys.add(storage_key)

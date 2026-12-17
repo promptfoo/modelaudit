@@ -6283,6 +6283,26 @@ class TestZipScanner:
             }
         ]
 
+    def test_nested_zip_inherits_deferred_entry_policy_with_file_limit(self, tmp_path: Path) -> None:
+        class DeferredPolicy(dict[str, Any]):
+            def get(self, key: str, default: Any = None) -> Any:
+                if key == "max_entry_size":
+                    self.update(max_entry_size=65536, max_zip_depth=1)
+                return super().get(key, default)
+
+        nested = io.BytesIO()
+        with zipfile.ZipFile(nested, "w") as inner:
+            inner.writestr("payload.txt", b"benign data")
+        path = tmp_path / "outer.zip"
+        with zipfile.ZipFile(path, "w") as outer:
+            outer.writestr("nested.zip", nested.getvalue())
+
+        scanner = ZipScanner(config=DeferredPolicy(max_file_size=1024 * 1024))
+        result = scanner.scan(str(path))
+        assert not result.success
+        assert result.metadata["analysis_incomplete"] is True
+        assert any(issue.rule_code == "S410" for issue in result.issues)
+
     def test_max_depth_limit_on_extensionless_nested_zip_chain(self, tmp_path: Path) -> None:
         """Extensionless nested ZIP chains should still honor max_zip_depth."""
         nested_zip_bytes = io.BytesIO()
@@ -7934,6 +7954,26 @@ class TestZipScanner:
     def test_get_max_entry_size_uses_entry_limit_when_file_size_is_unlimited(self) -> None:
         """An unlimited top-level file-size config should not hide explicit ZIP entry limits."""
         assert ZipScanner(config={"max_file_size": 0, "max_entry_size": 128})._get_max_entry_size() == 128
+
+    def test_zip_preserves_deferred_entry_limit_for_nested_tar(self, tmp_path: Path) -> None:
+        class LazyLimits(dict[str, Any]):
+            def get(self, key: str, default: Any = None) -> Any:
+                if key == "max_entry_size":
+                    self[key] = 64
+                return super().get(key, default)
+
+        inner = io.BytesIO()
+        with tarfile.open(fileobj=inner, mode="w") as tar:
+            member = tarfile.TarInfo("inner.txt")
+            member.size = 128
+            tar.addfile(member, io.BytesIO(b"x" * member.size))
+        path = tmp_path / "outer.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("bundle.tar", inner.getvalue())
+
+        result = ZipScanner(config=LazyLimits(max_file_size=32768)).scan(str(path))
+        assert not result.success
+        assert "tar_entry_extraction_incomplete" in result.metadata["scan_outcome_reasons"]
 
     def test_aggregate_uncompressed_size_limit_fails_before_extraction(self, tmp_path: Path) -> None:
         """Small entries split across a ZIP should still be bounded by an aggregate budget."""
