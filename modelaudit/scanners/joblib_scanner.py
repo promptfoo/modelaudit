@@ -649,98 +649,49 @@ class JoblibScanner(BaseScanner):
         self.pickle_scanner, self.scanner_selection = embedded_pickle_scanner(self.config, PickleScanner)
         # Security limits
         self.max_decompression_ratio = self.config.get("max_decompression_ratio", 100.0)
-        has_explicit_read_budget = "max_file_read_size" in self.config
-        configured_file_size = self.config.get("max_file_size")
-        public_file_size_budget = (
-            configured_file_size
-            if not isinstance(configured_file_size, bool)
-            and isinstance(configured_file_size, int)
-            and configured_file_size > 0
-            else None
+        # An explicit read budget takes precedence over the public size limit.
+        # Zero disables that ceiling, but the decompressor still defaults to a bounded size.
+        ceiling = self.max_file_read_size
+        if "max_file_read_size" not in self.config:
+            size = self.config.get("max_file_size")
+            ceiling = 0 if size == 0 else self._normalize_positive_int_config(size, ceiling)
+        requested = self._normalize_positive_int_config(
+            self.config.get("max_decompressed_size"), ceiling or self.default_max_file_read_size
         )
-        decompressed_read_budget = (
-            self.max_file_read_size if self.max_file_read_size > 0 else self.default_max_file_read_size
-        )
-        if not has_explicit_read_budget and public_file_size_budget is not None:
-            decompressed_read_budget = public_file_size_budget
-        configured_decompressed_size = self._normalize_positive_int_config(
-            self.config.get("max_decompressed_size", decompressed_read_budget),
-            decompressed_read_budget,
-        )
-        self.max_decompressed_size = configured_decompressed_size
-        if has_explicit_read_budget and self.max_file_read_size > 0:
-            self.max_decompressed_size = min(self.max_decompressed_size, self.max_file_read_size)
-        elif not has_explicit_read_budget and public_file_size_budget is not None:
-            self.max_decompressed_size = min(self.max_decompressed_size, public_file_size_budget)
-        elif configured_file_size != 0 and self.max_file_read_size > 0:
-            self.max_decompressed_size = min(self.max_decompressed_size, self.max_file_read_size)
+        self.max_decompressed_size = min(requested, ceiling) if ceiling else requested
         self.chunk_size = self.config.get("chunk_size", 8192)  # 8KB chunks
 
     @classmethod
     def can_handle(cls, path: str) -> bool:
         """Return True for existing `.joblib` files."""
-        if not os.path.isfile(path):
-            return False
-        ext = os.path.splitext(path)[1].lower()
-        return ext == ".joblib"
-
-    def _read_file_safely(self, path: str) -> bytes:
-        """Read file in chunks using the base class helper."""
-        return super()._read_file_safely(path)
-
-    def _max_decompressed_output_bytes(self, compressed_size: int) -> int:
-        """Compute the effective decompression output cap for one compressed payload."""
-        max_by_ratio = self.max_decompressed_size
-        if compressed_size > 0:
-            max_by_ratio = int(self.max_decompression_ratio * compressed_size)
-        return min(self.max_decompressed_size, max_by_ratio)
-
-    def _check_decompressed_size(self, decompressed_size: int) -> None:
-        """Fail when the decompressed payload exceeds the absolute size limit."""
-        if decompressed_size > self.max_decompressed_size:
-            raise ValueError(
-                f"Decompressed size too large: {decompressed_size} bytes (max: {self.max_decompressed_size})",
-            )
-
-    def _check_decompression_ratio(self, decompressed_size: int, compressed_size: int) -> None:
-        """Fail when decompression expands beyond the configured ratio limit."""
-        if compressed_size <= 0:
-            return
-
-        ratio = decompressed_size / compressed_size
-        if ratio > self.max_decompression_ratio:
-            raise ValueError(
-                f"Suspicious compression ratio: {ratio:.1f}x (max: {self.max_decompression_ratio}x) - "
-                f"possible compression bomb"
-            )
+        return os.path.isfile(path) and os.path.splitext(path)[1].lower() == ".joblib"
 
     def _decompress_with_limited_output(self, decompressor: Any, data: bytes) -> bytes:
-        """Decompress one stream while enforcing absolute-size and ratio budgets."""
-        compressed_size = len(data)
-        max_output_bytes = self._max_decompressed_output_bytes(compressed_size)
-        output_limit = max_output_bytes + 1
+        """Request one byte beyond the tighter cap to distinguish exact fits from overflow."""
+        size = len(data)
+        budget = self.max_decompressed_size
+        if size:
+            budget = min(budget, int(self.max_decompression_ratio * size))
+        limit = budget + 1
 
-        decompressed = bytearray(decompressor.decompress(data, output_limit))
-        if len(decompressed) > output_limit:
-            raise ValueError("Internal decompression limit exceeded")
-
-        self._check_decompressed_size(len(decompressed))
-        self._check_decompression_ratio(len(decompressed), compressed_size)
-
-        if len(decompressed) == output_limit:
-            raise ValueError(
-                f"Decompressed size too large: {len(decompressed)} bytes (max: {max_output_bytes})",
-            )
-
-        remaining_output_budget = output_limit - len(decompressed)
-        if remaining_output_budget > 0 and hasattr(decompressor, "flush"):
-            decompressed.extend(decompressor.flush(remaining_output_budget))
-            self._check_decompressed_size(len(decompressed))
-            self._check_decompression_ratio(len(decompressed), compressed_size)
-            if len(decompressed) > output_limit:
+        def check_size(length: int) -> None:
+            if length > self.max_decompressed_size:
+                raise ValueError(f"Decompressed size too large: {length} bytes (max: {self.max_decompressed_size})")
+            if size and length / size > self.max_decompression_ratio:
                 raise ValueError(
-                    f"Decompressed size too large: {len(decompressed)} bytes (max: {max_output_bytes})",
+                    f"Suspicious compression ratio: {length / size:.1f}x (max: {self.max_decompression_ratio}x) - "
+                    "possible compression bomb"
                 )
+            if length > budget:
+                raise ValueError(f"Decompressed size too large: {length} bytes (max: {budget})")
+
+        decompressed = bytes(decompressor.decompress(data, limit))
+        if len(decompressed) > limit:
+            raise ValueError("Internal decompression limit exceeded")
+        check_size(len(decompressed))
+        if hasattr(decompressor, "flush"):
+            decompressed += decompressor.flush(limit - len(decompressed))
+            check_size(len(decompressed))
 
         if getattr(decompressor, "unused_data", b""):
             raise ValueError("Trailing data found after compressed joblib stream")
@@ -748,7 +699,7 @@ class JoblibScanner(BaseScanner):
         if not getattr(decompressor, "eof", True):
             raise ValueError("Incomplete compressed joblib stream")
 
-        return bytes(decompressed)
+        return decompressed
 
     def _safe_decompress(self, data: bytes) -> bytes:
         """Safely decompress data with bomb protection."""
@@ -786,9 +737,7 @@ class JoblibScanner(BaseScanner):
             except (OSError, EOFError, lzma.LZMAError, zlib.error) as exc:
                 decode_errors.append(f"{codec_name}: {exc}")
 
-        raise ValueError(
-            "Unable to decompress joblib file: " + "; ".join(decode_errors or ["no supported decoder matched"]),
-        )
+        raise ValueError("Unable to decompress joblib file: " + "; ".join(decode_errors))
 
     def _scan_pickle_payload(
         self,
@@ -1106,11 +1055,9 @@ class JoblibScanner(BaseScanner):
             if not _apply_pickle_stack_effect(stack, opcode):
                 return parsed_security_opcode
             parsed_security_opcode = parsed_security_opcode or (opcode.name in _TRUNCATED_RAW_PICKLE_SIGNAL_OPCODES)
-            if opcode_count >= 16:
-                return True
             offset = next_offset
 
-        return False
+        return True
 
     @staticmethod
     def _looks_like_compressed_joblib_payload(data: bytes) -> bool:
@@ -1136,7 +1083,7 @@ class JoblibScanner(BaseScanner):
                 passed=False,
                 message=f"Detected {attr.cve_id}: {attr.description}",
                 severity=severity,
-                location=f"{context}",
+                location=context,
                 details={
                     "cve_id": attr.cve_id,
                     "cvss": attr.cvss,
@@ -1153,18 +1100,8 @@ class JoblibScanner(BaseScanner):
 
     def _scan_for_joblib_specific_threats(self, data: bytes, result: ScanResult, context: str) -> None:
         """Scan for joblib-specific security threats beyond general pickle issues."""
-        # CVE-2024-34997 specific detection
-        numpy_wrapper_patterns = [
-            b"NumpyArrayWrapper",
-            b"read_array",
-            b"numpy_pickle",
-        ]
-
-        found_numpy_patterns = []
-        for pattern in numpy_wrapper_patterns:
-            if pattern in data:
-                found_numpy_patterns.append(pattern.decode("utf-8", errors="ignore"))
-
+        wrapper_markers = (b"NumpyArrayWrapper", b"read_array", b"numpy_pickle")
+        found_numpy_patterns = [marker.decode("ascii") for marker in wrapper_markers if marker in data]
         if found_numpy_patterns and b"pickle.load" in data:
             result.add_check(
                 name="CVE-2024-34997 Risk Detection",
@@ -1209,26 +1146,54 @@ class JoblibScanner(BaseScanner):
                         f"can execute arbitrary code during deserialization.",
                     )
 
+    def _scan_failure(self, result: ScanResult, path: str, error: Exception, *, decoding: bool) -> ScanResult:
+        """Keep malformed wrappers and file read failures distinct from internal scanner errors."""
+        details: dict[str, Any] = {"exception": str(error), "exception_type": type(error).__name__}
+        severity = IssueSeverity.CRITICAL
+        if decoding and isinstance(error, ValueError):
+            reason = "joblib_wrapper_decode_failed"
+            name, message = "Compression Bomb Detection", str(error)
+            severity = IssueSeverity.INFO
+            details = {"security_check": "compression_bomb_detection"}
+        elif decoding:
+            reason = "joblib_decompression_failed"
+            name, message = "Joblib Decompression", f"Error decompressing joblib file: {error}"
+        elif isinstance(error, OSError):
+            reason = "joblib_read_failed"
+            name, message = "Joblib File Read", f"Unable to read joblib file for analysis: {error!s}"
+            severity = IssueSeverity.INFO
+            mark_inconclusive_scan_result(result, reason)
+            details.update(analysis_incomplete=True, scan_outcome_reason=reason)
+        else:
+            reason = "joblib_scan_failed"
+            name, message = "Joblib File Scan", f"Error scanning joblib file: {error}"
+        result.add_check(
+            name=name,
+            passed=False,
+            message=message,
+            severity=severity,
+            location=path,
+            details=details,
+            rule_code="S902",
+        )
+        self._record_joblib_operational_error(result, reason)
+        result.finish(success=False)
+        return result
+
     def scan(self, path: str) -> ScanResult:
-        """Scan one Joblib file as direct pickle, compressed pickle, or zip-backed content."""
+        """Scan Joblib raw, compressed and ZIP-backed artifacts without loading a model."""
         result = self._run_preflight_checks(path)
         if not result.success or result.has_errors:
             return result
-
-        file_size = self.get_file_size(path)
-        result.metadata["file_size"] = file_size
-
+        result.metadata["file_size"] = self.get_file_size(path)
         try:
             self.current_file_path = path
             magic = read_magic_bytes(path, 4)
             data = self._read_file_safely(path)
-
             if magic.startswith(b"PK"):
-                # Treat as zip archive
                 from .zip_scanner import ZipScanner
 
-                zip_scanner = ZipScanner(self.config)
-                sub_result = zip_scanner.scan(path)
+                sub_result = ZipScanner(self.config).scan(path)
                 result.merge(sub_result)
                 result.bytes_scanned = sub_result.bytes_scanned
                 result.metadata.update(sub_result.metadata)
@@ -1238,108 +1203,36 @@ class JoblibScanner(BaseScanner):
             if not self._looks_like_compressed_joblib_payload(data) and self._looks_like_raw_pickle_payload(data):
                 self._scan_pickle_payload(data, result, path)
             else:
-                # Try safe decompression
                 try:
                     decompressed = self._safe_decompress(data)
-                    # Record successful decompression check
-                    compressed_size = len(data)
-                    decompressed_size = len(decompressed)
-                    if compressed_size > 0:
-                        ratio = decompressed_size / compressed_size
+                    if data:
+                        ratio = len(decompressed) / len(data)
                         result.add_check(
                             name="Compression Bomb Detection",
                             passed=True,
                             message=f"Compression ratio ({ratio:.1f}x) is within safe limits",
                             location=path,
                             details={
-                                "compressed_size": compressed_size,
-                                "decompressed_size": decompressed_size,
+                                "compressed_size": len(data),
+                                "decompressed_size": len(decompressed),
                                 "ratio": ratio,
                                 "max_ratio": self.max_decompression_ratio,
                             },
-                            rule_code=None,  # Passing check
                         )
-                except ValueError as e:
-                    # Size/ratio limit errors are informational - may indicate large legitimate models
-                    # Compression bombs are DoS concerns, not RCE vectors
-                    result.add_check(
-                        name="Compression Bomb Detection",
-                        passed=False,
-                        message=str(e),
-                        severity=IssueSeverity.INFO,
-                        location=path,
-                        details={"security_check": "compression_bomb_detection"},
-                        rule_code="S902",
-                    )
-                    self._record_joblib_operational_error(result, "joblib_wrapper_decode_failed")
-                    result.finish(success=False)
-                    return result
-                except Exception as e:
-                    result.add_check(
-                        name="Joblib Decompression",
-                        passed=False,
-                        message=f"Error decompressing joblib file: {e}",
-                        severity=IssueSeverity.CRITICAL,
-                        location=path,
-                        details={
-                            "exception": str(e),
-                            "exception_type": type(e).__name__,
-                        },
-                        rule_code="S902",
-                    )
-                    self._record_joblib_operational_error(result, "joblib_decompression_failed")
-                    result.finish(success=False)
-                    return result
+                except Exception as error:
+                    return self._scan_failure(result, path, error, decoding=True)
                 result.metadata["file_hashes"] = {"sha256": hashlib.sha256(data).hexdigest()}
                 result.metadata["file_hashes_complete"] = True
                 result.metadata["file_hashes_bytes_hashed"] = len(data)
                 self._scan_pickle_payload(
-                    decompressed,
-                    result,
-                    f"{path} (decompressed)",
-                    member_identity="decompressed.pkl",
+                    decompressed, result, f"{path} (decompressed)", member_identity="decompressed.pkl"
                 )
-        except OSError as e:
-            mark_inconclusive_scan_result(result, "joblib_read_failed")
-            result.add_check(
-                name="Joblib File Read",
-                passed=False,
-                message=f"Unable to read joblib file for analysis: {e!s}",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "exception": str(e),
-                    "exception_type": type(e).__name__,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "joblib_read_failed",
-                },
-                rule_code="S902",
-            )
-            self._record_joblib_operational_error(result, "joblib_read_failed")
-            result.finish(success=False)
-            return result
-        except Exception as e:  # pragma: no cover
-            result.add_check(
-                name="Joblib File Scan",
-                passed=False,
-                message=f"Error scanning joblib file: {e}",
-                severity=IssueSeverity.CRITICAL,
-                location=path,
-                details={
-                    "exception": str(e),
-                    "exception_type": type(e).__name__,
-                },
-                rule_code="S902",
-            )
-            self._record_joblib_operational_error(result, "joblib_scan_failed")
-            result.finish(success=False)
-            return result
+        except Exception as error:
+            return self._scan_failure(result, path, error, decoding=False)
 
-        has_trusted_incomplete_tail = result.metadata.get("trusted_incomplete_tail") is True
-        if result.metadata.get("scan_outcome") == INCONCLUSIVE_SCAN_OUTCOME and not has_trusted_incomplete_tail:
-            result.finish(success=False)
-        else:
-            result.finish(success=not result.has_errors)
+        incomplete = result.metadata.get("scan_outcome") == INCONCLUSIVE_SCAN_OUTCOME
+        trusted = result.metadata.get("trusted_incomplete_tail") is True
+        result.finish(success=(not incomplete or trusted) and not result.has_errors)
         return result
 
     def extract_metadata(self, file_path: str) -> dict[str, Any]:
