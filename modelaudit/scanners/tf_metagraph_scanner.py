@@ -7,6 +7,7 @@ import re
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any, ClassVar
 
 from modelaudit.config.explanations import get_tf_op_explanation
@@ -22,6 +23,7 @@ from ._evidence_redaction import (
     is_sensitive_evidence_key,
     redact_evidence_string,
 )
+from ._tf_collections import COMMAND_RE, NETWORK_RE, scan_collections
 from .base import BaseScanner, IssueSeverity, ScanResult
 
 # Discovery assumptions for `.meta` support:
@@ -42,7 +44,6 @@ _MIN_PARSE_BYTES = 8
 _MAX_GRAPH_NODES = 200_000
 _MAX_FUNCTION_NODES = 100_000
 _MAX_ATTR_VALUE_BYTES = 32 * 1024
-_MAX_COLLECTION_VALUE_BYTES = 256 * 1024
 _MAX_SIGNAL_EXAMPLES = 8
 
 # Align dangerous operation severity with SavedModel scanner behavior.
@@ -68,26 +69,9 @@ _EXECUTABLE_CONTEXT_OPS = frozenset(
     }
 )
 
-_COLLECTION_EXEC_HINTS = (
-    "script",
-    "command",
-    "entrypoint",
-    "hook",
-    "callback",
-    "runtime",
-    "plugin",
-    "library",
-)
-
 _LIBRARY_OR_PATH_RE = re.compile(
     r"(?i)(?:\b[a-z]:\\[^\s\"']+|\.\.[/\\][^\s\"']+|(?:/[^\s\"']+){2,}|[^\s\"']+\.(?:dll|so|dylib)\b)"
 )
-_COMMAND_RE = re.compile(
-    r"(?i)(?:\bos\.system\b|\bsubprocess\.(?:run|popen|call|check_call|check_output)\b|"
-    r"\b(?:bash|sh|zsh|powershell(?:\.exe)?|cmd(?:\.exe)?)\b|\b(?:curl|wget)\b\s+https?://|"
-    r"\bpython\s+-c\b|/bin/(?:sh|bash))"
-)
-_NETWORK_RE = re.compile(r"(?i)(?:https?://|wss?://|ftp://|tcp://|udp://|\bsocket\b|\b(?:\d{1,3}\.){3}\d{1,3}\b)")
 _ENCODED_PAYLOAD_RE = re.compile(r"(?<![A-Za-z0-9+_-])[A-Za-z0-9+_-][A-Za-z0-9+/_-]{119,}={0,2}(?![A-Za-z0-9+/_=-])")
 _URL_AUTHORITY_PREFIX_RE = re.compile(r"(?i)[a-z][a-z0-9+.-]*://[^\s\"'<>]*\Z")
 _DECODE_HINT_RE = re.compile(r"(?i)(?:base64|b64decode|frombase64string|decode\(|eval\(|exec\()")
@@ -263,13 +247,17 @@ class _NodeContext:
     location_suffix: str
     attrs: Any
 
+    @cached_property
+    def evidence(self) -> tuple[str, str]:
+        """Render at most once per node, and only for findings."""
+        return _redact_metagraph_evidence(self.location_suffix, 240), _redact_metagraph_evidence(self.node_name, 200)
+
 
 @dataclass(frozen=True)
 class _AttrString:
     attr_name: str
     attr_value: str
     byte_length: int
-    sensitive_context_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -290,48 +278,19 @@ def _collect_structure(metagraph: Any) -> _MetaGraphStructure:
     collection_count = len(metagraph.collection_def)
 
     if not has_graph and collection_count == 0:
-        return _MetaGraphStructure(
-            valid=False,
-            reason="missing_graph_def",
-            graph_node_count=graph_node_count,
-            function_count=function_count,
-            function_node_count=function_node_count,
-            collection_count=collection_count,
-        )
-
-    if graph_node_count == 0 and function_node_count == 0 and collection_count == 0:
-        return _MetaGraphStructure(
-            valid=False,
-            reason="no_graph_nodes_functions_or_collections",
-            graph_node_count=graph_node_count,
-            function_count=function_count,
-            function_node_count=function_node_count,
-            collection_count=collection_count,
-        )
-
-    if graph_node_count > _MAX_GRAPH_NODES:
-        return _MetaGraphStructure(
-            valid=False,
-            reason="graph_node_limit_exceeded",
-            graph_node_count=graph_node_count,
-            function_count=function_count,
-            function_node_count=function_node_count,
-            collection_count=collection_count,
-        )
-
-    if function_node_count > _MAX_FUNCTION_NODES:
-        return _MetaGraphStructure(
-            valid=False,
-            reason="function_node_limit_exceeded",
-            graph_node_count=graph_node_count,
-            function_count=function_count,
-            function_node_count=function_node_count,
-            collection_count=collection_count,
-        )
+        reason = "missing_graph_def"
+    elif graph_node_count == 0 and function_node_count == 0 and collection_count == 0:
+        reason = "no_graph_nodes_functions_or_collections"
+    elif graph_node_count > _MAX_GRAPH_NODES:
+        reason = "graph_node_limit_exceeded"
+    elif function_node_count > _MAX_FUNCTION_NODES:
+        reason = "function_node_limit_exceeded"
+    else:
+        reason = "ok"
 
     return _MetaGraphStructure(
-        valid=True,
-        reason="ok",
+        valid=reason == "ok",
+        reason=reason,
         graph_node_count=graph_node_count,
         function_count=function_count,
         function_node_count=function_node_count,
@@ -354,59 +313,106 @@ def _iter_nodes(metagraph: Any) -> Iterable[_NodeContext]:
             )
 
 
-def _append_attr_string(
-    strings: list[_AttrString],
-    attr_name: str,
-    raw_value: bytes,
-    *,
-    sensitive_context_name: str | None = None,
-) -> None:
-    decoded = raw_value[:_MAX_ATTR_VALUE_BYTES].decode("utf-8", errors="ignore").strip()
-    if decoded or len(raw_value) > _MAX_ATTR_VALUE_BYTES:
-        strings.append(
-            _AttrString(
-                attr_name=attr_name,
-                attr_value=decoded,
-                byte_length=len(raw_value),
-                sensitive_context_name=sensitive_context_name,
-            )
-        )
-
-
 def _extract_attr_strings(attrs: Any) -> list[_AttrString]:
     strings: list[_AttrString] = []
 
-    for attr_name, attr_value in attrs.items():
-        if hasattr(attr_value, "s") and attr_value.s:
-            _append_attr_string(strings, attr_name, attr_value.s)
+    def append(name: str, raw: bytes) -> None:
+        value = raw[:_MAX_ATTR_VALUE_BYTES].decode("utf-8", errors="ignore").strip()
+        if value or len(raw) > _MAX_ATTR_VALUE_BYTES:
+            strings.append(_AttrString(name, value, len(raw)))
 
-        if hasattr(attr_value, "func") and attr_value.func.name:
-            _append_attr_string(
-                strings,
-                f"{attr_name}{_FUNCTION_ATTRIBUTE_SUFFIX}",
-                attr_value.func.name.encode("utf-8"),
-                sensitive_context_name=_attribute_context_name(attr_name),
-            )
-
-        if hasattr(attr_value, "list") and hasattr(attr_value.list, "s"):
-            for item in attr_value.list.s:
-                _append_attr_string(strings, attr_name, item)
-
-        if hasattr(attr_value, "list") and hasattr(attr_value.list, "func"):
-            for function_attr in attr_value.list.func:
-                if function_attr.name:
-                    _append_attr_string(
-                        strings,
-                        f"{attr_name}{_FUNCTION_ATTRIBUTE_SUFFIX}",
-                        function_attr.name.encode("utf-8"),
-                        sensitive_context_name=_attribute_context_name(attr_name),
-                    )
-
+    for name, attr in attrs.items():
+        if attr.s:
+            append(name, attr.s)
+        if attr.func.name:
+            append(f"{name}{_FUNCTION_ATTRIBUTE_SUFFIX}", attr.func.name.encode("utf-8"))
+        for item in attr.list.s:
+            append(name, item)
+        for function in attr.list.func:
+            if function.name:
+                append(f"{name}{_FUNCTION_ATTRIBUTE_SUFFIX}", function.name.encode("utf-8"))
     return strings
 
 
 def _attr_strings_with_lowered_values(attr_strings: Iterable[_AttrString]) -> tuple[tuple[_AttrString, str], ...]:
     return tuple((attr_string, attr_string.attr_value.lower()) for attr_string in attr_strings)
+
+
+def _check_attribute(
+    ctx: _NodeContext,
+    attribute: _AttrString,
+    has_decode_hint: bool,
+    path: str,
+    result: ScanResult,
+    examples: dict[str, list[str]],
+) -> None:
+    value = attribute.attr_value
+    library = _LIBRARY_OR_PATH_RE.search(value)
+    command = bool(COMMAND_RE.search(value))
+    network = bool(NETWORK_RE.search(value))
+    encoded = has_decode_hint and _ENCODED_PAYLOAD_RE.search(value)
+    oversized = attribute.byte_length > _MAX_ATTR_VALUE_BYTES
+    if not (library or command or network or encoded or oversized):
+        return
+
+    suffix, node_name = ctx.evidence
+    location = f"{path} ({suffix})"
+    attr_name = _redact_metagraph_evidence(attribute.attr_name, 200)
+    details = {"op_type": ctx.op, "node_name": node_name, "attribute": attr_name}
+    sensitive = _is_sensitive_metagraph_evidence_key(_attribute_context_name(attribute.attr_name))
+    preview: str | None = None
+    example: str | None = None
+
+    def report(
+        category: str, name: str, message: str, severity: IssueSeverity = IssueSeverity.WARNING, **extra: bool
+    ) -> None:
+        nonlocal preview, example
+        if preview is None:
+            preview = REDACTED_EVIDENCE_VALUE if sensitive else _redact_metagraph_evidence(value, 200)
+        if len(examples[category]) < _MAX_SIGNAL_EXAMPLES:
+            if example is None:
+                example = REDACTED_EVIDENCE_VALUE if sensitive else _redact_metagraph_evidence(value, 120)
+            examples[category].append(f"{ctx.op}:{attr_name}:{example}")
+        result.add_check(
+            name=name,
+            passed=False,
+            message=message,
+            severity=severity,
+            location=location,
+            details={**details, **extra, "value_preview": preview},
+        )
+
+    if library:
+        report(
+            "dynamic_library_or_path",
+            "MetaGraph External Reference Check",
+            "External library/path reference found in executable TensorFlow op context",
+        )
+    if command or network:
+        critical = command and (network or attribute.attr_name.endswith(_FUNCTION_ATTRIBUTE_SUFFIX))
+        report(
+            "command_or_network",
+            "MetaGraph Executable String Check",
+            "Suspicious command/network string found in executable TensorFlow op attribute",
+            IssueSeverity.CRITICAL if critical else IssueSeverity.WARNING,
+            command_pattern=command,
+            network_pattern=network,
+        )
+    if encoded:
+        report(
+            "encoded_payload",
+            "MetaGraph Encoded Payload Check",
+            "Encoded payload indicator found in executable TensorFlow op attribute",
+        )
+    if oversized:
+        result.add_check(
+            name="MetaGraph Attribute Size Anomaly",
+            passed=False,
+            message="Large executable-context attribute detected (possible payload stuffing)",
+            severity=IssueSeverity.WARNING,
+            location=location,
+            details={**details, "attribute_length": attribute.byte_length, "max_expected": _MAX_ATTR_VALUE_BYTES},
+        )
 
 
 class TensorFlowMetaGraphScanner(BaseScanner):
@@ -547,8 +553,8 @@ class TensorFlowMetaGraphScanner(BaseScanner):
             result.finish(success=False)
             return result
 
-        suspicious_signal_categories: set[str] = set()
-        suspicious_signal_examples: dict[str, list[str]] = {
+        # Keep one bounded list per signal, so its presence also records the category.
+        examples: dict[str, list[str]] = {
             "dynamic_library_or_path": [],
             "command_or_network": [],
             "encoded_payload": [],
@@ -558,36 +564,15 @@ class TensorFlowMetaGraphScanner(BaseScanner):
             if ctx.op in _BENIGN_CHECKPOINT_IO_OPS:
                 continue
 
-            evidence_context: tuple[str, str] | None = None
-
-            def get_evidence_context(node_context: _NodeContext = ctx) -> tuple[str, str]:
-                nonlocal evidence_context
-                if evidence_context is None:
-                    evidence_context = (
-                        f"{path} ({_redact_metagraph_evidence(node_context.location_suffix, max_chars=240)})",
-                        _redact_metagraph_evidence(node_context.node_name, max_chars=200),
-                    )
-                return evidence_context
-
-            if ctx.op in _DANGEROUS_TF_OPS:
-                evidence_location, evidence_node_name = get_evidence_context()
+            if ctx.op in _DANGEROUS_TF_OPS or ctx.op in SUSPICIOUS_OPS:
+                suffix, evidence_node_name = ctx.evidence
+                label = "Dangerous" if ctx.op in _DANGEROUS_TF_OPS else "Suspicious"
                 result.add_check(
                     name="TensorFlow MetaGraph Operation Security Check",
                     passed=False,
-                    message=f"Dangerous TensorFlow operation: {ctx.op}",
-                    severity=_DANGEROUS_TF_OPS[ctx.op],
-                    location=evidence_location,
-                    details={"op_type": ctx.op, "node_name": evidence_node_name},
-                    why=get_tf_op_explanation(ctx.op),
-                )
-            elif ctx.op in SUSPICIOUS_OPS:
-                evidence_location, evidence_node_name = get_evidence_context()
-                result.add_check(
-                    name="TensorFlow MetaGraph Operation Security Check",
-                    passed=False,
-                    message=f"Suspicious TensorFlow operation: {ctx.op}",
-                    severity=IssueSeverity.WARNING,
-                    location=evidence_location,
+                    message=f"{label} TensorFlow operation: {ctx.op}",
+                    severity=_DANGEROUS_TF_OPS.get(ctx.op, IssueSeverity.WARNING),
+                    location=f"{path} ({suffix})",
                     details={"op_type": ctx.op, "node_name": evidence_node_name},
                     why=get_tf_op_explanation(ctx.op),
                 )
@@ -595,202 +580,22 @@ class TensorFlowMetaGraphScanner(BaseScanner):
             if ctx.op not in _EXECUTABLE_CONTEXT_OPS:
                 continue
 
-            attr_strings = _extract_attr_strings(ctx.attrs)
-            attr_strings_with_lowered_values = _attr_strings_with_lowered_values(attr_strings)
-            has_decode_hint = any(
-                _DECODE_HINT_RE.search(attr_lower) for _attr_string, attr_lower in attr_strings_with_lowered_values
-            )
+            attributes = _attr_strings_with_lowered_values(_extract_attr_strings(ctx.attrs))
+            has_decode_hint = any(_DECODE_HINT_RE.search(lowered) for _, lowered in attributes)
+            for attribute, _ in attributes:
+                _check_attribute(ctx, attribute, has_decode_hint, path, result, examples)
 
-            for attr_string, attr_lower in attr_strings_with_lowered_values:
-                attr_name = attr_string.attr_name
-                attr_val = attr_string.attr_value
-                library_match = _LIBRARY_OR_PATH_RE.search(attr_val)
-                command_match = _COMMAND_RE.search(attr_val)
-                network_match = _NETWORK_RE.search(attr_val)
-                encoded_payload_match = _ENCODED_PAYLOAD_RE.search(attr_val) and (
-                    has_decode_hint or _DECODE_HINT_RE.search(attr_lower)
-                )
-                oversized_attribute = attr_string.byte_length > _MAX_ATTR_VALUE_BYTES
+        scan_collections(
+            metagraph,
+            result,
+            path,
+            key_preview=_redact_metagraph_evidence,
+            value_preview=_redact_metagraph_evidence,
+            sensitive_key=_is_sensitive_metagraph_evidence_key,
+        )
 
-                if not any((library_match, command_match, network_match, encoded_payload_match, oversized_attribute)):
-                    continue
-
-                evidence_location, evidence_node_name = get_evidence_context()
-                evidence_attr_name = _redact_metagraph_evidence(attr_name, max_chars=200)
-                sensitive_attr_value = _is_sensitive_metagraph_evidence_key(
-                    attr_string.sensitive_context_name or _attribute_context_name(attr_name)
-                )
-                needs_value_preview = bool(library_match or command_match or network_match or encoded_payload_match)
-                evidence_value_preview = (
-                    (
-                        REDACTED_EVIDENCE_VALUE
-                        if sensitive_attr_value
-                        else _redact_metagraph_evidence(attr_val, max_chars=200)
-                    )
-                    if needs_value_preview
-                    else None
-                )
-                needs_example_preview = (
-                    (
-                        bool(library_match)
-                        and len(suspicious_signal_examples["dynamic_library_or_path"]) < _MAX_SIGNAL_EXAMPLES
-                    )
-                    or (
-                        bool(command_match or network_match)
-                        and len(suspicious_signal_examples["command_or_network"]) < _MAX_SIGNAL_EXAMPLES
-                    )
-                    or (
-                        bool(encoded_payload_match)
-                        and len(suspicious_signal_examples["encoded_payload"]) < _MAX_SIGNAL_EXAMPLES
-                    )
-                )
-                evidence_example_preview = (
-                    (
-                        REDACTED_EVIDENCE_VALUE
-                        if sensitive_attr_value
-                        else _redact_metagraph_evidence(attr_val, max_chars=120)
-                    )
-                    if needs_example_preview
-                    else None
-                )
-
-                if library_match:
-                    suspicious_signal_categories.add("dynamic_library_or_path")
-                    if len(suspicious_signal_examples["dynamic_library_or_path"]) < _MAX_SIGNAL_EXAMPLES:
-                        assert evidence_example_preview is not None
-                        suspicious_signal_examples["dynamic_library_or_path"].append(
-                            f"{ctx.op}:{evidence_attr_name}:{evidence_example_preview}"
-                        )
-                    result.add_check(
-                        name="MetaGraph External Reference Check",
-                        passed=False,
-                        message="External library/path reference found in executable TensorFlow op context",
-                        severity=IssueSeverity.WARNING,
-                        location=evidence_location,
-                        details={
-                            "op_type": ctx.op,
-                            "node_name": evidence_node_name,
-                            "attribute": evidence_attr_name,
-                            "value_preview": evidence_value_preview,
-                        },
-                    )
-
-                if command_match or network_match:
-                    suspicious_signal_categories.add("command_or_network")
-                    if len(suspicious_signal_examples["command_or_network"]) < _MAX_SIGNAL_EXAMPLES:
-                        assert evidence_example_preview is not None
-                        suspicious_signal_examples["command_or_network"].append(
-                            f"{ctx.op}:{evidence_attr_name}:{evidence_example_preview}"
-                        )
-
-                    is_function_reference = attr_name.endswith(".func.name")
-                    severity = (
-                        IssueSeverity.CRITICAL
-                        if command_match and (network_match or is_function_reference)
-                        else IssueSeverity.WARNING
-                    )
-                    result.add_check(
-                        name="MetaGraph Executable String Check",
-                        passed=False,
-                        message="Suspicious command/network string found in executable TensorFlow op attribute",
-                        severity=severity,
-                        location=evidence_location,
-                        details={
-                            "op_type": ctx.op,
-                            "node_name": evidence_node_name,
-                            "attribute": evidence_attr_name,
-                            "command_pattern": bool(command_match),
-                            "network_pattern": bool(network_match),
-                            "value_preview": evidence_value_preview,
-                        },
-                    )
-
-                if encoded_payload_match:
-                    suspicious_signal_categories.add("encoded_payload")
-                    if len(suspicious_signal_examples["encoded_payload"]) < _MAX_SIGNAL_EXAMPLES:
-                        assert evidence_example_preview is not None
-                        suspicious_signal_examples["encoded_payload"].append(
-                            f"{ctx.op}:{evidence_attr_name}:{evidence_example_preview}"
-                        )
-                    result.add_check(
-                        name="MetaGraph Encoded Payload Check",
-                        passed=False,
-                        message="Encoded payload indicator found in executable TensorFlow op attribute",
-                        severity=IssueSeverity.WARNING,
-                        location=evidence_location,
-                        details={
-                            "op_type": ctx.op,
-                            "node_name": evidence_node_name,
-                            "attribute": evidence_attr_name,
-                            "value_preview": evidence_value_preview,
-                        },
-                    )
-
-                if oversized_attribute:
-                    result.add_check(
-                        name="MetaGraph Attribute Size Anomaly",
-                        passed=False,
-                        message="Large executable-context attribute detected (possible payload stuffing)",
-                        severity=IssueSeverity.WARNING,
-                        location=evidence_location,
-                        details={
-                            "op_type": ctx.op,
-                            "node_name": evidence_node_name,
-                            "attribute": evidence_attr_name,
-                            "attribute_length": attr_string.byte_length,
-                            "max_expected": _MAX_ATTR_VALUE_BYTES,
-                        },
-                    )
-
-        for key, collection in metagraph.collection_def.items():
-            key_lower = key.lower()
-            evidence_key: str | None = None
-            sensitive_collection_value = _is_sensitive_metagraph_evidence_key(key)
-
-            if hasattr(collection, "bytes_list"):
-                for idx, value in enumerate(collection.bytes_list.value):
-                    if len(value) > _MAX_COLLECTION_VALUE_BYTES:
-                        if evidence_key is None:
-                            evidence_key = _redact_metagraph_evidence(key, max_chars=200)
-                        result.add_check(
-                            name="MetaGraph Collection Size Anomaly",
-                            passed=False,
-                            message="Large collection bytes entry detected (possible payload stuffing)",
-                            severity=IssueSeverity.WARNING,
-                            location=path,
-                            details={
-                                "collection_key": evidence_key,
-                                "index": idx,
-                                "entry_size": len(value),
-                                "max_expected": _MAX_COLLECTION_VALUE_BYTES,
-                            },
-                        )
-
-                    if any(hint in key_lower for hint in _COLLECTION_EXEC_HINTS):
-                        decoded = value[:_MAX_COLLECTION_VALUE_BYTES].decode("utf-8", errors="ignore")
-                        if _COMMAND_RE.search(decoded) and _NETWORK_RE.search(decoded):
-                            if evidence_key is None:
-                                evidence_key = _redact_metagraph_evidence(key, max_chars=200)
-                            result.add_check(
-                                name="MetaGraph Collection Executable Pattern",
-                                passed=False,
-                                message=(
-                                    "Collection metadata contains command+network pattern in executable key context"
-                                ),
-                                severity=IssueSeverity.WARNING,
-                                location=path,
-                                details={
-                                    "collection_key": evidence_key,
-                                    "index": idx,
-                                    "value_preview": (
-                                        REDACTED_EVIDENCE_VALUE
-                                        if sensitive_collection_value
-                                        else _redact_metagraph_evidence(decoded, max_chars=200)
-                                    ),
-                                },
-                            )
-
-        if len(suspicious_signal_categories) >= 2:
+        detected = {key: values for key, values in examples.items() if values}
+        if len(detected) >= 2:
             result.add_check(
                 name="MetaGraph Multi-Signal Correlation",
                 passed=False,
@@ -798,8 +603,8 @@ class TensorFlowMetaGraphScanner(BaseScanner):
                 severity=IssueSeverity.CRITICAL,
                 location=path,
                 details={
-                    "signals": sorted(suspicious_signal_categories),
-                    "examples": {k: v for k, v in suspicious_signal_examples.items() if v},
+                    "signals": sorted(detected),
+                    "examples": detected,
                 },
             )
 

@@ -8,7 +8,7 @@ import os
 import pickletools
 import re
 import stat
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
@@ -39,6 +39,7 @@ from ._evidence_redaction import (
     redact_evidence_value,
     redact_untrusted_error_message,
 )
+from ._tf_collections import scan_collections
 from .base import BaseScanner, IssueSeverity, ScanResult
 from .keras_utils import find_case_insensitive_substrings, find_lambda_dangerous_patterns
 
@@ -121,7 +122,6 @@ _MAX_SAVEDMODEL_ATTRIBUTE_STRING_VALUES = 100_000
 _MAX_SAVEDMODEL_COLLECTIONS = 50_000
 _MAX_SAVEDMODEL_COLLECTION_VALUES = 100_000
 _MAX_KERAS_METADATA_PARSE_BYTES = _MAX_PROTOBUF_PARSE_BYTES
-_MAX_COLLECTION_VALUE_BYTES = 256 * 1024
 _PROTOBUF_STRING_LENGTH_CHECK_THRESHOLD = 10_000
 _MAX_PROTOBUF_STRING_FULL_SCAN_CHARS = 32 * 1024
 _PROTOBUF_STRING_SCAN_WINDOW_CHARS = 16 * 1024
@@ -241,24 +241,6 @@ _SUSPICIOUS_FUNCTION_NAME_PATTERNS = (
     ("subprocess", re.compile(r"(?:^|[^a-z0-9])subprocess(?:[^a-z0-9]|$)")),
     ("pickle", re.compile(r"(?:^|[^a-z0-9])pickle(?:[^a-z0-9]|$)")),
     ("marshal", re.compile(r"(?:^|[^a-z0-9])marshal(?:[^a-z0-9]|$)")),
-)
-_COLLECTION_EXEC_HINTS = (
-    "script",
-    "command",
-    "entrypoint",
-    "hook",
-    "callback",
-    "runtime",
-    "plugin",
-    "library",
-)
-_COLLECTION_COMMAND_RE = re.compile(
-    r"(?i)(?:\bos\.system\b|\bsubprocess\.(?:run|popen|call|check_call|check_output)\b|"
-    r"\b(?:bash|sh|zsh|powershell(?:\.exe)?|cmd(?:\.exe)?)\b|\b(?:curl|wget)\b\s+https?://|"
-    r"\bpython\s+-c\b|/bin/(?:sh|bash))"
-)
-_COLLECTION_NETWORK_RE = re.compile(
-    r"(?i)(?:https?://|wss?://|ftp://|tcp://|udp://|\bsocket\b|\b(?:\d{1,3}\.){3}\d{1,3}\b)"
 )
 _STANDALONE_KEY_SECRET_RE = re.compile(
     r"\b(?:"
@@ -411,16 +393,6 @@ def _strip_leading_comment_lines(content: bytes) -> bytes:
     return b""
 
 
-# Create a placeholder for type hints when TensorFlow is not available
-class SavedModel:  # type: ignore[no-redef]
-    """Placeholder for SavedModel when TensorFlow is not installed"""
-
-    meta_graphs: ClassVar[list] = []
-
-
-SavedModelType = SavedModel
-
-
 @dataclass(frozen=True)
 class SavedModelNodeContext:
     """Context for a node stored in a graph body or function definition."""
@@ -431,24 +403,75 @@ class SavedModelNodeContext:
     function_name: str | None = None
 
 
-@dataclass(frozen=True)
-class SavedModelGraphBudget:
-    """Bounded structure summary collected before graph traversal."""
+# Patterns that indicate potential injection attacks
+_INJECTION_PATTERNS = (
+    # Code injection patterns
+    (r"eval\s*\(", "code_injection", "eval function call"),
+    (r"exec\s*\(", "code_injection", "exec function call"),
+    (r"__import__\s*\(", "code_injection", "import function call"),
+    (r"compile\s*\(", "code_injection", "compile function call"),
+    (r"os\.system\s*\(", "system_command", "OS system call"),
+    (r"subprocess\.[a-zA-Z_]+\s*\(", "system_command", "subprocess call"),
+    # Path traversal patterns
+    (r"\.\./+", "path_traversal", "directory traversal"),
+    (r"\.\.\\+", "path_traversal", "Windows directory traversal"),
+    (r"/etc/passwd", "path_traversal", "system file access"),
+    (r"/proc/", "path_traversal", "proc filesystem access"),
+    # Encoding bypass attempts
+    (r"\\x[0-9a-fA-F]{2}", "encoding_bypass", "hex encoding"),
+    (r"\\u[0-9a-fA-F]{4}", "encoding_bypass", "unicode escape"),
+    (r"%[0-9a-fA-F]{2}", "encoding_bypass", "URL encoding"),
+    # Script injection
+    (r"<script[^>]*>", "script_injection", "HTML script tag"),
+    (r"javascript:", "script_injection", "JavaScript URI"),
+    (r"vbscript:", "script_injection", "VBScript URI"),
+    # Base64 encoded payloads — require at least one trailing '=' pad
+    # character to avoid matching normal TF node names that use '/'
+    # as a hierarchical separator (e.g. "bidirectional/forward_lstm",
+    # "Adam/embedding/embeddings"). Boundaries also prevent quadratic
+    # backtracking on long unpadded alphanumeric runs.
+    (
+        r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{20,}={1,2}(?![A-Za-z0-9+/=])",
+        "encoded_payload",
+        "potential base64 payload",
+    ),
+)
 
-    meta_graph_count: int
-    graph_node_count: int
-    function_count: int
-    function_node_count: int
-    node_attribute_count: int
-    attribute_string_value_count: int
-    collection_count: int
-    collection_value_count: int
-    limit_reason: str | None = None
-    limit_name: str | None = None
 
-    @property
-    def exceeded(self) -> bool:
-        return self.limit_reason is not None
+def _attribute_strings(attr: Any) -> Sequence[bytes]:
+    """Expose scalar and repeated string values without copying the repeated field."""
+    kind = attr.WhichOneof("value")
+    if kind == "s":
+        return (attr.s,)
+    if kind == "list":
+        values: Sequence[bytes] = attr.list.s
+        return values
+    return ()
+
+
+def _add_incomplete_check(
+    result: ScanResult,
+    reason: str,
+    *,
+    name: str,
+    message: str,
+    location: str,
+    details: dict[str, Any],
+    severity: IssueSeverity = IssueSeverity.INFO,
+    rule_code: str | None = None,
+) -> None:
+    """Keep operational errors and their coverage evidence in sync."""
+    mark_inconclusive_scan_result(result, reason)
+    mark_operational_scan_error(result, reason)
+    result.add_check(
+        name=name,
+        passed=False,
+        message=message,
+        severity=severity,
+        location=location,
+        details={**details, "analysis_incomplete": True, "scan_outcome_reason": reason},
+        rule_code=rule_code,
+    )
 
 
 class TensorFlowSavedModelScanner(BaseScanner):
@@ -504,210 +527,124 @@ class TensorFlowSavedModelScanner(BaseScanner):
     @staticmethod
     def _finish_read_failure(result: ScanResult, path: str, error: OSError) -> ScanResult:
         redacted_error = redact_untrusted_error_message(error)
-        mark_inconclusive_scan_result(result, "savedmodel_read_failed")
-        mark_operational_scan_error(result, "savedmodel_read_failed")
-        result.add_check(
+        _add_incomplete_check(
+            result,
+            "savedmodel_read_failed",
             name="SavedModel File Read",
-            passed=False,
             message=f"Unable to read TF SavedModel file: {redacted_error}",
-            severity=IssueSeverity.INFO,
             location=path,
             details={
                 "exception": redacted_error,
                 "exception_type": type(error).__name__,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": "savedmodel_read_failed",
             },
         )
         result.finish(success=False)
         return result
 
     @staticmethod
-    def _collect_graph_budget(saved_model: Any) -> SavedModelGraphBudget:
-        meta_graphs = getattr(saved_model, "meta_graphs", [])
-        meta_graph_count = len(meta_graphs)
-        graph_node_count = 0
-        function_count = 0
-        function_node_count = 0
-        node_attribute_count = 0
-        attribute_string_value_count = 0
-        collection_count = 0
-        collection_value_count = 0
+    def _check_graph_budget(saved_model: Any, result: ScanResult, path: str) -> bool:
+        """Stop before traversing an oversized structure and report the partial counts."""
+        limits = {
+            "meta_graph": _MAX_SAVEDMODEL_META_GRAPHS,
+            "graph_node": _MAX_SAVEDMODEL_GRAPH_NODES,
+            "function": _MAX_SAVEDMODEL_FUNCTIONS,
+            "function_node": _MAX_SAVEDMODEL_FUNCTION_NODES,
+            "node_attribute": _MAX_SAVEDMODEL_NODE_ATTRIBUTES,
+            "attribute_string_value": _MAX_SAVEDMODEL_ATTRIBUTE_STRING_VALUES,
+            "collection": _MAX_SAVEDMODEL_COLLECTIONS,
+            "collection_value": _MAX_SAVEDMODEL_COLLECTION_VALUES,
+        }
+        counts = dict.fromkeys(limits, 0)
 
-        def budget(
-            limit_reason: str | None = None,
-            limit_name: str | None = None,
-        ) -> SavedModelGraphBudget:
-            return SavedModelGraphBudget(
-                meta_graph_count=meta_graph_count,
-                graph_node_count=graph_node_count,
-                function_count=function_count,
-                function_node_count=function_node_count,
-                node_attribute_count=node_attribute_count,
-                attribute_string_value_count=attribute_string_value_count,
-                collection_count=collection_count,
-                collection_value_count=collection_value_count,
-                limit_reason=limit_reason,
-                limit_name=limit_name,
-            )
+        def over_limit(name: str, increment: int) -> bool:
+            counts[name] += increment
+            return counts[name] > limits[name]
 
-        def collect_node_attributes(nodes: Any) -> SavedModelGraphBudget | None:
-            nonlocal node_attribute_count, attribute_string_value_count
-
+        def check_nodes(nodes: Any, name: str) -> str | None:
+            if over_limit(name, len(nodes)):
+                return name
             for node in nodes:
                 attributes = getattr(node, "attr", {})
-                node_attribute_count += len(attributes)
-                if node_attribute_count > _MAX_SAVEDMODEL_NODE_ATTRIBUTES:
-                    return budget("node_attribute_limit_exceeded", "node_attribute_count")
-
+                if over_limit("node_attribute", len(attributes)):
+                    return "node_attribute"
                 for attribute in attributes.values():
-                    value_kind = attribute.WhichOneof("value")
-                    if value_kind == "s":
-                        attribute_string_value_count += 1
-                    elif value_kind == "list":
-                        attribute_string_value_count += len(attribute.list.s)
-                    if attribute_string_value_count > _MAX_SAVEDMODEL_ATTRIBUTE_STRING_VALUES:
-                        return budget("attribute_string_value_limit_exceeded", "attribute_string_value_count")
-
+                    # Count scalar values without materializing their bytes in preflight.
+                    kind = attribute.WhichOneof("value")
+                    if kind == "s":
+                        size = 1
+                    elif kind == "list":
+                        size = len(attribute.list.s)
+                    else:
+                        continue
+                    if over_limit("attribute_string_value", size):
+                        return "attribute_string_value"
             return None
 
-        if meta_graph_count > _MAX_SAVEDMODEL_META_GRAPHS:
-            return budget("meta_graph_limit_exceeded", "meta_graph_count")
+        def check_graphs() -> str | None:
+            meta_graphs = getattr(saved_model, "meta_graphs", [])
+            if over_limit("meta_graph", len(meta_graphs)):
+                return "meta_graph"
+            for meta_graph in meta_graphs:
+                graph = meta_graph.graph_def
+                if exceeded := check_nodes(graph.node, "graph_node"):
+                    return exceeded
+                collections = getattr(meta_graph, "collection_def", {})
+                if over_limit("collection", len(collections)):
+                    return "collection"
+                for collection in collections.values():
+                    if over_limit("collection_value", len(collection.bytes_list.value)):
+                        return "collection_value"
+                functions = getattr(getattr(graph, "library", None), "function", [])
+                if over_limit("function", len(functions)):
+                    return "function"
+                for function in functions:
+                    if exceeded := check_nodes(function.node_def, "function_node"):
+                        return exceeded
+            return None
 
-        for meta_graph in meta_graphs:
-            graph_def = meta_graph.graph_def
-            graph_node_count += len(graph_def.node)
-            if graph_node_count > _MAX_SAVEDMODEL_GRAPH_NODES:
-                return budget("graph_node_limit_exceeded", "graph_node_count")
-            if node_budget := collect_node_attributes(graph_def.node):
-                return node_budget
+        exceeded = check_graphs()
+        summary = {f"{name}_count": count for name, count in counts.items()}
+        summary.update({f"max_{name}s": limit for name, limit in limits.items()})
+        result.metadata.update(summary)
+        if exceeded is None:
+            return True
 
-            collections = getattr(meta_graph, "collection_def", {})
-            collection_count += len(collections)
-            if collection_count > _MAX_SAVEDMODEL_COLLECTIONS:
-                return budget("collection_limit_exceeded", "collection_count")
-            for collection in collections.values():
-                collection_value_count += len(collection.bytes_list.value)
-                if collection_value_count > _MAX_SAVEDMODEL_COLLECTION_VALUES:
-                    return budget("collection_value_limit_exceeded", "collection_value_count")
-
-            function_library = getattr(graph_def, "library", None)
-            if function_library is None:
-                continue
-
-            functions = getattr(function_library, "function", [])
-            function_count += len(functions)
-            if function_count > _MAX_SAVEDMODEL_FUNCTIONS:
-                return budget("function_limit_exceeded", "function_count")
-
-            for function_def in functions:
-                function_node_count += len(function_def.node_def)
-                if function_node_count > _MAX_SAVEDMODEL_FUNCTION_NODES:
-                    return budget("function_node_limit_exceeded", "function_node_count")
-                if node_budget := collect_node_attributes(function_def.node_def):
-                    return node_budget
-
-        return budget()
-
-    def _record_graph_budget_metadata(self, result: ScanResult, budget: SavedModelGraphBudget) -> None:
-        result.metadata.update(
-            {
-                "meta_graph_count": budget.meta_graph_count,
-                "graph_node_count": budget.graph_node_count,
-                "function_count": budget.function_count,
-                "function_node_count": budget.function_node_count,
-                "node_attribute_count": budget.node_attribute_count,
-                "attribute_string_value_count": budget.attribute_string_value_count,
-                "collection_count": budget.collection_count,
-                "collection_value_count": budget.collection_value_count,
-                "max_meta_graphs": _MAX_SAVEDMODEL_META_GRAPHS,
-                "max_graph_nodes": _MAX_SAVEDMODEL_GRAPH_NODES,
-                "max_functions": _MAX_SAVEDMODEL_FUNCTIONS,
-                "max_function_nodes": _MAX_SAVEDMODEL_FUNCTION_NODES,
-                "max_node_attributes": _MAX_SAVEDMODEL_NODE_ATTRIBUTES,
-                "max_attribute_string_values": _MAX_SAVEDMODEL_ATTRIBUTE_STRING_VALUES,
-                "max_collections": _MAX_SAVEDMODEL_COLLECTIONS,
-                "max_collection_values": _MAX_SAVEDMODEL_COLLECTION_VALUES,
-            }
-        )
-
-    def _finish_graph_budget_failure(
-        self,
-        result: ScanResult,
-        path: str,
-        budget: SavedModelGraphBudget,
-    ) -> ScanResult:
-        reason = "savedmodel_graph_traversal_budget_exceeded"
-        mark_inconclusive_scan_result(result, reason)
-        mark_operational_scan_error(result, reason)
-        self._record_graph_budget_metadata(result, budget)
-        result.add_check(
+        _add_incomplete_check(
+            result,
+            "savedmodel_graph_traversal_budget_exceeded",
             name="SavedModel Graph Traversal Budget",
-            passed=False,
             message="SavedModel graph structure exceeds bounded traversal budget",
-            severity=IssueSeverity.INFO,
             location=path,
-            details={
-                "limit_reason": budget.limit_reason,
-                "limit_name": budget.limit_name,
-                "meta_graph_count": budget.meta_graph_count,
-                "graph_node_count": budget.graph_node_count,
-                "function_count": budget.function_count,
-                "function_node_count": budget.function_node_count,
-                "node_attribute_count": budget.node_attribute_count,
-                "attribute_string_value_count": budget.attribute_string_value_count,
-                "collection_count": budget.collection_count,
-                "collection_value_count": budget.collection_value_count,
-                "max_meta_graphs": _MAX_SAVEDMODEL_META_GRAPHS,
-                "max_graph_nodes": _MAX_SAVEDMODEL_GRAPH_NODES,
-                "max_functions": _MAX_SAVEDMODEL_FUNCTIONS,
-                "max_function_nodes": _MAX_SAVEDMODEL_FUNCTION_NODES,
-                "max_node_attributes": _MAX_SAVEDMODEL_NODE_ATTRIBUTES,
-                "max_attribute_string_values": _MAX_SAVEDMODEL_ATTRIBUTE_STRING_VALUES,
-                "max_collections": _MAX_SAVEDMODEL_COLLECTIONS,
-                "max_collection_values": _MAX_SAVEDMODEL_COLLECTION_VALUES,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": reason,
-            },
+            details={"limit_reason": f"{exceeded}_limit_exceeded", "limit_name": f"{exceeded}_count", **summary},
         )
         result.finish(success=False)
-        return result
+        return False
 
     @staticmethod
     def _mark_keras_metadata_scan_failure(result: ScanResult, path: str, error: Exception) -> None:
         redacted_error = redact_untrusted_error_message(error)
-        reason = "keras_metadata_parse_failed"
-        mark_inconclusive_scan_result(result, reason)
-        mark_operational_scan_error(result, reason)
-        result.add_check(
+        _add_incomplete_check(
+            result,
+            "keras_metadata_parse_failed",
             name="Keras Metadata Parsing",
-            passed=False,
             message=f"Unable to parse keras_metadata.pb: {redacted_error}",
-            severity=IssueSeverity.INFO,
             location=path,
             details={
                 "exception": redacted_error,
                 "exception_type": type(error).__name__,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": reason,
             },
         )
 
     @staticmethod
     def _mark_keras_metadata_parse_budget_exceeded(result: ScanResult, path: str) -> None:
-        reason = "keras_metadata_parse_budget_exceeded"
-        mark_inconclusive_scan_result(result, reason)
-        mark_operational_scan_error(result, reason)
-        result.add_check(
+        _add_incomplete_check(
+            result,
+            "keras_metadata_parse_budget_exceeded",
             name="Keras Metadata Parse Budget",
-            passed=False,
             message="keras_metadata.pb exceeds bounded parse budget",
-            severity=IssueSeverity.INFO,
             location=path,
             details={
                 "max_parse_bytes": _MAX_KERAS_METADATA_PARSE_BYTES,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": reason,
             },
         )
 
@@ -843,10 +780,9 @@ class TensorFlowSavedModelScanner(BaseScanner):
 
                 saved_model = SavedModel()
                 saved_model.ParseFromString(content)
-                graph_budget = self._collect_graph_budget(saved_model)
-                if graph_budget.exceeded:
-                    return self._finish_graph_budget_failure(result, path, graph_budget)
-                self._record_graph_budget_metadata(result, graph_budget)
+                if not self._check_graph_budget(saved_model, result, path):
+                    result.finish(success=False)
+                    return result
 
                 for op_info in self._scan_tf_operations(saved_model):
                     result.add_check(
@@ -979,41 +915,31 @@ class TensorFlowSavedModelScanner(BaseScanner):
                                         details={"pattern": pattern, "file": redacted_file},
                                     )
                             if len(content_sample) > _MAX_SAVEDMODEL_TEXT_SCAN_BYTES:
-                                reason = "savedmodel_blacklist_scan_size_limit"
-                                mark_inconclusive_scan_result(result, reason)
-                                mark_operational_scan_error(result, reason)
-                                result.add_check(
+                                _add_incomplete_check(
+                                    result,
+                                    "savedmodel_blacklist_scan_size_limit",
                                     name="SavedModel Blacklist Scan Size Limit",
-                                    passed=False,
                                     message=f"Text file exceeds bounded blacklist scan window: {redacted_file}",
-                                    severity=IssueSeverity.INFO,
                                     location=redacted_location,
                                     rule_code="S902",
                                     details={
                                         "file": redacted_file,
                                         "max_scan_bytes": _MAX_SAVEDMODEL_TEXT_SCAN_BYTES,
-                                        "analysis_incomplete": True,
-                                        "scan_outcome_reason": reason,
                                     },
                                 )
                     except Exception as e:
                         redacted_error = redact_untrusted_error_message(e)
-                        reason = "savedmodel_blacklist_file_read_failed"
-                        mark_inconclusive_scan_result(result, reason)
-                        mark_operational_scan_error(result, reason)
-                        result.add_check(
+                        _add_incomplete_check(
+                            result,
+                            "savedmodel_blacklist_file_read_failed",
                             name="File Read Check",
-                            passed=False,
                             message=f"Error reading file {redacted_file}: {redacted_error}",
-                            severity=IssueSeverity.INFO,
                             location=redacted_location,
                             rule_code="S902",
                             details={
                                 "file": redacted_file,
                                 "exception": redacted_error,
                                 "exception_type": type(e).__name__,
-                                "analysis_incomplete": True,
-                                "scan_outcome_reason": reason,
                             },
                         )
 
@@ -1129,13 +1055,11 @@ class TensorFlowSavedModelScanner(BaseScanner):
 
         def read_failure(exc: OSError, size: int | None = None) -> None:
             error = redact_untrusted_error_message(exc)
-            reason = "savedmodel_asset_read_failed"
-            mark_inconclusive_scan_result(result, reason)
-            mark_operational_scan_error(result, reason)
             operation = "inspect" if size is None else "read"
-            result.add_check(
+            _add_incomplete_check(
+                result,
+                "savedmodel_asset_read_failed",
                 name=check_name,
-                passed=False,
                 message=f"Cannot {operation} {file_label} for security analysis: {redacted_file_name}: {error}",
                 severity=IssueSeverity.WARNING,
                 location=redacted_location,
@@ -1146,8 +1070,6 @@ class TensorFlowSavedModelScanner(BaseScanner):
                     **({"size": size} if size is not None else {}),
                     "exception": error,
                     "exception_type": type(exc).__name__,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": reason,
                 },
                 rule_code="S902",
             )
@@ -1213,20 +1135,16 @@ class TensorFlowSavedModelScanner(BaseScanner):
             source_changed = True
 
         if source_changed:
-            mark_inconclusive_scan_result(result, "savedmodel_asset_source_changed")
-            mark_operational_scan_error(result, "savedmodel_asset_source_changed")
-            result.add_check(
+            _add_incomplete_check(
+                result,
+                "savedmodel_asset_source_changed",
                 name="SavedModel Asset Source Stability",
-                passed=False,
                 message=f"Asset changed during bounded security analysis: {redacted_file_name}",
-                severity=IssueSeverity.INFO,
                 location=redacted_location,
                 details={
                     "file_name": redacted_file_name,
                     "initial_size": file_stat.st_size,
                     "final_size": final_file_size,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "savedmodel_asset_source_changed",
                 },
             )
             return
@@ -1298,53 +1216,6 @@ class TensorFlowSavedModelScanner(BaseScanner):
         """Yield node contexts across every MetaGraphDef in the SavedModel."""
         for meta_graph in saved_model.meta_graphs:
             yield from self._iter_meta_graph_node_contexts(meta_graph)
-
-    def _scan_collection_defs(self, saved_model: Any, result: ScanResult) -> None:
-        """Scan MetaGraph collection payloads embedded in SavedModel files."""
-        for meta_graph in saved_model.meta_graphs:
-            meta_graph_tag = self._get_meta_graph_tag(meta_graph)
-            redacted_meta_graph_tag = _redact_savedmodel_detail_string(meta_graph_tag)
-            for key, collection in meta_graph.collection_def.items():
-                key_lower = key.lower()
-                redacted_key = _redact_savedmodel_detail_string(key)
-                if not hasattr(collection, "bytes_list"):
-                    continue
-
-                for index, value in enumerate(collection.bytes_list.value):
-                    if len(value) > _MAX_COLLECTION_VALUE_BYTES:
-                        result.add_check(
-                            name="SavedModel Collection Size Anomaly",
-                            passed=False,
-                            message="Large collection bytes entry detected (possible payload stuffing)",
-                            severity=IssueSeverity.WARNING,
-                            location=self.current_file_path,
-                            details={
-                                "collection_key": redacted_key,
-                                "index": index,
-                                "entry_size": len(value),
-                                "max_expected": _MAX_COLLECTION_VALUE_BYTES,
-                                "meta_graph": redacted_meta_graph_tag,
-                            },
-                        )
-
-                    if not any(hint in key_lower for hint in _COLLECTION_EXEC_HINTS):
-                        continue
-
-                    decoded = value[:_MAX_COLLECTION_VALUE_BYTES].decode("utf-8", errors="ignore")
-                    if _COLLECTION_COMMAND_RE.search(decoded) and _COLLECTION_NETWORK_RE.search(decoded):
-                        result.add_check(
-                            name="SavedModel Collection Executable Pattern",
-                            passed=False,
-                            message="Collection metadata contains command+network pattern in executable key context",
-                            severity=IssueSeverity.WARNING,
-                            location=self.current_file_path,
-                            details={
-                                "collection_key": redacted_key,
-                                "index": index,
-                                "value_preview": _safe_decoded_preview(decoded, 200),
-                                "meta_graph": redacted_meta_graph_tag,
-                            },
-                        )
 
     def _build_node_location(
         self,
@@ -1527,14 +1398,24 @@ class TensorFlowSavedModelScanner(BaseScanner):
                             ),
                         )
 
-        self._scan_collection_defs(saved_model, result)
+        for graph in saved_model.meta_graphs:
+            scan_collections(
+                graph,
+                result,
+                self.current_file_path,
+                key_preview=_redact_savedmodel_detail_string,
+                value_preview=_safe_decoded_preview,
+                tag=_redact_savedmodel_detail_string(self._get_meta_graph_tag(graph)),
+            )
 
         # Add operation counts to metadata
         result.metadata["op_counts"] = op_counts
         result.metadata["suspicious_op_found"] = suspicious_op_found
 
-        # Enhanced protobuf vulnerability scanning
-        self._scan_protobuf_vulnerabilities(saved_model, result)
+        for context in self._iter_saved_model_node_contexts(saved_model):
+            for name, attr in context.node.attr.items():
+                for encoded in _attribute_strings(attr):
+                    self._check_protobuf_string(context, name, encoded.decode("utf-8", errors="ignore"), result)
 
     @staticmethod
     def _match_suspicious_function_name(func_name: str) -> str | None:
@@ -1564,123 +1445,63 @@ class TensorFlowSavedModelScanner(BaseScanner):
     def _check_python_op(self, node_context: SavedModelNodeContext, result: ScanResult) -> None:
         """Check PyFunc/PyCall operations for embedded Python code"""
         node = node_context.node
-        # PyFunc and PyCall can embed Python code in various ways:
-        # 1. As a string attribute containing Python code
-        # 2. As a reference to a Python function
-        # 3. As serialized bytecode
 
-        code_found = False
-        python_code = None
-
-        # Try to extract Python code from node attributes
-        if hasattr(node, "attr"):
-            # Check for 'func' attribute which might contain Python code
-            if "func" in node.attr:
-                func_attr = node.attr["func"]
-                # The function might be stored as a string
-                if hasattr(func_attr, "s") and func_attr.s:
-                    python_code = func_attr.s.decode("utf-8", errors="ignore")
-                    code_found = True
-
-            # Check for 'body' attribute (some ops store code here)
-            if not code_found and "body" in node.attr:
-                body_attr = node.attr["body"]
-                if hasattr(body_attr, "s") and body_attr.s:
-                    python_code = body_attr.s.decode("utf-8", errors="ignore")
-                    code_found = True
-
-            # Check for function name references
-            if not code_found:
-                for attr_name in ["function_name", "f", "fn"]:
-                    if attr_name in node.attr:
-                        attr = node.attr[attr_name]
-                        if hasattr(attr, "s") and attr.s:
-                            func_name = attr.s.decode("utf-8", errors="ignore")
-                            matched_reference = self._match_pyfunc_reference_token(func_name)
-                            if matched_reference is not None:
-                                redacted_func_name = _redact_savedmodel_detail_string(func_name)
-                                result.add_check(
-                                    name="PyFunc Function Reference Check",
-                                    passed=False,
-                                    message=f"{node.op} operation references dangerous function: {redacted_func_name}",
-                                    severity=IssueSeverity.CRITICAL,
-                                    location=self._build_node_location(node_context),
-                                    rule_code="S902",
-                                    details=self._build_node_details(
-                                        node_context,
-                                        {
-                                            "op_type": node.op,
-                                            "function_reference": func_name,
-                                            "suspicious_pattern": matched_reference,
-                                        },
-                                    ),
-                                    why=get_tf_op_explanation(node.op),
-                                )
-                                return
-
-        if code_found and python_code:
-            # Validate the Python code
-            is_valid, error = validate_python_syntax(python_code)
-
-            if is_valid:
-                # Check if the code is dangerous
-                is_dangerous, risk_desc = is_code_potentially_dangerous(python_code, "low")
-
-                severity = IssueSeverity.CRITICAL
-                issue_msg = f"{node.op} operation contains {'dangerous' if is_dangerous else 'executable'} Python code"
-
-                result.add_check(
-                    name="PyFunc Python Code Analysis",
-                    passed=False,
-                    message=issue_msg,
-                    severity=severity,
-                    location=self._build_node_location(node_context),
-                    rule_code="S902",
-                    details=self._build_node_details(
-                        node_context,
-                        {
-                            "op_type": node.op,
-                            "code_analysis": risk_desc if is_dangerous else "Contains executable code",
-                            "code_preview": _safe_decoded_preview(python_code, 200),
-                            "validation_status": "valid_python",
-                        },
-                    ),
-                    why=get_tf_op_explanation(node.op),
-                )
-            else:
-                # Code found but not valid Python
-                result.add_check(
-                    name="PyFunc Code Validation",
-                    passed=False,
-                    message=f"{node.op} operation contains suspicious data (possibly obfuscated code)",
-                    rule_code="S902",
-                    severity=IssueSeverity.CRITICAL,
-                    location=self._build_node_location(node_context),
-                    details=self._build_node_details(
-                        node_context,
-                        {
-                            "op_type": node.op,
-                            "validation_error": error,
-                            "data_preview": _safe_decoded_preview(python_code, 100),
-                        },
-                    ),
-                    why=get_tf_op_explanation(node.op),
-                )
-        else:
-            # PyFunc/PyCall without analyzable code - still dangerous
+        def report(name: str, message: str, **details: Any) -> None:
             result.add_check(
-                name="PyFunc Code Extraction Check",
+                name=name,
                 passed=False,
-                message=f"{node.op} operation detected (unable to extract Python code)",
+                message=f"{node.op} operation {message}",
                 rule_code="S902",
                 severity=IssueSeverity.CRITICAL,
                 location=self._build_node_location(node_context),
-                details=self._build_node_details(
-                    node_context,
-                    {"op_type": node.op},
-                ),
+                details=self._build_node_details(node_context, {"op_type": node.op, **details}),
                 why=get_tf_op_explanation(node.op),
             )
+
+        attrs = getattr(node, "attr", {})
+
+        def string_attr(name: str) -> bytes:
+            value: bytes = getattr(attrs[name], "s", b"") if name in attrs else b""
+            return value
+
+        # Prefer embedded code over function references, including undecodable bodies.
+        raw_code = string_attr("func") or string_attr("body")
+        if not raw_code:
+            for name in ("function_name", "f", "fn"):
+                if not (raw_reference := string_attr(name)):
+                    continue
+                reference = raw_reference.decode("utf-8", errors="ignore")
+                if matched := self._match_pyfunc_reference_token(reference):
+                    report(
+                        "PyFunc Function Reference Check",
+                        f"references dangerous function: {_redact_savedmodel_detail_string(reference)}",
+                        function_reference=reference,
+                        suspicious_pattern=matched,
+                    )
+                    return
+        python_code = raw_code.decode("utf-8", errors="ignore")
+        if not python_code:
+            report("PyFunc Code Extraction Check", "detected (unable to extract Python code)")
+            return
+
+        is_valid, error = validate_python_syntax(python_code)
+        if not is_valid:
+            report(
+                "PyFunc Code Validation",
+                "contains suspicious data (possibly obfuscated code)",
+                validation_error=error,
+                data_preview=_safe_decoded_preview(python_code, 100),
+            )
+            return
+
+        dangerous, risk = is_code_potentially_dangerous(python_code, "low")
+        report(
+            "PyFunc Python Code Analysis",
+            f"contains {'dangerous' if dangerous else 'executable'} Python code",
+            code_analysis=risk if dangerous else "Contains executable code",
+            code_preview=_safe_decoded_preview(python_code, 200),
+            validation_status="valid_python",
+        )
 
     def _scan_keras_metadata(self, path: str, result: ScanResult, *, add_integrity_check: bool = False) -> None:
         """Scan keras_metadata.pb for Lambda layers and unsafe patterns"""
@@ -1850,16 +1671,6 @@ class TensorFlowSavedModelScanner(BaseScanner):
         except Exception as e:
             self._mark_keras_metadata_scan_failure(result, path, e)
 
-    def _scan_protobuf_vulnerabilities(self, saved_model: Any, result: ScanResult) -> None:
-        """Enhanced protobuf vulnerability scanning for TensorFlow SavedModels"""
-
-        # Check for malicious string data in protobuf fields
-        self._check_protobuf_string_injection(saved_model, result)
-        # NOTE: _check_protobuf_buffer_overflow() is intentionally not enabled yet.
-        # Its thresholds are heuristic and currently lack regression coverage,
-        # so wiring it in would expand SavedModel findings beyond the narrowly-scoped
-        # function-definition fix until it is validated.
-
     @staticmethod
     def _protobuf_string_scan_windows(string_val: str) -> tuple[list[tuple[int, int, str]], bool]:
         """Return bounded merged scan regions and whether they cover the whole string."""
@@ -1875,13 +1686,9 @@ class TensorFlowSavedModelScanner(BaseScanner):
             max(0, string_length // 2 - window_size // 2),
             max(0, string_length - window_size),
         ]
-        seen: set[tuple[int, int]] = set()
-        for start in starts:
-            end = min(string_length, start + window_size)
-            seen.add((start, end))
-
         merged_intervals: list[tuple[int, int]] = []
-        for start, end in sorted(seen):
+        for start in sorted(set(starts)):
+            end = min(string_length, start + window_size)
             if not merged_intervals or start > merged_intervals[-1][1]:
                 merged_intervals.append((start, end))
                 continue
@@ -1893,145 +1700,74 @@ class TensorFlowSavedModelScanner(BaseScanner):
         scanned_entire_string = len(windows) == 1 and windows[0][0] == 0 and windows[0][1] >= string_length
         return windows, scanned_entire_string
 
-    def _check_protobuf_string_injection(self, saved_model: Any, result: ScanResult) -> None:
-        """Check for string injection attacks in protobuf fields"""
+    def _check_protobuf_string(
+        self, node_context: SavedModelNodeContext, attr_name: str, string_val: str, result: ScanResult
+    ) -> None:
+        """Report abnormal length and the first injection match in pattern priority order."""
+        scan_windows, scanned_entire_string = self._protobuf_string_scan_windows(string_val)
+        if len(string_val) > _PROTOBUF_STRING_LENGTH_CHECK_THRESHOLD:
+            string_details = self._build_node_details(
+                node_context,
+                {
+                    "attribute_name": attr_name,
+                    "string_length": len(string_val),
+                    "attack_type": "protobuf_string_bomb",
+                    "string_scan_strategy": "full" if scanned_entire_string else "windowed",
+                    "string_scan_window_count": len(scan_windows),
+                    "max_full_scan_chars": _MAX_PROTOBUF_STRING_FULL_SCAN_CHARS,
+                },
+            )
+            if not scanned_entire_string:
+                mark_inconclusive_scan_result(result, _PROTOBUF_STRING_INCOMPLETE_REASON)
+                mark_operational_scan_error(result, _PROTOBUF_STRING_INCOMPLETE_REASON)
+                string_details.update(
+                    {
+                        "analysis_incomplete": True,
+                        "scan_outcome_reason": _PROTOBUF_STRING_INCOMPLETE_REASON,
+                        "window_size_chars": _PROTOBUF_STRING_SCAN_WINDOW_CHARS,
+                    }
+                )
+            result.add_check(
+                name="Protobuf String Length Check",
+                passed=False,
+                message=f"Abnormally long string in node attribute (length: {len(string_val)})",
+                severity=IssueSeverity.INFO,
+                location=self._build_node_location(node_context, attr_name=attr_name),
+                details=string_details,
+            )
 
-        # Patterns that indicate potential injection attacks
-        injection_patterns = [
-            # Code injection patterns
-            (r"eval\s*\(", "code_injection", "eval function call"),
-            (r"exec\s*\(", "code_injection", "exec function call"),
-            (r"__import__\s*\(", "code_injection", "import function call"),
-            (r"compile\s*\(", "code_injection", "compile function call"),
-            (r"os\.system\s*\(", "system_command", "OS system call"),
-            (r"subprocess\.[a-zA-Z_]+\s*\(", "system_command", "subprocess call"),
-            # Path traversal patterns
-            (r"\.\./+", "path_traversal", "directory traversal"),
-            (r"\.\.\\+", "path_traversal", "Windows directory traversal"),
-            (r"/etc/passwd", "path_traversal", "system file access"),
-            (r"/proc/", "path_traversal", "proc filesystem access"),
-            # Encoding bypass attempts
-            (r"\\x[0-9a-fA-F]{2}", "encoding_bypass", "hex encoding"),
-            (r"\\u[0-9a-fA-F]{4}", "encoding_bypass", "unicode escape"),
-            (r"%[0-9a-fA-F]{2}", "encoding_bypass", "URL encoding"),
-            # Script injection
-            (r"<script[^>]*>", "script_injection", "HTML script tag"),
-            (r"javascript:", "script_injection", "JavaScript URI"),
-            (r"vbscript:", "script_injection", "VBScript URI"),
-            # Base64 encoded payloads — require at least one trailing '=' pad
-            # character to avoid matching normal TF node names that use '/'
-            # as a hierarchical separator (e.g. "bidirectional/forward_lstm",
-            # "Adam/embedding/embeddings"). Boundaries also prevent quadratic
-            # backtracking on long unpadded alphanumeric runs.
-            (
-                r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{20,}={1,2}(?![A-Za-z0-9+/=])",
-                "encoded_payload",
-                "potential base64 payload",
-            ),
-        ]
+        for pattern, attack_type, description in _INJECTION_PATTERNS:
+            for window_start, window_end, scan_text in scan_windows:
+                matches = re.findall(pattern, scan_text, re.IGNORECASE)
+                if not matches:
+                    continue
+                result.add_check(
+                    name="Protobuf String Injection Check",
+                    passed=False,
+                    message=f"Potential {description} detected in protobuf string",
+                    severity=IssueSeverity.CRITICAL
+                    if attack_type in ["code_injection", "system_command"]
+                    else IssueSeverity.WARNING,
+                    location=self._build_node_location(node_context, attr_name=attr_name),
+                    details=self._build_node_details(
+                        node_context,
+                        {
+                            "attribute_name": attr_name,
+                            "pattern_matched": pattern,
+                            "matches": matches[:5],  # Limit to first 5 matches
+                            "attack_type": attack_type,
+                            "description": description,
+                            "total_matches": len(matches),
+                            "string_length": len(string_val),
+                            "string_scan_strategy": "full" if scanned_entire_string else "windowed",
+                            "matched_window_start": window_start,
+                            "matched_window_end": window_end,
+                        },
+                    ),
+                )
+                return
 
-        for node_context in self._iter_saved_model_node_contexts(saved_model):
-            node = node_context.node
-
-            # Check string values in node attributes
-            if hasattr(node, "attr"):
-                for attr_name, attr_value in node.attr.items():
-                    string_vals_to_check: list[str] = []
-
-                    value_kind = attr_value.WhichOneof("value")
-                    if value_kind == "s":
-                        encoded_values = (attr_value.s,)
-                    elif value_kind == "list":
-                        encoded_values = attr_value.list.s
-                    else:
-                        continue
-
-                    for encoded_value in encoded_values:
-                        try:
-                            string_vals_to_check.append(encoded_value.decode("utf-8", errors="ignore"))
-                        except (UnicodeDecodeError, AttributeError):
-                            continue
-
-                    # Check each string value against injection patterns
-                    for string_val in string_vals_to_check:
-                        scan_windows, scanned_entire_string = self._protobuf_string_scan_windows(string_val)
-                        matched_injection: tuple[str, str, str, list[Any], int, int] | None = None
-                        for pattern, attack_type, description in injection_patterns:
-                            for window_start, window_end, scan_text in scan_windows:
-                                matches = re.findall(pattern, scan_text, re.IGNORECASE)
-                                if matches:
-                                    matched_injection = (
-                                        pattern,
-                                        attack_type,
-                                        description,
-                                        matches,
-                                        window_start,
-                                        window_end,
-                                    )
-                                    break
-                            if matched_injection is not None:
-                                break
-
-                        if len(string_val) > _PROTOBUF_STRING_LENGTH_CHECK_THRESHOLD:
-                            string_details = self._build_node_details(
-                                node_context,
-                                {
-                                    "attribute_name": attr_name,
-                                    "string_length": len(string_val),
-                                    "attack_type": "protobuf_string_bomb",
-                                    "string_scan_strategy": "full" if scanned_entire_string else "windowed",
-                                    "string_scan_window_count": len(scan_windows),
-                                    "max_full_scan_chars": _MAX_PROTOBUF_STRING_FULL_SCAN_CHARS,
-                                },
-                            )
-                            if not scanned_entire_string:
-                                mark_inconclusive_scan_result(result, _PROTOBUF_STRING_INCOMPLETE_REASON)
-                                mark_operational_scan_error(result, _PROTOBUF_STRING_INCOMPLETE_REASON)
-                                string_details.update(
-                                    {
-                                        "analysis_incomplete": True,
-                                        "scan_outcome_reason": _PROTOBUF_STRING_INCOMPLETE_REASON,
-                                        "window_size_chars": _PROTOBUF_STRING_SCAN_WINDOW_CHARS,
-                                    }
-                                )
-                            result.add_check(
-                                name="Protobuf String Length Check",
-                                passed=False,
-                                message=f"Abnormally long string in node attribute (length: {len(string_val)})",
-                                severity=IssueSeverity.INFO,
-                                location=self._build_node_location(node_context, attr_name=attr_name),
-                                details=string_details,
-                            )
-
-                        if matched_injection is None:
-                            continue
-
-                        pattern, attack_type, description, matches, window_start, window_end = matched_injection
-                        result.add_check(
-                            name="Protobuf String Injection Check",
-                            passed=False,
-                            message=f"Potential {description} detected in protobuf string",
-                            severity=IssueSeverity.CRITICAL
-                            if attack_type in ["code_injection", "system_command"]
-                            else IssueSeverity.WARNING,
-                            location=self._build_node_location(node_context, attr_name=attr_name),
-                            details=self._build_node_details(
-                                node_context,
-                                {
-                                    "attribute_name": attr_name,
-                                    "pattern_matched": pattern,
-                                    "matches": matches[:5],  # Limit to first 5 matches
-                                    "attack_type": attack_type,
-                                    "description": description,
-                                    "total_matches": len(matches),
-                                    "string_length": len(string_val),
-                                    "string_scan_strategy": "full" if scanned_entire_string else "windowed",
-                                    "matched_window_start": window_start,
-                                    "matched_window_end": window_end,
-                                },
-                            ),
-                        )
-
+    # Intentionally excluded from scanning until these heuristic thresholds are validated.
     def _check_protobuf_buffer_overflow(self, saved_model: Any, result: ScanResult) -> None:
         """Check for potential buffer overflow patterns in protobuf data"""
 

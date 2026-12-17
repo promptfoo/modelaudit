@@ -1160,6 +1160,48 @@ def test_tf_metagraph_scanner_detects_split_encoded_payload_and_oversized_attrs(
     assert size.details["attribute_length"] == len(oversized)
 
 
+def test_metagraph_correlation_caps_examples_without_dropping_findings(tmp_path: Path) -> None:
+    result = _scan_pyfunc_metagraph(
+        tmp_path / "many-signals.meta",
+        "callback",
+        {f"item_{i}": f"curl https://example.org/path/{i}" for i in range(12)},
+    )
+
+    checks = [check for check in result.checks if check.name == "MetaGraph Executable String Check"]
+    assert len(checks) == 12
+    assert all(check.severity == IssueSeverity.CRITICAL for check in checks)
+    (correlation,) = [check for check in result.checks if check.name == "MetaGraph Multi-Signal Correlation"]
+    assert correlation.details["signals"] == ["command_or_network", "dynamic_library_or_path"]
+    assert {key: len(values) for key, values in correlation.details["examples"].items()} == {
+        "command_or_network": 8,
+        "dynamic_library_or_path": 8,
+    }
+
+
+@pytest.mark.parametrize(
+    ("graph_limit", "reason"),
+    [(0, "graph_node_limit_exceeded"), (1, "function_node_limit_exceeded")],
+)
+def test_metagraph_structure_limit_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, graph_limit: int, reason: str
+) -> None:
+    monkeypatch.setattr("modelaudit.scanners.tf_metagraph_scanner._MAX_GRAPH_NODES", graph_limit)
+    monkeypatch.setattr("modelaudit.scanners.tf_metagraph_scanner._MAX_FUNCTION_NODES", 0)
+    result = _scan_metagraph(
+        tmp_path / "over-limit.meta",
+        graph_nodes=[{"name": "outer", "op": "Const"}],
+        function_nodes=[{"name": "inner", "op": "PyFunc"}],
+    )
+    assert not result.success
+    (failure,) = [check for check in result.checks if check.name == "MetaGraph Structural Validation"]
+    assert failure.details == {
+        "reason": reason,
+        "graph_node_count": 1,
+        "function_node_count": 1,
+        "collection_count": 0,
+    }
+
+
 def test_tf_metagraph_scanner_checkpoint_io_ops_not_critical(tmp_path: Path) -> None:
     result = _scan_metagraph(
         tmp_path / "checkpoint.meta",

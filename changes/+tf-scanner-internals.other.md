@@ -1,0 +1,1 @@
+SavedModel and MetaGraph now share collection checks. The internal module `tf_savedmodel_scanner` no longer defines the unused `SavedModel` and `SavedModelType` placeholders or the `SavedModelGraphBudget` data class. Graph limits and counts remain available in scan metadata.

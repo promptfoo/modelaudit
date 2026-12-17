@@ -1761,6 +1761,28 @@ def test_tf_savedmodel_pyfunc_reference_flags_direct_dangerous_refs(tmp_path: Pa
     )
 
 
+@pytest.mark.skipif(not has_tf_protos(), reason="TensorFlow protobuf stubs unavailable")
+def test_pyfunc_body_is_inspected_without_execution_before_references(tmp_path: Path) -> None:
+    marker = tmp_path / "executed"
+    body = f"open({str(marker)!r}, 'w').close()"
+    model_path = _create_test_savedmodel_with_string_attrs(
+        tmp_path,
+        "PyFunc",
+        "callback",
+        {"func": "", "body": body, "function_name": "os.system"},
+        "embedded_callback",
+    )
+
+    result = tf_savedmodel_module.TensorFlowSavedModelScanner().scan(model_path)
+
+    assert not marker.exists()
+    assert not result.success
+    checks = [check for check in result.checks if check.name.startswith("PyFunc")]
+    assert [check.name for check in checks] == ["PyFunc Python Code Analysis"]
+    assert checks[0].severity == IssueSeverity.CRITICAL
+    assert checks[0].details["validation_status"] == "valid_python"
+
+
 def _assert_secret_absent_from_exported_result(result: Any, raw_secret: str) -> None:
     exported = result.to_json()
     assert raw_secret not in exported
