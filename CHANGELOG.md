@@ -6,7 +6,43 @@ Features and fixes increment the patch version. Breaking changes increment the m
 
 ## [Unreleased]
 
-[Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/v0.3.1...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit` from the repository root.
+[Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/v0.3.2...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit` from the repository root.
+
+## [0.3.2](https://github.com/promptfoo/modelaudit/compare/v0.3.1...v0.3.2) (2026-12-17)
+
+<!-- release-note-source: ce3431f33047459325e66cae21675a5956adee42 -->
+
+<!-- release-note-entries: 7 -->
+
+### Security
+
+- Prevent OCI layer scanning from parsing incomplete GNU sparse members after TAR metadata or decompression limits stop preflight, while preserving findings from completed members.
+
+### Other changes
+
+- Close NeMo archives and progress logs even when archive setup or a final log write fails.
+- Preserve SafeTensors shard metadata and successful scan results when a relative input path contains redundant `.` components.
+- Prevent a directory name from triggering a false warning when a scan stops partway through a UUID bearer header.
+- Recognize modern PyTorch state dicts with byte storage and multidimensional tensors as numeric-only when the complete pickle and archive structure validate, including when embedded pickle scanning is excluded. This avoids incomplete hidden-pickle scans of ordinary tensor data while preserving scanner-selection notices.
+- Report incomplete SafeTensors validation when a tensor lacks its required `shape`. Keep JSON reports readable when malformed Tekken tokenizer keys contain unpaired Unicode surrogates.
+- Report per-file analysis evidence and independent SafeTensors shard results. Explain JSON routing and validation limits and allow bounded SafeTensors validation budgets in Python.
+
+<details>
+<summary>All changes</summary>
+
+### Bug Fixes
+
+- close NeMo archives and progress logs on errors ([#2226](https://github.com/promptfoo/modelaudit/issues/2226)) ([e718b1d](https://github.com/promptfoo/modelaudit/commit/e718b1d9476674ba52383d6dd1a6a5b94a28bc07))
+- keep truncated UUID bearer headers independent of parent directories ([#2227](https://github.com/promptfoo/modelaudit/issues/2227)) ([886fd56](https://github.com/promptfoo/modelaudit/commit/886fd56222a392ae1bea7bbb08ce0afe018786b6))
+- **oci:** enforce preflight budgets for sparse members ([#2229](https://github.com/promptfoo/modelaudit/issues/2229)) ([469b007](https://github.com/promptfoo/modelaudit/commit/469b007e73c6afc661129aa4e1a8f0d97b1027e4))
+- report file coverage and keep SafeTensors shard results separate ([#2234](https://github.com/promptfoo/modelaudit/issues/2234)) ([d755836](https://github.com/promptfoo/modelaudit/commit/d7558365a3a8d02f3e99e1d7300905b3dca2d280))
+- **safetensors:** preserve shard evidence for relative paths ([#2236](https://github.com/promptfoo/modelaudit/issues/2236)) ([30057bf](https://github.com/promptfoo/modelaudit/commit/30057bf682b66604040c491d72ce7fd70bd3b1a9))
+- validate required SafeTensors shapes and escape invalid tokenizer keys ([#2237](https://github.com/promptfoo/modelaudit/issues/2237)) ([8fa8c56](https://github.com/promptfoo/modelaudit/commit/8fa8c56f7e9f77062a561ab0c3815f406c981b70))
+- verify modern PyTorch state dict storage ([#2232](https://github.com/promptfoo/modelaudit/issues/2232)) ([85f551f](https://github.com/promptfoo/modelaudit/commit/85f551f1be8ce4107c9ee63bf780ec23bf0bc20b))
+
+[Full comparison](https://github.com/promptfoo/modelaudit/compare/v0.3.1...v0.3.2)
+
+</details>
 
 ## [0.3.1](https://github.com/promptfoo/modelaudit/compare/v0.3.0...v0.3.1) (2026-12-14)
 
