@@ -534,6 +534,8 @@ impl<'a> ScanState<'a> {
         RUNTIME_PYTHON_MINOR_VERSION.store(minor, Ordering::Relaxed);
     }
 
+    // Keep the large scan state off the worker stack, including during nested scans.
+    #[inline(never)]
     pub(crate) fn new(
         source: String,
         payload: &'a [u8],
@@ -542,9 +544,9 @@ impl<'a> ScanState<'a> {
         position_offset: usize,
         nested_depth: usize,
         deadline: Option<Instant>,
-    ) -> Self {
+    ) -> Box<Self> {
         let deadline = deadline.unwrap_or_else(|| deadline_from_timeout(options.timeout_s));
-        Self {
+        Box::new(Self {
             source,
             payload,
             options,
@@ -597,7 +599,7 @@ impl<'a> ScanState<'a> {
             tracked_state_budget_exhausted: false,
             non_allowlisted_global_import_bytes: 0,
             non_allowlisted_global_imports_truncated: false,
-        }
+        })
     }
 
     pub(crate) fn run(&mut self) {
@@ -6675,7 +6677,7 @@ mod tests {
         source: impl Into<String>,
         payload: &'a [u8],
         options: &'a ScanOptions,
-    ) -> ScanState<'a> {
+    ) -> Box<ScanState<'a>> {
         ScanState::new(
             source.into(),
             payload,
@@ -6691,7 +6693,7 @@ mod tests {
         source: impl Into<String>,
         payload: &'a [u8],
         options: &'a ScanOptions,
-    ) -> ScanState<'a> {
+    ) -> Box<ScanState<'a>> {
         let mut scan = new_test_scan(source, payload, options);
         scan.run();
         scan
