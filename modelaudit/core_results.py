@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+# These modules used to load here through telemetry. Their position relative
+# to PickleScan's trust snapshot affects warnings in both CLI and API scans.
+import argparse  # noqa: F401
+import asyncio  # noqa: F401
 import logging
 import os
 import time

@@ -1,5 +1,18 @@
 """Command-line interface for ModelAudit security scanner."""
 
+# PickleScan captures trusted standard library identities when core loads.
+# Preserve the CLI's baseline before shard workers and downloaders load.
+import locale  # noqa: F401
+import mmap  # noqa: F401
+import queue  # noqa: F401
+import tarfile  # noqa: F401
+
+try:  # noqa: SIM105 - keep optional imports with the startup dependencies
+    import ssl  # noqa: F401
+except ImportError:  # Python can be built without TLS support.
+    pass
+
+# isort: split
 import contextlib
 import errno
 import json
@@ -22,11 +35,7 @@ from typing import Any, TypedDict, TypeGuard, cast
 import click
 from pydantic import TypeAdapter
 
-from . import __version__
-from .cache.trusted_config_store import TrustedConfigStore
-from .config import ModelAuditConfig, set_config
-from .config.local_config import find_local_config_for_paths
-from .core import (
+from modelaudit.core import (
     DVC_EXTERNAL_COVERED_DIRECTORIES_CONFIG_KEY,
     DVC_EXTERNAL_COVERED_PATHS_CONFIG_KEY,
     _dvc_asset_covered,
@@ -38,6 +47,11 @@ from .core import (
     determine_exit_code,
     scan_model_directory_or_file,
 )
+
+from . import __version__
+from .cache.trusted_config_store import TrustedConfigStore
+from .config import ModelAuditConfig, set_config
+from .config.local_config import find_local_config_for_paths
 from .core_results import (
     details_have_incomplete_coverage,
     metadata_has_incomplete_coverage,
