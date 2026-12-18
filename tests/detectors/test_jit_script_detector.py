@@ -8709,6 +8709,88 @@ class TestJITScriptDetector:
         _assert_eval_body_detected("q = [eval, len] * 17\n    return q[-2](value)")
         _assert_benign_body_no_builtin("q = [eval, len] * 17\n    return q[-1](value)")
 
+    def test_repeated_list_aliases_share_one_snapshot(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
+        names = [f"a{i}" for i in range(12)]
+        aliases = " = ".join(names)
+        prefix = f"q = [eval, len] * 16\n{aliases} = q\nobj.x = obj.y = q\nif flag: pass\n"
+        for index in (0, 1):
+            limits: set[str] = set()
+            visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=limits)
+            visitor.visit(ast.parse(prefix + f"a11[{index}](v)"))
+            shared = visitor._lookup_container_alias("q")
+            assert len(shared) == 32
+            assert all(visitor._lookup_container_alias(name) is shared for name in names)
+            assert visitor._lookup_attribute_container(("obj", "y")) is shared
+            assert visitor._snapshot_alias_state().containers[0]["q"] is shared
+            assert visitor.findings == ({"eval"} if index == 0 else set())
+            assert not limits
+
+    def test_repeated_arguments_and_function_returns_share_aliases(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
+        source = (
+            "q = [eval] * 32\ndef get(): return q\na = b = get\ndef select(p, q, r): return r\nselect(q, q, q)[0](v)"
+        )
+        visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+        visitor.visit(ast.parse(source))
+        shared = visitor._lookup_container_alias("q")
+        summary = visitor._lookup_function_summary("a")[1]
+        assert summary is not None and summary is visitor._lookup_function_summary("b")[1]
+        assert summary[1] is not None and summary[1][2] is shared
+        arguments = next(call.arguments for call in visitor._evaluated_calls[0].values() if call.arguments)
+        assert len(arguments[0]) == 3
+        assert all(arg[2] is shared for arg in arguments[0])
+        assert visitor.findings == {"eval"}
+        assert not visitor.limits
+
+    @pytest.mark.parametrize("write", ["a.reverse()", "a[0] = eval", "if flag: a.reverse()"])
+    def test_alias_writes_share_new_snapshot_only_with_same_list(self, write: str) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        prefix = f"q = [len, eval] * 8\na = b = c = q\ncopy = list(q)\n{write}\n"
+        for name in ("b", "copy"):
+            visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+            visitor.visit(ast.parse(prefix + f"{name}[0](v)"))
+            assert visitor._lookup_container_alias("a") is visitor._lookup_container_alias("c")
+            assert visitor._lookup_container_alias("a") is not visitor._lookup_container_alias("copy")
+            assert visitor.findings == ({"eval"} if name == "b" else set())
+            assert not visitor.limits
+
+    @pytest.mark.parametrize(
+        "copies",
+        [
+            "".join(f"a{i} = q[1:]\n" for i in range(8)),
+            "p = [q]\na = p[0]\nb = p[0]\n",
+            "def collect(*args): pass\ncollect(*q, *q, *q)\n",
+        ],
+        ids=["slices", "indexed", "starred"],
+    )
+    def test_derived_alias_copies_consume_shared_budget(self, monkeypatch: pytest.MonkeyPatch, copies: str) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
+        prefix = "q = [eval] * 16\n" + copies
+        for callback in ("eval", "len"):
+            limits: set[str] = set()
+            visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=limits)
+            visitor.visit(ast.parse(prefix + f"{callback}(v)"))
+            assert sum(map(len, visitor.container_alias_scopes[0].values())) <= 33  # Includes the literal outer slot.
+            assert limits == {"jit_sequence_work_limit"}
+            assert visitor.findings == ({"eval"} if callback == "eval" else set())
+
+    def test_function_container_aliases_share_one_snapshot(self) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+        visitor.visit(ast.parse("def run(f): f(v)\na = b = c = [run, run]\nif flag: pass\nc[1](eval)"))
+        assert visitor._lookup_container_functions("a") is visitor._lookup_container_functions("c")
+        assert visitor.findings == {"eval"}
+        assert not visitor.limits
+
     def test_nested_repetitions_include_tracked_children_in_limit(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
 
