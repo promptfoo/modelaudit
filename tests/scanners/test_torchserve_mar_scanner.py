@@ -4048,6 +4048,25 @@ def test_scan_accepts_clean_requirements_txt(tmp_path: Path) -> None:
     _assert_clean_requirements(tmp_path, (b"numpy==1.26.4\ntorch==2.2.2\n"), ("requirements_clean.mar"))
 
 
+def test_deep_requirements_preserve_include_order_and_collisions(tmp_path: Path) -> None:
+    entries = {
+        "handler.py": b"def handle(data, context): return data",
+        "weights.bin": b"weights",
+        "requirements.txt": b"-r0.txt\nnumppy",
+        **{f"{i}.txt": f"-r{i + 1}.txt".encode() for i in range(1024)},
+        "1024.txt": b"-r requirements.txt\n--index-url https://example.invalid",
+        "./1024.txt": b"-e ./local",
+    }
+    result = TorchServeMarScanner().scan(str(_create_standard_mar_archive(tmp_path, entries)))
+    (check,) = _failed_checks(result, "TorchServe Requirements Supply Chain Analysis")
+    assert check.severity == IssueSeverity.CRITICAL
+    assert [finding["reason"] for finding in check.details["findings"]] == [
+        "non_pypi_index_url",
+        "editable_install",
+        "typosquatting_pattern",
+    ]
+
+
 def test_scan_flags_colliding_requirements_txt_member_even_when_benign_alias_is_last(tmp_path: Path) -> None:
     mar_path = _create_standard_mar_archive(
         tmp_path,

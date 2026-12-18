@@ -8404,6 +8404,32 @@ def test_scan_bytes_post_budget_tail_starts_at_budget_boundary() -> None:
     ]
 
 
+@pytest.mark.parametrize("extension_tail", [b".", b")R."])
+def test_post_budget_globals_in_decoded_streams_keep_distinct_symbols(extension_tail: bytes) -> None:
+    prefix = b"\x80\x04N0N0"
+    streams = prefix + b"\x82\x01" + extension_tail + prefix + b"cos\nsystem\n)R."
+    report = scan_bytes(pickle.dumps(streams.hex(), protocol=4), options=ScanOptions(max_opcodes=5))
+
+    hits = [f for f in report.findings if f.rule_code == "POST_BUDGET_GLOBAL"]
+    assert [(f.details["module"], f.details["name"]) for f in hits] == [
+        ("copyreg.extension", "code_1"),
+        ("os", "system"),
+    ]
+    assert hits[1].severity == Severity.CRITICAL
+    assert hits[0].location == hits[1].location
+    assert hits[0].message != hits[1].message
+
+
+def test_post_budget_nested_matches_retain_independent_reduce_evidence() -> None:
+    prefix = b"\x80\x04\x8c\x02os\x8c\x06systemN0"
+    reference = prefix + b"\x93."
+    reduction = prefix + b"cos\nsystem\n)R"
+    report = scan_bytes(pickle.dumps((reference + reduction).hex(), protocol=4), options=ScanOptions(max_opcodes=5))
+
+    hits = [f for f in report.findings if f.rule_code == "POST_BUDGET_GLOBAL"]
+    assert [f.details["nested_details"]["reduce_proximate"] for f in hits] == [False, True]
+
+
 def test_scan_bytes_post_budget_tail_records_oversized_frame_tamper() -> None:
     payload = b"\x80\x04N\x95\x03\x00\x00\x00\x00\x00\x00\x00}."
 

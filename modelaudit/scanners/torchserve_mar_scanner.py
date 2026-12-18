@@ -4397,13 +4397,27 @@ class TorchServeMarScanner(BaseScanner):
             member_info=member_info,
             normalized_member=normalized_member,
         )
-        requirement_findings, incomplete_members = self._collect_requirements_findings(
-            archive,
-            members_by_normalized,
-            member_info,
-            normalized_member,
-            visited=set(),
-        )
+        requirement_findings: list[dict[str, Any]] = []
+        incomplete_members: list[dict[str, str]] = []
+        visited: set[tuple[str, int]] = set()
+        # Suspend each file at the include, preserving depth-first evidence order
+        # without tying the permitted include depth to Python's call stack.
+        pending: list[Iterator[zipfile.ZipInfo]] = [iter([member_info])]
+        while pending:
+            included = next(pending[-1], None)
+            if included is None:
+                pending.pop()
+                continue
+            key = (included.filename, included.header_offset)
+            if key in visited:
+                continue
+            visited.add(key)
+            self.check_interrupted()
+            pending.append(
+                self._requirements_includes(
+                    archive, members_by_normalized, included, requirement_findings, incomplete_members
+                )
+            )
 
         if requirement_findings:
             highest_severity = (
@@ -4545,28 +4559,25 @@ class TorchServeMarScanner(BaseScanner):
             return option.lower(), tokens[1].strip()
         return "", ""
 
-    def _collect_requirements_findings(
+    def _requirements_includes(
         self,
         archive: zipfile.ZipFile,
         members_by_normalized: dict[str, list[zipfile.ZipInfo]],
         member_info: zipfile.ZipInfo,
-        normalized_member: str,
-        *,
-        visited: set[tuple[str, int]],
-    ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-        visit_key = (member_info.filename, member_info.header_offset)
-        if visit_key in visited:
-            return [], []
-        visited.add(visit_key)
-
+        findings: list[dict[str, Any]],
+        incomplete_members: list[dict[str, str]],
+    ) -> Iterator[zipfile.ZipInfo]:
+        """Record supply-chain findings in one file, yielding local references as encountered."""
+        normalized_member = self._normalize_member_name(member_info.filename)
         try:
-            requirements_bytes = self._read_member_bounded(archive, member_info, self.MAX_REQUIREMENTS_TXT_BYTES)
+            lines = (
+                self._read_member_bounded(archive, member_info, self.MAX_REQUIREMENTS_TXT_BYTES)
+                .decode("utf-8", errors="replace")
+                .splitlines()
+            )
         except ValueError as exc:
-            return [], [{"requirements_file": normalized_member, "message": str(exc)}]
-
-        requirements_text = requirements_bytes.decode("utf-8", errors="replace")
-        findings: list[dict[str, Any]] = []
-        incomplete_members: list[dict[str, str]] = []
+            incomplete_members.append({"requirements_file": normalized_member, "message": str(exc)})
+            return
 
         def report(reason: str, message: str, severity: IssueSeverity = IssueSeverity.WARNING) -> None:
             findings.append(
@@ -4578,7 +4589,7 @@ class TorchServeMarScanner(BaseScanner):
                 }
             )
 
-        for line_number, raw_line in enumerate(requirements_text.splitlines(), start=1):
+        for line_number, raw_line in enumerate(lines, start=1):
             line = self._strip_inline_requirement_comment(raw_line)
             if not line:
                 continue
@@ -4594,16 +4605,7 @@ class TorchServeMarScanner(BaseScanner):
                         "requirements.txt includes a local requirements file outside the archive",
                     )
                 elif include := self._resolve_local_requirements_reference(normalized_member, value):
-                    for included in members_by_normalized.get(include, []):
-                        nested_findings, nested_incomplete = self._collect_requirements_findings(
-                            archive,
-                            members_by_normalized,
-                            included,
-                            self._normalize_member_name(included.filename),
-                            visited=visited,
-                        )
-                        findings.extend(nested_findings)
-                        incomplete_members.extend(nested_incomplete)
+                    yield from members_by_normalized.get(include, ())
                 continue
 
             insecure_http = "http://" in line.lower()
@@ -4641,8 +4643,6 @@ class TorchServeMarScanner(BaseScanner):
                     "typosquatting_pattern",
                     f"Potential typosquatting package '{package_name}' (did you mean '{typo_target}'?)",
                 )
-
-        return findings, incomplete_members
 
     def _is_non_pypi_index(self, url: str) -> bool:
         stripped_url = url.strip().strip("'\"")

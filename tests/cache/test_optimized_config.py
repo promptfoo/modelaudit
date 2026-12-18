@@ -13,9 +13,9 @@ from modelaudit.cache.scan_results_cache import ScanResultsCache
 from modelaudit.utils.helpers.cache_decorator import cached_scan
 
 
-@pytest.mark.parametrize("legacy_version", ["2.1", "2.2", "2.3", "2.6", "2.7", "2.8"])
+@pytest.mark.parametrize("legacy_version", ["2.1", "2.2", "2.3", "2.6", "2.7", "2.8", "2.9"])
 def test_cache_schema_invalidates_legacy_scan_policies(tmp_path: Path, legacy_version: str) -> None:
-    """Invalidate old scan policies, including missed compressed and nested template findings."""
+    """Invalidate old scan policies, including missed findings from nested files and templates."""
     cache = ScanResultsCache(str(tmp_path / "cache"))
     path = tmp_path / "model.bst"
     path.write_bytes(b"binf" + bytes(4092))

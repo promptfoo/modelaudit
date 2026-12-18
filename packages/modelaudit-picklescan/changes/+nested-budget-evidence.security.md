@@ -1,0 +1,1 @@
+PickleScan keeps distinct global references at the same relative offset in decoded streams after the opcode limit. Additional findings at a shared location are numbered so downstream reports retain them.

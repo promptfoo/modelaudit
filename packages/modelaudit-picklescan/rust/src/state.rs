@@ -6029,12 +6029,30 @@ impl<'a> ScanState<'a> {
             && !self.non_allowlisted_global_imports_truncated
     }
 
-    pub(crate) fn to_py_report(&self, py: Python<'_>, duration_s: f64) -> PyResult<Py<PyDict>> {
+    pub(crate) fn into_py_report(
+        mut self,
+        py: Python<'_>,
+        duration_s: f64,
+    ) -> PyResult<Py<PyDict>> {
         let report = PyDict::new(py);
         report.set_item("source", &self.source)?;
         report.set_item("status", self.status.as_str())?;
         report.set_item("verdict", self.verdict.as_str())?;
 
+        // Downstream consumers deduplicate by message and location. Distinguish only
+        // actual collisions, without echoing attacker-controlled symbols into text.
+        let mut occurrences = HashMap::new();
+        for finding in &mut self.findings {
+            if finding.is_nested_budget_global() {
+                let count = occurrences
+                    .entry(finding.location.as_deref())
+                    .or_insert(0usize);
+                *count += 1;
+                if *count > 1 {
+                    finding.message.push_str(&format!(" (match {count})"));
+                }
+            }
+        }
         report.set_item("findings", &self.findings)?;
         report.set_item("notices", &self.notices)?;
         report.set_item("errors", &self.errors)?;
