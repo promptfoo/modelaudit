@@ -5987,8 +5987,8 @@ impl<'a> ScanState<'a> {
             && !self.non_allowlisted_global_imports_truncated
     }
 
-    pub(crate) fn into_py_report(
-        mut self,
+    pub(crate) fn build_py_report(
+        &mut self,
         py: Python<'_>,
         duration_s: f64,
     ) -> PyResult<Py<PyDict>> {

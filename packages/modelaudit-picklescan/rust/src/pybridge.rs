@@ -31,5 +31,5 @@ pub(crate) fn scan_bytes(
         None,
     );
     py.detach(|| scan.run());
-    scan.into_py_report(py, started_at.elapsed().as_secs_f64())
+    scan.build_py_report(py, started_at.elapsed().as_secs_f64())
 }
