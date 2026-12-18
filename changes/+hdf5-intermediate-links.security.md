@@ -1,1 +1,1 @@
-Keras HDF5 scans now detect external links inside weight paths and soft-link targets without opening the referenced files.
+Keras HDF5 scans now detect external links inside weight paths and soft-link targets without opening the referenced files. If a link name is not valid UTF-8, the scanner reports incomplete coverage and continues checking other links.

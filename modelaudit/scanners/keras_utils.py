@@ -756,6 +756,21 @@ class BaseKerasScanner(BaseScanner):
         """Mark the scan as incomplete without converting it into a security finding."""
         BaseScanner._mark_inconclusive_reason_first(result, reason, INCONCLUSIVE_SCAN_OUTCOME)
 
+    def _mark_invalid_hdf5_link_name(self, result: ScanResult, location: str) -> None:
+        reason = "keras_h5_invalid_link_name"
+        if reason in result.metadata.get("scan_outcome_reasons", []):
+            return
+        self._mark_inconclusive_scan_result(result, reason)
+        result.add_check(
+            name="HDF5 Link Name",
+            passed=False,
+            message="Skipped an HDF5 link with a non-UTF-8 name. Weight inspection is incomplete.",
+            severity=IssueSeverity.INFO,
+            location=location,
+            details={"analysis_incomplete": True, "scan_outcome_reason": reason},
+            rule_code="S902",
+        )
+
     @staticmethod
     def _finish_scan_result(result: ScanResult) -> None:
         """Fail closed on incomplete scans while preserving security precedence."""

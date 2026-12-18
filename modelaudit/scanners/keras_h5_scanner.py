@@ -302,7 +302,8 @@ class KerasH5Scanner(BaseKerasScanner):
                     # Check if this might be a TensorFlow SavedModel H5 file instead
                     # Look for common TensorFlow H5 structure patterns
                     is_tensorflow_h5 = any(
-                        key.startswith(
+                        isinstance(key, str)
+                        and key.startswith(
                             ("model_weights", "optimizer_weights", "variables"),
                         )
                         for key in f
@@ -772,14 +773,14 @@ class KerasH5Scanner(BaseKerasScanner):
             return True
 
         for index, layer_name in enumerate(layers):
-            if index >= cls._MAX_HDF5_LAYOUT_PROBE_ITEMS:
+            if index >= cls._MAX_HDF5_LAYOUT_PROBE_ITEMS or not isinstance(layer_name, str):
                 return True
 
             layer_link = layers.get(layer_name, getlink=True)
             if isinstance(layer_link, h5py.ExternalLink):
                 return True
             if isinstance(layer_link, h5py.SoftLink):
-                source_name = f"{layer_source_prefix}/{layer_name}" if layer_source_prefix else str(layer_name)
+                source_name = f"{layer_source_prefix}/{layer_name}" if layer_source_prefix else layer_name
                 target_path, target_link, incomplete = cls._lookup_hdf5_link(h5_file, source_name, follow_leaf=True)
                 if incomplete or isinstance(target_link, h5py.ExternalLink):
                     return True
@@ -808,7 +809,9 @@ class KerasH5Scanner(BaseKerasScanner):
         return isinstance(optimizer, h5py.Group) and cls._has_group_or_external_link(optimizer, "vars")
 
     @classmethod
-    def _hdf5_weight_scan_roots(cls, h5_file: Any, unsafe_attrs: set[str]) -> tuple[list[str], bool]:
+    def _hdf5_weight_scan_roots(
+        cls, h5_file: Any, unsafe_attrs: set[str], invalid_name: Callable[[], None]
+    ) -> tuple[list[str], bool]:
         """Return loader-consumed HDF5 roots without following external links."""
         roots: list[str] = []
         root_set: set[str] = set()
@@ -923,6 +926,7 @@ class KerasH5Scanner(BaseKerasScanner):
                 h5_file,
                 add_vars_root,
                 max_links=remaining_link_visits,
+                invalid_name=invalid_name,
             )
             inspected_name_count += visited_link_count
             if links_truncated:
@@ -932,7 +936,10 @@ class KerasH5Scanner(BaseKerasScanner):
             for layer_name in layers_group:
                 if not consume_name_budget():
                     break
-                layer_path = f"{layer_prefix}/{layer_name}" if layer_prefix else str(layer_name)
+                if not isinstance(layer_name, str):
+                    invalid_name()
+                    continue
+                layer_path = f"{layer_prefix}/{layer_name}" if layer_prefix else layer_name
                 layer_link = layers_group.get(layer_name, getlink=True)
                 if isinstance(layer_link, (h5py.ExternalLink, h5py.SoftLink)):
                     if not add_root(layer_path):
@@ -1132,7 +1139,11 @@ class KerasH5Scanner(BaseKerasScanner):
         )
         soft_link_resolution_incomplete = False
         unsafe_attrs: set[str] = set()
-        weight_roots, weight_roots_truncated = self._hdf5_weight_scan_roots(h5_file, unsafe_attrs)
+
+        def invalid_name() -> None:
+            self._mark_invalid_hdf5_link_name(result, source_path)
+
+        weight_roots, weight_roots_truncated = self._hdf5_weight_scan_roots(h5_file, unsafe_attrs, invalid_name)
         for attr_name in sorted(unsafe_attrs):
             self._mark_unsafe_hdf5_attribute(result, attr_name)
         visited_link_count = 0
@@ -1181,7 +1192,9 @@ class KerasH5Scanner(BaseKerasScanner):
                 def child(name: str, link: Any, *, display: str = prefix, source: str = source_prefix) -> None:
                     visit(f"{display}/{name}", f"{source}/{name}", link)
 
-                visited, link_visits_truncated = self._visit_hdf5_links(group, child, max_links=remaining)
+                visited, link_visits_truncated = self._visit_hdf5_links(
+                    group, child, max_links=remaining, invalid_name=invalid_name
+                )
                 visited_link_count += visited
                 if link_visits_truncated:
                     break
@@ -1304,31 +1317,43 @@ class KerasH5Scanner(BaseKerasScanner):
         visit: Callable[[str, Any], None],
         *,
         max_links: int,
+        invalid_name: Callable[[], None],
     ) -> tuple[int, bool]:
         """Visit links without resolving external targets on every supported h5py version."""
         visited_link_count = 0
 
-        def bounded_visit(name: str, link: Any) -> bool | None:
+        def inspect_link(group: Any, name: str | bytes, prefix: str = "") -> Any:
             nonlocal visited_link_count
             visited_link_count += 1
-            if visited_link_count > max_links:
-                return True
-            visit(name, link)
-            return None
+            # h5py exposes undecodable names as bytes. Their str() spelling
+            # can be a different link entirely, including an external one.
+            if not isinstance(name, str):
+                invalid_name()
+                return None
+            link = group.get(name, getlink=True)
+            visit(f"{prefix}/{name}" if prefix else name, link)
+            return link
 
-        if hasattr(h5_file, "visititems_links"):
-            h5_file.visititems_links(bounded_visit)
-            return min(visited_link_count, max_links), visited_link_count > max_links
+        if hasattr(h5_file, "visit_links"):
+            # visititems_links calls get() before the callback, which can
+            # raise on a byte name and prevent inspection of later siblings.
+            def bounded_visit(name: str | bytes) -> bool | None:
+                if visited_link_count >= max_links:
+                    return True
+                inspect_link(h5_file, name)
+                return None
+
+            stopped = h5_file.visit_links(bounded_visit)
+            return visited_link_count, stopped is True
 
         visited_group_ids = {h5_file.id}
         groups_to_visit = [(h5_file, "")]
         while groups_to_visit:
             group, prefix = groups_to_visit.pop()
             for child_name in group:
-                path = f"{prefix}/{child_name}" if prefix else str(child_name)
-                link = group.get(child_name, getlink=True)
-                if bounded_visit(path, link):
+                if visited_link_count >= max_links:
                     return max_links, True
+                link = inspect_link(group, child_name, prefix)
                 if not isinstance(link, h5py.HardLink):
                     continue
 
@@ -1337,6 +1362,7 @@ class KerasH5Scanner(BaseKerasScanner):
                     continue
 
                 visited_group_ids.add(obj.id)
+                path = f"{prefix}/{child_name}" if prefix else child_name
                 groups_to_visit.append((obj, path))
 
         return visited_link_count, False
@@ -2113,6 +2139,7 @@ class KerasH5Scanner(BaseKerasScanner):
                             weights_group,
                             count_params,
                             max_links=self._MAX_HDF5_LINK_VISITS,
+                            invalid_name=lambda: metadata.setdefault("extraction_error", "Non-UTF-8 HDF5 link name"),
                         )
 
                         metadata.update(

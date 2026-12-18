@@ -2913,7 +2913,7 @@ def test_keras_h5_scanner_legacy_h5py_traversal_flags_dangling_external_link(
         layers = f.create_group("layers")
         layers["dense"] = h5py.ExternalLink("missing_external_source.h5", "/payload")
 
-    monkeypatch.delattr(h5py.Group, "visititems_links")
+    monkeypatch.delattr(h5py.Group, "visit_links", raising=False)
 
     result = KerasH5Scanner().scan(str(weights_path))
 
@@ -3074,6 +3074,87 @@ def test_keras_h5_scanner_external_reference_collection_does_not_resolve_soft_li
 
 
 @pytest.mark.parametrize("legacy_h5py", [False, True])
+def test_non_utf8_link_cannot_redirect_a_hard_link_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_h5py: bool
+) -> None:
+    path = tmp_path / "byte-link.h5"
+    neighbor = tmp_path / "neighbor.h5"
+    raw_name = b"a\xff"
+    collision = str(raw_name)
+    with h5py.File(neighbor, "w") as f:
+        f["target"] = [1.0]
+    with h5py.File(path, "w") as f:
+        f.attrs["model_config"] = json.dumps(_single_unit_dense_config())
+        weights = f.create_group("model_weights")
+        weights.attrs["weight_names"] = [b"dense"]
+        dense = weights.create_group("dense")
+        dense[raw_name] = [2.0]
+        dense[collision] = h5py.ExternalLink(neighbor.name, "/target")
+        dense["later"] = h5py.ExternalLink("later.h5", "/other")
+
+    if legacy_h5py:
+        monkeypatch.delattr(h5py.Group, "visit_links", raising=False)
+    original_get = h5py.Group.get
+    unsafe: list[str | bytes] = []
+
+    def record_get(
+        group: Any, name: str | bytes, default: Any = None, getclass: bool = False, getlink: bool = False
+    ) -> Any:
+        if isinstance(name, bytes):
+            # Some h5py versions raise on get(bytes) before invoking the visitor.
+            unsafe.append(name)
+            return h5py.HardLink() if getlink else None
+        if not getlink and name.split("/")[-1] == collision:
+            unsafe.append(name)
+            return None
+        return original_get(group, name, default=default, getclass=getclass, getlink=getlink)
+
+    monkeypatch.setattr(h5py.Group, "get", record_get)
+    result = KerasH5Scanner().scan(str(path))
+    metadata = KerasH5Scanner().extract_metadata(str(path))
+    assert unsafe == []
+    assert "keras_h5_invalid_link_name" in result.metadata["scan_outcome_reasons"]
+    assert len(_failed_checks(result, "HDF5 Link Name")) == 1
+    assert [ref["filename"] for issue in result.issues for ref in issue.details.get("external_references", [])] == [
+        neighbor.name,
+        "later.h5",
+    ]
+    assert metadata["total_parameters"] == 0
+    assert "non-utf-8" in metadata["extraction_error"].lower()
+
+
+@pytest.mark.parametrize("legacy_h5py", [False, True])
+def test_non_utf8_layer_name_is_inconclusive_and_keeps_later_vars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_h5py: bool
+) -> None:
+    path = tmp_path / "byte-layer.weights.h5"
+    with h5py.File(path, "w") as f:
+        f.create_group(b"a\xff")
+        layers = f.create_group("layers")
+        layers.create_group(b"a\xff")
+        layers.create_group("later/vars")
+    if legacy_h5py:
+        monkeypatch.delattr(h5py.Group, "visit_links", raising=False)
+    result = KerasH5Scanner().scan(str(path))
+    assert not result.success
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert "keras_h5_invalid_link_name" in result.metadata["scan_outcome_reasons"]
+    assert len(_failed_checks(result, "HDF5 Link Name")) == 1
+    aggregate = core_module.scan_model_directory_or_file(str(path), cache_enabled=False)
+    assert core_module.determine_exit_code(aggregate) == 2
+
+    with h5py.File(path, "a") as f:
+        f["layers/later/vars/0"] = h5py.ExternalLink("sibling.h5", "/payload")
+    result = KerasH5Scanner().scan(str(path))
+    assert "keras_h5_invalid_link_name" in result.metadata["scan_outcome_reasons"]
+    assert [ref["filename"] for issue in result.issues for ref in issue.details.get("external_references", [])] == [
+        "sibling.h5"
+    ]
+    aggregate = core_module.scan_model_directory_or_file(str(path), cache_enabled=False)
+    assert core_module.determine_exit_code(aggregate) == 1
+
+
+@pytest.mark.parametrize("legacy_h5py", [False, True])
 def test_keras_h5_scanner_external_reference_traversal_limit_fails_closed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3088,7 +3169,7 @@ def test_keras_h5_scanner_external_reference_traversal_limit_fails_closed(
 
     monkeypatch.setattr(KerasH5Scanner, "_MAX_HDF5_LINK_VISITS", 2)
     if legacy_h5py:
-        monkeypatch.delattr(h5py.Group, "visititems_links")
+        monkeypatch.delattr(h5py.Group, "visit_links", raising=False)
 
     result = KerasH5Scanner().scan(str(weights_path))
 
