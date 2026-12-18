@@ -148,6 +148,40 @@ class TestDirectoryFileFiltering:
             "failed_checks": [],
         }
 
+    def test_weight_index_requires_its_own_weights(self, tmp_path: Path) -> None:
+        index = tmp_path / "model.safetensors.index.json"
+        index.write_text(json.dumps({"weight_map": {"t": "notes.log"}}))
+        _write_minimal_safetensors(tmp_path / "weights.safetensors")
+        notes = tmp_path / "notes.log"
+        notes.write_text("debug")
+
+        result = scan_model_directory_or_file(str(tmp_path))
+        assert result.file_metadata[str(notes)]["analysis"]["status"] == "none"
+        assert not result.success
+        assert determine_exit_code(result) == 2
+
+        notes.unlink()
+        missing = scan_model_directory_or_file(str(tmp_path))
+        assert not missing.success
+        assert determine_exit_code(missing) == 2
+
+        _write_minimal_safetensors(notes)
+        covered = scan_model_directory_or_file(str(tmp_path))
+        assert covered.success
+        assert determine_exit_code(covered) == 0
+
+    def test_unchecked_weights_preserve_security_findings(self, tmp_path: Path) -> None:
+        index = tmp_path / "model.safetensors.index.json"
+        index.write_text(json.dumps({"weight_map": {"t": "subdir/weights.safetensors"}}))
+        _write_minimal_safetensors(tmp_path / "weights.safetensors")
+        create_malicious_pickle(tmp_path / "payload.pkl")
+
+        result = scan_model_directory_or_file(str(tmp_path))
+
+        assert not result.success
+        assert determine_exit_code(result) == 1
+        assert any("subdir/weights.safetensors" in issue.message for issue in result.issues)
+
     def test_skip_file_types_enabled(self):
         """Test that non-model files are skipped when skip_file_types=True."""
         # Create various file types

@@ -1,1 +1,1 @@
-Report files skipped by the file type filter in `file_metadata` with `analysis.status="none"` and `reason="file_type_filter"`. Include per-file analysis in streaming results.
+Show skipped and unrecognized files in the default scan summary and include per-file coverage in streaming results. Report an incomplete scan when a model index names weights that could not be analyzed.

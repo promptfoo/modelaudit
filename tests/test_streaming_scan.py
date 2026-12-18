@@ -66,6 +66,21 @@ def _scan_paths(*paths: Path, delete_after_scan: bool = False, **options: Any) -
     return scan_model_streaming(files, delete_after_scan=delete_after_scan, timeout=30, **options)
 
 
+def test_stream_checks_weight_index_after_all_files_arrive(tmp_path: Path) -> None:
+    index = tmp_path / "pytorch_model.bin.index.json"
+    index.write_text(json.dumps({"weight_map": {"layer": "weights.log"}}))
+    weights = tmp_path / "weights.log"
+    weights.write_text("unknown")
+    skipped = _scan_paths(index, weights, skip_file_types=True)
+    assert not skipped.success
+    assert determine_exit_code(skipped) == 2
+
+    weights.write_bytes(pickle.dumps({"layer": [1, 2]}))
+    covered = _scan_paths(index, weights, skip_file_types=True, delete_after_scan=True)
+    assert covered.success
+    assert determine_exit_code(covered) == 0
+
+
 def _tracked_file_generator(path: Path, closed: list[bool]) -> Iterator[tuple[Path, bool]]:
     try:
         yield (path, True)

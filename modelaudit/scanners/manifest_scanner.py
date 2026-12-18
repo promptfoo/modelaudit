@@ -63,6 +63,7 @@ if HAS_YAML:
 
 # Common manifest and config file formats
 _YAML_EXTENSIONS = (".yaml", ".yml")
+_WEIGHT_INDEX_FILENAMES = ("pytorch_model.bin.index.json", "model.safetensors.index.json", "tf_model.h5.index.json")
 MANIFEST_EXTENSIONS = [
     ".json",
     *_YAML_EXTENSIONS,
@@ -255,9 +256,7 @@ class ManifestScanner(BaseScanner):
             # Model metadata and manifest files specific to ML
             "model_index.json",
             "model_card.json",
-            "pytorch_model.bin.index.json",
-            "model.safetensors.index.json",
-            "tf_model.h5.index.json",
+            *_WEIGHT_INDEX_FILENAMES,
             # ML-specific execution and deployment configs
             "inference_config.json",
             "deployment_config.json",
@@ -378,6 +377,11 @@ class ManifestScanner(BaseScanner):
                 if isinstance(content, dict):
                     result.metadata["root_type"] = "dict"
                     result.metadata["keys"] = list(content.keys())
+                    weights = content.get("weight_map")
+                    if os.path.basename(path).lower().endswith(_WEIGHT_INDEX_FILENAMES) and isinstance(weights, dict):
+                        result.metadata["weight_files"] = sorted(
+                            {name for name in weights.values() if isinstance(name, str)}
+                        )
 
                     # Extract model metadata for HuggingFace config files
                     if os.path.basename(path) == "config.json":

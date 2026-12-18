@@ -112,6 +112,13 @@ can still read a filtered file as a companion to another model. A file that
 reached format detection but was unrecognized can instead have `scanner="unknown"`.
 Use `skip_file_types=False` to disable the ordinary directory type filter.
 
+The default text summary lists up to five files with status `none`. An unrelated
+log can be skipped without failing the scan. If a SafeTensors, PyTorch or
+TensorFlow weight index names a file in `weight_map` and ModelAudit cannot
+analyze it, the scan returns `success=false` and reports
+`required_weights_not_analyzed`. Include the index and its weights in the same
+scan. ModelAudit checks the reported files without opening paths from the index.
+
 Keep an independent inventory. Treat absent entries or absent statuses as
 unverified. Deduplication, interruption, archive members and companion files
 can prevent a one-to-one mapping. A completed shard can still have

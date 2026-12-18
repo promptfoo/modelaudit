@@ -5305,6 +5305,10 @@ class _ScanRun:
             except Exception as e:
                 logger.warning(f"Error checking license warnings: {e!s}")
 
+        # Record filtered files after license checks, without changing scan accounting.
+        for path in self.filtered_paths:
+            core_results.record_file_type_skip(results, path)
+        core_results.check_weight_file_coverage(results)
         results.has_errors = bool(self.metadata.get("has_operational_errors", False))
         results.success = not _results_should_be_unsuccessful(results)
 
@@ -5322,9 +5326,6 @@ class _ScanRun:
         results.finalize_statistics()
         if not stream:
             results.deduplicate_issues()
-        # Filtered paths are report evidence only. They must not affect license checks or scan accounting.
-        for path in self.filtered_paths:
-            core_results.record_file_type_skip(results, path)
         _attach_phase_timings(results, phase_timings)
         return results
 
@@ -7672,6 +7673,7 @@ def scan_model_streaming(
                     preserved_openvino_companion_snapshots.pop(openvino_scan_companion_key, None)
 
         _reconcile_cross_directory_shard_coverage(results, validated_shard_targets)
+        core_results.check_weight_file_coverage(results)
 
         # Compute aggregate hash from all file hashes
         if file_hashes and aggregate_hash_complete:
