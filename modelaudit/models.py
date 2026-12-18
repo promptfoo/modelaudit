@@ -5,7 +5,7 @@ JSON structure that ModelAudit currently outputs for backward compatibility.
 """
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator
@@ -160,6 +160,39 @@ def _file_metadata_has_incomplete_coverage(file_metadata: Any) -> bool:
     if not isinstance(file_metadata, dict):
         return False
     return any(_metadata_has_incomplete_coverage(metadata) for metadata in file_metadata.values())
+
+
+def _snapshot_evidence(fields: dict[str, Any]) -> dict[str, Any]:
+    """Detach report containers without recursion or invoking opaque values' copy hooks."""
+    snapshot = dict(fields)
+    copies: dict[int, Any] = {id(fields): snapshot}
+    pending: list[Any] = [snapshot]
+    while pending:
+        target = pending.pop()
+        for key, value in target.items() if isinstance(target, dict) else enumerate(target):
+            if not isinstance(value, (dict, list, tuple, set, frozenset)):
+                continue
+            if id(value) not in copies:
+                copies[id(value)] = dict(value) if isinstance(value, dict) else list(value)
+                pending.append(copies[id(value)])
+            target[key] = copies[id(value)]
+    return snapshot
+
+
+def _snapshot_findings(records: Iterator[Any]) -> list[Any]:
+    """Keep one-shot findings available for status checks and the final merge."""
+    snapshot = []
+    for record in records:
+        # A provider can reuse its record for the next yield.
+        if isinstance(record, (Issue, Check)):
+            fields = {"details": record.details}
+            if hasattr(record, "finding_identity"):
+                fields["finding_identity"] = record.finding_identity
+            record = record.model_copy(update=_snapshot_evidence(fields))
+        elif isinstance(record, dict):
+            record = _snapshot_evidence(record)
+        snapshot.append(record)
+    return snapshot
 
 
 def _records_have_incomplete_coverage(
@@ -617,8 +650,10 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
         if self.scanner_selection is None and isinstance(incoming_scanner_selection, dict):
             self.scanner_selection = incoming_scanner_selection
 
-        incoming_issues = results_dict.get("issues", [])
-        incoming_checks = results_dict.get("checks", [])
+        issue_source = results_dict.get("issues", [])
+        check_source = results_dict.get("checks", [])
+        incoming_issues = _snapshot_findings(issue_source) if isinstance(issue_source, Iterator) else issue_source
+        incoming_checks = _snapshot_findings(check_source) if isinstance(check_source, Iterator) else check_source
         # Incoming issue records contain security findings at WARNING/CRITICAL severity.
         incoming_has_security_findings = (
             any(_record_has_security_severity(record) for record in incoming_issues)
@@ -648,9 +683,11 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
 
         # A legacy getter or serializer can finish populating the next batch or
         # replace an aggregate list. Resolve each batch before selecting its destination.
-        issues = convert_issues_to_models(results_dict.get("issues", []))
+        current_issues = results_dict.get("issues", [])
+        issues = convert_issues_to_models(incoming_issues if current_issues is issue_source else current_issues)
         self.issues.extend(issues)
-        checks = convert_checks_to_models(results_dict.get("checks", []))
+        current_checks = results_dict.get("checks", [])
+        checks = convert_checks_to_models(incoming_checks if current_checks is check_source else current_checks)
         self.checks.extend(checks)
         assets = convert_assets_to_models(results_dict.get("assets", []))
         self.assets.extend(assets)
@@ -681,6 +718,10 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
         """
         if not isinstance(scan_result, ScanResult):
             raise TypeError(f"Expected ScanResult, got {type(scan_result)}")
+        if isinstance(issues := scan_result.issues, Iterator):
+            scan_result.issues = _snapshot_findings(issues)
+        if isinstance(checks := scan_result.checks, Iterator):
+            scan_result.checks = _snapshot_findings(checks)
         normalize_unclassified_scan_failure(scan_result)
 
         # Update scalar fields directly from ScanResult properties

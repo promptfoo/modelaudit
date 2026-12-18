@@ -16034,6 +16034,94 @@ def test_merge_scan_result_resolves_findings_before_aggregation(legacy: bool, fi
 
 
 @pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize("success", [True, False])
+@pytest.mark.parametrize("field", ["issues", "checks"])
+@pytest.mark.parametrize("incomplete", [True, False])
+def test_merge_scan_result_preserves_one_shot_findings(
+    legacy: bool, success: bool, field: str, incomplete: bool
+) -> None:
+    from modelaudit.models import create_initial_audit_result
+    from modelaudit.scanner_results import Check, Issue
+
+    finding = (
+        Issue(message="call", severity=IssueSeverity.CRITICAL)
+        if field == "issues"
+        else Check(name="call", status=CheckStatus.FAILED, message="call", severity=IssueSeverity.CRITICAL)
+    )
+    finding.details["analysis_incomplete"] = incomplete
+
+    def findings() -> Iterator[Any]:
+        # Providers may reset a yielded record before reporting end-of-stream.
+        if legacy:
+            record = finding.model_dump()
+            yield record
+            record["severity"] = "debug"
+            record["details"].clear()
+        else:
+            yield finding
+            finding.severity = IssueSeverity.DEBUG
+            finding.details.clear()
+
+    aggregate = create_initial_audit_result()
+    if legacy:
+        report = {"files_scanned": 1, "success": success, field: findings()}
+        core_module.merge_scan_result(aggregate, report)
+    else:
+        result = ScanResult(scanner_name="provider")
+        result.success = success
+        setattr(result, field, findings())
+        core_module.merge_scan_result(aggregate, result)
+
+    assert determine_exit_code(aggregate) == 1
+    assert aggregate.success is (not incomplete and (success or field == "issues"))
+    (retained,) = getattr(aggregate, field)
+    assert retained.severity is IssueSeverity.CRITICAL
+    assert retained.details["analysis_incomplete"] is incomplete
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_merge_scan_result_snapshots_nested_provider_evidence(legacy: bool) -> None:
+    from modelaudit.finding_identity import finding_identity
+    from modelaudit.models import create_initial_audit_result
+    from modelaudit.scanner_results import Issue
+
+    class Opaque:
+        def __deepcopy__(self, memo: Any) -> None:
+            raise AssertionError("opaque evidence must not be deep-copied")
+
+    evidence: Any = Opaque()
+    for _ in range(1500):
+        evidence = [evidence]
+    nested = [{"analysis_incomplete": True}]
+    fields = {"location": "source.pkl"}
+    data: dict[str, Any] = {
+        "message": "partial",
+        "severity": "info",
+        "details": {"findings": nested, "opaque": evidence},
+        "finding_identity": {"producer": "stream", "fields": fields},
+    }
+
+    def findings() -> Iterator[Any]:
+        yield data if legacy else Issue(**data)
+        nested.clear()
+        fields.clear()
+
+    aggregate = create_initial_audit_result()
+    if legacy:
+        core_module.merge_scan_result(aggregate, {"files_scanned": 1, "issues": findings()})
+    else:
+        result = ScanResult(scanner_name="provider")
+        result.issues = cast(Any, findings())
+        core_module.merge_scan_result(aggregate, result)
+
+    assert not aggregate.success
+    assert determine_exit_code(aggregate) == 2
+    (issue,) = aggregate.issues
+    assert issue.details["findings"] == [{"analysis_incomplete": True}]
+    assert finding_identity(issue).location == "source.pkl"
+
+
+@pytest.mark.parametrize("legacy", [True, False])
 @pytest.mark.parametrize("one_shot", [True, False])
 def test_merge_scan_result_accepts_iterable_pages(legacy: bool, one_shot: bool) -> None:
     from modelaudit.models import create_initial_audit_result

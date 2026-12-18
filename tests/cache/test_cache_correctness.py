@@ -4462,6 +4462,24 @@ def test_scan_cache_validates_private_fingerprints_without_public_metadata(tmp_p
     assert cache.get_cached_result(str(file_path), version_context=version_context) is None
 
 
+@pytest.mark.parametrize("with_path", [True, False])
+def test_cache_by_key_rejects_previous_schema(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_path: bool) -> None:
+    path = str(_make_cacheable_file(tmp_path))
+    cache = ScanResultsCache(str(tmp_path / "cache"))
+    context = {"plugin": "custom"}
+    expected = {"checks": [], "issues": [], "metadata": {}, "scanner": "test", "success": True}
+    source = path if with_path else None
+    with monkeypatch.context() as old:
+        old.setattr(scan_results_cache_module, "CACHE_SCHEMA_VERSION", "legacy")
+        assert cache.store_result(path, expected, version_context=context, **_identity_kwargs(cache, path))
+        key = cache.generate_cache_key(path, version_context=context)
+        assert key is not None
+        assert cache.get_cached_result_by_key(key, file_path=source, version_context=context) == expected
+
+    assert cache.get_cached_result(path, version_context=context) is None
+    assert cache.get_cached_result_by_key(key, file_path=source, version_context=context) is None
+
+
 def test_scan_cache_by_key_invalidates_private_call_graph_source_fingerprint_change(tmp_path: Path) -> None:
     source_path = tmp_path / "helper.py"
     source_path.write_text("def entrypoint():\n    return 1\n")

@@ -651,9 +651,13 @@ class ScanResultsCache:
             return None
         with open(path, encoding="utf-8") as f:
             entry = json.load(f)
-        # Only a supplied key skips the sample check in _generate_cache_key.
-        # Ordinary lookups let identity validation reject and remove malformed entries.
-        if precomputed_key and _is_sampled_hash(entry.get("file_info", {}).get("hash")):
+        # A retained key bypasses schema invalidation and sample rejection in _generate_cache_key.
+        version = entry.get("version_info") if isinstance(entry, dict) else None
+        if (
+            not isinstance(version, dict)
+            or version.get("cache_schema_version") != CACHE_SCHEMA_VERSION
+            or (precomputed_key and _is_sampled_hash(entry.get("file_info", {}).get("hash")))
+        ):
             valid = False
         elif source is None:
             valid = self._call_graph_source_fingerprints_are_valid(entry)
