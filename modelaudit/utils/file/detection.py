@@ -27,6 +27,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, ClassVar, Literal, cast
 
 from ...scanner_registry_metadata import (
+    TEKKEN_V7_FILENAMES,
     TEXT_CONTENT_ROUTED_FILENAMES,
     get_extension_format_map,
     get_registered_scanner_extensions,
@@ -1892,11 +1893,27 @@ def _hf_tokenizer_json_digest_matches_identity(key: _HFTokenizerEOFProofKey, exp
 
 
 _TEKKEN_JSON_FILENAME = re.compile(r"(?:v[0-9]+\.)?tekken\.json")
+_TEKKEN_AUDIO_TIMINGS = {"frame_rate", "streaming_look_ahead_ms", "streaming_look_back_ms"}
+_TEKKEN_CAPTURED_STRINGS = {
+    ("config", "pattern"),
+    ("config", "version"),
+    ("vocab", "[]", "token_bytes"),
+    ("audio", "transcription_format"),
+}
 _TEKKEN_FIELDS = {
     (): {"config", "vocab", "special_tokens"},
     ("config",): {"pattern", "num_vocab_tokens", "default_vocab_size", "default_num_special_tokens", "version"},
     ("vocab", "[]"): {"rank", "token_bytes", "token_str"},
     ("special_tokens", "[]"): {"rank", "token_str", "is_control"},
+    ("audio",): {
+        "sampling_rate",
+        "audio_encoding_config",
+        "transcription_delay_ms",
+        "streaming_n_left_pad_tokens",
+        "transcription_format",
+        *_TEKKEN_AUDIO_TIMINGS,
+    },
+    ("audio", "audio_encoding_config"): {"num_mel_bins", "hop_length", "window_size"},
 }
 
 
@@ -2013,11 +2030,17 @@ def _hf_tokenizer_json_eof_proves_ownership_for_identity(key: _HFTokenizerEOFPro
         ):
             raise _JSONProbeInvalid
         if tekken and context.kind == "object":
-            legacy_root = context.path == () and tekken_version == "v7" and context.seen_keys == {"config", "vocab"}
-            if not legacy_root and context.seen_keys != _TEKKEN_FIELDS.get(context.path):
-                reject_tekken(
-                    "missing_required_keys", sorted(_TEKKEN_FIELDS[context.path] - (context.seen_keys or set()))
-                )
+            required = _TEKKEN_FIELDS[context.path]
+            if context.path == ():
+                # Check the version at EOF so the order of audio and config does not matter.
+                if "audio" in root_keys:
+                    if tekken_version != "v7" or file_path.name.lower() not in TEKKEN_V7_FILENAMES:
+                        reject_tekken("unexpected_key", ["audio"])
+                    required = required | {"audio"}
+                elif tekken_version == "v7" and "special_tokens" not in root_keys:
+                    required = {"config", "vocab"}
+            if context.seen_keys != required:
+                reject_tekken("missing_required_keys", sorted(required - (context.seen_keys or set())))
             if context.path == ("vocab", "[]"):
                 tekken_vocab_seen = True
         if context.path == ("model",) and model_type is not None and model_vocab_kind is not None:
@@ -2040,7 +2063,7 @@ def _hf_tokenizer_json_eof_proves_ownership_for_identity(key: _HFTokenizerEOFPro
     def string_needs_capture(path: tuple[str, ...], is_key: bool) -> bool:
         return (
             (is_key and not _hf_tokenizer_stream_path_skips_templates(path))
-            or (tekken and path in {("config", "pattern"), ("config", "version"), ("vocab", "[]", "token_bytes")})
+            or (tekken and path in _TEKKEN_CAPTURED_STRINGS)
             or path == ("model", "type")
             or (len(path) == 1 and path[0] in _JAX_JSON_CHECKPOINT_IDENTITY_KEYS)
         )
@@ -2048,7 +2071,7 @@ def _hf_tokenizer_json_eof_proves_ownership_for_identity(key: _HFTokenizerEOFPro
     def string_scans_templates(path: tuple[str, ...]) -> bool:
         if tekken:
             # Token spellings can contain arbitrary text. Every object key is
-            # checked against the schema; only configuration strings need probing.
+            # checked against the schema. The audio format is an exact literal.
             return not string_is_key and path[:1] == ("config",)
         return bool(path) and not _hf_tokenizer_stream_path_skips_templates(path)
 
@@ -2073,7 +2096,7 @@ def _hf_tokenizer_json_eof_proves_ownership_for_identity(key: _HFTokenizerEOFPro
             context.pending_key = ""
             context.mode = "colon"
             return
-        if tekken and key not in _TEKKEN_FIELDS[context.path]:
+        if tekken and key not in _TEKKEN_FIELDS[context.path] and not (context.path == () and key == "audio"):
             # JSON can decode lone surrogate escapes that cannot be emitted as UTF-8 in a report.
             reject_tekken("unexpected_key", [key.encode("utf-8", errors="backslashreplace").decode("utf-8")])
         if context.seen_keys is not None:
@@ -2097,6 +2120,8 @@ def _hf_tokenizer_json_eof_proves_ownership_for_identity(key: _HFTokenizerEOFPro
                 len(value) % 4 == 0 and re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", value)
             ):
                 reject_tekken("invalid_token_bytes", ["token_bytes"])
+            if string_path == ("audio", "transcription_format") and value != "streaming":
+                reject_tekken("invalid_transcription_format", ["transcription_format"])
             if string_path == ("config", "version"):
                 if not re.fullmatch(r"v[0-9]+", value):
                     reject_tekken("invalid_version", ["version"])
@@ -2118,13 +2143,13 @@ def _hf_tokenizer_json_eof_proves_ownership_for_identity(key: _HFTokenizerEOFPro
     def expected_value_marker(path: tuple[str, ...], byte: int) -> None:
         if tekken:
             field = path[-1]
-            if field in {"config", "[]"}:
+            if field in {"config", "audio", "audio_encoding_config", "[]"}:
                 markers = b"{"
             elif field in {"vocab", "special_tokens"}:
                 markers = b"["
             elif field == "token_str" and path[0] == "vocab":
                 markers = b'"n'
-            elif field in {"pattern", "version", "token_bytes", "token_str"}:
+            elif field in {"pattern", "version", "token_bytes", "token_str", "transcription_format"}:
                 markers = b'"'
             elif field == "is_control":
                 markers = b"tf"
@@ -2177,7 +2202,18 @@ def _hf_tokenizer_json_eof_proves_ownership_for_identity(key: _HFTokenizerEOFPro
             raise _JSONProbeInvalid
         if token not in {b"true", b"false", b"null"} and _JSON_NUMBER_PREFIX_RE.fullmatch(token) is None:
             raise _JSONProbeInvalid
-        if tekken and token[:1].isdigit() and not token.isdigit():
+        # All Tekken numeric fields are unsigned integers except v7 audio timings.
+        if (
+            tekken
+            and token[:1].isdigit()
+            and not token.isdigit()
+            and not (
+                primitive_path[:-1] == ("audio",)
+                and primitive_path[-1] in _TEKKEN_AUDIO_TIMINGS
+                and b"e" not in token.lower()
+                and math.isfinite(float(token))
+            )
+        ):
             raise _JSONProbeInvalid
         if (
             model_vocab_kind == "object"
