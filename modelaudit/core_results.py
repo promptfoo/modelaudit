@@ -426,8 +426,17 @@ def record_file_type_skip(results: ModelAuditResultModel, path: str) -> None:
         results.file_metadata[path] = metadata.model_copy(update={"analysis": analysis})
 
 
+def _weight_inventory_key(path: str) -> str:
+    # Match local spellings without resolving symlinks or collapsing parent components.
+    return path if "://" in path else str(Path(path).absolute())
+
+
 def check_weight_file_coverage(results: ModelAuditResultModel) -> None:
     """Match an index to the completed scan inventory without opening any paths from the model."""
+    inventory: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for inventory_path, metadata in results.file_metadata.items():
+        inventory[_weight_inventory_key(inventory_path)].append(metadata.get("analysis", {}))
+
     for index, metadata in results.file_metadata.items():
         weights = metadata.get("weight_files")
         if not weights or metadata.get("analysis", {}).get("scanner") != "manifest":
@@ -436,13 +445,13 @@ def check_weight_file_coverage(results: ModelAuditResultModel) -> None:
         unchecked = []
         for name in weights:
             path = Path(name)
-            entry = None if path.anchor or ".." in path.parts else results.file_metadata.get(str(parent / path))
-            analysis = entry.get("analysis", {}) if entry else {}
-            if analysis.get("status") not in {"full", "unverified"} or analysis.get("scanner") in {
-                None,
-                "unknown",
-                "manifest",
-            }:
+            target = f"{index.rpartition('/')[0]}/{path.as_posix()}" if "://" in index else str(parent / path)
+            analyses = [] if path.anchor or ".." in path.parts else inventory.get(_weight_inventory_key(target), [])
+            if not analyses or any(
+                analysis.get("status") not in {"full", "unverified"}
+                or analysis.get("scanner") in {None, "unknown", "manifest"}
+                for analysis in analyses
+            ):
                 unchecked.append(name)
         if unchecked:
             results.success = False

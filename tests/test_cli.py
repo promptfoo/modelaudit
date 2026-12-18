@@ -919,6 +919,49 @@ def test_index_requires_analysis_of_referenced_files(tmp_path: Path) -> None:
     assert _scan_report("json", 0, index, weights)["success"]
 
 
+@pytest.mark.parametrize(
+    ("index_pattern", "weight_pattern"),
+    [("./*.json", "./*.safetensors"), ("*.json", "./*.safetensors"), ("./*.json", "weights.safetensors")],
+)
+def test_index_coverage_matches_glob_path_spellings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, index_pattern: str, weight_pattern: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"weights": "weights.safetensors"}})
+    )
+    (tmp_path / "weights.safetensors").write_bytes(_minimal_safetensors_bytes())
+
+    result = CliRunner().invoke(
+        cli, ["scan", "--format", "json", "--no-cache", index_pattern, weight_pattern], catch_exceptions=False
+    )
+    report = json.loads(result.stdout)
+
+    assert result.exit_code == 0
+    assert report["success"] is True
+    assert report["incomplete_coverage"] is False
+    assert report["files_scanned"] == 2
+    assert not any(issue["type"] == "required_weights_not_analyzed" for issue in report["issues"])
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_index_coverage_keeps_unanalyzed_glob_target_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, present: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"weights": "notes.log"}}))
+    if present:
+        (tmp_path / "notes.log").write_text("ordinary notes")
+
+    result = CliRunner().invoke(cli, ["scan", "--format", "json", "--no-cache", "./*"], catch_exceptions=False)
+    report = json.loads(result.stdout)
+
+    assert result.exit_code == 2
+    assert report["success"] is False
+    assert report["incomplete_coverage"] is True
+    assert any(issue["type"] == "required_weights_not_analyzed" for issue in report["issues"])
+
+
 def test_scan_strict_scans_non_model_python_files(tmp_path: Path) -> None:
     script = tmp_path / "helper.py"
     script.write_text("print('hello')\n")

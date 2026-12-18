@@ -81,6 +81,38 @@ def test_stream_checks_weight_index_after_all_files_arrive(tmp_path: Path) -> No
     assert determine_exit_code(covered) == 0
 
 
+@pytest.mark.parametrize("weight_source", ["same_repository", "other_revision", "local"])
+def test_stream_weight_index_preserves_source_namespace(tmp_path: Path, weight_source: str) -> None:
+    index = tmp_path / "model.safetensors.index.json"
+    index.write_text(json.dumps({"weight_map": {"layer": "weights.safetensors"}}))
+    weights = tmp_path / "weights.safetensors"
+    weights.write_bytes(struct.pack("<Q", 2) + b"{}")
+    source = "hf://test/model@" + "a" * 40
+    if weight_source == "local":
+        weight_report = str(Path(source) / weights.name)
+    elif weight_source == "other_revision":
+        weight_report = "hf://test/model@" + "b" * 40 + "/" + weights.name
+    else:
+        weight_report = source + "/" + weights.name
+
+    result = scan_model_streaming(
+        iter(
+            [
+                (index, False, None, StreamedSourceByteAccounting(source_path=source + "/" + index.name)),
+                (weights, True, None, StreamedSourceByteAccounting(source_path=weight_report)),
+            ]
+        ),
+        delete_after_scan=False,
+        cache_enabled=False,
+    )
+
+    covered = weight_source == "same_repository"
+    assert result.success is covered
+    assert determine_exit_code(result) == (0 if covered else 2)
+    assert any(issue.type == "required_weights_not_analyzed" for issue in result.issues) is not covered
+    assert weight_report in result.file_metadata
+
+
 def _tracked_file_generator(path: Path, closed: list[bool]) -> Iterator[tuple[Path, bool]]:
     try:
         yield (path, True)
