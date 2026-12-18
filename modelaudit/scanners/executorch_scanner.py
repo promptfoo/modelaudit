@@ -1053,14 +1053,9 @@ class ExecuTorchScanner(BaseScanner):
             result.bytes_scanned = max(result.bytes_scanned, file_size)
             return
 
-        if not self.scanner_selection.allows("pytorch_binary"):
-            add_scanner_selection_skip_check(
-                result,
-                path,
-                "pytorch_binary",
-                self.scanner_selection,
-                context="supplemental ExecuTorch binary raw payload analysis",
-            )
+        if not self.scanner_selection.allows_embedded(
+            "pytorch_binary", result, path, context="supplemental ExecuTorch binary raw payload analysis"
+        ):
             result.bytes_scanned = max(result.bytes_scanned, file_size)
             return
 

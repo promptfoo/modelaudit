@@ -3440,6 +3440,38 @@ def test_scan_file_preserves_short_probe_budget_before_expanding_trusted_storage
     _assert_critical_system_finding(report)
 
 
+def test_storage_probe_preserves_frame_before_protocol_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "model.pt"
+    payload = b"\x80\x04cos\nsystem\n)R."
+    control = _pytorch_storage_persistent_id_payload(
+        "0", storage_name="ByteStorage", size_opcode=b"K" + bytes([len(payload)])
+    )
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("a/data.pkl", control)
+        archive.writestr("a/version", "3\n")
+        archive.writestr("a/data/0", payload)
+
+    pending = True
+
+    class DeferredHeader(bytes):
+        def startswith(self, prefix: Any, *args: Any, **kwargs: Any) -> bool:
+            nonlocal pending
+            if pending:
+                pending = False
+                return False
+            return super().startswith(prefix, *args, **kwargs)
+
+    read = zipfile.ZipExtFile.read
+
+    def paged_read(member: zipfile.ZipExtFile, *args: Any, **kwargs: Any) -> bytes:
+        data = read(member, *args, **kwargs)
+        return DeferredHeader(data) if member.name == "a/data/0" else data
+
+    monkeypatch.setattr(zipfile.ZipExtFile, "read", paged_read)
+    assert scan_file(path, enrich_call_graph=False).verdict == SafetyVerdict.MALICIOUS
+    assert not pending
+
+
 def test_expanded_trusted_storage_probe_does_not_short_circuit_partial_frame(tmp_path: Path) -> None:
     frame_size = 20
     storage_size = package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES
@@ -3453,7 +3485,7 @@ def test_expanded_trusted_storage_probe_does_not_short_circuit_partial_frame(tmp
     probe_bytes_remaining = [probe_budget]
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             probe_bytes_remaining,
@@ -3478,14 +3510,14 @@ def test_expanded_trusted_storage_probe_preserves_short_frame_probe(tmp_path: Pa
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
         short_probe_budget = [package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES]
-        short_probe_result = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        short_probe_result = package_api._probe_zip_entry(
             archive,
             entry,
             short_probe_budget,
             float("inf"),
         )
         expanded_probe_budget = [2 * package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES]
-        expanded_probe_result = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        expanded_probe_result = package_api._probe_zip_entry(
             archive,
             entry,
             expanded_probe_budget,
@@ -3518,7 +3550,7 @@ def test_trusted_storage_probe_charges_nonzero_tail_after_whole_nul_chunk(tmp_pa
     probe_budget = [package_api._PICKLE_DISCOVERY_SHORT_PROBE_BYTES + len(prefix) + len(remaining)]
     verify_budget = [len(remaining)]
     with zipfile.ZipFile(archive_path) as archive:
-        discovered = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        discovered = package_api._probe_zip_entry(
             archive,
             archive.getinfo("archive/data/0"),
             probe_budget,
@@ -3541,7 +3573,7 @@ def test_expanded_trusted_storage_probe_fails_closed_for_unread_headerless_paddi
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
         with pytest.raises(ValueError, match="trusted PyTorch storage padding probe limit reached"):
-            package_api._trusted_storage_zip_entry_looks_like_pickle(
+            package_api._probe_zip_entry(
                 archive,
                 entry,
                 [2 * package_api._PICKLE_DISCOVERY_PADDING_PROBE_BYTES],
@@ -3558,7 +3590,7 @@ def test_trusted_storage_probe_routes_headerless_binary_stream_at_entry_gate(tmp
 
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             [package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES],
@@ -3590,7 +3622,7 @@ def test_trusted_storage_probe_routes_encoded_extension_callable_after_pop(
 
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             [package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES],
@@ -3609,7 +3641,7 @@ def test_trusted_storage_probe_routes_truncated_encoded_extension_removed_by_pop
 
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             [package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES],
@@ -3627,7 +3659,7 @@ def test_trusted_storage_probe_skips_raw_extension_bytes_in_nonpickle_storage(tm
 
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             [package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES],
@@ -3727,7 +3759,7 @@ def test_trusted_storage_probe_bounds_nested_byte_literal_discovery(tmp_path: Pa
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
         started = time.monotonic()
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             [package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES],
@@ -3747,7 +3779,7 @@ def test_trusted_storage_probe_bounds_trailing_literal_discovery(tmp_path: Path)
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
         started = time.monotonic()
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             [package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES],
@@ -3787,7 +3819,7 @@ def test_expanded_trusted_storage_probe_checks_long_window_before_padding_budget
     probe_bytes_remaining = [probe_budget]
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             probe_bytes_remaining,
@@ -3808,7 +3840,7 @@ def test_expanded_trusted_storage_probe_charges_actual_small_member_bytes(tmp_pa
     probe_bytes_remaining = [64]
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             probe_bytes_remaining,
@@ -3844,7 +3876,7 @@ def test_expanded_trusted_storage_probe_does_not_short_circuit_partial_proto0_st
     probe_bytes_remaining = [probe_budget]
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             probe_bytes_remaining,

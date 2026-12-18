@@ -4612,19 +4612,19 @@ def _canonical_file_finder_state(
     return after.st_mtime, frozenset(path_cache), frozenset(relaxed_path_cache)
 
 
-def _file_finder_state(
-    finder: object,
-    cache_key: str,
-) -> (
-    tuple[
-        dict[str, object],
-        str,
-        int | float,
-        set[object] | frozenset[object],
-        set[object] | frozenset[object],
-    ]
-    | None
-):
+_FinderNames = set[object] | frozenset[object]
+_FinderListing = tuple[frozenset[str], frozenset[str]]  # Exact and case-relaxed names, respectively.
+
+
+@dataclass(frozen=True, eq=False)
+class _FileFinderState:
+    path: str
+    mtime: int | float
+    names: _FinderNames
+    relaxed_names: _FinderNames
+
+
+def _file_finder_state(finder: object, cache_key: str) -> _FileFinderState | None:
     if type(finder) is not FileFinder or not all(
         _runtime_value_matches_snapshot(_type_member_without_hooks(FileFinder, name)[1], snapshot)
         for name, snapshot in _TRUSTED_FILE_FINDER_METHODS
@@ -4643,8 +4643,8 @@ def _file_finder_state(
     relaxed_path_cache = dict.get(instance_state, "_relaxed_path_cache")
     if type(path_cache) not in {set, frozenset} or type(relaxed_path_cache) not in {set, frozenset}:
         return None
-    typed_path_cache = cast(set[object] | frozenset[object], path_cache)
-    typed_relaxed_path_cache = cast(set[object] | frozenset[object], relaxed_path_cache)
+    typed_path_cache = cast(_FinderNames, path_cache)
+    typed_relaxed_path_cache = cast(_FinderNames, relaxed_path_cache)
     if not (
         len(instance_state) == 5
         and all(
@@ -4662,38 +4662,31 @@ def _file_finder_state(
         and len(typed_relaxed_path_cache) <= _MAX_SOURCE_FINGERPRINT_CANDIDATES
     ):
         return None
-    return (
-        cast(dict[str, object], instance_state),
-        finder_path,
-        cast(int | float, path_mtime),
-        typed_path_cache,
-        typed_relaxed_path_cache,
-    )
+    return _FileFinderState(finder_path, cast(int | float, path_mtime), typed_path_cache, typed_relaxed_path_cache)
+
+
+@dataclass(frozen=True, eq=False)
+class _FileFinderResolution:
+    finder: object
+    observed: _FileFinderState
+    snapshot: _FinderListing
+    mtime: int | float
+    validated: _FinderListing
+    canonical: _FinderListing
+    identity: str
 
 
 @dataclass
-class _FileFinderResolutionSummary:
-    finder: object | None = None
-    finder_path: str | None = None
-    observed_path_mtime: int | float | None = None
-    observed_path_cache: object | None = None
-    observed_relaxed_path_cache: object | None = None
-    observed_path_cache_snapshot: frozenset[str] | None = None
-    observed_relaxed_path_cache_snapshot: frozenset[str] | None = None
-    path_mtime: int | float | None = None
-    path_cache: frozenset[str] | None = None
-    relaxed_path_cache: frozenset[str] | None = None
-    canonical_path_cache: frozenset[str] | None = None
-    canonical_relaxed_path_cache: frozenset[str] | None = None
-    identity: str | None = None
+class _FileFinderCacheEntry:
+    resolution: _FileFinderResolution | None = None
 
 
 # A later scan must not mistake a pre-scan directory change for an in-scan change.
 @_register_source_sensitive_cache
 @lru_cache(maxsize=_MAX_FILE_FINDER_IDENTITY_CACHE_SIZE)
-def _cached_file_finder_resolution_summary(finder_id: int) -> _FileFinderResolutionSummary:
+def _cached_file_finder_resolution_summary(finder_id: int) -> _FileFinderCacheEntry:
     del finder_id
-    return _FileFinderResolutionSummary()
+    return _FileFinderCacheEntry()
 
 
 def _file_finder_cache_names_are_strings(
@@ -4723,60 +4716,46 @@ def _file_finder_resolution_identity(
     state = _file_finder_state(finder, cache_key)
     if state is None:
         return None
-    _, finder_path, path_mtime, path_cache, relaxed_path_cache = state
     with _FILE_FINDER_IDENTITY_LOCK:
-        summary = _cached_file_finder_resolution_summary(id(finder))
+        entry = _cached_file_finder_resolution_summary(id(finder))
+        prior = entry.resolution
         if (
             not force_refresh
-            and summary.finder is finder
-            and summary.finder_path == finder_path
-            and summary.observed_path_mtime == path_mtime
-            and path_cache is summary.observed_path_cache
-            and relaxed_path_cache is summary.observed_relaxed_path_cache
-            and _file_finder_cache_matches_snapshot(path_cache, summary.observed_path_cache_snapshot)
-            and _file_finder_cache_matches_snapshot(
-                relaxed_path_cache,
-                summary.observed_relaxed_path_cache_snapshot,
-            )
+            and prior is not None
+            and prior.finder is finder
+            and prior.observed.path == state.path
+            and prior.observed.mtime == state.mtime
+            and state.names is prior.observed.names
+            and state.relaxed_names is prior.observed.relaxed_names
+            and _file_finder_cache_matches_snapshot(state.names, prior.snapshot[0])
+            and _file_finder_cache_matches_snapshot(state.relaxed_names, prior.snapshot[1])
         ):
-            return summary.identity
-        if not _file_finder_cache_names_are_strings(path_cache, relaxed_path_cache):
+            return prior.identity
+        if not _file_finder_cache_names_are_strings(state.names, state.relaxed_names):
             return None
-        observed_path_cache_snapshot = frozenset(cast(Iterable[str], path_cache))
-        observed_relaxed_path_cache_snapshot = frozenset(cast(Iterable[str], relaxed_path_cache))
-        canonical_state = _canonical_file_finder_state(finder_path)
-        if canonical_state is None:
+        snapshot = frozenset(cast(Iterable[str], state.names)), frozenset(cast(Iterable[str], state.relaxed_names))
+        directory = _canonical_file_finder_state(state.path)
+        if directory is None:
             return None
-        canonical_mtime, canonical_path_cache, canonical_relaxed_path_cache = canonical_state
-        if path_mtime == -1 or path_mtime != canonical_mtime:
-            path_mtime = canonical_mtime
-            validated_path_cache = canonical_path_cache
-            validated_relaxed_path_cache = canonical_relaxed_path_cache
+        mtime = state.mtime
+        directory_mtime, names, relaxed_names = directory
+        canonical = names, relaxed_names
+        if mtime == -1 or mtime != directory_mtime:
+            mtime = directory_mtime
+            validated = canonical
         else:
-            validated_path_cache = observed_path_cache_snapshot & canonical_path_cache
-            validated_relaxed_path_cache = observed_relaxed_path_cache_snapshot & canonical_relaxed_path_cache
+            validated = snapshot[0] & names, snapshot[1] & relaxed_names
         state_identity = _string_sequence_identity(
             (
-                finder_path,
-                repr(path_mtime),
-                _string_sequence_identity(sorted(validated_path_cache)),
-                _string_sequence_identity(sorted(validated_relaxed_path_cache)),
+                state.path,
+                repr(mtime),
+                _string_sequence_identity(sorted(validated[0])),
+                _string_sequence_identity(sorted(validated[1])),
             )
         )
-        summary.finder = finder
-        summary.finder_path = finder_path
-        summary.observed_path_mtime = state[2]
-        summary.observed_path_cache = path_cache
-        summary.observed_relaxed_path_cache = relaxed_path_cache
-        summary.observed_path_cache_snapshot = observed_path_cache_snapshot
-        summary.observed_relaxed_path_cache_snapshot = observed_relaxed_path_cache_snapshot
-        summary.path_mtime = path_mtime
-        summary.path_cache = validated_path_cache
-        summary.relaxed_path_cache = validated_relaxed_path_cache
-        summary.canonical_path_cache = canonical_path_cache
-        summary.canonical_relaxed_path_cache = canonical_relaxed_path_cache
-        summary.identity = f"trusted:importlib.machinery.FileFinder:{state_identity}"
-        return summary.identity
+        identity = f"trusted:importlib.machinery.FileFinder:{state_identity}"
+        entry.resolution = _FileFinderResolution(finder, state, snapshot, mtime, validated, canonical, identity)
+        return identity
 
 
 def _file_finder_spec_from_summary(
@@ -4786,21 +4765,12 @@ def _file_finder_spec_from_summary(
     canonical: bool = False,
 ) -> ModuleSpec | _UnsafePathResolution | None:
     with _FILE_FINDER_IDENTITY_LOCK:
-        summary = _cached_file_finder_resolution_summary(id(finder))
-        if (
-            summary.finder is not finder
-            or summary.finder_path is None
-            or summary.path_mtime is None
-            or summary.path_cache is None
-            or summary.relaxed_path_cache is None
-            or summary.canonical_path_cache is None
-            or summary.canonical_relaxed_path_cache is None
-        ):
+        summary = _cached_file_finder_resolution_summary(id(finder)).resolution
+        if summary is None or summary.finder is not finder:
             return _UNSAFE_PATH_RESOLUTION
-        finder_path = summary.finder_path
-        path_mtime = summary.path_mtime
-        path_cache = summary.canonical_path_cache if canonical else summary.path_cache
-        relaxed_path_cache = summary.canonical_relaxed_path_cache if canonical else summary.relaxed_path_cache
+        finder_path = summary.observed.path
+        path_mtime = summary.mtime
+        path_cache, relaxed_path_cache = summary.canonical if canonical else summary.validated
 
     try:
         resolution_finder = FileFinder(finder_path, *_STANDARD_FILE_FINDER_LOADER_DETAILS)
@@ -4825,21 +4795,10 @@ def _file_finder_spec_from_summary(
 
 def _file_finder_miss_matches_canonical_state(finder: object, module_name: str) -> bool:
     with _FILE_FINDER_IDENTITY_LOCK:
-        summary = _cached_file_finder_resolution_summary(id(finder))
-        if (
-            summary.finder is not finder
-            or summary.finder_path is None
-            or summary.path_mtime is None
-            or summary.path_cache is None
-            or summary.relaxed_path_cache is None
-            or summary.canonical_path_cache is None
-            or summary.canonical_relaxed_path_cache is None
-        ):
+        summary = _cached_file_finder_resolution_summary(id(finder)).resolution
+        if summary is None or summary.finder is not finder:
             return False
-        if (
-            summary.path_cache == summary.canonical_path_cache
-            and summary.relaxed_path_cache == summary.canonical_relaxed_path_cache
-        ):
+        if summary.validated == summary.canonical:
             return True
     return _file_finder_spec_from_summary(finder, module_name, canonical=True) is None
 
@@ -6037,71 +5996,88 @@ def _find_matching_call_path(
     *,
     import_execution_fallback_allowed: bool = False,
     ignored_direct_import_from: str | None = None,
+    short: bool = False,
 ) -> tuple[str, ...] | None:
-    queue: deque[tuple[str, tuple[str, ...]]] = deque([(start, (start,))])
+    """Search directly, then probe callees in priority order before expanding the frontier."""
+    queue: deque[tuple[str, ...]] = deque([(start,)])
     visited = {start}
-    import_execution_fallback_path: tuple[str, ...] | None = None
+    misses: set[str] = set()
+    import_path: tuple[str, ...] | None = None
     first_error: _CallGraphAnalysisLimitError | None = None
 
     while queue and len(visited) <= _MAX_VISITED_FUNCTIONS:
-        function_name, path = queue.popleft()
-        sink = sink_for(function_name)
-        if sink is not None:
-            return _finish_path(path, first_error)
-        resolved_function = _resolve_function_target(function_name)
-        if resolved_function is not None and resolved_function != function_name:
-            sink = sink_for(resolved_function)
-            if sink is not None:
+        path = queue.popleft()
+        function_name = path[-1]
+        if not short:
+            if sink_for(function_name) is not None:
+                return _finish_path(path, first_error)
+            target = _resolve_function_target(function_name)
+            if target is not None and target != function_name and (sink := sink_for(target)) is not None:
                 return _finish_path((*path, sink), first_error)
-
         try:
             calls = _calls_for_function(function_name)
         except _CallGraphAnalysisLimitError as error:
             first_error = first_error or error
             calls = error.partial_calls
-        if calls is None:
+        if not calls:
             continue
         if function_name == ignored_direct_import_from:
             calls = tuple(call for call in calls if call != _IMPORT_EXECUTION_SINK)
+        calls = calls[:_MAX_CALLS_PER_FUNCTION]
 
-        bounded_calls = calls[:_MAX_CALLS_PER_FUNCTION]
-        for call in bounded_calls:
+        if short:
+            # Short probes inspect edges in source order. Alias resolution
+            # can itself fail, so preserve its order relative to finding a sink.
+            for call in calls:
+                sink = sink_for(call)
+                if sink is not None:
+                    if not _is_import_execution_sink(sink):
+                        return _finish_path((*path, sink), first_error)
+                    continue
+                if len(path) <= _MAX_SHORT_SINK_DEPTH:
+                    resolved = _resolve_function_target(call)
+                    if resolved is not None and resolved not in visited:
+                        visited.add(resolved)
+                        queue.append((*path, resolved))
+            continue
+
+        # The full search prefers direct sinks to any path through a wrapper.
+        for call in calls:
             sink = sink_for(call)
-            if sink is not None:
-                # Tcl dispatch risk depends on the local call argument shape; do not
-                # propagate it through wrappers whose arguments may be fixed safely.
-                if _is_tcl_interpreter_dispatch_call(sink) and len(path) > 1:
-                    continue
-                if _is_import_execution_sink(sink):
-                    if import_execution_fallback_allowed and import_execution_fallback_path is None:
-                        import_execution_fallback_path = (*path, sink)
-                    continue
+            if sink is None or (len(path) > 1 and _is_tcl_interpreter_dispatch_call(sink)):
+                continue
+            if not _is_import_execution_sink(sink):
                 return _finish_path((*path, sink), first_error)
+            if import_execution_fallback_allowed and import_path is None:
+                import_path = (*path, sink)
 
         if sink_for is _rce_sink:
-            for call in sorted(bounded_calls, key=_short_sink_call_priority):
+            # Each probe has fresh visit and depth budgets. A completed miss
+            # for this exact callee is independent of the parent in this walk.
+            candidates = (call for call in calls if call not in misses)
+            for call in sorted(candidates, key=_short_sink_call_priority):
                 try:
-                    short_sink_path = _find_short_matching_call_path(
-                        call, sink_for, ignored_direct_import_from=ignored_direct_import_from
+                    found = _find_matching_call_path(
+                        call, sink_for, ignored_direct_import_from=ignored_direct_import_from, short=True
                     )
+                    if found is None:
+                        misses.add(call)
                 except _CallGraphAnalysisLimitError as error:
                     first_error = first_error or error
-                    short_sink_path = error.partial_path
-                if short_sink_path is not None:
-                    sink = short_sink_path[-1]
-                    if _is_tcl_interpreter_dispatch_call(sink) or _is_import_execution_sink(sink):
-                        continue
-                    return _finish_path((*path, *short_sink_path), first_error)
+                    found = error.partial_path
+                # A wrapper may supply fixed Tcl arguments. Keep only local Tcl evidence.
+                if found and not (_is_tcl_interpreter_dispatch_call(found[-1]) or _is_import_execution_sink(found[-1])):
+                    return _finish_path((*path, *found), first_error)
 
-        for call in bounded_calls:
-            if len(path) > _MAX_CALL_GRAPH_DEPTH:
-                continue
-            resolved = _resolve_function_target(call)
-            if resolved is None or resolved in visited:
-                continue
-            visited.add(resolved)
-            queue.append((resolved, (*path, resolved)))
-    return _finish_path(import_execution_fallback_path, first_error)
+        if len(path) <= _MAX_CALL_GRAPH_DEPTH:
+            for call in calls:
+                resolved = _resolve_function_target(call)
+                if resolved is not None and resolved not in visited:
+                    visited.add(resolved)
+                    queue.append((*path, resolved))
+    if short and first_error is not None:
+        raise first_error
+    return _finish_path(import_path, first_error)
 
 
 def _short_sink_call_priority(call_name: str) -> int:
@@ -6111,45 +6087,6 @@ def _short_sink_call_priority(call_name: str) -> int:
     if any(token in tail for token in _SHORT_SINK_SECONDARY_PRIORITY_TOKENS):
         return 1
     return 2
-
-
-def _find_short_matching_call_path(
-    start: str,
-    sink_for: Callable[[str], str | None],
-    *,
-    ignored_direct_import_from: str | None = None,
-) -> tuple[str, ...] | None:
-    queue: deque[tuple[str, tuple[str, ...], int]] = deque([(start, (start,), 0)])
-    visited = {start}
-    first_error: _CallGraphAnalysisLimitError | None = None
-
-    while queue and len(visited) <= _MAX_VISITED_FUNCTIONS:
-        function_name, path, depth = queue.popleft()
-        try:
-            calls = _calls_for_function(function_name)
-        except _CallGraphAnalysisLimitError as error:
-            first_error = first_error or error
-            calls = error.partial_calls
-        if calls is None:
-            continue
-        if function_name == ignored_direct_import_from:
-            calls = tuple(call for call in calls if call != _IMPORT_EXECUTION_SINK)
-        for call in calls[:_MAX_CALLS_PER_FUNCTION]:
-            sink = sink_for(call)
-            if sink is not None:
-                if _is_import_execution_sink(sink):
-                    continue
-                return _finish_path((*path, sink), first_error)
-            if depth >= _MAX_SHORT_SINK_DEPTH:
-                continue
-            resolved = _resolve_function_target(call)
-            if resolved is None or resolved in visited:
-                continue
-            visited.add(resolved)
-            queue.append((resolved, (*path, resolved), depth + 1))
-    if first_error is not None:
-        raise first_error
-    return None
 
 
 def _calls_for_function(function_name: str) -> tuple[str, ...] | None:

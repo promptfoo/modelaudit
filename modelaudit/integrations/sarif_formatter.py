@@ -229,12 +229,13 @@ def _create_rules(issues: list, *, prefiltered: bool = False) -> list[dict[str, 
         if rule_id in rules:
             continue
 
-        level, rank = _sarif_severity(issue.severity)
+        name = _get_rule_name(identity)
         short = _get_rule_short_description(issue)
-        why = serialize_source_text(issue.why) if getattr(issue, "why", None) else None
+        why = serialize_source_text(issue.why) if hasattr(issue, "why") and issue.why else None
+        level, rank = _sarif_severity(issue.severity)
         rule: dict[str, Any] = {
             "id": rule_id,
-            "name": _get_rule_name(identity),
+            "name": name,
             "shortDescription": {"text": short},
             "fullDescription": {"text": f"{short} {why}" if why is not None else short},
             "defaultConfiguration": {"enabled": True, "level": level, "rank": rank},
@@ -329,12 +330,12 @@ def _create_results(
         rule_code = _get_issue_rule_code(identity_issue)
         if rule_code:
             properties["rule_code"] = rule_code
-        if getattr(issue, "type", None):
+        if hasattr(issue, "type") and issue.type:
             properties["issue_type"] = serialize_source_text(issue.type)
         if properties:
             result["properties"] = properties
 
-        if getattr(issue, "recommendation", None):
+        if hasattr(issue, "recommendation") and issue.recommendation:
             result["fixes"] = [{"description": {"text": serialize_source_text(issue.recommendation)}}]
 
         results.append(result)
@@ -410,17 +411,20 @@ def _create_artifacts(
             "properties": {"type": asset.type},
         }
 
-        if getattr(asset, "size", None):
+        if hasattr(asset, "size") and asset.size:
             artifact["length"] = asset.size
 
         # Lazy producers may finish collecting coverage and hashes on indexed access.
         if asset.path in audit_result.file_metadata:
             metadata = audit_result.file_metadata[asset.path]
-            hashes = getattr(metadata, "file_hashes", None)
-            if hashes:
-                values = {"sha-256": hashes.sha256, "sha-1": hashes.sha1, "md5": hashes.md5}
-                if any(values.values()):
-                    artifact["hashes"] = {key: value for key, value in values.items() if value}
+            # Providers can materialize each hash and finalize coverage on access.
+            if hasattr(metadata, "file_hashes") and metadata.file_hashes:
+                hashes = {}
+                for field, algorithm in (("sha256", "sha-256"), ("sha1", "sha-1"), ("md5", "md5")):
+                    if getattr(metadata.file_hashes, field):
+                        hashes[algorithm] = getattr(metadata.file_hashes, field)
+                if hashes:
+                    artifact["hashes"] = hashes
             member_file_hashes = getattr(metadata, "member_file_hashes", None)
             if member_file_hashes:
                 artifact["properties"]["memberFileHashes"] = serialize_source_value(
@@ -459,7 +463,7 @@ def _get_rule_id(issue: Any) -> str:
     if rule_code:
         return rule_code
 
-    if getattr(issue, "type", None):
+    if hasattr(issue, "type") and issue.type:
         redacted_type = _identity_text(str(issue.type))
         return f"MA{redacted_type.replace(' ', '-').upper()}"
 
@@ -481,7 +485,7 @@ def _get_issue_rule_code(issue: Any) -> str | None:
 
 def _get_rule_name(issue: Any) -> str:
     """Get a human-readable rule name from an issue."""
-    if getattr(issue, "type", None):
+    if hasattr(issue, "type") and issue.type:
         return _identity_text(str(issue.type)).replace("_", " ").title()
 
     # Extract from message

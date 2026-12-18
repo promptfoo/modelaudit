@@ -380,9 +380,8 @@ class _PytorchZipDataPickleTrust:
 
 @dataclass(frozen=True)
 class _PytorchZipStorageEntries:
-    trusted_entry_ids: set[int] = field(default_factory=set)
+    initial_probe_bytes: dict[int, int] = field(default_factory=dict)
     expanded_trust_entry_ids: set[int] = field(default_factory=set)
-    storage_probe_entry_ids: set[int] = field(default_factory=set)
     trusted_data_pkl_by_name: dict[str, _PytorchZipDataPickleTrust] = field(default_factory=dict)
 
 
@@ -789,6 +788,11 @@ def _check_pytorch_zip_deadline(deadline: float) -> None:
         raise _PytorchZipDeadlineExceeded
 
 
+class _ProbeRetry(Enum):
+    EXPAND = auto()
+    VERIFY_PADDING = auto()
+
+
 def _discover_pytorch_zip_pickle_entries(
     archive: zipfile.ZipFile,
     entries: list[zipfile.ZipInfo],
@@ -838,36 +842,29 @@ def _discover_pytorch_zip_pickle_entries(
             _check_pytorch_zip_deadline(deadline)
             try:
                 entry_id = id(entry)
-                needs_deferred_expanded_probe = [False]
-                needs_deferred_padding_probe = [False]
-                storage_probe_bytes = None
-                if phase > 0 or entry_id in storage_entries.storage_probe_entry_ids:
-                    storage_probe_bytes = _PICKLE_DISCOVERY_LONG_PROBE_BYTES
-                if phase == 0 and entry_id in storage_entries.trusted_entry_ids:
-                    # Preserve the legacy trusted probe for every member before spending the shared
-                    # discovery budget on expanded coverage.
-                    storage_probe_bytes = _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
-                if storage_probe_bytes is None:
-                    looks_like_pickle = _zip_entry_looks_like_pickle(archive, entry, probe_bytes_remaining, deadline)
-                else:
-                    looks_like_pickle = _trusted_storage_zip_entry_looks_like_pickle(
-                        archive,
-                        entry,
-                        probe_bytes_remaining,
-                        deadline,
-                        nul_padding_verify_bytes_remaining=nul_padding_verify_bytes_remaining,
-                        max_probe_bytes=storage_probe_bytes,
-                        can_expand_all=can_expand_all,
-                        defer_expanded_probe=needs_deferred_expanded_probe if phase == 0 else None,
-                        defer_padding_probe=needs_deferred_padding_probe if phase < 2 else None,
-                    )
-                if looks_like_pickle:
+                # Complete each member's initial probe before charging expansion to the shared budget.
+                probe_size = (
+                    storage_entries.initial_probe_bytes.get(entry_id)
+                    if phase == 0
+                    else _PICKLE_DISCOVERY_LONG_PROBE_BYTES
+                )
+                decision = _probe_zip_entry(
+                    archive,
+                    entry,
+                    probe_bytes_remaining,
+                    deadline,
+                    nul_padding_verify_bytes_remaining=nul_padding_verify_bytes_remaining,
+                    max_probe_bytes=probe_size,
+                    can_expand_all=can_expand_all,
+                    allow_retry=phase < 2,
+                )
+                if decision is True:
                     discovered_entry_ids.add(entry_id)
                 elif phase == 0 and (
-                    entry_id in storage_entries.expanded_trust_entry_ids or needs_deferred_expanded_probe[0]
+                    entry_id in storage_entries.expanded_trust_entry_ids or decision is _ProbeRetry.EXPAND
                 ):
                     deferred_expanded_probe_entries.append(entry)
-                elif phase < 2 and needs_deferred_padding_probe[0]:
+                elif decision is _ProbeRetry.VERIFY_PADDING:
                     deferred_padding_probe_entries.append(entry)
                 if phase == 0:
                     probed_member_count += 1
@@ -1032,11 +1029,14 @@ def _validated_pytorch_storage_entry_ids(
                     frozenset() if mismatches else frozenset(parsed.canonical_tensor_rebuild_invocations)
                 ),
             )
-        trusted_ids = {id(storage[key]) for key in trusted}
-        result.trusted_entry_ids.update(trusted_ids)
-        if parsed.used_streaming_batch_compaction or parsed.accepted_oversized_state_batch:
-            result.expanded_trust_entry_ids.update(trusted_ids)
-        result.storage_probe_entry_ids.update(id(storage[key]) for key in present - trusted)
+        for key in present:
+            entry_id = id(storage[key])
+            if key in trusted:
+                result.initial_probe_bytes[entry_id] = _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
+                if parsed.used_streaming_batch_compaction or parsed.accepted_oversized_state_batch:
+                    result.expanded_trust_entry_ids.add(entry_id)
+            else:
+                result.initial_probe_bytes.setdefault(entry_id, _PICKLE_DISCOVERY_LONG_PROBE_BYTES)
 
     return result, tuple(notices)
 
@@ -1175,57 +1175,35 @@ def _read_zip_entry_probe(
     return sample
 
 
-def _zip_entry_looks_like_pickle(
-    archive: zipfile.ZipFile,
-    entry: zipfile.ZipInfo,
-    probe_bytes_remaining: list[int],
-    deadline: float,
-) -> bool:
-    prefix = _read_zip_entry_probe(
-        archive,
-        entry,
-        _PICKLE_DISCOVERY_SHORT_PROBE_BYTES,
-        probe_bytes_remaining,
-        deadline,
-    )
-    if not prefix:
-        return False
-
-    binary = bool(prefix.startswith(_PICKLE_BINARY_PROTOCOL_PREFIXES))
-    if not binary and prefix[0] not in _PROTO0_1_START_BYTES:
-        return False
-
-    sample = prefix
-    if binary or entry.file_size > len(prefix):
-        sample = _read_zip_entry_probe(
-            archive,
-            entry,
-            _PICKLE_DISCOVERY_LONG_PROBE_BYTES,
-            probe_bytes_remaining,
-            deadline,
-        )
-    if binary:
-        return _looks_like_binary_pickle_prefix(sample, sample_is_prefix=entry.file_size > len(sample))
-    return _looks_like_proto0_or_1_pickle(sample, sample_is_prefix=entry.file_size > len(sample))
-
-
-def _trusted_storage_zip_entry_looks_like_pickle(
+def _probe_zip_entry(
     archive: zipfile.ZipFile,
     entry: zipfile.ZipInfo,
     probe_bytes_remaining: list[int],
     deadline: float,
     *,
     nul_padding_verify_bytes_remaining: list[int] | None = None,
-    max_probe_bytes: int = _TRUSTED_STORAGE_PICKLE_PROBE_BYTES,
+    max_probe_bytes: int | None = _TRUSTED_STORAGE_PICKLE_PROBE_BYTES,
     can_expand_all: bool = False,
-    defer_expanded_probe: list[bool] | None = None,
-    defer_padding_probe: list[bool] | None = None,
-) -> bool:
-    size = entry.file_size
-    expanded = max_probe_bytes > _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
+    allow_retry: bool = False,
+) -> bool | _ProbeRetry:
+    """Return a verdict or request a later pass. Only referenced storage has an explicit probe size."""
+    size = entry.file_size if max_probe_bytes is not None else 0
     prefix = _read_zip_entry_probe(archive, entry, _PICKLE_DISCOVERY_SHORT_PROBE_BYTES, probe_bytes_remaining, deadline)
     if not prefix:
         return False
+    if max_probe_bytes is None:
+        binary = bool(prefix.startswith(_PICKLE_BINARY_PROTOCOL_PREFIXES))
+        if not binary and prefix[0] not in _PROTO0_1_START_BYTES:
+            return False
+        sample = prefix
+        if binary or entry.file_size > len(prefix):
+            sample = _read_zip_entry_probe(
+                archive, entry, _PICKLE_DISCOVERY_LONG_PROBE_BYTES, probe_bytes_remaining, deadline
+            )
+        probe = _looks_like_binary_pickle_prefix if binary else _looks_like_proto0_or_1_pickle
+        return probe(sample, sample_is_prefix=entry.file_size > len(sample))
+
+    expanded = max_probe_bytes > _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
     frame_first = prefix.startswith(_PICKLE_FRAME_OPCODE)
     binary = prefix.startswith(_PICKLE_BINARY_PROTOCOL_PREFIXES)
     headerless = (
@@ -1273,7 +1251,7 @@ def _trusted_storage_zip_entry_looks_like_pickle(
                 _trivial_complete_pickle_prefix_has_only_padding(prefix)
                 or _complete_headerless_byte_literal_prefix_has_only_padding(prefix)
             )
-            and defer_padding_probe is None
+            and not allow_retry
         ):
             padding_probe_bytes = min(size, _PICKLE_DISCOVERY_PADDING_PROBE_BYTES)
             if padding_probe_bytes <= probe_bytes_remaining[0]:
@@ -1298,24 +1276,22 @@ def _trusted_storage_zip_entry_looks_like_pickle(
             or _headerless_extension_candidate_should_scan_trusted_storage_sample(short_sample)
         ):
             return True
-        can_defer = max_probe_bytes == _TRUSTED_STORAGE_PICKLE_PROBE_BYTES and defer_padding_probe is not None
+        can_defer = max_probe_bytes == _TRUSTED_STORAGE_PICKLE_PROBE_BYTES and allow_retry
         if (expanded or can_defer) and partial and _complete_headerless_byte_literal_prefix_has_only_padding(sample):
             if expanded:
                 raise ValueError("trusted PyTorch storage padding probe limit reached")
-            if defer_padding_probe is not None:
-                defer_padding_probe[0] = True
+            return _ProbeRetry.VERIFY_PADDING
         return False
     # A full window of NONE/STOP pairs has no operands to inspect. Defer directly
     # when the expanded probe can cover the entire member, including its unread tail.
     if (
-        defer_expanded_probe is not None
+        allow_retry
         and max_probe_bytes == len(sample) == _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
         and len(sample) < size <= _PICKLE_DISCOVERY_LONG_PROBE_BYTES
         and can_expand_all
         and sample.count(b"N.") * 2 == len(sample)
     ):
-        defer_expanded_probe[0] = True
-        return False
+        return _ProbeRetry.EXPAND
     if frame_first:
         if _frame_first_trusted_storage_probe_should_scan(sample) or (
             expanded and _frame_first_trusted_storage_probe_should_scan(short_sample)
@@ -1332,15 +1308,16 @@ def _trusted_storage_zip_entry_looks_like_pickle(
     ):
         return True
     if (
-        defer_expanded_probe is not None
+        allow_retry
         and max_probe_bytes == _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
         and size > len(sample)
         and _proto0_or_1_trusted_storage_probe_needs_expanded_sample(sample, entry_size=size)
     ):
-        if _trivial_complete_pickle_prefix_has_only_padding(sample) and defer_padding_probe is not None:
-            defer_padding_probe[0] = True
-        else:
-            defer_expanded_probe[0] = True
+        return (
+            _ProbeRetry.VERIFY_PADDING
+            if _trivial_complete_pickle_prefix_has_only_padding(sample)
+            else _ProbeRetry.EXPAND
+        )
     if not partial or len(sample) < _PICKLE_DISCOVERY_LONG_PROBE_BYTES:
         return False
 
@@ -1348,9 +1325,8 @@ def _trusted_storage_zip_entry_looks_like_pickle(
     # Other incomplete probes must fail closed if they still need more data.
     padded = _trivial_complete_pickle_prefix_has_only_padding(sample)
     if padded:
-        if defer_padding_probe is not None:
-            defer_padding_probe[0] = True
-            return False
+        if allow_retry:
+            return _ProbeRetry.VERIFY_PADDING
         padding_bytes = min(size, _PICKLE_DISCOVERY_PADDING_PROBE_BYTES)
         if padding_bytes > len(sample):
             sample = _read_zip_entry_probe(archive, entry, padding_bytes, probe_bytes_remaining, deadline)

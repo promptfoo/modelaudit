@@ -1,1 +1,1 @@
-Static embedded Python analysis avoids repeated work on long additions and allocates sequence indexes only for tracked entries.
+Static analysis of embedded Python tracks changes to callback aliases in chained list and tuple additions. Analysis retries with flattened additions if it exceeds the sequence work limit. Exceeding this limit or the Python recursion limit reports incomplete coverage, even for benign code. Complex expressions can still hide changes to aliases. The first scan after upgrading ignores older cached results.

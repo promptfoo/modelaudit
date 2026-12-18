@@ -602,16 +602,8 @@ class XGBoostScanner(BaseScanner):
         from .mxnet_scanner import MXNetScanner
 
         scanner_selection = policy_from_config(self.config)
-        if scanner_selection.allows("mxnet"):
+        if scanner_selection.allows_embedded("mxnet", result, path, context="overlapping JSON analysis"):
             MXNetScanner(config=self.config).scan_params_file_security(path, result)
-        elif scanner_selection.active:
-            add_scanner_selection_skip_check(
-                result,
-                path,
-                "mxnet",
-                scanner_selection,
-                context="overlapping JSON analysis",
-            )
         return True
 
     def scan_parsed_json_security(self, path: str, data: dict[str, Any], result: ScanResult) -> None:

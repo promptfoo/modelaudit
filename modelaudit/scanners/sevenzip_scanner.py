@@ -913,18 +913,25 @@ class SevenZipScanner(BaseScanner):
 
     def _check_member_metadata(self, archive: Any, result: ScanResult, archive_path: str, name: str) -> str:
         """Only probe or extract unambiguous, non-link files."""
+        # Another lookup can mutate the reader's cursor between probing and extraction.
+        if issubclass(type(archive_path), str):
+            archive_path = str.__str__(archive_path)
+        finding_key = (str(archive_path), name)
+        if finding_key in self._reported_preextraction_links:
+            return "unsafe"
         member = self._get_archive_member_info(archive, name)
         state = self._preflight_member_symlink_state(member)
         if state == "regular":
             return "directory" if getattr(member, "is_directory", False) is True else "regular"
         if state == "symlink":
+            self._reported_preextraction_links.add(finding_key)
             self._add_preextraction_symlink_check(result, archive_path, name, member)
         else:
             self._add_member_metadata_incomplete_check(result, archive_path, name)
         return "unsafe"
 
     def _add_member_metadata_incomplete_check(self, result: ScanResult, archive_path: str, file_name: str) -> None:
-        finding_key = (archive_path, file_name)
+        finding_key = (str(archive_path), file_name)
         if finding_key in self._reported_member_metadata_gaps:
             return
         self._reported_member_metadata_gaps.add(finding_key)
@@ -942,17 +949,13 @@ class SevenZipScanner(BaseScanner):
             },
         )
 
+    @staticmethod
     def _add_preextraction_symlink_check(
-        self,
         result: ScanResult,
         archive_path: str,
         file_name: str,
         member_info: Any | None,
     ) -> None:
-        finding_key = (archive_path, file_name)
-        if finding_key in self._reported_preextraction_links:
-            return
-        self._reported_preextraction_links.add(finding_key)
         details: dict[str, Any] = {
             "threat_type": "symlink_traversal",
             "checked_before_extraction": True,

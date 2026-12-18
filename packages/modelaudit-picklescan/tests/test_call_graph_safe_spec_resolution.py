@@ -2740,6 +2740,22 @@ def test_file_finder_identity_does_not_execute_mutated_fill_cache(tmp_path: Path
     assert marker.exists() is False
 
 
+def test_evicted_file_finder_summary_does_not_prove_a_miss(tmp_path: Path) -> None:
+    module = "static_fixture"
+    (tmp_path / f"{module}.py").write_text("raise AssertionError('unexpected import')\n", encoding="utf-8")
+    path = str(tmp_path)
+    finder = FileFinder(path, *_standard_file_finder_loader_details())
+    try:
+        assert call_graph._file_finder_resolution_identity(finder, path) is not None
+        assert type(call_graph._file_finder_spec_from_summary(finder, module)) is ModuleSpec
+        call_graph._cached_file_finder_resolution_summary.cache_clear()
+        assert not call_graph._file_finder_miss_matches_canonical_state(finder, module)
+        assert isinstance(call_graph._file_finder_spec_from_summary(finder, module), call_graph._UnsafePathResolution)
+        assert type(call_graph._trusted_path_importer_spec(finder, module, path)) is ModuleSpec
+    finally:
+        call_graph._cached_file_finder_resolution_summary.cache_clear()
+
+
 def test_file_finder_miss_rejects_incomplete_current_cache(tmp_path: Path) -> None:
     module = "present_but_hidden"
     (tmp_path / f"{module}.py").write_text("value = 1\n", encoding="utf-8")

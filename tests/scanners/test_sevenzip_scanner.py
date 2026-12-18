@@ -959,6 +959,35 @@ class TestSevenZipScannerHardening:
         record = scanner._get_archive_member_info(archive, "second.pkl")
         assert scanner._preflight_member_symlink_state(record) == "symlink"
 
+    @pytest.mark.skipif(not HAS_PY7ZR, reason="7z fixture requires py7zr")
+    def test_unhashable_archive_path_keeps_member_findings(self, scanner: SevenZipScanner, tmp_path: Path) -> None:
+        class Label(str):
+            __hash__ = None  # type: ignore[assignment]
+
+            def __str__(self) -> str:
+                return self
+
+        path = tmp_path / "model.7z"
+        path.write_bytes(_sevenzip_bytes({"model.pkl": b"cos\nsystem\n(Vunused\ntR."}))
+        _assert_system_finding(scanner.scan(Label(path)), "model.pkl")
+
+    def test_probed_link_stays_blocked_after_other_lookups(self, scanner: SevenZipScanner) -> None:
+        from types import SimpleNamespace
+
+        cursor = SimpleNamespace(is_symlink=False)
+
+        def getinfo(name: str) -> SimpleNamespace:
+            cursor.is_junction = name == "helper.py"
+            return cursor
+
+        archive = SimpleNamespace(getinfo=getinfo)
+        result = scanner._create_result()
+        check = scanner._check_member_metadata
+        assert check(archive, result, "model.7z", "helper.py") == "unsafe"
+        assert check(archive, result, "model.7z", "other.pkl") == "regular"
+        assert check(archive, result, "model.7z", "helper.py") == "unsafe"
+        assert len(result.issues) == 1
+
     def test_bare_names_are_not_metadata_keys(self, scanner: SevenZipScanner) -> None:
         import weakref
 

@@ -18,7 +18,7 @@ from modelaudit.core_results import mark_operational_scan_error, scan_result_has
 from modelaudit.scanner_results import mark_inconclusive_scan_result
 
 from ..detectors.network_comm import METADATA_NETWORK_CALL_PATTERN, iter_credential_urls
-from ..scanner_selection import add_scanner_selection_skip_check, policy_from_config
+from ..scanner_selection import policy_from_config
 from ..utils._path_hardening import _file_stat_matches
 from ..utils.file.safetensors_index import INDEX_PROBE_BYTES, is_plain_safetensors_index
 from . import base as scanner_base
@@ -600,15 +600,9 @@ class ManifestScanner(BaseScanner):
 
     def _scan_embedded_jinja_templates(self, path: str, content: Any, result: ScanResult) -> None:
         scanner_selection = policy_from_config(self.config)
-        if not scanner_selection.allows("jinja2_template"):
-            if scanner_selection.active:
-                add_scanner_selection_skip_check(
-                    result,
-                    path,
-                    "jinja2_template",
-                    scanner_selection,
-                    context="embedded Jinja template analysis",
-                )
+        if not scanner_selection.allows_embedded(
+            "jinja2_template", result, path, context="embedded Jinja template analysis"
+        ):
             return
 
         if content is _PARSE_FAILED:

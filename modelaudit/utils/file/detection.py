@@ -160,9 +160,6 @@ _SENTENCEPIECE_NORMALIZER_SPEC_WIRE_TYPES = {
     6: 2,
 }
 _COREML_PROTO_PREFIX_WIRE_TYPES = frozenset({0, 1, 2, 3, 5})
-_COREML_GROUP_BUDGET_EXHAUSTED: Literal["budget_exhausted"] = "budget_exhausted"
-_COREML_GROUP_INCOMPLETE: Literal["incomplete"] = "incomplete"
-_COREML_GROUP_MALFORMED: Literal["malformed"] = "malformed"
 _COREML_MAX_DESCRIPTION_PREFIX_FIELDS = 512
 _COREML_MAX_MODEL_PREFIX_FIELDS = 4096
 _COREML_MAX_SPECIFICATION_VERSION = 10000
@@ -3813,55 +3810,6 @@ def is_sentencepiece_model_proto_file(path: str | Path) -> bool:
     return _classify_sentencepiece_model_proto_file(path) == "strong"
 
 
-def _skip_coreml_proto_group(
-    data: bytes,
-    offset: int,
-    start_field_number: int,
-    *,
-    remaining_fields: int,
-    end: int | None = None,
-) -> tuple[int, int] | Literal["budget_exhausted", "incomplete", "malformed"]:
-    """Skip a well-formed unknown CoreML protobuf group within a field budget."""
-    limit = len(data) if end is None else min(end, len(data))
-    group_stack = [start_field_number]
-    fields_seen = 0
-
-    while group_stack and offset < limit and fields_seen < remaining_fields:
-        tag_result = _read_proto_varint(data, offset, limit)
-        if tag_result is None:
-            return _COREML_GROUP_INCOMPLETE
-        tag, value_offset = tag_result
-        field_number = tag >> 3
-        wire_type = tag & 0x07
-        if field_number == 0:
-            return _COREML_GROUP_MALFORMED
-
-        fields_seen += 1
-        if wire_type == 3:
-            group_stack.append(field_number)
-            offset = value_offset
-            continue
-        if wire_type == 4:
-            if field_number != group_stack[-1]:
-                return _COREML_GROUP_MALFORMED
-            group_stack.pop()
-            offset = value_offset
-            continue
-        if wire_type not in _COREML_PROTO_PREFIX_WIRE_TYPES:
-            return _COREML_GROUP_MALFORMED
-
-        next_offset = _skip_proto_value(data, value_offset, wire_type, limit)
-        if next_offset is None:
-            return _COREML_GROUP_INCOMPLETE
-        offset = next_offset
-
-    if group_stack:
-        if fields_seen >= remaining_fields:
-            return _COREML_GROUP_BUDGET_EXHAUSTED
-        return _COREML_GROUP_INCOMPLETE
-    return offset, fields_seen
-
-
 def _probe_onnx_message(
     stream: BinaryIO,
     end_offset: int,
@@ -3974,55 +3922,7 @@ def _looks_like_proto_message_prefix(data: bytes) -> bool:
     return tag >> 3 > 0 and tag & 0x07 in _COREML_PROTO_PREFIX_WIRE_TYPES
 
 
-def _looks_like_coreml_description_proto_prefix(data: bytes, *, sample_is_prefix: bool = False) -> bool | None:
-    """Return True when a bounded prefix resembles a CoreML ModelDescription."""
-    offset = 0
-    fields_seen = 0
-    while offset < len(data) and fields_seen < _COREML_MAX_DESCRIPTION_PREFIX_FIELDS:
-        tag_result = _read_proto_varint(data, offset)
-        if tag_result is None:
-            return None if sample_is_prefix else False
-        tag, value_offset = tag_result
-        field_number = tag >> 3
-        wire_type = tag & 0x07
-        if field_number == 0 or wire_type not in _COREML_PROTO_PREFIX_WIRE_TYPES:
-            return False
-
-        if wire_type == 2 and field_number in _COREML_DESCRIPTION_FIELD_HINTS:
-            return True
-
-        if wire_type == 3:
-            group_result = _skip_coreml_proto_group(
-                data,
-                value_offset,
-                field_number,
-                remaining_fields=_COREML_MAX_DESCRIPTION_PREFIX_FIELDS - fields_seen - 1,
-            )
-            if group_result == _COREML_GROUP_BUDGET_EXHAUSTED:
-                return None
-            if group_result == _COREML_GROUP_INCOMPLETE:
-                return None if sample_is_prefix else False
-            if group_result == _COREML_GROUP_MALFORMED:
-                return False
-            offset, group_fields_seen = group_result
-            fields_seen += group_fields_seen
-        else:
-            next_offset = _skip_proto_value(data, value_offset, wire_type)
-            if next_offset is None:
-                return None if sample_is_prefix else False
-            offset = next_offset
-        fields_seen += 1
-
-    return None if sample_is_prefix and fields_seen >= _COREML_MAX_DESCRIPTION_PREFIX_FIELDS else False
-
-
-def _could_start_coreml_model_proto(data: bytes) -> bool:
-    """Return whether a prefix starts with a skippable protobuf field."""
-    tag_result = _read_proto_varint(data, 0)
-    if tag_result is None:
-        return False
-    tag, _value_offset = tag_result
-    return tag >> 3 > 0 and tag & 0x07 in _COREML_PROTO_PREFIX_WIRE_TYPES
+_could_start_coreml_model_proto = _looks_like_proto_message_prefix
 
 
 def _starts_with_coreml_specification_version(data: bytes) -> bool:
@@ -4037,92 +3937,82 @@ def _starts_with_coreml_specification_version(data: bytes) -> bool:
     return value_result is not None and 0 < value_result[0] <= _COREML_MAX_SPECIFICATION_VERSION
 
 
-def _looks_like_coreml_model_proto_prefix(data: bytes, *, sample_is_prefix: bool = False) -> bool | None:
-    """Return whether a bounded prefix resembles, rejects, or cannot resolve CoreML Model."""
-    if not _could_start_coreml_model_proto(data):
+def _probe_coreml_message(data: bytes, *, description: bool, sample_is_prefix: bool = False) -> bool | None:
+    """Probe Model or ModelDescription, charging every group tag to the enclosing field budget."""
+    if not description and not _could_start_coreml_model_proto(data):
         return False
 
+    limit = _COREML_MAX_DESCRIPTION_PREFIX_FIELDS if description else _COREML_MAX_MODEL_PREFIX_FIELDS
+    incomplete = None if sample_is_prefix else False
+    has_version = has_description = has_model_type = False
+    groups: list[int] = []
     offset = 0
-    fields_seen = 0
-    has_specification_version = False
-    has_description = False
-    has_model_type = False
-    while offset < len(data) and fields_seen < _COREML_MAX_MODEL_PREFIX_FIELDS:
+    for _ in range(limit):
+        if offset >= len(data):
+            return incomplete if groups or not description else False
         tag_result = _read_proto_varint(data, offset)
         if tag_result is None:
-            return None if sample_is_prefix else False
-        tag, value_offset = tag_result
-        field_number = tag >> 3
-        wire_type = tag & 0x07
-        if field_number == 0 or wire_type not in _COREML_PROTO_PREFIX_WIRE_TYPES:
+            return incomplete
+        tag, offset = tag_result
+        number, wire = tag >> 3, tag & 7
+        if number == 0:
             return False
-        if field_number == 1 and wire_type != 0:
-            return False
-        if (field_number == 2 or field_number in _COREML_MODEL_TYPE_FIELDS) and wire_type != 2:
-            return False
-
-        if field_number == 1:
-            value_result = _read_proto_varint(data, value_offset)
-            if value_result is None:
-                return None if sample_is_prefix else False
-            specification_version, offset = value_result
-            has_specification_version = 0 < specification_version <= _COREML_MAX_SPECIFICATION_VERSION
-        elif wire_type == 2:
-            bounds = _read_length_delimited_proto_value(data, value_offset)
-            if bounds is None:
-                return None if sample_is_prefix else False
-            length, value_start, value_end, actual_value_end = bounds
-            if actual_value_end > len(data):
-                if field_number == 2:
-                    return None if sample_is_prefix and has_specification_version else False
-                if field_number in _COREML_MODEL_TYPE_FIELDS and length > 0:
-                    return True if has_specification_version and has_description else None
-                return None if sample_is_prefix else False
-            if field_number == 2:
-                description_status = _looks_like_coreml_description_proto_prefix(data[value_start:value_end])
-                if description_status is True:
-                    has_description = True
-                elif description_status is None:
-                    return None
-                else:
-                    return False
-            elif (
-                field_number in _COREML_MODEL_TYPE_FIELDS
-                and length > 0
-                and _looks_like_proto_message_prefix(data[value_start:value_end])
-            ):
-                has_model_type = True
-            offset = actual_value_end
-        elif wire_type == 3:
-            group_result = _skip_coreml_proto_group(
-                data,
-                value_offset,
-                field_number,
-                remaining_fields=_COREML_MAX_MODEL_PREFIX_FIELDS - fields_seen - 1,
-            )
-            if group_result == _COREML_GROUP_BUDGET_EXHAUSTED:
-                return None
-            if group_result == _COREML_GROUP_INCOMPLETE:
-                return None if sample_is_prefix else False
-            if group_result == _COREML_GROUP_MALFORMED:
+        if wire == 4:
+            if not groups or groups.pop() != number:
                 return False
-            offset, group_fields_seen = group_result
-            fields_seen += group_fields_seen
-        else:
-            next_offset = _skip_proto_value(data, value_offset, wire_type)
-            if next_offset is None:
-                return None if sample_is_prefix else False
-            offset = next_offset
+            continue
+        if wire not in _COREML_PROTO_PREFIX_WIRE_TYPES:
+            return False
 
-        fields_seen += 1
-        if has_specification_version and has_description and has_model_type:
+        # Fields inside an unknown group cannot establish or contradict model identity.
+        if description and not groups and wire == 2 and number in _COREML_DESCRIPTION_FIELD_HINTS:
+            return True
+        if groups or description or (number not in (1, 2) and number not in _COREML_MODEL_TYPE_FIELDS):
+            if wire == 3:
+                groups.append(number)
+            else:
+                next_offset = _skip_proto_value(data, offset, wire)
+                if next_offset is None:
+                    return incomplete
+                offset = next_offset
+            continue
+
+        if number == 1:
+            if wire != 0:
+                return False
+            version = _read_proto_varint(data, offset)
+            if version is None:
+                return incomplete
+            value, offset = version
+            has_version = 0 < value <= _COREML_MAX_SPECIFICATION_VERSION
+        else:
+            if wire != 2:
+                return False
+            bounds = _read_length_delimited_proto_value(data, offset)
+            if bounds is None:
+                return incomplete
+            _, start, end, offset = bounds
+            if offset > len(data):
+                if number == 2:
+                    return incomplete if has_version else False
+                return True if has_version and has_description else None
+            if number == 2:
+                matched = _looks_like_coreml_description_proto_prefix(data[start:end])
+                if matched is not True:
+                    return matched
+                has_description = True
+            elif _looks_like_proto_message_prefix(data[start:end]):
+                has_model_type = True
+
+        if has_version and has_description and has_model_type:
             return True
 
-    if has_specification_version and has_description and has_model_type:
-        return True
-    if sample_is_prefix or fields_seen >= _COREML_MAX_MODEL_PREFIX_FIELDS:
-        return None
-    return False
+    # The budget expired. Only a complete description outside a group can reject the candidate.
+    return incomplete if description and not groups else None
+
+
+_looks_like_coreml_model_proto_prefix = partial(_probe_coreml_message, description=False)
+_looks_like_coreml_description_proto_prefix = partial(_probe_coreml_message, description=True)
 
 
 def _looks_like_coreml_model_file(path: Path, size: int) -> bool | None:

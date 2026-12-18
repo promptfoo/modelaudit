@@ -359,7 +359,7 @@ class TestJITScriptDetector:
         monkeypatch.setattr(
             JITScriptDetector,
             "_contextual_dangerous_builtin_sources",
-            staticmethod(lambda _data: {"eval": contextual_source}),
+            staticmethod(lambda _data, *, limits=None: {"eval": contextual_source}),
         )
 
         findings = detector._extract_and_check_python_code(b"\x00", "Test", "payload.pt")
@@ -8443,6 +8443,131 @@ class TestJITScriptDetector:
         _assert_eval_body_detected(prefix + "return callbacks[0](value)")
         _assert_benign_body_no_builtin(prefix + "callbacks[0] = len\n    return callbacks[0](value)")
 
+    @pytest.mark.parametrize(
+        "expression",
+        [
+            "list([(p.reverse(),len)[1]]) + [] + []",
+            "list([(p.reverse(),len)[1]])[1:][:] + [] + []",
+            "([(p.reverse(),len)[1]] + [])[0:0][::1] + [] + []",
+            "([(p.reverse(),len)[1]] + [] + [])[1:1]" + " + []" * 6,
+            "list([(p.reverse(),len)[1]]) * 1 + []",
+            "[] + list([(p.reverse(),len)[1]]) + []",
+            "list([(p.reverse(),len)[1]])" + " + []" * 16,
+            "list([(p.reverse(),len)[1]])" + " + []" * 64,
+            "dict([('x', list([(p.reverse(), len)[1]]))])['x'] + [] + [] + [] + []",
+            "[(p.reverse(),len)[1]] * 0 + [] + [] + []",
+            "dict([('x',list([(p.reverse(),len)[1]]) + [] + [])])",
+        ],
+    )
+    def test_sequence_binding_preserves_operand_order(self, expression: str) -> None:
+        setup = f"p = [len, eval]\n    x = {expression}\n    "
+        _assert_eval_body_detected(setup + "return p[0](value)")
+        _assert_benign_body_no_builtin(setup + "return p[1](value)")
+
+    def test_comprehension_target_and_method_rotate_the_same_list(self) -> None:
+        setup = (
+            "p = [len, eval, len]\n    "
+            "x = [([len for p[0], p[1], p[2] in [(p[1], p[2], p[0])]], len)[1]] + [] + []\n    "
+            "y = list([(p.append(p.pop(0)), len)[1]]) + [] + []\n    "
+        )
+        _assert_eval_body_detected(setup + "return p[2](value)")
+        _assert_benign_body_no_builtin(setup + "return p[1](value)")
+
+    def test_grouping_accounts_for_calls_with_indexed_defaults(self) -> None:
+        setup = (
+            "p = []\n    def h(k=(p.reverse(),len)[1]): return k\n    "
+            "p = [len, eval]\n    x = h([]) + [] + []\n    y = list([(p.reverse(),len)[1]]) + [] + []\n    "
+        )
+        _assert_eval_body_detected(setup + "return p[0](value)")
+        _assert_benign_body_no_builtin(setup + "return p[1](value)")
+
+    def test_rebound_function_default_preserves_earlier_findings(self) -> None:
+        source = (
+            "def f(v):\n    p=[len,eval]\n    x=list([(p.reverse(),len)[1]])+[]+[]\n    return p[0](v)\n"
+            "def h(k=3): return k\ndef h(k=h()): return k\npad=h()\n"
+        )
+        detector = JITScriptDetector()
+        assert any(f.builtin == "eval" for f in detector.scan_model(source.encode(), "pytorch", "payload.bin"))
+        control = detector.scan_model(source.replace("p[0]", "p[1]").encode(), "pytorch", "payload.bin")
+        assert not any(f.builtin == "eval" for f in control)
+        assert any(f.type == "analysis_incomplete" for f in control)
+
+    def test_plain_forward_sum_keeps_complete_coverage(self) -> None:
+        total = " + ".join(f"self.w{i}(x)" for i in range(32))
+        source = f"def forward(self, x):\n    z = {total}\n    return z\n"
+        findings = JITScriptDetector().scan_model(source.encode(), "pytorch", "payload.bin")
+        assert not any(f.type == "analysis_incomplete" for f in findings)
+
+    def test_inert_literal_does_not_force_flattening(self) -> None:
+        padding = "def pad():\n    a = [(0,len)[1]][:0]" + " + []" * 18 + "\n"
+        payload = "def f(v):\n    p = [len, eval]\n    x = list([(p.reverse(),len)[1]]) + [] + []\n    return p[0](v)\n"
+        for source in (padding + payload, payload + padding):
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source)) == {"eval"}
+            benign = source.replace("p[0]", "p[1]")
+            assert not JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(benign))
+
+    @pytest.mark.parametrize("prefix", [b"", b"\x00\xff"])
+    def test_sequence_work_limit_marks_analysis_incomplete(self, prefix: bytes) -> None:
+        payload = b"def payload(v):\n    p=[len,eval]\n    x=list([(p.reverse(),len)[1]])+[]+[]\n    return p[0](v)\n"
+        padding = b"z=[(len([]),len)[1]][:0]" + b"+[]" * 9
+        detector = JITScriptDetector()
+        findings = detector.scan_model(prefix + payload + padding, "pytorch", "payload.bin")
+        assert sum(f.details.get("reason") == "jit_sequence_work_limit" for f in findings) == 1
+        simple = detector.scan_model(prefix + payload, "pytorch", "payload.bin")
+        assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in simple)
+        assert not any(f.type == "analysis_incomplete" for f in simple)
+
+    def test_marker_free_code_keeps_incomplete_sequence_analysis(self) -> None:
+        source = (
+            b"pass;apply=lambda cb: cb(v);p=[len,apply];q=[len]*256;y=list([len])"
+            + b"+q" * 10
+            + b";x=list([(p.reverse(),len)[1]])+[]+[];p[0](eval)\n"
+        )
+        findings = JITScriptDetector().scan_model(source, "pytorch", "payload.bin")
+        assert any(f.details.get("reason") == "jit_sequence_work_limit" for f in findings)
+
+    def test_expensive_unknown_lengths_retry_with_consistent_bindings(self) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor, _SequenceWorkLimit
+
+        # Both statements reverse the list. Replaying just one swaps the two callbacks.
+        first = "x = list([(p.reverse(), len)[1]]) + [] + []"
+        second = "y = [(p.reverse(), len)[1]] * 0" + " + []" * 12
+        for a, b in ((first, second), (second, first)):
+            source = f"p = [eval, len]\n{a}\n{b}\np[0](value)"
+            tree = ast.parse(source)
+            with pytest.raises(_SequenceWorkLimit):
+                _DangerousBuiltinCallVisitor({"eval"}).visit(tree)
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree) == {"eval"}
+            benign = source.replace("p[0]", "p[1]")
+            assert not JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(benign))
+
+    def test_repeated_aliased_operands_limit_reindexing(self) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor, _SequenceWorkLimit
+
+        source = "p = [len] * 256\nitems = [(p.reverse(), len)[1]]" + " + p" * 32 + "\neval(value)"
+        tree = ast.parse(source)
+        with pytest.raises(_SequenceWorkLimit):
+            _DangerousBuiltinCallVisitor({"eval"}).visit(tree)
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree) == {"eval"}
+
+    def test_sequence_mutation_does_not_rescan_each_prefix(self) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        class CountingVisitor(_DangerousBuiltinCallVisitor):
+            comparisons = 0
+
+            @classmethod
+            def _container_path_element_matches(cls, element: object, key: object) -> bool:
+                cls.comparisons += 1
+                return super()._container_path_element_matches(element, key)
+
+        visitor = CountingVisitor({"eval"})
+        size = 32
+        source = "p = [" + "len," * (size - 1) + "eval]\np.reverse()\np[0](value)"
+        visitor.visit(ast.parse(source))
+        assert visitor.findings == {"eval"}
+        assert visitor.comparisons <= 4 * size
+
     def test_arithmetic_chain_does_not_revisit_every_prefix(self) -> None:
         from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
 
@@ -10215,3 +10340,39 @@ def test_dotted_data_keeps_framed_import_without_assignment_scan(
     prefix = b"N.  " * 4096 + suffix + b"\x00"
     starts = jit_script_module._embedded_python_start_offsets(prefix + b"import os\n", 0)
     assert list(starts) == [len(prefix)]
+
+
+@pytest.mark.parametrize("separator", [" and ", " or ", " < "])
+def test_uncertain_writes_scan_each_chain_suffix_once(separator: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    walk = ast.walk
+    visits = 0
+
+    def count_walk(node: ast.AST) -> Iterator[ast.AST]:
+        nonlocal visits
+        visits += 1
+        yield from walk(node)
+
+    monkeypatch.setattr(ast, "walk", count_walk)
+    chain = separator.join(["enabled"] * 80)
+    uncertain = jit_script_module._statement_has_uncertain_expression_execution
+    assert not uncertain(ast.parse(chain + separator + "print(value)"))
+    assert visits <= 81
+    assert uncertain(ast.parse(chain + separator + "setattr(wb, 'open', print)"))
+
+
+@pytest.mark.parametrize(
+    ("expression", "calls", "uncertain"),
+    [
+        ("False and flag and setattr(x, 'f', print)", [], True),
+        ("True or setattr(x, 'f', print)", [], False),
+        ("False or setattr(x, 'f', print)", ["setattr"], False),
+        ("1 > 2 < flag < setattr(x, 'f', print)", [], False),
+        ("1 < 2 < flag < setattr(x, 'f', print)", ["setattr"], True),
+        ("flag and False and setattr(x, 'f', print)", ["setattr"], True),
+    ],
+)
+def test_late_call_reachability_and_uncertain_member_writes(expression: str, calls: list[str], uncertain: bool) -> None:
+    statement = ast.parse(expression)
+    assert jit_script_module._statement_has_uncertain_expression_execution(statement) is uncertain
+    found = jit_script_module._deterministically_executed_expression_calls(ast.parse(expression, mode="eval").body)
+    assert [ast.unparse(call.func) for call in found] == calls

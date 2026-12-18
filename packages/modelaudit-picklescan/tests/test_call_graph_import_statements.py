@@ -5967,21 +5967,41 @@ def test_call_graph_walkers_preserve_partial_calls_with_coverage_error(
     monkeypatch.setattr(call_graph, "_resolve_function_target", lambda name: name)
     ignored = "entry" if edge == "ignored-import" else None
     with pytest.raises(call_graph._CallGraphAnalysisLimitError, match="incomplete node") as caught:
-        if walker == "main":
-            call_graph._find_matching_call_path(
-                "entry",
-                call_graph._rce_sink,
-                import_execution_fallback_allowed=True,
-                ignored_direct_import_from=ignored,
-            )
-        else:
-            call_graph._find_short_matching_call_path(
-                "entry",
-                call_graph._rce_sink,
-                ignored_direct_import_from=ignored,
-            )
+        call_graph._find_matching_call_path(
+            "entry",
+            call_graph._rce_sink,
+            import_execution_fallback_allowed=walker == "main",
+            ignored_direct_import_from=ignored,
+            short=walker == "short",
+        )
     expected = ("entry", sink) if edge == "rce" or (walker == "main" and edge == "import") else None
     assert caught.value.partial_path == expected
+
+
+def test_lookahead_misses_are_local_to_one_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    functions = tuple(f"helper_{i}" for i in range(8))
+    graph = dict.fromkeys(functions, functions)
+    visits = 0
+
+    def calls_for(name: str) -> tuple[str, ...]:
+        nonlocal visits
+        visits += 1
+        return graph[name]
+
+    monkeypatch.setattr(call_graph, "_calls_for_function", calls_for)
+    monkeypatch.setattr(call_graph, "_resolve_function_target", lambda name: name)
+    start = functions[0]
+    assert call_graph._find_matching_call_path(start, call_graph._rce_sink) is None
+    # One full walk and at most one short walk per distinct callee.
+    assert visits <= len(functions) * (1 + len(functions))
+
+    graph[functions[-1]] = ("os.system",)
+    assert call_graph._find_matching_call_path(start, call_graph._rce_sink) == (
+        start,
+        start,
+        functions[-1],
+        "os.system",
+    )
 
 
 @pytest.mark.parametrize("sink", ["wrapper.tk.call", "builtins.eval"])

@@ -2330,3 +2330,66 @@ def test_sarif_distinguishes_nested_post_budget_globals_at_same_offset() -> None
     assert fingerprint("os", "password=first-token", True) == fingerprint("os", "password=fresh-token", True)
     assert fingerprint("os", "a/" * 1024, True) == fingerprint("os", "b/" * 1024, True)
     assert fingerprint("os", "system", True) != fingerprint("os", "popen", True)
+
+
+def test_sarif_resolves_pending_hashes_before_reporting_coverage() -> None:
+    class PendingMetadata(FileMetadataModel):
+        def __getattribute__(self, name: str) -> Any:
+            if name == "file_hashes":
+                if super().__getattribute__(name) is None:
+                    self.file_hashes = FileHashesModel(sha256="b" * 64)
+                    return None
+                self.scan_outcome = "inconclusive"
+            return super().__getattribute__(name)
+
+    result = create_initial_audit_result()
+    result.files_scanned = 1
+    result.assets = [AssetModel(path="model.pkl", type="pickle")]
+    result.file_metadata["model.pkl"] = PendingMetadata()
+    (run,) = json.loads(format_sarif_output(result, ["model.pkl"]))["runs"]
+    (invocation,) = run["invocations"]
+    assert invocation["exitCode"] == 2
+    assert invocation["executionSuccessful"] is False
+    assert invocation["properties"]["incompleteCoverage"] is True
+    assert run["artifacts"][0]["hashes"] == {"sha-256": "b" * 64}
+
+
+@pytest.mark.parametrize("field", ["type", "message", "why"])
+def test_rule_defaults_reflect_severity_resolved_by_the_description(field: str) -> None:
+    class DeferredIssue(Issue):
+        def __getattribute__(self, name: str) -> Any:
+            if name == field:
+                self.severity = IssueSeverity.CRITICAL
+            return super().__getattribute__(name)
+
+    result = create_initial_audit_result()
+    result.issues = [DeferredIssue(message="Unsafe pickle", rule_code="S201", severity=IssueSeverity.INFO)]
+    run = json.loads(format_sarif_output(result, ["model.pkl"]))["runs"][0]
+
+    finding = run["results"][0]
+    rule = run["tool"]["driver"]["rules"][finding["ruleIndex"]]
+    assert (
+        finding["level"] == rule["defaultConfiguration"]["level"] == rule["properties"]["problem.severity"] == "error"
+    )
+    assert finding["rank"] == rule["defaultConfiguration"]["rank"] == 90
+    assert run["invocations"][0]["exitCode"] == 1
+
+
+def test_sarif_uses_resolved_issue_fields_for_rule_identity_and_remediation() -> None:
+    class PendingIssue(Issue):
+        recommendation: str | None = None
+
+        def __getattribute__(self, name: str) -> Any:
+            current = super().__getattribute__(name)
+            if current is None and name in {"type", "why", "recommendation"}:
+                setattr(self, name, {"type": "pickle", "why": "Unsafe", "recommendation": "Remove"}[name])
+            return current
+
+    result = create_initial_audit_result()
+    result.issues = [PendingIssue(message="Dangerous import", severity=IssueSeverity.CRITICAL)]
+    (run,) = json.loads(format_sarif_output(result, ["model.pkl"]))["runs"]
+    (finding,) = run["results"]
+    rule = run["tool"]["driver"]["rules"][finding["ruleIndex"]]
+    assert finding["ruleId"] == rule["id"] == "MAPICKLE"
+    assert rule["help"]["text"] == "Unsafe"
+    assert finding["fixes"][0]["description"]["text"] == "Remove"

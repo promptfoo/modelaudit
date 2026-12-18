@@ -122,6 +122,13 @@ class ScannerSelectionPolicy:
         """Return whether a canonical scanner ID may run."""
         return scanner_id is not None and (not self.active or scanner_id in self.enabled_scanner_ids)
 
+    def allows_embedded(self, scanner_id: str, result: ScanResult, path: str, *, context: str) -> bool:
+        """Check a candidate embedded analysis and record the reason if it was excluded."""
+        if self.allows(scanner_id):
+            return True
+        add_scanner_selection_skip_check(result, path, scanner_id, self, context=context)
+        return False
+
     def to_config(self) -> dict[str, Any]:
         """Return a stable, JSON-friendly config payload."""
         return {

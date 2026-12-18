@@ -17,7 +17,6 @@ import re
 import textwrap
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
@@ -26,6 +25,7 @@ from modelaudit.detectors._jit_builtins import (
     _BUILTINS_MODULE_NAMES,
     _ClassInstanceBuiltinVisitor,
     _DangerousBuiltinCallVisitor,
+    _SequenceWorkLimit,
     _visit_callable_defaults,
 )
 from modelaudit.utils.helpers.evidence import format_evidence_string
@@ -221,6 +221,7 @@ _TYPED_PROOF_MEMBER_NAMES = frozenset(
 _TYPED_STATE_MEMBER_NAMES = _TYPED_PROOF_MEMBER_NAMES | frozenset({"_dlltype"})
 _EMBEDDED_PYTHON_BYTE_LIMIT_REASON = "jit_embedded_python_byte_limit"
 _EMBEDDED_PYTHON_SNIPPET_LIMIT_REASON = "jit_embedded_python_snippet_limit"
+_SEQUENCE_LIMIT_REASON = "jit_sequence_work_limit"
 _EMBEDDED_PYTHON_START_MARKERS = (
     b"def ",
     b"async def ",
@@ -4872,30 +4873,18 @@ def _static_late_truth_value(node: ast.AST, *, _remaining: int = 128) -> bool | 
     except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
         result = None
     if result is None and isinstance(node, ast.Compare):
-        result = True
         prior = node.left
         for operator, comparator in zip(node.ops, node.comparators, strict=True):
-            comparison = _static_late_comparison_value(prior, operator, comparator)
-            if comparison is None:
-                return None
-            if not comparison:
-                result = False
+            result = _static_late_comparison_value(prior, operator, comparator)
+            if result is not True:
                 break
             prior = comparator
     elif result is None and isinstance(node, ast.BoolOp):
-        result = not isinstance(node.op, ast.Or)
-        for index, operand in enumerate(node.values):
-            value = _static_late_truth_value(operand, _remaining=_remaining - 1)
-            if value is None:
-                return None
-            if isinstance(node.op, ast.And) and not value:
-                result = False
+        stop_at = isinstance(node.op, ast.Or)
+        for operand in node.values:
+            result = _static_late_truth_value(operand, _remaining=_remaining - 1)
+            if result is None or result is stop_at:
                 break
-            if isinstance(node.op, ast.Or) and value:
-                result = True
-                break
-            if index == len(node.values) - 1:
-                result = value
     elif result is None and isinstance(node, ast.IfExp):
         condition = _static_late_truth_value(node.test, _remaining=_remaining - 1)
         if condition is not None:
@@ -5118,21 +5107,38 @@ def _preceding_static_scalar_guard_value(candidate: bytes, header_start: int, na
 
 
 def _static_late_iter_truth(node: ast.AST) -> bool | None:
-    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set, ast.Dict)):
         try:
             ast.literal_eval(node)
         except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
             return None
-        return bool(node.elts)
-    if isinstance(node, ast.Dict):
-        try:
-            ast.literal_eval(node)
-        except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
-            return None
-        return bool(node.keys)
+        return bool(node.keys if isinstance(node, ast.Dict) else node.elts)
     if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
         return bool(node.value)
     return None
+
+
+def _short_circuit_operands(node: ast.BoolOp | ast.Compare, *, uncertain_only: bool) -> list[ast.expr]:
+    """Select reachable operands or only the suffix whose writes might be conditional.
+
+    The first unknown condition makes the entire suffix uncertain. Comparisons
+    stop at a proven false link. For write safety, keep the conservative check
+    for a later unknown even after a constant boolean operand.
+    """
+    operands = node.values if isinstance(node, ast.BoolOp) else node.comparators
+    for index in range(len(operands) - 1):
+        if isinstance(node, ast.Compare):
+            left = operands[index - 1] if index else node.left
+            result = _static_late_comparison_value(left, node.ops[index], operands[index])
+            stop = result is False
+        else:
+            result = _static_late_truth_value(operands[index])
+            stop = not uncertain_only and result != isinstance(node.op, ast.And)
+        if result is None:
+            return operands[index + 1 :] if uncertain_only else operands
+        if stop:
+            return [] if uncertain_only else operands[: index + 1]
+    return [] if uncertain_only else operands
 
 
 def _deterministically_executed_expression_nodes(
@@ -5195,33 +5201,10 @@ def _deterministically_executed_expression_nodes(
                 branch_nodes.append(current.body if condition else current.orelse)
             pending.extend(reversed(branch_nodes))
             continue
-        if isinstance(current, ast.Compare):
-            evaluated_nodes = [current.left]
-            prior = current.left
-            for index, (operator, comparator) in enumerate(zip(current.ops, current.comparators, strict=True)):
-                evaluated_nodes.append(comparator)
-                comparison = _static_late_comparison_value(prior, operator, comparator)
-                if comparison is False:
-                    break
-                if comparison is None:
-                    evaluated_nodes.extend(current.comparators[index + 1 :])
-                    break
-                prior = comparator
-            pending.extend(reversed(evaluated_nodes))
-            continue
-        if isinstance(current, ast.BoolOp):
-            evaluated_operands: list[ast.AST] = []
-            for index, operand in enumerate(current.values):
-                evaluated_operands.append(operand)
-                value = _static_late_truth_value(operand)
-                if value is None:
-                    evaluated_operands.extend(current.values[index + 1 :])
-                    break
-                if isinstance(current.op, ast.And) and not value:
-                    break
-                if isinstance(current.op, ast.Or) and value:
-                    break
-            pending.extend(reversed(evaluated_operands))
+        if isinstance(current, (ast.Compare, ast.BoolOp)):
+            pending.extend(reversed(_short_circuit_operands(current, uncertain_only=False)))
+            if isinstance(current, ast.Compare):
+                pending.append(current.left)
             continue
         pending.extend(reversed(list(ast.iter_child_nodes(current))))
     return nodes
@@ -5383,25 +5366,12 @@ def _statement_has_uncertain_expression_execution(
                 contains_conditional_member_write(current.body) or contains_conditional_member_write(current.orelse)
             ):
                 return True
-        elif isinstance(current, ast.BoolOp):
-            for index, operand in enumerate(current.values[:-1]):
-                if _static_late_truth_value(operand) is None and any(
-                    contains_conditional_member_write(candidate) for candidate in current.values[index + 1 :]
-                ):
-                    return True
-        elif isinstance(current, ast.Compare):
-            prior = current.left
-            for index, (operator, comparator) in enumerate(
-                zip(current.ops[:-1], current.comparators[:-1], strict=True)
+        elif isinstance(current, (ast.BoolOp, ast.Compare)):
+            if any(
+                contains_conditional_member_write(item)
+                for item in _short_circuit_operands(current, uncertain_only=True)
             ):
-                comparison = _static_late_comparison_value(prior, operator, comparator)
-                if comparison is None and any(
-                    contains_conditional_member_write(candidate) for candidate in current.comparators[index + 1 :]
-                ):
-                    return True
-                if comparison is False:
-                    break
-                prior = comparator
+                return True
         elif (
             isinstance(current, ast.Call)
             and _eager_generator_consumer_name(current.func, eager_generator_consumers) is not None
@@ -13760,7 +13730,9 @@ class JITScriptDetector:
         """Return whether parsed Python contains modeled dangerous operations."""
         if _resolve_alias_aware_high_risk_calls(tree):
             return True
-        if JITScriptDetector._dangerous_builtin_calls_in_tree(tree):
+        # Retain source without a marker when the alias pass needs to report a limit.
+        limits: set[str] = set()
+        if JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) or limits:
             return True
 
         for node in ast.walk(tree):
@@ -13791,23 +13763,33 @@ class JITScriptDetector:
         return import_pattern.search(source) is not None or from_pattern.search(source) is not None
 
     @staticmethod
-    def _dangerous_builtin_calls_in_tree(tree: ast.AST) -> set[str]:
+    def _dangerous_builtin_calls_in_tree(tree: ast.AST, *, limits: set[str] | None = None) -> set[str]:
         dangerous_builtins = set(DANGEROUS_BUILTINS)
-
-        visitor = _DangerousBuiltinCallVisitor(dangerous_builtins)
-        try:
-            visitor.visit(tree)
-        except RecursionError:
-            return visitor.findings
-        class_visitor = _ClassInstanceBuiltinVisitor(dangerous_builtins)
-        # Keep both visitors' findings up to the recursion limit.
-        with suppress(RecursionError):
-            class_visitor.visit(tree)
-        visitor.findings.update(class_visitor.findings)
-        return visitor.findings
+        # Literal indexing can visit earlier elements, including in a callee's
+        # defaults. Ordinary arithmetic need not reconstruct intermediate sums.
+        ordered = any(
+            isinstance(child, ast.comprehension)
+            or (isinstance(child, ast.Subscript) and isinstance(child.value, (ast.List, ast.Tuple)))
+            for child in ast.walk(tree)
+        )
+        while True:
+            visitor = _DangerousBuiltinCallVisitor(dangerous_builtins, ordered=ordered)
+            class_visitor = _ClassInstanceBuiltinVisitor(dangerous_builtins, ordered=ordered)
+            try:
+                visitor.visit(tree)
+                class_visitor.visit(tree)
+            except (_SequenceWorkLimit, RecursionError) as exc:
+                if limits is not None:
+                    limits.add(_SEQUENCE_LIMIT_REASON)
+                if ordered and isinstance(exc, _SequenceWorkLimit):
+                    # Different statements can mutate the same aliases. Retry
+                    # the entire tree from fresh bindings in one consistent mode.
+                    ordered = False
+                    continue
+            return visitor.findings | class_visitor.findings
 
     @staticmethod
-    def _contextual_dangerous_builtin_sources(data: bytes) -> dict[str, str]:
+    def _contextual_dangerous_builtin_sources(data: bytes, *, limits: set[str] | None = None) -> dict[str, str]:
         """Return builtin calls that require framed prefix alias context."""
         sources: dict[str, str] = {}
         if not any(builtin.encode("utf-8") in data for builtin in DANGEROUS_BUILTINS):
@@ -13819,7 +13801,7 @@ class JITScriptDetector:
             parsed_snippet = _parse_embedded_python_snippet(code_str)
             if parsed_snippet is None:
                 continue
-            for builtin in JITScriptDetector._dangerous_builtin_calls_in_tree(parsed_snippet[0]):
+            for builtin in JITScriptDetector._dangerous_builtin_calls_in_tree(parsed_snippet[0], limits=limits):
                 sources.setdefault(builtin, code_str)
         return sources
 
@@ -14094,8 +14076,11 @@ class JITScriptDetector:
             for match, _span, _real_ranges in prioritized_matches
             for _name, probe in _PROVEN_HIGH_RISK_CALL_PROBES.values()
         )
+        builtin_limits: set[str] = set()
         contextual_builtin_sources = (
-            {} if has_proven_priority_candidate else self._contextual_dangerous_builtin_sources(bounded)
+            {}
+            if has_proven_priority_candidate
+            else self._contextual_dangerous_builtin_sources(bounded, limits=builtin_limits)
         )
         parsed_snippet_spans: list[tuple[int, int]] = []
         skips_unbounded_ast_prepass = len(bounded) > _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES and (
@@ -14126,7 +14111,7 @@ class JITScriptDetector:
                     }
                 bounded_high_risk_calls.difference_update(bounded_suppressed_calls)
                 bounded_high_risk_calls.update(bounded_explicit_high_risk_calls)
-                bounded_builtin_calls = self._dangerous_builtin_calls_in_tree(bounded_tree)
+                bounded_builtin_calls = self._dangerous_builtin_calls_in_tree(bounded_tree, limits=builtin_limits)
             except (SyntaxError, UnicodeDecodeError, ValueError):
                 # Binary model blobs commonly contain non-Python framing bytes; keep
                 # raw pattern detection active and fall back to extracted snippets.
@@ -14176,7 +14161,7 @@ class JITScriptDetector:
                     self._dangerous_imports_in_tree(parsed_snippet[0]) if parsed_snippet is not None else None
                 )
                 parsed_builtin_calls = (
-                    self._dangerous_builtin_calls_in_tree(parsed_snippet[0])
+                    self._dangerous_builtin_calls_in_tree(parsed_snippet[0], limits=builtin_limits)
                     if parsed_snippet is not None and not proven_high_risk_calls
                     else set()
                     if parsed_snippet is not None
@@ -14285,6 +14270,16 @@ class JITScriptDetector:
             snippet_builtin_calls.add(builtin)
             if builtin not in reported_builtins:
                 report_builtin(builtin, code_str)
+
+        if _SEQUENCE_LIMIT_REASON in builtin_limits:
+            findings.append(
+                _embedded_python_analysis_incomplete_finding(
+                    framework=framework,
+                    context=context,
+                    reason=_SEQUENCE_LIMIT_REASON,
+                    message="Embedded Python alias analysis exceeded its sequence work or recursion limit",
+                )
+            )
 
         uncovered_omitted_spans = [
             span for span in omitted_budgeted_spans if not _is_span_inside_parsed_spans(span, parsed_snippet_spans)
