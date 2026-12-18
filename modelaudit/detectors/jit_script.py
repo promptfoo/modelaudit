@@ -262,22 +262,17 @@ _PRIORITY_CALL_MEMBER_NAMES = frozenset(
         "oledll",
     }
 )
-_PRIORITY_EMBEDDED_PYTHON_IMPORT_PATTERN = re.compile(
-    rb"(?m)^\s*(?:"
+_PYTHON_BOUNDARY = rb"(?<![A-Za-z0-9_'\".])"
+_PRIORITY_IMPORT = (
+    rb"(?:"
     rb"import\s+(?:[a-z_][\w.]*(?:\s+as\s+[a-z_]\w*)?\s*,(?:\s|\\\r?\n)*)*(?:"
     + _PRIORITY_EMBEDDED_PYTHON_MODULE_PATTERN
     + rb")(?:[.\s,]|$)|"
     rb"from\s+(?:" + _PRIORITY_EMBEDDED_PYTHON_MODULE_PATTERN + rb")(?:[.\s]|\\\r?\n|$)"
     rb")"
 )
-_PRIORITY_EMBEDDED_PYTHON_IMPORT_START_PATTERN = re.compile(
-    rb"(?<![A-Za-z0-9_'\".])(?:"
-    rb"import\s+(?:[a-z_][\w.]*(?:\s+as\s+[a-z_]\w*)?\s*,(?:\s|\\\r?\n)*)*(?:"
-    + _PRIORITY_EMBEDDED_PYTHON_MODULE_PATTERN
-    + rb")(?:[.\s,]|$)|"
-    rb"from\s+(?:" + _PRIORITY_EMBEDDED_PYTHON_MODULE_PATTERN + rb")(?:[.\s]|\\\r?\n|$)"
-    rb")"
-)
+_PRIORITY_EMBEDDED_PYTHON_IMPORT_PATTERN = re.compile(rb"(?m)^\s*" + _PRIORITY_IMPORT)
+_PRIORITY_EMBEDDED_PYTHON_IMPORT_START_PATTERN = re.compile(_PYTHON_BOUNDARY + _PRIORITY_IMPORT)
 _PASSIVE_PRIORITY_PRINT_ASSIGNMENT_PATTERN = re.compile(
     rb"([A-Za-z_]\w*)\s*=\s*print\s*\(\s*([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s*\)"
 )
@@ -288,9 +283,8 @@ _EMBEDDED_PYTHON_ASSIGNMENT_VALUE_LINE_PATTERN = (
     + str(_MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES).encode("ascii")
     + rb"}(?:\r?\n|$))"
 )
-_EMBEDDED_PYTHON_ASSIGNMENT_VALUE_START_PATTERN = (
-    rb"(?=[ \t]*(?:[A-Za-z0-9_\"'({\[\-+~.]|\\\r?\n))" + _EMBEDDED_PYTHON_ASSIGNMENT_VALUE_LINE_PATTERN
-)
+_ASSIGNMENT_VALUE = rb"[ \t]*(?:[A-Za-z0-9_\"'({\[\-+~.]|\\\r?\n)"
+_POSSIBLE_ASSIGNMENT = re.compile(b"=" + _ASSIGNMENT_VALUE)
 _EMBEDDED_PYTHON_CONTEXT_EXPR_BYTES_PATTERN = rb"[^\]\r\n#\x00-\x08\x0b-\x1f\x7f]+"
 _EMBEDDED_PYTHON_CONTEXT_ANNOTATION_PATTERN = rb"[^=\r\n#\x00-\x08\x0b-\x1f\x7f]+"
 _EMBEDDED_PYTHON_CONTEXT_ASSIGNMENT_LHS_PATTERN = (
@@ -299,38 +293,25 @@ _EMBEDDED_PYTHON_CONTEXT_ASSIGNMENT_LHS_PATTERN = (
     rb"[\(\[][A-Za-z_][^=\r\n#\x00-\x08\x0b-\x1f\x7f]*[\)\]])"
 )
 _EMBEDDED_PYTHON_BLOCK_PATTERN = re.compile(rb"def\s+\w+\s*\([^)]*\):[^}\x00]+|class\s+\w+[^}\x00]+")
-_EMBEDDED_PYTHON_START_PATTERN = re.compile(
-    rb"(?<![A-Za-z0-9_'\".])"
-    rb"(?:(?:async\s+)?def\s+\w+|class\s+\w+|import\s+[A-Za-z_][\w.]*|"
-    rb"from\s+[A-Za-z_][\w.]*(?:\s|\\\r?\n)+import|(?:globals|locals)\s*\()"
-    rb"|(?<![A-Za-z0-9_'\".])"
-    + _EMBEDDED_PYTHON_CONTEXT_ASSIGNMENT_LHS_PATTERN
-    + rb"\s*"
-    + _EMBEDDED_PYTHON_ASSIGNMENT_OPERATOR_PATTERN
-    + _EMBEDDED_PYTHON_ASSIGNMENT_VALUE_START_PATTERN
-    + rb"|(?<![A-Za-z0-9_'\".])(?:async\s+)?for\s+[^:\n]+:"
-    rb"|(?<![A-Za-z0-9_'\".])match\s+[^:\n]+:"
-    rb"|(?<![A-Za-z0-9_'\".])\(\s*lambda\b"
-    rb"|(?<![A-Za-z0-9_'\".])next\s*\("
+_ASSIGNMENT = _EMBEDDED_PYTHON_CONTEXT_ASSIGNMENT_LHS_PATTERN + rb"\s*" + _EMBEDDED_PYTHON_ASSIGNMENT_OPERATOR_PATTERN
+_ASSIGNMENT_START = _ASSIGNMENT + b"(?=" + _ASSIGNMENT_VALUE + b")" + _EMBEDDED_PYTHON_ASSIGNMENT_VALUE_LINE_PATTERN
+_STATEMENT_START = (
+    rb"(?:async\s+)?def\s+\w+|class\s+\w+|import\s+[A-Za-z_][\w.]*|"
+    rb"from\s+[A-Za-z_][\w.]*(?:\s|\\\r?\n)+import|(?:globals|locals)\s*\("
 )
+_LOOP_OR_CALL = rb"(?:async\s+)?for\s+[^:\n]+:|match\s+[^:\n]+:|\(\s*lambda\b|next\s*\("
+_EMBEDDED_PYTHON_START_PATTERN = re.compile(
+    _PYTHON_BOUNDARY + rb"(?:" + _STATEMENT_START + b"|" + _ASSIGNMENT_START + b"|" + _LOOP_OR_CALL + b")"
+)
+_NON_ASSIGNMENT_START = re.compile(_PYTHON_BOUNDARY + rb"(?:" + _STATEMENT_START + b"|" + _LOOP_OR_CALL + b")")
 _UNAMBIGUOUS_EMBEDDED_PYTHON_START_PATTERN = re.compile(
-    rb"(?:(?:async\s+)?def\s+\w+\s*[\[(]|"
-    rb"class\s+\w+\s*[\[(:]|"
+    rb"(?:async\s+)?def\s+\w+\s*[\[(]|class\s+\w+\s*[\[(:]|"
     rb"import\s+[A-Za-z_][\w.]*(?:\s*(?:,|as\b|\\\r?\n|\r?\n|$))|"
     rb"from\s+[A-Za-z_][\w.]*(?:\s|\\\r?\n)+import(?:\s|\\\r?\n)+(?:\(|[A-Za-z_*])|"
-    rb"(?:globals|locals)\s*\(|"
-    + _EMBEDDED_PYTHON_CONTEXT_ASSIGNMENT_LHS_PATTERN
-    + rb"\s*"
-    + _EMBEDDED_PYTHON_ASSIGNMENT_OPERATOR_PATTERN
-    + _EMBEDDED_PYTHON_ASSIGNMENT_VALUE_START_PATTERN
-    + rb"|(?:async\s+)?for\s+[^:\n]+:|match\s+[^:\n]+:|\(\s*lambda\b|next\s*\()"
+    rb"(?:globals|locals)\s*\(|" + _ASSIGNMENT_START + b"|" + _LOOP_OR_CALL
 )
 _EMBEDDED_PYTHON_CONTEXT_START_PATTERN = re.compile(
-    rb"(?<![A-Za-z0-9_'\".])(?:if\s+[^:\n]+\s*:|import\s+[A-Za-z_][\w.]*|from\s+[A-Za-z_][\w.]*|"
-    + _EMBEDDED_PYTHON_CONTEXT_ASSIGNMENT_LHS_PATTERN
-    + rb"\s*"
-    + _EMBEDDED_PYTHON_ASSIGNMENT_OPERATOR_PATTERN
-    + rb")"
+    _PYTHON_BOUNDARY + rb"(?:if\s+[^:\n]+\s*:|(?:import|from)\s+[A-Za-z_][\w.]*|" + _ASSIGNMENT + b")"
 )
 _EMBEDDED_PYTHON_COMPOUND_CONTEXT_START_PATTERN = re.compile(
     rb"(?<![A-Za-z0-9_'\".])if\s+[^:\n]+\s*:\s*(?:import|from)\s+"
@@ -351,9 +332,16 @@ _EmbeddedPythonCandidate = tuple[_EmbeddedPythonCandidateData, tuple[int, int], 
 _SelectedEmbeddedPythonCandidate = tuple[bytes, tuple[int, int], tuple[tuple[int, int], ...]]
 
 
+def _embedded_python_starts(data: bytes, offset: int = 0) -> Iterator[re.Match[bytes]]:
+    # All assignment operators end with "=" followed by a possible value.
+    # Otherwise avoid retrying a long dotted assignment target at every word.
+    pattern = _EMBEDDED_PYTHON_START_PATTERN if _POSSIBLE_ASSIGNMENT.search(data, offset) else _NON_ASSIGNMENT_START
+    return pattern.finditer(data, offset)
+
+
 def _embedded_python_start_offsets(data: bytes, start_offset: int) -> Iterator[int]:
     """Yield markers following source indentation or binary framing."""
-    for match in _EMBEDDED_PYTHON_START_PATTERN.finditer(data, start_offset):
+    for match in _embedded_python_starts(data, start_offset):
         cursor = match.start()
         while cursor > 0 and data[cursor - 1] in b" \t\r":
             cursor -= 1
@@ -445,6 +433,16 @@ def _is_redundant_forwarding_source_start(bounded: bytes, start: int) -> bool:
     )
 
 
+def _priority_sample(starts: set[int], budget: int) -> list[int]:
+    """Keep both ends when there are too many priority sites, giving an odd extra slot to the tail."""
+    ordered = sorted(starts)
+    if len(ordered) <= budget:
+        return ordered
+    leading = budget // 2
+    trailing = budget - leading
+    return ordered[:leading] + ordered[-trailing:]
+
+
 def _candidate_embedded_python_snippets(
     bounded: bytes,
     *,
@@ -452,20 +450,20 @@ def _candidate_embedded_python_snippets(
 ) -> list[_EmbeddedPythonCandidate]:
     candidates: list[_EmbeddedPythonCandidate] = []
     bounded_view = memoryview(bounded)
-    block_matches = list(_EMBEDDED_PYTHON_BLOCK_PATTERN.finditer(bounded))
-    block_spans = [match.span() for match in block_matches]
-    priority_block_starts = {
-        match.start()
-        for match in block_matches
-        if any(marker in match.group(0) for marker in _BUILTIN_ALIAS_CONTEXT_MARKERS)
-    }
+    block_spans: list[tuple[int, int]] = []
+    priority_block_starts: set[int] = set()
+    for block in _EMBEDDED_PYTHON_BLOCK_PATTERN.finditer(bounded):
+        block_spans.append(block.span())
+        block_data = block.group()
+        if any(marker in block_data for marker in _BUILTIN_ALIAS_CONTEXT_MARKERS):
+            priority_block_starts.add(block.start())
     priority_import_sites = _priority_import_sites(bounded)
     compound_import_ranges = [
         (header_start, import_offset)
         for import_offset, header_start in priority_import_sites
         if header_start is not None
     ]
-    compound_priority_starts: set[int] = set()
+    priority_starts: set[int] = set()
     continuation_header_starts: set[int] = set()
     for header_start, import_offset in compound_import_ranges:
         line_start = bounded.rfind(b"\n", 0, header_start) + 1
@@ -483,14 +481,14 @@ def _candidate_embedded_python_snippets(
             clause_keyword,
         )
         if clause_context:
-            compound_priority_starts.add(clause_context[0][0])
+            priority_starts.add(clause_context[0][0])
         elif clause_keyword in {b"else", b"elif", b"except", b"finally"}:
-            compound_priority_starts.add(import_offset)
+            priority_starts.add(import_offset)
         else:
-            compound_priority_starts.add(header_start)
-    ordinary_start_offsets: list[int] = []
+            priority_starts.add(header_start)
+    allowed_offsets = priority_starts.copy()
     compound_range_index = 0
-    for match in _EMBEDDED_PYTHON_START_PATTERN.finditer(bounded):
+    for match in _embedded_python_starts(bounded):
         start = match.start()
         if start in continuation_header_starts:
             continue
@@ -503,13 +501,8 @@ def _candidate_embedded_python_snippets(
             header_start, import_offset = compound_import_ranges[compound_range_index]
             if header_start < start <= import_offset:
                 continue
-        ordinary_start_offsets.append(start)
-    all_start_offsets = sorted(
-        {
-            *ordinary_start_offsets,
-            *compound_priority_starts,
-        }
-    )
+        allowed_offsets.add(start)
+    all_start_offsets = sorted(allowed_offsets)
     if (
         all_start_offsets
         and b"__future__" in bounded
@@ -518,105 +511,63 @@ def _candidate_embedded_python_snippets(
     ):
         span = (all_start_offsets[0], len(bounded))
         return [(bounded[span[0] : span[1]], span, (span,))]
-    priority_offsets = _priority_import_offsets(bounded, start_offsets=all_start_offsets)
-    priority_starts = set(compound_priority_starts)
+    priority_offsets = [
+        offset for offset, header in priority_import_sites if offset in allowed_offsets or header in allowed_offsets
+    ]
     for priority_offset in priority_offsets[: _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPETS + 1]:
-        insertion_index = bisect_right(all_start_offsets, priority_offset)
-        if insertion_index == 0:
-            continue
-        priority_starts.add(all_start_offsets[insertion_index - 1])
-        if insertion_index >= 2:
-            priority_starts.add(all_start_offsets[insertion_index - 2])
+        stop = bisect_right(all_start_offsets, priority_offset)
+        priority_starts.update(all_start_offsets[max(0, stop - 2) : stop])
     start_offsets: list[int] = []
     for start in all_start_offsets:
-        line_end = bounded.find(b"\n", start)
-        line = bounded[start : line_end if line_end >= 0 else len(bounded)]
-        if start not in priority_starts and _is_redundant_forwarding_source_start(bounded, start):
-            continue
-        if (
-            start not in priority_starts
-            and priority_offsets
-            and start > priority_offsets[0]
-            and _simple_late_binding_name(line) is not None
-        ):
-            continue
+        if start not in priority_starts:
+            if _is_redundant_forwarding_source_start(bounded, start):
+                continue
+            if priority_offsets and start > priority_offsets[0]:
+                line_end = bounded.find(b"\n", start)
+                line = bounded[start : line_end if line_end >= 0 else len(bounded)]
+                if _simple_late_binding_name(line) is not None:
+                    continue
         start_offsets.append(start)
-    if len(start_offsets) > _MAX_EMBEDDED_PYTHON_SOURCE_START_PROBES:
-        selected_required_starts = sorted(priority_starts)
-        if len(selected_required_starts) > _MAX_EMBEDDED_PYTHON_SOURCE_START_PROBES:
-            leading_starts = _MAX_EMBEDDED_PYTHON_SOURCE_START_PROBES // 2
-            trailing_starts = _MAX_EMBEDDED_PYTHON_SOURCE_START_PROBES - leading_starts
-            selected_required_starts = [
-                *selected_required_starts[:leading_starts],
-                *selected_required_starts[-trailing_starts:],
-            ]
-        block_budget = _MAX_EMBEDDED_PYTHON_SOURCE_START_PROBES - len(selected_required_starts)
-        required_block_starts = sorted(priority_block_starts - priority_starts)
-        if block_budget <= 0:
-            required_block_starts = []
-        elif len(required_block_starts) > block_budget:
-            leading_blocks = block_budget // 2
-            required_block_starts = [
-                *required_block_starts[:leading_blocks],
-                *required_block_starts[-(block_budget - leading_blocks) :],
-            ]
-        selected_required_starts.extend(required_block_starts)
-        selected_required = set(selected_required_starts)
-        ordinary_budget = _MAX_EMBEDDED_PYTHON_SOURCE_START_PROBES - len(selected_required)
-        start_offsets = sorted(
-            [
-                *selected_required,
-                *[start for start in start_offsets if start not in selected_required][:ordinary_budget],
-            ]
-        )
+    budget = _MAX_EMBEDDED_PYTHON_SOURCE_START_PROBES
+    if len(start_offsets) > budget:
+        required = set(_priority_sample(priority_starts, budget))
+        if len(required) < budget:
+            required.update(_priority_sample(priority_block_starts - priority_starts, budget - len(required)))
+        ordinary = [start for start in start_offsets if start not in required]
+        start_offsets = sorted(required.union(ordinary[: budget - len(required)]))
 
     if include_full_source:
         span = (0, len(bounded))
         candidates.append((bounded, span, (span,)))
 
     selected_start_offsets = set(start_offsets)
-    for match in block_matches:
-        span = match.span()
-        if span[0] not in selected_start_offsets or (include_full_source and span[0] == 0):
-            continue
-        candidates.append((bounded_view[span[0] : span[1]], span, (span,)))
+    for span in block_spans:
+        if span[0] in selected_start_offsets and not (include_full_source and span[0] == 0):
+            candidates.append((bounded_view[span[0] : span[1]], span, (span,)))
 
+    prioritized_starts = priority_starts | priority_block_starts
     for start in start_offsets:
         if include_full_source and start == 0:
             continue
-        if any(block_start < start < block_end for block_start, block_end in block_spans):
+        # finditer yields disjoint spans. Only the preceding block can enclose this start.
+        index = bisect_left(block_spans, (start, 0))
+        if index and start < block_spans[index - 1][1]:
             continue
-        matching_block = next(
-            ((block_start, block_end) for block_start, block_end in block_spans if block_start == start),
-            None,
-        )
-        if matching_block is not None and start not in priority_starts:
-            block_start, block_end = matching_block
-            if not any(marker in bounded[block_start:block_end] for marker in _BUILTIN_ALIAS_CONTEXT_MARKERS):
-                continue
+        if index < len(block_spans) and block_spans[index][0] == start and start not in prioritized_starts:
+            continue
         candidate_start = _candidate_start_with_enclosing_header(bounded, start)
         span = (candidate_start, len(bounded))
         candidates.append((bounded_view[candidate_start:], span, (span,)))
 
-    preserved_prefix = candidates[:1] if include_full_source else []
-    prioritized_starts = priority_starts | priority_block_starts
-    remaining_candidates = candidates[len(preserved_prefix) :]
-    remaining_candidates.sort(key=lambda candidate: (candidate[1][0] not in prioritized_starts, candidate[1][0]))
-    candidates = [*preserved_prefix, *remaining_candidates]
+    prefix_length = 1 if include_full_source else 0
+    candidates[prefix_length:] = sorted(
+        candidates[prefix_length:], key=lambda candidate: (candidate[1][0] not in prioritized_starts, candidate[1][0])
+    )
     return candidates
 
 
-def _priority_import_offsets(
-    bounded: bytes,
-    *,
-    start_offsets: list[int] | None = None,
-) -> list[int]:
-    allowed_offsets = set(start_offsets) if start_offsets is not None else None
-    return [
-        offset
-        for offset, header_start in _priority_import_sites(bounded)
-        if allowed_offsets is None or offset in allowed_offsets or header_start in allowed_offsets
-    ]
+def _priority_import_offsets(bounded: bytes) -> list[int]:
+    return [offset for offset, _header in _priority_import_sites(bounded)]
 
 
 def _same_line_compound_header_start(prefix: bytes, line_start: int) -> int | None:
@@ -1901,14 +1852,15 @@ def _priority_alias_usage_lines(
             return None
         return late_definitions[name][definition_index]
 
-    def mapping_owner(node: ast.AST) -> str | None:
+    def mapping_owner(node: ast.AST, owners: Collection[str] = retained_alias_names) -> str | None:
         if isinstance(node, ast.Name):
-            return typed_member_mapping_aliases.get(node.id)
+            owner = typed_member_mapping_aliases.get(node.id)
+            return owner if owner in owners else None
         if (
             isinstance(node, ast.Attribute)
             and node.attr == "__dict__"
             and isinstance(node.value, ast.Name)
-            and node.value.id in retained_alias_names
+            and node.value.id in owners
         ):
             return node.value.id
         if (
@@ -1916,7 +1868,7 @@ def _priority_alias_usage_lines(
             and is_active_builtin_helper(_simple_reference_name(node.func), "vars")
             and len(node.args) == 1
             and isinstance(node.args[0], ast.Name)
-            and node.args[0].id in retained_alias_names
+            and node.args[0].id in owners
         ):
             return node.args[0].id
         return None
@@ -1979,140 +1931,152 @@ def _priority_alias_usage_lines(
             if tracked is not None:
                 tracked_keys.add(tracked)
 
-        if tree is None:
-            return tracked_keys
+        if tree is not None:
+            tracked_keys.update(typed_member_writes(tree, deleted_members=deleted_members))
+        return tracked_keys
 
-        def static_member_reference(owner: str | None, key: ast.AST | None) -> str | None:
+    def typed_member_writes(
+        tree: ast.Module, *, deleted_members: Collection[str] = (), proof_keys: set[str] | None = None
+    ) -> dict[str, bool]:
+        """Discover possible writes, or prove which members are assigned only print.
+
+        Discovery includes incomplete calls and unpacking. The proof can see a
+        wider statement and checks actual values for all requested keys at once.
+        """
+        proving = proof_keys is not None
+        owners = {key.partition(".")[0] for key in proof_keys} if proof_keys is not None else retained_alias_names
+        writes: dict[str, bool] = {}
+        # One name may have overlapping alias interpretations. For a given call
+        # the first matching alias takes precedence for each member in the proof.
+        handled_by_alias: set[str] = set()
+
+        def record(
+            owner: str | None,
+            key: str | ast.AST | None,
+            value: ast.AST | None,
+            *,
+            default: bool = False,
+            alias: bool = False,
+        ) -> None:
             if owner is None or key is None:
-                return None
-            member_name = _static_getattr_member_name(key)
-            return (
-                f"{owner}.{member_name}"
-                if member_name is not None and member_name in _TYPED_STATE_MEMBER_NAMES
-                else None
-            )
+                return
+            member = key if isinstance(key, str) else _static_getattr_member_name(key)
+            if member not in _TYPED_STATE_MEMBER_NAMES:
+                return
+            reference = f"{owner}.{member}"
+            if proof_keys is None:
+                if not default or reference in deleted_members:
+                    writes[reference] = False
+            elif reference in proof_keys and reference not in handled_by_alias:
+                is_print = isinstance(value, ast.Name) and value.id == "print"
+                writes[reference] = writes.get(reference, True) and is_print
+                if alias:
+                    handled_by_alias.add(reference)
 
-        def record_target(target: ast.AST) -> None:
+        def record_target(target: ast.AST, value: ast.AST | None) -> None:
             if isinstance(target, (ast.Tuple, ast.List)):
-                for element in target.elts:
-                    record_target(element)
-                return
-            if isinstance(target, ast.Starred):
-                record_target(target.value)
-                return
-            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
-                tracked = tracked_reference(target.value.id.encode("utf-8"), target.attr.encode("utf-8"))
-                if tracked is not None:
-                    tracked_keys.add(tracked)
+                if not proving:
+                    for element in target.elts:
+                        record_target(element, None)
+                elif isinstance(value, (ast.Tuple, ast.List)):
+                    for element, item in zip(target.elts, value.elts, strict=False):
+                        record_target(element, item)
+            elif isinstance(target, ast.Starred) and not proving:
+                record_target(target.value, None)
+            elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id in owners:
+                record(target.value.id, target.attr, value)
             elif isinstance(target, ast.Subscript):
-                static_reference = static_member_reference(mapping_owner(target.value), target.slice)
-                if static_reference is not None:
-                    tracked_keys.add(static_reference)
+                record(mapping_owner(target.value, owners), target.slice, value)
 
-        def record_call(node: ast.Call) -> None:
-            if isinstance(node.func, ast.Attribute) and node.func.attr in {"__setitem__", "setdefault"} and node.args:
-                static_reference = static_member_reference(mapping_owner(node.func.value), node.args[0])
-                if static_reference is not None and (
-                    node.func.attr != "setdefault" or static_reference in deleted_members
-                ):
-                    tracked_keys.add(static_reference)
-            helper_reference = _simple_reference_name(node.func)
+        def record_update(owner: str, argument: ast.AST) -> None:
+            for key, value in _runpy_static_update_items(argument) or []:
+                record(owner, key, value)
+
+        def record_call(call: ast.Call) -> None:
+            func, args = call.func, call.args
             if (
-                is_active_builtin_helper(helper_reference, "setattr")
-                and len(node.args) >= 2
-                and isinstance(node.args[0], ast.Name)
+                is_active_builtin_helper(_simple_reference_name(func), "setattr")
+                and len(args) >= 2
+                and isinstance(args[0], ast.Name)
             ):
-                static_reference = static_member_reference(node.args[0].id, node.args[1])
-                if static_reference is not None:
-                    tracked_keys.add(static_reference)
-            if (
-                isinstance(node.func, ast.Name)
-                and node.func.id in typed_member_setdefault_aliases
-                and len(node.args) >= 2
-            ):
-                static_reference = static_member_reference(typed_member_setdefault_aliases[node.func.id], node.args[0])
-                if static_reference is not None and static_reference in deleted_members:
-                    tracked_keys.add(static_reference)
-            if isinstance(node.func, ast.Name) and node.func.id in typed_member_setitem_aliases and len(node.args) >= 2:
-                static_reference = static_member_reference(typed_member_setitem_aliases[node.func.id], node.args[0])
-                if static_reference is not None:
-                    tracked_keys.add(static_reference)
-            if (
-                isinstance(node.func, ast.Name)
-                and node.func.id in typed_member_descriptor_setdefault_aliases
-                and len(node.args) >= 3
-            ):
-                static_reference = static_member_reference(mapping_owner(node.args[0]), node.args[1])
-                if static_reference is not None and static_reference in deleted_members:
-                    tracked_keys.add(static_reference)
-            update_owner: str | None = None
-            update_arguments = node.args
-            if isinstance(node.func, ast.Name) and node.func.id in typed_member_update_aliases:
-                update_owner = typed_member_update_aliases[node.func.id]
-            if isinstance(node.func, ast.Attribute) and node.func.attr in {
-                "update",
-                "__ior__",
-                "__setitem__",
-                "setdefault",
-            }:
-                update_owner = mapping_owner(node.func.value)
-                descriptor_name = _simple_reference_name(node.func.value)
+                if len(args) >= 3:
+                    record(args[0].id, args[1], args[2], alias=True)
+                elif not proving:
+                    record(args[0].id, args[1], None)
+            if isinstance(func, ast.Name):
+                name = func.id
+                if len(args) >= 2:
+                    record(typed_member_setdefault_aliases.get(name), args[0], args[1], default=True, alias=True)
+                    if name in typed_member_setitem_aliases:
+                        record(typed_member_setitem_aliases[name], args[0], args[1])
+                        if proving:
+                            return
+                if name in typed_member_descriptor_setdefault_aliases and len(args) >= 3:
+                    record(mapping_owner(args[0], owners), args[1], args[2], default=True, alias=True)
+                update_owner = typed_member_update_aliases.get(name)
+                if update_owner is not None and update_owner in owners:
+                    record_mapping_call(update_owner, "update", args, call.keywords)
+            elif isinstance(func, ast.Attribute) and func.attr in {"update", "__ior__", "__setitem__", "setdefault"}:
+                owner = mapping_owner(func.value, owners)
+                if owner is not None:
+                    record_mapping_call(owner, func.attr, args, call.keywords)
+                    if not proving or len(owners) == 1:
+                        return
+                descriptor = _simple_reference_name(func.value)
                 if (
-                    update_owner is None
-                    and descriptor_name in builtin_dict_descriptor_aliases
-                    and descriptor_name not in shadowed_descriptor_names | uncertain_descriptor_names
-                    and node.args
+                    args
+                    and descriptor in builtin_dict_descriptor_aliases
+                    and descriptor not in shadowed_descriptor_names | uncertain_descriptor_names
                 ):
-                    update_owner = mapping_owner(node.args[0])
-                    update_arguments = node.args[1:]
-            if update_owner is None:
+                    other = mapping_owner(args[0], owners)
+                    if other is not None and other != owner:
+                        record_mapping_call(other, func.attr, args[1:], call.keywords, descriptor=True)
+
+        def record_mapping_call(
+            owner: str, method: str, args: list[ast.expr], keywords: list[ast.keyword], *, descriptor: bool = False
+        ) -> None:
+            if method in {"__setitem__", "setdefault"}:
+                if len(args) >= 2:
+                    record(owner, args[0], args[1], default=method == "setdefault")
+                elif args and not descriptor and not proving:
+                    record(owner, args[0], None, default=method == "setdefault")
                 return
-            if isinstance(node.func, ast.Attribute) and node.func.attr in {"__setitem__", "setdefault"}:
-                if len(update_arguments) >= 2:
-                    static_reference = static_member_reference(update_owner, update_arguments[0])
-                    if static_reference is not None and (
-                        node.func.attr == "__setitem__" or static_reference in deleted_members
-                    ):
-                        tracked_keys.add(static_reference)
-                return
-            for argument in update_arguments:
-                for static_key_node, _value in _runpy_static_update_items(argument) or []:
-                    static_reference = static_member_reference(update_owner, static_key_node)
-                    if static_reference is not None:
-                        tracked_keys.add(static_reference)
-            for keyword in node.keywords:
+            for argument in args:
+                record_update(owner, argument)
+            for keyword in keywords:
                 if keyword.arg is not None:
-                    static_reference = tracked_reference(update_owner.encode("utf-8"), keyword.arg.encode("utf-8"))
-                    if static_reference is not None:
-                        tracked_keys.add(static_reference)
+                    record(owner, keyword.arg, keyword.value)
                 elif isinstance(keyword.value, ast.Dict):
-                    for static_keyword_key_node in keyword.value.keys:
-                        static_reference = static_member_reference(update_owner, static_keyword_key_node)
-                        if static_reference is not None:
-                            tracked_keys.add(static_reference)
+                    for key, value in zip(keyword.value.keys, keyword.value.values, strict=True):
+                        record(owner, key, value)
 
         for ast_statement in _deterministically_executed_statements(tree.body):
             if isinstance(ast_statement, ast.Assign):
                 for target in ast_statement.targets:
-                    record_target(target)
+                    record_target(target, ast_statement.value)
             elif isinstance(ast_statement, ast.AnnAssign):
-                record_target(ast_statement.target)
-            elif isinstance(ast_statement, ast.AugAssign) and isinstance(ast_statement.op, ast.BitOr):
-                augmented_owner = mapping_owner(ast_statement.target)
-                if augmented_owner is not None:
-                    for key, _value in _runpy_static_update_items(ast_statement.value) or []:
-                        static_reference = static_member_reference(augmented_owner, key)
-                        if static_reference is not None:
-                            tracked_keys.add(static_reference)
+                record_target(ast_statement.target, ast_statement.value)
+            elif (
+                isinstance(ast_statement, ast.AugAssign)
+                and isinstance(ast_statement.op, ast.BitOr)
+                and (owner := mapping_owner(ast_statement.target, owners)) is not None
+            ):
+                record_update(owner, ast_statement.value)
             elif (
                 isinstance(ast_statement, (ast.For, ast.AsyncFor))
                 and _static_late_iter_truth(ast_statement.iter) is not False
             ):
-                record_target(ast_statement.target)
+                loop_value = (
+                    ast_statement.iter.elts[0]
+                    if isinstance(ast_statement.iter, (ast.List, ast.Tuple)) and len(ast_statement.iter.elts) == 1
+                    else None
+                )
+                record_target(ast_statement.target, loop_value)
             elif isinstance(ast_statement, (ast.With, ast.AsyncWith)):
                 for item in ast_statement.items:
-                    if item.optional_vars is not None:
-                        record_target(item.optional_vars)
+                    if item.optional_vars is None:
+                        continue
+                    record_target(item.optional_vars, None)
             for value in _deterministically_evaluated_statement_expressions(
                 ast_statement, evaluate_annotations=not deferred_annotations
             ):
@@ -2120,7 +2084,8 @@ def _priority_alias_usage_lines(
                     value, eager_generator_consumers=canonical_eager_generator_consumer_aliases
                 ):
                     record_call(call)
-        return tracked_keys
+                    handled_by_alias.clear()
+        return writes
 
     def typed_member_delete_keys(tree: ast.Module | None) -> set[str]:
         if tree is None:
@@ -2203,181 +2168,21 @@ def _priority_alias_usage_lines(
         signatures = typed_member_state_signatures.get(reference, [])
         return tuple(signatures[: len(spans)])
 
-    def typed_member_state_is_proven_safe(tree: ast.Module | None, offset: int, reference: str) -> bool:
-        if tree is None or "print" in shadowed_truthy_builtin_names:
-            return False
-        owner, _separator, member = reference.partition(".")
+    print_assignment = re.compile(rb"(?m)(?<![.\w])print\s*(?::[^=\n]+)?=")
 
-        def is_builtin_print(node: ast.AST | None) -> bool:
-            return (
-                isinstance(node, ast.Name)
-                and node.id == "print"
-                and "print" not in late_definitions
-                and "print" not in fail_closed_dangerous_names
-                and "print" not in forwarded_rule_codes
-                and re.search(rb"(?m)(?<![.\w])print\s*(?::[^=\n]+)?=", candidate[:offset]) is None
-            )
-
-        def is_tracked_member_key(node: ast.AST | None) -> bool:
-            return node is not None and _static_getattr_member_name(node) == member
-
-        def mapping_targets_owner(node: ast.AST) -> bool:
-            if isinstance(node, ast.Name):
-                return typed_member_mapping_aliases.get(node.id) == owner
-            return (
-                isinstance(node, ast.Attribute)
-                and node.attr == "__dict__"
-                and isinstance(node.value, ast.Name)
-                and node.value.id == owner
-            ) or (
-                isinstance(node, ast.Call)
-                and is_active_builtin_helper(_simple_reference_name(node.func), "vars")
-                and len(node.args) == 1
-                and isinstance(node.args[0], ast.Name)
-                and node.args[0].id == owner
-            )
-
-        tracked_values: list[ast.AST | None] = []
-
-        def record_target_value(target: ast.AST, value: ast.AST | None) -> None:
-            if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
-                for element, element_value in zip(target.elts, value.elts, strict=False):
-                    record_target_value(element, element_value)
-                return
-            if isinstance(target, ast.Starred):
-                return
-            if (
-                isinstance(target, ast.Attribute)
-                and isinstance(target.value, ast.Name)
-                and target.value.id == owner
-                and target.attr == member
-            ) or (
-                isinstance(target, ast.Subscript)
-                and mapping_targets_owner(target.value)
-                and is_tracked_member_key(target.slice)
-            ):
-                tracked_values.append(value)
-
-        def record_call(call: ast.Call) -> None:
-            if (
-                is_active_builtin_helper(_simple_reference_name(call.func), "setattr")
-                and len(call.args) >= 3
-                and isinstance(call.args[0], ast.Name)
-                and call.args[0].id == owner
-                and is_tracked_member_key(call.args[1])
-            ):
-                tracked_values.append(call.args[2])
-                return
-            if (
-                isinstance(call.func, ast.Name)
-                and call.func.id in typed_member_setdefault_aliases
-                and len(call.args) >= 2
-                and typed_member_setdefault_aliases[call.func.id] == owner
-                and is_tracked_member_key(call.args[0])
-            ):
-                tracked_values.append(call.args[1])
-                return
-            if isinstance(call.func, ast.Name) and call.func.id in typed_member_setitem_aliases and len(call.args) >= 2:
-                if typed_member_setitem_aliases[call.func.id] == owner and is_tracked_member_key(call.args[0]):
-                    tracked_values.append(call.args[1])
-                return
-            if (
-                isinstance(call.func, ast.Name)
-                and call.func.id in typed_member_descriptor_setdefault_aliases
-                and len(call.args) >= 3
-                and mapping_targets_owner(call.args[0])
-                and is_tracked_member_key(call.args[1])
-            ):
-                tracked_values.append(call.args[2])
-                return
-            if (
-                isinstance(call.func, ast.Attribute)
-                and call.func.attr in {"__setitem__", "setdefault"}
-                and len(call.args) >= 2
-                and mapping_targets_owner(call.func.value)
-                and is_tracked_member_key(call.args[0])
-            ):
-                tracked_values.append(call.args[1])
-                return
-            update_owner_matches = False
-            update_arguments = call.args
-            if isinstance(call.func, ast.Name) and call.func.id in typed_member_update_aliases:
-                update_owner_matches = typed_member_update_aliases[call.func.id] == owner
-            if isinstance(call.func, ast.Attribute) and call.func.attr in {
-                "update",
-                "__ior__",
-                "__setitem__",
-                "setdefault",
-            }:
-                update_owner_matches = mapping_targets_owner(call.func.value)
-                descriptor_name = _simple_reference_name(call.func.value)
-                if (
-                    not update_owner_matches
-                    and descriptor_name in builtin_dict_descriptor_aliases
-                    and descriptor_name not in shadowed_descriptor_names | uncertain_descriptor_names
-                    and call.args
-                ):
-                    update_owner_matches = mapping_targets_owner(call.args[0])
-                    update_arguments = call.args[1:]
-            if not update_owner_matches:
-                return
-            if isinstance(call.func, ast.Attribute) and call.func.attr in {"__setitem__", "setdefault"}:
-                if len(update_arguments) >= 2 and is_tracked_member_key(update_arguments[0]):
-                    tracked_values.append(update_arguments[1])
-                return
-            for argument in update_arguments:
-                tracked_values.extend(
-                    value for key, value in _runpy_static_update_items(argument) or [] if is_tracked_member_key(key)
-                )
-            for keyword in call.keywords:
-                if keyword.arg == member:
-                    tracked_values.append(keyword.value)
-                elif keyword.arg is None and isinstance(keyword.value, ast.Dict):
-                    tracked_values.extend(
-                        value
-                        for key, value in zip(keyword.value.keys, keyword.value.values, strict=True)
-                        if is_tracked_member_key(key)
-                    )
-
-        for ast_statement in _deterministically_executed_statements(tree.body):
-            if isinstance(ast_statement, ast.Assign):
-                for target in ast_statement.targets:
-                    record_target_value(target, ast_statement.value)
-            elif isinstance(ast_statement, ast.AnnAssign):
-                record_target_value(ast_statement.target, ast_statement.value)
-            elif (
-                isinstance(ast_statement, ast.AugAssign)
-                and isinstance(ast_statement.op, ast.BitOr)
-                and mapping_targets_owner(ast_statement.target)
-            ):
-                tracked_values.extend(
-                    value
-                    for key, value in _runpy_static_update_items(ast_statement.value) or []
-                    if is_tracked_member_key(key)
-                )
-            elif (
-                isinstance(ast_statement, (ast.For, ast.AsyncFor))
-                and _static_late_iter_truth(ast_statement.iter) is not False
-            ):
-                loop_value = (
-                    ast_statement.iter.elts[0]
-                    if isinstance(ast_statement.iter, (ast.List, ast.Tuple)) and len(ast_statement.iter.elts) == 1
-                    else None
-                )
-                record_target_value(ast_statement.target, loop_value)
-            elif isinstance(ast_statement, (ast.With, ast.AsyncWith)):
-                for item in ast_statement.items:
-                    if item.optional_vars is None:
-                        continue
-                    record_target_value(item.optional_vars, None)
-            for value in _deterministically_evaluated_statement_expressions(
-                ast_statement, evaluate_annotations=not deferred_annotations
-            ):
-                for call in _deterministically_executed_expression_calls(
-                    value, eager_generator_consumers=canonical_eager_generator_consumer_aliases
-                ):
-                    record_call(call)
-        return bool(tracked_values) and all(is_builtin_print(value) for value in tracked_values)
+    def proven_print_writes(tree: ast.Module | None, offset: int, keys: set[str]) -> set[str]:
+        if (
+            tree is None
+            or "print" in shadowed_truthy_builtin_names
+            or "print" in late_definitions
+            or "print" in fail_closed_dangerous_names
+            or "print" in forwarded_rule_codes
+        ):
+            return set()
+        proven = {key for key, only_print in typed_member_writes(tree, proof_keys=keys).items() if only_print}
+        if proven and print_assignment.search(candidate, 0, offset):
+            return set()
+        return proven
 
     def typed_member_write_is_inert_forwarding(statement: bytes, reference: str | None) -> bool:
         if reference is None:
@@ -2810,8 +2615,9 @@ def _priority_alias_usage_lines(
                 eager_generator_consumers=canonical_eager_generator_consumer_aliases,
             )
             normalized_state = re.sub(rb"\s+", b"", statement)
+            proven_members = proven_print_writes(tree, span[0], typed_member_keys)
             for typed_member_key in typed_member_keys:
-                state_is_proven_safe = typed_member_state_is_proven_safe(tree, span[0], typed_member_key)
+                state_is_proven_safe = typed_member_key in proven_members
                 state_is_fail_closed = (
                     state_has_uncertain_execution
                     or restores_deleted_member
@@ -3360,6 +3166,9 @@ def _priority_alias_usage_lines(
                     typed_member_span = (state_start, typed_member_span[1])
                     typed_member_statement = candidate[typed_member_span[0] : typed_member_span[1]]
                     typed_member_tree = _parse_replay_statement(typed_member_statement)
+                # Skip the statement proof entirely for repeated or over-budget writes.
+                proven_members: set[str] | None = None
+                state_has_uncertain_execution = False
                 normalized_state = re.sub(rb"\s+", b"", typed_member_statement)
                 for typed_member_key in typed_member_keys:
                     state_spans = typed_member_state_spans.setdefault(typed_member_key, [])
@@ -3385,14 +3194,18 @@ def _priority_alias_usage_lines(
                             typed_member_write_spans.add(state_span)
                             state_spans.append(state_span)
                             state_signatures.append(normalized_state)
-                            state_has_uncertain_execution = _statement_has_uncertain_expression_execution(
-                                typed_member_tree,
-                                evaluate_annotations=not deferred_annotations,
-                                eager_generator_consumers=canonical_eager_generator_consumer_aliases,
+                            if proven_members is None:
+                                state_has_uncertain_execution = _statement_has_uncertain_expression_execution(
+                                    typed_member_tree,
+                                    evaluate_annotations=not deferred_annotations,
+                                    eager_generator_consumers=canonical_eager_generator_consumer_aliases,
+                                )
+                                proven_members = proven_print_writes(
+                                    typed_member_tree, state_span[0], typed_member_keys
+                                )
+                            state_is_proven_safe = typed_member_key in proven_members or (
+                                inert_forwarding_state and previous_state_is_safe
                             )
-                            state_is_proven_safe = typed_member_state_is_proven_safe(
-                                typed_member_tree, state_span[0], typed_member_key
-                            ) or (inert_forwarding_state and previous_state_is_safe)
                             if state_is_proven_safe and not state_has_uncertain_execution:
                                 typed_safe_member_write_spans.add((typed_member_key, state_span))
                             elif (
@@ -8427,21 +8240,8 @@ def _select_prioritized_embedded_python_snippets(
         oversized_priority_candidate = (
             has_priority_marker and bounded is not None and len(candidate) > _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES
         )
-        if oversized_priority_candidate:
-            if selected_priority_candidates >= _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPETS:
-                omitted_budgeted_spans.append(span)
-                continue
-            candidate, span, real_ranges = _bounded_priority_embedded_python_candidate(
-                bytes(candidate), span, priority_offsets
-            )
-            if span in selected_spans:
-                continue
-            selected_priority_candidates += 1
-        elif selected_default_candidates >= _MAX_DEFAULT_EMBEDDED_PYTHON_SNIPPETS:
-            if not has_priority_marker:
-                omitted_budgeted_spans.append(span)
-                continue
-            if selected_priority_candidates >= _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPETS:
+        if oversized_priority_candidate or selected_default_candidates >= _MAX_DEFAULT_EMBEDDED_PYTHON_SNIPPETS:
+            if not has_priority_marker or selected_priority_candidates >= _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPETS:
                 omitted_budgeted_spans.append(span)
                 continue
             if bounded is not None:
@@ -9052,7 +8852,7 @@ def _append_single_window_prefix_context_windows(
         return
     starts = [
         match.start()
-        for match in _EMBEDDED_PYTHON_START_PATTERN.finditer(bounded)
+        for match in _embedded_python_starts(bounded)
         if match.start() > 0 and not _is_redundant_forwarding_source_start(bounded, match.start())
     ]
     # The base extraction window already covers the first default candidates.
@@ -9091,9 +8891,7 @@ def _embedded_python_extraction_windows(data: bytes) -> list[tuple[bytes, bool]]
         extraction_windows.append((contextual_source, True))
         if len(contextual_source) <= _EMBEDDED_PYTHON_SCAN_WINDOW_BYTES:
             extraction_windows.extend(_contextual_priority_framed_windows(contextual_source))
-        tail_starts = [
-            match.start() for match in _EMBEDDED_PYTHON_START_PATTERN.finditer(contextual_tail) if match.start() > 0
-        ]
+        tail_starts = [match.start() for match in _embedded_python_starts(contextual_tail) if match.start() > 0]
         context_aliases = _priority_import_aliases(import_context)
         priority_tail_start_values, proved_rule_codes = _tail_starts_for_priority_alias_uses(
             contextual_tail,
@@ -9285,14 +9083,6 @@ def _tail_starts_for_priority_alias_uses(
         if start_index >= 0:
             selected_starts.append(tail_starts[start_index])
     return selected_starts, proved_rule_codes
-
-
-def _has_raw_match_outside_parsed_spans(raw_spans: list[tuple[int, int]], parsed_spans: list[tuple[int, int]]) -> bool:
-    """Return whether any raw regex hit sits outside AST-validated source."""
-    for raw_start, raw_end in raw_spans:
-        if not any(parsed_start <= raw_start and raw_end <= parsed_end for parsed_start, parsed_end in parsed_spans):
-            return True
-    return False
 
 
 def _parsed_real_spans(
@@ -14528,36 +14318,39 @@ class JITScriptDetector:
         resolved_rule_codes = {code for _, code in resolved_high_risk_calls}
         resolved_builtin_calls = (bounded_builtin_calls or set()) | snippet_builtin_calls
         for pattern, description in CODE_EXECUTION_PATTERNS:
-            raw_pattern_spans = [match.span() for match in re.finditer(pattern, bounded)]
-            pattern_match = len(raw_pattern_spans) > 0
-            raw_match_only_in_parsed_snippets = bool(parsed_snippet_spans) and not _has_raw_match_outside_parsed_spans(
-                raw_pattern_spans, parsed_snippet_spans
-            )
             pattern_builtin = _CODE_EXECUTION_PATTERN_BUILTINS.get(description)
-            if pattern_builtin is not None:
-                if pattern_builtin in resolved_builtin_calls:
-                    pattern_match = True
-                elif bounded_builtin_calls is not None or raw_match_only_in_parsed_snippets:
-                    continue
             pattern_rule = _CODE_EXECUTION_PATTERN_RULES.get(description)
-            if pattern_rule is not None:
-                if pattern_rule in resolved_rule_codes:
-                    pattern_match = True
-                elif bounded_high_risk_calls is not None or raw_match_only_in_parsed_snippets:
+            if pattern_builtin is not None:
+                resolved = pattern_builtin in resolved_builtin_calls
+                analyzed = bounded_builtin_calls is not None
+            elif pattern_rule is not None:
+                resolved = pattern_rule in resolved_rule_codes
+                analyzed = bounded_high_risk_calls is not None
+            else:
+                # Raw-only patterns apply even inside parsed source.
+                resolved = re.search(pattern, bounded) is not None
+                analyzed = True
+
+            if not resolved:
+                if analyzed:
                     continue
-            if pattern_match:  # Limit search size
-                findings.append(
-                    _finding(
-                        message=description,
-                        severity="CRITICAL",
-                        context=context,
-                        pattern=description,
-                        recommendation="This pattern indicates potential code execution - review carefully",
-                        confidence=0.8,
-                        framework=framework,
-                        type="code_execution_pattern",
-                    )
+                for hit in re.finditer(pattern, bounded):
+                    if not _is_span_inside_parsed_spans(hit.span(), parsed_snippet_spans):
+                        break
+                else:
+                    continue
+            findings.append(
+                _finding(
+                    message=description,
+                    severity="CRITICAL",
+                    context=context,
+                    pattern=description,
+                    recommendation="This pattern indicates potential code execution - review carefully",
+                    confidence=0.8,
+                    framework=framework,
+                    type="code_execution_pattern",
                 )
+            )
 
         return findings
 

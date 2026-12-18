@@ -666,6 +666,13 @@ class TestJITScriptDetector:
 
         assert len(candidates) <= jit_script_module._MAX_EMBEDDED_PYTHON_SOURCE_START_PROBES
 
+    def test_odd_priority_block_budget_favors_tail(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(jit_script_module, "_MAX_EMBEDDED_PYTHON_SOURCE_START_PROBES", 3)
+        source = b"".join(f"def f{i}(): return eval\x00\n".encode() for i in range(5))
+        candidates = jit_script_module._candidate_embedded_python_snippets(source)
+        starts = {span[0] for _, span, _ in candidates}
+        assert starts == {source.index(name) for name in (b"def f0", b"def f3", b"def f4")}
+
     def test_scan_model_fails_closed_when_middle_priority_start_is_omitted(self) -> None:
         line_count = jit_script_module._MAX_EMBEDDED_PYTHON_SOURCE_START_PROBES + 26
         lines = [f"if True: import webbrowser as wb_{index}".encode() for index in range(line_count)]
@@ -3228,6 +3235,15 @@ class TestJITScriptDetector:
     ) -> None:
         source = _padded_source(b"\x00\xff" + prefix, late_state)
         assert expected_pattern in _execution_patterns(source)
+
+    @pytest.mark.parametrize(("member", "should_detect"), [(b"open", True), (b"open_new", False)])
+    def test_late_update_checks_each_typed_member_independently(self, member: bytes, should_detect: bool) -> None:
+        source = _padded_source(
+            b"\x00\xffimport webbrowser as wb\n",
+            b"original = wb.open\nwb.__dict__.update(open_new=print, open=original)\n"
+            b"f = wb." + member + b"\nf('demo')\n",
+        )
+        assert ("Web browser launch detected" in _execution_patterns(source)) is should_detect
 
     def test_scan_model_detects_native_load_in_rebound_typed_member_self_write(self) -> None:
         source = _padded_source(
@@ -10185,3 +10201,17 @@ def test_nested_reload_alias_can_be_shadowed(member: str, rebind: bool) -> None:
     )
     findings = JITScriptDetector().scan_model(source.encode(), "pytorch")
     assert any(f.type == "code_execution_pattern" for f in findings) is (not rebind)
+
+
+@pytest.mark.parametrize("suffix", [b"", b"=", b"=  #", b"=\xff"])
+def test_dotted_data_keeps_framed_import_without_assignment_scan(
+    monkeypatch: pytest.MonkeyPatch, suffix: bytes
+) -> None:
+    class UnexpectedAssignmentProbe:
+        def finditer(self, *args: Any) -> None:
+            pytest.fail("No assignment operator is followed by a possible value")
+
+    monkeypatch.setattr(jit_script_module, "_EMBEDDED_PYTHON_START_PATTERN", UnexpectedAssignmentProbe())
+    prefix = b"N.  " * 4096 + suffix + b"\x00"
+    starts = jit_script_module._embedded_python_start_offsets(prefix + b"import os\n", 0)
+    assert list(starts) == [len(prefix)]

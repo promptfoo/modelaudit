@@ -2785,30 +2785,6 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             f"{root_alias}.{member_suffix}" in _STATIC_OVERWRITABLE_HIGH_RISK_REFERENCES for root_alias in root_aliases
         )
 
-    def _bind_local_static_member_aliases(
-        self,
-        reference_name: str,
-        resolved_names: _AliasValue,
-        *,
-        eager_scope_index: int | None = None,
-    ) -> None:
-        local_names: set[tuple[int, str]] = set()
-        for scope_index, scope in enumerate(self.alias_scopes):
-            for local_name in tuple(scope):
-                if "." not in local_name:
-                    continue
-                root_name, member_suffix = local_name.split(".", maxsplit=1)
-                root_aliases, _found = _lookup_bound_alias(root_name, self.alias_scopes[: scope_index + 1])
-                if not isinstance(root_aliases, frozenset):
-                    continue
-                if any(f"{root_alias}.{member_suffix}" == reference_name for root_alias in root_aliases):
-                    local_names.add((scope_index, local_name))
-        for scope_index, local_name in local_names:
-            if eager_scope_index is None:
-                self._bind_name(local_name, resolved_names)
-            elif scope_index <= eager_scope_index:
-                self._bind_name(local_name, resolved_names, scope_index=scope_index)
-
     def _bind_member_reference(self, reference_name: str, resolved_names: _AliasValue) -> None:
         eager_scope_index = (
             self._comprehension_outer_scope_indices[-1]
@@ -2822,12 +2798,26 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                 f"{_STATIC_CANONICAL_MEMBER_PREFIX}{reference_name}", resolved_names, scope_index=scope_index
             )
         self._bind_name(reference_name, resolved_names, scope_index=scope_index)
-        if reference_name in _STATIC_OVERWRITABLE_HIGH_RISK_REFERENCES:
-            self._bind_local_static_member_aliases(
-                reference_name,
-                resolved_names,
-                eager_scope_index=eager_scope_index,
-            )
+        if reference_name not in _STATIC_OVERWRITABLE_HIGH_RISK_REFERENCES:
+            return
+
+        # A local name substitutes just the first component. For example,
+        # ctypes.cdll.LoadLibrary can match c.cdll.LoadLibrary or loader.LoadLibrary.
+        roots = {reference_name[i + 1 :]: reference_name[:i] for i, ch in enumerate(reference_name) if ch == "."}
+        local_names: set[tuple[int, str]] = set()
+        for index, scope in enumerate(self.alias_scopes):
+            for name in scope:
+                local_root, _, suffix = name.partition(".")
+                if (root := roots.get(suffix)) is None:
+                    continue
+                aliases, _found = _lookup_bound_alias(local_root, self.alias_scopes[: index + 1])
+                if isinstance(aliases, frozenset) and root in aliases:
+                    local_names.add((index, name))
+        for index, name in local_names:
+            if eager_scope_index is None:
+                self._bind_name(name, resolved_names)
+            elif index <= eager_scope_index:
+                self._bind_name(name, resolved_names, scope_index=index)
 
     @staticmethod
     def _generator_direct_body_is_guaranteed(node: ast.GeneratorExp) -> bool:

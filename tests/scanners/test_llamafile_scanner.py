@@ -1901,6 +1901,26 @@ def test_llamafile_detects_torch7_header_cut_by_embedded_gguf_marker(tmp_path: P
     )
 
 
+def test_llamafile_waits_for_torch7_checks_before_deciding_coverage(tmp_path: Path) -> None:
+    binary = tmp_path / "deferred.llamafile"
+    payload = b"4\n1\n3\nV 1\n13\nnn.Sequential\n" + bytes(range(1, 5)) * 1024
+    binary.write_bytes(_build_llamafile_blob(embedded_payload=payload))
+    embedded = ScanResult("torch7")
+
+    class DeferredChecks(list[Check]):
+        def __iter__(self) -> Iterator[Check]:
+            yield from super().__iter__()
+            embedded.success = False
+            embedded.metadata["scan_outcome"] = INCONCLUSIVE_SCAN_OUTCOME
+
+    embedded.checks = DeferredChecks()
+    with patch("modelaudit.scanners.torch7_scanner.Torch7Scanner.scan", return_value=embedded):
+        result = LlamafileScanner().scan(str(binary))
+
+    assert not result.success
+    assert "llamafile_torch7_analysis_incomplete" in result.metadata["scan_outcome_reasons"]
+
+
 def test_llamafile_failed_structural_read_preserves_later_torch7_candidate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

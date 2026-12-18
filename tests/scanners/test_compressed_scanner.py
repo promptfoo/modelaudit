@@ -12,12 +12,13 @@ import zlib
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 
 from modelaudit.cache import get_cache_manager, reset_cache_manager
 from modelaudit.core import determine_exit_code, scan_model_directory_or_file
+from modelaudit.scanner_results import Check, Issue, ScanResult
 from modelaudit.scanners import get_scanner_for_file
 from modelaudit.scanners.base import CheckStatus, IssueSeverity
 from modelaudit.scanners.compressed_scanner import (
@@ -421,6 +422,38 @@ def test_compressed_scanner_nested_python_payload_preserves_security_name(tmp_pa
     python_checks = [check for check in result.checks if check.name == "Python Archive Member Security"]
     assert any(check.rule_code == "S101" for check in python_checks)
     assert determine_exit_code(aggregate) == 1
+
+
+def test_compressed_scanner_resolves_issue_batch_before_rewriting_checks(tmp_path: Path) -> None:
+    class BatchScanner(CompressedScanner):
+        def _create_result(self) -> ScanResult:
+            result = super()._create_result()
+            pending: list[Check] = []
+
+            class BufferedChecks(list[Check]):
+                def append(self, check: Check) -> None:
+                    if check.name == "Executable Archive Member Detection":
+                        pending.append(check)
+                    else:
+                        super().append(check)
+
+            class Issues(list[Issue]):
+                def __getitem__(self, index: Any) -> Any:
+                    if isinstance(index, slice):
+                        result.checks.extend(pending)
+                        pending.clear()
+                    return super().__getitem__(index)
+
+            result.checks = BufferedChecks()
+            result.issues = Issues()
+            return result
+
+    path = tmp_path / "native.py.gz"
+    path.write_bytes(gzip.compress(b"\x7fELF" + bytes(48)) * 2)
+    result = BatchScanner().scan(str(path))
+    checks = [check for check in result.checks if check.name == "Executable Archive Member Detection"]
+    assert [check.location for check in checks] == [f"{path} -> native.py"]
+    assert checks[0].details["compressed_wrapper"] == checks[0].location
 
 
 def test_compressed_scanner_python_named_executable_bytes_still_report_executable(tmp_path: Path) -> None:

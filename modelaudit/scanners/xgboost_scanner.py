@@ -928,7 +928,7 @@ class XGBoostScanner(BaseScanner):
             return
 
         self._validate_booster(learner, result, path)
-        params = learner.get("learner_model_param")
+        params = learner.get("learner_model_param", {})
         if isinstance(params, dict):
             self._validate_model_parameters(params, result, path)
 
@@ -937,13 +937,15 @@ class XGBoostScanner(BaseScanner):
         parent = learner
         field = "learner"
         for key in ("gradient_booster", "model"):
-            if key not in parent:
-                return
+            # A parsed-data provider may populate an optional field on get().
+            child = parent.get(key)
+            present = key in parent
             field += f".{key}"
-            parent = parent[key]
-            if not isinstance(parent, dict):
-                self._record_invalid_structure(result, path, field, "dict", parent)
+            if not isinstance(child, dict):
+                if present:
+                    self._record_invalid_structure(result, path, field, "dict", child)
                 return
+            parent = child
 
         trees = parent.get("trees", [])
         if not isinstance(trees, list):

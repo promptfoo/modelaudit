@@ -649,11 +649,14 @@ class CompressedScanner(BaseScanner):
                 sniff_python_source=sniff_python_source,
             )
             location = provenance if aggregate else f"{provenance}#member-{index}"
+            # Reading the new issues can finish populating the matching checks.
+            for issue in result.issues[first_issue:]:
+                issue.location = location
+                issue.details["compressed_wrapper"] = location
             checks = result.checks[first_check:]
-            findings: Iterator[Issue | Check] = chain(result.issues[first_issue:], checks)
-            for finding in findings:
-                finding.location = location
-                finding.details["compressed_wrapper"] = location
+            for check in checks:
+                check.location = location
+                check.details["compressed_wrapper"] = location
 
             if aggregate:
                 if len(member_temp_paths) <= 1:

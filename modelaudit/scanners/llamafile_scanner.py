@@ -4258,6 +4258,7 @@ class LlamafileScanner(BaseScanner):
             embedded_result, carve_size = self._scan_embedded_torch7_candidate(path, scanner, result, next_offset)
             if embedded_result is None:
                 continue
+            severity, candidate_keys = self._torch7_actionable_findings(embedded_result)
             if (
                 deferred_incomplete is None
                 and structurally_credible
@@ -4265,7 +4266,6 @@ class LlamafileScanner(BaseScanner):
             ):
                 deferred_incomplete = (embedded_result, next_offset, carve_size)
 
-            severity, candidate_keys = self._torch7_actionable_findings(embedded_result)
             if severity is None:
                 non_actionable_scans += 1
                 continue
