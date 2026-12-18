@@ -616,6 +616,9 @@ def test_whitelist_no_downgrade_local_spoofed_config(tmp_path: Path) -> None:
     assert scanner.context is not None
     assert scanner.context.model_id == whitelisted_model
     assert scanner.context.model_source == "local"
+    assert scanner.context.file_path == model_path
+    assert scanner.context.file_size == len(b"test")
+    assert scanner.context.file_type == ".test"
 
     _assert_warning_not_downgraded(scanner)
 
