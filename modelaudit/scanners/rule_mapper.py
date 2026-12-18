@@ -1,14 +1,11 @@
-"""
-Helper module to map security detections to rule codes.
-Centralizes the logic for assigning rule codes to specific security issues.
-"""
+"""Resolve scanner-specific names and descriptions to registered rule codes."""
 
 import logging
 from collections.abc import Callable
 
 from modelaudit.rules import RuleRegistry
 
-logger = logging.getLogger("modelaudit.scanners.rule_mapper")
+logger = logging.getLogger(__name__)
 _warned_unknown_codes: set[str] = set()
 
 
@@ -20,103 +17,83 @@ def _rule(code: str) -> str:
     return code
 
 
-def get_import_rule_code(module: str, function: str | None = None) -> str | None:
-    """Get rule code for dangerous imports/modules."""
-    module_lower = module.lower()
+# Preserve the legacy comparison order for provider-defined strings.
+_IMPORTS = {
+    name: code
+    for code, aliases in {
+        "S101": ("os", "__os__"),
+        "S102": ("sys", "__sys__"),
+        "S103": ("subprocess", "__subprocess__"),
+        "S301": ("socket", "__socket__"),
+        "S107": ("importlib", "__importlib__"),
+        "S108": ("runpy", "__runpy__"),
+        "S109": ("webbrowser", "__webbrowser__"),
+        "S110": ("ctypes", "__ctypes__"),
+        "S111": ("pty", "tty", "__pty__", "__tty__"),
+        "S112": ("code", "__code__"),
+        "S113": ("types",),
+        "S114": ("ast", "__ast__"),
+        "S115": ("__builtin__", "__builtins__", "builtins"),
+        "S302": ("requests", "urllib", "urllib2", "urllib3"),
+        "S303": ("http.client", "httplib", "httplib2"),
+        "S304": ("ftplib",),
+        "S305": ("telnetlib",),
+        "S306": ("smtplib",),
+        "S403": ("shutil",),
+        "S404": ("tempfile",),
+        "S213": ("pickle", "cpickle", "_pickle", "dill", "cloudpickle"),
+    }.items()
+    for name in aliases
+}
+_BUILTINS = {
+    "eval": "S104",
+    "exec": "S104",
+    "execfile": "S104",
+    "compile": "S105",
+    "__import__": "S106",
+    "__lazy_import__": "S106",
+}
+_OPCODES = {
+    "REDUCE": "S201",
+    "INST": "S202",
+    "OBJ": "S203",
+    "NEWOBJ": "S204",
+    "NEWOBJ_EX": "S204",
+    "STACK_GLOBAL": "S205",
+    "GLOBAL": "S206",
+    "GLOBALS": "S206",
+    "BUILD": "S207",
+    "SETATTR": "S208",
+    "SETITEM": "S209",
+    "SETITEMS": "S210",
+    "EXT1": "S211",
+    "EXT2": "S211",
+    "EXT4": "S211",
+    "PERSID": "S212",
+    "BINPERSID": "S212",
+}
 
-    # Direct module imports
-    if module_lower in ["os", "__os__"]:
-        return _rule("S101")
-    elif module_lower in ["sys", "__sys__"]:
-        return _rule("S102")
-    elif module_lower in ["subprocess", "__subprocess__"]:
-        return _rule("S103")
-    elif module_lower in ["socket", "__socket__"]:
-        return _rule("S301")
-    elif module_lower in ["importlib", "__importlib__"]:
-        return _rule("S107")
-    elif module_lower in ["runpy", "__runpy__"]:
-        return _rule("S108")
-    elif module_lower in ["webbrowser", "__webbrowser__"]:
-        return _rule("S109")
-    elif module_lower in ["ctypes", "__ctypes__"]:
-        return _rule("S110")
-    elif module_lower in ["pty", "tty", "__pty__", "__tty__"]:
-        return _rule("S111")
-    elif module_lower in ["code", "__code__"]:
-        return _rule("S112")
-    elif module_lower in ["types"]:
-        return _rule("S113")
-    elif module_lower in ["ast", "__ast__"]:
-        return _rule("S114")
 
-    # Builtin dangerous functions
-    if module_lower in ["__builtin__", "__builtins__", "builtins"]:
-        if function:
-            func_lower = function.lower()
-            if func_lower in ["eval", "exec", "execfile"]:
-                return _rule("S104")
-            elif func_lower == "compile":
-                return _rule("S105")
-            elif func_lower in {"__import__", "__lazy_import__"}:
-                return _rule("S106")
-        return _rule("S115")  # General builtins manipulation
-
-    # Network modules
-    elif module_lower in ["requests", "urllib", "urllib2", "urllib3"]:
-        return _rule("S302")
-    elif module_lower in ["http.client", "httplib", "httplib2"]:
-        return _rule("S303")
-    elif module_lower in ["ftplib"]:
-        return _rule("S304")
-    elif module_lower in ["telnetlib"]:
-        return _rule("S305")
-    elif module_lower in ["smtplib"]:
-        return _rule("S306")
-
-    # File operations
-    elif module_lower in ["shutil"]:
-        return _rule("S403")
-    elif module_lower in ["tempfile"]:
-        return _rule("S404")
-
-    # Pickle/serialization
-    elif module_lower in ["pickle", "cpickle", "_pickle", "dill", "cloudpickle"]:
-        return _rule("S213")
-
+def _lookup(table: dict[str, str], name: str) -> str | None:
+    # Provider labels can preserve an unhashable subclass through case conversion.
+    if type(name) is str:
+        return table.get(name)
+    for label, code in table.items():
+        if name == label:
+            return code
     return None
+
+
+def get_import_rule_code(module: str, function: str | None = None) -> str | None:
+    code = _lookup(_IMPORTS, module.lower())
+    if code == "S115" and function:
+        code = _lookup(_BUILTINS, function.lower()) or code
+    return _rule(code) if code else None
 
 
 def get_pickle_opcode_rule_code(opcode_name: str) -> str | None:
-    """Get rule code for pickle opcodes."""
-    opcode_upper = opcode_name.upper()
-
-    if opcode_upper == "REDUCE":
-        return _rule("S201")
-    elif opcode_upper == "INST":
-        return _rule("S202")
-    elif opcode_upper == "OBJ":
-        return _rule("S203")
-    elif opcode_upper in {"NEWOBJ", "NEWOBJ_EX"}:
-        return _rule("S204")
-    elif opcode_upper == "STACK_GLOBAL":
-        return _rule("S205")
-    elif opcode_upper in ["GLOBAL", "GLOBALS"]:
-        return _rule("S206")
-    elif opcode_upper == "BUILD":
-        return _rule("S207")
-    elif opcode_upper == "SETATTR":
-        return _rule("S208")
-    elif opcode_upper == "SETITEM":
-        return _rule("S209")
-    elif opcode_upper == "SETITEMS":
-        return _rule("S210")
-    elif opcode_upper in ["EXT1", "EXT2", "EXT4"]:
-        return _rule("S211")
-    elif opcode_upper in ["PERSID", "BINPERSID"]:
-        return _rule("S212")
-
-    return None
+    code = _lookup(_OPCODES, opcode_name.upper())
+    return _rule(code) if code else None
 
 
 def get_embedded_code_rule_code(code_type: str) -> str | None:
@@ -164,29 +141,46 @@ def get_embedded_code_rule_code(code_type: str) -> str | None:
     return None
 
 
+# Descriptions can contain several indicators. The first matching code wins.
+_ENCODINGS = {
+    "S601": ("base64", "b64"),
+    "S602": ("hex",),
+    "S603": ("zlib", "compress"),
+    "S604": ("encrypt", "obfuscat"),
+    "S605": ("unicode",),
+    "S606": ("rot13", "caesar"),
+    "S607": ("xor",),
+    "S609": ("url", "percent"),
+    "S610": ("custom", "unknown"),
+}
+_NETWORK = {
+    "S301": ("socket",),
+    "S302": ("requests", "urllib", "urlopen", "urlretrieve"),
+    "S303": ("http.client", "httplib", "httpconnection"),
+    "S304": ("ftp",),
+    "S305": ("telnet",),
+    "S306": ("smtp",),
+    "S307": ("dns", "gethostby", "resolve"),
+    "S308": ("ipv4", "ipv6", "ip address"),
+    "S310": (
+        "network_function",
+        "explicit_network_pattern",
+        "blacklisted_domain",
+        "suspicious_port",
+        "c&c",
+        "exfil",
+        "backdoor",
+        "beacon",
+    ),
+}
+
+
 def get_encoding_rule_code(encoding_type: str) -> str | None:
-    """Get rule code for encoding/obfuscation."""
-    enc_lower = encoding_type.lower()
-
-    if "base64" in enc_lower or "b64" in enc_lower:
-        return _rule("S601")
-    elif "hex" in enc_lower:
-        return _rule("S602")
-    elif "zlib" in enc_lower or "compress" in enc_lower:
-        return _rule("S603")
-    elif "encrypt" in enc_lower or "obfuscat" in enc_lower:
-        return _rule("S604")
-    elif "unicode" in enc_lower:
-        return _rule("S605")
-    elif "rot13" in enc_lower or "caesar" in enc_lower:
-        return _rule("S606")
-    elif "xor" in enc_lower:
-        return _rule("S607")
-    elif "url" in enc_lower or "percent" in enc_lower:
-        return _rule("S609")
-    elif "custom" in enc_lower or "unknown" in enc_lower:
-        return _rule("S610")
-
+    text = encoding_type.lower()
+    for code, terms in _ENCODINGS.items():
+        for term in terms:
+            if term in text:
+                return _rule(code)
     return None
 
 
@@ -221,42 +215,15 @@ def get_secret_rule_code(secret_type: str) -> str | None:
 
 
 def get_network_rule_code(network_type: str) -> str | None:
-    """Get rule code for network communication indicators."""
-    net_lower = network_type.lower()
-
-    if "socket" in net_lower:
-        return _rule("S301")
-    elif any(token in net_lower for token in ["requests", "urllib", "urlopen", "urlretrieve"]):
-        return _rule("S302")
-    elif any(token in net_lower for token in ["http.client", "httplib", "httpconnection"]):
-        return _rule("S303")
-    elif "ftp" in net_lower:
-        return _rule("S304")
-    elif "telnet" in net_lower:
-        return _rule("S305")
-    elif "smtp" in net_lower:
-        return _rule("S306")
-    elif any(token in net_lower for token in ["dns", "gethostby", "resolve"]):
-        return _rule("S307")
-    elif any(token in net_lower for token in ["ipv4", "ipv6", "ip address"]):
-        return _rule("S308")
-    elif net_lower.partition(" ")[0] == "cc_pattern" or any(
-        token in net_lower
-        for token in [
-            "network_function",
-            "explicit_network_pattern",
-            "blacklisted_domain",
-            "suspicious_port",
-            "c&c",
-            "exfil",
-            "backdoor",
-            "beacon",
-        ]
-    ):
+    text = network_type.lower()
+    code = next((code for code, terms in _NETWORK.items() for term in terms if term in text), None)
+    if code:
+        return _rule(code)
+    # Only the leading indicator counts. A URL may contain cc_pattern in its path.
+    if text == "cc_pattern" or text.startswith("cc_pattern "):
         return _rule("S310")
-    elif any(token in net_lower for token in ["url", "domain", "cloud_storage_url", "http://", "https://"]):
+    if "url" in text or "domain" in text or "http://" in text or "https://" in text:
         return _rule("S309")
-
     return None
 
 
@@ -327,30 +294,20 @@ _GENERIC_RULE_MAPPERS: tuple[Callable[[str], str | None], ...] = (
 
 
 def get_generic_rule_code(message: str) -> str | None:
-    """
-    Try to determine rule code from a generic message.
-    This is a fallback for messages that don't fit specific categories.
-    """
-    msg_lower = message.lower()
-
-    # Check for specific patterns
-    if "protocol" in msg_lower and "version" in msg_lower:
-        # Informational protocol/version context; intentionally not a security rule.
-        return None
-    elif (
-        ("stack" in msg_lower and "depth" in msg_lower)
-        or "timeout" in msg_lower
-        or "timed out" in msg_lower
-        or "opcode count" in msg_lower
+    """Ignore operational messages, then try each category in priority order."""
+    text = message.lower()
+    if (
+        ("protocol" in text and "version" in text)
+        or ("stack" in text and "depth" in text)
+        or "timeout" in text
+        or "timed out" in text
+        or "opcode count" in text
     ):
-        return None  # Internal check, no rule
-    elif "unknown" in msg_lower and ("opcode" in msg_lower or "operation" in msg_lower):
-        return _rule("S999")  # Unknown opcode/operation
+        return None
+    if "unknown" in text and ("opcode" in text or "operation" in text):
+        return _rule("S999")
 
-    # Try each specialized mapper
     for mapper in _GENERIC_RULE_MAPPERS:
-        code = mapper(msg_lower)
-        if code:
+        if code := mapper(text):
             return code
-
     return None
