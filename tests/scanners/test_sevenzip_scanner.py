@@ -943,6 +943,28 @@ class TestSevenZipScannerHardening:
         record = scanner._get_archive_member_info(archive, "second.pkl")
         assert scanner._preflight_member_symlink_state(record) == ("symlink" if link else "regular")
 
+    @pytest.mark.parametrize("rewind", [False, True])
+    def test_first_junction_survives_a_reused_metadata_row(self, scanner: SevenZipScanner, rewind: bool) -> None:
+        from types import SimpleNamespace
+
+        class Files:
+            def __iter__(self) -> Generator[SimpleNamespace, None, None]:
+                row = SimpleNamespace(filename="link.pkl", is_symlink=False, is_junction=True, linkname="target")
+                yield row
+                row.filename, row.is_junction, row.linkname = "safe.pkl", False, None
+                yield row
+
+        files = Files()
+        archive = SimpleNamespace(
+            files=files if rewind else iter(files),
+            list=lambda: [SimpleNamespace(filename=name, is_symlink=False) for name in ("link.pkl", "safe.pkl")],
+        )
+        scanner._bounded_archive_file_names(archive)
+        result = scanner._create_result()
+        assert scanner._check_member_metadata(archive, result, "model.7z", "link.pkl") == "unsafe"
+        assert result.checks[0].details["symlink_target"] == "target"
+        assert scanner._check_member_metadata(archive, result, "model.7z", "safe.pkl") == "regular"
+
     def test_later_lookup_cannot_clear_a_junction(self, scanner: SevenZipScanner) -> None:
         from types import SimpleNamespace
 
@@ -1164,7 +1186,8 @@ class TestSevenZipScannerHardening:
             def list(self) -> list[MagicMock]:
                 return [link]
 
-        assert scanner._get_archive_member_info(WrappedArchive(), "file.pkl") is link
+        metadata = scanner._get_archive_member_info(WrappedArchive(), "file.pkl")
+        assert scanner._preflight_member_symlink_state(metadata) == "symlink"
 
     def test_extensionless_symlink_member_is_blocked_before_probe_extraction(
         self,
@@ -1306,7 +1329,8 @@ class TestSevenZipScannerHardening:
         archive.getinfo.return_value = first
 
         assert scanner._bounded_archive_file_names(archive) == (["safe.pkl", "dup.pkl", "dup.pkl"], 3, False)
-        assert scanner._get_archive_member_info(archive, "safe.pkl") is first
+        metadata = scanner._get_archive_member_info(archive, "safe.pkl")
+        assert scanner._preflight_member_symlink_state(metadata) == "regular"
         assert scanner._get_archive_member_info(archive, "dup.pkl") is None
         archive.getinfo.assert_called_once_with("safe.pkl")
 

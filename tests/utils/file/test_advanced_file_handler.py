@@ -2570,15 +2570,19 @@ def _recording_scanner(scanned_payloads: list[bytes]) -> type[Any]:
 def test_interrupted_shard_scan_cleans_up_and_checks_identity(tmp_path: Path) -> None:
     shard = tmp_path / "checkpoint_1.pt"
     shard.write_bytes(b"before")
+
+    def interrupt_scan() -> None:
+        shard.write_bytes(b"after")
+        raise KeyboardInterrupt("scan interrupted")
+
     with (
-        pytest.raises(KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt, match="scan interrupted"),
         handlers._pinned_shard_scan_path(str(shard), _validated_target(shard)) as pin,
     ):
         staged = Path(pin.path).resolve(strict=True)
         assert staged.samefile(shard)
         staged_dir = Path(pin.path).parent.resolve(strict=True)
-        shard.write_bytes(b"after")
-        raise KeyboardInterrupt
+        interrupt_scan()
     assert pin.changed_during_scan
     assert not staged_dir.exists()
     assert shard.read_bytes() == b"after"

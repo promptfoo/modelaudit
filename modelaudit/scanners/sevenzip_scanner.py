@@ -4,11 +4,11 @@ import io
 import os
 import sys
 import tempfile
+from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar
 
 if TYPE_CHECKING:
@@ -179,11 +179,19 @@ class _BudgetedExtractionFactory:
         self.products.clear()
 
 
+@dataclass(frozen=True)
+class _MemberMetadata:
+    is_symlink: bool | None
+    is_directory: bool = False
+    uncompressed: int | None = None
+    linkname: str | None = None
+
+
 @dataclass
 class _MemberIndex:
     archive: Any
-    directory: dict[str, Any] | None = None
-    metadata: dict[str, Any] | None = None
+    directory: dict[str, _MemberMetadata | None] | None = None
+    metadata: dict[str, _MemberMetadata | None] | None = None
 
 
 @dataclass
@@ -375,7 +383,7 @@ class SevenZipScanner(BaseScanner):
                 return [], observed_entry_count, True
 
         file_names: list[str] = []
-        records: dict[str, Any] = {}
+        records: dict[str, _MemberMetadata | None] = {}
         for member_info in member_source:
             name = self._archive_member_name(member_info)
             file_names.append(name)
@@ -386,56 +394,59 @@ class SevenZipScanner(BaseScanner):
             with suppress(Exception):
                 key = getattr(member_info, "filename", None) if isinstance(member_info, str) else name
                 if isinstance(key, str):
-                    records[key] = None if key in records else member_info
+                    records[key] = None if key in records else self._snapshot_member(member_info)
         self._member_index = _MemberIndex(archive, records)
         return file_names, len(file_names), False
 
-    def _index_member_metadata(self, archive: Any, records: dict[str, Any] | None = None) -> dict[str, Any]:
+    @classmethod
+    def _snapshot_member(cls, row: Any) -> _MemberMetadata:
+        """Capture metadata while the adapter's cursor still points at this member."""
+        state = cls._preflight_member_symlink_state(row)
+        size = None
+        with suppress(Exception):
+            size = getattr(row, "uncompressed", None)
+        if not isinstance(size, int):
+            size = None
+        if state == "symlink":
+            target = None
+            with suppress(Exception):
+                target = getattr(row, "linkname", None)
+            return _MemberMetadata(True, uncompressed=size, linkname=target if isinstance(target, str) else None)
+        if state == "regular":
+            with suppress(Exception):
+                directory = getattr(row, "is_directory", False) is True
+                return _MemberMetadata(False, directory, size)
+        return _MemberMetadata(None, uncompressed=size)
+
+    def _index_member_metadata(
+        self, archive: Any, records: dict[str, _MemberMetadata | None] | None = None
+    ) -> dict[str, _MemberMetadata | None]:
         """Read the bounded metadata view after enumerating names."""
         # The public listing lacks junction flags. Slots and properties can expose
         # richer files than the names or cached listing in the instance dictionary.
-        files = getattr(archive, "files", None)
-        stop = min(self.max_entries + 1, sys.maxsize)
-
-        # A wrapper may return fresh metadata after enumerating the names.
-        # An exhausted iterator instead needs its separate listing.
-        if files is not None:
-            current: list[Any] = []
+        index = self._index_records(getattr(archive, "files", ()))
+        if not index:
+            listed = ()
             with suppress(Exception):
-                current = list(islice(files, stop))
-            if current:
-                return self._index_records(current)
+                listed = archive.list()
+            index = self._index_records(listed)
 
-        # A recycled cursor leaves the last record under earlier names. Keep
-        # true duplicates blocked and trust links only for their own names.
-        index: dict[str, Any] = {}
+        # A names-only view cannot establish safety, but a link or duplicate
+        # seen during enumeration must not be cleared by a later lookup.
         for name, row in (records or {}).items():
-            if row is None:
-                index[name] = None
-            elif self._preflight_member_symlink_state(row) == "symlink":
-                with suppress(Exception):  # A one-shot record may already have expired.
-                    if row.filename == name:
-                        # A subsequent getinfo() call can overwrite this same cursor.
-                        index[name] = SimpleNamespace(is_symlink=True)
-                        index[name].linkname = getattr(row, "linkname", None)
-        listed: list[Any] = []
-        with suppress(Exception):
-            listed = list(islice(archive.list(), stop))
-        for name, record in self._index_records(listed).items():
-            # A reported link is never safe to extract, even when a recycled
-            # cursor made its metadata ambiguous in the first view.
-            if name not in index or self._preflight_member_symlink_state(record) == "symlink":
-                index[name] = record
+            if row is None or row.is_symlink:
+                index[name] = row
         return index
 
-    def _index_records(self, records: list[Any]) -> dict[str, Any]:
-        if len(records) > self.max_entries:
+    def _index_records(self, records: Iterable[Any]) -> dict[str, _MemberMetadata | None]:
+        stop = min(self.max_entries + 1, sys.maxsize)
+        rows = []
+        with suppress(Exception):
+            rows = [(getattr(row, "filename", None), self._snapshot_member(row)) for row in islice(records, stop)]
+        if len(rows) > self.max_entries:
             raise ValueError("7z metadata exceeds the entry limit")
-        # Read final names after iteration. A cursor may recycle a record,
-        # leaving earlier names to be resolved by the per-name API.
-        index: dict[str, Any] = {}
-        for record in records:
-            name = getattr(record, "filename", None)
+        index: dict[str, _MemberMetadata | None] = {}
+        for name, record in rows:
             if isinstance(name, str):
                 index[name] = None if name in index else record
         return index
@@ -874,7 +885,7 @@ class SevenZipScanner(BaseScanner):
         probe.seek(0)
         return probe.read(limit)
 
-    def _load_member_index(self, archive: Any) -> dict[str, Any]:
+    def _load_member_index(self, archive: Any) -> dict[str, _MemberMetadata | None]:
         cached = self._member_index
         if cached is None or cached.archive is not archive:
             cached = self._member_index = _MemberIndex(archive)
@@ -884,7 +895,7 @@ class SevenZipScanner(BaseScanner):
             cached.directory = None
         return cached.metadata
 
-    def _get_archive_member_info(self, archive: Any, file_name: str) -> Any | None:
+    def _get_archive_member_info(self, archive: Any, file_name: str) -> _MemberMetadata | None:
         """Index only the active archive. A duplicate name has no trusted metadata."""
         index = self._load_member_index(archive)
         # Older py7zr variants may expose only per-name lookup.
@@ -893,7 +904,7 @@ class SevenZipScanner(BaseScanner):
             getinfo = getattr(archive, "getinfo", None)
             if callable(getinfo):
                 with suppress(Exception):
-                    index[file_name] = getinfo(file_name)
+                    index[file_name] = self._snapshot_member(getinfo(file_name))
         return index[file_name]
 
     @staticmethod

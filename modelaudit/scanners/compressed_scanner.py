@@ -554,24 +554,24 @@ class CompressedScanner(BaseScanner):
                 with ExitStack() as files:
                     outputs = _DecompressedOutputSink(files, directory, suffix, self.max_members)
                     allow_zero_padding = bool(self.config.get(ALLOW_ZERO_PADDING_TRAILING_CONFIG_KEY))
-                    raw_source = files.enter_context(open(path, "rb"))
-                    source = _BoundedCompressedSource(raw_source, source_size, self.max_zero_padding_bytes)
-                    # Pin the source before resolving a deferred policy or loading a codec.
-                    reader = self._stream_reader(
-                        codec,
-                        allow_nonmember_trailing=codec == "gzip"
-                        and bool(self.config.get(ALLOW_SAFETENSORS_NONMEMBER_TRAILING_CONFIG_KEY)),
-                    )
-                    total_out = reader(
-                        source=source,
-                        destination=outputs,
-                        max_decompressed_bytes=self.max_decompressed_bytes,
-                        max_ratio=self.max_decompression_ratio,
-                        compressed_size=projected_size,
-                        chunk_size=self.chunk_size,
-                        on_new_member=outputs.start_new_member,
-                        allow_zero_padding_trailing=allow_zero_padding,
-                    )
+                    with open(path, "rb") as raw_source:
+                        source = _BoundedCompressedSource(raw_source, source_size, self.max_zero_padding_bytes)
+                        # Pin the source before resolving a deferred policy or loading a codec.
+                        reader = self._stream_reader(
+                            codec,
+                            allow_nonmember_trailing=codec == "gzip"
+                            and bool(self.config.get(ALLOW_SAFETENSORS_NONMEMBER_TRAILING_CONFIG_KEY)),
+                        )
+                        total_out = reader(
+                            source=source,
+                            destination=outputs,
+                            max_decompressed_bytes=self.max_decompressed_bytes,
+                            max_ratio=self.max_decompression_ratio,
+                            compressed_size=projected_size,
+                            chunk_size=self.chunk_size,
+                            on_new_member=outputs.start_new_member,
+                            allow_zero_padding_trailing=allow_zero_padding,
+                        )
             except (_DecompressionLimitExceeded, _CorruptStreamError) as exc:
                 if outputs is None or not self.config.get(PRESERVE_LIMITED_PREFIX_PAYLOAD_CONFIG_KEY):
                     raise
