@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 Features and fixes increment the patch version. Breaking changes increment the minor version during 0.x. See the [version policy](docs/agents/release-process.md#version-scheme-0ver).
 
+## [0.3.3](https://github.com/promptfoo/modelaudit/compare/v0.3.2...v0.3.3) (2026-12-18)
+
+
+### Bug Fixes
+
+* show skipped files and fail scans with unchecked model weights ([#2239](https://github.com/promptfoo/modelaudit/issues/2239)) ([93a7e21](https://github.com/promptfoo/modelaudit/commit/93a7e21949561e218019bff6c0358dff678ca66d))
+
 ## [Unreleased]
 
 [Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/v0.3.2...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit` from the repository root.
