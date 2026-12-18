@@ -15978,3 +15978,35 @@ def test_merge_scan_result_preserves_paged_findings(legacy: bool) -> None:
 
     assert determine_exit_code(aggregate) == 1
     assert aggregate.issues[-1].rule_code == "S201"
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_merge_scan_result_resolves_findings_before_aggregation(legacy: bool) -> None:
+    from modelaudit.models import create_initial_audit_result
+    from modelaudit.scanner_results import Issue
+
+    issue = Issue(message="call", severity=IssueSeverity.CRITICAL, rule_code="S201")
+    aggregate = create_initial_audit_result()
+    if legacy:
+
+        class DeferredReport(dict[str, Any]):
+            def get(self, key: str, default: Any = None) -> Any:
+                if key == "file_path":
+                    self["issues"] = [issue.model_dump()]
+                return super().get(key, default)
+
+        core_module.merge_scan_result(aggregate, DeferredReport(files_scanned=1))
+    else:
+        result = ScanResult(scanner_name="provider")
+
+        class DeferredIssue(Issue):
+            def __getattribute__(self, name: str) -> Any:
+                if name == "severity":
+                    result.issues = [issue]
+                return super().__getattribute__(name)
+
+        result.issues = [DeferredIssue(message="context", severity=IssueSeverity.DEBUG)]
+        core_module.merge_scan_result(aggregate, result)
+
+    assert determine_exit_code(aggregate) == 1
+    assert aggregate.issues[-1].rule_code == "S201"

@@ -6,7 +6,7 @@ import logging
 import os
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -703,12 +703,13 @@ def merge_scan_result(
     scan_result: ScanResult | dict[str, Any],
 ) -> None:
     """Merge a ScanResult object or dict into the aggregate results model."""
-    # The former telemetry pass exhausted the current issue page before aggregation.
-    # Preserve this for paged providers without consuming one-shot iterators.
+    # Providers may finalize a page of findings when resolving the source
+    # and issue severities. Leave one-shot iterators for aggregation.
+    _metadata_value(scan_result, "file_path")
     issues = scan_result.issues if isinstance(scan_result, ScanResult) else scan_result.get("issues", [])
-    if isinstance(issues, list) and type(issues) is not list:
-        for _ in issues:
-            pass
+    if isinstance(issues, Sequence):
+        for issue in issues:
+            _metadata_value(issue, "severity")
 
     if isinstance(scan_result, ScanResult):
         results.aggregate_scan_result_direct(scan_result)

@@ -55,7 +55,7 @@ class _BuiltinAliasState(NamedTuple):
 def _merge_scopes(
     original: list[dict[_ScopeKey, _ContainerValue]],
     branches: list[list[dict[_ScopeKey, _ContainerValue]]],
-    combine: Callable[[list[_ContainerValue | None]], _ContainerValue],
+    combine: Callable[..., _ContainerValue],
 ) -> list[dict[_ScopeKey, _ContainerValue]]:
     """An absent binding in a branch inherits its value from before the branch."""
     merged = []
@@ -66,7 +66,7 @@ def _merge_scopes(
         for choice in choices:
             keys.update(choice)
         for key in keys:
-            current[key] = combine([choice.get(key, scope.get(key)) for choice in choices])
+            current[key] = combine(*[choice.get(key, scope.get(key)) for choice in choices])
         merged.append(current)
     return merged
 
@@ -1318,10 +1318,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     @staticmethod
     def _merge_container_aliases(
-        *containers: dict[tuple[object, ...], str | None],
+        *containers: dict[tuple[object, ...], str | None] | None,
     ) -> dict[tuple[object, ...], str | None]:
         merged: dict[tuple[object, ...], str | None] = {}
         for container in containers:
+            if container is None:
+                continue
             for path, builtin in container.items():
                 if builtin is not None or path not in merged:
                     merged[path] = builtin
@@ -2836,8 +2838,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         ) = state.copy()
 
     def _merge_alias_state_variants(self, original: _BuiltinAliasState, variants: list[_BuiltinAliasState]) -> None:
-        def first_alias(aliases: list[str | None]) -> str | None:
-            return next((alias for alias in aliases if alias is not None), None)
+        def first_alias(*aliases: str | None) -> str | None:
+            for alias in aliases:
+                if alias is not None:
+                    return alias
+            return None
 
         # Keep possible aliases from any branch, but only trust definite assignments
         # and container identities when every branch agrees.
@@ -2850,12 +2855,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.container_alias_scopes = _merge_scopes(
             original.containers,
             [v.containers for v in variants],
-            lambda candidates: self._merge_container_aliases(*(item for item in candidates if item is not None)),
+            self._merge_container_aliases,
         )
         self.container_identity_scopes = _merge_scopes(
             original.identities,
             [v.identities for v in variants],
-            lambda ids: ids[0] if ids and all(i == ids[0] for i in ids) else None,
+            lambda *ids: ids[0] if ids and ids.count(ids[0]) == len(ids) else None,
         )
 
     def _visit_statements(self, statements: list[ast.stmt]) -> ast.stmt | None:
