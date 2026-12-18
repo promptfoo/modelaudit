@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Iterator, Mapping, Sequence
-from itertools import chain
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, TypeGuard
 
@@ -300,11 +299,11 @@ def pickle_report_to_scan_result(
                 ),
             )
 
-    operational_error = next((error for error in report.errors if error.category != "parse_error"), None)
-    if operational_error is not None:
+    operational_errors = [error for error in report.errors if error.category != "parse_error"]
+    if operational_errors:
         result.metadata["operational_error"] = True
-        result.metadata["operational_error_reason"] = operational_error.category
-        mark_inconclusive_scan_result(result, operational_error.category)
+        result.metadata["operational_error_reason"] = operational_errors[0].category
+        mark_inconclusive_scan_result(result, operational_errors[0].category)
 
     for error in report.errors:
         is_parse_error = error.category == "parse_error"
@@ -353,9 +352,10 @@ def _issue_severity_for_error(error: ScanError) -> IssueSeverity:
 def apply_pickle_member_context(result: ScanResult, *, archive_path: str, member_name: str) -> None:
     """Annotate embedded-pickle checks/issues with archive member context."""
     member_location = f"{archive_path}:{member_name}"
-    records: Iterator[Check | Issue] = chain(result.checks, result.issues)
-    for record in records:
-        _apply_member_context_to_record(record, member_name=member_name, member_location=member_location)
+    for check in result.checks:
+        _apply_member_context_to_record(check, member_name=member_name, member_location=member_location)
+    for issue in result.issues:
+        _apply_member_context_to_record(issue, member_name=member_name, member_location=member_location)
 
 
 def _to_issue_severity(severity: Severity) -> IssueSeverity:

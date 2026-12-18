@@ -12,6 +12,8 @@ from typing import Any
 
 from modelaudit.finding_identity import finding_identity, preserve_finding_identity
 from modelaudit.models import (
+    FileMetadataModel,
+    MLContextModel,
     ModelAuditResultModel,
     _details_have_incomplete_coverage,
     _file_metadata_reports_scanner_failure,
@@ -413,8 +415,6 @@ def add_scan_result_to_model(
     results: ModelAuditResultModel, scan_metadata: dict[str, Any], file_result: ScanResult, file_path: str
 ) -> None:
     """Add a single scan result to the aggregate results model."""
-    from .models import FileMetadataModel
-
     results.bytes_scanned += file_result.bytes_scanned
     normalize_unclassified_scan_failure(file_result)
 
@@ -425,7 +425,11 @@ def add_scan_result_to_model(
     append_scan_records(results, file_result, file_path)
 
     if hasattr(file_result, "metadata") and file_result.metadata:
-        results.file_metadata[file_path] = FileMetadataModel(**file_metadata_for_path(file_result, file_path))
+        metadata = file_metadata_for_path(file_result, file_path)
+        # A provider can finalize coverage reasons and hashes while resolving its ML context.
+        if "ml_context" in metadata and isinstance(metadata["ml_context"], dict):
+            metadata["ml_context"] = MLContextModel(**metadata["ml_context"])
+        results.file_metadata[file_path] = FileMetadataModel(**metadata)
 
 
 def add_issue_to_model(

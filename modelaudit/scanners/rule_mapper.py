@@ -17,13 +17,14 @@ def _rule(code: str) -> str:
     return code
 
 
-# Exact names only. Dunder aliases are recognized for a subset of the modules.
+# Preserve the legacy comparison order for provider-defined strings.
 _IMPORTS = {
     name: code
     for code, aliases in {
         "S101": ("os", "__os__"),
         "S102": ("sys", "__sys__"),
         "S103": ("subprocess", "__subprocess__"),
+        "S301": ("socket", "__socket__"),
         "S107": ("importlib", "__importlib__"),
         "S108": ("runpy", "__runpy__"),
         "S109": ("webbrowser", "__webbrowser__"),
@@ -32,8 +33,7 @@ _IMPORTS = {
         "S112": ("code", "__code__"),
         "S113": ("types",),
         "S114": ("ast", "__ast__"),
-        "S213": ("pickle", "cpickle", "_pickle", "dill", "cloudpickle"),
-        "S301": ("socket", "__socket__"),
+        "S115": ("__builtin__", "__builtins__", "builtins"),
         "S302": ("requests", "urllib", "urllib2", "urllib3"),
         "S303": ("http.client", "httplib", "httplib2"),
         "S304": ("ftplib",),
@@ -41,6 +41,7 @@ _IMPORTS = {
         "S306": ("smtplib",),
         "S403": ("shutil",),
         "S404": ("tempfile",),
+        "S213": ("pickle", "cpickle", "_pickle", "dill", "cloudpickle"),
     }.items()
     for name in aliases
 }
@@ -73,16 +74,25 @@ _OPCODES = {
 }
 
 
+def _lookup(table: dict[str, str], name: str) -> str | None:
+    # Provider labels can preserve an unhashable subclass through case conversion.
+    if type(name) is str:
+        return table.get(name)
+    for label, code in table.items():
+        if name == label:
+            return code
+    return None
+
+
 def get_import_rule_code(module: str, function: str | None = None) -> str | None:
-    name = module.lower()
-    if name in {"__builtin__", "__builtins__", "builtins"}:
-        return _rule(_BUILTINS.get((function or "").lower(), "S115"))
-    code = _IMPORTS.get(name)
+    code = _lookup(_IMPORTS, module.lower())
+    if code == "S115" and function:
+        code = _lookup(_BUILTINS, function.lower()) or code
     return _rule(code) if code else None
 
 
 def get_pickle_opcode_rule_code(opcode_name: str) -> str | None:
-    code = _OPCODES.get(opcode_name.upper())
+    code = _lookup(_OPCODES, opcode_name.upper())
     return _rule(code) if code else None
 
 

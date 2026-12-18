@@ -1982,6 +1982,26 @@ def test_executorch_scanner_does_not_duplicate_member_path_in_pickle_locations(t
     )
 
 
+def test_member_context_reads_issues_after_checks_finish() -> None:
+    from collections.abc import Iterator
+
+    from modelaudit.scanner_results import Check, Issue
+
+    result = ScanResult("pickle")
+    issue = Issue(message="Dangerous call", severity=IssueSeverity.CRITICAL, rule_code="S201")
+
+    class DeferredChecks(list[Check]):
+        def __iter__(self) -> Iterator[Check]:
+            yield from super().__iter__()
+            result.issues = [issue]
+
+    result.checks = DeferredChecks()
+    apply_pickle_member_context(result, archive_path="archive.pt", member_name="data.pkl")
+
+    assert issue.location == "archive.pt:data.pkl"
+    assert issue.details["pickle_filename"] == "data.pkl"
+
+
 def test_apply_pickle_member_context_prepends_member_location_without_position_markers() -> None:
     report = PickleReport(
         source="data.pkl",
@@ -2161,3 +2181,58 @@ def test_pickle_report_preserves_decompressed_source_proxy() -> None:
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     assert result.metadata["trusted_incomplete_tail"] is True
     assert all(issue.rule_code != "S901" for issue in result.issues)
+
+
+@pytest.mark.parametrize(("field", "value", "code"), [("opcode", "reduce", "S201"), ("name", "EVAL", "S104")])
+def test_picklescan_maps_unhashable_provider_labels(field: str, value: str, code: str) -> None:
+    class Label(str):
+        def __eq__(self, other: object) -> bool:
+            return super().__eq__(other)
+
+        def upper(self) -> Label:
+            return Label(super().upper())
+
+        def lower(self) -> Label:
+            return Label(super().lower())
+
+    details: dict[str, str] = {field: Label(value)}
+    if field == "name":
+        details["module"] = "builtins"
+    finding = Finding(
+        message="Dangerous call",
+        severity=Severity.CRITICAL,
+        rule_code="DANGEROUS_CALL",
+        details=details,
+    )
+    report = PickleReport("model.pkl", ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS, findings=(finding,))
+    result = pickle_report_to_scan_result(report)
+    assert result.issues[0].rule_code == code
+    assert result.issues[0].severity == IssueSeverity.CRITICAL
+
+
+def test_picklescan_consumes_error_page_before_reporting_findings() -> None:
+    from collections.abc import Iterator
+
+    class PagedErrors(tuple[ScanError, ...]):
+        available = 1
+
+        def __iter__(self) -> Iterator[ScanError]:
+            yield from self[: self.available]
+            self.available += 1
+
+    report = PickleReport(
+        source="partial.pkl",
+        status=ScanStatus.INCONCLUSIVE,
+        verdict=SafetyVerdict.UNKNOWN,
+        errors=PagedErrors(
+            (
+                ScanError(message="Read failed", category="io_error"),
+                ScanError(message="Missing source", category="source_error"),
+                ScanError(message="Malformed", category="parse_error"),
+            )
+        ),
+    )
+    result = pickle_report_to_scan_result(report)
+    assert result.metadata["operational_error_reason"] == "io_error"
+    assert [issue.rule_code for issue in result.issues] == ["S902", "S902", "S901"]
+    assert result.issues[-1].severity == IssueSeverity.WARNING
