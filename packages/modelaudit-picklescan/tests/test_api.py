@@ -15904,6 +15904,15 @@ def test_raw_nested_extension_reduce_candidate_skips_removed_or_shadowed_callabl
     )
 
 
+@pytest.mark.parametrize("operation", [b"e", b"u", b"\x90"])
+def test_extension_batch_uses_receiver_below_innermost_mark(operation: bytes) -> None:
+    prefix = b"N" * 1024 + b"(e" * 512 + b"\x82\x01q\x000"
+    live = prefix + b"h\x00(N" + operation + b"."
+    shadowed = prefix + b"h\x00(N(N" + operation + b"."
+    assert package_api._has_executable_extension_opcode_before_stop(live)
+    assert not package_api._has_executable_extension_opcode_before_stop(shadowed)
+
+
 def test_nested_extension_search_preserves_candidate_order_and_budget() -> None:
     unknown = b"\x82\x01\xff"
     live = b"\x84\x01\x00\x00\x00)R."

@@ -1166,6 +1166,18 @@ def test_pickle_url_filter_fails_closed_when_dict_key_is_reused_as_command() -> 
     assert pickle_scanner._pickle_literal_url_stripped_scan_view(payload, allow_filtering=True) == payload
 
 
+@pytest.mark.parametrize("ending", [b"d", b"u"])
+def test_pickle_url_batch_requires_only_direct_pairs(ending: bytes) -> None:
+    prefix = b"(" * 256 + b"d0" * 256 + b"}(Vcurl\np0\nN"
+    url = b"Vhttps://docs.example.invalid/reference/os.system(cmd)\n."
+    for extra in (b"", b"Vname\nI1\n"):
+        payload = prefix + extra + ending + url
+        assert b"https://" not in pickle_scanner._pickle_literal_url_stripped_scan_view(payload, allow_filtering=True)
+    for extra in (b"N", b"NN0", b"g0\nN"):
+        payload = prefix + extra + ending + url
+        assert pickle_scanner._pickle_literal_url_stripped_scan_view(payload, allow_filtering=True) == payload
+
+
 def test_pickle_url_component_classification_is_bounded_for_many_components() -> None:
     url = "https://docs.example.invalid/reference?x=1" + "".join(f"&field{index}=value" for index in range(2048))
 

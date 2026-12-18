@@ -1664,98 +1664,57 @@ def _has_executable_extension_opcode_before_stop(
     fail_closed_on_truncated_extension: bool = True,
     fail_closed_on_unknown_after_extension: bool = False,
 ) -> bool:
-    stack: list[str] = []
-    memo: dict[str, str] = {}
+    # Keep one byte per entry. A consumed MARK and its suffix are never
+    # searched again, even when many empty batches follow a deep stack.
+    other, mark, extension = 0, 1, 2
+    stack = bytearray()
+    memo: dict[str, int] = {}
     saw_extension_opcode = False
     parsed_after_extension = False
-
-    def pop() -> None:
-        if stack:
-            stack.pop()
-
-    def pop_until_mark() -> None:
-        while stack:
-            if stack.pop() == "mark":
-                break
-
-    def callable_is_extension(offset_from_top: int) -> bool:
-        return len(stack) >= offset_from_top and stack[-offset_from_top] == "extension"
-
-    def last_mark_index() -> int:
-        try:
-            return len(stack) - 1 - stack[::-1].index("mark")
-        except ValueError:
-            return -1
-
-    def mark_target_is_extension() -> bool:
-        mark_index = last_mark_index()
-        return mark_index > 0 and stack[mark_index - 1] == "extension"
-
     try:
         for opcode, arg, _pos in pickletools.genops(candidate):
-            if opcode.name in _PICKLE_EXTENSION_OPCODES:
+            name = opcode.name
+            if name in _PICKLE_EXTENSION_OPCODES:
                 saw_extension_opcode = True
-                stack.append("extension")
+                stack.append(extension)
                 continue
             if saw_extension_opcode:
                 parsed_after_extension = True
-            if opcode.name == "MARK":
-                stack.append("mark")
-                continue
-            if opcode.name == "STOP":
+            if name == "STOP":
                 return False
-            if opcode.name == "POP_MARK":
-                pop_until_mark()
-                continue
-            if opcode.name in {"BINPUT", "LONG_BINPUT", "PUT"}:
+            if name == "MARK":
+                stack.append(mark)
+            elif name in {"BINPUT", "LONG_BINPUT", "PUT", "MEMOIZE"}:
                 if stack:
-                    memo[str(arg)] = stack[-1]
-                continue
-            if opcode.name == "MEMOIZE":
-                if stack:
-                    memo[str(len(memo))] = stack[-1]
-                continue
-            if opcode.name in {"BINGET", "LONG_BINGET", "GET"}:
-                stack.append(memo.get(str(arg), "other"))
-                continue
-            if opcode.name == "DUP":
-                stack.append(stack[-1] if stack else "other")
-                continue
-            if opcode.name in {"TUPLE", "LIST", "DICT", "FROZENSET"}:
-                pop_until_mark()
-                stack.append("other")
-                continue
-            if opcode.name in {"APPENDS", "SETITEMS", "ADDITEMS"}:
-                if mark_target_is_extension():
+                    memo[str(len(memo) if name == "MEMOIZE" else arg)] = stack[-1]
+            elif name in {"BINGET", "LONG_BINGET", "GET"}:
+                stack.append(memo.get(str(arg), other))
+            elif name == "DUP":
+                stack.append(stack[-1] if stack else other)
+            elif name in {"POP_MARK", "TUPLE", "LIST", "DICT", "FROZENSET", "OBJ", "APPENDS", "SETITEMS", "ADDITEMS"}:
+                index = stack.rfind(mark)
+                batch = name in {"APPENDS", "SETITEMS", "ADDITEMS"}
+                if batch and index > 0 and stack[index - 1] == extension:
                     return True
-                pop_until_mark()
-                continue
-            if opcode.name == "APPEND":
-                if callable_is_extension(2):
+                if name == "OBJ" and 0 <= index < len(stack) - 1 and stack[index + 1] == extension:
                     return True
-                pop()
-                continue
-            if opcode.name == "SETITEM":
-                if callable_is_extension(3):
+                del stack[max(index, 0) :]
+                if not batch and name != "POP_MARK":
+                    stack.append(other)
+            else:
+                count = len(opcode.stack_before)
+                if name in {"APPEND", "SETITEM", "REDUCE", "NEWOBJ", "NEWOBJ_EX", "BUILD"} and (
+                    len(stack) >= count and stack[-count] == extension
+                ):
                     return True
-                pop()
-                pop()
-                continue
-            if opcode.name in {"REDUCE", "NEWOBJ", "BUILD"} and callable_is_extension(2):
-                return True
-            if opcode.name == "NEWOBJ_EX" and callable_is_extension(3):
-                return True
-            if opcode.name == "OBJ":
-                mark_index = last_mark_index()
-                if mark_index >= 0 and mark_index + 1 < len(stack) and stack[mark_index + 1] == "extension":
-                    return True
-                pop_until_mark()
-                stack.append("other")
-                continue
-            for _ in opcode.stack_before:
-                pop()
-            for _ in opcode.stack_after:
-                stack.append("other")
+                if name in {"APPEND", "SETITEM"}:
+                    # Mutations leave their receiver on the stack.
+                    del stack[1 - count :]
+                    continue
+                if count:
+                    del stack[-count:]
+                for _ in opcode.stack_after:
+                    stack.append(other)
     except Exception as error:
         if not saw_extension_opcode:
             return False
