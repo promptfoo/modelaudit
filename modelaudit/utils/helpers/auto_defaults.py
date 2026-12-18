@@ -12,33 +12,24 @@ _AWS_S3_DNS_SUFFIX = (
     r"(?:amazonaws\.com(?:\.cn)?|amazonaws\.eu|c2s\.ic\.gov|sc2s\.sgov\.gov|cloud\.adc-e\.uk|csp\.hci\.ic\.gov)"
 )
 _S3_REGION = rf"(?:[.-]{_AWS_REGION_HOST_PART}|\.dualstack\.{_AWS_REGION_HOST_PART})"
-_S3_HOST = rf"s3{_S3_REGION}?\.{_AWS_S3_DNS_SUFFIX}"
-_S3_FIPS_HOST = rf"s3-fips{_S3_REGION}\.{_AWS_S3_DNS_SUFFIX}"
-_S3_PATH_STYLE_HTTPS_HOST_RE = re.compile(rf"^{_S3_HOST}$")
-_S3_VIRTUAL_HOSTED_HTTPS_HOST_RE = re.compile(rf"^.+\.{_S3_HOST}$")
-_S3_FIPS_PATH_STYLE_HTTPS_HOST_RE = re.compile(rf"^{_S3_FIPS_HOST}$")
-_S3_FIPS_VIRTUAL_HOSTED_HTTPS_HOST_RE = re.compile(rf"^.+\.{_S3_FIPS_HOST}$")
-_S3_ACCELERATE_VIRTUAL_HOSTED_HTTPS_HOST_RE = re.compile(r"^.+\.s3-accelerate(?:\.dualstack)?\.amazonaws\.com$")
+_S3_ENDPOINT = rf"(?:s3{_S3_REGION}?|s3-fips{_S3_REGION})\.{_AWS_S3_DNS_SUFFIX}"
+_S3_ACCELERATE = r"s3-accelerate(?:\.dualstack)?\.amazonaws\.com"
+_S3_PATH = re.compile(_S3_ENDPOINT)
+_S3_VIRTUAL = re.compile(rf".+\.(?:{_S3_ENDPOINT}|{_S3_ACCELERATE})")
 
 
-def _is_s3_https_host(hostname: str) -> bool:
-    return bool(
-        _S3_PATH_STYLE_HTTPS_HOST_RE.fullmatch(hostname)
-        or _S3_VIRTUAL_HOSTED_HTTPS_HOST_RE.fullmatch(hostname)
-        or _S3_FIPS_PATH_STYLE_HTTPS_HOST_RE.fullmatch(hostname)
-        or _S3_FIPS_VIRTUAL_HOSTED_HTTPS_HOST_RE.fullmatch(hostname)
-        or _S3_ACCELERATE_VIRTUAL_HOSTED_HTTPS_HOST_RE.fullmatch(hostname)
-    )
-
-
-def _is_gcs_https_host(hostname: str) -> bool:
-    return hostname in {"storage.googleapis.com", "storage.cloud.google.com"} or hostname.endswith(
+def _cloud_host_protocol(hostname: str) -> str | None:
+    if (
+        _S3_PATH.fullmatch(hostname)
+        or _S3_VIRTUAL.fullmatch(hostname)
+        or hostname.endswith(".r2.cloudflarestorage.com")
+    ):
+        return "s3"
+    if hostname in {"storage.googleapis.com", "storage.cloud.google.com"} or hostname.endswith(
         ".storage.googleapis.com"
-    )
-
-
-def _is_r2_https_host(hostname: str) -> bool:
-    return hostname.endswith(".r2.cloudflarestorage.com")
+    ):
+        return "gcs"
+    return None
 
 
 def detect_input_type(path: str) -> str:
@@ -55,9 +46,10 @@ def detect_input_type(path: str) -> str:
     except ValueError:
         # A malformed authority or port must not select an HTTPS cloud provider.
         pass
-    if scheme in {"s3", "r2"} or (valid_https and (_is_s3_https_host(hostname) or _is_r2_https_host(hostname))):
+    protocol = _cloud_host_protocol(hostname) if valid_https else None
+    if scheme in {"s3", "r2"} or protocol == "s3":
         return "cloud_s3"
-    if scheme in {"gs", "gcs"} or (valid_https and _is_gcs_https_host(hostname)):
+    if scheme in {"gs", "gcs"} or protocol == "gcs":
         return "cloud_gcs"
     if scheme == "az" or (valid_https and hostname.endswith(".blob.core.windows.net")):
         return "cloud_azure"

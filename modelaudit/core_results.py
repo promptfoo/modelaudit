@@ -703,6 +703,13 @@ def merge_scan_result(
     scan_result: ScanResult | dict[str, Any],
 ) -> None:
     """Merge a ScanResult object or dict into the aggregate results model."""
+    # The former telemetry pass exhausted the current issue page before aggregation.
+    # Preserve this for paged providers without consuming one-shot iterators.
+    issues = scan_result.issues if isinstance(scan_result, ScanResult) else scan_result.get("issues", [])
+    if isinstance(issues, list) and type(issues) is not list:
+        for _ in issues:
+            pass
+
     if isinstance(scan_result, ScanResult):
         results.aggregate_scan_result_direct(scan_result)
     else:

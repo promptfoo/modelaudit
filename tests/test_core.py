@@ -15951,3 +15951,30 @@ def test_readme_in_archives_uses_each_members_own_execute_bits(tmp_path: Path) -
             if issue.rule_code == "S302" and issue.location == f"{path}:{member_path}"
         }
         assert severities == {expected}, member_path
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_merge_scan_result_preserves_paged_findings(legacy: bool) -> None:
+    from modelaudit.models import create_initial_audit_result
+    from modelaudit.scanner_results import Issue
+
+    class PagedIssues(list[Any]):
+        available = 1
+
+        def __iter__(self) -> Iterator[Any]:
+            yield from self[: self.available]
+            self.available += 1
+
+    issue = Issue(message="call", severity=IssueSeverity.CRITICAL, rule_code="S201")
+    context = Issue(message="context", severity=IssueSeverity.DEBUG)
+    aggregate = create_initial_audit_result()
+    if legacy:
+        records = PagedIssues([context.model_dump() for _ in range(3)] + [issue.model_dump()])
+        core_module.merge_scan_result(aggregate, {"files_scanned": 1, "issues": records})
+    else:
+        result = ScanResult(scanner_name="provider")
+        result.issues = PagedIssues([context, context, issue])
+        core_module.merge_scan_result(aggregate, result)
+
+    assert determine_exit_code(aggregate) == 1
+    assert aggregate.issues[-1].rule_code == "S201"

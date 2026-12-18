@@ -9,6 +9,7 @@ import pickle
 import pickletools
 import py_compile
 import sys
+from collections.abc import Iterator
 from dataclasses import replace
 from importlib.metadata import PathDistribution
 from importlib.util import cache_from_source
@@ -26,7 +27,7 @@ from modelaudit.core import determine_exit_code, scan_model_directory_or_file
 from modelaudit.core_results import merge_scan_result
 from modelaudit.models import create_initial_audit_result
 from modelaudit.scanners import pickle_scanner
-from modelaudit.scanners.base import INCONCLUSIVE_SCAN_OUTCOME, CheckStatus, IssueSeverity, ScanResult
+from modelaudit.scanners.base import INCONCLUSIVE_SCAN_OUTCOME, Check, CheckStatus, IssueSeverity, ScanResult
 from modelaudit.scanners.joblib_scanner import JoblibScanner
 from modelaudit.scanners.pickle_scanner import (
     _BINARY_TAIL_SCAN_BYTES,
@@ -3531,6 +3532,27 @@ def _add_legacy_storage_pid_finding(result: ScanResult, *, key: str, location: s
         },
         rule_code="S212",
     )
+
+
+def test_legacy_pytorch_annotation_reads_issues_after_checks() -> None:
+    records = pickle_scanner._legacy_pytorch_storage_persistent_id_records(_legacy_pytorch_object_stream(("0",), 4))
+    result = ScanResult("pickle")
+    result.add_issue(
+        "Persistent ID usage detected",
+        location=f"model.pkl (pos {records[0].position})",
+        details={"opcode": "BINPERSID", "pickle_rule_code": "PERSISTENT_ID"},
+        rule_code="S212",
+    )
+    issues, result.issues = result.issues, []
+
+    class DeferredChecks(list[Check]):
+        def __iter__(self) -> Iterator[Check]:
+            yield from super().__iter__()
+            result.issues = issues
+
+    result.checks = DeferredChecks()
+    PickleScanner._annotate_legacy_pytorch_storage_persistent_id_details(result, records)
+    assert result.issues[0].details["pytorch_storage_key"] == "0"
 
 
 def test_legacy_pytorch_annotation_skips_already_structured_findings(monkeypatch: pytest.MonkeyPatch) -> None:

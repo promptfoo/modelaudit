@@ -33,6 +33,7 @@ from ..scanner_results import (
     FILE_HASHES_COMPLETE_METADATA_KEY,
     Check,
     Issue,
+    iter_checks_then_issues,
     mark_inconclusive_scan_result,
 )
 from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, CheckStatus, IssueSeverity, ScanResult, logger
@@ -2789,7 +2790,7 @@ class PickleScanner(BaseScanner):
         if not records_by_position:
             return
 
-        for finding in chain[Check | Issue](result.checks, result.issues):
+        for finding in iter_checks_then_issues(result):
             if not cls._is_unstructured_legacy_pytorch_binpersid_finding(finding.details):
                 continue
             position = cls._pickle_location_position(finding.location)

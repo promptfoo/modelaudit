@@ -3292,3 +3292,28 @@ def test_llamafile_embedded_gguf_findings_include_location_mapping(tmp_path: Pat
     embedded_checks = [check for check in result.checks if check.name.startswith("Llamafile Embedded")]
     assert embedded_checks
     assert any((check.location or "").startswith("llamafile:") for check in embedded_checks)
+
+
+def test_embedded_torch7_resolves_check_status_before_severity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    binary = tmp_path / "deferred.llamafile"
+    payload = b"T7\x00\x00" + bytes(range(1, 5)) * 1024
+    binary.write_bytes(_build_llamafile_blob(embedded_payload=payload))
+    child = ScanResult("torch7")
+
+    class DeferredCheck(Check):
+        def __getattribute__(self, key: str) -> Any:
+            if key == "status" and not child.issues:
+                self.severity = IssueSeverity.CRITICAL
+                child.add_issue("late evidence", severity=IssueSeverity.CRITICAL, rule_code="S201")
+            return super().__getattribute__(key)
+
+    def scan(self: Any, path: str) -> ScanResult:
+        child.checks = [DeferredCheck(name="deferred", status=CheckStatus.FAILED, message="late evidence")]
+        return child
+
+    monkeypatch.setattr("modelaudit.scanners.torch7_scanner.Torch7Scanner.scan", scan)
+    result = LlamafileScanner().scan(str(binary))
+    assert any(
+        issue.rule_code == "S201" and issue.details["embedded_offset"] == binary.read_bytes().index(payload)
+        for issue in result.issues
+    )

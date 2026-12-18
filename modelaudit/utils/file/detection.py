@@ -324,10 +324,9 @@ _JAX_JSON_CHECKPOINT_SCANNER_SUFFIXES = frozenset({".ckpt", ".checkpoint", ".orb
 _JAX_JSON_CHECKPOINT_CONTENT_ROUTE_EXCLUDED_SUFFIXES = frozenset({".json", ".py", ".pyw"})
 # A .vocab suffix needs tokenizer content evidence and cannot preclude a renamed checkpoint.
 _JAX_JSON_CHECKPOINT_DECLARED_SUFFIXES = frozenset(get_registered_scanner_extensions()) - {".vocab"}
-_JAX_JSON_CHECKPOINT_IDENTITY_RE = re.compile(
-    r"(?<![a-z0-9])(?:jax|flax|haiku|orbax|jaxlib|arrayimpl|device_array)(?![a-z0-9])",
-    re.IGNORECASE,
-)
+_JAX_JSON_CHECKPOINT_SUFFIX = r"(?:jax|flax|haiku|orbax|jaxlib|arrayimpl|device_array)(?![a-z0-9])"
+_JAX_JSON_CHECKPOINT_SUFFIX_RE = re.compile(_JAX_JSON_CHECKPOINT_SUFFIX, re.IGNORECASE)
+_JAX_JSON_CHECKPOINT_IDENTITY_RE = re.compile(r"(?<![a-z0-9])" + _JAX_JSON_CHECKPOINT_SUFFIX, re.IGNORECASE)
 _STRUCTURED_JSON_TRAILING_READ_BYTES = 64 * 1024
 FLAX_MSGPACK_STRUCTURE_READ_BYTES = 1024 * 1024
 _FLAX_MSGPACK_ROUTING_KEYS = frozenset({"params", "opt_state", "model_state"})
@@ -900,8 +899,6 @@ class _JSONStreamContext:
     path: tuple[str, ...]
     mode: str
     pending_key: str | None = None
-    pending_route_key: str | None = None
-    skip_templates: bool = False
     seen_keys: set[str] | None = None
 
 
@@ -1156,6 +1153,121 @@ def _hf_tokenizer_stream_path_skips_templates(path: tuple[str, ...]) -> bool:
     )
 
 
+_ROUTE_DELIMITER = re.compile(rb"[,}\] \t\r\n]")
+
+
+@dataclass
+class _RouteReader:
+    """A bounded cursor. Strings can be arbitrarily longer than a read."""
+
+    stream: BinaryIO
+    remaining: int
+    chunk: bytes = b""
+    pos: int = 0
+
+    def refill(self) -> None:
+        if self.remaining <= 0:
+            raise _JSONProbeIncomplete
+        chunk = self.stream.read(min(_HF_TOKENIZER_STREAM_CHUNK_BYTES, self.remaining))
+        if not chunk:
+            raise _JSONProbeIncomplete
+        self.pos = len(_UTF8_BOM) if not self.chunk and chunk.startswith(_UTF8_BOM) else 0
+        self.chunk = chunk
+        self.remaining -= len(chunk)
+
+    def skip_primitive(self) -> None:
+        """Leave the next value delimiter for the container parser."""
+        while not (delimiter := _ROUTE_DELIMITER.search(self.chunk, self.pos)):
+            self.refill()
+        self.pos = delimiter.start()
+
+    def string_parts(self) -> Iterator[bytes]:
+        """Yield raw content up to the unescaped closing quote, including partial escapes."""
+        escaped = False
+        while True:
+            if self.pos == len(self.chunk):
+                self.refill()
+            start = self.pos
+            end = min(len(self.chunk), start + 4096)
+            if escaped:
+                self.pos += 1
+            while match := _MXNET_STRING_PART.match(self.chunk, self.pos, end):
+                self.pos = match.end()
+            if self.pos < end and self.chunk[self.pos] == ord('"'):
+                yield self.chunk[start : self.pos]
+                self.pos += 1
+                return
+            escaped = self.pos < end
+            self.pos = end
+            yield self.chunk[start:end]
+
+
+def _route_key(parts: Iterator[bytes], *, capture: bool) -> str | None:
+    raw = bytearray(b'"')
+    for part in parts:
+        if capture:
+            capture = len(raw) + len(part) < _HF_TOKENIZER_STREAM_MAX_KEY_BYTES
+            if capture:
+                raw.extend(part)
+    if not capture:
+        return None
+    raw.append(ord('"'))
+    return _json_probe_decode_string(bytes(raw), 0, len(raw))
+
+
+def _route_jax_text(parts: Iterator[bytes]) -> Iterator[str]:
+    """Decode complete runs and escapes. Carry at most one partial code point or escape."""
+    pending = b""
+    for part in parts:
+        pieces = []
+        data = pending + part
+        pos = 0
+        while match := _JSON_STRING_PART.match(data, pos):
+            raw = match.group()
+            if raw.startswith(b"\\"):
+                pieces.append(
+                    chr(int(raw[2:], 16)) if raw[1] == ord("u") else _JSON_SIMPLE_ESCAPE_DECODED_CHARS[raw[1]]
+                )
+                pos = match.end()
+            else:
+                text, consumed = codecs.utf_8_decode(raw, "strict", match.end() < len(data))
+                pieces.append(text)
+                pos += consumed
+                if consumed < len(raw):
+                    break
+        # A split six-byte Unicode escape may lack its last digit.
+        if len(data) - pos > 5:
+            raise _JSONProbeInvalid
+        pending = data[pos:]
+        yield "".join(pieces)
+    if pending:
+        raise _JSONProbeInvalid
+    yield '"'
+
+
+def _route_has_jax_identity(parts: Iterator[bytes]) -> bool:
+    tail = ""
+    found = False
+    try:
+        for text in _route_jax_text(parts):
+            if found or not text:
+                continue  # Keep validating the remainder of a positive string.
+            combined = tail + text
+            # Preserve the original sliding window. Every position that leaves
+            # its 64-character tail was once tested with no preceding character.
+            width = _HF_TOKENIZER_STREAM_DECODED_TAIL_CHARS
+            suffix = _JAX_JSON_CHECKPOINT_SUFFIX_RE.search(combined) if len(combined) > width else None
+            found = _decoded_tail_has_complete_jax_identity(combined) or (
+                suffix is not None and suffix.start() < len(combined) - width
+            )
+            tail = combined[-width:]
+    except (UnicodeDecodeError, _JSONProbeInvalid):
+        for _ in parts:
+            pass
+        return False
+    return found
+
+
 def _hf_tokenizer_stream_has_structural_route_key(
     file_path: Path | BinaryIO,
     keys: frozenset[str],
@@ -1164,301 +1276,99 @@ def _hf_tokenizer_stream_has_structural_route_key(
     parent_path: tuple[str, ...] = (),
     read_limit: int | None = None,
 ) -> bool:
-    """Return whether a bounded-memory structural scan finds tokenizer route evidence."""
-    scan_template_values = bool(keys & _HF_TOKENIZER_TEMPLATE_KEYS) and not require_jax_identity_value
-    stack: list[_JSONStreamContext] = []
-    in_string = False
-    string_is_key = False
-    string_skip_templates = False
-    string_route_key: str | None = None
-    string_key_bytes = bytearray()
-    string_value_bytes = bytearray()
-    string_tail = b""
-    string_jax_identity_tail = ""
-    string_jax_unicode_escape: bytearray | None = None
-    string_jax_utf8_decoder: codecs.IncrementalDecoder | None = None
-    string_jax_escape_pending = False
-    string_jax_decode_invalid = False
-    string_value_has_jax_identity = False
-    escaped = False
-    in_primitive = False
-    primitive_done = False
-
-    def current_value_path() -> tuple[str, ...]:
-        if not stack:
-            return ()
-        context = stack[-1]
-        if context.kind == "object" and context.mode == "value" and context.pending_key is not None:
-            return (*context.path, context.pending_key)
-        return context.path
-
-    def current_value_skips_templates() -> bool:
-        inherited = bool(stack and stack[-1].skip_templates)
-        path = current_value_path()
-        return inherited or _hf_tokenizer_stream_path_skips_templates(path)
-
-    def mark_value_complete() -> None:
-        if not stack:
-            return
-        context = stack[-1]
-        context.mode = "after_value"
-        context.pending_key = None
-        context.pending_route_key = None
-
-    def push_context(kind: str) -> None:
-        path = current_value_path()
-        stack.append(
-            _JSONStreamContext(
-                kind=kind,
-                path=path,
-                mode="key" if kind == "object" else "value",
-                skip_templates=current_value_skips_templates(),
-            )
-        )
-
-    def append_jax_identity_text(text: str) -> None:
-        nonlocal string_jax_identity_tail, string_value_has_jax_identity
-        if not text:
-            return
-        combined_identity = string_jax_identity_tail + text
-        if _decoded_tail_has_complete_jax_identity(combined_identity):
-            string_value_has_jax_identity = True
-        string_jax_identity_tail = combined_identity[-_HF_TOKENIZER_STREAM_DECODED_TAIL_CHARS:]
-
-    def jax_identity_utf8_boundary_is_clean() -> bool:
-        nonlocal string_jax_decode_invalid
-        if string_jax_utf8_decoder is None:
-            string_jax_decode_invalid = True
-            return False
-        if string_jax_utf8_decoder.getstate()[0]:
-            string_jax_decode_invalid = True
-            return False
-        return True
-
-    def feed_jax_identity_byte(byte: int) -> None:
-        nonlocal string_jax_decode_invalid, string_jax_escape_pending, string_jax_unicode_escape
-        if string_jax_decode_invalid:
-            return
-        if string_jax_unicode_escape is not None:
-            if byte not in _JSON_HEX_BYTES:
-                string_jax_decode_invalid = True
-                return
-            string_jax_unicode_escape.append(byte)
-            if len(string_jax_unicode_escape) == 4:
-                append_jax_identity_text(chr(int(bytes(string_jax_unicode_escape), 16)))
-                string_jax_unicode_escape = None
-            return
-        if string_jax_escape_pending:
-            string_jax_escape_pending = False
-            if byte == ord("u"):
-                string_jax_unicode_escape = bytearray()
-                return
-            decoded_char = _JSON_SIMPLE_ESCAPE_DECODED_CHARS.get(byte)
-            if decoded_char is None:
-                string_jax_decode_invalid = True
-                return
-            append_jax_identity_text(decoded_char)
-            return
-        if byte == ord("\\"):
-            if jax_identity_utf8_boundary_is_clean():
-                string_jax_escape_pending = True
-            return
-        if byte < 0x20 or string_jax_utf8_decoder is None:
-            string_jax_decode_invalid = True
-            return
-        try:
-            append_jax_identity_text(string_jax_utf8_decoder.decode(bytes((byte,)), final=False))
-        except UnicodeDecodeError:
-            string_jax_decode_invalid = True
-
-    def finish_jax_identity_string() -> None:
-        nonlocal string_jax_decode_invalid, string_value_has_jax_identity
-        if string_jax_decode_invalid or string_jax_escape_pending or string_jax_unicode_escape is not None:
-            string_jax_decode_invalid = True
-            return
-        if string_jax_utf8_decoder is not None:
-            try:
-                append_jax_identity_text(string_jax_utf8_decoder.decode(b"", final=True))
-            except UnicodeDecodeError:
-                string_jax_decode_invalid = True
-                return
-        if _decoded_tail_has_complete_jax_identity(f'{string_jax_identity_tail}"'):
-            string_value_has_jax_identity = True
-
-    def handle_structural_byte(byte: int) -> None:
-        nonlocal in_primitive, primitive_done
-        if byte in b" \t\r\n":
-            return
-        if byte == ord("{"):
-            push_context("object")
-            return
-        if byte == ord("["):
-            push_context("array")
-            return
-        if byte in {ord("}"), ord("]")}:
-            if stack:
-                stack.pop()
-                mark_value_complete()
-            return
-        if not stack:
-            return
-        context = stack[-1]
-        if byte == ord(":"):
-            if context.kind == "object" and context.mode == "colon":
-                context.mode = "value"
-            return
-        if byte == ord(","):
-            if context.kind == "object" and context.mode == "after_value":
-                context.mode = "key"
-                context.pending_key = None
-            elif context.kind == "array" and context.mode == "after_value":
-                context.mode = "value"
-            return
-        if (context.kind == "object" and context.mode == "value") or (
-            context.kind == "array" and context.mode == "value"
-        ):
-            in_primitive = True
-            primitive_done = False
-
+    """Probe selected keys without building a parse tree or copying every enclosing path."""
+    templates = bool(keys & _HF_TOKENIZER_TEMPLATE_KEYS) and not require_jax_identity_value
+    # All containers resume in the same after-value state. Only the prefix
+    # that distinguishes a parent match and the first two template keys matter.
+    stack = bytearray()
+    prefix_limit = max(2, len(parent_path) + 1)
+    path: tuple[str, ...] = ()
+    depths: list[int] = []
+    pending: str | None = None
+    skip_string = False
+    mode = "after"
     try:
         budget = TOKENIZER_JSON_ROUTING_STREAM_READ_BYTES if read_limit is None else read_limit
         with file_path.open("rb") if isinstance(file_path, Path) else nullcontext(file_path) as stream:
-            first_chunk = True
-            bytes_read = 0
-            while bytes_read < budget:
-                remaining = budget - bytes_read
-                chunk = stream.read(min(_HF_TOKENIZER_STREAM_CHUNK_BYTES, remaining))
-                if not chunk:
+            reader = _RouteReader(stream, budget)
+            while True:
+                if reader.pos == len(reader.chunk):
+                    reader.refill()
+                    continue
+                byte = reader.chunk[reader.pos]
+                reader.pos += 1
+                if byte in b" \t\r\n":
+                    continue
+                if mode == "separator" and byte not in b",}]":
                     return False
-                bytes_read += len(chunk)
-                if first_chunk:
-                    first_chunk = False
-                    if chunk.startswith(_UTF8_BOM):
-                        chunk = chunk[len(_UTF8_BOM) :]
-                for byte in chunk:
-                    if in_string:
-                        if string_is_key and len(string_key_bytes) <= _HF_TOKENIZER_STREAM_MAX_KEY_BYTES:
-                            string_key_bytes.append(byte)
-                        if (
-                            not string_is_key
-                            and string_route_key is not None
-                            and len(string_value_bytes) <= _HF_TOKENIZER_STREAM_MAX_KEY_BYTES
-                        ):
-                            string_value_bytes.append(byte)
-                        if not string_is_key and string_route_key in _JAX_JSON_CHECKPOINT_IDENTITY_KEYS:
-                            if byte == ord('"') and not escaped:
-                                finish_jax_identity_string()
-                            else:
-                                feed_jax_identity_byte(byte)
-                        if scan_template_values and not string_is_key and not string_skip_templates:
-                            string_tail = (string_tail + bytes((byte,)))[-_TEMPLATE_WINDOW:]
-                            if _JSON_PROBE_TEMPLATE_RE.search(string_tail):
-                                return True
-                        if escaped:
-                            escaped = False
-                            continue
-                        if byte == ord("\\"):
-                            escaped = True
-                            continue
-                        if byte != ord('"'):
-                            continue
-
-                        in_string = False
-                        if string_is_key:
-                            key_bytes = bytes(string_key_bytes)
-                            key = (
-                                _json_probe_decode_string(key_bytes, 0, len(key_bytes))
-                                if len(key_bytes) <= _HF_TOKENIZER_STREAM_MAX_KEY_BYTES
-                                else None
-                            )
-                            context = stack[-1] if stack else None
-                            if context and context.kind == "object" and context.mode == "key":
-                                route_key_is_template = key in _HF_TOKENIZER_TEMPLATE_KEYS
-                                parent_matches = context.path == parent_path and (
-                                    not parent_path or len(stack) == len(parent_path) + 1
-                                )
-                                if (
-                                    route_key_is_template
-                                    and key in keys
-                                    and not require_jax_identity_value
-                                    and not context.skip_templates
-                                ):
-                                    return True
-                                if key in keys and parent_matches:
-                                    if require_jax_identity_value:
-                                        if key in _JAX_JSON_CHECKPOINT_MARKER_KEYS:
-                                            return True
-                                        if key in _JAX_JSON_CHECKPOINT_IDENTITY_KEYS:
-                                            context.pending_route_key = key
-                                    else:
-                                        return True
-                                context.pending_key = key
-                                context.mode = "colon"
-                        else:
-                            if string_route_key in _JAX_JSON_CHECKPOINT_IDENTITY_KEYS:
-                                if string_value_has_jax_identity and not string_jax_decode_invalid:
-                                    return True
-                                value_bytes = bytes(string_value_bytes)
-                                value = (
-                                    _json_probe_decode_string(value_bytes, 0, len(value_bytes))
-                                    if len(value_bytes) <= _HF_TOKENIZER_STREAM_MAX_KEY_BYTES
-                                    else None
-                                )
-                                if value and _JAX_JSON_CHECKPOINT_IDENTITY_RE.search(value):
-                                    return True
-                            mark_value_complete()
-                        continue
-
-                    if in_primitive:
-                        if byte in b" \t\r\n":
-                            primitive_done = True
-                            continue
-                        if byte in b",}]":
-                            in_primitive = False
-                            primitive_done = False
-                            mark_value_complete()
-                            handle_structural_byte(byte)
-                            continue
-                        if primitive_done:
-                            return False
-                        continue
-
-                    context = stack[-1] if stack else None
-                    if byte == ord('"') and (
-                        context is None
-                        or (context.kind == "object" and context.mode in {"key", "value"})
-                        or (context.kind == "array" and context.mode == "value")
-                    ):
-                        in_string = True
-                        escaped = False
-                        string_is_key = bool(context and context.kind == "object" and context.mode == "key")
-                        string_skip_templates = current_value_skips_templates()
-                        string_route_key = (
-                            context.pending_route_key
-                            if context and context.kind == "object" and context.mode == "value"
-                            else None
-                        )
-                        string_key_bytes = bytearray(b'"') if string_is_key else bytearray()
-                        string_value_bytes = bytearray(b'"') if string_route_key is not None else bytearray()
-                        string_tail = b""
-                        string_jax_identity_tail = ""
-                        string_jax_unicode_escape = None
-                        string_jax_utf8_decoder = (
-                            codecs.getincrementaldecoder("utf-8")("strict")
-                            if string_route_key in _JAX_JSON_CHECKPOINT_IDENTITY_KEYS
-                            else None
-                        )
-                        string_jax_escape_pending = False
-                        string_jax_decode_invalid = False
-                        string_value_has_jax_identity = False
-                        continue
-
-                    handle_structural_byte(byte)
+                if byte in b"[{":
+                    if mode == "value" and pending is not None and len(path) < prefix_limit:
+                        path = (*path, pending)
+                        depths.append(len(stack))
+                    stack.append(byte)
                     if parent_path and len(stack) > MAX_JSON_NESTING_DEPTH:
                         return True
-            return not (
-                scan_template_values and (string_skip_templates or any(context.skip_templates for context in stack))
-            )
+                    pending = None
+                    mode = "key" if byte == ord("{") else "value"
+                elif byte in b"]}":
+                    if stack:
+                        stack.pop()
+                        if depths and depths[-1] == len(stack):
+                            depths.pop()
+                            path = path[:-1]
+                    mode = "after"
+                    pending = None
+                elif byte == ord(","):
+                    if stack and mode in {"after", "separator"}:
+                        mode = "key" if stack[-1] == ord("{") else "value"
+                elif byte == ord(":"):
+                    if mode == "colon":
+                        mode = "value"
+                elif byte == ord('"') and (not stack or mode in {"key", "value"}):
+                    parts = reader.string_parts()
+                    current = (*path, pending) if pending is not None else path
+                    skip_string = _hf_tokenizer_stream_path_skips_templates(current)
+                    at_parent = path == parent_path and (not parent_path or len(stack) == len(parent_path) + 1)
+                    if mode == "key":
+                        # Token spellings inside a known vocabulary cannot select a route.
+                        capture = len(path) < prefix_limit or (templates and not skip_string)
+                        pending = _route_key(parts, capture=capture)
+                        mode = "colon"
+                        if pending in keys:
+                            if templates and not skip_string and pending in _HF_TOKENIZER_TEMPLATE_KEYS:
+                                return True
+                            if at_parent and (
+                                not require_jax_identity_value or pending in _JAX_JSON_CHECKPOINT_MARKER_KEYS
+                            ):
+                                return True
+                        continue
+                    if (
+                        require_jax_identity_value
+                        and at_parent
+                        and pending in keys
+                        and pending in _JAX_JSON_CHECKPOINT_IDENTITY_KEYS
+                    ):
+                        if _route_has_jax_identity(parts):
+                            return True
+                    else:
+                        tail = b""
+                        for part in parts:
+                            if templates and not skip_string:
+                                raw = tail + part
+                                if _JSON_PROBE_TEMPLATE_RE.search(raw):
+                                    return True
+                                tail = raw[-_TEMPLATE_WINDOW:]
+                    mode = "after"
+                    pending = None
+                elif mode == "value":
+                    reader.skip_primitive()
+                    mode = "separator"
+                    pending = None
+    except _JSONProbeIncomplete:
+        # Exhausting the budget is ambiguous. Genuine EOF and read errors are not.
+        return reader.remaining <= 0 and not (
+            templates and (skip_string or _hf_tokenizer_stream_path_skips_templates(path))
+        )
     except OSError:
         return False
 

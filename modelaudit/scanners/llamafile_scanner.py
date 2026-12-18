@@ -106,6 +106,7 @@ UTF8_SCALAR_BYTES_PATTERN = (
 )
 UTF8_RUNTIME_CANDIDATE_RE = re.compile(rb"[ -~\x80-\xff]{8,}")
 _UTF8_RUNTIME_BYTES = PRINTABLE_BYTES + bytes(range(0x80, 0x100))
+_UTF8_LAST = re.compile(UTF8_SCALAR_BYTES_PATTERN + rb"\Z")
 _UTF8_RUN = re.compile(rb"(?:" + UTF8_SCALAR_BYTES_PATTERN + rb")++")
 UTF16LE_PRINTABLE_TEXT_RE = re.compile(rb"(?:[ -~]\x00){8,}")
 UTF16BE_PRINTABLE_TEXT_RE = re.compile(rb"(?:\x00[ -~]){8,}")
@@ -2680,9 +2681,9 @@ def _utf8_printable_suffix_start(blob: bytes) -> int:
     end = _incomplete_utf8_suffix_start(blob)
     complete = blob[:end]
     ascii_start = len(complete.rstrip(PRINTABLE_BYTES))
-    if ascii_start and 0x80 <= blob[ascii_start - 1] <= 0xBF:
-        # Only a continuation byte could extend the ASCII tail. Stop at the
-        # last control byte and consider each valid UTF-8 run just once.
+    # Only a complete scalar before the ASCII tail can extend it. Skip
+    # invalid tails without scanning the rest of the buffer.
+    if _UTF8_LAST.search(blob, max(0, ascii_start - 4), ascii_start):
         start = len(complete.rstrip(_UTF8_RUNTIME_BYTES))
         for match in _UTF8_RUN.finditer(blob, start, ascii_start):
             if match.end() == ascii_start:
@@ -4458,15 +4459,12 @@ class LlamafileScanner(BaseScanner):
         highest = None
         keys = set()
         for record in iter_checks_then_issues(result):
+            if isinstance(record, Check) and record.status != CheckStatus.FAILED:
+                continue
             severity = record.severity
             if severity not in (IssueSeverity.WARNING, IssueSeverity.CRITICAL):
                 continue
-            if isinstance(record, Check):
-                if record.status != CheckStatus.FAILED:
-                    continue
-                kind, name = "check", record.name
-            else:
-                kind, name = "issue", record.message
+            kind, name = ("check", record.name) if isinstance(record, Check) else ("issue", record.message)
 
             if highest is None or severity == IssueSeverity.CRITICAL:
                 highest = severity
