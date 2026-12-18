@@ -558,13 +558,20 @@ def _looks_like_macho_fat_binary(prefix: bytes) -> bool:
 
 
 def _probe_cached_prefix(
-    prefix: bytes, read_prefix: Callable[[int], bytes], file_size: int | None = None
+    prefix: bytes, read_prefix: Callable[[int], bytes], file_size: int | Callable[[], int] | None = None
 ) -> _ExecutableMemberProbe:
     """Retry a short MZ probe unless it already covers the whole member."""
+
+    def expand(required: int) -> bytes:
+        # A short read can update the member size for the next probe.
+        size = file_size() if callable(file_size) else file_size
+        if required <= len(prefix) or (size is not None and len(prefix) >= size):
+            return prefix
+        return read_prefix(required)
+
     limit = _EXECUTABLE_ARCHIVE_MEMBER_MAGIC_READ_BYTES
-    if prefix.startswith(b"MZ") and len(prefix) < limit and (file_size is None or len(prefix) < file_size):
-        prefix = max(prefix, read_prefix(limit), key=len)
-    expand = read_prefix if file_size is None or len(prefix) < file_size else None
+    if prefix.startswith(b"MZ") and len(prefix) < limit:
+        prefix = max(prefix, expand(limit), key=len)
     return _probe_executable_prefix(prefix[:limit], read_prefix=expand)
 
 
@@ -572,7 +579,7 @@ def probe_executable_archive_member_signature(
     read_prefix: Callable[[int], bytes],
     *,
     prefix: bytes | None = None,
-    file_size: int | None = None,
+    file_size: int | Callable[[], int] | None = None,
 ) -> ExecutableArchiveMemberProbeOutcome:
     """Classify strong executable signatures without reading beyond the bounded PE budget."""
     if prefix is not None:

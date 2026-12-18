@@ -20883,3 +20883,35 @@ def test_pickle_discovery_uses_reader_installed_after_short_probe(
         result = scanner.scan(str(path))
 
     assert any(i.rule_code == "S201" and i.severity == IssueSeverity.CRITICAL for i in result.issues)
+
+
+@pytest.mark.parametrize("signature", [b"PE\0\0", b"PX\0\0"])
+def test_executable_probe_uses_size_after_short_read_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signature: bytes
+) -> None:
+    path = create_mock_pytorch_zip(tmp_path / "probe.pt")
+    member = "archive/weights/loader.dat"
+    body = b"MZ" + bytes(58) + struct.pack("<I", 2048) + bytes(2048 - 64) + signature
+    with zipfile.ZipFile(path, "a") as archive:
+        archive.writestr(member, body)
+
+    scanner = PyTorchZipScanner()
+    read = scanner._read_member_prefix
+    requests: list[int] = []
+
+    def paged_read(
+        archive: zipfile.ZipFile, name: str | zipfile.ZipInfo, limit: int, *, phase: str, result: ScanResult
+    ) -> bytes:
+        if phase == "executable member content probe" and isinstance(name, zipfile.ZipInfo) and name.filename == member:
+            requests.append(limit)
+            # A paged reader learns the full size while retrying the first short read.
+            name.file_size = 1024 if len(requests) == 1 else len(body)
+            if len(requests) == 1:
+                limit = 16
+        return read(archive, name, limit, phase=phase, result=result)
+
+    monkeypatch.setattr(scanner, "_read_member_prefix", paged_read)
+    result = scanner.scan(str(path))
+    assert requests == [1024, 1024, 2052]
+    found = any(issue.rule_code == "S501" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+    assert found == (signature == b"PE\0\0")

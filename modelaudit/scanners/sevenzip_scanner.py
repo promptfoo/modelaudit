@@ -2,10 +2,13 @@
 
 import io
 import os
+import sys
 import tempfile
 from contextlib import suppress
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar
 
 if TYPE_CHECKING:
@@ -364,19 +367,71 @@ class SevenZipScanner(BaseScanner):
             if observed_entry_count > self.max_entries:
                 return [], observed_entry_count, True
 
-        # Index metadata in this bounded pass. Re-enumerating archive.files can
-        # otherwise consume a second, unbounded or already exhausted iterator.
         file_names: list[str] = []
-        index: dict[str, Any] = {}
+        records: dict[str, Any] = {}
         for member_info in member_source:
             name = self._archive_member_name(member_info)
             file_names.append(name)
             if len(file_names) > self.max_entries:
                 return file_names, len(file_names), True
-            if not isinstance(member_info, str):
-                index[name] = None if name in index else member_info
-        self._member_index = (archive, index)
+            # A directory name need not be hashable or even carry metadata.
+            # This optional fallback must not interrupt name or limit checks.
+            with suppress(Exception):
+                key = getattr(member_info, "filename", None) if isinstance(member_info, str) else name
+                if isinstance(key, str):
+                    records[key] = None if key in records else member_info
+        self._member_index = (archive, self._index_member_metadata(archive, records))
         return file_names, len(file_names), False
+
+    def _index_member_metadata(self, archive: Any, records: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Read the bounded metadata view after enumerating names."""
+        # The public listing lacks junction flags. Slots and properties can expose
+        # richer files than the names or cached listing in the instance dictionary.
+        files = getattr(archive, "files", None)
+        stop = min(self.max_entries + 1, sys.maxsize)
+
+        # A wrapper may return fresh metadata after enumerating the names.
+        # An exhausted iterator instead needs its separate listing.
+        if files is not None:
+            current: list[Any] = []
+            with suppress(Exception):
+                current = list(islice(files, stop))
+            if current:
+                return self._index_records(current)
+
+        # A recycled cursor leaves the last record under earlier names. Keep
+        # true duplicates blocked and trust links only for their own names.
+        index: dict[str, Any] = {}
+        for name, row in (records or {}).items():
+            if row is None:
+                index[name] = None
+            elif self._preflight_member_symlink_state(row) == "symlink":
+                with suppress(Exception):  # A one-shot record may already have expired.
+                    if row.filename == name:
+                        # A subsequent getinfo() call can overwrite this same cursor.
+                        index[name] = SimpleNamespace(is_symlink=True)
+                        index[name].linkname = getattr(row, "linkname", None)
+        listed: list[Any] = []
+        with suppress(Exception):
+            listed = list(islice(archive.list(), stop))
+        for name, record in self._index_records(listed).items():
+            # A reported link is never safe to extract, even when a recycled
+            # cursor made its metadata ambiguous in the first view.
+            if name not in index or self._preflight_member_symlink_state(record) == "symlink":
+                index[name] = record
+        return index
+
+    def _index_records(self, records: list[Any]) -> dict[str, Any]:
+        if len(records) > self.max_entries:
+            raise ValueError("7z metadata exceeds the entry limit")
+        # Read final names after iteration. A cursor may recycle a record,
+        # leaving earlier names to be resolved by the per-name API.
+        index: dict[str, Any] = {}
+        for record in records:
+            name = getattr(record, "filename", None)
+            if isinstance(name, str):
+                index[name] = None if name in index else record
+        return index
 
     @tokenizer_audit_scope()
     def scan(self, path: str) -> ScanResult:
@@ -670,42 +725,43 @@ class SevenZipScanner(BaseScanner):
         if not probe_targets:
             return executable_members, nested_probe_formats, probes_complete
 
+        def record_probe(name: str, probe: _NestedMemberProbeResult | None) -> None:
+            if probe is None:
+                return
+            if probe.detected_format is not None:
+                nested_probe_formats[name] = probe.detected_format
+            if probe.executable_content:
+                executable_members.append(name)
+                self._add_probed_executable_member_check(result, archive_path, name)
+            if probe.executable_probe_incomplete:
+                incomplete_executable_members.append(name)
+
         try:
             probes = self._probe_extensionless_members(archive, probe_targets)
+            for file_name in probe_targets:
+                record_probe(file_name, probes.get(file_name))
         except Exception:
-            # Retry individually to keep inspecting readable members after a bad one.
-            probes = None
-
-        for file_name in probe_targets:
-            try:
-                probe = self._member_probe_result(archive, file_name) if probes is None else probes.get(file_name)
-                if probe is None:
-                    continue
-                if probe.detected_format is not None:
-                    nested_probe_formats[file_name] = probe.detected_format
-                if probe.executable_content:
-                    executable_members.append(file_name)
-                    self._add_probed_executable_member_check(result, archive_path, file_name)
-                if probe.executable_probe_incomplete:
-                    incomplete_executable_members.append(file_name)
+            # Reading a deferred batch result can also fail. Retry each member separately.
+            for file_name in probe_targets:
+                try:
+                    record_probe(file_name, self._member_probe_result(archive, file_name))
+                except Exception as e:
                     probes_complete = False
-            except Exception as e:
-                probes_complete = False
-                result.add_check(
-                    name=f"Nested 7z Probe: {file_name}",
-                    passed=False,
-                    message=f"Failed to inspect nested archive candidate {file_name}: {e}",
-                    severity=IssueSeverity.INFO,
-                    location=f"{archive_path}:{file_name}",
-                    details={
-                        "error": str(e),
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": "sevenzip_analysis_incomplete",
-                    },
-                )
+                    result.add_check(
+                        name=f"Nested 7z Probe: {file_name}",
+                        passed=False,
+                        message=f"Failed to inspect nested archive candidate {file_name}: {e}",
+                        severity=IssueSeverity.INFO,
+                        location=f"{archive_path}:{file_name}",
+                        details={
+                            "error": str(e),
+                            "analysis_incomplete": True,
+                            "scan_outcome_reason": "sevenzip_analysis_incomplete",
+                        },
+                    )
 
         self._add_incomplete_executable_probe_checks(result, archive_path, incomplete_executable_members)
-        return executable_members, nested_probe_formats, probes_complete
+        return executable_members, nested_probe_formats, probes_complete and not incomplete_executable_members
 
     @staticmethod
     def _add_incomplete_executable_probe_checks(
@@ -804,22 +860,7 @@ class SevenZipScanner(BaseScanner):
         """Index only the active archive. A duplicate name has no trusted metadata."""
         cached = self._member_index
         if cached is None or cached[0] is not archive:
-            # Standalone lookups and archives exposing only the legacy list API.
-            if self._archive_member_name_source(archive) is not None:
-                self._bounded_archive_file_names(archive)
-            else:
-                index: dict[str, Any] = {}
-                records: list[Any] = []
-                with suppress(Exception):
-                    records = list(archive.list())
-                for record in records:
-                    name = getattr(record, "filename", None)
-                    if isinstance(name, str):
-                        index[name] = None if name in index else record
-                self._member_index = (archive, index)
-            cached = self._member_index
-        if cached is None or cached[0] is not archive:
-            return None
+            cached = self._member_index = (archive, self._index_member_metadata(archive))
         index = cached[1]
         # Older py7zr variants may expose only per-name lookup.
         if file_name not in index:

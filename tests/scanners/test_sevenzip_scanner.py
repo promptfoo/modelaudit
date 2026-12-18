@@ -870,6 +870,226 @@ class TestSevenZipScannerHardening:
         assert symlink_checks[0].details["checked_before_extraction"] is True
         mock_archive.extract.assert_not_called()
 
+    @pytest.mark.parametrize("name", ["model.pkl", "model", "helper.py"])
+    @pytest.mark.parametrize("junction", [True, False])
+    @pytest.mark.parametrize("cached", [True, False])
+    def test_wrapped_directory_metadata(
+        self, scanner: SevenZipScanner, temp_7z_file: str, name: str, junction: bool, cached: bool
+    ) -> None:
+        """Wrapped files retain the junction flag that py7zr's public listing omits."""
+
+        class WrappedArchive:
+            @property
+            def files(self) -> list[MagicMock]:
+                return [MagicMock(filename=name, is_directory=True, is_symlink=False, is_junction=junction)]
+
+            def getnames(self) -> list[str]:
+                return [name]
+
+            def list(self) -> list[MagicMock]:
+                return [MagicMock(filename=name, is_directory=True, is_symlink=False)]
+
+            extract = MagicMock()
+
+        archive = WrappedArchive()
+        if cached:
+            archive.__dict__["files"] = archive.list()
+        with (
+            patch("modelaudit.scanners.sevenzip_scanner.HAS_PY7ZR", True),
+            patch("modelaudit.scanners.sevenzip_scanner.py7zr") as module,
+        ):
+            module.SevenZipFile.return_value.__enter__.return_value = archive
+            result = scanner.scan(temp_7z_file)
+
+        archive.extract.assert_not_called()
+        assert result.success is not junction
+        links = [check for check in result.checks if check.name == "7z Symlink Protection"]
+        assert len(links) == int(junction)
+        if junction:
+            assert links[0].severity == IssueSeverity.CRITICAL
+            assert links[0].details["checked_before_extraction"] is True
+
+    @pytest.mark.parametrize("internal_link", [True, False])
+    @pytest.mark.parametrize("wrapped", [True, False])
+    def test_single_pass_wrapper_retains_link_from_either_view(
+        self, scanner: SevenZipScanner, internal_link: bool, wrapped: bool
+    ) -> None:
+        archive = MagicMock()
+        rows = iter([MagicMock(filename="link.pkl", is_symlink=internal_link)])
+
+        class Feed:
+            def __iter__(self) -> Any:
+                return rows
+
+        archive.files = Feed() if wrapped else rows
+        archive.list.return_value = [MagicMock(filename="link.pkl", is_symlink=not internal_link)]
+        assert scanner._bounded_archive_file_names(archive) == (["link.pkl"], 1, False)
+        record = scanner._get_archive_member_info(archive, "link.pkl")
+        assert scanner._preflight_member_symlink_state(record) == "symlink"
+
+    @pytest.mark.parametrize("link", [True, False])
+    def test_reused_cursor_falls_back_to_per_name_lookup(self, scanner: SevenZipScanner, link: bool) -> None:
+        def members() -> Generator[MagicMock, None, None]:
+            row = MagicMock(filename="first.pkl", is_symlink=False)
+            yield row
+            row.filename = "second.pkl"
+            yield row
+
+        archive = MagicMock()
+        archive.files = members()
+        archive.list.return_value = []
+        archive.getinfo.return_value = MagicMock(filename="second.pkl", is_symlink=False, is_junction=link)
+        scanner._bounded_archive_file_names(archive)
+        record = scanner._get_archive_member_info(archive, "second.pkl")
+        assert scanner._preflight_member_symlink_state(record) == ("symlink" if link else "regular")
+
+    def test_later_lookup_cannot_clear_a_junction(self, scanner: SevenZipScanner) -> None:
+        from types import SimpleNamespace
+
+        cursor = SimpleNamespace(is_symlink=False)
+
+        def getinfo(name: str) -> SimpleNamespace:
+            cursor.filename = name
+            cursor.is_junction = name == "second.pkl"
+            return cursor
+
+        archive = SimpleNamespace(files=(getinfo(n) for n in ["first.pkl", "second.pkl"]), getinfo=getinfo)
+        scanner._bounded_archive_file_names(archive)
+        scanner._get_archive_member_info(archive, "first.pkl")
+        record = scanner._get_archive_member_info(archive, "second.pkl")
+        assert scanner._preflight_member_symlink_state(record) == "symlink"
+
+    def test_bare_names_are_not_metadata_keys(self, scanner: SevenZipScanner) -> None:
+        import weakref
+
+        class Name(str):
+            pass
+
+        path = Name("../other.pkl")
+        archive = MagicMock()
+        archive.files = iter(["link.pkl", weakref.proxy(path)])
+        archive.list.return_value = [MagicMock(filename="link.pkl", is_symlink=False, is_junction=True)]
+        assert scanner._bounded_archive_file_names(archive)[0] == ["link.pkl", path]
+        record = scanner._get_archive_member_info(archive, "link.pkl")
+        assert scanner._preflight_member_symlink_state(record) == "symlink"
+
+    def test_reused_cursor_does_not_hide_listed_link(self, scanner: SevenZipScanner) -> None:
+        def members() -> Generator[MagicMock, None, None]:
+            row = MagicMock(filename="first.pkl", is_symlink=False)
+            yield row
+            row.filename = "link.pkl"
+            row.is_symlink = True
+            yield row
+
+        archive = MagicMock()
+        archive.files = members()
+        archive.list.return_value = [MagicMock(filename="link.pkl", is_symlink=True)]
+        scanner._bounded_archive_file_names(archive)
+        record = scanner._get_archive_member_info(archive, "link.pkl")
+        assert scanner._preflight_member_symlink_state(record) == "symlink"
+
+    @pytest.mark.parametrize("link", [False, True])
+    def test_listing_after_second_iteration_fails(self, scanner: SevenZipScanner, link: bool) -> None:
+        class Files:
+            visits = 0
+
+            def __iter__(self) -> Generator[MagicMock, None, None]:
+                self.visits += 1
+                yield MagicMock(filename="model.pkl", is_symlink=False)
+                if self.visits > 1:
+                    raise OSError("second metadata view unavailable")
+
+        archive = MagicMock()
+        archive.files = Files()
+        archive.list.return_value = [MagicMock(filename="model.pkl", is_symlink=link)]
+        assert scanner._bounded_archive_file_names(archive) == (["model.pkl"], 1, False)
+        record = scanner._get_archive_member_info(archive, "model.pkl")
+        assert scanner._preflight_member_symlink_state(record) == ("symlink" if link else "regular")
+        archive.getinfo.assert_not_called()
+
+    def test_module_prefix_does_not_prove_files_have_link_flags(self, scanner: SevenZipScanner) -> None:
+        class Adapter:
+            __module__ = "py7zr_compat"
+
+            def __init__(self) -> None:
+                self.files = iter([MagicMock(filename="model.pkl", is_symlink=False)])
+
+            def list(self) -> list[MagicMock]:
+                return [MagicMock(filename="model.pkl", is_symlink=True)]
+
+        archive = Adapter()
+        scanner._bounded_archive_file_names(archive)
+        info = scanner._get_archive_member_info(archive, "model.pkl")
+        assert scanner._preflight_member_symlink_state(info) == "symlink"
+
+    @pytest.mark.parametrize("rewind", [False, True])
+    def test_directory_identity_does_not_prove_metadata_is_current(
+        self, scanner: SevenZipScanner, rewind: bool
+    ) -> None:
+        directory = MagicMock(filename="link.pkl", is_symlink=False)
+        link = MagicMock(filename="link.pkl", is_symlink=False, is_junction=True)
+
+        class Rewind:
+            reads = 0
+
+            def __iter__(self) -> "Rewind":
+                self.reads += 1
+                self.rows = iter([directory if self.reads == 1 else link])
+                return self
+
+            def __next__(self) -> MagicMock:
+                return next(self.rows)
+
+        class Adapter:
+            def __init__(self) -> None:
+                self.__dict__["files"] = Rewind() if rewind else [directory]
+
+            @property
+            def files(self) -> Any:
+                rows = self.__dict__["files"]
+                if isinstance(rows, list):
+                    rows[:] = [link]
+                return rows
+
+            def list(self) -> list[MagicMock]:
+                return [directory]
+
+        archive = Adapter()
+        scanner._bounded_archive_file_names(archive)
+        info = scanner._get_archive_member_info(archive, "link.pkl")
+        assert scanner._preflight_member_symlink_state(info) == "symlink"
+
+    def test_wrapped_metadata_limit(self, scanner: SevenZipScanner) -> None:
+        """Do not trust an apparently unique record from a partial metadata index."""
+        scanner.max_entries = 1
+
+        class WrappedArchive:
+            @property
+            def files(self) -> Generator[MagicMock, None, None]:
+                yield MagicMock(filename="file.pkl", is_symlink=False)
+                yield MagicMock(filename="file.pkl", is_symlink=True)
+                pytest.fail("read beyond the entry proving overflow")
+
+            getinfo = MagicMock()
+            list = MagicMock()
+
+        archive = WrappedArchive()
+        with pytest.raises(ValueError, match="entry limit"):
+            scanner._get_archive_member_info(archive, "file.pkl")
+        archive.getinfo.assert_not_called()
+        archive.list.assert_not_called()
+
+    def test_wrapped_empty_files_falls_back_to_listing(self, scanner: SevenZipScanner) -> None:
+        link = MagicMock(filename="file.pkl", is_symlink=True)
+
+        class WrappedArchive:
+            files = ()
+
+            def list(self) -> list[MagicMock]:
+                return [link]
+
+        assert scanner._get_archive_member_info(WrappedArchive(), "file.pkl") is link
+
     def test_extensionless_symlink_member_is_blocked_before_probe_extraction(
         self,
         scanner: SevenZipScanner,
@@ -1012,7 +1232,20 @@ class TestSevenZipScannerHardening:
         assert scanner._bounded_archive_file_names(archive) == (["safe.pkl", "dup.pkl", "dup.pkl"], 3, False)
         assert scanner._get_archive_member_info(archive, "safe.pkl") is first
         assert scanner._get_archive_member_info(archive, "dup.pkl") is None
-        archive.getinfo.assert_not_called()
+        archive.getinfo.assert_called_once_with("safe.pkl")
+
+    @pytest.mark.parametrize("has_flag", [False, True])
+    def test_one_shot_directory_uses_per_member_junction_flag(self, scanner: SevenZipScanner, has_flag: bool) -> None:
+        from types import SimpleNamespace
+
+        row = SimpleNamespace(filename="model.pkl", is_symlink=False, is_directory=True)
+        if has_flag:
+            row.is_junction = False
+        entry = MagicMock(filename=row.filename, is_symlink=False, is_junction=True)
+        archive = SimpleNamespace(files=iter([row]), getinfo=MagicMock(return_value=entry))
+        scanner._bounded_archive_file_names(archive)
+        info = scanner._get_archive_member_info(archive, row.filename)
+        assert scanner._preflight_member_symlink_state(info) == "symlink"
 
     def test_exclude_all_aliases_and_keep_unique_entry_order(self, scanner: SevenZipScanner) -> None:
         result = ScanResult(scanner_name="sevenzip")
@@ -1310,6 +1543,24 @@ class TestSevenZipScannerHardening:
             )
         finally:
             reset_cache_manager()
+
+    @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
+    @pytest.mark.parametrize("malicious", [False, True])
+    def test_deferred_batch_probe_failure_retries_member(self, tmp_path: Path, malicious: bool) -> None:
+        path = tmp_path / "batch.7z"
+        payload = b"cos\nsystem\n(Vunused\ntR." if malicious else b"ordinary notes"
+        path.write_bytes(_sevenzip_bytes({"payload": payload}))
+
+        with patch.object(SevenZipScanner, "_probe_extensionless_members") as batch:
+            batch.return_value.get.side_effect = OSError("batch result unavailable")
+            result = SevenZipScanner().scan(str(path))
+            aggregate = scan_model_directory_or_file(str(path), cache_enabled=False)
+
+        if malicious:
+            _assert_system_finding(result, "payload")
+        else:
+            assert result.success
+        assert determine_exit_code(aggregate) == int(malicious)
 
     @pytest.mark.skipif(not HAS_PY7ZR, reason="py7zr not available")
     def test_extensionless_probe_read_failure_is_inconclusive_and_not_cached(

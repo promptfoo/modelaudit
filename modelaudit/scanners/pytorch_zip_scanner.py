@@ -8321,7 +8321,9 @@ class PyTorchZipScanner(BaseScanner):
         rule_code = executable_archive_member_content_rule_code_from_bytes(prefix)
         if rule_code or not prefix.startswith(b"MZ"):
             return rule_code, None
-        outcome = probe_executable_archive_member_signature(read_prefix, prefix=prefix, file_size=entry.file_size)
+        outcome = probe_executable_archive_member_signature(
+            read_prefix, prefix=prefix, file_size=lambda: entry.file_size
+        )
         if outcome == "detected":
             return "S501", None
         if outcome == "incomplete":
