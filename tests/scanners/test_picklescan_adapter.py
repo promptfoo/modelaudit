@@ -2254,3 +2254,22 @@ def test_picklescan_consumes_error_page_before_reporting_findings() -> None:
     assert result.metadata["operational_error_reason"] == "io_error"
     assert [issue.rule_code for issue in result.issues] == ["S902", "S902", "S901"]
     assert result.issues[-1].severity == IssueSeverity.WARNING
+
+
+def test_pickle_report_retains_coverage_while_reading_metadata() -> None:
+    from weakref import WeakValueDictionary
+
+    class Outcome(str):
+        pass
+
+    class ProviderReport(PickleReport):
+        def to_dict(self) -> dict[str, Any]:
+            page = super().to_dict()
+            # The metadata index borrows its values from the serialized coverage page.
+            page["coverage"]["scan_outcome"] = Outcome(INCONCLUSIVE_SCAN_OUTCOME)
+            page["metadata"] = WeakValueDictionary(scan_outcome=page["coverage"]["scan_outcome"])
+            return page
+
+    result = pickle_report_to_scan_result(ProviderReport("model.pkl", ScanStatus.COMPLETE, SafetyVerdict.CLEAN))
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert not should_cache_scan_result(result.to_dict())

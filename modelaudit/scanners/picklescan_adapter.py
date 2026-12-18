@@ -154,8 +154,9 @@ def pickle_report_to_scan_result(
     scanner: BaseScanner | None = None,
 ) -> ScanResult:
     """Convert a standalone PickleReport into the repository's ScanResult model."""
-    # Providers can attach coverage evidence while serializing the report and its records.
-    report_metadata = report.to_dict()["metadata"]
+    # Keep the serialized report alive while reading metadata views backed by its coverage records.
+    serialized = report.to_dict()
+    report_metadata = serialized["metadata"]
     result = ScanResult(scanner_name=scanner_name, scanner=scanner)
     private_metadata = getattr(report, "private_metadata", {})
     fingerprint_metadata = (

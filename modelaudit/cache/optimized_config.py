@@ -6,7 +6,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-CACHE_SCHEMA_VERSION = "2.14"
+CACHE_SCHEMA_VERSION = "2.15"
 
 _CACHE_ONLY_CONFIG_KEYS = frozenset(
     {
