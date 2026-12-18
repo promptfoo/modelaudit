@@ -7496,18 +7496,12 @@ class TestNetworkCommDetector:
                 return original_pattern.search(data, start, end)
 
         monkeypatch.setattr(network_comm, "_README_FENCE_END_PATTERN", CountedClosingPattern())
-        data = (
-            b"```python\n" * (network_comm._MAX_README_IMAGE_EXAMPLE_FENCE_OPENINGS + 1)
-            + b"import requests\nrequests.get(image_url, stream=True)\n"
-        )
+        opening = b"```python\n"
+        data = opening * 65 + b"import requests\nrequests.get(image_url, stream=True)\n"
 
-        assert not network_comm._is_official_readme_sample_image_request(
-            data,
-            match_index=data.index(b"requests.get"),
-            context="README.md",
-            fence_cache=[],
-        )
-        assert not closing_searches
+        # A single bounded index pass must not retry the unterminated fence for each token.
+        _assert_high_risk_requests(data)
+        assert closing_searches == [len(opening)]
 
     def test_readme_official_image_in_different_fence_does_not_suppress_network_call(self) -> None:
         data = (
@@ -8118,6 +8112,20 @@ class TestDetectNetworkCommunication:
         cc_findings = [f for f in findings if f["type"] == "cc_pattern"]
         assert len(cc_findings) == 1
         assert cc_findings[0]["pattern"] == "my_custom_pattern"
+
+
+def test_network_finding_limit_preserves_exhausted_classification_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Even after ambiguous values exhaust classification, direct endpoints can hit the findings limit."""
+    monkeypatch.setattr(network_comm, "_EVIDENCE_REDACTION_CLASSIFICATIONS_PER_BLOCK", 1)
+    data = b'get("token", "45.33.32.156")\nget("token", "45.33.32.157")\nendpoint=12.34.56.178\nendpoint=12.34.56.179'
+    first, limit = NetworkCommDetector({"max_findings": 1}).scan(data, "hook.py")
+
+    assert first["ip"] == "12.34.56.178"
+    assert limit["type"] == "detector_finding_limit"
+    assert limit["max_findings"] == limit["max_classifications"] == 1
+    assert limit["analysis_incomplete"] is limit["redaction_analysis_incomplete"] is True
+    assert limit["truncated_finding_type"] == "ipv4_address"
+    assert limit["truncated_finding"]["ip"] == "12.34.56.179"
 
 
 def test_network_finding_limit_preserves_high_signal_before_noisy_urls() -> None:
@@ -8902,3 +8910,29 @@ def _assert_high_risk_requests(data: bytes, context: str = "README.md") -> None:
     high_risk = [finding for finding in findings if finding["severity"] in {"HIGH", "CRITICAL"}]
     assert any(finding["type"] == "network_library" and finding["library"] == "requests" for finding in high_risk)
     assert any(finding["type"] == "network_function" and finding["function"] == "requests.get" for finding in high_risk)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "sensitive"),
+    [
+        ("tokenCache", False),
+        ("destination", False),
+        ("awsSecretAccessKey", True),
+        ("proxy%255FAuthorization", True),
+    ],
+)
+def test_long_query_fields_classify_each_key_once(
+    monkeypatch: pytest.MonkeyPatch, suffix: str, sensitive: bool
+) -> None:
+    classify = network_comm._is_sensitive_path_key
+    calls = 0
+
+    def counted(key: str) -> bool:
+        nonlocal calls
+        calls += 1
+        return classify(key)
+
+    monkeypatch.setattr(network_comm, "_is_sensitive_path_key", counted)
+    prefix = "q/" * 128 + suffix
+    assert network_comm._query_prefix_awaits_sensitive_value(prefix) is sensitive
+    assert calls == 1
