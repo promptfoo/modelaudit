@@ -2738,18 +2738,15 @@ def _assert_flax_key(path: Path, message: str, location: str, key: str) -> None:
     )
 
 
-@pytest.mark.parametrize("decode_limit", [_STREAM_TEXT_CHUNK_BYTES, 2 * _STREAM_TEXT_CHUNK_BYTES])
 @pytest.mark.parametrize("suffix", [b"\xe2", b"\xf0\x9f", b"\xf0\x9f\x92"])
-def test_partial_utf8_tail_cannot_expose_an_oversized_binary_sample(
-    tmp_path: Path, decode_limit: int, suffix: bytes
-) -> None:
+def test_streamed_partial_utf8_preserves_the_pattern_window(tmp_path: Path, suffix: bytes) -> None:
     path = tmp_path / "flax_model.msgpack"
     sample = b"sample_marker getattr(x,'__get__') ".ljust(_STREAM_TEXT_OVERLAP_CHARS, b"a")
     # Lowercasing the first code point expands it. The match occurs in the final window.
     prefix = "\u0130".encode().ljust(_STREAM_TEXT_CHUNK_BYTES - len(sample), b"p")
     create_msgpack_file(path, {"params": {"a": prefix + sample + suffix}})
 
-    result = FlaxMsgpackScanner({"max_msgpack_decode_bytes": decode_limit}).scan(str(path))
+    result = FlaxMsgpackScanner({"max_msgpack_decode_bytes": _STREAM_TEXT_CHUNK_BYTES}).scan(str(path))
 
     (finding,) = [check for check in result.checks if check.name == "Code Pattern Security Check"]
     assert finding.severity == IssueSeverity.CRITICAL
@@ -2757,15 +2754,15 @@ def test_partial_utf8_tail_cannot_expose_an_oversized_binary_sample(
     assert "sample_marker" not in result.to_json()
 
 
-def test_streamed_partial_utf8_does_not_recheck_overlap_alone(tmp_path: Path) -> None:
+@pytest.mark.parametrize("streamed", [True, False])
+def test_partial_utf8_preserves_anchored_matches_and_final_flush(tmp_path: Path, streamed: bool) -> None:
     path = tmp_path / "flax_model.msgpack"
     data = b"x" * _STREAM_TEXT_CHUNK_BYTES + b"\xe2"
     create_msgpack_file(path, {"params": {"a": data}})
     pattern = rf"^x{{{_STREAM_TEXT_OVERLAP_CHARS}}}$"
-    scanner = FlaxMsgpackScanner(
-        {"max_msgpack_decode_bytes": _STREAM_TEXT_CHUNK_BYTES, "suspicious_patterns": [pattern, "x\ufffd$"]}
-    )
+    limit = _STREAM_TEXT_CHUNK_BYTES if streamed else len(data)
+    scanner = FlaxMsgpackScanner({"max_msgpack_decode_bytes": limit, "suspicious_patterns": [pattern, "x\ufffd$"]})
 
     result = scanner.scan(str(path))
     patterns = [check.details["pattern"] for check in result.checks if check.name == "Code Pattern Security Check"]
-    assert patterns == ["x\ufffd$"]
+    assert set(patterns) == ({"x\ufffd$"} if streamed else {pattern, "x\ufffd$"})

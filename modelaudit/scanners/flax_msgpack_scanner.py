@@ -1481,14 +1481,11 @@ class FlaxMsgpackScanner(BaseScanner):
         seen_pattern_anchor_counts: dict[str, int] = {}
 
         def inspect_windows(raw_window: str, normalized_window: str) -> None:
-            # Overlap and whitespace normalization can omit a credential's label.
-            # Apply the evidence limit to the decoded input before either operation.
-            oversized = decoded_chars > _EVIDENCE_REDACTION_INPUT_CHARS
             raw_window_lower = raw_window.lower()
             if check_jax_transform:
                 for transform in _DANGEROUS_JAX_TRANSFORMS:
                     if transform not in matched_transforms and transform in raw_window_lower:
-                        matched_transforms[transform] = REDACTED_EVIDENCE_VALUE if oversized else raw_window
+                        matched_transforms[transform] = raw_window
             for pattern, compiled_pattern, lowered_pattern in self._compiled_suspicious_patterns:
                 if pattern in matched_patterns:
                     continue
@@ -1515,12 +1512,9 @@ class FlaxMsgpackScanner(BaseScanner):
                     search = compiled_pattern.search
 
                 if search(raw_window):
-                    sample = raw_window
+                    matched_patterns[pattern] = (lowered_pattern, raw_window)
                 elif r"\s" in pattern and search(normalized_window):
-                    sample = normalized_window
-                else:
-                    continue
-                matched_patterns[pattern] = (lowered_pattern, REDACTED_EVIDENCE_VALUE if oversized else sample)
+                    matched_patterns[pattern] = (lowered_pattern, normalized_window)
 
         for chunk in chunks:
             decoded_chars += len(chunk)
@@ -1661,7 +1655,7 @@ class FlaxMsgpackScanner(BaseScanner):
             for raw in chunks:
                 chunk = decoder.decode(raw)
                 if identity is not None:
-                    # Like codecs.iterdecode, streamed values only emit new text.
+                    # Match codecs.iterdecode when a partial character produces no text.
                     if not chunk:
                         continue
                     identity.observe(chunk)
