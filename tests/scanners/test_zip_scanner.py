@@ -6,6 +6,7 @@ import io
 import json
 import lzma
 import os
+import pickle
 import stat
 import struct
 import tarfile
@@ -9150,3 +9151,16 @@ def test_renamed_zip_scanner_keeps_format_in_depth_report(tmp_path: Path) -> Non
     result = CustomScanner({"max_zip_depth": 0}).scan(str(path))
     assert "zip_depth_limit" in result.metadata["scan_outcome_reasons"]
     assert any(check.name == "ZIP Depth Bomb Protection" for check in result.checks)
+
+
+def test_duplicate_zip_members_retain_direct_and_nested_budget_globals(tmp_path: Path) -> None:
+    path = tmp_path / "duplicate.zip"
+    payload = b"\x80\x04N0N0cos\nsystem\n)R."
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("model.pkl", payload)
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            archive.writestr("model.pkl", pickle.dumps(payload.hex(), protocol=4))
+
+    result = core.scan_model_directory_or_file(str(path), max_opcodes=5, cache_enabled=False)
+    hits = [i for i in result.issues if i.details.get("pickle_rule_code") == "POST_BUDGET_GLOBAL"]
+    assert {i.rule_code for i in hits} == {"S101", "S206"}

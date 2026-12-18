@@ -10,7 +10,7 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator
 
-from .finding_identity import finding_identity, readme_adjusted_occurrence
+from .finding_identity import finding_identity, post_budget_global_key, readme_adjusted_occurrence
 from .scanner_results import (
     INCONCLUSIVE_SCAN_OUTCOME,
     Check,
@@ -778,13 +778,13 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
         self.failed_checks = sum(1 for c in security_checks if c.status == CheckStatus.FAILED)
 
     def deduplicate_issues(self) -> None:
-        """Remove duplicate issues while preserving individually located README findings with adjusted severity."""
+        """Remove duplicate issues while preserving distinct README occurrences and pickle references."""
         seen_issues = set()
         deduplicated_issues = []
         for issue in self.issues:
             identity = finding_identity(issue)
             issue_key = (
-                identity.message,
+                post_budget_global_key(identity.details) or identity.message,
                 identity.severity,
                 identity.location or "",
                 readme_adjusted_occurrence(identity.details),
