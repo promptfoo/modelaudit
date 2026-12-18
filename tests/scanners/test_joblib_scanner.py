@@ -114,6 +114,24 @@ def test_joblib_decompression_cap_is_exact_for_all_supported_codecs(
         scanner._safe_decompress(compress(b"A" * 129))
 
 
+@pytest.mark.parametrize("derive_from_default", [False, True])
+def test_joblib_reads_deferred_decompression_limit(tmp_path: Path, derive_from_default: bool) -> None:
+    class Limits(dict[str, object]):
+        def get(self, key: str, default: object = None) -> object:
+            if key == "max_file_size" and not derive_from_default:
+                self.setdefault("max_decompressed_size", 64)
+            if key == "max_decompressed_size" and derive_from_default and isinstance(default, int):
+                return default // 16
+            return super().get(key, default)
+
+    path = tmp_path / "bounded.joblib"
+    joblib.dump("x" * 128, path, compress=3)
+    result = JoblibScanner(Limits(max_file_read_size=1024)).scan(str(path))
+    assert not result.success
+    assert result.metadata["operational_error_reason"] == "joblib_wrapper_decode_failed"
+    assert any(issue.rule_code == "S902" and "65 bytes (max: 64)" in issue.message for issue in result.issues)
+
+
 def test_joblib_scanner_fails_before_large_decompression_allocation(tmp_path: Path) -> None:
     path = tmp_path / "oversized.joblib"
     path.write_bytes(zlib.compress(b"A" * 4096))

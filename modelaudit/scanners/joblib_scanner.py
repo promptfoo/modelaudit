@@ -649,16 +649,16 @@ class JoblibScanner(BaseScanner):
         self.pickle_scanner, self.scanner_selection = embedded_pickle_scanner(self.config, PickleScanner)
         # Security limits
         self.max_decompression_ratio = self.config.get("max_decompression_ratio", 100.0)
-        # An explicit read budget takes precedence over the public size limit.
-        # Zero disables that ceiling, but the decompressor still defaults to a bounded size.
+        # Resolve both file limits before asking a lazy provider for its decompression policy.
+        explicit_read_limit = "max_file_read_size" in self.config
+        size = self.config.get("max_file_size")
         ceiling = self.max_file_read_size
-        if "max_file_read_size" not in self.config:
-            size = self.config.get("max_file_size")
+        if not explicit_read_limit:
             ceiling = 0 if size == 0 else self._normalize_positive_int_config(size, ceiling)
-        requested = self._normalize_positive_int_config(
-            self.config.get("max_decompressed_size"), ceiling or self.default_max_file_read_size
-        )
-        self.max_decompressed_size = min(requested, ceiling) if ceiling else requested
+        # A zero file limit disables the ceiling, but decompression still defaults to a bounded size.
+        default = ceiling if ceiling > 0 else self.default_max_file_read_size
+        requested = self._normalize_positive_int_config(self.config.get("max_decompressed_size", default), default)
+        self.max_decompressed_size = min(requested, ceiling) if ceiling > 0 else requested
         self.chunk_size = self.config.get("chunk_size", 8192)  # 8KB chunks
 
     @classmethod
