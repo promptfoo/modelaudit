@@ -780,7 +780,8 @@ def _bounded_zip_entries(
 
 
 def _has_pytorch_zip_metadata(entries: list[zipfile.ZipInfo]) -> bool:
-    return any(Path(entry.filename).name in _PYTORCH_ZIP_METADATA_BASENAMES for entry in entries if not entry.is_dir())
+    names = [entry.filename for entry in entries if not entry.is_dir()]
+    return any(Path(name).name in _PYTORCH_ZIP_METADATA_BASENAMES for name in names)
 
 
 def _check_pytorch_zip_deadline(deadline: float) -> None:
@@ -799,16 +800,14 @@ def _discover_pytorch_zip_pickle_entries(
     def remaining_probe_entries(*entry_groups: list[zipfile.ZipInfo]) -> list[zipfile.ZipInfo]:
         return list({id(entry): entry for group in entry_groups for entry in group}.values())
 
-    explicit_pickle_entries = []
-    candidates = []
-    for entry in entries:
-        if entry.is_dir():
-            continue
-        if entry.filename.lower().endswith(_PICKLE_MEMBER_SUFFIXES):
-            explicit_pickle_entries.append(entry)
-        else:
-            candidates.append(entry)
+    def is_explicit(name: str) -> bool:
+        # Some ZIP providers implement single suffix checks only. Preserve the
+        # separate data.pkl test before applying the general suffix policy.
+        lowered = name.lower()
+        normalized = lowered.replace("\\", "/").lstrip("/").lower()
+        return normalized == "data.pkl" or normalized.endswith("/data.pkl") or lowered.endswith(_PICKLE_MEMBER_SUFFIXES)
 
+    explicit = [entry for entry in entries if not entry.is_dir() and is_explicit(entry.filename)]
     storage_entries, storage_notices = _validated_pytorch_storage_entry_ids(
         archive,
         entries,
@@ -817,6 +816,10 @@ def _discover_pytorch_zip_pickle_entries(
         deadline=deadline,
     )
     notices = list(storage_notices)
+    # Deduplicate only aliases of the same explicit record. Recheck directory
+    # status after storage validation, when custom providers may have resolved it.
+    explicit_by_id = {id(entry): entry for entry in explicit}
+    candidates = [entry for entry in entries if not entry.is_dir() and id(entry) not in explicit_by_id]
     discovered_entry_ids: set[int] = set()
 
     probe_bytes_remaining = [_MAX_PYTORCH_ZIP_PICKLE_DISCOVERY_PROBE_BYTES]
@@ -891,7 +894,7 @@ def _discover_pytorch_zip_pickle_entries(
             break
 
     pickle_entries = [
-        *explicit_pickle_entries,
+        *explicit_by_id.values(),
         *(entry for entry in candidates if id(entry) in discovered_entry_ids),
     ]
     return pickle_entries, tuple(notices), storage_entries.trusted_data_pkl_by_name
@@ -910,20 +913,21 @@ def _validated_pytorch_storage_entry_ids(
         if not entry.is_dir() and _is_canonical_pytorch_zip_member_name(entry.filename):
             entries_by_name.setdefault(entry.filename, []).append(entry)
 
-    # Keep data.pkl order for the shared budgets. Index ZipInfo references, not copies
-    # of potentially long, attacker-controlled prefixes and storage keys.
-    storage_by_checkpoint: dict[str, list[zipfile.ZipInfo]] = {
-        name: []
-        for name, members in entries_by_name.items()
-        if len(members) == 1 and name.rsplit("/", 1)[-1] == "data.pkl"
-    }
+    # Preserve every indexed checkpoint in order. Distinct provider keys
+    # can name the same exact path, so share only their storage listing.
+    checkpoints: list[tuple[str, list[str]]] = []
+    storage_by_checkpoint: dict[str, list[str]] = {}
+    for name, members in entries_by_name.items():
+        if len(members) == 1 and name.rsplit("/", 1)[-1] == "data.pkl":
+            path = name if type(name) is str else f"{name[: -len('data.pkl')]}data.pkl"
+            checkpoints.append((name, storage_by_checkpoint.setdefault(path, [])))
     for name, members in entries_by_name.items():
         _check_pytorch_zip_deadline(deadline)
         prefix, separator, key = name.rpartition("data/")
         if len(members) == 1 and separator and _is_ascii_decimal_digits(key):
             group = storage_by_checkpoint.get(f"{prefix}data.pkl")
             if group is not None:
-                group.append(members[0])
+                group.append(name)
 
     result = _PytorchZipStorageEntries()
     notices: list[Notice] = []
@@ -938,12 +942,12 @@ def _validated_pytorch_storage_entry_ids(
     max_total_bytes = _MAX_PYTORCH_ZIP_STORAGE_REFERENCE_TOTAL_DATA_PICKLE_BYTES
     opcodes_remaining = [min(_PYTORCH_STORAGE_TRUST_MAX_OPCODES, options.max_opcodes)]
     pid_validator = _PytorchZipStoragePidValidator(options.max_opcodes)
-    for name, storage_entries in storage_by_checkpoint.items():
+    for name, storage_entries in checkpoints:
         _check_pytorch_zip_deadline(deadline)
-        prefix = name.removesuffix("data.pkl")
+        prefix = name[: -len("data.pkl")]
         if not storage_entries or f"{prefix}version" not in entries_by_name:
             continue
-        storage = {item.filename.rsplit("/", 1)[-1]: item for item in storage_entries}
+        storage = {item.rsplit("/", 1)[-1]: entries_by_name[item][0] for item in storage_entries}
         entry = entries_by_name[name][0]
         if entry.file_size > max_member_bytes:
             warn(
