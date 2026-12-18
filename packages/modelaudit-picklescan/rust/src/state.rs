@@ -5755,13 +5755,23 @@ impl<'a> ScanState<'a> {
         let tail = &self.payload[tail_start..tail_end];
         self.bytes_scanned = self.bytes_scanned.max(tail_end);
 
-        for global_match in post_budget_global_matches(
+        let (matches, incomplete) = post_budget_global_matches(
             &self.payload[..tail_end],
             tail_start,
             self.position_offset,
             &self.stack,
             &self.memo,
-        ) {
+        );
+        if incomplete {
+            self.add_notice(Notice {
+                message: "Post-budget global scan reached its work or evidence limit. Additional references may be missing.".to_owned(),
+                severity: "info",
+                location: Some(self.source.clone()),
+                code: Some("post_budget_global_limit"),
+                details: vec![("analysis_incomplete", DetailValue::Bool(true))],
+            });
+        }
+        for global_match in matches {
             let severity = if global_match.reduce_proximate {
                 "critical"
             } else {

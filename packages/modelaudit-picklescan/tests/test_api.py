@@ -8543,6 +8543,41 @@ def test_scan_bytes_post_budget_tail_starts_at_budget_boundary() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("prefix", "limit", "slot"),
+    [
+        pytest.param(b"N0N0", 5, 0, id="empty-memo"),
+        pytest.param(b"}200", 5, 0, id="private-dict-alias"),
+        pytest.param(b"Nq\x010\x8c\x01x\x940", 4, 1, id="overwrite-inherited-slot"),
+        pytest.param(b"Nq\x010\x8c\x01x\x940", 1, 1, id="overwrite-tail-slot"),
+    ],
+)
+def test_post_budget_memoize_counts_distinct_public_slots(prefix: bytes, limit: int, slot: int) -> None:
+    payload = b"\x80\x04" + prefix + b"\x8c\x02os\x940h" + bytes([slot]) + b"\x8c\x06system\x93."
+    report = scan_bytes(payload, options=ScanOptions(max_opcodes=limit))
+
+    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.MALICIOUS)
+    hits = [finding for finding in report.findings if finding.rule_code == "POST_BUDGET_GLOBAL"]
+    assert [(hit.details["pattern"], hit.details["position"]) for hit in hits] == [("os\nsystem", len(payload) - 2)]
+    assert not any(notice.code == "post_budget_global_limit" for notice in report.notices)
+
+
+def test_post_budget_overlapping_globals_bound_evidence_and_keep_later_threats() -> None:
+    payload = b"N." + b"c" * 128 + b"\n" + b"A" * 4097 + b"\n" + b"_" * 72 + b"cos\nsystem\n"
+    report = scan_bytes(payload, options=ScanOptions(max_opcodes=1))
+
+    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.MALICIOUS)
+    assert any(notice.code == "opcode_budget" for notice in report.notices)
+    notice = next(notice for notice in report.notices if notice.code == "post_budget_global_limit")
+    assert notice.details["analysis_incomplete"] is True
+    assert "Additional references may be missing" in notice.message
+    hits = [finding for finding in report.findings if finding.rule_code == "POST_BUDGET_GLOBAL"]
+    warnings = [hit for hit in hits if hit.severity == Severity.WARNING]
+    assert warnings
+    assert sum(len(hit.details["module"]) + len(hit.details["name"]) for hit in warnings) <= 256 * 1024
+    assert [hit.details["pattern"] for hit in hits if hit.severity == Severity.CRITICAL] == ["os\nsystem"]
+
+
 @pytest.mark.parametrize("extension_tail", [b".", b")R."])
 def test_post_budget_globals_in_decoded_streams_keep_distinct_symbols(extension_tail: bytes) -> None:
     prefix = b"\x80\x04N0N0"
