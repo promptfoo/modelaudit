@@ -11187,19 +11187,22 @@ def _compact_snippet_typed_print_overwrite_replay(
             },
         }
 
-    def expression_eager_generator_consumer_aliases(expression: ast.AST) -> dict[str, str]:
+    def expression_bindings(expression: ast.AST) -> tuple[dict[str, str], list[ast.NamedExpr]]:
         consumers = active_eager_generator_consumer_aliases()
         if not any(isinstance(node, ast.NamedExpr) for node in ast.walk(expression)):
-            return consumers
+            return consumers, []
         aliases_before = dict.fromkeys(active_print_builtins_aliases | eager_builtins_aliases, True)
+        assignments = _deterministic_named_expressions(expression, eager_generator_consumers=consumers)
         for node in ast.walk(expression):
             if not isinstance(node, ast.Call):
                 continue
-            # Earlier calls can add consumer aliases, changing which expressions execute.
-            assignments = _deterministic_named_expressions(expression, eager_generator_consumers=consumers)
             active_aliases = _CallBindings(assignments, node).names(aliases_before)
+            # Only a new consumer can make another generator execute.
+            before = len(consumers)
             consumers.update(active_eager_generator_consumer_aliases(active_aliases))
-        return consumers
+            if len(consumers) != before:
+                assignments = _deterministic_named_expressions(expression, eager_generator_consumers=consumers)
+        return consumers, assignments
 
     def is_conditionally_evaluated_typed_call(node: ast.AST) -> bool:
         def generator_reaches_node_unconditionally(generator_expression: ast.GeneratorExp) -> bool:
@@ -11230,9 +11233,7 @@ def _compact_snippet_typed_print_overwrite_replay(
                 expression: ast.AST = outer_call
                 while expression in parents and not isinstance(parents[expression], ast.stmt):
                     expression = parents[expression]
-                assignments = _deterministic_named_expressions(
-                    expression, eager_generator_consumers=expression_eager_generator_consumer_aliases(expression)
-                )
+                _, assignments = expression_bindings(expression)
                 bindings = _CallBindings(assignments, outer_call)
                 active_builtins_aliases: Collection[str] = bindings.names(
                     dict.fromkeys(active_print_builtins_aliases, True)
@@ -12559,8 +12560,7 @@ def _compact_snippet_typed_print_overwrite_replay(
             expression_mapping_aliases = (
                 mapping_aliases_before if isinstance(statement, (ast.Assign, ast.AnnAssign)) else mapping_aliases
             )
-            eager_generator_consumers = expression_eager_generator_consumer_aliases(value)
-            assignments = _deterministic_named_expressions(value, eager_generator_consumers=eager_generator_consumers)
+            eager_generator_consumers, assignments = expression_bindings(value)
             for node in _deterministically_executed_expression_calls(
                 value,
                 eager_generator_consumers=eager_generator_consumers,
@@ -13704,12 +13704,14 @@ class JITScriptDetector:
             return False
         windows = extraction_windows if extraction_windows is not None else _embedded_python_extraction_windows(data)
         for window_index, (window, include_full_source) in enumerate(windows):
-            bounded = window if include_full_source else window[:1000000]
+            bounded = window if include_full_source else window[:_EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT]
             candidates = _candidate_embedded_python_snippets(bounded, include_full_source=include_full_source)
-            prioritized_snippets = _select_prioritized_embedded_python_snippets(candidates, bounded)[0]
-            if prioritized_snippets_by_window is not None:
+            prioritized_snippets, omitted = _select_prioritized_embedded_python_snippets(candidates, bounded)
+            # Keep the whole window selection. If snippets were omitted, let
+            # extraction recompute the selection to report incomplete coverage.
+            if prioritized_snippets_by_window is not None and not omitted:
                 prioritized_snippets_by_window[window_index] = prioritized_snippets
-            for candidate, span, real_ranges in prioritized_snippets:
+            for candidate, _, _ in prioritized_snippets:
                 if not any(probe in candidate for _name, probe in _PROVEN_HIGH_RISK_CALL_PROBES.values()):
                     parsed = _parse_embedded_python_snippet(candidate.decode("utf-8", errors="ignore"))
                     if parsed is None:
@@ -13719,8 +13721,6 @@ class JITScriptDetector:
                             continue
                     except RecursionError:
                         continue
-                if prioritized_snippets_by_window is not None:
-                    prioritized_snippets_by_window[window_index] = [(candidate, span, real_ranges)]
                 return True
         return False
 
@@ -14263,7 +14263,7 @@ class JITScriptDetector:
                     framework=framework,
                     context=context,
                     reason=_SEQUENCE_LIMIT_REASON,
-                    message="Embedded Python alias analysis exceeded its sequence work or recursion limit",
+                    message="Embedded Python alias analysis exceeded its work or recursion limit",
                 )
             )
 
