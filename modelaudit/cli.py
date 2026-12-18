@@ -2,9 +2,11 @@
 
 # PickleScan captures trusted standard library identities when core loads.
 # Preserve the CLI's baseline before shard workers and downloaders load.
+import array  # noqa: F401
 import locale  # noqa: F401
 import mmap  # noqa: F401
 import queue  # noqa: F401
+import select  # noqa: F401
 import tarfile  # noqa: F401
 
 try:  # noqa: SIM105 - keep optional imports with the startup dependencies

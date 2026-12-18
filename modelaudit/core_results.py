@@ -8,6 +8,7 @@ import argparse  # noqa: F401
 import asyncio  # noqa: F401
 import logging
 import os
+import queue  # noqa: F401
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping
