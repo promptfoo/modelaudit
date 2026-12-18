@@ -873,6 +873,50 @@ def test_scan_json_single_skipped_file_keeps_stdout_parseable(tmp_path: Path) ->
 
     assert report["files_scanned"] == 0
     assert report["issues"] == []
+    assert report["file_metadata"][str(skipped)]["analysis"]["reason"] == "file_type_filter"
+    assert report["file_metadata"][str(skipped)]["analysis"]["status"] == "none"
+
+
+def test_default_summary_distinguishes_unanalyzed_files(tmp_path: Path) -> None:
+    (tmp_path / "weights.safetensors").write_bytes(_minimal_safetensors_bytes())
+    (tmp_path / "notes.log").write_text("debug")
+
+    result = CliRunner().invoke(cli, ["scan", str(tmp_path), "--format", "text"], catch_exceptions=False)
+    output = strip_ansi(result.stdout)
+    assert result.exit_code == 0
+    assert "1 file analyzed" in output
+    assert "1 file not analyzed" in output
+    assert "notes.log" in output
+    assert ": Clean" not in output
+    assert "Success Rate" not in output
+    assert "NO ISSUES FOUND" not in output
+
+
+def test_unanalyzed_summary_limits_and_escapes_paths() -> None:
+    metadata = {f"notes\n{i}.log": {"analysis": {"status": "none"}} for i in range(7)}
+    output = strip_ansi(format_text_output({"file_metadata": metadata, "files_scanned": 7, "issues": []}))
+    assert "7 files not analyzed" in output
+    assert "notes\\n0.log" in output
+    assert "notes\\n5.log" not in output
+    assert "and 2 more" in output
+    assert "No security issues" not in output
+
+
+def test_index_requires_analysis_of_referenced_files(tmp_path: Path) -> None:
+    index = tmp_path / "model.safetensors.index.json"
+    index.write_text(json.dumps({"weight_map": {"weights": "notes.log"}}))
+    (tmp_path / "notes.log").write_text("debug")
+
+    report = _scan_report("json", 2, tmp_path)
+    assert report["success"] is False
+    assert report["incomplete_coverage"] is True
+    assert report["has_errors"] is False
+    assert any("notes.log" in issue["message"] for issue in report["issues"])
+
+    weights = tmp_path / "weights.safetensors"
+    weights.write_bytes(_minimal_safetensors_bytes())
+    index.write_text(json.dumps({"weight_map": {"weights": weights.name}}))
+    assert _scan_report("json", 0, index, weights)["success"]
 
 
 def test_scan_strict_scans_non_model_python_files(tmp_path: Path) -> None:

@@ -44,6 +44,7 @@ ANALYSIS_INCOMPLETE_METADATA_KEY = "analysis_incomplete"
 SCAN_OUTCOME_METADATA_KEY = "scan_outcome"
 SCAN_OUTCOME_REASON_METADATA_KEY = "scan_outcome_reason"
 SCAN_OUTCOME_REASONS_METADATA_KEY = "scan_outcome_reasons"
+UNCHECKED_WEIGHTS = "required_weights_not_analyzed"
 _SHARD_FAMILY_PATH_DETAIL_KEYS = frozenset(
     {
         "duplicate_shards",
@@ -411,6 +412,51 @@ def append_scan_records(
             if fill_directory_defaults:
                 apply_defaults(check_dict)
             results.checks.append(Check(**check_dict))
+
+
+def record_file_type_skip(results: ModelAuditResultModel, path: str) -> None:
+    """Keep license metadata and never replace a scan with a skip for the same path."""
+    from .models import FileMetadataModel
+
+    metadata = results.file_metadata.get(path)
+    analysis = {"status": "none", "scanner": "skipped", "reason": "file_type_filter", "failed_checks": []}
+    if metadata is None:
+        results.file_metadata[path] = FileMetadataModel(analysis=analysis)
+    elif "analysis" not in metadata:
+        results.file_metadata[path] = metadata.model_copy(update={"analysis": analysis})
+
+
+def check_weight_file_coverage(results: ModelAuditResultModel) -> None:
+    """Match an index to the completed scan inventory without opening any paths from the model."""
+    for index, metadata in results.file_metadata.items():
+        weights = metadata.get("weight_files")
+        if not weights or metadata.get("analysis", {}).get("scanner") != "manifest":
+            continue
+        parent = Path(index).parent
+        unchecked = []
+        for name in weights:
+            path = Path(name)
+            entry = None if path.anchor or ".." in path.parts else results.file_metadata.get(str(parent / path))
+            analysis = entry.get("analysis", {}) if entry else {}
+            if analysis.get("status") not in {"full", "unverified"} or analysis.get("scanner") in {
+                None,
+                "unknown",
+                "manifest",
+            }:
+                unchecked.append(name)
+        if unchecked:
+            results.success = False
+            count = len(unchecked)
+            names = ", ".join(unchecked[:5])
+            if count > 5:
+                names += f" and {count - 5} more"
+            add_issue_to_model(
+                results,
+                f"Could not analyze {count} required weight file{'s' if count != 1 else ''}: {names}",
+                location=index,
+                issue_type=UNCHECKED_WEIGHTS,
+                details={"analysis_incomplete": True, "scan_outcome_reason": UNCHECKED_WEIGHTS},
+            )
 
 
 def file_analysis(result: ScanResult) -> dict[str, Any]:

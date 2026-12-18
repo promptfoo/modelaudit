@@ -121,6 +121,67 @@ def _write_text_archive(archive: Path, members: dict[str, bytes]) -> None:
 class TestDirectoryFileFiltering:
     """Test directory scanning with file filtering."""
 
+    def test_filtered_file_reports_coverage_without_changing_scan(self, tmp_path: Path) -> None:
+        weights = tmp_path / "weights.safetensors"
+        _write_minimal_safetensors(weights)
+        baseline = scan_model_directory_or_file(str(tmp_path), cache_enabled=False)
+        notes = tmp_path / "notes.log"
+        notes.write_text("debug")
+
+        result = scan_model_directory_or_file(str(tmp_path), cache_enabled=False)
+
+        assert result.success and determine_exit_code(result) == 0
+        assert result.files_scanned == 1
+        assert result.bytes_scanned == baseline.bytes_scanned
+        assert result.content_hash == baseline.content_hash
+        assert result.scanner_names == baseline.scanner_names
+        assert [asset.path for asset in result.assets] == [str(weights.resolve())]
+        assert (
+            result.file_metadata[str(weights.resolve())]["analysis"]
+            == baseline.file_metadata[str(weights.resolve())]["analysis"]
+        )
+        report = json.loads(result.model_dump_json())
+        assert report["file_metadata"][str(notes.resolve())]["analysis"] == {
+            "status": "none",
+            "scanner": "skipped",
+            "reason": "file_type_filter",
+            "failed_checks": [],
+        }
+
+    def test_weight_index_requires_its_own_weights(self, tmp_path: Path) -> None:
+        index = tmp_path / "model.safetensors.index.json"
+        index.write_text(json.dumps({"weight_map": {"t": "notes.log"}}))
+        _write_minimal_safetensors(tmp_path / "weights.safetensors")
+        notes = tmp_path / "notes.log"
+        notes.write_text("debug")
+
+        result = scan_model_directory_or_file(str(tmp_path))
+        assert result.file_metadata[str(notes)]["analysis"]["status"] == "none"
+        assert not result.success
+        assert determine_exit_code(result) == 2
+
+        notes.unlink()
+        missing = scan_model_directory_or_file(str(tmp_path))
+        assert not missing.success
+        assert determine_exit_code(missing) == 2
+
+        _write_minimal_safetensors(notes)
+        covered = scan_model_directory_or_file(str(tmp_path))
+        assert covered.success
+        assert determine_exit_code(covered) == 0
+
+    def test_unchecked_weights_preserve_security_findings(self, tmp_path: Path) -> None:
+        index = tmp_path / "model.safetensors.index.json"
+        index.write_text(json.dumps({"weight_map": {"t": "subdir/weights.safetensors"}}))
+        _write_minimal_safetensors(tmp_path / "weights.safetensors")
+        create_malicious_pickle(tmp_path / "payload.pkl")
+
+        result = scan_model_directory_or_file(str(tmp_path))
+
+        assert not result.success
+        assert determine_exit_code(result) == 1
+        assert any("subdir/weights.safetensors" in issue.message for issue in result.issues)
+
     def test_skip_file_types_enabled(self):
         """Test that non-model files are skipped when skip_file_types=True."""
         # Create various file types
@@ -258,12 +319,19 @@ class TestDirectoryFileFiltering:
     def test_disguised_pickle_with_skipped_extension_is_scanned(self, tmp_path: Path) -> None:
         """Directory scans should not skip payloads whose content is a supported format."""
         disguised_payload = tmp_path / "payload.jpg"
+        notes = tmp_path / "notes.jpg"
+        notes.write_text("ordinary notes")
 
         disguised_payload.write_bytes(pickle.dumps(SystemCommandPayload("echo directory-prefilter-test")))
 
         results = scan_model_directory_or_file(str(tmp_path))
 
         assert results["files_scanned"] == 1
+        assert determine_exit_code(results) == 1
+        assert results.file_metadata[str(notes.resolve())]["analysis"]["status"] == "none"
+        analysis = results.file_metadata[str(disguised_payload.resolve())]["analysis"]
+        assert analysis["scanner"] == "pickle"
+        assert analysis["failed_checks"]
         assert any("payload.jpg" in (issue.location or "") for issue in results.issues)
 
     def test_disguised_oversized_safetensors_with_skipped_extension_fails_closed(

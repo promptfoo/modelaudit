@@ -1527,9 +1527,10 @@ def test_core_routes_benign_renamed_workspace_without_promoting_weak_raw_near_ma
     assert direct.scanner_name == "r_serialized"
     assert not any(issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL} for issue in direct.issues)
     assert detect_file_format_for_skip_filter(str(ambiguous_text)) == "unknown"
-    assert str(ambiguous_text) not in aggregate.file_metadata
     assert detect_file_format_for_skip_filter(str(incomplete_workspace)) == "unknown"
-    assert str(incomplete_workspace) not in aggregate.file_metadata
+    assert [asset.path for asset in aggregate.assets] == [str(benign_workspace.resolve())]
+    for skipped in (ambiguous_text, incomplete_workspace):
+        assert aggregate.file_metadata[str(skipped.resolve())]["analysis"]["status"] == "none"
     assert core.determine_exit_code(aggregate) == 0
 
 
