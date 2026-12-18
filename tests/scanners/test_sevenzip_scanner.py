@@ -394,6 +394,30 @@ class TestSevenZipScanner:
         assert archive_result.metadata.get("analysis_incomplete") is not True
         assert any(check.name == "Nested Critical Finding" for check in archive_result.checks)
 
+    def test_member_checks_supplied_during_issue_iteration(self, tmp_path: Path) -> None:
+        from collections.abc import Iterator
+
+        from modelaudit.scanner_results import Issue
+
+        path = tmp_path / "weights.pkl"
+        path.write_bytes(b"N.")
+        archive = str(tmp_path / "model.7z")
+        child = nested_scan(str(path), {})
+        checks, child.checks = child.checks, []
+
+        class DeferredIssues(list[Issue]):
+            def __iter__(self) -> Iterator[Issue]:
+                yield from super().__iter__()
+                child.checks = checks
+
+        child.issues = DeferredIssues(child.issues)
+        scanner = SevenZipScanner(config={NESTED_SCAN_CALLBACK_CONFIG_KEY: lambda *_: child})
+        result = ScanResult("sevenzip")
+        scanner._scan_extracted_file(str(path), path.name, archive, result, depth=0, budget=_RecursiveScanBudget())
+
+        assert result.checks[0].location == result.issues[0].location == f"{archive}:weights.pkl"
+        assert result.issues[0].details["extracted_from"] == path.name
+
     def test_oversized_entries_are_skipped_before_extraction(
         self,
         scanner: SevenZipScanner,

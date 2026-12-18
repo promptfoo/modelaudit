@@ -16,12 +16,12 @@ from bisect import bisect_left
 from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from itertools import chain
 from pathlib import Path
 from typing import Any, BinaryIO, ClassVar
 from urllib.parse import urlsplit
 
 from ..core_results import mark_operational_scan_error
+from ..scanner_results import iter_checks_then_issues
 from ..scanner_selection import add_scanner_selection_skip_check, policy_from_config
 from ..utils.file.detection import (
     LLAMAFILE_MARKER,
@@ -40,7 +40,7 @@ from .archive_dispatch import (
     _mark_zip_container_dispatched,
     merge_executable_zip_container_findings,
 )
-from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, Check, CheckStatus, Issue, IssueSeverity, ScanResult
+from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, Check, CheckStatus, IssueSeverity, ScanResult
 
 __all__ = ["LLAMAFILE_MARKER", "LLAMAFILE_ROUTE_SCAN_BYTES", "LLAMAFILE_ROUTE_TAIL_SCAN_BYTES", "LlamafileScanner"]
 
@@ -105,7 +105,8 @@ UTF8_SCALAR_BYTES_PATTERN = (
     rb"\xf4[\x80-\x8f][\x80-\xbf]{2})"
 )
 UTF8_RUNTIME_CANDIDATE_RE = re.compile(rb"[ -~\x80-\xff]{8,}")
-UTF8_RUNTIME_TEXT_SUFFIX_RE = re.compile(rb"(?:" + UTF8_SCALAR_BYTES_PATTERN + rb")+$")
+_UTF8_RUNTIME_BYTES = PRINTABLE_BYTES + bytes(range(0x80, 0x100))
+_UTF8_RUN = re.compile(rb"(?:" + UTF8_SCALAR_BYTES_PATTERN + rb")++")
 UTF16LE_PRINTABLE_TEXT_RE = re.compile(rb"(?:[ -~]\x00){8,}")
 UTF16BE_PRINTABLE_TEXT_RE = re.compile(rb"(?:\x00[ -~]){8,}")
 COMMAND_HINTS = (
@@ -2676,30 +2677,17 @@ def _incomplete_utf8_suffix_start(blob: bytes) -> int:
 
 def _utf8_printable_suffix_start(blob: bytes) -> int:
     """Return the start of a trailing printable UTF-8 run, including a partial code point."""
-    partial_start = _incomplete_utf8_suffix_start(blob)
-    complete = blob[:partial_start]
+    end = _incomplete_utf8_suffix_start(blob)
+    complete = blob[:end]
     ascii_start = len(complete.rstrip(PRINTABLE_BYTES))
-    if ascii_start == 0:
-        return 0
-
-    codepoint_end = ascii_start if ascii_start < len(complete) else len(complete)
-    has_valid_utf8_prefix = False
-    if codepoint_end and complete[codepoint_end - 1] >= 0x80:
-        for width in range(2, 5):
-            if codepoint_end < width:
-                continue
-            try:
-                decoded = complete[codepoint_end - width : codepoint_end].decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-            if len(decoded) == 1 and not decoded.isascii():
-                has_valid_utf8_prefix = True
-                break
-    if not has_valid_utf8_prefix:
-        return ascii_start if ascii_start < len(complete) else partial_start
-
-    match = UTF8_RUNTIME_TEXT_SUFFIX_RE.search(complete)
-    return match.start() if match is not None else partial_start
+    if ascii_start and 0x80 <= blob[ascii_start - 1] <= 0xBF:
+        # Only a continuation byte could extend the ASCII tail. Stop at the
+        # last control byte and consider each valid UTF-8 run just once.
+        start = len(complete.rstrip(_UTF8_RUNTIME_BYTES))
+        for match in _UTF8_RUN.finditer(blob, start, ascii_start):
+            if match.end() == ascii_start:
+                return match.start()
+    return ascii_start
 
 
 def _utf16_printable_suffix_start(blob: bytes, *, little_endian: bool) -> int:
@@ -4469,7 +4457,7 @@ class LlamafileScanner(BaseScanner):
     ) -> tuple[IssueSeverity | None, set[tuple[str, str, str, str, str]]]:
         highest = None
         keys = set()
-        for record in chain[Check | Issue](result.checks, result.issues):
+        for record in iter_checks_then_issues(result):
             severity = record.severity
             if severity not in (IssueSeverity.WARNING, IssueSeverity.CRITICAL):
                 continue
@@ -4495,7 +4483,7 @@ class LlamafileScanner(BaseScanner):
 
     def _append_torch7_findings(self, result: ScanResult, embedded: ScanResult, offset: int) -> None:
         embedded_location = f"{self.current_file_path} (llamafile:{offset})"
-        for record in chain[Check | Issue](embedded.checks, embedded.issues):
+        for record in iter_checks_then_issues(embedded):
             record.location = embedded_location
             record.details = {
                 **record.details,

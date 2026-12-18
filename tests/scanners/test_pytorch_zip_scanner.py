@@ -11511,6 +11511,24 @@ def test_pytorch_zip_oversized_symlink_target_is_critical(tmp_path: Path) -> Non
     assert "pytorch_zip_symlink_target_read_incomplete" not in result.metadata.get("scan_outcome_reasons", [])
 
 
+@pytest.mark.parametrize("dangerous", [False, True])
+def test_invalid_symlink_target_does_not_hide_pickle_content(tmp_path: Path, dangerous: bool) -> None:
+    path = tmp_path / "model.pt"
+    payload = _malicious_proto0_system_payload() if dangerous else b"N."
+    _write_pytorch_zip_with_symlink(path, "extra.pkl", payload + b"\x00")
+
+    result = PyTorchZipScanner().scan(str(path))
+
+    assert any(check.rule_code == "S406" and check.details.get("target_class") == "invalid" for check in result.checks)
+    assert "extra.pkl" in result.metadata["pickle_files"]
+    assert (
+        any(
+            issue.rule_code == "S201" and issue.details.get("pickle_filename") == "extra.pkl" for issue in result.issues
+        )
+        is dangerous
+    )
+
+
 def test_pytorch_zip_symlink_metadata_does_not_skip_pickle_analysis(tmp_path: Path) -> None:
     zip_path = tmp_path / "symlink-marked-data-pickle.pt"
     with zipfile.ZipFile(zip_path, "w") as zip_file:
@@ -14869,7 +14887,9 @@ def test_pytorch_zip_literal_work_budget_empty_pop_keeps_candidate_progression(
         sample_is_prefix: bool = False,
         work_budget_remaining: list[int] | None = None,
         known_size: int | None = None,
+        decoded: bool = False,
     ) -> bool:
+        assert not decoded
         starts.append(search_start)
         return original(
             value,
@@ -17559,15 +17579,15 @@ def test_pytorch_zip_inst_name_validation_preserves_beyond_window_accounting(
         assert slots[-1] == (0, 0, False)
 
 
+_decoded_fallback = partial(
+    PyTorchZipScanner._raw_nested_security_pickle_candidate_budget_exhausted_needs_scan, decoded=True
+)
+
+
 def test_pytorch_zip_inst_name_validation_preserves_stripped_late_invalid_control() -> None:
     value = b"!" * 128 + b" \x00\t" * 40 + b"i" + b"a" * 65_500 + b"\xff\nname\n"
     remaining = [65_536]
-    assert (
-        PyTorchZipScanner._encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan(
-            value, search_start=128, work_budget_remaining=remaining
-        )
-        is False
-    )
+    assert _decoded_fallback(value, search_start=128, work_budget_remaining=remaining) is False
     assert remaining[0] >= 0
 
 
@@ -18445,12 +18465,12 @@ def test_pytorch_zip_native9_global_name_work_is_bounded(
                 )
     else:
         remaining = [65536]
-        inspect = {
+        probes: dict[str, Callable[..., bool]] = {
             "raw": PyTorchZipScanner._raw_nested_security_pickle_candidate_budget_exhausted_needs_scan,
-            "encoded": PyTorchZipScanner._encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan,
+            "encoded": _decoded_fallback,
             "later": PyTorchZipScanner._raw_nested_security_pickle_candidate_has_later_structural_signal,
-        }[route]
-        assert inspect(value, work_budget_remaining=remaining) is False
+        }
+        assert probes[route](value, work_budget_remaining=remaining) is False
         assert remaining[0] >= 0
     assert 0 < decoded_bytes <= factor * len(value) + 65536
 
@@ -19890,11 +19910,7 @@ def test_pytorch_zip_complete_binary_nested_encoding_reserves_shared_inspection(
     monkeypatch.setattr(
         PyTorchZipScanner, "_complete_trivial_literal_pickle_has_nested_security_pickle", staticmethod(recorded)
     )
-    scan = (
-        PyTorchZipScanner._literal_value_has_raw_nested_security_pickle
-        if route == "raw"
-        else PyTorchZipScanner._encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan
-    )
+    scan = PyTorchZipScanner._literal_value_has_raw_nested_security_pickle if route == "raw" else _decoded_fallback
     assert (
         scan(value, sample_is_prefix=sample_is_prefix, nested_literal_depth=2, work_budget_remaining=remaining) is False
     )
@@ -19920,11 +19936,7 @@ def test_pytorch_zip_complete_binary_nested_encoding_refusal_stays_sticky(
     monkeypatch.setattr(
         PyTorchZipScanner, "_complete_trivial_literal_pickle_has_nested_security_pickle", staticmethod(unexpected)
     )
-    scan = (
-        PyTorchZipScanner._literal_value_has_raw_nested_security_pickle
-        if route == "raw"
-        else PyTorchZipScanner._encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan
-    )
+    scan = PyTorchZipScanner._literal_value_has_raw_nested_security_pickle if route == "raw" else _decoded_fallback
     assert scan(value, sample_is_prefix=False, work_budget_remaining=remaining) is True
     assert remaining == [-1]
     assert scan(b"", sample_is_prefix=False, work_budget_remaining=remaining) is True
@@ -19945,11 +19957,7 @@ def test_pytorch_zip_complete_binary_nested_encoding_keeps_direct_evidence_first
     monkeypatch.setattr(
         PyTorchZipScanner, "_complete_trivial_literal_pickle_has_nested_security_pickle", staticmethod(unexpected)
     )
-    scan = (
-        PyTorchZipScanner._literal_value_has_raw_nested_security_pickle
-        if route == "raw"
-        else PyTorchZipScanner._encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan
-    )
+    scan = PyTorchZipScanner._literal_value_has_raw_nested_security_pickle if route == "raw" else _decoded_fallback
     assert scan(b"\x80\x04ca\nbb\n.", sample_is_prefix=True, work_budget_remaining=remaining) is True
     assert remaining == [0]
 
@@ -19957,11 +19965,7 @@ def test_pytorch_zip_complete_binary_nested_encoding_keeps_direct_evidence_first
 @pytest.mark.parametrize("route", ["raw", "fallback"])
 def test_pytorch_zip_complete_binary_nested_encoding_preserves_depth_limit(route: str) -> None:
     remaining = [pytorch_zip_scanner_module._PICKLE_DISCOVERY_LONG_PROBE_BYTES]
-    scan = (
-        PyTorchZipScanner._literal_value_has_raw_nested_security_pickle
-        if route == "raw"
-        else PyTorchZipScanner._encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan
-    )
+    scan = PyTorchZipScanner._literal_value_has_raw_nested_security_pickle if route == "raw" else _decoded_fallback
     assert (
         scan(
             b"\x80\x04N.",
@@ -19982,11 +19986,7 @@ def test_pytorch_zip_complete_binary_nested_encoding_keeps_later_independent_str
     token = base64.b64encode(b"ca\nbb\n." if security_signal else b"N.")
     value = b"\x80\x04N." + b"\x80\x04C" + bytes([len(token)]) + token + b"."
     remaining = [pytorch_zip_scanner_module._PICKLE_DISCOVERY_LONG_PROBE_BYTES]
-    scan = (
-        PyTorchZipScanner._literal_value_has_raw_nested_security_pickle
-        if route == "raw"
-        else PyTorchZipScanner._encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan
-    )
+    scan = PyTorchZipScanner._literal_value_has_raw_nested_security_pickle if route == "raw" else _decoded_fallback
     assert scan(value, sample_is_prefix=False, work_budget_remaining=remaining) is security_signal
     assert remaining[0] >= 0
 
@@ -19996,11 +19996,7 @@ def test_pytorch_zip_complete_binary_nested_encoding_respects_candidate_origin(r
     token = base64.b64encode(b"ca\nbb\n.")
     value = b"\x80\x04C" + bytes([len(token)]) + token + b"."
     remaining = [pytorch_zip_scanner_module._PICKLE_DISCOVERY_LONG_PROBE_BYTES]
-    scan = (
-        PyTorchZipScanner._literal_value_has_raw_nested_security_pickle
-        if route == "raw"
-        else PyTorchZipScanner._encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan
-    )
+    scan = PyTorchZipScanner._literal_value_has_raw_nested_security_pickle if route == "raw" else _decoded_fallback
     assert scan(value, search_end=0, sample_is_prefix=False, work_budget_remaining=remaining) is False
     assert remaining == [pytorch_zip_scanner_module._PICKLE_DISCOVERY_LONG_PROBE_BYTES]
 
@@ -20011,7 +20007,7 @@ def test_pytorch_zip_complete_binary_nested_encoding_shares_raw_and_fallback_all
     remaining = [pytorch_zip_scanner_module._PICKLE_DISCOVERY_LONG_PROBE_BYTES]
     routes = (
         PyTorchZipScanner._literal_value_has_raw_nested_security_pickle,
-        PyTorchZipScanner._encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan,
+        _decoded_fallback,
     )
     for index in range(remaining[0] // size):
         assert routes[index % len(routes)](value, sample_is_prefix=False, work_budget_remaining=remaining) is False

@@ -4,6 +4,7 @@ import hashlib
 import io
 import struct
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, TypedDict
 from unittest.mock import patch
@@ -1863,6 +1864,29 @@ def test_llamafile_preserves_printable_magic_only_torch7_payload_with_late_lua_s
     )
 
 
+def test_llamafile_keeps_torch7_issues_finalized_by_check_iteration(tmp_path: Path) -> None:
+    binary = tmp_path / "provider.llamafile"
+    payload = b"T7\x00\x00GGUFserialized bytes\ncmd = os.execute('id')\n"
+    binary.write_bytes(_build_llamafile_blob(embedded_payload=payload))
+    embedded = ScanResult("torch7")
+    embedded.add_issue("critical payload", IssueSeverity.CRITICAL, rule_code="S201")
+    issues, embedded.issues = embedded.issues, []
+
+    class DeferredChecks(list[Check]):
+        def __iter__(self) -> Iterator[Check]:
+            yield from super().__iter__()
+            embedded.issues = issues
+
+    embedded.checks = DeferredChecks()
+    with patch("modelaudit.scanners.torch7_scanner.Torch7Scanner.scan", return_value=embedded):
+        result = LlamafileScanner().scan(str(binary))
+
+    offset = binary.read_bytes().index(payload)
+    assert any(
+        issue.rule_code == "S201" and issue.location == f"{binary} (llamafile:{offset})" for issue in result.issues
+    )
+
+
 def test_llamafile_detects_torch7_header_cut_by_embedded_gguf_marker(tmp_path: Path) -> None:
     binary = tmp_path / "torch7-header-with-embedded-gguf-marker.llamafile"
     torch7_payload = b"T7\x00\x00GGUFserialized bytes\ncmd = os.execute('id')\n"
@@ -2204,6 +2228,15 @@ def test_llamafile_python_ast_byte_columns_are_normalized() -> None:
 
     assert command is True
     assert network is True
+
+
+@pytest.mark.parametrize("split", range(1, 5))
+def test_llamafile_utf8_carry_starts_after_interrupted_run(split: int) -> None:
+    prefix = b"X" * 256 + b"\x00"
+    tail = b"data " + "Ω".encode() + b" or " + "🌐".encode()[:split]
+    assert llamafile_scanner_module._utf8_printable_suffix_start(prefix + tail) == len(prefix)
+    invalid = prefix + b"\x80"
+    assert llamafile_scanner_module._utf8_printable_suffix_start(invalid + b"carry") == len(invalid)
 
 
 def test_llamafile_streams_utf8_python_execution_across_chunk_boundary(

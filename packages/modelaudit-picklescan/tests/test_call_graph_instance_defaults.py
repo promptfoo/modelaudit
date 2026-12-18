@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import pickle
 import py_compile
 import shlex
@@ -123,6 +124,25 @@ def _assert_pickle_payload_executes_in_subprocess(
 
     assert marker.exists(), f"pickle payload did not execute: {stderr.strip()}"
     assert marker.read_text() == marker_content
+
+
+def test_constructor_aliases_respect_argument_alignment_and_class_boundaries() -> None:
+    body = ast.parse(
+        "import os\n"
+        "class Sink: pass\n"
+        "class C:\n"
+        "    def __init__(self, required, call=os.system, /, *, another, store=Sink.write, save=pkg.mod.Sink2.write):\n"
+        "        self.z = self.a = call\n"
+        "        self.required = required\n"
+        "        self.local = store\n"
+        "        self.external: object = save\n"
+    ).body
+    scope = call_graph._ClassScope.from_module("pkg.mod", tuple(body), False)
+    assert list(call_graph._collect_class_instance_default_aliases(scope, {"pkg.mod.Sink", "pkg.mod.C"}).items()) == [
+        ("C.a", "os.system"),
+        ("C.z", "os.system"),
+        ("C.external", "pkg.mod.Sink2.write"),
+    ]
 
 
 @pytest.mark.skipif(find_spec("botocore") is None, reason="botocore is unavailable")

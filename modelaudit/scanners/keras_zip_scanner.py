@@ -11,7 +11,6 @@ from collections import deque
 from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass
-from itertools import chain
 from pathlib import Path
 from typing import Any, ClassVar, TypeVar, cast
 
@@ -26,6 +25,7 @@ from ..config.explanations import (
     get_cve_2026_1669_explanation,
     get_pattern_explanation,
 )
+from ..scanner_results import iter_checks_then_issues
 from ..utils.file.detection import _normalize_archive_member_name, _read_zip_member_bounded, _read_zip_member_prefix
 from ..utils.file.hdf5 import (
     HDF5_SIGNATURE_SCAN_MAX_BYTES,
@@ -2696,8 +2696,7 @@ class KerasZipScanner(BaseKerasScanner):
             weights_entry,
             max_chars=KerasZipScanner.MAX_ARCHIVE_MEMBER_TEXT_CHARS,
         )
-        findings: Iterator[Check | Issue] = chain(prefix_result.checks, prefix_result.issues)
-        for finding in findings:
+        for finding in iter_checks_then_issues(prefix_result):
             finding.details.setdefault("zip_entry", display_weights_entry)
             finding.details["embedded_weights_hdf5_userblock"] = True
             if hdf5_signature_offset is None:

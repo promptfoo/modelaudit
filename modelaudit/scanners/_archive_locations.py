@@ -30,9 +30,9 @@ def rewrite_extracted_member_location(
     extracted_path: str,
     archive_location: str,
     *,
-    preserve_non_delimited_suffix: bool,
+    preserve_non_delimited_suffix: bool = True,
 ) -> str:
-    """Replace a temporary extraction path with the originating archive member location."""
+    """Replace a temporary path, retaining suffixes unless the scanner requires a colon."""
     if not location:
         return archive_location
 
@@ -67,12 +67,3 @@ def rewrite_nested_member(
         )
         child = finding.details.get(entry_key)
         finding.details[entry_key] = f"{member_name}:{child}" if isinstance(child, str) and child else member_name
-
-
-def rewrite_locations_with_suffixes(result: ScanResult, extracted_path: str, member_location: str) -> None:
-    """OCI layers and 7-Zip preserve all location suffixes from the nested scan."""
-    findings: Iterator[Issue | Check] = chain(result.issues, result.checks)
-    for finding in findings:
-        finding.location = rewrite_extracted_member_location(
-            finding.location, extracted_path, member_location, preserve_non_delimited_suffix=True
-        )

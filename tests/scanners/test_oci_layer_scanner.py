@@ -188,6 +188,30 @@ class TestOciLayerScanner:
         critical_issues = [i for i in result.issues if i.severity == IssueSeverity.CRITICAL]
         assert any("image.manifest:layer.tar.gz:malicious.pkl" in (issue.location or "") for issue in critical_issues)
 
+    def test_checks_can_supply_a_deferred_member_issue(self, tmp_path: Path) -> None:
+        from collections.abc import Iterator
+
+        from modelaudit.scanner_results import Check, Issue
+
+        manifest = tmp_path / "image.manifest"
+        manifest.write_text(json.dumps({"layers": ["layer.tar.gz"]}))
+        with tarfile.open(tmp_path / "layer.tar.gz", "w:gz") as tar:
+            add_tar_bytes(tar, "data.pkl", b"N.")
+        child = ScanResult("pickle")
+        issue = Issue(message="Dangerous call", severity=IssueSeverity.CRITICAL, rule_code="S201")
+
+        class Checks(list[Check]):
+            def __iter__(self) -> Iterator[Check]:
+                yield from super().__iter__()
+                child.issues = [issue]
+
+        child.checks = Checks()
+        with patch("modelaudit.core.scan_file", return_value=child):
+            result = OciLayerScanner().scan(str(manifest))
+        assert issue in result.issues
+        assert issue.location == f"{manifest}:layer.tar.gz:data.pkl"
+        assert issue.details["layer"] == "layer.tar.gz"
+
     def test_scan_yaml_manifest(self, tmp_path):
         """Test scanning a YAML manifest file."""
         import importlib.util

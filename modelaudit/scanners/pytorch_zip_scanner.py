@@ -1274,7 +1274,7 @@ class PyTorchZipScanner(BaseScanner):
         safe_entries: list[zipfile.ZipInfo] = []
         seen_entries: dict[str, zipfile.ZipInfo] = {}
         path_traversal_found = False
-        symlink_issues_found = False
+        symlink_seen = False
         compression_issues_found = False
         duplicate_entry_collisions_found = False
         temp_base = os.path.join(tempfile.gettempdir(), "extract")
@@ -1390,59 +1390,26 @@ class PyTorchZipScanner(BaseScanner):
                 path_traversal_found = True
                 continue
 
-            # Check for symlinks (ZIP slip variant attack)
-            is_symlink = _is_zip_symlink(info)
-            if is_symlink:
-                scan_symlink_content = True
+            if _is_zip_symlink(info):
+                symlink_seen = True
+                target_complete = False
+                target_class = "invalid"
+                rule_code: str | None = "S406"
+                sizes: dict[str, int] = {}
                 if info.file_size > self.MAX_SYMLINK_TARGET_BYTES:
-                    result.add_check(
-                        name="Symlink Safety Validation",
-                        passed=False,
-                        message=f"Symlink {name} has an invalid target that exceeds the maximum length",
-                        severity=IssueSeverity.CRITICAL,
-                        rule_code="S406",
-                        location=f"{path}:{name}",
-                        details={
-                            "entry": name,
-                            "target": "<oversized>",
-                            "target_class": "invalid",
-                            "target_size": info.file_size,
-                            "max_target_size": self.MAX_SYMLINK_TARGET_BYTES,
-                        },
-                    )
-                    scan_symlink_content = False
+                    safe_target = "<oversized>"
+                    message = f"Symlink {name} has an invalid target that exceeds the maximum length"
+                    sizes = {"target_size": info.file_size, "max_target_size": self.MAX_SYMLINK_TARGET_BYTES}
                 elif info.compress_size > self.MAX_SYMLINK_TARGET_COMPRESSED_BYTES:
-                    result.add_check(
-                        name="Symlink Safety Validation",
-                        passed=False,
-                        message=f"Symlink {name} has an invalid target with excessive compressed input",
-                        severity=IssueSeverity.CRITICAL,
-                        rule_code="S406",
-                        location=f"{path}:{name}",
-                        details={
-                            "entry": name,
-                            "target": "<compressed-input-too-large>",
-                            "target_class": "invalid",
-                            "compressed_size": info.compress_size,
-                            "max_compressed_size": self.MAX_SYMLINK_TARGET_COMPRESSED_BYTES,
-                        },
-                    )
-                    scan_symlink_content = False
+                    safe_target = "<compressed-input-too-large>"
+                    message = f"Symlink {name} has an invalid target with excessive compressed input"
+                    sizes = {
+                        "compressed_size": info.compress_size,
+                        "max_compressed_size": self.MAX_SYMLINK_TARGET_COMPRESSED_BYTES,
+                    }
                 elif not self._zip_payload_bounds_match(zip_file, info):
-                    result.add_check(
-                        name="Symlink Safety Validation",
-                        passed=False,
-                        message=f"Symlink {name} has inconsistent ZIP payload bounds",
-                        severity=IssueSeverity.CRITICAL,
-                        rule_code="S406",
-                        location=f"{path}:{name}",
-                        details={
-                            "entry": name,
-                            "target": "<inconsistent-zip-metadata>",
-                            "target_class": "invalid",
-                        },
-                    )
-                    scan_symlink_content = False
+                    safe_target = "<inconsistent-zip-metadata>"
+                    message = f"Symlink {name} has inconsistent ZIP payload bounds"
                 else:
                     try:
                         target, target_complete = self._read_symlink_target(zip_file, info, result)
@@ -1465,82 +1432,50 @@ class PyTorchZipScanner(BaseScanner):
                                 "scan_outcome_reason": reason,
                             },
                         )
-                        scan_symlink_content = False
-                    else:
-                        safe_target = redact_evidence_string(target, max_chars=1024)
-                        if not target_complete:
-                            result.add_check(
-                                name="Symlink Safety Validation",
-                                passed=False,
-                                message=f"Symlink {name} has an invalid target that exceeds the maximum length",
-                                severity=IssueSeverity.CRITICAL,
-                                rule_code="S406",
-                                location=f"{path}:{name}",
-                                details={"entry": name, "target": safe_target, "target_class": "invalid"},
-                            )
-                            scan_symlink_content = False
-                        elif not target or "\x00" in target:
-                            invalid_reason = "empty" if not target else "contains a NUL byte"
-                            result.add_check(
-                                name="Symlink Safety Validation",
-                                passed=False,
-                                message=f"Symlink {name} has an invalid target that {invalid_reason}",
-                                severity=IssueSeverity.CRITICAL,
-                                rule_code="S406",
-                                location=f"{path}:{name}",
-                                details={"entry": name, "target": safe_target, "target_class": "invalid"},
-                            )
-                        elif _targets_windows_reserved_device(target):
-                            result.add_check(
-                                name="Symlink Safety Validation",
-                                passed=False,
-                                message=f"Symlink {name} targets a reserved Windows device name",
-                                severity=IssueSeverity.CRITICAL,
-                                rule_code="S406",
-                                location=f"{path}:{name}",
-                                details={"entry": name, "target": safe_target, "target_class": "invalid"},
-                            )
-                        else:
-                            _target_resolved, target_safe = self._resolve_symlink_target(
-                                target,
-                                resolved_name=resolved_name,
-                                extraction_root=temp_base,
-                            )
-                            normalized_absolute_target = posixpath.normpath(target.replace("\\", "/"))
-                            targets_critical_system_path = is_absolute_archive_path(target) and is_critical_system_path(
-                                normalized_absolute_target,
-                                CRITICAL_SYSTEM_PATHS,
-                            )
-                            if not target_safe:
-                                if targets_critical_system_path:
-                                    message = f"Symlink {name} points to critical system path: {safe_target}"
-                                    target_class = "critical_system_path"
-                                    rule_code = "S408"
-                                else:
-                                    message = f"Symlink {name} resolves outside extraction directory"
-                                    target_class = "external"
-                                    rule_code = "S406"
-                                result.add_check(
-                                    name="Symlink Safety Validation",
-                                    passed=False,
-                                    message=message,
-                                    severity=IssueSeverity.CRITICAL,
-                                    rule_code=rule_code,
-                                    location=f"{path}:{name}",
-                                    details={"entry": name, "target": safe_target, "target_class": target_class},
-                                )
-                            else:
-                                result.add_check(
-                                    name="Symlink Safety Validation",
-                                    passed=True,
-                                    message=f"Symlink {name} is safe",
-                                    location=f"{path}:{name}",
-                                    rule_code=None,
-                                    details={"entry": name, "target": safe_target, "target_class": "safe"},
-                                )
+                        continue
 
-                symlink_issues_found = True
-                if not scan_symlink_content:
+                    safe_target = redact_evidence_string(target, max_chars=1024)
+                    target_complete = bool(target_complete)
+                    if not target_complete:
+                        message = f"Symlink {name} has an invalid target that exceeds the maximum length"
+                    elif not target or "\x00" in target:
+                        invalid_reason = "empty" if not target else "contains a NUL byte"
+                        message = f"Symlink {name} has an invalid target that {invalid_reason}"
+                    elif _targets_windows_reserved_device(target):
+                        message = f"Symlink {name} targets a reserved Windows device name"
+                    else:
+                        _, target_safe = self._resolve_symlink_target(
+                            target,
+                            resolved_name=resolved_name,
+                            extraction_root=temp_base,
+                        )
+                        normalized_absolute_target = posixpath.normpath(target.replace("\\", "/"))
+                        targets_critical_system_path = is_absolute_archive_path(target) and is_critical_system_path(
+                            normalized_absolute_target, CRITICAL_SYSTEM_PATHS
+                        )
+                        if target_safe:
+                            message = f"Symlink {name} is safe"
+                            target_class = "safe"
+                            rule_code = None
+                        elif targets_critical_system_path:
+                            message = f"Symlink {name} points to critical system path: {safe_target}"
+                            target_class = "critical_system_path"
+                            rule_code = "S408"
+                        else:
+                            message = f"Symlink {name} resolves outside extraction directory"
+                            target_class = "external"
+
+                result.add_check(
+                    name="Symlink Safety Validation",
+                    passed=rule_code is None,
+                    message=message,
+                    severity=None if rule_code is None else IssueSeverity.CRITICAL,
+                    rule_code=rule_code,
+                    location=f"{path}:{name}",
+                    details={"entry": name, "target": safe_target, "target_class": target_class, **sizes},
+                )
+                # A readable link may itself carry a pickle, even when its target is unsafe.
+                if not target_complete:
                     continue
 
             # Skip directories for content checks
@@ -1594,7 +1529,7 @@ class PyTorchZipScanner(BaseScanner):
                 details=dict(entry_summary_details),
             )
 
-        if not symlink_issues_found and archive_entries:
+        if not symlink_seen and archive_entries:
             result.add_check(
                 name="Symlink Safety Validation",
                 passed=True,
@@ -3443,20 +3378,12 @@ class PyTorchZipScanner(BaseScanner):
                 continue
             candidate_count += 1
             if candidate_count > _MAX_RAW_NESTED_PICKLE_CANDIDATES:
-                if origin == "decoded":
-                    return PyTorchZipScanner._encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan(
-                        value,
-                        search_start=offset,
-                        search_end=candidate_search_end,
-                        nested_literal_depth=nested_literal_depth,
-                        work_budget_remaining=work_budget_remaining,
-                        sample_is_prefix=sample_is_prefix,
-                    )
                 return PyTorchZipScanner._raw_nested_security_pickle_candidate_budget_exhausted_needs_scan(
                     value,
                     search_start=offset,
                     search_end=None if trailing else candidate_search_end,
-                    known_size=known_size,
+                    known_size=None if origin == "decoded" else known_size,
+                    decoded=origin == "decoded",
                     nested_literal_depth=nested_literal_depth,
                     work_budget_remaining=work_budget_remaining,
                     sample_is_prefix=sample_is_prefix,
@@ -3589,63 +3516,132 @@ class PyTorchZipScanner(BaseScanner):
         sample_is_prefix: bool = False,
         work_budget_remaining: list[int] | None = None,
         known_size: int | None = None,
+        decoded: bool = False,
     ) -> bool:
         if work_budget_remaining is None:
             work_budget_remaining = [_PICKLE_DISCOVERY_LONG_PROBE_BYTES]
         if work_budget_remaining[0] < 0:
             return True
-        cross_boundary_security_found = [False]
-        initial_span = (
-            PyTorchZipScanner._raw_nested_enclosing_pickle_literal_span(
+        if decoded:
+            # Decoded candidates have no outer literal to mask. A recognized
+            # binary pickle settles this probe even when it has no findings.
+            recursive_literal_scanned_until_ref = None
+            original_suffix = None
+            suffix = value[search_start:]
+            if PyTorchZipScanner._raw_nested_security_pickle_text_marker_seen(suffix):
+                return True
+            suffix = suffix.lstrip(b" \t\r\n\x00")
+            suffix_start = len(value) - len(suffix)
+            if search_end is not None and suffix_start >= search_end:
+                return False
+            if (
+                suffix
+                and suffix[0] in (_RAW_NESTED_STRUCTURAL_STRING_START_BYTES + _BINARY_EXTENSION_SECURITY_OPCODE_BYTES)
+                and not PyTorchZipScanner._consume_raw_nested_pickle_work_budget(
+                    work_budget_remaining, min(len(suffix), _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES)
+                )
+            ):
+                return True
+            candidate = suffix[:_MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
+            candidate_is_prefix = len(suffix) > len(candidate) or sample_is_prefix
+            if not candidate:
+                return False
+            marker = candidate[0]
+            if marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES:
+                return True
+            if marker == 0x80 and PyTorchZipScanner._looks_like_binary_pickle_prefix(
+                candidate,
+                sample_is_prefix=candidate_is_prefix,
+            ):
+                if PyTorchZipScanner._has_security_relevant_pickle_opcode(candidate):
+                    return True
+                if not PyTorchZipScanner._consume_raw_nested_pickle_work_budget(work_budget_remaining, len(candidate)):
+                    return True
+                if candidate_is_prefix and not PyTorchZipScanner._has_complete_pickle_stream_without_frame_stop_overrun(
+                    candidate
+                ):
+                    return True
+                return PyTorchZipScanner._complete_trivial_literal_pickle_has_nested_security_pickle(
+                    candidate,
+                    nested_literal_depth=nested_literal_depth + 1,
+                    work_budget_remaining=work_budget_remaining,
+                )
+            if (
+                marker in _RAW_NESTED_STRUCTURAL_STRING_START_BYTES
+                and PyTorchZipScanner._raw_nested_binary_candidate_should_scan(
+                    candidate,
+                    candidate_is_prefix=candidate_is_prefix,
+                    nested_literal_depth=nested_literal_depth + 1,
+                    work_budget_remaining=work_budget_remaining,
+                )
+            ):
+                return True
+            if (
+                marker in PROTO0_1_START_BYTES
+                and PyTorchZipScanner._has_security_relevant_pickle_opcode(candidate)
+                and (
+                    PyTorchZipScanner._has_complete_pickle_stream_without_frame_stop_overrun(candidate)
+                    or _looks_like_proto0_or_1_pickle(candidate, sample_is_prefix=candidate_is_prefix)
+                )
+            ):
+                return True
+        else:
+            cross_boundary_security_found = [False]
+            initial_span = (
+                PyTorchZipScanner._raw_nested_enclosing_pickle_literal_span(
+                    value,
+                    search_start,
+                    work_budget_remaining=work_budget_remaining,
+                    sample_is_prefix=sample_is_prefix,
+                    cross_boundary_security_found=cross_boundary_security_found,
+                )
+                if search_start > 0
+                else None
+            )
+            window_start_spans = {search_start: initial_span}
+            recursive_literal_scanned_until_ref = [search_start]
+            if (
+                work_budget_remaining[0] < 0
+                or cross_boundary_security_found[0]
+                or PyTorchZipScanner._raw_nested_window_has_literal_security_stream(
+                    value,
+                    search_start,
+                    min(len(value), search_start + _PICKLE_DISCOVERY_LONG_PROBE_BYTES),
+                    window_start_spans=window_start_spans,
+                    recursive_literal_scanned_until_ref=recursive_literal_scanned_until_ref,
+                    nested_literal_depth=nested_literal_depth,
+                    search_end=search_end,
+                    work_budget_remaining=work_budget_remaining,
+                    sample_is_prefix=sample_is_prefix,
+                    known_size=known_size,
+                )
+            ):
+                return True
+            suffix = PyTorchZipScanner._raw_nested_window_with_literal_payloads_masked(
                 value,
                 search_start,
+                len(value),
+                inert_only=True,
+                window_start_spans=window_start_spans,
                 work_budget_remaining=work_budget_remaining,
                 sample_is_prefix=sample_is_prefix,
                 cross_boundary_security_found=cross_boundary_security_found,
             )
-            if search_start > 0
-            else None
-        )
-        window_start_spans = {search_start: initial_span}
-        recursive_literal_scanned_until_ref = [search_start]
-        if (
-            work_budget_remaining[0] < 0
-            or cross_boundary_security_found[0]
-            or PyTorchZipScanner._raw_nested_window_has_literal_security_stream(
-                value,
-                search_start,
-                min(len(value), search_start + _PICKLE_DISCOVERY_LONG_PROBE_BYTES),
-                window_start_spans=window_start_spans,
-                recursive_literal_scanned_until_ref=recursive_literal_scanned_until_ref,
-                nested_literal_depth=nested_literal_depth,
-                search_end=search_end,
+            if work_budget_remaining[0] < 0 or cross_boundary_security_found[0]:
+                return True
+            if PyTorchZipScanner._raw_nested_security_pickle_text_marker_seen(suffix):
+                return True
+            suffix_start = search_start
+            original_suffix = value[search_start:]
+            if PyTorchZipScanner._budget_exhausted_suffix_is_only_incomplete_extension_after_text_noise(
+                suffix,
+                original_value=original_suffix,
                 work_budget_remaining=work_budget_remaining,
-                sample_is_prefix=sample_is_prefix,
-                known_size=known_size,
-            )
-        ):
-            return True
-        suffix = PyTorchZipScanner._raw_nested_window_with_literal_payloads_masked(
-            value,
-            search_start,
-            len(value),
-            inert_only=True,
-            window_start_spans=window_start_spans,
-            work_budget_remaining=work_budget_remaining,
-            sample_is_prefix=sample_is_prefix,
-            cross_boundary_security_found=cross_boundary_security_found,
-        )
-        if work_budget_remaining[0] < 0 or cross_boundary_security_found[0]:
-            return True
-        if PyTorchZipScanner._raw_nested_security_pickle_text_marker_seen(suffix):
-            return True
-        original_suffix = value[search_start:]
-        if PyTorchZipScanner._budget_exhausted_suffix_is_only_incomplete_extension_after_text_noise(
-            suffix,
-            original_value=original_suffix,
-            work_budget_remaining=work_budget_remaining,
-        ):
-            return False
+            ):
+                return False
+
+        # Reconstruct memo context at the original boundary, even when
+        # the decoded suffix skipped whitespace before its first opcode.
         parse_budget_remaining = [_MAX_RAW_NESTED_PICKLE_CANDIDATES]
         inst_name_validation: _InstNameValidation = (value, {})
         return (
@@ -3665,13 +3661,13 @@ class PyTorchZipScanner(BaseScanner):
                 suffix,
                 parse_budget_remaining=parse_budget_remaining,
                 nested_literal_depth=nested_literal_depth,
-                search_end=None if search_end is None else search_end - search_start,
+                search_end=None if search_end is None else search_end - suffix_start,
                 original_value=original_suffix,
                 work_budget_remaining=work_budget_remaining,
                 sample_is_prefix=sample_is_prefix,
                 inst_name_validation=inst_name_validation,
-                inst_name_offset=search_start,
-                known_size=None if known_size is None else known_size - search_start,
+                inst_name_offset=suffix_start,
+                known_size=None if known_size is None else known_size - suffix_start,
             )
             or PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(
                 value,
@@ -4264,127 +4260,6 @@ class PyTorchZipScanner(BaseScanner):
         return len(candidate) < 1 + operand_len
 
     @staticmethod
-    def _encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan(
-        value: bytes,
-        *,
-        search_start: int = 0,
-        search_end: int | None = None,
-        nested_literal_depth: int = 0,
-        sample_is_prefix: bool = False,
-        work_budget_remaining: list[int] | None = None,
-    ) -> bool:
-        if work_budget_remaining is None:
-            work_budget_remaining = [_PICKLE_DISCOVERY_LONG_PROBE_BYTES]
-        if work_budget_remaining[0] < 0:
-            return True
-        suffix = value[search_start:]
-        if PyTorchZipScanner._raw_nested_security_pickle_text_marker_seen(suffix):
-            return True
-        stripped_suffix = suffix.lstrip(b" \t\r\n\x00")
-        if search_end is not None and len(value) - len(stripped_suffix) >= search_end:
-            return False
-        if (
-            stripped_suffix
-            and stripped_suffix[0]
-            in (_RAW_NESTED_STRUCTURAL_STRING_START_BYTES + _BINARY_EXTENSION_SECURITY_OPCODE_BYTES)
-            and not PyTorchZipScanner._consume_raw_nested_pickle_work_budget(
-                work_budget_remaining, min(len(stripped_suffix) - (0), _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES)
-            )
-        ):
-            return True
-        candidate = stripped_suffix[:_MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
-        candidate_is_prefix = len(stripped_suffix) > len(candidate) or sample_is_prefix
-        if not candidate:
-            return False
-        marker = candidate[0]
-        if marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES:
-            return True
-        if marker == 0x80 and PyTorchZipScanner._looks_like_binary_pickle_prefix(
-            candidate,
-            sample_is_prefix=candidate_is_prefix,
-        ):
-            if PyTorchZipScanner._has_security_relevant_pickle_opcode(candidate) or (
-                candidate_is_prefix
-                and (
-                    not PyTorchZipScanner._consume_raw_nested_pickle_work_budget(work_budget_remaining, len(candidate))
-                    or not PyTorchZipScanner._has_complete_pickle_stream_without_frame_stop_overrun(candidate)
-                )
-            ):
-                return True
-            if not candidate_is_prefix and not PyTorchZipScanner._consume_raw_nested_pickle_work_budget(
-                work_budget_remaining, len(candidate)
-            ):
-                return True
-            return PyTorchZipScanner._complete_trivial_literal_pickle_has_nested_security_pickle(
-                candidate,
-                nested_literal_depth=nested_literal_depth + 1,
-                work_budget_remaining=work_budget_remaining,
-            )
-        if (
-            marker in _RAW_NESTED_STRUCTURAL_STRING_START_BYTES
-            and PyTorchZipScanner._raw_nested_binary_candidate_should_scan(
-                candidate,
-                candidate_is_prefix=candidate_is_prefix,
-                nested_literal_depth=nested_literal_depth + 1,
-                work_budget_remaining=work_budget_remaining,
-            )
-        ):
-            return True
-        has_candidate_signal = (
-            marker in PROTO0_1_START_BYTES
-            and PyTorchZipScanner._has_security_relevant_pickle_opcode(candidate)
-            and (
-                PyTorchZipScanner._has_complete_pickle_stream_without_frame_stop_overrun(candidate)
-                or _looks_like_proto0_or_1_pickle(candidate, sample_is_prefix=candidate_is_prefix)
-            )
-        )
-        if has_candidate_signal:
-            return True
-        parse_budget_remaining = [_MAX_RAW_NESTED_PICKLE_CANDIDATES]
-        inst_name_validation: _InstNameValidation = (value, {})
-        return (
-            PyTorchZipScanner._raw_nested_suffix_uses_prior_memo_security_context(
-                value,
-                search_start,
-                parse_budget_remaining,
-                sample_is_prefix=sample_is_prefix,
-                work_budget_remaining=work_budget_remaining,
-            )
-            or PyTorchZipScanner._raw_nested_persistent_id_opcode_seen(
-                stripped_suffix,
-                parse_budget_remaining,
-                work_budget_remaining=work_budget_remaining,
-            )
-            or PyTorchZipScanner._raw_nested_security_pickle_candidate_has_structural_signal(
-                stripped_suffix,
-                parse_budget_remaining=parse_budget_remaining,
-                nested_literal_depth=nested_literal_depth,
-                search_end=None if search_end is None else search_end - (len(value) - len(stripped_suffix)),
-                work_budget_remaining=work_budget_remaining,
-                sample_is_prefix=sample_is_prefix,
-                inst_name_validation=inst_name_validation,
-                inst_name_offset=len(value) - len(stripped_suffix),
-            )
-            or PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(
-                value,
-                parse_budget_remaining,
-                window=(search_start, min(len(value), search_start + _PICKLE_DISCOVERY_LONG_PROBE_BYTES)),
-                work_budget_remaining=work_budget_remaining,
-                inst_name_validation=inst_name_validation,
-            )
-            or PyTorchZipScanner._raw_nested_security_pickle_candidate_has_later_structural_signal(
-                value,
-                parse_budget_remaining=parse_budget_remaining,
-                search_start=search_start,
-                search_end=search_end,
-                nested_literal_depth=nested_literal_depth,
-                work_budget_remaining=work_budget_remaining,
-                sample_is_prefix=sample_is_prefix,
-                inst_name_validation=inst_name_validation,
-            )
-        )
-
-    @staticmethod
     def _raw_nested_security_pickle_candidate_has_structural_signal(
         value: bytes,
         *,
@@ -4461,7 +4336,7 @@ class PyTorchZipScanner(BaseScanner):
             stripped
             and stripped[0] in (_RAW_NESTED_STRUCTURAL_STRING_START_BYTES + _BINARY_EXTENSION_SECURITY_OPCODE_BYTES)
             and not PyTorchZipScanner._consume_raw_nested_pickle_work_budget(
-                work_budget_remaining, min(len(stripped) - (0), _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES)
+                work_budget_remaining, min(len(stripped), _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES)
             )
         ):
             return True

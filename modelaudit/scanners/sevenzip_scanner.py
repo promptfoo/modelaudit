@@ -17,7 +17,7 @@ from ..utils import sanitize_archive_path
 from ..utils.file.detection import _looks_like_proto0_or_1_pickle, detect_format_from_magic_bytes
 from ..utils.tokenizer_audit import tokenizer_audit_scope
 from ._archive_config import get_archive_depth
-from ._archive_locations import rewrite_locations_with_suffixes
+from ._archive_locations import rewrite_extracted_member_location
 from ._archive_outcomes import mark_archive_scan_incomplete, member_scan_incomplete
 from .archive_dispatch import NESTED_SCAN_CALLBACK_CONFIG_KEY
 from .archive_member_security import (
@@ -1275,10 +1275,13 @@ class SevenZipScanner(BaseScanner):
                 nested_config["cache_enabled"] = False
                 file_result = self._scan_nested_archive_entry(scan_path, nested_config)
 
-            rewrite_locations_with_suffixes(file_result, scan_path, f"{archive_path}:{original_name}")
+            member_location = f"{archive_path}:{original_name}"
             for issue in file_result.issues:
+                issue.location = rewrite_extracted_member_location(issue.location, scan_path, member_location)
                 issue.details["archive_path"] = archive_path
                 issue.details["extracted_from"] = original_name
+            for check in file_result.checks:
+                check.location = rewrite_extracted_member_location(check.location, scan_path, member_location)
             result.merge_member_result(file_result, original_name)
             return not member_scan_incomplete(file_result)
 

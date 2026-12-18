@@ -12,8 +12,8 @@ from modelaudit_picklescan import Finding, Notice, PickleReport, ScanError, Scan
 
 from modelaudit.config.explanations import get_import_explanation
 
-from ..scanner_results import _deep_mutable_copy, mark_inconclusive_scan_result
-from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, Check, Issue, IssueSeverity, ScanResult
+from ..scanner_results import _deep_mutable_copy, iter_checks_then_issues, mark_inconclusive_scan_result
+from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, IssueSeverity, ScanResult
 from .rule_mapper import get_generic_rule_code, get_import_rule_code, get_pickle_opcode_rule_code
 
 _INCONCLUSIVE_NOTICE_CODES = frozenset(
@@ -352,10 +352,14 @@ def _issue_severity_for_error(error: ScanError) -> IssueSeverity:
 def apply_pickle_member_context(result: ScanResult, *, archive_path: str, member_name: str) -> None:
     """Annotate embedded-pickle checks/issues with archive member context."""
     member_location = f"{archive_path}:{member_name}"
-    for check in result.checks:
-        _apply_member_context_to_record(check, member_name=member_name, member_location=member_location)
-    for issue in result.issues:
-        _apply_member_context_to_record(issue, member_name=member_name, member_location=member_location)
+    for record in iter_checks_then_issues(result):
+        record.details["pickle_filename"] = member_name
+        if not record.location:
+            record.location = member_location
+            continue
+        if record.location == member_location or record.location.startswith(f"{member_location} "):
+            continue
+        record.location = f"{member_location} {record.location}"
 
 
 def _to_issue_severity(severity: Severity) -> IssueSeverity:
@@ -439,21 +443,6 @@ def _benign_tail_imports(report: PickleReport, *, allow_empty: bool) -> bool:
 
 def _is_reference_sequence(value: object) -> TypeGuard[Sequence[object]]:
     return isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray)
-
-
-def _apply_member_context_to_record(
-    record: Check | Issue,
-    *,
-    member_name: str,
-    member_location: str,
-) -> None:
-    record.details["pickle_filename"] = member_name
-    if not record.location:
-        record.location = member_location
-        return
-    if record.location == member_location or record.location.startswith(f"{member_location} "):
-        return
-    record.location = f"{member_location} {record.location}"
 
 
 def _legacy_rule_code_for_notice(notice_code: str | None, details: Mapping[str, Any] | None = None) -> str | None:

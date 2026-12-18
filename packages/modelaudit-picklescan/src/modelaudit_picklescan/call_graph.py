@@ -21,7 +21,7 @@ import zipimport
 from _collections import defaultdict as _CANONICAL_COLLECTIONS_DEFAULTDICT
 from codecs import BOM_UTF8
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -6945,12 +6945,12 @@ def _loaded_extension_callable_bypasses_module_getattr(module_name: str, name: s
     return False
 
 
+def _is_alias_sink(name: str) -> bool:
+    return _rce_sink(name) is not None or _file_open_sink(name) is not None or _file_write_sink(name) is not None
+
+
 def _resolve_alias_function_target(alias_target: str) -> str | None:
-    if (
-        _rce_sink(alias_target) is not None
-        or _file_open_sink(alias_target) is not None
-        or _file_write_sink(alias_target) is not None
-    ):
+    if _is_alias_sink(alias_target):
         return alias_target
     return _resolve_function_target(alias_target)
 
@@ -8936,13 +8936,7 @@ def _assignment_alias_value(
     resolved = _resolve_expr(value, module_name, aliases, local_defs, class_name)
     if resolved is None:
         return None
-    if any(resolved == class_target or resolved.startswith(f"{class_target}.") for class_target in local_class_targets):
-        return resolved
-    if (
-        _rce_sink(resolved) is not None
-        or _file_open_sink(resolved) is not None
-        or _file_write_sink(resolved) is not None
-    ):
+    if _refers_to_local_class(resolved, module_name, local_class_targets) or _is_alias_sink(resolved):
         return resolved
     alias_target = _static_import_reference_alias(resolved) or resolved
     if module_name == "typing_extensions" and alias_target == "typing.get_type_hints":
@@ -9080,43 +9074,51 @@ def _is_stdlib_source_path(source_path: str) -> bool:
     )
 
 
+def _refers_to_local_class(name: str, module_name: str, targets: set[str]) -> bool:
+    # _collect_local_class_entrypoints keys are module + one ClassDef identifier.
+    # Test exactly that prefix so C.attr matches C but C2.attr does not.
+    end = name.find(".", len(module_name) + 1)
+    return (name if end == -1 else name[:end]) in targets
+
+
+def _constructor(node: ast.ClassDef) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    for child in node.body:
+        if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef) and child.name == "__init__":
+            return child
+    return None
+
+
+def _constructor_writes(
+    init: ast.FunctionDef | ast.AsyncFunctionDef, parameters: Container[str]
+) -> Iterator[tuple[str, str]]:
+    """Yield parameter and attribute pairs in alias budget order."""
+    for node in ast.walk(init):
+        if not isinstance(node, ast.Assign | ast.AnnAssign) or not isinstance(node.value, ast.Name):
+            continue
+        if node.value.id not in parameters:
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        names = {
+            target.attr
+            for target in targets
+            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self"
+        }
+        for name in sorted(names):
+            yield node.value.id, name
+
+
 def _collect_class_instance_default_aliases(scope: _ClassScope, local_class_targets: set[str]) -> dict[str, str]:
     instance_aliases: dict[str, str] = {}
     for statement in scope.statements:
-        if not isinstance(statement, ast.ClassDef):
+        if not isinstance(statement, ast.ClassDef) or (init_node := _constructor(statement)) is None:
             continue
-        init_node = next(
-            (
-                child
-                for child in statement.body
-                if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef) and child.name == "__init__"
-            ),
-            None,
-        )
-        if init_node is None:
-            continue
-        default_aliases = _parameter_default_sink_aliases(
-            init_node,
-            scope.module_name,
-            scope.aliases,
-            scope.local_defs,
-            local_class_targets,
-        )
+        default_aliases = _parameter_default_sink_aliases(init_node.args, scope, local_class_targets)
         if not default_aliases:
             continue
-        for node in ast.walk(init_node):
-            if not isinstance(node, ast.Assign | ast.AnnAssign):
-                continue
-            value = node.value
-            if not isinstance(value, ast.Name):
-                continue
-            resolved = default_aliases.get(value.id)
-            if resolved is None:
-                continue
-            for target_name in sorted(_self_attribute_assignment_target_names(node)):
-                instance_aliases[f"{statement.name}.{target_name}"] = resolved
-                if len(instance_aliases) >= _MAX_CLASS_INSTANCE_ALIASES:
-                    return instance_aliases
+        for parameter, target_name in _constructor_writes(init_node, default_aliases):
+            instance_aliases[f"{statement.name}.{target_name}"] = default_aliases[parameter]
+            if len(instance_aliases) >= _MAX_CLASS_INSTANCE_ALIASES:
+                return instance_aliases
         for call_node in _iter_call_nodes(init_node):
             if not _is_super_init_call(call_node.func):
                 continue
@@ -9133,60 +9135,24 @@ def _collect_class_instance_default_aliases(scope: _ClassScope, local_class_targ
 
 
 def _parameter_default_sink_aliases(
-    function_node: ast.FunctionDef | ast.AsyncFunctionDef,
-    module_name: str,
-    aliases: dict[str, str],
-    local_defs: set[str],
-    local_class_targets: set[str],
+    args: ast.arguments, scope: _ClassScope, local_class_targets: set[str]
 ) -> dict[str, str]:
-    default_aliases: dict[str, str] = {}
-    positional_args = (*function_node.args.posonlyargs, *function_node.args.args)
-    positional_defaults = function_node.args.defaults
-    if positional_defaults:
-        for arg, default in zip(positional_args[-len(positional_defaults) :], positional_defaults, strict=True):
-            if arg.arg in {"self", "cls"}:
-                continue
-            resolved = _sink_alias_default_target(default, module_name, aliases, local_defs, local_class_targets)
-            if resolved is not None:
-                default_aliases[arg.arg] = resolved
-    for arg, keyword_default in zip(function_node.args.kwonlyargs, function_node.args.kw_defaults, strict=True):
-        if keyword_default is None or arg.arg in {"self", "cls"}:
+    # Positional defaults align on the right. Keyword-only defaults include
+    # a None placeholder for each required argument.
+    positional = [*args.posonlyargs, *args.args]
+    optional = positional[len(positional) - len(args.defaults) :]
+    defaults = zip([*optional, *args.kwonlyargs], [*args.defaults, *args.kw_defaults], strict=True)
+    aliases = {}
+    for arg, default in defaults:
+        if default is None or arg.arg in {"self", "cls"}:
             continue
-        resolved = _sink_alias_default_target(keyword_default, module_name, aliases, local_defs, local_class_targets)
-        if resolved is not None:
-            default_aliases[arg.arg] = resolved
-    return default_aliases
-
-
-def _sink_alias_default_target(
-    default: ast.AST,
-    module_name: str,
-    aliases: dict[str, str],
-    local_defs: set[str],
-    local_class_targets: set[str],
-) -> str | None:
-    resolved = _resolve_expr(default, module_name, aliases, local_defs)
-    if resolved is None or any(
-        resolved == class_target or resolved.startswith(f"{class_target}.") for class_target in local_class_targets
-    ):
-        return None
-    alias_target = _static_import_reference_alias(resolved) or resolved
-    if (
-        _rce_sink(alias_target) is not None
-        or _file_open_sink(alias_target) is not None
-        or _file_write_sink(alias_target) is not None
-    ):
-        return alias_target
-    return None
-
-
-def _self_attribute_assignment_target_names(node: ast.Assign | ast.AnnAssign) -> set[str]:
-    targets: list[ast.AST] = list(node.targets) if isinstance(node, ast.Assign) else [node.target]
-    names: set[str] = set()
-    for target in targets:
-        if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self":
-            names.add(target.attr)
-    return names
+        resolved = _resolve_expr(default, scope.module_name, scope.aliases, scope.local_defs)
+        if resolved is None or _refers_to_local_class(resolved, scope.module_name, local_class_targets):
+            continue
+        target = _static_import_reference_alias(resolved) or resolved
+        if _is_alias_sink(target):
+            aliases[arg.arg] = target
+    return aliases
 
 
 def _is_super_init_call(expression: ast.AST) -> bool:
@@ -9216,27 +9182,9 @@ def _constructor_parameter_self_attribute_targets(class_name: str, parameter_nam
         return ()
     _module_name, qualified_name, _source_path, statements = scope
     class_node = _find_qualified_class_def(statements, qualified_name)
-    if class_node is None:
+    if class_node is None or (init_node := _constructor(class_node)) is None:
         return ()
-    init_node = next(
-        (
-            child
-            for child in class_node.body
-            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef) and child.name == "__init__"
-        ),
-        None,
-    )
-    if init_node is None:
-        return ()
-
-    target_names: set[str] = set()
-    for node in ast.walk(init_node):
-        if not isinstance(node, ast.Assign | ast.AnnAssign):
-            continue
-        value = node.value
-        if isinstance(value, ast.Name) and value.id == parameter_name:
-            target_names.update(_self_attribute_assignment_target_names(node))
-    return tuple(sorted(target_names))
+    return tuple(sorted({attr for _, attr in _constructor_writes(init_node, {parameter_name})}))
 
 
 def _split_source_qualified_name(function_name: str) -> tuple[str | None, str]:

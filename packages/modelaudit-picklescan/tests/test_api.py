@@ -47,7 +47,7 @@ from importlib.util import cache_from_source
 from pathlib import Path, PurePosixPath
 from types import CodeType, ModuleType, TracebackType
 from typing import Any, Literal, cast
-from unittest.mock import create_autospec, patch
+from unittest.mock import PropertyMock, create_autospec, patch
 
 import pytest
 from framework_fixtures import (
@@ -6481,6 +6481,24 @@ def test_raw_nested_literal_preserves_text_marker_after_budget_exhaustion() -> N
     assert package_api._literal_value_has_raw_nested_security_pickle(_budget_exhausted_truncated_inst_literal())
 
 
+@pytest.mark.parametrize(
+    ("suffix", "raw", "decoded"),
+    [
+        (b"c \x82", False, True),  # Only decoded text skips leading 'c' markers.
+        (b"\x80\x04N.", False, False),
+        (b"\x80\x04ca\nb\n.", True, True),
+        (b"c !ca\nb\n.", True, True),  # No leading candidate. Check the rest of the suffix.
+    ],
+)
+def test_nested_candidate_fallback_preserves_origin(suffix: bytes, raw: bool, decoded: bool) -> None:
+    value = b"c" * package_api._MAX_RAW_NESTED_PICKLE_CANDIDATES + suffix
+    assert package_api._literal_value_has_raw_nested_security_pickle(value) is raw
+    assert (
+        package_api._literal_value_has_raw_nested_security_pickle(value, fail_closed_on_candidate_budget=False)
+        is decoded
+    )
+
+
 def test_raw_nested_structural_fallback_bounds_binary_opcode_candidates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -8147,6 +8165,30 @@ def test_scan_stream_does_not_overflow_probe_non_seekable_unknown_size_streams()
     assert any(notice.code == "unbounded_stream_truncated" for notice in report.notices)
 
 
+def test_scan_stream_resolves_deferred_read_policy_before_consuming_unknown_stream() -> None:
+    scanner = PickleScanner()
+    payload = b'cos\nsystem\n(S"inert"\ntR.'
+    policy = PropertyMock(side_effect=[len(payload) + 1, OSError("expired")])
+    with patch.object(ScanOptions, "max_unbounded_stream_read_bytes", policy):
+        report = scanner.scan_stream(io.BytesIO(payload), enrich_call_graph=False)
+
+    _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS)
+    assert any(finding.rule_code == "DANGEROUS_CALL" for finding in report.findings)
+
+
+@pytest.mark.parametrize("size", [None, 2])
+def test_scan_stream_reports_read_policy_failure_before_reading(size: int | None) -> None:
+    scanner = PickleScanner()
+    stream = io.BytesIO(b"N.")
+    policy = PropertyMock(side_effect=OSError("read policy unavailable"))
+    with patch.object(ScanOptions, "max_known_stream_read_bytes", policy):
+        report = scanner.scan_stream(stream, size=size)
+
+    assert stream.tell() == 0
+    _assert_report_state(report, ScanStatus.ERROR, SafetyVerdict.UNKNOWN)
+    assert report.errors[0].category == "io_error"
+
+
 def test_scan_stream_enforces_total_known_stream_read_limit() -> None:
     payload = pickle.dumps(b"a" * 64, protocol=4)
     stream = NoBulkReadStream(payload, max_read_size=8)
@@ -8164,6 +8206,25 @@ def test_scan_stream_enforces_total_known_stream_read_limit() -> None:
     assert notice.details["bytes_scanned"] == 8
     assert report.coverage.bytes_total == len(payload)
     assert stream.max_seen_read_size <= 8
+
+
+def test_scan_stream_resolves_size_before_reading_payload() -> None:
+    payload = b'cos\nsystem\n(S"inert"\ntR.'
+    stream = io.BytesIO(payload)
+
+    class InitialSize(int):
+        def __gt__(self, other: int) -> bool:
+            if stream.tell():
+                raise ValueError("Size only available before streaming starts")
+            return super().__gt__(other)
+
+    scanner = PickleScanner(ScanOptions(max_known_stream_read_bytes=len(payload)))
+    report = scanner.scan_stream(stream, size=InitialSize(len(payload) + 1), enrich_call_graph=False)
+
+    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.MALICIOUS)
+    assert report.coverage.bytes_scanned == len(payload)
+    assert any(finding.rule_code == "DANGEROUS_CALL" for finding in report.findings)
+    assert any(notice.code == "known_stream_truncated" for notice in report.notices)
 
 
 def test_scan_stream_known_size_cap_does_not_report_native_short_read() -> None:

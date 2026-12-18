@@ -15,7 +15,6 @@ import tempfile
 import zipfile
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
-from itertools import chain
 from pathlib import PurePosixPath
 from typing import Any, ClassVar, Generic, Literal, NamedTuple, Protocol, TypeVar
 from urllib.parse import urlparse, urlunparse
@@ -35,7 +34,7 @@ from .archive_member_security import (
     executable_archive_member_rule_code,
     high_risk_python_calls_in_tree,
 )
-from .base import BaseScanner, Check, Issue, IssueSeverity, ScanResult, _scanner_int_config
+from .base import BaseScanner, IssueSeverity, ScanResult, _scanner_int_config
 
 CRITICAL_SYSTEM_PATHS = list(DEFAULT_CRITICAL_SYSTEM_PATHS)
 MANIFEST_ENTRY_PATH = "MAR-INF/MANIFEST.json"
@@ -4729,10 +4728,11 @@ class TorchServeMarScanner(BaseScanner):
     ) -> None:
         archive_location = f"{archive_path}:{member_name}"
 
-        findings: Iterator[Issue | Check] = chain(file_result.issues, file_result.checks)
-        for finding in findings:
-            finding.location = rewrite_extracted_member_location(
-                finding.location, temp_path, archive_location, preserve_non_delimited_suffix=True
-            )
-            finding.details = dict(finding.details or {})
-            finding.details.setdefault("mar_entry", member_name)
+        for issue in file_result.issues:
+            issue.location = rewrite_extracted_member_location(issue.location, temp_path, archive_location)
+            issue.details = dict(issue.details or {})
+            issue.details.setdefault("mar_entry", member_name)
+        for check in file_result.checks:
+            check.location = rewrite_extracted_member_location(check.location, temp_path, archive_location)
+            check.details = dict(check.details or {})
+            check.details.setdefault("mar_entry", member_name)

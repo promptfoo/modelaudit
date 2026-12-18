@@ -433,13 +433,12 @@ class PickleScanner:
         except (AttributeError, OSError, ValueError):
             position_offset = 0
 
-        limit = (
-            self.options.max_unbounded_stream_read_bytes if size is None else self.options.max_known_stream_read_bytes
-        )
         try:
-            payload, read_status = _read_stream_payload(
-                stream, size, limit=limit, spool_limit=self.options.max_unbounded_stream_read_bytes
-            )
+            # Resolve a provider's policy in order, once, before consuming the stream.
+            known_limit = self.options.max_known_stream_read_bytes
+            spool_limit = self.options.max_unbounded_stream_read_bytes
+            limit = spool_limit if size is None else known_limit
+            payload, read_status = _read_stream_payload(stream, size, limit=limit, spool_limit=spool_limit)
             if read_status == ScanStatus.ERROR and not payload:
                 raise _StreamShortReadError()
         except Exception as error:
@@ -2145,7 +2144,7 @@ def _literal_value_has_raw_nested_security_pickle(
         candidate_count += 1
         if candidate_count > _MAX_RAW_NESTED_PICKLE_CANDIDATES:
             if not fail_closed_on_candidate_budget:
-                return _encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan(value[offset:])
+                return _raw_nested_security_pickle_candidate_has_structural_signal(value[offset:], decoded=True)
             return _raw_nested_security_pickle_candidate_budget_exhausted_needs_scan(value[offset:])
         candidate_start = offset
         extension = trailing_sample_is_prefix is None and marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES
@@ -2238,51 +2237,28 @@ def _budget_exhausted_suffix_is_only_incomplete_extension_after_text_noise(value
     return len(candidate) < 1 + operand_len
 
 
-def _encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan(value: bytes) -> bool:
-    if any(marker in value for marker in _RAW_NESTED_SECURITY_PICKLE_TEXT_MARKERS):
-        return True
-    value = value.lstrip(b"c \t\r\n\x00")
-    candidate = value[:_MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
-    candidate_is_prefix = len(value) > len(candidate)
-    if not candidate:
-        return False
-    marker = candidate[0]
-    if marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES:
-        return True
-    if marker == 0x80 and _looks_like_binary_pickle_prefix(candidate, sample_is_prefix=candidate_is_prefix):
-        return _has_security_relevant_pickle_opcode(candidate) or candidate_is_prefix
-    if marker in _RAW_NESTED_BINARY_SECURITY_PICKLE_START_BYTES and _raw_nested_binary_candidate_should_scan(
-        candidate,
-        candidate_is_prefix=candidate_is_prefix,
-    ):
-        return True
-    has_candidate_signal = (
-        marker in _PROTO0_1_START_BYTES
-        and _has_security_relevant_pickle_opcode(candidate)
-        and (
-            _has_complete_pickle_stream_without_frame_stop_overrun(candidate)
-            or _looks_like_proto0_or_1_pickle(candidate, sample_is_prefix=candidate_is_prefix)
-        )
-    )
-    if has_candidate_signal:
-        return True
-    return _raw_nested_security_pickle_candidate_has_structural_signal(value)
-
-
-def _raw_nested_security_pickle_candidate_has_structural_signal(value: bytes) -> bool:
-    parse_budget_remaining = [_MAX_RAW_NESTED_PICKLE_CANDIDATES]
-    if _raw_nested_proto0_global_ref_seen(value):
-        return True
-    if _raw_nested_binary_protocol_candidate_has_structural_signal(value, parse_budget_remaining):
-        return True
-    if _raw_nested_extension_opcode_candidate_has_structural_signal(
-        value,
-        parse_budget_remaining,
-    ):
-        return True
-    if _raw_nested_binary_opcode_candidate_has_structural_signal(value, parse_budget_remaining):
-        return True
-    stripped = value.lstrip(b" \t\r\n\x00")
+def _raw_nested_security_pickle_candidate_has_structural_signal(value: bytes, *, decoded: bool = False) -> bool:
+    # Decoded text gets a first look at its leading candidate before the
+    # structural search. A recognized binary protocol settles it either way.
+    if decoded:
+        if any(marker in value for marker in _RAW_NESTED_SECURITY_PICKLE_TEXT_MARKERS):
+            return True
+        stripped = value.lstrip(b"c \t\r\n\x00")
+        parse_budget_remaining = None
+    else:
+        parse_budget_remaining = [_MAX_RAW_NESTED_PICKLE_CANDIDATES]
+        if _raw_nested_proto0_global_ref_seen(value):
+            return True
+        if _raw_nested_binary_protocol_candidate_has_structural_signal(value, parse_budget_remaining):
+            return True
+        if _raw_nested_extension_opcode_candidate_has_structural_signal(
+            value,
+            parse_budget_remaining,
+        ):
+            return True
+        if _raw_nested_binary_opcode_candidate_has_structural_signal(value, parse_budget_remaining):
+            return True
+        stripped = value.lstrip(b" \t\r\n\x00")
     candidate = stripped[:_MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
     candidate_is_prefix = len(stripped) > len(candidate)
     if not candidate:
@@ -2290,7 +2266,7 @@ def _raw_nested_security_pickle_candidate_has_structural_signal(value: bytes) ->
     marker = candidate[0]
     if marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES:
         return True
-    if not _consume_raw_nested_structural_parse_budget(parse_budget_remaining):
+    if parse_budget_remaining is not None and not _consume_raw_nested_structural_parse_budget(parse_budget_remaining):
         return True
     if marker == 0x80 and _looks_like_binary_pickle_prefix(candidate, sample_is_prefix=candidate_is_prefix):
         return _has_security_relevant_pickle_opcode(candidate) or candidate_is_prefix
@@ -2299,16 +2275,18 @@ def _raw_nested_security_pickle_candidate_has_structural_signal(value: bytes) ->
         candidate_is_prefix=candidate_is_prefix,
     ):
         return True
-    if marker == ord("c"):
+    if not decoded and marker == ord("c"):
         return False
-    return (
+    if (
         marker in _PROTO0_1_START_BYTES
         and _has_security_relevant_pickle_opcode(candidate)
         and (
             _has_complete_pickle_stream_without_frame_stop_overrun(candidate)
             or _looks_like_proto0_or_1_pickle(candidate, sample_is_prefix=candidate_is_prefix)
         )
-    )
+    ):
+        return True
+    return decoded and _raw_nested_security_pickle_candidate_has_structural_signal(stripped)
 
 
 def _consume_raw_nested_structural_parse_budget(parse_budget_remaining: list[int]) -> bool:
@@ -5905,6 +5883,8 @@ def _read_stream_payload(
     """Distinguish premature EOF from a read cap or an unverified boundary."""
     with tempfile.SpooledTemporaryFile(max_size=spool_limit, mode="w+b") as spool:
         remaining = limit if size is None else min(size, limit)
+        # A size provider can depend on state released by read().
+        capped = size is not None and size > limit
         while remaining > 0:
             chunk = stream.read(min(_RUST_STREAM_READ_CHUNK_SIZE, remaining))
             if not chunk:
@@ -5919,7 +5899,7 @@ def _read_stream_payload(
         elif size is None:
             truncated = not _stream_is_seekable(stream) or bool(stream.read(1))
         else:
-            truncated = size > limit or _known_stream_has_uncovered_data(stream)
+            truncated = capped or _known_stream_has_uncovered_data(stream)
         spool.seek(0)
         return spool.read(), ScanStatus.INCONCLUSIVE if truncated else ScanStatus.COMPLETE
 
