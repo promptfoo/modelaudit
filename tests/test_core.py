@@ -16031,3 +16031,33 @@ def test_merge_scan_result_resolves_findings_before_aggregation(legacy: bool, fi
 
     assert determine_exit_code(aggregate) == 1
     assert aggregate.issues[-1].rule_code == "S201"
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize("one_shot", [True, False])
+def test_merge_scan_result_accepts_iterable_pages(legacy: bool, one_shot: bool) -> None:
+    from modelaudit.models import create_initial_audit_result
+    from modelaudit.scanner_results import Issue
+
+    context = Issue(message="context", severity=IssueSeverity.DEBUG)
+    alert = Issue(message="call", severity=IssueSeverity.CRITICAL, rule_code="S201")
+    records = [issue.model_dump() if legacy else issue for issue in (context, alert)]
+
+    class Page:
+        available = 1
+
+        def __iter__(self) -> Iterator[Any]:
+            yield from records[: self.available]
+            self.available += 1
+
+    issues = iter(records) if one_shot else Page()
+    aggregate = create_initial_audit_result()
+    if legacy:
+        core_module.merge_scan_result(aggregate, {"files_scanned": 1, "issues": issues})
+    else:
+        result = ScanResult(scanner_name="provider")
+        result.issues = cast(Any, issues)
+        core_module.merge_scan_result(aggregate, result)
+
+    assert determine_exit_code(aggregate) == 1
+    assert [issue.rule_code for issue in aggregate.issues] == [None, "S201"]

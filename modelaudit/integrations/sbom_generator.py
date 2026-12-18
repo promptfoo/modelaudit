@@ -526,7 +526,7 @@ def _license_expression(metadata: FileMetadataModel | dict[str, Any]) -> License
     detected = metadata.get("license_info", []) if isinstance(metadata, dict) else metadata.license_info or ()
     identifiers = [str(legacy)] if legacy else []
     for item in () if detected is None else detected:
-        if isinstance(metadata, FileMetadataModel):
+        if not isinstance(metadata, dict):
             identifier = item.spdx_id or item.name
             if identifier:
                 identifiers.append(str(identifier))
@@ -541,11 +541,16 @@ def _license_expression(metadata: FileMetadataModel | dict[str, Any]) -> License
 def _append_metadata_properties(props: list[Property], metadata: FileMetadataModel | dict[str, Any]) -> None:
     """Emit properties in order, retaining the typed and legacy representations."""
     typed = isinstance(metadata, FileMetadataModel)
+
+    def field(key: str) -> Any:
+        # Other report schemas can expose serialized fields through their mapping view.
+        return getattr(metadata, key, None) if typed else metadata.get(key)
+
     for key in ("is_dataset", "is_model"):
-        if _field(metadata, key):
+        if field(key):
             props.append(Property(name=f"ml:{key}", value="true"))
 
-    context = _field(metadata, "ml_context")
+    context = field("ml_context")
     if context and (typed or isinstance(context, dict)):
         for key in ("framework", "model_type"):
             if value := _field(context, key):
@@ -556,7 +561,7 @@ def _append_metadata_properties(props: list[Property], metadata: FileMetadataMod
                 Property(name="ml:confidence_score", value=str(confidence if typed else context["confidence"]))
             )
 
-    notices = _field(metadata, "copyright_notices")
+    notices = field("copyright_notices")
     if notices:
         # Legacy output keeps empty holder slots between separators.
         holders = (
@@ -567,17 +572,17 @@ def _append_metadata_properties(props: list[Property], metadata: FileMetadataMod
         if holders:
             props.append(Property(name="copyright_holders", value=", ".join(holders)))
 
-    files = _field(metadata, "license_files_nearby")
+    files = field("license_files_nearby")
     if files:
         props.append(Property(name="license_files_found", value=str(len(files))))
 
-    members = _field(metadata, "member_file_hashes")
+    members = field("member_file_hashes")
     if (typed or isinstance(members, dict)) and members:
         if typed:
             members = {path: record.model_dump(mode="json", exclude_none=True) for path, record in members.items()}
         props.append(Property(name="modelaudit:member_file_hashes", value=_serialize_member_file_hashes(members)))
     for key in ("member_file_hashes_total", "member_file_hashes_truncated", "member_file_hashes_omitted"):
-        value = _field(metadata, key)
+        value = field(key)
         if value is not None and (typed or isinstance(value, (bool, int))):
             props.append(
                 Property(name=f"modelaudit:{key}", value=str(value).lower() if isinstance(value, bool) else str(value))
@@ -605,7 +610,7 @@ def _component_for_file(
         props.append(Property(name="security:scanner", value="ModelAudit"))
         props.append(Property(name="security:scanner_version", value=SCANNER_VERSION))
 
-    if isinstance(metadata, FileMetadataModel):
+    if not isinstance(metadata, dict):
         metadata = metadata.model_dump() if metadata else None
     component_type = _get_component_type(identity_path, metadata)
     component_name, bom_ref = _component_identity(path, sha256, bom_ref_state, reported_path)

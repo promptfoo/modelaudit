@@ -6,7 +6,7 @@ import logging
 import os
 import time
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -717,8 +717,9 @@ def merge_scan_result(
     # page on field access. Leave one-shot iterators for the aggregator.
     field(scan_result, "file_path")
     issues = field(scan_result, "issues", [])
-    if isinstance(issues, Collection) and not isinstance(issues, Iterator):
-        for issue in issues:
+    summary = iter(issues)
+    if summary is not issues:
+        for issue in summary:
             details = field(issue, "details")
             field(issue, "type")
             field(issue, "severity", "unknown")

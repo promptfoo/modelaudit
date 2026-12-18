@@ -1578,3 +1578,28 @@ def test_legacy_sbom_resolves_typed_digest_before_scoring(attribute: str, ready:
     components = json.loads(generate_sbom([source], report))["components"]
     assert _component_property_values(components, "risk_score") == {source: "5"}
     assert components[0]["hashes"] == [{"alg": "SHA-256", "content": _PICKLED_NONE_SHA256}]
+
+
+def test_typed_sbom_retains_custom_report_license_and_serialized_fields() -> None:
+    from pydantic import BaseModel, ConfigDict, Field, create_model
+
+    class PluginMetadata(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        license: str | None = None
+        license_info: list[LicenseInfoModel]
+        weights: bool = Field(default=True, serialization_alias="is_model")
+
+        def get(self, key: str, default: Any = None) -> Any:
+            return self.model_dump().get(key, default)
+
+    report_type = create_model(
+        "PluginReport", __base__=ModelAuditResultModel, file_metadata=(dict[str, PluginMetadata], ...)
+    )
+    path = "s3://example/weights.aux"
+    report = report_type.model_validate(
+        {**_scan_result().model_dump(), "file_metadata": {path: {"license_info": [{"spdx_id": "BSD-2-Clause"}]}}}
+    )
+    (component,) = json.loads(generate_sbom_pydantic([path], report))["components"]
+    assert component["type"] == "machine-learning-model"
+    assert component["licenses"] == [{"expression": "BSD-2-Clause"}]
+    assert {"name": "ml:is_model", "value": "true"} in component["properties"]
