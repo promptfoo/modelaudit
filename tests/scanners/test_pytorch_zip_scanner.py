@@ -7864,6 +7864,33 @@ def test_streaming_blacklist_matches_split_utf8_once(tmp_path: Path, name: str, 
     assert finding.details == {"file": name, "file_type": kind, "pattern": pattern, "scan_method": "streaming"}
 
 
+@pytest.mark.parametrize(("name", "match"), [("weights.pkl", "BLOCKED"), ("config.txt", "blocked")])
+def test_streaming_blacklist_matches_before_deduplication(tmp_path: Path, name: str, match: str) -> None:
+    class Folded(str):
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, str) and self.casefold() == other.casefold()
+
+        def __hash__(self) -> int:
+            return hash(self.casefold())
+
+    class Label(str):
+        __hash__ = None  # type: ignore[assignment]
+
+    path = tmp_path / "archive.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(name, match.encode())
+
+    scanner = PyTorchZipScanner()
+    patterns: list[str] = [Folded("BLOCKED"), Folded("blocked")]
+    with zipfile.ZipFile(path) as archive:
+        for labels in (patterns, [match, Label("unused")]):
+            result = ScanResult(scanner=scanner)
+            scanner._scan_large_file_for_patterns(archive, archive.getinfo(name), labels, result)
+            (finding,) = result.checks
+            assert finding.severity == IssueSeverity.CRITICAL
+            assert str(finding.details["pattern"]) == match
+
+
 def _assert_blacklist_inconclusive_not_cached(
     path: Path,
     cache_dir: Path,

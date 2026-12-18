@@ -8450,21 +8450,21 @@ class PyTorchZipScanner(BaseScanner):
         """Check bounded windows, reporting each distinct match in first-seen order."""
         name = self._get_zip_member_name(entry)
         is_pickle = name.endswith(".pkl")
-        patterns = {pattern: pattern.encode("utf-8") for pattern in blacklist_patterns}
-        overlap = max(map(len, patterns.values()), default=0)
-        found: dict[str, None] = {}
+        found: list[str] = []
         stream, _ = self._read_member_to_spooled_file(
             zip_file, entry, phase="blacklist_check", result=result, max_size=8 * 1024 * 1024
         )
         with stream:
+            overlap = max((len(pattern.encode("utf-8")) for pattern in blacklist_patterns), default=0)
             tail = b""
             while chunk := stream.read(1024 * 1024):
                 data = tail + chunk
                 text = None if is_pickle else data.decode("utf-8", errors="ignore")
-                for pattern, encoded in patterns.items():
-                    matched = encoded in data if text is None else pattern in text
-                    if matched:
-                        found[pattern] = None
+                # Provider strings can compare equal but have different bytes. Match before deduplication.
+                for pattern in blacklist_patterns:
+                    matched = pattern.encode("utf-8") in data if text is None else pattern in text
+                    if matched and pattern not in found:
+                        found.append(pattern)
                 tail = data[-overlap:] if overlap else b""
 
         for pattern in found:
