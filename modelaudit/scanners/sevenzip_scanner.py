@@ -180,6 +180,13 @@ class _BudgetedExtractionFactory:
 
 
 @dataclass
+class _MemberIndex:
+    archive: Any
+    directory: dict[str, Any] | None = None
+    metadata: dict[str, Any] | None = None
+
+
+@dataclass
 class _RecursiveScanBudget:
     cumulative_entries: int = 0
     cumulative_extract_bytes: int = 0
@@ -292,7 +299,7 @@ class SevenZipScanner(BaseScanner):
         self.max_extensionless_probes = limit("extensionless_probes", self._MAX_EXTENSIONLESS_PROBES)
         self.max_total_extract_size = limit("total_extract_size", self._MAX_TOTAL_EXTRACT_SIZE)
         self.max_cumulative_entries = limit("cumulative_entries", self._MAX_CUMULATIVE_ENTRIES)
-        self._member_index: tuple[Any, dict[str, Any]] | None = None
+        self._member_index: _MemberIndex | None = None
         self._reported_member_metadata_gaps: set[tuple[str, str]] = set()
         self._reported_preextraction_links: set[tuple[str, str]] = set()
 
@@ -380,7 +387,7 @@ class SevenZipScanner(BaseScanner):
                 key = getattr(member_info, "filename", None) if isinstance(member_info, str) else name
                 if isinstance(key, str):
                     records[key] = None if key in records else member_info
-        self._member_index = (archive, self._index_member_metadata(archive, records))
+        self._member_index = _MemberIndex(archive, records)
         return file_names, len(file_names), False
 
     def _index_member_metadata(self, archive: Any, records: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -492,17 +499,7 @@ class SevenZipScanner(BaseScanner):
             return result
 
         except Exception as e:
-            result.add_check(
-                name="7z Archive Scan",
-                passed=False,
-                message=f"Failed to scan 7z archive: {e}",
-                severity=IssueSeverity.WARNING,
-                location=path,
-                details={"error": str(e), "error_type": "scan_failure"},
-            )
-            mark_archive_scan_incomplete(result, "sevenzip_analysis_incomplete")
-            result.finish(success=False)
-            return result
+            return self._scan_failure(result, path, e)
 
         finally:
             self._member_index = None
@@ -510,6 +507,20 @@ class SevenZipScanner(BaseScanner):
         result.metadata["file_size"] = file_size
         result.metadata["archive_type"] = "7z"
         result.finish(success=scan_result.success and not result.has_errors)
+        return result
+
+    @staticmethod
+    def _scan_failure(result: ScanResult, path: str, error: Exception) -> ScanResult:
+        result.add_check(
+            name="7z Archive Scan",
+            passed=False,
+            message=f"Failed to scan 7z archive: {error}",
+            severity=IssueSeverity.WARNING,
+            location=path,
+            details={"error": str(error), "error_type": "scan_failure"},
+        )
+        mark_archive_scan_incomplete(result, "sevenzip_analysis_incomplete")
+        result.finish(success=False)
         return result
 
     def _scan_7z_file(
@@ -586,6 +597,13 @@ class SevenZipScanner(BaseScanner):
             safe_file_names = self._check_path_traversal(file_names, path, result)
             if len(safe_file_names) < len(file_names):
                 scan_complete = False
+
+            # Preserve traversal and duplicate findings if the metadata view fails.
+            if safe_file_names:
+                try:
+                    self._load_member_index(archive)
+                except Exception as e:
+                    return self._scan_failure(result, path, e)
 
             # Filter for scannable model files from safe entries only
             scannable_files = self._identify_scannable_files(safe_file_names)
@@ -856,12 +874,19 @@ class SevenZipScanner(BaseScanner):
         probe.seek(0)
         return probe.read(limit)
 
+    def _load_member_index(self, archive: Any) -> dict[str, Any]:
+        cached = self._member_index
+        if cached is None or cached.archive is not archive:
+            cached = self._member_index = _MemberIndex(archive)
+        # Reject unsafe paths and cumulative limits before requesting live metadata.
+        if cached.metadata is None:
+            cached.metadata = self._index_member_metadata(archive, cached.directory)
+            cached.directory = None
+        return cached.metadata
+
     def _get_archive_member_info(self, archive: Any, file_name: str) -> Any | None:
         """Index only the active archive. A duplicate name has no trusted metadata."""
-        cached = self._member_index
-        if cached is None or cached[0] is not archive:
-            cached = self._member_index = (archive, self._index_member_metadata(archive))
-        index = cached[1]
+        index = self._load_member_index(archive)
         # Older py7zr variants may expose only per-name lookup.
         if file_name not in index:
             index[file_name] = None

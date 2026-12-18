@@ -1059,6 +1059,53 @@ class TestSevenZipScannerHardening:
         info = scanner._get_archive_member_info(archive, "link.pkl")
         assert scanner._preflight_member_symlink_state(info) == "symlink"
 
+    @pytest.mark.parametrize(
+        "names, expected",
+        [
+            (["../model.pkl"], "7z Path Traversal Protection"),
+            (["a.pkl", "b.pkl"], "Cumulative Entry Limit"),
+        ],
+    )
+    def test_unsafe_directory_rejected_before_live_metadata(
+        self, scanner: SevenZipScanner, temp_7z_file: str, names: list[str], expected: str
+    ) -> None:
+        class Archive:
+            def __init__(self) -> None:
+                self.__dict__["files"] = names
+
+            @property
+            def files(self) -> list[str]:
+                pytest.fail("reject this archive before requesting metadata")
+
+        scanner.max_cumulative_entries = 1
+        with (
+            patch("modelaudit.scanners.sevenzip_scanner.HAS_PY7ZR", True),
+            patch("modelaudit.scanners.sevenzip_scanner.py7zr") as module,
+        ):
+            module.SevenZipFile.return_value.__enter__.return_value = Archive()
+            result = scanner.scan(temp_7z_file)
+        assert any(c.name == expected and c.severity == IssueSeverity.CRITICAL for c in result.checks)
+
+    def test_metadata_overflow_preserves_traversal(self, scanner: SevenZipScanner, temp_7z_file: str) -> None:
+        class Archive:
+            def __init__(self) -> None:
+                self.__dict__["files"] = ["../bad.pkl", "safe.pkl"]
+
+            @property
+            def files(self) -> list[MagicMock]:
+                return [MagicMock(filename="safe.pkl", is_symlink=False)] * 3
+
+        scanner.max_entries = 2
+        with (
+            patch("modelaudit.scanners.sevenzip_scanner.HAS_PY7ZR", True),
+            patch("modelaudit.scanners.sevenzip_scanner.py7zr") as module,
+        ):
+            module.SevenZipFile.return_value.__enter__.return_value = Archive()
+            result = scanner.scan(temp_7z_file)
+        assert not result.success
+        assert any(i.rule_code == "S405" for i in result.issues)
+        assert any("entry limit" in i.message for i in result.issues)
+
     def test_wrapped_metadata_limit(self, scanner: SevenZipScanner) -> None:
         """Do not trust an apparently unique record from a partial metadata index."""
         scanner.max_entries = 1
