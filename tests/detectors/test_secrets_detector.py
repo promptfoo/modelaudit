@@ -878,6 +878,19 @@ class TestSecretsDetector:
 
         assert _basic_auth_findings(findings) == []
 
+    @pytest.mark.parametrize("quote", ["'", '"', "`"])
+    def test_basic_auth_ignores_quoted_delimiters_in_headers(self, quote: str) -> None:
+        token = _basic_auth_token(b"delimiters:pass")
+        quoted = f"{quote}escaped\\{quote}]}}){quote}"
+        pair = f'["Authorization", "Basic {token}"]'
+        value = f'value: "Basic {token}", note: {quoted}'
+        detector = SecretsDetector()
+
+        _assert_basic_auth_findings(detector.scan_text(f'Headers([["X", {quoted}], {pair}])'), token)
+        _assert_basic_auth_findings(detector.scan_text(f'headers: [{{{value}, name: "Authorization"}}]'), token)
+        assert not _basic_auth_findings(detector.scan_text(f'Headers([["X", {quoted}]]); {pair}'))
+        assert not _basic_auth_findings(detector.scan_text(f'headers: [{{{value}}}, {{name: "Authorization"}}]'))
+
     def test_basic_auth_rejects_invalid_tokens_before_context_scan(self, monkeypatch: pytest.MonkeyPatch) -> None:
         detector = SecretsDetector()
 
