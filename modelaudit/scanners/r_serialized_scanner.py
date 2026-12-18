@@ -143,6 +143,7 @@ class _RSource:
     def __init__(self, text: str) -> None:
         self.text = text
         self.spans = _r_non_code_spans(text)
+        self.non_callable: dict[int, tuple[dict[int, int] | None, bool]] = {}
 
     def token_start(self, end: int) -> int:
         """Start of the alphanumeric, dot or underscore run ending just before end."""
@@ -1756,6 +1757,21 @@ def _r_expression_before_position_is_obviously_non_callable(
     position: int,
     delimiter_pairs: dict[int, int] | None = None,
 ) -> bool:
+    # Both argument-list and receiver checks walk the same prefixes of f()()...
+    # A partial parse and a complete parse can have different delimiter maps.
+    cached = source.non_callable.get(position)
+    if cached is not None and cached[0] is delimiter_pairs:
+        return cached[1]
+    result = _r_receiver_is_non_callable(source, position, delimiter_pairs)
+    source.non_callable[position] = (delimiter_pairs, result)
+    return result
+
+
+def _r_receiver_is_non_callable(
+    source: _RSource,
+    position: int,
+    delimiter_pairs: dict[int, int] | None,
+) -> bool:
     text = source.text
     cursor = position - 1
     while cursor >= 0 and text[cursor].isspace():
@@ -1790,13 +1806,7 @@ def _r_expression_before_position_is_obviously_non_callable(
             ) or _r_expression_before_position_is_obviously_non_callable(source, opener_position, delimiter_pairs)
         if not _r_expression_start_has_valid_boundary(source, opener_position, delimiter_pairs):
             return True
-        # A matched group at the start of this expression has no preceding identifier.
-        # Keep the separate continuation analysis for incomplete fragments.
-        opener_prefix = (
-            None
-            if opener_position == 0 and delimiter_pairs is not None
-            else _r_identifier_before_position(source, opener_position)
-        )
+        opener_prefix = _r_identifier_before_position(source, opener_position)
         if opener_prefix is not None and opener_prefix not in {"else", "repeat"}:
             return not _r_token_can_start_call(opener_prefix)
         return not _r_delimited_expression_can_start_call(source, opener_position, cursor, delimiter_pairs)
@@ -1918,8 +1928,11 @@ def _r_open_bracket_starts_subscript(
                 source, expression_start, cursor, delimiter_pairs, allow_equal_assignment=True
             ):
                 return False
-        opener_prefix = _r_identifier_before_position(source, opener_position)
-        return opener_prefix is None
+        # Don't suppress a credential in a leading grouped subscript when
+        # the fragment also contains a separate statement.
+        if opener_position == 0 and len(source.statement_starts) > 1:
+            return False
+        return _r_identifier_before_position(source, opener_position) is None
     if text[cursor] == "}":
         opener_position = _r_matching_open_delimiter_position(source, cursor, delimiter_pairs)
         if opener_position is None or not _r_expression_start_has_valid_boundary(
@@ -2003,7 +2016,7 @@ def _r_identifier_span_before_position(
             return None
         cursor = span_start - 1
 
-    if not (text[cursor].isalnum() or text[cursor] in "._"):
+    if cursor < 0 or not (text[cursor].isalnum() or text[cursor] in "._"):
         return None
     token_end = cursor + 1
     while cursor >= 0 and (text[cursor].isalnum() or text[cursor] in "._"):

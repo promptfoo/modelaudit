@@ -1,1 +1,1 @@
-R scans now preserve execution findings after a grouped call such as `(list)(token = "standard")` at the start of a fragment. Repeated subscripts share the same literal analysis.
+R scans now reuse checks for chained calls and repeated subscripts. Grouped calls such as `(list)(token = "standard")` can span commented lines without hiding later execution findings.
