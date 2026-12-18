@@ -25,8 +25,8 @@ import modelaudit.core as core_module
 from modelaudit.cache import get_cache_manager, reset_cache_manager
 from modelaudit.cache.optimized_config import build_cache_version_context
 from modelaudit.integrations.sarif_formatter import format_sarif_output
+from modelaudit.scanners import _hdf5_attributes, keras_utils
 from modelaudit.scanners import keras_h5_scanner as keras_h5_scanner_module
-from modelaudit.scanners import keras_utils
 from modelaudit.scanners.base import DEFAULT_MAX_FILE_READ_SIZE, INCONCLUSIVE_SCAN_OUTCOME, CheckStatus, IssueSeverity
 from modelaudit.scanners.keras_h5_scanner import KerasH5Scanner
 from modelaudit.utils.file.hdf5 import HDF5_MAGIC, find_hdf5_signature_offset, hdf5_metadata_checksum
@@ -2577,11 +2577,12 @@ def test_keras_h5_metadata_extract_counts_internal_soft_link_weights(tmp_path: P
     assert "model_weights_external_reference" not in metadata
 
 
-def test_keras_h5_metadata_extract_does_not_follow_soft_link_to_external_link(tmp_path: Path) -> None:
+@pytest.mark.parametrize("target", ["/outside", "/outside/dense", "/alias/dense"])
+def test_keras_h5_metadata_extract_does_not_follow_soft_link_to_external_link(tmp_path: Path, target: str) -> None:
     """A SoftLink alias must not hide an external model_weights target."""
     external_path = tmp_path / "external_weights.h5"
     with h5py.File(external_path, "w") as external_file:
-        external_file.create_dataset("weights", data=[1.0, 2.0, 3.0])
+        external_file.create_dataset("weights/dense/kernel", data=[1.0, 2.0, 3.0])
 
     model_path = tmp_path / "metadata_soft_link_to_external.h5"
     with h5py.File(model_path, "w") as f:
@@ -2592,7 +2593,8 @@ def test_keras_h5_metadata_extract_does_not_follow_soft_link_to_external_link(tm
             }
         )
         f["outside"] = h5py.ExternalLink(external_path.name, "/weights")
-        f["model_weights"] = h5py.SoftLink("/outside")
+        f["alias"] = h5py.SoftLink("/outside")
+        f["model_weights"] = h5py.SoftLink(target)
 
     metadata = KerasH5Scanner().extract_metadata(str(model_path))
 
@@ -2924,6 +2926,104 @@ def test_keras_h5_scanner_legacy_h5py_traversal_flags_dangling_external_link(
             "filename": "missing_external_source.h5",
             "path": "/payload",
         },
+    ]
+
+
+@pytest.mark.parametrize("layout", ["soft", "relative", "weight_names", "layer_names", "layers"])
+def test_external_hdf5_path_components_are_reported_without_opening_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str
+) -> None:
+    neighbor = tmp_path / "neighbor.h5"
+    with h5py.File(neighbor, "w") as f:
+        f.create_dataset("weights/kernel", data=[1.0])
+        f.create_group("weights/dense").attrs["weight_names"] = [b"kernel"]
+    path = tmp_path / "linked.weights.h5"
+    with h5py.File(path, "w") as f:
+        f["outside"] = h5py.ExternalLink(neighbor.name, "/weights")
+        if layout == "layer_names":
+            f.attrs["layer_names"] = [b"outside/dense"]
+            expected = "/outside/dense"
+        elif layout == "weight_names":
+            f.attrs["layer_names"] = [b"dense"]
+            f.create_group("dense").attrs["weight_names"] = [b"/outside/kernel"]
+            expected = "/outside/kernel"
+        elif layout == "layers":
+            f["layers"] = h5py.SoftLink("/outside/dense")
+            expected = "/layers"
+        else:
+            group = f.create_group("layers/dense/vars")
+            if layout == "relative":
+                f.create_group("local")["alias"] = h5py.SoftLink("/outside")
+                group["0"] = h5py.SoftLink("/local/relative/kernel")
+                f["local/relative"] = h5py.SoftLink("alias")
+            else:
+                group["0"] = h5py.SoftLink("/outside/kernel")
+            expected = "/layers/dense/vars/0"
+
+    original_get = h5py.Group.get
+    unsafe_probes: list[str] = []
+
+    def guarded_get(group: Any, name: str, default: Any = None, getclass: bool = False, getlink: bool = False) -> Any:
+        components = name.strip("/").split("/")
+        links = {"relative", "alias", "outside"}
+        if links.intersection(components[:-1]) or (components[-1] in links and not getlink):
+            unsafe_probes.append(name)
+            return None
+        return original_get(group, name, default=default, getclass=getclass, getlink=getlink)
+
+    monkeypatch.setattr(h5py.Group, "get", guarded_get)
+    result = KerasH5Scanner().scan(str(path))
+    assert not unsafe_probes
+    issues = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2026-1669"]
+    assert len(issues) == 1
+    assert issues[0].details["external_references"] == [
+        {"kind": "ExternalLink", "hdf5_path": expected, "filename": neighbor.name, "path": "/weights"}
+    ]
+
+
+def test_attribute_worker_rechecks_intermediate_links(tmp_path: Path) -> None:
+    neighbor = tmp_path / "neighbor.h5"
+    with h5py.File(neighbor, "w") as f:
+        f.create_group("weights/dense").attrs["weight_names"] = [b"kernel"]
+    with h5py.File(tmp_path / "reopened.h5", "w") as f:
+        f["outside"] = h5py.ExternalLink(neighbor.name, "/weights")
+        result = _hdf5_attributes._read_one(
+            f, 256, "/outside/dense", attr_name="weight_names", mode="names", max_bytes=512, max_items=8
+        )
+    assert result == {"status": "error", "reason": "object_missing"}
+
+
+def test_hdf5_path_component_limit_preserves_sibling_findings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "bounded.weights.h5"
+    with h5py.File(path, "w") as f:
+        group = f.create_group("layers/dense/vars")
+        group["0"] = h5py.SoftLink("/a/b/c/d/e")
+        group["1"] = h5py.ExternalLink("external.h5", "/weights")
+        f.create_dataset("a/b/c/d/e", data=[1.0])
+    monkeypatch.setattr(KerasH5Scanner, "_MAX_HDF5_PATH_COMPONENTS", 5)
+    result = KerasH5Scanner().scan(str(path))
+    assert "keras_h5_external_reference_analysis_limit_exceeded" in result.metadata["scan_outcome_reasons"]
+    assert [ref["hdf5_path"] for issue in result.issues for ref in issue.details.get("external_references", [])] == [
+        "/layers/dense/vars/1"
+    ]
+
+
+def test_internal_hdf5_path_components_keep_later_findings(tmp_path: Path) -> None:
+    path = tmp_path / "aliases.weights.h5"
+    with h5py.File(path, "w") as f:
+        f.create_dataset("local/group/kernel", data=[1.0])
+        f["local/alias"] = h5py.SoftLink("group")
+        group = f.create_group("layers/dense/vars")
+        group["0"] = h5py.SoftLink("/local/alias/kernel")
+    result = KerasH5Scanner().scan(str(path))
+    assert result.success
+    assert not any(issue.details.get("external_references") for issue in result.issues)
+
+    with h5py.File(path, "a") as f:
+        f["layers/dense/vars/1"] = h5py.ExternalLink("other.h5", "/weights")
+    result = KerasH5Scanner().scan(str(path))
+    assert [ref["hdf5_path"] for issue in result.issues for ref in issue.details.get("external_references", [])] == [
+        "/layers/dense/vars/1"
     ]
 
 

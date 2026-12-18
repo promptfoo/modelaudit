@@ -144,9 +144,16 @@ def _jsonable(value: Any) -> Any:
 
 def _read_one(h5_file: Any, max_text_chars: int, object_path: str, **request: Any) -> dict[str, Any]:
     try:
-        obj = h5_file if object_path in {"", "/"} else h5_file.get(object_path, getlink=False)
-        if obj is None:
-            return {"status": "error", "reason": "object_missing"}
+        import h5py
+
+        # Recheck the hard-link path on the worker's newly opened file.
+        obj = h5_file
+        for part in object_path.split("/"):
+            if not part or part == ".":
+                continue
+            if not isinstance(obj.get(part, getlink=True), h5py.HardLink):
+                return {"status": "error", "reason": "object_missing"}
+            obj = obj.get(part, getlink=False)
         result = read_attribute(obj.attrs, max_text_chars=max_text_chars, isolated=True, **request)
         if result["status"] == "value":
             if request["mode"] == "raw":
