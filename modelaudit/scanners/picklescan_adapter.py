@@ -334,12 +334,18 @@ def pickle_report_to_scan_result(
             details={"pickle_source": report.source},
         )
 
-    if report.status == ScanStatus.ERROR:
-        success = has_only_parse_errors
-    else:
-        success = report.status in (ScanStatus.COMPLETE, ScanStatus.INCONCLUSIVE) and (
-            not has_incomplete_coverage or report.has_security_findings
+    # A provider may finish assessing coverage while yielding import references.
+    success = (
+        (report.status == ScanStatus.COMPLETE and not has_incomplete_coverage)
+        or (
+            report.has_security_findings
+            and (
+                report.status == ScanStatus.INCONCLUSIVE
+                or (report.status == ScanStatus.COMPLETE and bool(incomplete_notice_reasons))
+            )
         )
+        or (report.status == ScanStatus.ERROR and has_only_parse_errors)
+    )
     result.finish(success=success)
     return result
 

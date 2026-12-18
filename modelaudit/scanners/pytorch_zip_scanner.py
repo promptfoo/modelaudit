@@ -8318,8 +8318,8 @@ class PyTorchZipScanner(BaseScanner):
 
         read_prefix = self._prefix_reader(zip_file, entry, "executable member content probe", result)
         prefix = read_prefix(_EXECUTABLE_MEMBER_PROBE_BYTES)
-        rule_code = executable_archive_member_content_rule_code_from_bytes(prefix)
-        if rule_code or not prefix.startswith(b"MZ"):
+        rule_code = executable_archive_member_content_rule_code_from_bytes(prefix[:_EXECUTABLE_MEMBER_PROBE_BYTES])
+        if rule_code or prefix[:2] != b"MZ":
             return rule_code, None
         outcome = probe_executable_archive_member_signature(
             read_prefix, prefix=prefix, file_size=lambda: entry.file_size

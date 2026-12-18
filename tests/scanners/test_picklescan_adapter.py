@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import pickle
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -1876,7 +1876,6 @@ def test_pickle_report_to_scan_result_keeps_parse_errors_inconclusive() -> None:
 
 
 def test_deferred_errors_cannot_make_an_incomplete_scan_look_clean() -> None:
-    from collections.abc import Iterator
 
     class PendingErrors(tuple[ScanError, ...]):
         ready = False
@@ -2001,7 +2000,6 @@ def test_executorch_scanner_does_not_duplicate_member_path_in_pickle_locations(t
 
 
 def test_member_context_reads_issues_after_checks_finish() -> None:
-    from collections.abc import Iterator
 
     from modelaudit.scanner_results import Check, Issue
 
@@ -2229,7 +2227,6 @@ def test_picklescan_maps_unhashable_provider_labels(field: str, value: str, code
 
 
 def test_picklescan_consumes_error_page_before_reporting_findings() -> None:
-    from collections.abc import Iterator
 
     class PagedErrors(tuple[ScanError, ...]):
         available = 1
@@ -2254,6 +2251,25 @@ def test_picklescan_consumes_error_page_before_reporting_findings() -> None:
     assert result.metadata["operational_error_reason"] == "io_error"
     assert [issue.rule_code for issue in result.issues] == ["S902", "S902", "S901"]
     assert result.issues[-1].severity == IssueSeverity.WARNING
+
+
+def test_pickle_report_cannot_cache_late_inconclusive_status() -> None:
+    class ProviderReport(PickleReport):
+        def to_dict(self) -> dict[str, Any]:
+            page = super().to_dict()
+            report = self
+
+            class References(list[Any]):
+                def __iter__(self) -> Iterator[Any]:
+                    yield from super().__iter__()
+                    object.__setattr__(report, "status", ScanStatus.INCONCLUSIVE)
+
+            page["metadata"]["import_references"] = References()
+            return page
+
+    result = pickle_report_to_scan_result(ProviderReport("model.pkl", ScanStatus.COMPLETE, SafetyVerdict.CLEAN))
+    assert not result.success
+    assert not should_cache_scan_result(result.to_dict())
 
 
 def test_pickle_report_retains_coverage_while_reading_metadata() -> None:

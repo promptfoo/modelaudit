@@ -536,7 +536,7 @@ def _probe_executable_prefix(
     required = pe_offset + len(_PORTABLE_EXECUTABLE_SIGNATURE)
     if required > len(prefix) and read_prefix is not None:
         prefix = read_prefix(required)
-    if prefix.startswith(_PORTABLE_EXECUTABLE_SIGNATURE, pe_offset):
+    if len(prefix) >= required and prefix[pe_offset:required] == _PORTABLE_EXECUTABLE_SIGNATURE:
         return _ExecutableMemberProbe("detected", "S501")
     return _ExecutableMemberProbe("absent")
 
@@ -563,14 +563,15 @@ def _probe_cached_prefix(
     """Retry a short MZ probe unless it already covers the whole member."""
 
     def expand(required: int) -> bytes:
-        # A short read can update the member size for the next probe.
-        size = file_size() if callable(file_size) else file_size
-        if required <= len(prefix) or (size is not None and len(prefix) >= size):
+        if required <= len(prefix):
+            return prefix
+        # A short read can update the size. An invalid provider result must fail closed.
+        if file_size is not None and len(prefix) >= (file_size() if callable(file_size) else file_size):
             return prefix
         return read_prefix(required)
 
     limit = _EXECUTABLE_ARCHIVE_MEMBER_MAGIC_READ_BYTES
-    if prefix.startswith(b"MZ") and len(prefix) < limit:
+    if len(prefix) < limit and prefix[:2] == b"MZ":
         prefix = max(prefix, expand(limit), key=len)
     return _probe_executable_prefix(prefix[:limit], read_prefix=expand)
 
