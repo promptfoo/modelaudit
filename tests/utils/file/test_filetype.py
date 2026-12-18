@@ -2666,6 +2666,45 @@ def test_detect_generic_depth_budget_without_mxnet_hint_fails_closed(
     _assert_full_and_magic_format(model_path, MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT)
 
 
+@pytest.mark.parametrize(
+    ("members", "expected"),
+    [
+        (b'"metadata":{}', None),
+        (b'"nodes":[{"op":"Custom","name":"load"}],"arg_nodes":[],"heads":[]', "mxnet"),
+        (
+            b'"nodes":[{"op":"Custom","name":"load"}],"nodes":[],"arg_nodes":[],"heads":[]',
+            MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT,
+        ),
+    ],
+)
+def test_mxnet_local_json_continues_past_padding_once(
+    monkeypatch: pytest.MonkeyPatch, members: bytes, expected: str | None
+) -> None:
+    monkeypatch.setattr(file_detection, "_MXNET_SYMBOL_PREFIX_MAX_VALUES", 3)
+    probe = b'{"padding":[0,1,2,3],' + members + b"}"
+    diagnostics: dict[str, Any] = {}
+    skip_string = file_detection._json_probe_skip_string
+    padding_reads = 0
+
+    def count_padding_reads(data: bytes, offset: int, *, strict: bool = True) -> int | None:
+        nonlocal padding_reads
+        if offset == 1:
+            padding_reads += 1
+        return skip_string(data, offset, strict=strict)
+
+    monkeypatch.setattr(file_detection, "_json_probe_skip_string", count_padding_reads)
+    route = file_detection._detect_mxnet_symbol_prefix_route(probe, sample_is_prefix=False, diagnostics=diagnostics)
+    assert route == expected
+    assert diagnostics == {
+        "probe_stop": "value_limit",
+        "probe_bytes": len(probe),
+        "probe_limit": 3,
+        "values_visited": 4,
+        "mxnet_hint_seen": False,
+    }
+    assert padding_reads == 1
+
+
 def test_detect_generic_json_value_budget_without_mxnet_hint_remains_unclaimed(tmp_path: Path) -> None:
     model_path = tmp_path / "many-values.json"
     model_path.write_text('{"metadata":[' + ",".join('""' for _ in range(5000)) + "]}", encoding="utf-8")

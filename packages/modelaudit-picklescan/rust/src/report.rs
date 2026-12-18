@@ -56,7 +56,7 @@ pub(crate) type FindingDedupeKey = (
 );
 
 impl Finding {
-    pub(crate) fn is_nested_budget_global(&self) -> bool {
+    fn is_nested_budget_global(&self) -> bool {
         self.rule_code == Some("POST_BUDGET_GLOBAL")
             && self.details.iter().any(|(key, _)| *key == "nested_details")
     }

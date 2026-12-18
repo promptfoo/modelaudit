@@ -33,6 +33,8 @@ from ._h5py import HAS_H5PY, h5py
 from ._hdf5_references import HDF5References
 from .base import DEFAULT_MAX_FILE_READ_SIZE, IssueSeverity, ScanResult
 from .keras_utils import (
+    DANGEROUS_CONFIG_MODULE_ROOTS,
+    KERAS_API_MODULES,
     BaseKerasScanner,
     KerasConfigScope,
     LayerCounts,
@@ -57,6 +59,21 @@ _KERAS_POST_OR_LOCAL_SUFFIX_PATTERN = re.compile(
     rf"(?i)^(?:{_KERAS_LOCAL_VERSION_SUFFIX}|"
     rf"{_KERAS_POST_SUFFIX}(?:{_KERAS_DEV_SUFFIX})?(?:{_KERAS_LOCAL_VERSION_SUFFIX})?)$"
 )
+
+
+_Release = tuple[int, int, int]
+
+
+def _affected_version(version: str | None, *ranges: tuple[_Release, _Release]) -> bool | None:
+    """Include prereleases of each fix. Treat two-part versions as patch zero."""
+    if not isinstance(version, str) or not (match := re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?(.*)$", version.strip())):
+        return None
+    release = int(match[1]), int(match[2]), int(match[3] or "0")
+    suffix = match[4].strip().lower()
+    prerelease = bool(_KERAS_PRERELEASE_SUFFIX_PATTERN.fullmatch(suffix))
+    if suffix and not prerelease and not _KERAS_POST_OR_LOCAL_SUFFIX_PATTERN.fullmatch(suffix):
+        return None
+    return any(start <= release < fix or (release == fix and prerelease) for start, fix in ranges)
 
 
 class KerasH5Scanner(BaseKerasScanner):
@@ -97,20 +114,12 @@ class KerasH5Scanner(BaseKerasScanner):
         }
     )
     _SAFE_LAMBDA_MODULE_FUNCTIONS: ClassVar[dict[str, frozenset[str]]] = {
-        "keras.backend": _SAFE_K_BACKEND_LAMBDA_FUNCTIONS,
-        "keras.activations": _SAFE_KERAS_ACTIVATION_FUNCTIONS,
+        **dict.fromkeys((f"{root}.backend" for root in KERAS_API_MODULES), _SAFE_K_BACKEND_LAMBDA_FUNCTIONS),
+        **dict.fromkeys((f"{root}.activations" for root in KERAS_API_MODULES), _SAFE_KERAS_ACTIVATION_FUNCTIONS),
         "keras.ops": frozenset({"abs", "identity", "normalize", "relu", "sigmoid", "softmax", "tanh"}),
         "tensorflow": frozenset({"abs", "identity", "sigmoid", "tanh"}),
-        "tensorflow.keras.activations": _SAFE_KERAS_ACTIVATION_FUNCTIONS,
-        "tensorflow.keras.backend": _SAFE_K_BACKEND_LAMBDA_FUNCTIONS,
         "tensorflow.math": frozenset({"abs", "sigmoid", "tanh"}),
         "tensorflow.nn": _SAFE_TF_NN_LAMBDA_FUNCTIONS,
-        "tensorflow.python.keras.activations": _SAFE_KERAS_ACTIVATION_FUNCTIONS,
-        "tensorflow.python.keras.backend": _SAFE_K_BACKEND_LAMBDA_FUNCTIONS,
-        "tf.keras.activations": _SAFE_KERAS_ACTIVATION_FUNCTIONS,
-        "tf.keras.backend": _SAFE_K_BACKEND_LAMBDA_FUNCTIONS,
-        "tf_keras.activations": _SAFE_KERAS_ACTIVATION_FUNCTIONS,
-        "tf_keras.backend": _SAFE_K_BACKEND_LAMBDA_FUNCTIONS,
     }
     _TRUSTED_LAMBDA_LAYER_CLASSES: ClassVar[frozenset[str]] = frozenset(
         {
@@ -134,40 +143,7 @@ class KerasH5Scanner(BaseKerasScanner):
             "tf_keras.src.layers.core.lambda_layer.Lambda",
         }
     )
-    _DANGEROUS_LAMBDA_MODULE_TOKENS: ClassVar[frozenset[str]] = frozenset(
-        {
-            "__builtin__",
-            "__builtins__",
-            "builtins",
-            "code",
-            "codeop",
-            "commands",
-            "compileall",
-            "ctypes",
-            "distutils",
-            "http",
-            "importlib",
-            "marshal",
-            "multiprocessing",
-            "os",
-            "pdb",
-            "pickle",
-            "pip",
-            "profile",
-            "pty",
-            "runpy",
-            "setuptools",
-            "shutil",
-            "signal",
-            "socket",
-            "subprocess",
-            "sys",
-            "tempfile",
-            "threading",
-            "trace",
-            "webbrowser",
-        }
-    )
+    _DANGEROUS_LAMBDA_MODULE_TOKENS = DANGEROUS_CONFIG_MODULE_ROOTS | {"__builtins__"}
     _EXACT_DANGEROUS_LAMBDA_MODULES: ClassVar[frozenset[str]] = frozenset(
         {
             "_ctypes",
@@ -188,28 +164,6 @@ class KerasH5Scanner(BaseKerasScanner):
             "posix",
         }
     )
-    _DANGEROUS_LAMBDA_FUNCTION_NAMES: ClassVar[frozenset[str]] = frozenset(
-        {
-            "__import__",
-            "attrgetter",
-            "compile",
-            "eval",
-            "eagerpyfunc",
-            "exec",
-            "load_file_system_library",
-            "load_library",
-            "load_op_library",
-            "open",
-            "popen",
-            "numpy_function",
-            "py_func",
-            "py_function",
-            "pyfunc",
-            "pyfuncstateless",
-            "spawn",
-            "system",
-        }
-    )
     _ALWAYS_DANGEROUS_LAMBDA_FUNCTION_NAMES: ClassVar[frozenset[str]] = frozenset(
         {
             "eagerpyfunc",
@@ -223,10 +177,8 @@ class KerasH5Scanner(BaseKerasScanner):
             "pyfuncstateless",
         }
     )
-    _DANGEROUS_LAMBDA_MODULE_FUNCTION_PAIRS: ClassVar[frozenset[tuple[str, str]]] = frozenset(
-        {
-            ("io", "open"),
-        }
+    _UNQUALIFIED_DANGEROUS_FUNCTIONS = frozenset(
+        {"__import__", "attrgetter", "compile", "eval", "exec", "open", "popen", "spawn", "system"}
     )
     _KERAS_WEIGHT_ROOT_GROUPS: ClassVar[frozenset[str]] = frozenset({"model_weights", "optimizer_weights"})
     _KERAS_WEIGHT_ROOT_ATTRS: ClassVar[frozenset[str]] = frozenset({"layer_names", "weight_names"})
@@ -1310,7 +1262,7 @@ class KerasH5Scanner(BaseKerasScanner):
             details["virtual_dataset_sources_truncated"] = refs.sources_truncated
 
         display_keras_version = redact_evidence_string(keras_version) if isinstance(keras_version, str) else None
-        vuln_status = self._is_vulnerable_to_cve_2026_1669(keras_version) if isinstance(keras_version, str) else None
+        vuln_status = _affected_version(keras_version, ((3, 0, 0), (3, 12, 1)), ((3, 13, 0), (3, 13, 2)))
         if isinstance(keras_version, str):
             details["keras_version"] = display_keras_version
         if vuln_status is True:
@@ -1544,14 +1496,10 @@ class KerasH5Scanner(BaseKerasScanner):
 
     def _check_lambda_version(self, result: ScanResult, layer_name: str) -> None:
         version = self._current_h5_keras_version
-        self._report_lambda_injection(
-            result,
-            layer_name,
-            self._is_vulnerable_to_cve_2024_3660(version) if isinstance(version, str) else None,
-        )
+        self._report_lambda_injection(result, layer_name, _affected_version(version, ((0, 0, 0), (2, 13, 0))))
 
         # CVE-2025-9905: H5 deserialization can silently ignore safe_mode=True.
-        vulnerable = self._is_vulnerable_to_cve_2025_9905(version) if isinstance(version, str) else None
+        vulnerable = _affected_version(version, ((3, 0, 0), (3, 11, 3)))
         keras_version = result.metadata.get("keras_version")
         location = f"{self.current_file_path} (layer: {layer_name})"
         details = {"layer_class": "Lambda", "layer_name": layer_name, "keras_version": keras_version}
@@ -1886,99 +1834,25 @@ class KerasH5Scanner(BaseKerasScanner):
             references.append((module_value, function_value))
         return references
 
-    @staticmethod
-    def _is_vulnerable_to_cve_2024_3660(version: str) -> bool | None:
-        """Return True/False for parseable Keras versions, else None.
-
-        Handles two-part versions (e.g. "2.10") by treating missing patch as 0.
-        """
-        parsed_version = KerasH5Scanner._parse_keras_version_components(version)
-        if parsed_version is None:
-            return None
-
-        version_tuple, is_prerelease = parsed_version
-        return version_tuple < (2, 13, 0) or (version_tuple == (2, 13, 0) and is_prerelease)
-
-    @staticmethod
-    def _is_vulnerable_to_cve_2026_1669(version: str) -> bool | None:
-        """Return True/False for parseable Keras versions, else None."""
-        parsed_version = KerasH5Scanner._parse_keras_version_components(version)
-        if parsed_version is None:
-            return None
-
-        version_tuple, is_prerelease = parsed_version
-        return (
-            (3, 0, 0) <= version_tuple < (3, 12, 1)
-            or (version_tuple == (3, 12, 1) and is_prerelease)
-            or (3, 13, 0) <= version_tuple < (3, 13, 2)
-            or (version_tuple == (3, 13, 2) and is_prerelease)
-        )
-
-    @staticmethod
-    def _is_vulnerable_to_cve_2025_9905(version: str) -> bool | None:
-        """Return True/False for parseable Keras versions, else None."""
-        parsed_version = KerasH5Scanner._parse_keras_version_components(version)
-        if parsed_version is None:
-            return None
-
-        version_tuple, is_prerelease = parsed_version
-        if version_tuple[0] != 3 or version_tuple < (3, 0, 0):
-            return False
-
-        fix_version = (3, 11, 3)
-        return version_tuple < fix_version or (version_tuple == fix_version and is_prerelease)
-
-    @staticmethod
-    def _parse_keras_version_components(version: str) -> tuple[tuple[int, int, int], bool] | None:
-        """Parse a Keras version and preserve prerelease status for fix-boundary comparisons."""
-        version_match = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?(.*)$", version.strip())
-        if not version_match:
-            return None
-
-        major = int(version_match.group(1))
-        minor = int(version_match.group(2))
-        patch = int(version_match.group(3) or "0")
-        suffix = (version_match.group(4) or "").strip().lower()
-
-        if not suffix:
-            return (major, minor, patch), False
-
-        if _KERAS_PRERELEASE_SUFFIX_PATTERN.fullmatch(suffix):
-            return (major, minor, patch), True
-
-        if _KERAS_POST_OR_LOCAL_SUFFIX_PATTERN.fullmatch(suffix):
-            return (major, minor, patch), False
-
-        return None
-
     @classmethod
     def _is_lambda_module_reference_dangerous(cls, module_name: Any, function_name: Any) -> bool:
         """Return True when a Lambda module/function reference resolves to a risky symbol."""
+        module = module_name.strip() if isinstance(module_name, str) else ""
         if isinstance(function_name, str):
-            normalized_function_name = function_name.strip().lower()
-            function_tokens = {
-                token.strip() for token in re.split(r"[^0-9A-Za-z_]+", normalized_function_name) if token.strip()
-            }
-            normalized_module_name = module_name.strip().lower() if isinstance(module_name, str) else ""
-            function_leaf = normalized_function_name.rsplit(".", 1)[-1]
-            if (normalized_module_name, function_leaf) in cls._DANGEROUS_LAMBDA_MODULE_FUNCTION_PAIRS:
+            function = function_name.strip().lower()
+            if module.lower() == "io" and function.rpartition(".")[2] == "open":
                 return True
-            if function_tokens & cls._ALWAYS_DANGEROUS_LAMBDA_FUNCTION_NAMES:
+            tokens = re.split(r"[^0-9A-Za-z_]+", function)
+            if not cls._ALWAYS_DANGEROUS_LAMBDA_FUNCTION_NAMES.isdisjoint(tokens):
                 return True
-            if (
-                not isinstance(module_name, str) or not module_name.strip()
-            ) and function_tokens & cls._DANGEROUS_LAMBDA_FUNCTION_NAMES:
+            if not module and not cls._UNQUALIFIED_DANGEROUS_FUNCTIONS.isdisjoint(tokens):
                 return True
 
-        if not isinstance(module_name, str):
-            return False
-
-        normalized_module_name = module_name.strip()
-        if normalized_module_name in cls._EXACT_DANGEROUS_LAMBDA_MODULES:
+        if module in cls._EXACT_DANGEROUS_LAMBDA_MODULES:
             return True
-
-        module_tokens = {token.strip().lower() for token in re.split(r"[^0-9A-Za-z_]+", module_name) if token.strip()}
-        return bool(module_tokens & cls._DANGEROUS_LAMBDA_MODULE_TOKENS)
+        return any(
+            token.lower() in cls._DANGEROUS_LAMBDA_MODULE_TOKENS for token in re.split(r"[^0-9A-Za-z_]+", module)
+        )
 
     @staticmethod
     def _safe_lambda_number(node: ast.AST, *, allow_zero: bool = True) -> bool:
@@ -2010,75 +1884,40 @@ class KerasH5Scanner(BaseKerasScanner):
         if not isinstance(lambda_node, ast.Lambda):
             return False
         args = lambda_node.args
-        if (
-            len(args.args) != 1
-            or args.posonlyargs
-            or args.kwonlyargs
-            or args.vararg is not None
-            or args.kwarg is not None
-            or args.defaults
-            or args.kw_defaults
-        ):
+        if len(args.args) != 1 or args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg or args.defaults:
             return False
-        argument_name = args.args[0].arg
+        argument = args.args[0].arg
 
-        body = lambda_node.body
-        if isinstance(body, ast.BinOp) and isinstance(body.left, ast.Name) and body.left.id == argument_name:
-            if isinstance(body.op, ast.Mult):
-                return cls._safe_lambda_number(body.right)
-            if isinstance(body.op, ast.Div):
-                return cls._safe_lambda_number(body.right, allow_zero=False)
-
-        if (
-            isinstance(body, ast.BinOp)
-            and isinstance(body.op, ast.Div)
-            and cls._safe_lambda_number(body.right, allow_zero=False)
-            and isinstance(body.left, ast.BinOp)
-            and isinstance(body.left.op, ast.Sub)
-            and isinstance(body.left.left, ast.Name)
-            and body.left.left.id == argument_name
-        ):
-            return cls._safe_lambda_number(body.left.right)
-
-        if not isinstance(body, ast.Call) or body.keywords or len(body.args) != 1:
-            return False
-        if (
-            not isinstance(body.args[0], ast.Name)
-            or body.args[0].id != argument_name
-            or not isinstance(body.func, ast.Attribute)
-        ):
-            return False
-
-        if isinstance(body.func.value, ast.Name) and body.func.value.id == "K":
-            return body.func.attr in cls._SAFE_K_BACKEND_LAMBDA_FUNCTIONS
-        return (
-            isinstance(body.func.value, ast.Attribute)
-            and body.func.value.attr == "nn"
-            and isinstance(body.func.value.value, ast.Name)
-            and body.func.value.value.id == "tf"
-            and body.func.attr in cls._SAFE_TF_NN_LAMBDA_FUNCTIONS
-        )
+        match lambda_node.body:
+            case ast.BinOp(left=ast.Name(id=name), op=ast.Mult(), right=value) if name == argument:
+                return cls._safe_lambda_number(value)
+            case ast.BinOp(left=numerator, op=ast.Div(), right=divisor):
+                if not cls._safe_lambda_number(divisor, allow_zero=False):
+                    return False
+                if isinstance(numerator, ast.Name):
+                    return numerator.id == argument
+                match numerator:
+                    case ast.BinOp(left=ast.Name(id=name), op=ast.Sub(), right=offset) if name == argument:
+                        return cls._safe_lambda_number(offset)
+            case ast.Call(func=target, args=[ast.Name(id=name)], keywords=[]) if name == argument:
+                match target:
+                    case ast.Attribute(value=ast.Name(id="K"), attr=func):
+                        return func in cls._SAFE_K_BACKEND_LAMBDA_FUNCTIONS
+                    case ast.Attribute(value=ast.Attribute(value=ast.Name(id="tf"), attr="nn"), attr=func):
+                        return func in cls._SAFE_TF_NN_LAMBDA_FUNCTIONS
+        return False
 
     @classmethod
     def _is_lambda_module_reference_allowlisted(cls, module_name: Any, function_name: Any) -> bool:
         """Return True for explicitly safe functions from trusted framework roots."""
-        if (
-            not isinstance(module_name, str)
-            or not module_name.strip()
-            or not isinstance(function_name, str)
-            or not function_name.strip()
-        ):
+        if not isinstance(module_name, str) or not isinstance(function_name, str):
             return False
-        normalized_module = module_name.strip()
-        normalized_function = function_name.strip()
-        if (
-            module_name != normalized_module
-            or normalized_module != normalized_module.lower()
-            or function_name != normalized_function
-            or normalized_function != normalized_function.lower()
-        ):
+        # Require exact spellings, including case and whitespace, even for str subclasses.
+        module = module_name.strip()
+        function = function_name.strip()
+        if module_name != module or function_name != function:
             return False
-        return normalized_function in cls._SAFE_LAMBDA_MODULE_FUNCTIONS.get(normalized_module, frozenset())
+        return function in cls._SAFE_LAMBDA_MODULE_FUNCTIONS.get(module, ())
 
     def _check_config_for_suspicious_strings(
         self,

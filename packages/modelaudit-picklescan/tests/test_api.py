@@ -8567,6 +8567,27 @@ def test_post_budget_nested_matches_retain_independent_reduce_evidence() -> None
 
     hits = [f for f in report.findings if f.rule_code == "POST_BUDGET_GLOBAL"]
     assert [f.details["nested_details"]["reduce_proximate"] for f in hits] == [False, True]
+    assert hits[0].message != hits[1].message
+
+
+@pytest.mark.parametrize("encoded", [False, True])
+def test_post_budget_references_survive_merging_independent_member_reports(encoded: bool) -> None:
+    def scan_member(tail: bytes) -> Finding:
+        data = b"\x80\x04N0N0" + tail
+        if encoded:
+            data = pickle.dumps(data.hex(), protocol=4)
+        report = scan_bytes(data, source="archive.pt:data.pkl", options=ScanOptions(max_opcodes=5))
+        return next(f for f in report.findings if f.rule_code == "POST_BUDGET_GLOBAL")
+
+    extension = scan_member(b"\x82\x01)R.")
+    system = scan_member(b"cos\nsystem\n)R.")
+    assert extension.location == system.location
+    assert extension.severity == system.severity == Severity.CRITICAL
+    assert extension.message != system.message
+    assert system.message == scan_member(b"cos\nsystem\n)R.").message
+    assert system.message != scan_member(b"cos\nsystem\n.").message
+    assert system.details["name"] == "system"
+    assert "system" not in system.message
 
 
 def test_scan_bytes_post_budget_tail_records_oversized_frame_tamper() -> None:

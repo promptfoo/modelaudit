@@ -3149,6 +3149,11 @@ def test_normalization_prefix_cannot_hide_a_trailing_command(tmp_path: Path, exp
     [
         "lambda x: K.get_value(x)",
         "lambda x: tf.nn.embedding_lookup(x)",
+        "lambda x: tf.nn.relu(other)",
+        "lambda x: tf.nn.relu(x, name='other')",
+        "lambda x: other.tf.nn.relu(x)",
+        "lambda x, *, y=1: K.softmax(x)",
+        "lambda x=1: K.softmax(x)",
     ],
 )
 def test_lambda_framework_helpers_outside_source_allowlist_fail_closed(

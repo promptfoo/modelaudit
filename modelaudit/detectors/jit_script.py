@@ -23,9 +23,9 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
 
 from modelaudit.detectors._jit_builtins import (
     _BUILTINS_MODULE_NAMES,
+    _SEQUENCE_LIMIT_REASON,
     _ClassInstanceBuiltinVisitor,
     _DangerousBuiltinCallVisitor,
-    _SequenceWorkLimit,
     _visit_callable_defaults,
 )
 from modelaudit.utils.helpers.evidence import format_evidence_string
@@ -221,7 +221,6 @@ _TYPED_PROOF_MEMBER_NAMES = frozenset(
 _TYPED_STATE_MEMBER_NAMES = _TYPED_PROOF_MEMBER_NAMES | frozenset({"_dlltype"})
 _EMBEDDED_PYTHON_BYTE_LIMIT_REASON = "jit_embedded_python_byte_limit"
 _EMBEDDED_PYTHON_SNIPPET_LIMIT_REASON = "jit_embedded_python_snippet_limit"
-_SEQUENCE_LIMIT_REASON = "jit_sequence_work_limit"
 _EMBEDDED_PYTHON_START_MARKERS = (
     b"def ",
     b"async def ",
@@ -13765,30 +13764,15 @@ class JITScriptDetector:
     @staticmethod
     def _dangerous_builtin_calls_in_tree(tree: ast.AST, *, limits: set[str] | None = None) -> set[str]:
         dangerous_builtins = set(DANGEROUS_BUILTINS)
-        observed: set[str] = set()
-        # Literal indexing can visit earlier elements, including in a callee's
-        # defaults. Ordinary arithmetic need not reconstruct intermediate sums.
-        ordered = any(
-            isinstance(child, ast.comprehension)
-            or (isinstance(child, ast.Subscript) and isinstance(child.value, (ast.List, ast.Tuple)))
-            for child in ast.walk(tree)
-        )
-        while True:
-            visitor = _DangerousBuiltinCallVisitor(dangerous_builtins, ordered=ordered)
-            class_visitor = _ClassInstanceBuiltinVisitor(dangerous_builtins, ordered=ordered)
+        visitor = _DangerousBuiltinCallVisitor(dangerous_builtins, limits=limits)
+        class_visitor = _ClassInstanceBuiltinVisitor(dangerous_builtins, limits=limits)
+        for analysis in (visitor, class_visitor):
             try:
-                visitor.visit(tree)
-                class_visitor.visit(tree)
-            except (_SequenceWorkLimit, RecursionError) as exc:
+                analysis.visit(tree)
+            except RecursionError:
                 if limits is not None:
                     limits.add(_SEQUENCE_LIMIT_REASON)
-                if ordered and isinstance(exc, _SequenceWorkLimit):
-                    # Different statements can mutate the same aliases. Retry
-                    # the entire tree from fresh bindings in one consistent mode.
-                    observed = visitor.findings | class_visitor.findings
-                    ordered = False
-                    continue
-            return observed | visitor.findings | class_visitor.findings
+        return visitor.findings | class_visitor.findings
 
     @staticmethod
     def _contextual_dangerous_builtin_sources(data: bytes, *, limits: set[str] | None = None) -> dict[str, str]:

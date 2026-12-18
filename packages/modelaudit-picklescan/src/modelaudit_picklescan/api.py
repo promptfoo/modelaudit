@@ -5735,12 +5735,25 @@ def _with_unanalyzed_call_graph_notices(
 
 
 def _finding_from_native_dict(raw_finding: Mapping[str, Any]) -> Finding:
+    message = str(raw_finding["message"])
+    rule_code = _optional_str(raw_finding.get("rule_code"))
+    details = dict(_mapping(raw_finding.get("details", {})))
+    if rule_code == "POST_BUDGET_GLOBAL":
+        # Older consumers merge by message and location across independent member
+        # scans. Distinguish references without echoing untrusted names into text.
+        inner = details
+        while "nested_details" in inner:
+            inner = inner["nested_details"]
+        reference = hashlib.sha256(f"{len(inner['module'])}:{inner['reduce_proximate']}:".encode())
+        reference.update(inner["module"].encode())
+        reference.update(inner["name"].encode())
+        message += f" (reference {reference.hexdigest()[:32]})"
     return Finding(
-        message=str(raw_finding["message"]),
+        message=message,
         severity=Severity(str(raw_finding["severity"])),
         location=_optional_str(raw_finding.get("location")),
-        rule_code=_optional_str(raw_finding.get("rule_code")),
-        details=dict(_mapping(raw_finding.get("details", {}))),
+        rule_code=rule_code,
+        details=details,
         why=_optional_str(raw_finding.get("why")),
     )
 

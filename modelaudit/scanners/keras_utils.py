@@ -183,33 +183,9 @@ _EXTRA_SAFE_KERAS_METRIC_IDENTIFIERS: frozenset[str] = frozenset(
         "tp",
     }
 )
-_TRUSTED_KERAS_ROOT_CLASS_MODULES: frozenset[str] = frozenset(
-    {
-        "keras",
-        "tensorflow.keras",
-        "tensorflow.python.keras",
-        "tf.keras",
-        "tf_keras",
-    }
-)
-_TRUSTED_KERAS_LAYER_CLASS_MODULES: frozenset[str] = frozenset(
-    {
-        "keras.layers",
-        "tensorflow.keras.layers",
-        "tensorflow.python.keras.layers",
-        "tf.keras.layers",
-        "tf_keras.layers",
-    }
-)
-_TRUSTED_KERAS_MODEL_CLASS_MODULES: frozenset[str] = frozenset(
-    {
-        "keras.models",
-        "tensorflow.keras.models",
-        "tensorflow.python.keras.models",
-        "tf.keras.models",
-        "tf_keras.models",
-    }
-)
+KERAS_API_MODULES = frozenset({"keras", "tensorflow.keras", "tensorflow.python.keras", "tf.keras", "tf_keras"})
+_TRUSTED_KERAS_LAYER_CLASS_MODULES = frozenset(f"{root}.layers" for root in KERAS_API_MODULES)
+_TRUSTED_KERAS_MODEL_CLASS_MODULES = KERAS_API_MODULES | frozenset(f"{root}.models" for root in KERAS_API_MODULES)
 
 
 def _normalize_keras_identifier(value: str) -> str:
@@ -223,10 +199,7 @@ def normalize_keras_layer_class(value: str) -> str:
     module_path, _, class_name = normalized.rpartition(".")
     normalized_module_path = module_path.lower()
     if class_name and (
-        (
-            class_name in KNOWN_SAFE_MODEL_CLASSES
-            and normalized_module_path in (_TRUSTED_KERAS_ROOT_CLASS_MODULES | _TRUSTED_KERAS_MODEL_CLASS_MODULES)
-        )
+        (class_name in KNOWN_SAFE_MODEL_CLASSES and normalized_module_path in _TRUSTED_KERAS_MODEL_CLASS_MODULES)
         or (
             class_name in KNOWN_SAFE_KERAS_LAYER_CLASSES
             and class_name not in KNOWN_SAFE_MODEL_CLASSES

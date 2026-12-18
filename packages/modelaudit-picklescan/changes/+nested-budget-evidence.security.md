@@ -1,3 +1,3 @@
-PickleScan keeps distinct global references at the same relative offset in decoded streams after the opcode limit. Additional findings at a shared location are numbered so downstream reports retain them.
+PickleScan now distinguishes global references found after the opcode limit even when they share an offset. Stable identifiers in the messages help downstream reports retain separate findings across decoded streams and duplicate archive members.
 
-If you use ModelAudit, upgrade it first or update both packages together. Older ModelAudit versions can hide a critical reference when two archive entries share a name and opcode offset. Rescan affected archives after upgrading.
+If you also use ModelAudit, upgrade it with its dependencies and run `python -m pip check`. Earlier ModelAudit releases require PickleScan below 0.3.0 and can hide critical references when archive entries share a name and opcode offset. Rescan affected archives after upgrading.

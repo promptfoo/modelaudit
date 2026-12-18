@@ -2163,13 +2163,9 @@ def _detect_mxnet_symbol_prefix_route(
     *,
     sample_is_prefix: bool = True,
     fail_closed_without_hint: bool = False,
-    enforce_value_budget: bool = True,
     diagnostics: dict[str, Any] | None = None,
 ) -> str | None:
     """Return a definite or bounded-inconclusive MXNet JSON route."""
-
-    class IncompleteJSON(Exception):
-        pass
 
     class BoundedJSON(Exception):
         pass
@@ -2177,16 +2173,13 @@ def _detect_mxnet_symbol_prefix_route(
     class ValueBudgetExceeded(Exception):
         pass
 
-    class InvalidJSON(Exception):
-        pass
-
     decoder = json.JSONDecoder()
     root_array_keys: set[str] = set()
     saw_root_nodes_key = False
     saw_mxnet_heads_shape = False
-    saw_direct_node_object = False
     saw_direct_node_contract = False
     parsed_values = 0
+    extended_probe = False
 
     def note_stop(reason: str, limit: int | None = None) -> None:
         if diagnostics is not None:
@@ -2200,25 +2193,27 @@ def _detect_mxnet_symbol_prefix_route(
                 diagnostics["probe_limit"] = limit
 
     def saw_mxnet_routing_hint() -> bool:
-        visible_graph_arrays = root_array_keys & {"nodes", "arg_nodes", "heads"}
-        return (
-            saw_root_nodes_key
-            or saw_mxnet_heads_shape
-            or saw_direct_node_object
-            or saw_direct_node_contract
-            or len(visible_graph_arrays) >= 2
-        )
+        return saw_root_nodes_key or saw_mxnet_heads_shape or len(root_array_keys) >= 2
+
+    def graph_identified() -> bool:
+        return saw_direct_node_contract and root_array_keys == _MXNET_SYMBOL_ROOT_KEYS
 
     def skip_whitespace(offset: int) -> int:
         return _json_probe_skip_whitespace(prefix, offset)
 
+    def next_token(offset: int) -> int:
+        offset = skip_whitespace(offset)
+        if offset >= len(prefix):
+            raise _JSONProbeIncomplete
+        return offset
+
     def skip_string(offset: int) -> int:
         if offset >= len(prefix) or prefix[offset] != ord('"'):
-            raise InvalidJSON
+            raise _JSONProbeInvalid
         # Malformed values must not mask a later graph. read_key still decodes keys.
         end = _json_probe_skip_string(prefix, offset, strict=False)
         if end is None:
-            raise IncompleteJSON
+            raise _JSONProbeIncomplete
         return end
 
     def read_key(offset: int) -> tuple[str | None, int]:
@@ -2228,7 +2223,7 @@ def _detect_mxnet_symbol_prefix_route(
         try:
             value = decoder.decode(prefix[offset:end_offset].decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise InvalidJSON from exc
+            raise _JSONProbeInvalid from exc
         return (value if isinstance(value, str) else None), end_offset
 
     def has_mxnet_heads_shape(offset: int) -> bool:
@@ -2252,22 +2247,26 @@ def _detect_mxnet_symbol_prefix_route(
         return True
 
     def parse_value(offset: int, depth: int, *, root_array_key: str | None = None) -> int:
-        nonlocal parsed_values, saw_mxnet_heads_shape
+        nonlocal parsed_values, saw_mxnet_heads_shape, extended_probe
         parsed_values += 1
-        if enforce_value_budget and parsed_values > _MXNET_SYMBOL_PREFIX_MAX_VALUES:
-            raise ValueBudgetExceeded
-        offset = skip_whitespace(offset)
+        if parsed_values == _MXNET_SYMBOL_PREFIX_MAX_VALUES + 1:
+            note_stop("value_limit", _MXNET_SYMBOL_PREFIX_MAX_VALUES)
+            if sample_is_prefix or fail_closed_without_hint or graph_identified():
+                raise ValueBudgetExceeded
+            # For complete local JSON, keep looking past scalar padding under the
+            # byte and depth limits. Reuse this parser's state instead of restarting.
+            extended_probe = True
         if offset >= len(prefix):
-            raise IncompleteJSON
+            raise _JSONProbeIncomplete
         marker = prefix[offset]
         if marker == ord("{"):
-            return parse_object(offset, depth + 1)
+            return parse_container(offset, depth + 1)
         if marker == ord("["):
-            if root_array_key in {"nodes", "arg_nodes", "heads"}:
+            if root_array_key is not None and root_array_key in _MXNET_SYMBOL_ROOT_KEYS:
                 root_array_keys.add(root_array_key)
             if root_array_key == "heads" and has_mxnet_heads_shape(offset):
                 saw_mxnet_heads_shape = True
-            return parse_array(offset, depth + 1, nodes_array=root_array_key == "nodes")
+            return parse_container(offset, depth + 1, nodes_array=root_array_key == "nodes")
         if marker == ord('"'):
             return skip_string(offset)
         for literal in (b"true", b"false", b"null", b"NaN", b"Infinity", b"-Infinity"):
@@ -2276,12 +2275,12 @@ def _detect_mxnet_symbol_prefix_route(
             if prefix.startswith(literal, offset):
                 return offset + len(literal)
             if len(prefix) - offset < len(literal) and literal.startswith(prefix[offset:]):
-                raise IncompleteJSON
+                raise _JSONProbeIncomplete
         if offset + 1 == len(prefix) and prefix[offset] == ord("-"):
-            raise IncompleteJSON
+            raise _JSONProbeIncomplete
         number_match = _JSON_NUMBER_PREFIX_RE.match(prefix, offset)
         if number_match is None:
-            raise InvalidJSON
+            raise _JSONProbeInvalid
         remainder_length = len(prefix) - number_match.end()
         if remainder_length in {1, 2} and prefix[number_match.end() :] in {
             b".",
@@ -2292,75 +2291,46 @@ def _detect_mxnet_symbol_prefix_route(
             b"E+",
             b"E-",
         }:
-            raise IncompleteJSON
+            raise _JSONProbeIncomplete
         return number_match.end()
 
-    def parse_array(offset: int, depth: int, *, nodes_array: bool = False) -> int:
-        nonlocal saw_direct_node_object
-        if depth > _MXNET_SYMBOL_PREFIX_MAX_DEPTH:
-            raise BoundedJSON(depth)
-        offset = skip_whitespace(offset + 1)
-        if offset >= len(prefix):
-            raise IncompleteJSON
-        if prefix[offset] == ord("]"):
-            return offset + 1
-        while True:
-            if nodes_array and prefix[offset] == ord("{"):
-                saw_direct_node_object = True
-                offset = parse_object(offset, depth + 1, direct_node=True)
-            else:
-                offset = parse_value(offset, depth + 1)
-            offset = skip_whitespace(offset)
-            if offset >= len(prefix):
-                raise IncompleteJSON
-            if prefix[offset] == ord("]"):
-                return offset + 1
-            if prefix[offset] != ord(","):
-                raise InvalidJSON
-            offset = skip_whitespace(offset + 1)
-            if offset >= len(prefix):
-                raise IncompleteJSON
-
-    def parse_object(offset: int, depth: int, *, root: bool = False, direct_node: bool = False) -> int:
+    def parse_container(offset: int, depth: int, *, nodes_array: bool = False, direct_node: bool = False) -> int:
         nonlocal saw_direct_node_contract, saw_root_nodes_key
         if depth > _MXNET_SYMBOL_PREFIX_MAX_DEPTH:
             raise BoundedJSON(depth)
+        is_object = prefix[offset] == ord("{")
+        closing = ord("}") if is_object else ord("]")
         direct_node_string_keys: set[str] = set()
-        offset = skip_whitespace(offset + 1)
-        if offset >= len(prefix):
-            raise IncompleteJSON
-        if prefix[offset] == ord("}"):
+        offset = next_token(offset + 1)
+        if prefix[offset] == closing:
             return offset + 1
         while True:
-            key, offset = read_key(offset)
-            offset = skip_whitespace(offset)
-            if offset >= len(prefix):
-                raise IncompleteJSON
-            if prefix[offset] != ord(":"):
-                raise InvalidJSON
-            if root and key == "nodes":
-                saw_root_nodes_key = True
-            value_offset = skip_whitespace(offset + 1)
-            offset = parse_value(
-                value_offset,
-                depth + 1,
-                root_array_key=key if root and key is not None else None,
-            )
-            if direct_node and key in {"op", "name"} and prefix[value_offset] == ord('"'):
-                direct_node_string_keys.add(key)
-                if {"op", "name"} <= direct_node_string_keys:
-                    saw_direct_node_contract = True
-            offset = skip_whitespace(offset)
-            if offset >= len(prefix):
-                raise IncompleteJSON
-            if prefix[offset] == ord("}"):
+            if is_object:
+                key, offset = read_key(offset)
+                offset = next_token(offset)
+                if prefix[offset] != ord(":"):
+                    raise _JSONProbeInvalid
+                if depth == 0 and key == "nodes":
+                    saw_root_nodes_key = True
+                value_offset = skip_whitespace(offset + 1)
+                offset = parse_value(value_offset, depth + 1, root_array_key=key if depth == 0 else None)
+                if direct_node and key in {"op", "name"} and prefix[value_offset] == ord('"'):
+                    direct_node_string_keys.add(key)
+                    if len(direct_node_string_keys) == 2:
+                        saw_direct_node_contract = True
+            elif nodes_array and prefix[offset] == ord("{"):
+                offset = parse_container(offset, depth + 1, direct_node=True)
+            else:
+                offset = parse_value(offset, depth + 1)
+
+            offset = next_token(offset)
+            if prefix[offset] == closing:
                 return offset + 1
             if prefix[offset] != ord(","):
-                raise InvalidJSON
-            offset = skip_whitespace(offset + 1)
-            if offset >= len(prefix):
-                raise IncompleteJSON
+                raise _JSONProbeInvalid
+            offset = next_token(offset + 1)
 
+    fail_closed = False
     try:
         root_offset = skip_whitespace(0)
         if root_offset >= len(prefix):
@@ -2368,61 +2338,31 @@ def _detect_mxnet_symbol_prefix_route(
             return MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT if sample_is_prefix and fail_closed_without_hint else None
         if prefix[root_offset] != ord("{"):
             return None
-        parse_object(root_offset, 0, root=True)
-    except IncompleteJSON:
+        parse_container(root_offset, 0)
+    except _JSONProbeIncomplete:
         note_stop(
             "byte_limit" if sample_is_prefix else "incomplete_json",
             MXNET_SYMBOL_SIGNATURE_READ_BYTES if sample_is_prefix else None,
         )
-        if {"nodes", "arg_nodes", "heads"} <= root_array_keys and saw_direct_node_contract:
-            return "mxnet"
-        if saw_mxnet_routing_hint():
-            return MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT
-        if not sample_is_prefix:
-            return None
-        return MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT if fail_closed_without_hint else None
+        fail_closed = sample_is_prefix and fail_closed_without_hint
     except ValueBudgetExceeded:
-        note_stop("value_limit", _MXNET_SYMBOL_PREFIX_MAX_VALUES)
-        if {"nodes", "arg_nodes", "heads"} <= root_array_keys and saw_direct_node_contract:
-            return "mxnet"
-        if not sample_is_prefix and not fail_closed_without_hint:
-            # Resolve a graph hidden behind scalar padding with parser state only;
-            # the byte and nesting limits still bound this second traversal.
-            rescanned_route = _detect_mxnet_symbol_prefix_route(
-                prefix,
-                sample_is_prefix=False,
-                fail_closed_without_hint=False,
-                enforce_value_budget=False,
-                diagnostics=diagnostics,
-            )
-            if rescanned_route == "mxnet" and inspect_mxnet_symbol_root_keys(BytesIO(prefix)):
-                return MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT
-            return rescanned_route
-        return (
-            MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT if saw_mxnet_routing_hint() or fail_closed_without_hint else None
-        )
+        fail_closed = fail_closed_without_hint
     except BoundedJSON as error:
         note_stop("depth_limit", _MXNET_SYMBOL_PREFIX_MAX_DEPTH)
         if diagnostics is not None:
             diagnostics["probe_depth"] = error.args[0]
-        if {"nodes", "arg_nodes", "heads"} <= root_array_keys and saw_direct_node_contract:
-            return "mxnet"
-        if not sample_is_prefix:
-            return MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT
-        return (
-            MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT if saw_mxnet_routing_hint() or fail_closed_without_hint else None
-        )
-    except InvalidJSON:
+        fail_closed = not sample_is_prefix or fail_closed_without_hint
+    except _JSONProbeInvalid:
         note_stop("invalid_json")
-        if {"nodes", "arg_nodes", "heads"} <= root_array_keys and saw_direct_node_contract:
-            return "mxnet"
-        if saw_mxnet_routing_hint():
-            return MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT
-        return None
+    else:
+        if not graph_identified():
+            return None
 
-    if {"nodes", "arg_nodes", "heads"} <= root_array_keys and saw_direct_node_contract:
+    if graph_identified():
+        if extended_probe and inspect_mxnet_symbol_root_keys(BytesIO(prefix)):
+            return MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT
         return "mxnet"
-    return None
+    return MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT if fail_closed or saw_mxnet_routing_hint() else None
 
 
 def detect_mxnet_symbol_content_route(path: str | Path) -> str | None:
@@ -2450,7 +2390,7 @@ def detect_mxnet_symbol_content_route(path: str | Path) -> str | None:
         read_size = file_size + 1 if probe_index else min(file_size, MXNET_SYMBOL_SIGNATURE_READ_BYTES + 1)
         with file_path.open("rb") as handle:
             prefix = handle.read(read_size)
-            normalized_prefix = prefix[len(_UTF8_BOM) :] if prefix.startswith(_UTF8_BOM) else prefix
+            normalized_prefix = prefix.removeprefix(_UTF8_BOM)
             trimmed_prefix = normalized_prefix.lstrip()
             if trimmed_prefix and not trimmed_prefix.startswith(b"{"):
                 return None
@@ -2460,19 +2400,11 @@ def detect_mxnet_symbol_content_route(path: str | Path) -> str | None:
     if probe_index and len(prefix) == file_size and is_plain_safetensors_index(prefix):
         return None
 
-    is_disguised_non_json = file_path.suffix.lower() != ".json"
-    prefix = prefix[len(_UTF8_BOM) :] if prefix.startswith(_UTF8_BOM) else prefix
-    if file_size > MXNET_SYMBOL_SIGNATURE_READ_BYTES:
-        return _detect_mxnet_symbol_prefix_route(
-            prefix[:MXNET_SYMBOL_SIGNATURE_READ_BYTES],
-            fail_closed_without_hint=True,
-            diagnostics=json_routing_details(file_path),
-        )
-
+    sample_is_prefix = file_size > MXNET_SYMBOL_SIGNATURE_READ_BYTES
     return _detect_mxnet_symbol_prefix_route(
-        prefix,
-        sample_is_prefix=False,
-        fail_closed_without_hint=is_disguised_non_json,
+        normalized_prefix[:MXNET_SYMBOL_SIGNATURE_READ_BYTES] if sample_is_prefix else normalized_prefix,
+        sample_is_prefix=sample_is_prefix,
+        fail_closed_without_hint=sample_is_prefix or file_path.suffix.lower() != ".json",
         diagnostics=json_routing_details(file_path),
     )
 
