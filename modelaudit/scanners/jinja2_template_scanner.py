@@ -457,6 +457,9 @@ def _run_budgeted_sandbox_render(template_content: str, max_output_chars: int) -
         return "budget_exceeded", "memory"
     except OverflowError:
         return "budget_exceeded", "range"
+    except RecursionError:
+        # Keep the same static fallback whether preflight or the sandbox runs out of stack.
+        return "worker_error", "RecursionError"
     except Exception as exc:
         return "render_error", type(exc).__name__
 

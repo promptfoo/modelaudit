@@ -1,0 +1,1 @@
+If a nested template exhausts the Jinja2 sandbox worker’s recursion limit, ModelAudit checks it for static sandbox violations and reports incomplete coverage. Older cache entries are ignored to prevent reuse of clean results from incomplete scans.

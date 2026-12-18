@@ -15980,8 +15980,9 @@ def test_merge_scan_result_preserves_paged_findings(legacy: bool) -> None:
     assert aggregate.issues[-1].rule_code == "S201"
 
 
+@pytest.mark.parametrize("field", ["file_path", "type", "severity", "rule_code", "message"])
 @pytest.mark.parametrize("legacy", [True, False])
-def test_merge_scan_result_resolves_findings_before_aggregation(legacy: bool) -> None:
+def test_merge_scan_result_resolves_findings_before_aggregation(legacy: bool, field: str) -> None:
     from modelaudit.models import create_initial_audit_result
     from modelaudit.scanner_results import Issue
 
@@ -15989,19 +15990,34 @@ def test_merge_scan_result_resolves_findings_before_aggregation(legacy: bool) ->
     aggregate = create_initial_audit_result()
     if legacy:
 
-        class DeferredReport(dict[str, Any]):
+        class DeferredRecord(dict[str, Any]):
             def get(self, key: str, default: Any = None) -> Any:
-                if key == "file_path":
-                    self["issues"] = [issue.model_dump()]
+                if key == field:
+                    report["issues"] = [issue.model_dump()]
                 return super().get(key, default)
 
-        core_module.merge_scan_result(aggregate, DeferredReport(files_scanned=1))
+        report = DeferredRecord(files_scanned=1, issues=[DeferredRecord(severity="debug", message="context")])
+        core_module.merge_scan_result(aggregate, report)
     else:
-        result = ScanResult(scanner_name="provider")
+
+        class DeferredResult(ScanResult):
+            def get(self, key: str, default: Any = None) -> Any:
+                return self.metadata.get(key, default)
+
+            @property
+            def file_path(self) -> str:
+                if field == "file_path":
+                    self.issues = [issue]
+                return "sample.pkl"
+
+        result = DeferredResult(scanner_name="provider")
 
         class DeferredIssue(Issue):
+            def get(self, key: str, default: Any = None) -> Any:
+                return self.details.get(key, default)
+
             def __getattribute__(self, name: str) -> Any:
-                if name == "severity":
+                if name == field:
                     result.issues = [issue]
                 return super().__getattribute__(name)
 

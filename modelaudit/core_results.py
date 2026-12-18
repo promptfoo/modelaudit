@@ -6,7 +6,7 @@ import logging
 import os
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -703,13 +703,30 @@ def merge_scan_result(
     scan_result: ScanResult | dict[str, Any],
 ) -> None:
     """Merge a ScanResult object or dict into the aggregate results model."""
-    # Providers may finalize a page of findings when resolving the source
-    # and issue severities. Leave one-shot iterators for aggregation.
-    _metadata_value(scan_result, "file_path")
-    issues = scan_result.issues if isinstance(scan_result, ScanResult) else scan_result.get("issues", [])
+    typed = isinstance(scan_result, ScanResult)
+
+    def field(record: Any, key: str, default: Any = None) -> Any:
+        # Typed plugins may expose unrelated metadata through get().
+        if typed:
+            return getattr(record, key, default)
+        if isinstance(record, Mapping):
+            return record.get(key, default)
+        return _metadata_value(record, key)
+
+    # Resolve the legacy summary before merging. Providers may finish a
+    # page on field access. Leave one-shot iterators for the aggregator.
+    field(scan_result, "file_path")
+    issues = field(scan_result, "issues", [])
     if isinstance(issues, Sequence):
         for issue in issues:
-            _metadata_value(issue, "severity")
+            details = field(issue, "details")
+            field(issue, "type")
+            field(issue, "severity", "unknown")
+            field(scan_result, "scanner_name", "unknown")
+            field(issue, "rule_code")
+            if isinstance(details, dict):
+                details.get("cve_id")
+            field(issue, "message")
 
     if isinstance(scan_result, ScanResult):
         results.aggregate_scan_result_direct(scan_result)
