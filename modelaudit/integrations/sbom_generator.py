@@ -5,7 +5,7 @@ import stat
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from importlib.metadata import version as _pkg_version
-from typing import Any
+from typing import Any, cast
 
 from cyclonedx.model import HashType, Property
 from cyclonedx.model.bom import Bom
@@ -520,13 +520,11 @@ def _calculate_risk_score(path: str, issues: Iterable[Issue | dict[str, Any]], *
     return min(score, 10)
 
 
-def _license_expression(metadata: FileMetadataModel | dict[str, Any]) -> LicenseExpression | None:
-    """Resolve both license fields before formatting, preserving first-seen identifiers."""
-    legacy = _field(metadata, "license")
-    detected = metadata.get("license_info", []) if isinstance(metadata, dict) else metadata.license_info or ()
+def _license_expression(legacy: str | None, detected: Iterable[Any] | None, *, typed: bool) -> LicenseExpression | None:
+    """Preserve first-seen license identifiers from the caller's schema."""
     identifiers = [str(legacy)] if legacy else []
     for item in () if detected is None else detected:
-        if not isinstance(metadata, dict):
+        if typed:
             identifier = item.spdx_id or item.name
             if identifier:
                 identifiers.append(str(identifier))
@@ -542,9 +540,9 @@ def _append_metadata_properties(props: list[Property], metadata: FileMetadataMod
     """Emit properties in order, retaining the typed and legacy representations."""
     typed = isinstance(metadata, FileMetadataModel)
 
-    def field(key: str) -> Any:
-        # Other report schemas can expose serialized fields through their mapping view.
-        return getattr(metadata, key, None) if typed else metadata.get(key)
+    def field(key: str, record: Any = metadata) -> Any:
+        # The metadata schema also determines how to read nested context fields.
+        return getattr(record, key, None) if typed else record.get(key)
 
     for key in ("is_dataset", "is_model"):
         if field(key):
@@ -553,9 +551,9 @@ def _append_metadata_properties(props: list[Property], metadata: FileMetadataMod
     context = field("ml_context")
     if context and (typed or isinstance(context, dict)):
         for key in ("framework", "model_type"):
-            if value := _field(context, key):
+            if value := field(key, context):
                 props.append(Property(name=f"ml:{key}", value=str(value if typed else context[key])))
-        confidence = _field(context, "confidence")
+        confidence = field("confidence", context)
         if confidence is not None:
             props.append(
                 Property(name="ml:confidence_score", value=str(confidence if typed else context["confidence"]))
@@ -598,21 +596,30 @@ def _component_for_file(
     bom_ref_state: _BomRefState,
     *,
     reported_path: str | None,
+    typed: bool,
 ) -> Component:
-    # Legacy records count even when empty. Typed providers can expire while resolving properties.
+    # The entrypoint decides how to read licenses and classify components.
+    # A typed plugin provider can itself be a dictionary subclass.
     license_expression = None
-    if isinstance(metadata, dict) or metadata:
-        license_expression = _license_expression(metadata)
+    if typed:
+        model = cast(FileMetadataModel, metadata)
+        if model:
+            license_expression = _license_expression(model.license, model.license_info or (), typed=True)
+            _append_metadata_properties(props, model)
+    elif isinstance(metadata, dict):
+        license_expression = _license_expression(metadata.get("license"), metadata.get("license_info", []), typed=False)
         _append_metadata_properties(props, metadata)
 
-    if isinstance(metadata, dict) or metadata:
+    if not typed or metadata:
         props.append(Property(name="security:scanned", value="true"))
         props.append(Property(name="security:scanner", value="ModelAudit"))
         props.append(Property(name="security:scanner_version", value=SCANNER_VERSION))
 
-    if not isinstance(metadata, dict):
-        metadata = metadata.model_dump() if metadata else None
-    component_type = _get_component_type(identity_path, metadata)
+    if typed:
+        component_metadata = model.model_dump() if model else None
+    else:
+        component_metadata = metadata if isinstance(metadata, dict) else None
+    component_type = _get_component_type(identity_path, component_metadata)
     component_name, bom_ref = _component_identity(path, sha256, bom_ref_state, reported_path)
 
     component = Component(
@@ -683,11 +690,8 @@ def _generate_sbom(
             if identity_path is None:
                 identity_path = _source_identity_path(path, metadata)
             props.append(Property(name="risk_score", value=str(score_for(identity_path))))
-            # A legacy wrapper may yield a typed record for digest and producer identity only.
-            if not typed and not isinstance(metadata, dict):
-                metadata = {}
             component = _component_for_file(
-                path, metadata, sha256, props, identity_path, refs, reported_path=reported_path
+                path, metadata, sha256, props, identity_path, refs, reported_path=reported_path, typed=typed
             )
             bom.components.add(component)
     outputter = make_outputter(bom, OutputFormat.JSON, SchemaVersion.V1_6)

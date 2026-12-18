@@ -1603,3 +1603,48 @@ def test_typed_sbom_retains_custom_report_license_and_serialized_fields() -> Non
     assert component["type"] == "machine-learning-model"
     assert component["licenses"] == [{"expression": "BSD-2-Clause"}]
     assert {"name": "ml:is_model", "value": "true"} in component["properties"]
+
+
+def test_typed_sbom_uses_attribute_licenses_for_mapping_metadata() -> None:
+    from pydantic import InstanceOf, create_model
+
+    class Metadata(dict[str, Any]):
+        license = None
+        license_info = (LicenseInfoModel(spdx_id="BSD-2-Clause"),)
+
+        def model_dump(self) -> dict[str, Any]:
+            return {"is_model": self["weights"]}
+
+    report_type = create_model(
+        "PluginReport",
+        __base__=ModelAuditResultModel,
+        file_metadata=(dict[str, InstanceOf[Metadata]], ...),
+    )
+    path = "s3://example/weights.aux"
+    report = report_type.model_validate(
+        {**_scan_result().model_dump(), "file_metadata": {path: Metadata(weights=True)}}
+    )
+    (component,) = json.loads(generate_sbom_pydantic([path], report))["components"]
+    assert component["type"] == "machine-learning-model"
+    assert component["licenses"] == [{"expression": "BSD-2-Clause"}]
+
+
+def test_typed_sbom_reads_context_attributes_on_mapping_backed_plugins() -> None:
+    from pydantic import InstanceOf, create_model
+
+    class Context(dict[str, Any]):
+        @property
+        def framework(self) -> str:
+            return str(self["backend"])
+
+        @property
+        def confidence(self) -> float:
+            return float(self["probability"])
+
+    metadata = create_model("PluginMetadata", __base__=FileMetadataModel, ml_context=(InstanceOf[Context], ...))
+    path = "s3://example/model.pt"
+    report = _scan_result()
+    report.file_metadata[path] = metadata.model_validate({"ml_context": Context(backend="torch", probability=0.0)})
+    components = json.loads(generate_sbom_pydantic([path], report))["components"]
+    assert _component_property_values(components, "ml:framework") == {path: "torch"}
+    assert _component_property_values(components, "ml:confidence_score") == {path: "0.0"}
