@@ -13765,6 +13765,7 @@ class JITScriptDetector:
     @staticmethod
     def _dangerous_builtin_calls_in_tree(tree: ast.AST, *, limits: set[str] | None = None) -> set[str]:
         dangerous_builtins = set(DANGEROUS_BUILTINS)
+        observed: set[str] = set()
         # Literal indexing can visit earlier elements, including in a callee's
         # defaults. Ordinary arithmetic need not reconstruct intermediate sums.
         ordered = any(
@@ -13784,9 +13785,10 @@ class JITScriptDetector:
                 if ordered and isinstance(exc, _SequenceWorkLimit):
                     # Different statements can mutate the same aliases. Retry
                     # the entire tree from fresh bindings in one consistent mode.
+                    observed = visitor.findings | class_visitor.findings
                     ordered = False
                     continue
-            return visitor.findings | class_visitor.findings
+            return observed | visitor.findings | class_visitor.findings
 
     @staticmethod
     def _contextual_dangerous_builtin_sources(data: bytes, *, limits: set[str] | None = None) -> dict[str, str]:

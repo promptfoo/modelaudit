@@ -8513,6 +8513,7 @@ class TestJITScriptDetector:
         detector = JITScriptDetector()
         findings = detector.scan_model(prefix + payload + padding, "pytorch", "payload.bin")
         assert sum(f.details.get("reason") == "jit_sequence_work_limit" for f in findings) == 1
+        assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in findings)
         simple = detector.scan_model(prefix + payload, "pytorch", "payload.bin")
         assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in simple)
         assert not any(f.type == "analysis_incomplete" for f in simple)
