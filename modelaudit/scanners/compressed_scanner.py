@@ -79,14 +79,13 @@ class _BoundedCompressedSource:
         return data
 
 
+_DecoderErrors = tuple[type[BaseException], ...]
+
+
 class _Lz4ChunkDecoder:
     """Adapt the legacy LZ4 chunk API to the same bounded member reader as other codecs."""
 
-    def __init__(self, frame: Any):
-        create = getattr(frame, "create_decompression_context", None)
-        decode = getattr(frame, "decompress_chunk", None)
-        if not callable(create) or not callable(decode):
-            raise _CorruptStreamError("Invalid lz4 stream: lz4.frame lacks supported incremental decompression APIs")
+    def __init__(self, create: Callable[[], Any], decode: Callable[..., Any]):
         self._decode = decode
         self._context = create()
         self._partial = b""
@@ -389,7 +388,7 @@ class CompressedScanner(BaseScanner):
         source: Any,
         destination: Any,
         decompressor_factory: Callable[[], Any],
-        error_types: tuple[type[BaseException], ...],
+        error_types: _DecoderErrors | Callable[[], _DecoderErrors],
         codec: str,
         max_decompressed_bytes: int,
         max_ratio: float,
@@ -401,6 +400,8 @@ class CompressedScanner(BaseScanner):
     ) -> int:
         """Drain bounded output, starting a fresh decoder at each member boundary."""
         decompressor = decompressor_factory()
+        if callable(error_types):
+            error_types = error_types()
         total_out = 0
         pending = b""
         accepted_zero_padding = False
@@ -457,7 +458,7 @@ class CompressedScanner(BaseScanner):
     def _stream_reader(self, codec: str, *, allow_nonmember_trailing: bool = False) -> Callable[..., int]:
         """Bind codec-specific decoding to the common bounded reader."""
         factory: Callable[[], Any]
-        errors: tuple[type[BaseException], ...]
+        errors: _DecoderErrors
         if codec == "gzip":
             factory, errors = partial(zlib.decompressobj, 16 + zlib.MAX_WBITS), (zlib.error,)
         elif codec == "zlib":
@@ -487,7 +488,7 @@ class CompressedScanner(BaseScanner):
             raise _MissingOptionalDependencyError("Optional dependency 'lz4' is not installed") from exc
 
     @staticmethod
-    def _lz4_error_types(lz4_frame: Any) -> tuple[type[BaseException], ...]:
+    def _lz4_error_types(lz4_frame: Any) -> _DecoderErrors:
         error_types: list[type[BaseException]] = [OSError, EOFError, RuntimeError]
         frame_error = getattr(lz4_frame, "LZ4FrameError", None)
         if isinstance(frame_error, type) and issubclass(frame_error, BaseException):
@@ -506,12 +507,26 @@ class CompressedScanner(BaseScanner):
         on_new_member: Callable[[], None] | None = None,
         allow_zero_padding_trailing: bool = False,
     ) -> int:
-        decompressor_factory = getattr(lz4_frame, "LZ4FrameDecompressor", partial(_Lz4ChunkDecoder, lz4_frame))
+        errors: _DecoderErrors | Callable[[], _DecoderErrors]
+        try:
+            decompressor_factory = lz4_frame.LZ4FrameDecompressor
+        except AttributeError:
+            create = getattr(lz4_frame, "create_decompression_context", None)
+            decode = getattr(lz4_frame, "decompress_chunk", None)
+            if not callable(create) or not callable(decode):
+                raise _CorruptStreamError(
+                    "Invalid lz4 stream: lz4.frame lacks supported incremental decompression APIs"
+                ) from None
+            decompressor_factory = partial(_Lz4ChunkDecoder, create, decode)
+            # Legacy modules can register their error type when creating the first context.
+            errors = partial(CompressedScanner._lz4_error_types, lz4_frame)
+        else:
+            errors = CompressedScanner._lz4_error_types(lz4_frame)
         return CompressedScanner._read_concatenated_stream_with_limits(
             source=source,
             destination=destination,
             decompressor_factory=decompressor_factory,
-            error_types=CompressedScanner._lz4_error_types(lz4_frame),
+            error_types=errors,
             codec="lz4",
             max_decompressed_bytes=max_decompressed_bytes,
             max_ratio=max_ratio,

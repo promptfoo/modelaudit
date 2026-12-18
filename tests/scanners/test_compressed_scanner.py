@@ -1656,3 +1656,30 @@ def test_lz4_retains_prefix_when_decoder_never_reaches_eof(tmp_path: Path) -> No
 
     assert "compressed_stream_decode_failed" in result.metadata["scan_outcome_reasons"]
     assert any(issue.rule_code == "S201" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+
+
+def test_lz4_legacy_context_registers_errors_before_prefix_recovery(tmp_path: Path) -> None:
+    class InvalidTrailer(ValueError):
+        pass
+
+    class ChunkModule:
+        def create_decompression_context(self) -> object:
+            self.LZ4FrameError = InvalidTrailer
+            return object()
+
+        def decompress_chunk(self, context: object, data: bytes, max_length: int) -> tuple[bytes, int, bool]:
+            if data.startswith(_LZ4_FRAME_MAGIC):
+                return b"cos\nsystem\n.", len(data) - 1, False
+            raise InvalidTrailer("invalid trailer")
+
+    class CustomScanner(CompressedScanner):
+        @staticmethod
+        def _get_lz4_frame_module() -> ChunkModule:
+            return ChunkModule()
+
+    path = tmp_path / "trailer.pkl.lz4"
+    path.write_bytes(_LZ4_FRAME_MAGIC + b"payload!")
+    result = CustomScanner({PRESERVE_LIMITED_PREFIX_PAYLOAD_CONFIG_KEY: True}).scan(str(path))
+
+    assert "compressed_stream_decode_failed" in result.metadata["scan_outcome_reasons"]
+    assert any(issue.rule_code == "S201" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
