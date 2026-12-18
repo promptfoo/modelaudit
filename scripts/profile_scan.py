@@ -79,16 +79,20 @@ class _RecordNormalizer:
         # Compressed payloads use a private cp_ directory, an optional companion
         # directory and a generated file. Archive extractors can retain real member names.
         sep = re.escape(os.sep)
-        payload = rf"({sep}cp_[a-z0-9_]{{8}}(?:{sep}tmp[a-z0-9_]{{8}}){{1,2}})"
+        # The baseline wrote these files directly under the extraction root.
+        payload = rf"{sep}cp_[a-z0-9_]{{8}}((?:{sep}tmp[a-z0-9_]{{8}}){{1,2}})"
         self.nested = re.compile(re.escape(root) + payload) if root else None
         self.generated: set[str] = set()
         if root:
             # Compressed wrappers may repeat an extraction basename without
             # the directory. Only mask names observed under this run's root.
             prefix = re.escape(json.dumps(root + os.sep)[1:-1])
-            pattern = re.compile(prefix + f"({_TEMP_NAME})")
+            json_sep = re.escape(json.dumps(os.sep)[1:-1])
+            nested = rf"cp_[a-z0-9_]{{8}}(?:{json_sep}tmp[a-z0-9_]{{8}}){{1,2}}"
+            pattern = re.compile(prefix + f"({nested}|{_TEMP_NAME})")
             for record in chain(result.checks, result.issues, result.assets, result.file_metadata.values()):
-                self.generated.update(pattern.findall(json.dumps(record.model_dump(), default=str)))
+                for path in pattern.findall(json.dumps(record.model_dump(), default=str)):
+                    self.generated.update(re.findall(_TEMP_NAME, path))
 
         shards = {
             name

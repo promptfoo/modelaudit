@@ -380,6 +380,22 @@ def test_corpus_preserves_temporary_looking_7z_members_in_details(tmp_path: Path
     assert evidence("cp_12345678", first) == evidence("cp_abcdefgh", second)
 
 
+def test_corpus_matches_compressed_payloads_across_extraction_layouts(tmp_path: Path) -> None:
+    result = create_initial_audit_result()
+    check = Check(name="Member", message="Found", status=CheckStatus.PASSED)
+    result.checks.append(check)
+
+    def evidence(path: Path) -> dict[str, Any]:
+        check.details = {"path": str(path), "basename": path.name}
+        return _evidence(result, str(tmp_path))
+
+    old = evidence(tmp_path / "tmp12345678.pkl")
+    new_root = tmp_path / "cp_abcdefgh"
+    assert old == evidence(new_root / "tmpabcdefgh.pkl")
+    assert old != evidence(new_root / "tmpabcdefgh.bin")
+    assert old != evidence(tmp_path / "modelaudit_7z_abcdefgh" / "tmpabcdefgh.pkl")
+
+
 def test_corpus_fingerprints_deep_manifest_metadata(tmp_path: Path) -> None:
     manifest = tmp_path / "config.json"
     manifest.write_text('{"architectures":' + "[" * 260 + '"Test"' + "]" * 260 + "}", encoding="utf-8")
