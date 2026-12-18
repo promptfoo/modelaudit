@@ -125,8 +125,7 @@ class _DecompressedOutputSink:
         self.max_members = max_members
         self.aggregate_file = files.enter_context(self._new_file())
         self.paths = [self.aggregate_file.name]
-        self.current_member_file = self._new_file()
-        self.paths.append(self.current_member_file.name)
+        self.current_member_file = self._open_member()
         files.callback(lambda: self.current_member_file.close())
 
     def _new_file(self) -> IO[bytes]:
@@ -136,15 +135,19 @@ class _DecompressedOutputSink:
         self.aggregate_file.write(output)
         return self.current_member_file.write(output)
 
-    def start_new_member(self) -> None:
+    def _open_member(self) -> IO[bytes]:
         # The first path is the aggregate, so the next member number equals len(paths).
         if len(self.paths) > self.max_members:
             raise _CompressedMemberLimitExceeded(
                 f"Compressed member count exceeded limit ({len(self.paths)} > {self.max_members})",
             )
+        member = self._new_file()
+        self.paths.append(member.name)
+        return member
+
+    def start_new_member(self) -> None:
         self.current_member_file.close()
-        self.current_member_file = self._new_file()
-        self.paths.append(self.current_member_file.name)
+        self.current_member_file = self._open_member()
 
 
 class CompressedScanner(BaseScanner):
@@ -410,12 +413,13 @@ class CompressedScanner(BaseScanner):
 
         while True:
             # BZ2, XZ and LZ4 can keep output buffered after consuming all input.
-            if not pending and (decompressor.eof or getattr(decompressor, "needs_input", True)):
+            at_eof = getattr(decompressor, "eof", False)
+            if not pending and (at_eof or getattr(decompressor, "needs_input", True)):
                 pending = source.read(chunk_size)
                 if not pending:
                     break
 
-            if decompressor.eof:
+            if at_eof:
                 if allow_zero_padding_trailing and CompressedScanner._accept_zero_padding(pending, source, chunk_size):
                     accepted_zero_padding = True
                     break
@@ -446,7 +450,7 @@ class CompressedScanner(BaseScanner):
             if decompressor.unused_data and not accepted_zero_padding:
                 raise _CorruptStreamError("Invalid zlib stream: unexpected trailing bytes after compressed payload")
 
-        if not decompressor.eof:
+        if not getattr(decompressor, "eof", False):
             raise _CorruptStreamError(f"Invalid {codec} stream: missing end-of-stream marker")
         return total_out
 
@@ -528,17 +532,21 @@ class CompressedScanner(BaseScanner):
         """Close writers before scanning, then discard all outputs, even partial or renamed files."""
         source_size = source_size_override if source_size_override is not None else self._source_size(path)
         projected_size = self._projected_compressed_payload_size(path, source_size)
-        reader = self._stream_reader(
-            codec,
-            allow_nonmember_trailing=bool(self.config.get(ALLOW_SAFETENSORS_NONMEMBER_TRAILING_CONFIG_KEY)),
-        )
+        suffix = self._derive_inner_suffix(path)
         with private_scan_directory() as directory:
+            outputs = None
             try:
-                with ExitStack() as files, open(path, "rb") as raw_source:
-                    outputs = _DecompressedOutputSink(
-                        files, directory, self._derive_inner_suffix(path), self.max_members
-                    )
+                with ExitStack() as files:
+                    outputs = _DecompressedOutputSink(files, directory, suffix, self.max_members)
+                    allow_zero_padding = bool(self.config.get(ALLOW_ZERO_PADDING_TRAILING_CONFIG_KEY))
+                    raw_source = files.enter_context(open(path, "rb"))
                     source = _BoundedCompressedSource(raw_source, source_size, self.max_zero_padding_bytes)
+                    # Pin the source before resolving a deferred policy or loading a codec.
+                    reader = self._stream_reader(
+                        codec,
+                        allow_nonmember_trailing=codec == "gzip"
+                        and bool(self.config.get(ALLOW_SAFETENSORS_NONMEMBER_TRAILING_CONFIG_KEY)),
+                    )
                     total_out = reader(
                         source=source,
                         destination=outputs,
@@ -547,10 +555,10 @@ class CompressedScanner(BaseScanner):
                         compressed_size=projected_size,
                         chunk_size=self.chunk_size,
                         on_new_member=outputs.start_new_member,
-                        allow_zero_padding_trailing=bool(self.config.get(ALLOW_ZERO_PADDING_TRAILING_CONFIG_KEY)),
+                        allow_zero_padding_trailing=allow_zero_padding,
                     )
             except (_DecompressionLimitExceeded, _CorruptStreamError) as exc:
-                if not self.config.get(PRESERVE_LIMITED_PREFIX_PAYLOAD_CONFIG_KEY):
+                if outputs is None or not self.config.get(PRESERVE_LIMITED_PREFIX_PAYLOAD_CONFIG_KEY):
                     raise
                 retained = os.path.getsize(outputs.paths[0])
                 if not retained:

@@ -21,6 +21,7 @@ from modelaudit.core import determine_exit_code, scan_model_directory_or_file
 from modelaudit.scanners import get_scanner_for_file
 from modelaudit.scanners.base import CheckStatus, IssueSeverity
 from modelaudit.scanners.compressed_scanner import (
+    ALLOW_SAFETENSORS_NONMEMBER_TRAILING_CONFIG_KEY,
     ALLOW_ZERO_PADDING_TRAILING_CONFIG_KEY,
     COMPRESSED_PREFIX_OWNERSHIP_CONFIG_KEY,
     COMPRESSED_SOURCE_SIZE_LIMIT_CONFIG_KEY,
@@ -1580,10 +1581,16 @@ def test_lz4_chunk_reader_retries_partial_headers() -> None:
 def test_compressed_scanner_uses_custom_lz4_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A supplied decoder must still inspect the member when the default is unavailable."""
 
+    class LateEofModule(_FakeLz4FrameModule):
+        def _create_decompressor(self) -> _FakeLz4FrameDecompressor:
+            decoder = super()._create_decompressor()
+            del decoder.eof  # This provider first publishes eof after decompress().
+            return decoder
+
     class CustomScanner(CompressedScanner):
         @staticmethod
         def _get_lz4_frame_module() -> _FakeLz4FrameModule:
-            return _FakeLz4FrameModule({b"M": b"cos\nsystem\n."})
+            return LateEofModule({b"M": b"cos\nsystem\n."})
 
     def missing() -> None:
         raise _MissingOptionalDependencyError("No system decoder")
@@ -1594,4 +1601,58 @@ def test_compressed_scanner_uses_custom_lz4_provider(tmp_path: Path, monkeypatch
 
     result = CustomScanner().scan(str(path))
 
+    assert any(issue.rule_code == "S201" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Replacing an open file requires POSIX semantics")
+def test_gzip_source_is_open_before_trailing_policy_lookup(tmp_path: Path) -> None:
+    samples = Path(__file__).parents[1] / "assets" / "samples" / "pickles"
+    source, replacement = tmp_path / "model.pkl.gz", tmp_path / "replacement.gz"
+    source.write_bytes(gzip.compress((samples / "malicious_system_call.pkl").read_bytes()))
+    replacement.write_bytes(gzip.compress((samples / "safe_data.pkl").read_bytes()))
+
+    class DeferredPolicy(dict[str, object]):
+        def get(self, key: str, default: object = None) -> object:
+            if key == ALLOW_SAFETENSORS_NONMEMBER_TRAILING_CONFIG_KEY and replacement.exists():
+                replacement.replace(source)
+            return super().get(key, default)
+
+    result = CompressedScanner(DeferredPolicy(compressed_max_depth=3)).scan(str(source))
+    assert not replacement.exists()
+    assert not result.success
+    assert any(issue.rule_code == "S201" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+
+
+@pytest.mark.parametrize("preserve", [False, True])
+def test_compressed_scanner_checks_first_member_budget(tmp_path: Path, preserve: bool) -> None:
+    path = tmp_path / "first.pkl.gz"
+    path.write_bytes(gzip.compress(b"payload"))
+    scanner = CompressedScanner({PRESERVE_LIMITED_PREFIX_PAYLOAD_CONFIG_KEY: preserve})
+    scanner.max_members = 0  # A caller has exhausted its budget before scanning this file.
+
+    result = scanner.scan(str(path))
+
+    assert not result.success
+    assert result.metadata["scan_outcome_reasons"] == ["compressed_member_limit_exceeded"]
+
+
+def test_lz4_retains_prefix_when_decoder_never_reaches_eof(tmp_path: Path) -> None:
+    class PartialDecoder:
+        def decompress(self, data: bytes, max_length: int) -> bytes:
+            # This provider only publishes eof on reaching a complete frame.
+            return data[len(_LZ4_FRAME_MAGIC) :][:max_length]
+
+    class Module:
+        LZ4FrameDecompressor = PartialDecoder
+
+    class CustomScanner(CompressedScanner):
+        @staticmethod
+        def _get_lz4_frame_module() -> type[Module]:
+            return Module
+
+    path = tmp_path / "partial.pkl.lz4"
+    path.write_bytes(_LZ4_FRAME_MAGIC + b"cos\nsystem\n.")
+    result = CustomScanner({PRESERVE_LIMITED_PREFIX_PAYLOAD_CONFIG_KEY: True}).scan(str(path))
+
+    assert "compressed_stream_decode_failed" in result.metadata["scan_outcome_reasons"]
     assert any(issue.rule_code == "S201" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
