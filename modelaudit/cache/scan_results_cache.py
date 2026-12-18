@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
@@ -35,7 +36,7 @@ from modelaudit_picklescan.call_graph import _source_resolution_context as _pick
 from ..utils.helpers.secure_hasher import SecureFileHasher
 from ..utils.repository_context import REPOSITORY_SCAN_ROOT_CONFIG_KEY
 from .adaptive_cache_keys import AdaptiveCacheKeyGenerator
-from .optimized_config import build_cache_version_context
+from .optimized_config import CACHE_SCHEMA_VERSION, build_cache_version_context
 
 logger = logging.getLogger(__name__)
 
@@ -463,7 +464,8 @@ class ScanResultsCache:
         self._active_identity_captures = 0
         self._cache_clear_in_progress = False
 
-        self._ensure_metadata_exists()
+        if not self.metadata_file.exists():
+            self._create_initial_metadata()
 
     def get_cached_result(
         self,
@@ -472,15 +474,7 @@ class ScanResultsCache:
         *,
         include_private_metadata: bool = False,
     ) -> dict[str, Any] | None:
-        """
-        Get cached scan result if available and valid with optimized file system calls.
-
-        Args:
-            file_path: Path to file to check cache for
-
-        Returns:
-            Cached scan result dictionary if found and valid, None otherwise
-        """
+        """Look up a result without retaining a monitor for a subsequent scan."""
         cached_result, file_identity = self.get_cached_result_with_identity(
             file_path,
             version_context=version_context,
@@ -498,37 +492,23 @@ class ScanResultsCache:
         *,
         include_private_metadata: bool = False,
     ) -> dict[str, Any] | None:
-        """
-        Get a cached scan result while reusing an existing stat result.
-
-        Args:
-            file_path: Path to file to check cache for
-            file_stat: Pre-computed os.stat_result to reuse
-            version_context: Optional cache version context for config-sensitive invalidation
-
-        Returns:
-            Cached scan result dictionary if found and valid, None otherwise
-        """
+        """Reuse a stat hint unless an override needs to perform the lookup."""
         if (
             getattr(self.get_cached_result_with_identity, "__func__", None)
-            is ScanResultsCache.get_cached_result_with_identity
+            is not ScanResultsCache.get_cached_result_with_identity
         ):
-            cached_result, file_identity = self._get_cached_result_with_identity(
-                file_path,
-                version_context=version_context,
-                file_stat=file_stat,
-                include_private_metadata=include_private_metadata,
+            return ScanResultsCache.get_cached_result(
+                self, file_path, version_context=version_context, include_private_metadata=include_private_metadata
             )
-        else:
-            # Preserve the established override contract for subclasses.
-            cached_result, file_identity = self.get_cached_result_with_identity(
-                file_path,
-                version_context=version_context,
-                include_private_metadata=include_private_metadata,
-            )
-        if file_identity is not None:
-            self.release_ancestor_identity(file_identity[-1])
-        return cached_result
+        result, identity = self._get_cached_result_with_identity(
+            file_path,
+            version_context=version_context,
+            file_stat=file_stat,
+            include_private_metadata=include_private_metadata,
+        )
+        if identity is not None:
+            self.release_ancestor_identity(identity[-1])
+        return result
 
     def get_cached_result_with_identity(
         self,
@@ -604,22 +584,11 @@ class ScanResultsCache:
             if not cache_key:
                 return None, file_identity
 
-            loaded = self._load_cache_entry(cache_key)
-            if loaded is None:
-                return None, file_identity
-            cache_file_path, cache_entry = loaded
-            if not self._validate_and_record_hit(cache_file_path, cache_entry, (file_path, file_identity)):
-                return None, file_identity
-
-            logger.debug(f"Cache hit for {os.path.basename(file_path)}")
-            return (
-                self._result_from_cache_entry(cache_entry, include_private_metadata=include_private_metadata),
-                file_identity,
-            )
-
+            result = self._lookup_entry(cache_key, (file_path, file_identity), include_private_metadata)
+            return result, file_identity
         except Exception as e:
             logger.debug(f"Cache lookup failed for {file_path}: {e}")
-            self._record_cache_miss("error")
+            self._record_lookup("cache_misses")
             return None, file_identity
         except BaseException:
             if file_identity is not None:
@@ -635,15 +604,7 @@ class ScanResultsCache:
         version_context: dict[str, Any] | None = None,
         include_private_metadata: bool = False,
     ) -> dict[str, Any] | None:
-        """
-        Get cached scan result by pre-generated cache key (for performance optimization).
-
-        Args:
-            cache_key: Pre-generated cache key
-
-        Returns:
-            Cached scan result dictionary if found, None otherwise
-        """
+        """Check a precomputed key, validating the source when provided."""
         file_identity: ScannedFileIdentity | None = None
         source = None
         try:
@@ -652,7 +613,7 @@ class ScanResultsCache:
                     logger.debug("Bypassing scan-result cache lookup for symlinked path %s", file_path)
                     return None
                 if not self._get_cache_file_path(cache_key).exists():
-                    self._record_cache_miss("not_found")
+                    self._record_lookup("cache_misses")
                     return None
                 scan_root = self._configured_repository_scan_root(version_context)
                 # Keyed lookups outside a repository capture a fresh stat.
@@ -666,64 +627,71 @@ class ScanResultsCache:
                     logger.debug("Bypassing scan-result cache lookup for symlinked path %s", file_path)
                     return None
 
-            loaded = self._load_cache_entry(cache_key)
-            if loaded is None:
-                return None
-            cache_file_path, cache_entry = loaded
-            if _is_sampled_hash(cache_entry.get("file_info", {}).get("hash")):
-                cache_file_path.unlink()
-                self._record_cache_miss("invalid")
-                return None
-            if not self._validate_and_record_hit(cache_file_path, cache_entry, source):
-                return None
-
-            logger.debug(f"Cache hit for key {cache_key[:8]}...")
-            return self._result_from_cache_entry(cache_entry, include_private_metadata=include_private_metadata)
+            return self._lookup_entry(cache_key, source, include_private_metadata, precomputed_key=True)
         except Exception as e:
             logger.debug(f"Cache lookup failed for key {cache_key[:8]}...: {e}")
-            self._record_cache_miss("error")
+            self._record_lookup("cache_misses")
             return None
         finally:
             if file_identity is not None:
                 self.release_ancestor_identity(file_identity[-1])
 
-    def _load_cache_entry(self, cache_key: str) -> tuple[Path, dict[str, Any]] | None:
-        cache_file_path = self._get_cache_file_path(cache_key)
-        if not cache_file_path.exists():
-            self._record_cache_miss("not_found")
-            return None
-        with open(cache_file_path, encoding="utf-8") as f:
-            return cache_file_path, json.load(f)
-
-    def _validate_and_record_hit(
+    def _lookup_entry(
         self,
-        cache_file_path: Path,
-        cache_entry: dict[str, Any],
+        cache_key: str,
         source: tuple[str, ScannedFileIdentity] | None,
-    ) -> bool:
-        if source is None:
-            valid = self._call_graph_source_fingerprints_are_valid(cache_entry)
+        include_private_metadata: bool,
+        *,
+        precomputed_key: bool = False,
+    ) -> dict[str, Any] | None:
+        """Use the same validation and accounting for both lookup paths."""
+        path = self._get_cache_file_path(cache_key)
+        if not path.exists():
+            self._record_lookup("cache_misses")
+            return None
+        with open(path, encoding="utf-8") as f:
+            entry = json.load(f)
+        # A retained key bypasses schema invalidation and sample rejection in _generate_cache_key.
+        version = entry.get("version_info") if isinstance(entry, dict) else None
+        if (
+            not isinstance(version, dict)
+            or version.get("cache_schema_version") != CACHE_SCHEMA_VERSION
+            or (precomputed_key and _is_sampled_hash(entry.get("file_info", {}).get("hash")))
+        ):
+            valid = False
+        elif source is None:
+            valid = self._call_graph_source_fingerprints_are_valid(entry)
         else:
-            valid = self._cache_entry_matches_identity(cache_entry, source[1])
+            valid = self._cache_entry_matches_identity(entry, source[1])
         if not valid:
-            cache_file_path.unlink()
-            self._record_cache_miss("invalid")
-            return False
+            path.unlink()
+            self._record_lookup("cache_misses")
+            return None
 
-        self._update_cached_entry_access(cache_file_path, cache_entry)
+        self._update_cached_entry_access(path, entry)
         if source is not None and not self._file_identity_matches(*source):
-            self._record_cache_miss("changed")
-            return False
+            self._record_lookup("cache_misses")
+            return None
 
-        self._record_cache_hit()
-        return True
+        self._record_lookup("cache_hits")
+        logger.debug("Cache hit for key %s...", cache_key[:8])
+        return self._result_from_cache_entry(entry, include_private_metadata=include_private_metadata)
 
     @staticmethod
     def _update_cached_entry_access(cache_file_path: Path, cache_entry: dict[str, Any]) -> None:
         cache_entry["cache_metadata"]["access_count"] += 1
         cache_entry["cache_metadata"]["last_access"] = time.time()
-        temporary_cache_path: Path | None = None
+        try:
+            ScanResultsCache._publish_entry(cache_file_path, cache_entry)
+        except OSError as error:
+            logger.debug("Failed to update cache access metadata for %s: %s", cache_file_path.name, error)
 
+    @staticmethod
+    def _publish_entry(
+        cache_file_path: Path, cache_entry: dict[str, Any], verify: Callable[[], bool] | None = None
+    ) -> bool:
+        """Write privately and recheck the source before making a new result visible."""
+        temporary_cache_path: Path | None = None
         try:
             with tempfile.NamedTemporaryFile(
                 mode="w",
@@ -735,10 +703,11 @@ class ScanResultsCache:
             ) as cache_file:
                 temporary_cache_path = Path(cache_file.name)
                 json.dump(cache_entry, cache_file, indent=2)
+            if verify is not None and not verify():
+                return False
             os.replace(temporary_cache_path, cache_file_path)
             temporary_cache_path = None
-        except OSError as error:
-            logger.debug("Failed to update cache access metadata for %s: %s", cache_file_path.name, error)
+            return True
         finally:
             if temporary_cache_path is not None:
                 with suppress(OSError):
@@ -791,22 +760,7 @@ class ScanResultsCache:
         expected_change_token: int | None = None,
         expected_ancestor_identity: AncestorIdentity | None = None,
     ) -> bool:
-        """
-        Store scan result in cache with optimized file system calls.
-
-        Args:
-            file_path: Path to file that was scanned
-            scan_result: Scan result dictionary to cache
-            scan_duration_ms: Optional scan duration in milliseconds
-            version_context: Optional cache version context for config-sensitive invalidation
-            expected_file_stat: File metadata captured before the scan
-            expected_file_hash: Secure content hash captured before the scan
-            expected_change_token: Platform-specific modification token captured before the scan
-            expected_ancestor_identity: Ancestor directory identities captured before the scan
-        Returns:
-            True when a cache entry was persisted, False when storage was skipped or failed.
-        """
-        temporary_cache_path: Path | None = None
+        """Store only if the monitored file still matches its pre-scan identity."""
         try:
             if self._path_has_symlink_component(file_path):
                 logger.debug("Skipping cache store for symlinked path %s", file_path)
@@ -902,47 +856,18 @@ class ScanResultsCache:
                 },
             )
 
-            # Serialize privately so readers cannot observe an entry before the
-            # final source-identity verification succeeds.
             cache_file_path = self._get_cache_file_path(cache_key)
             cache_file_path.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=cache_file_path.parent,
-                prefix=f".{cache_file_path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as f:
-                temporary_cache_path = Path(f.name)
-                json.dump(asdict(cache_entry), f, indent=2)
-
-            final_stat = os.stat(file_path)
-            if (
-                not self._stat_matches(final_stat, expected_file_stat)
-                or self._get_file_change_token(file_path, final_stat) != expected_change_token
-                or self._ancestor_monitor_changed(expected_ancestor_identity)
-                or not self._ancestor_identity_matches_for_store(
-                    expected_ancestor_identity,
-                    self._capture_ancestor_identity(file_path),
-                )
-            ):
-                logger.debug("Discarding cache store for %s: path changed during persistence", file_path)
-                return False
-
-            assert temporary_cache_path is not None
-            os.replace(temporary_cache_path, cache_file_path)
-            temporary_cache_path = None
-
-            logger.debug(f"Cached scan result for {os.path.basename(file_path)}")
-            return True
+            return self._publish_entry(
+                cache_file_path,
+                asdict(cache_entry),
+                lambda: observed_stat("during persistence", poll_monitor=True) is not None,
+            )
 
         except Exception as e:
             logger.debug(f"Failed to cache result for {file_path}: {e}")
             return False
         finally:
-            if temporary_cache_path is not None:
-                temporary_cache_path.unlink(missing_ok=True)
             self.release_ancestor_identity(expected_ancestor_identity)
 
     def capture_file_identity(self, file_path: str) -> ScannedFileIdentity:
@@ -1543,14 +1468,9 @@ class ScanResultsCache:
             if resolved_version_info is None:
                 return None
 
-            # Create version fingerprint
-            version_str = json.dumps(resolved_version_info, sort_keys=True)
-            version_hash = hashlib.blake2b(version_str.encode(), digest_size=16).hexdigest()
-
-            # Combine file hash with version hash
-            # Remove any prefix from file hash for key generation
-            clean_file_key = file_key.split(":")[-1]
-            return f"{clean_file_key}_{version_hash}"
+            # Routing and neighboring files depend on the path, even for identical bytes.
+            key = json.dumps((os.path.abspath(file_path), file_key, resolved_version_info), sort_keys=True)
+            return hashlib.blake2b(key.encode(), digest_size=32).hexdigest()
 
         except Exception as e:
             logger.debug(f"Failed to generate cache key for {file_path}: {e}")
@@ -1597,6 +1517,8 @@ class ScanResultsCache:
             return None
 
         return {
+            # A caller-supplied config context can omit the current schema.
+            "cache_schema_version": CACHE_SCHEMA_VERSION,
             "modelaudit_version": modelaudit_version,
             "scanner_versions": scanner_versions,
             "config_hash": config_hash,
@@ -1930,98 +1852,54 @@ class ScanResultsCache:
         return format_map.get(extension, "unknown")
 
     def cleanup_old_entries(self, max_age_days: int = 30) -> int:
-        """
-        Clean up old cache entries.
-
-        Args:
-            max_age_days: Maximum age in days for cache entries
-
-        Returns:
-            Number of entries removed
-        """
-        removed_count = 0
-        cutoff_time = time.time() - (max_age_days * 24 * 60 * 60)
-
-        logger.debug(f"Cleaning cache entries older than {max_age_days} days")
-
-        # Walk through all cache files
-        for cache_file in self.cache_dir.rglob("*.json"):
-            if cache_file.name == "cache_metadata.json":
+        """Remove expired or unreadable entries and prune empty cache directories."""
+        cutoff = time.time() - max_age_days * 24 * 60 * 60
+        removed = 0
+        for path in self.cache_dir.rglob("*.json"):
+            if path.name == "cache_metadata.json" or not path.is_file():
                 continue
-
             try:
-                with open(cache_file, encoding="utf-8") as f:
-                    cache_entry = json.load(f)
+                with open(path, encoding="utf-8") as f:
+                    expired = json.load(f)["cache_metadata"]["last_access"] < cutoff
+            except Exception as error:
+                logger.debug("Error processing cache file %s: %s", path, error)
+                expired = True
+            if expired:
+                path.unlink(missing_ok=True)
+                removed += 1
 
-                last_access = cache_entry["cache_metadata"]["last_access"]
-
-                if last_access < cutoff_time:
-                    cache_file.unlink()
-                    removed_count += 1
-
-            except Exception as e:
-                logger.debug(f"Error processing cache file {cache_file}: {e}")
-                # Remove corrupted cache files
-                cache_file.unlink()
-                removed_count += 1
-
-        # Clean up empty directories
-        self._cleanup_empty_directories()
-
-        logger.debug(f"Removed {removed_count} old cache entries")
-        return removed_count
-
-    def _cleanup_empty_directories(self):
-        """Remove empty cache subdirectories."""
-        for root, dirs, _files in os.walk(self.cache_dir, topdown=False):
-            for dirname in dirs:
-                dir_path = Path(root) / dirname
-                try:
-                    if not any(dir_path.iterdir()):
-                        dir_path.rmdir()
-                except OSError:
-                    pass  # Directory not empty or other error
+        for root, dirs, _ in os.walk(self.cache_dir, topdown=False):
+            for directory in dirs:
+                with suppress(OSError):
+                    (Path(root) / directory).rmdir()
+        return removed
 
     def get_cache_stats(self) -> dict[str, Any]:
-        """
-        Get cache statistics.
-
-        Returns:
-            Dictionary with cache statistics
-        """
+        """Count entries and disk usage in a single walk."""
         try:
-            metadata = self._load_cache_metadata()
-
-            # Count current entries
-            total_files = len(list(self.cache_dir.rglob("*.json"))) - 1  # Exclude metadata file
-
-            # Calculate disk usage
-            total_size = sum(f.stat().st_size for f in self.cache_dir.rglob("*") if f.is_file())
-
-            stats = metadata.get("statistics", {})
-            cache_hits = stats.get("cache_hits", 0)
-            cache_misses = stats.get("cache_misses", 0)
-
-            hit_rate = cache_hits / (cache_hits + cache_misses) if (cache_hits + cache_misses) > 0 else 0.0
-
-            return {
-                "total_entries": total_files,
-                "total_size_mb": total_size / (1024 * 1024),
-                "cache_hits": cache_hits,
-                "cache_misses": cache_misses,
-                "hit_rate": hit_rate,
-                "avg_scan_time_ms": stats.get("avg_scan_time_ms", 0.0),
-            }
-        except Exception as e:
-            logger.warning(f"Failed to get cache stats: {e}")
-            return {
-                "total_entries": 0,
-                "total_size_mb": 0.0,
-                "cache_hits": 0,
-                "cache_misses": 0,
-                "hit_rate": 0.0,
-                "avg_scan_time_ms": 0.0,
-            }
+            stats = self._load_cache_metadata().get("statistics", {})
+            entries = size = 0
+            for path in self.cache_dir.rglob("*"):
+                if path.is_file():
+                    size += path.stat().st_size
+                    if path.suffix == ".json" and path != self.metadata_file:
+                        entries += 1
+            hits = stats.get("cache_hits", 0)
+            misses = stats.get("cache_misses", 0)
+            rate = hits / (hits + misses) if hits + misses > 0 else 0.0
+            average = stats.get("avg_scan_time_ms", 0.0)
+        except Exception as error:
+            logger.warning("Failed to get cache stats: %s", error)
+            entries = size = hits = misses = 0
+            rate = average = 0.0
+        return {
+            "total_entries": entries,
+            "total_size_mb": size / (1024 * 1024),
+            "cache_hits": hits,
+            "cache_misses": misses,
+            "hit_rate": rate,
+            "avg_scan_time_ms": average,
+        }
 
     def clear_cache(self) -> None:
         """Clear entire cache."""
@@ -2073,11 +1951,6 @@ class ScanResultsCache:
 
         logger.debug("Cache cleared successfully")
 
-    def _ensure_metadata_exists(self):
-        """Ensure cache metadata file exists."""
-        if not self.metadata_file.exists():
-            self._create_initial_metadata()
-
     def _create_initial_metadata(self):
         """Create initial cache metadata."""
         metadata = {
@@ -2100,24 +1973,12 @@ class ScanResultsCache:
             # Return default metadata if file can't be loaded
             return {"statistics": {"cache_hits": 0, "cache_misses": 0, "avg_scan_time_ms": 0.0}}
 
-    def _record_cache_hit(self):
-        """Record a cache hit in statistics."""
+    def _record_lookup(self, counter: str) -> None:
+        """Update best-effort lookup statistics without failing the scan."""
         try:
             metadata = self._load_cache_metadata()
-            metadata["statistics"]["cache_hits"] += 1
-
+            metadata["statistics"][counter] += 1
             with open(self.metadata_file, "w", encoding="utf-8") as f:
                 json.dump(metadata, f, indent=2)
-        except Exception as e:
-            logger.debug(f"Failed to record cache hit: {e}")
-
-    def _record_cache_miss(self, reason: str = "unknown") -> None:
-        """Record a cache miss in statistics."""
-        try:
-            metadata = self._load_cache_metadata()
-            metadata["statistics"]["cache_misses"] += 1
-
-            with open(self.metadata_file, "w", encoding="utf-8") as f:
-                json.dump(metadata, f, indent=2)
-        except Exception as e:
-            logger.debug(f"Failed to record cache miss: {e}")
+        except Exception as error:
+            logger.debug("Failed to update %s: %s", counter, error)

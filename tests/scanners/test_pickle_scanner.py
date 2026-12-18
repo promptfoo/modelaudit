@@ -9,6 +9,7 @@ import pickle
 import pickletools
 import py_compile
 import sys
+from collections.abc import Iterator
 from dataclasses import replace
 from importlib.metadata import PathDistribution
 from importlib.util import cache_from_source
@@ -26,7 +27,7 @@ from modelaudit.core import determine_exit_code, scan_model_directory_or_file
 from modelaudit.core_results import merge_scan_result
 from modelaudit.models import create_initial_audit_result
 from modelaudit.scanners import pickle_scanner
-from modelaudit.scanners.base import INCONCLUSIVE_SCAN_OUTCOME, CheckStatus, IssueSeverity, ScanResult
+from modelaudit.scanners.base import INCONCLUSIVE_SCAN_OUTCOME, Check, CheckStatus, IssueSeverity, ScanResult
 from modelaudit.scanners.joblib_scanner import JoblibScanner
 from modelaudit.scanners.pickle_scanner import (
     _BINARY_TAIL_SCAN_BYTES,
@@ -416,6 +417,38 @@ def test_legacy_pytorch_storage_records_reject_zip_style_five_field_id() -> None
     payload += _binunicode(b"0") + _binunicode(b"cpu") + b"K\x04tQ."
 
     assert pickle_scanner._legacy_pytorch_storage_records(payload, ("0",)) is None
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (b"(V1\nlV10\na(V2\nV3\ne.", ("1", "10", "2", "3")),
+        (b"]M\x01\x00a.", None),  # integer instead of a decimal string
+        (b"]V1\na(V1\ne.", None),  # duplicate across batches
+        (b"]V2\naV10\na.", None),  # numeric but not lexicographic order
+        (b"]((V1\nle.", None),  # nested list
+        (b"](V1\na.", None),  # unmatched MARK
+        (b"]cos\nsystem\na.", None),
+        (b"]V1\nap0\n.", ("1",)),  # valid memo write
+        (b"p0\n]V1\na.", None),  # memo write with no value on the stack
+    ],
+)
+def test_legacy_pytorch_storage_keys_require_flat_ordered_strings(
+    data: bytes, expected: tuple[str, ...] | None
+) -> None:
+    assert pickle_scanner._legacy_pytorch_storage_keys(data) == expected
+
+
+def test_legacy_pytorch_storage_key_memo_overwrite_follows_pickletools() -> None:
+    # The static stack validator began allowing replacement of a memo entry in Python 3.14.
+    data = b"]p0\nV1\np0\na."
+    try:
+        pickletools.dis(data, out=io.StringIO())
+    except ValueError:
+        expected = None
+    else:
+        expected = ("1",)
+    assert pickle_scanner._legacy_pytorch_storage_keys(data) == expected
 
 
 def test_legacy_pytorch_storage_key_parser_stops_at_opcode_budget() -> None:
@@ -850,6 +883,26 @@ def test_expensive_raw_prefilters_preserve_structured_secret_assignments(tmp_pat
     assert not result.metadata.get("pickle_secrets_raw_detector_skipped")
 
 
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (b"001.002.003.255", True),
+        (b"001.002.003.256", False),
+        (b"1000.0.0.1", False),
+        (b".1.2.3.4", False),
+        (b"1.2.3.4.5", False),
+        (b"1." * 2048 + b"1;192.0.2.1", True),
+        (b"a" * 64 + b".example/", False),
+        (b"abc.-example/", False),
+        (b"host.x9/", True),
+        ((b"a" * 63 + b".") * 3 + b"b" * 61 + b"/", True),
+        ((b"a" * 63 + b".") * 3 + b"b" * 62 + b"/", False),
+    ],
+)
+def test_pickle_network_gate_requires_whole_hosts_and_addresses(data: bytes, expected: bool) -> None:
+    assert pickle_scanner._has_domain_or_ip_shape(data) is expected
+
+
 def test_expensive_raw_prefilters_preserve_bare_ipv4_network_findings(tmp_path: Path) -> None:
     path = tmp_path / "bare-ipv4.pkl"
     path.write_bytes(pickle.dumps({"callback": "192.168.1.100"}, protocol=4))
@@ -1111,6 +1164,18 @@ def test_pickle_url_filter_fails_closed_when_dict_key_is_reused_as_command() -> 
 
     assert any(opcode.name == "BINGET" for opcode, _, _ in pickletools.genops(payload))
     assert pickle_scanner._pickle_literal_url_stripped_scan_view(payload, allow_filtering=True) == payload
+
+
+@pytest.mark.parametrize("ending", [b"d", b"u"])
+def test_pickle_url_batch_requires_only_direct_pairs(ending: bytes) -> None:
+    prefix = b"(" * 256 + b"d0" * 256 + b"}(Vcurl\np0\nN"
+    url = b"Vhttps://docs.example.invalid/reference/os.system(cmd)\n."
+    for extra in (b"", b"Vname\nI1\n"):
+        payload = prefix + extra + ending + url
+        assert b"https://" not in pickle_scanner._pickle_literal_url_stripped_scan_view(payload, allow_filtering=True)
+    for extra in (b"N", b"NN0", b"g0\nN"):
+        payload = prefix + extra + ending + url
+        assert pickle_scanner._pickle_literal_url_stripped_scan_view(payload, allow_filtering=True) == payload
 
 
 def test_pickle_url_component_classification_is_bounded_for_many_components() -> None:
@@ -2451,6 +2516,21 @@ def test_root_legacy_metadata_detectors_preserve_import_only_and_main_build_rule
     assert any("__main__.CustomModel" in issue.message for issue in result.issues)
 
 
+@pytest.mark.parametrize(("suppress", "expected"), [(set(), "S206"), ({"S206"}, "S207")])
+def test_legacy_import_deduplication_only_counts_emitted_issues(
+    monkeypatch: pytest.MonkeyPatch, suppress: set[str], expected: str
+) -> None:
+    from modelaudit.config import ModelAuditConfig
+
+    monkeypatch.setattr("modelaudit.config.get_config", lambda: ModelAuditConfig(suppress=suppress))
+    result = ScanResult(scanner_name="pickle")
+    reference = {"import_reference": "__main__.__dict__", "module": "__main__", "name": "__dict__", "opcode": "GLOBAL"}
+    result.metadata["import_references"] = [dict(reference, position=p) for p in (1, 42)]
+    PickleScanner()._add_root_legacy_metadata_detectors(result, "model.pkl")
+
+    assert [(issue.rule_code, issue.location) for issue in result.issues] == [(expected, "model.pkl (pos 1)")]
+
+
 def test_scan_stream_preserves_copyreg_extension_reduce_detection() -> None:
     payload = b"\x80\x04\x82\x01)R."
 
@@ -3466,6 +3546,27 @@ def _add_legacy_storage_pid_finding(result: ScanResult, *, key: str, location: s
     )
 
 
+def test_legacy_pytorch_annotation_reads_issues_after_checks() -> None:
+    records = pickle_scanner._legacy_pytorch_storage_persistent_id_records(_legacy_pytorch_object_stream(("0",), 4))
+    result = ScanResult("pickle")
+    result.add_issue(
+        "Persistent ID usage detected",
+        location=f"model.pkl (pos {records[0].position})",
+        details={"opcode": "BINPERSID", "pickle_rule_code": "PERSISTENT_ID"},
+        rule_code="S212",
+    )
+    issues, result.issues = result.issues, []
+
+    class DeferredChecks(list[Check]):
+        def __iter__(self) -> Iterator[Check]:
+            yield from super().__iter__()
+            result.issues = issues
+
+    result.checks = DeferredChecks()
+    PickleScanner._annotate_legacy_pytorch_storage_persistent_id_details(result, records)
+    assert result.issues[0].details["pytorch_storage_key"] == "0"
+
+
 def test_legacy_pytorch_annotation_skips_already_structured_findings(monkeypatch: pytest.MonkeyPatch) -> None:
     result = ScanResult("pickle")
     _add_legacy_storage_pid_finding(result, key="0", location="model.pkl (pos 42)")
@@ -3825,6 +3926,21 @@ def test_legacy_pytorch_storage_pid_downgrades_wrapped_parser_layout_storage_imp
     assert result.issues == []
     assert result.metadata["pickle_verdict"] == "clean"
     assert any(check.details.get("pytorch_storage_import_reference") is True for check in result.checks)
+
+
+@pytest.mark.parametrize("position", [None, False, 8, "0"])
+def test_legacy_pytorch_import_requires_every_occurrence_to_be_trusted(position: object) -> None:
+    result = ScanResult("pickle")
+    result.metadata["import_references"] = [
+        {"import_reference": "torch.ByteStorage", "position": pos} for pos in (0, position, 0)
+    ]
+    _add_byte_storage_global_call_graph_finding(result, location="legacy.pt")
+    layout = _legacy_byte_storage_layout(("0",), storage_type_position=0)
+
+    PickleScanner._downgrade_legacy_pytorch_storage_persistent_ids(result, layout)
+
+    assert result.issues[0].rule_code == "DANGEROUS_CALL_GRAPH"
+    assert result.checks[0].status == CheckStatus.FAILED
 
 
 def test_legacy_pytorch_storage_pid_downgrades_duplicate_same_position_storage_import_call_graph() -> None:
@@ -5102,6 +5218,31 @@ def test_legacy_pytorch_storage_bytes_do_not_trigger_pickle_cve_patterns(tmp_pat
     assert result.success is True
     assert result.metadata["legacy_pytorch_storage_end"] == len(payload)
     assert not any(issue.details.get("cve_id") == "CVE-2024-5480" for issue in result.issues)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Replacing an open file requires POSIX semantics")
+def test_legacy_pytorch_suffix_scan_keeps_the_probed_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    payload, pickle_end = _make_legacy_pytorch_container(b"A" * 4096)
+    suffix = b"\x80\x02cos\nsystem\n(Vnever-run\ntR."
+    path = tmp_path / "checkpoint.pt"
+    path.write_bytes(payload + suffix)
+    replacement = tmp_path / "replacement.pt"
+    replacement.write_bytes(payload + b"N." + bytes(len(suffix) - 2))
+    probe = pickle_scanner._legacy_pytorch_suffix_pickle_offset
+
+    def swap_after_probe(data: bytes) -> int | None:
+        offset = probe(data)
+        assert data == suffix
+        replacement.replace(path)
+        return offset
+
+    monkeypatch.setattr(pickle_scanner, "_legacy_pytorch_suffix_pickle_offset", swap_after_probe)
+    with _isolated_runtime_import_path():
+        result = PickleScanner(config={"pickle_root_raw_scan_limit_bytes": pickle_end}).scan(str(path))
+
+    assert not replacement.exists()
+    assert result.metadata["pickle_verdict"] == "malicious"
+    assert any(issue.details.get("import_reference") == "os.system" for issue in result.issues)
 
 
 def test_legacy_pytorch_container_scans_pickle_after_large_storage(tmp_path: Path) -> None:

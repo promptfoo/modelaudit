@@ -40,7 +40,6 @@ from modelaudit.cli import (
     _local_path_will_be_scanned,
     _resolve_scan_runtime_config,
     _ScanPathState,
-    _summarize_progress_tree,
     cli,
     expand_paths,
     format_text_output,
@@ -58,6 +57,46 @@ from tests.helpers.file_creators import SystemCommandPayload
 from tests.helpers.file_creators import (
     write_ordered_hf_tokenizer_json as _write_ordered_hf_tokenizer_json,
 )
+
+
+def test_cli_preserves_pickle_import_trust_at_startup(tmp_path: Path) -> None:
+    # CliRunner inherits pytest's imports, unlike a fresh command-line scan.
+    vector = tmp_path / "vector.pkl"
+    vector.write_bytes(b"\x80\x04carray\narray\nVf\n\x85R.")
+    trusted = tmp_path / "initial.pkl"
+    trusted.write_bytes(b"\x80\x04ctarfile\nTarInfo\n)R.")
+    namespace = tmp_path / "namespace.pkl"
+    namespace.write_bytes(b"\x80\x04cargparse\nNamespace\n)R.")
+    late = tmp_path / "late.pkl"
+    late.write_bytes(b"\x80\x04cconcurrent.futures\nFuture\n)R.")
+    output = tmp_path / "report.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "modelaudit",
+            "scan",
+            "--no-cache",
+            "--no-triage",
+            "--format",
+            "json",
+            "--output",
+            str(output),
+            str(trusted),
+            str(vector),
+            str(namespace),
+            str(late),
+        ],
+        capture_output=True,
+        timeout=90,
+    )
+    assert result.returncode == 1, result.stderr
+    report = json.loads(output.read_bytes())
+    assert report["success"] and report["files_scanned"] == 4
+    locations = [issue["location"] for issue in report["issues"] if issue["rule_code"] == "NON_ALLOWLISTED_GLOBAL"]
+    assert len(locations) == 2
+    for path in (late, namespace):
+        assert any(path.name in location for location in locations)
 
 
 def test_local_txt_zip_prefilter_uses_bounded_zip_probe(
@@ -449,25 +488,25 @@ def test_cli_version():
     assert __version__ in result.output
 
 
-def test_summarize_progress_tree_walks_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Directory progress totals should come from one recursive traversal."""
-    nested_dir = tmp_path / "nested"
-    nested_dir.mkdir()
-    (tmp_path / "root.bin").write_bytes(b"abc")
-    (nested_dir / "child.bin").write_bytes(b"de")
-
-    original_rglob = Path.rglob
-    rglob_calls = 0
-
-    def counting_rglob(path: Path, pattern: str) -> Any:
-        nonlocal rglob_calls
-        rglob_calls += 1
-        return original_rglob(path, pattern)
-
-    monkeypatch.setattr(Path, "rglob", counting_rglob)
-
-    assert _summarize_progress_tree(str(tmp_path)) == (5, 3)
-    assert rglob_calls == 1
+@pytest.mark.parametrize("output_format", ["text", "json", "sarif"])
+def test_progress_avoids_extra_directory_walk(tmp_path: Path, output_format: str) -> None:
+    """Only the scanner should need a directory inventory."""
+    (tmp_path / "model.pkl").write_bytes(b"\x80\x02N.")
+    with (
+        patch.object(Path, "rglob", side_effect=AssertionError("extra directory walk")) as walk,
+        patch("modelaudit.cli.scan_model_directory_or_file", return_value=create_mock_scan_result()) as scan,
+    ):
+        result = CliRunner().invoke(
+            cli, ["scan", str(tmp_path), "--progress", "--format", output_format], catch_exceptions=False
+        )
+    assert result.exit_code == 0, result.output
+    walk.assert_not_called()
+    callback = scan.call_args.kwargs["progress_callback"]
+    if output_format == "text":
+        assert callable(callback)
+    else:
+        assert callback is None
+        assert isinstance(json.loads(result.stdout), dict)
 
 
 def test_scan_command_help() -> None:
@@ -3057,16 +3096,12 @@ def test_scan_cleans_temp_artifacts_when_sbom_output_fails(
     test_file = tmp_path / "test_file.dat"
     test_file.write_bytes(b"test content")
     cleanup = MagicMock()
-    record_failure = MagicMock()
-    flush = MagicMock()
 
     def reject_sbom(*_args: object, **_kwargs: object) -> None:
         raise cli_module._OutputWriteError("refused test SBOM")
 
     monkeypatch.setattr(cli_module, "_write_scan_sbom", reject_sbom)
     monkeypatch.setattr(cli_module, "_cleanup_temp_artifacts", cleanup)
-    monkeypatch.setattr(cli_module, "record_scan_failed", record_failure)
-    monkeypatch.setattr(cli_module, "flush_telemetry", flush)
 
     result = CliRunner().invoke(
         cli,
@@ -3076,8 +3111,6 @@ def test_scan_cleans_temp_artifacts_when_sbom_output_fails(
     assert result.exit_code == 2
     assert "refused test SBOM" in result.output
     cleanup.assert_called_once()
-    record_failure.assert_called_once()
-    flush.assert_called_once()
 
 
 def test_cli_report_writers_create_regular_output_files(tmp_path: Path) -> None:
@@ -3288,7 +3321,6 @@ def test_cloud_auto_size_limit_applies_to_download_budget(tmp_path: Path, cloud_
         exclude_scanners=(),
         suppress=(),
         severity=(),
-        scan_start_time=0.0,
     )
 
     assert runtime.max_file_size == 50 * 1024 * 1024 * 1024
@@ -3519,6 +3551,44 @@ def test_format_metadata_table_escapes_untrusted_values() -> None:
     assert "models\\nFORGED" in directory_output
     assert "gguf\\u202e: 1" in directory_output
     assert "bad\\x1b[2J.gguf (error: decode\\rfailed)" in directory_output
+
+
+def test_format_text_output_groups_failed_checks_by_display_name() -> None:
+    checks = [
+        {"status": "failed", "name": name, "message": f"failure {index}\n"}
+        for index, name in enumerate(("A\n", "B", "C", "D", "E", "F", r"A\n", "G"))
+    ]
+    output = strip_ansi(format_text_output({"checks": checks}))
+    assert r"A\n (2 occurrences)" in output
+    assert r"B: failure 1\n" in output
+    assert r"E: failure 4\n" in output
+    assert "2 more check types" in output
+    for index in (0, 5, 6, 7):
+        assert f"failure {index}" not in output
+
+
+def test_text_report_preserves_severity_order_and_hides_wrapped_debug() -> None:
+    class Folded(str):
+        # str.__ne__ can disagree with a custom equality comparison.
+        __hash__ = str.__hash__
+
+        def __eq__(self, other: object) -> bool:
+            return self.casefold() == other
+
+    results = {
+        "files_scanned": 1,
+        "issues": [
+            {"message": "early warning", "severity": "warning"},
+            {"message": "hidden detail", "severity": Folded("DEBUG")},
+            {"message": "high risk", "severity": Folded("CRITICAL")},
+            {"message": "late warning", "severity": "warning"},
+        ],
+    }
+    text = strip_ansi(format_text_output(results))
+    assert "2 Warnings" in text and "hidden detail" not in text
+    assert text.index("high risk") < text.index("early warning") < text.index("late warning")
+    assert "CRITICAL SECURITY ISSUES FOUND" in text
+    assert "hidden detail" in format_text_output(results, verbose=True)
 
 
 def test_format_text_output_only_debug_issues():
@@ -3865,6 +3935,18 @@ def test_text_cli_incomplete_coverage_path_status_is_not_clean(tmp_path: Path) -
     assert "SCAN COVERAGE INCOMPLETE" in clean_output
 
 
+def test_format_text_output_uses_final_severity_from_issue_iterator() -> None:
+    def findings() -> Iterator[dict[str, str]]:
+        finding = {"message": "deferred finding", "severity": "info"}
+        yield finding
+        finding["severity"] = "critical"
+
+    output = format_text_output({"files_scanned": 1, "issues": findings()})
+    assert "deferred finding" in output
+    assert "Critical Issues" in output
+    assert "CRITICAL SECURITY ISSUES FOUND" in output
+
+
 def test_format_text_output_only_info_issues():
     """Ensure info-only issues result in a success status."""
     results = {
@@ -4129,11 +4211,7 @@ def test_scan_huggingface_gated_json_reports_acquisition_error(
         "GatedRepoError: 403 Forbidden for https://huggingface.co/test/gated?token=hf_secret\nFORGED"
     )
 
-    with (
-        patch("modelaudit.cli.record_scan_completed") as mock_completed,
-        patch("modelaudit.cli.record_scan_failed") as mock_failed,
-    ):
-        result = CliRunner().invoke(cli, ["scan", "--quiet", "--no-cache", "--format", "json", url])
+    result = CliRunner().invoke(cli, ["scan", "--quiet", "--no-cache", "--format", "json", url])
 
     parsed = json.loads(result.stdout)
     source_key = f"{url}@{_HF_TEST_REVISION}"
@@ -4147,9 +4225,6 @@ def test_scan_huggingface_gated_json_reports_acquisition_error(
         expected_revision=_HF_TEST_REVISION,
     )
     mock_scan.assert_not_called()
-    mock_completed.assert_not_called()
-    mock_failed.assert_called_once()
-    assert mock_failed.call_args.args[1] == "Model acquisition failed"
 
 
 @pytest.mark.parametrize("token", ["", "abc403def", "unauthorized", "gated", "401"])
@@ -4678,186 +4753,30 @@ def test_scan_mixed_paths_and_urls(tmp_path: Path) -> None:
     assert any(issue["rule_code"] == "S201" for issue in parsed["issues"])
 
 
-@patch("modelaudit.cli.download_pytorch_hub_model")
-@patch("modelaudit.cli.scan_model_directory_or_file")
-@patch("shutil.rmtree")
-def test_scan_pytorchhub_url_success(
-    mock_rmtree: MagicMock, mock_scan: MagicMock, mock_download: MagicMock, tmp_path: Path
-) -> None:
-    """Test scanning a PyTorch Hub URL successfully."""
-    test_dir = tmp_path / "hub"
-    test_dir.mkdir()
-    (test_dir / "model.pt").write_text("dummy")
-    mock_download.return_value = test_dir
-    mock_scan.return_value = create_mock_scan_result(
-        bytes_scanned=1, issues=[], files_scanned=1, assets=[], has_errors=False, scanners=["test"]
-    )
-
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "https://pytorch.org/hub/pytorch_vision_resnet/"])
-
-    assert result.exit_code == 0
-    mock_download.assert_called_once()
-    mock_scan.assert_called_once()
-    # With automatic defaults, PyTorch Hub URLs enable caching by default, so no cleanup
-    mock_rmtree.assert_not_called()
-
-
-@patch("modelaudit.cli.download_pytorch_hub_model")
-@patch("modelaudit.cli.scan_model_directory_or_file")
-def test_scan_pytorchhub_url_passes_max_download_bytes(
-    mock_scan: MagicMock,
-    mock_download: MagicMock,
-    tmp_path: Path,
-) -> None:
-    test_dir = tmp_path / "hub"
-    test_dir.mkdir()
-    (test_dir / "model.pt").write_text("dummy")
-    mock_download.return_value = test_dir
-    mock_scan.return_value = create_mock_scan_result(
-        bytes_scanned=1,
-        issues=[],
-        files_scanned=1,
-        assets=[],
-        has_errors=False,
-        scanners=["test"],
-    )
-
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "https://pytorch.org/hub/pytorch_vision_resnet/", "--max-size", "5KB"])
-
-    assert result.exit_code == 0
-    assert mock_download.call_args.kwargs["max_size"] == 5 * 1024
-
-
-@pytest.mark.parametrize(
-    "selection_args",
-    [
-        ["--scanners", "pickle"],
-        ["--exclude-scanner", "onnx", "--exclude-scanner", "weight_distribution"],
-    ],
-)
-@patch("modelaudit.cli.download_pytorch_hub_model")
-@patch("modelaudit.cli.scan_model_directory_or_file")
-def test_scan_pytorchhub_url_passes_selected_scanner_extensions(
-    mock_scan: MagicMock,
-    mock_download: MagicMock,
-    selection_args: list[str],
-    tmp_path: Path,
-) -> None:
-    test_dir = tmp_path / "hub"
-    test_dir.mkdir()
-    mock_download.return_value = test_dir
-    mock_scan.return_value = create_mock_scan_result(files_scanned=1, issues=[])
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli,
-        ["scan", *selection_args, "--quiet", "https://pytorch.org/hub/pytorch_vision_resnet/"],
-    )
-
-    assert result.exit_code == 0
-    extensions = mock_download.call_args.kwargs["scannable_extensions"]
-    assert ".pkl" in extensions
-    assert ".onnx" not in extensions
-
-
-@pytest.mark.parametrize("scanner_id", ["keras_h5", "zip"])
-@patch("modelaudit.cli.download_pytorch_hub_model")
-@patch("modelaudit.cli.scan_model_directory_or_file")
-def test_scan_pytorchhub_url_preserves_header_routed_artifacts(
-    mock_scan: MagicMock,
-    mock_download: MagicMock,
-    scanner_id: str,
-    tmp_path: Path,
-) -> None:
-    test_dir = tmp_path / "hub"
-    test_dir.mkdir()
-    mock_download.return_value = test_dir
-    mock_scan.return_value = create_mock_scan_result(files_scanned=1, issues=[])
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli,
-        ["scan", "--scanners", scanner_id, "--quiet", "https://pytorch.org/hub/pytorch_vision_resnet/"],
-    )
-
-    assert result.exit_code == 0
-    assert mock_download.call_args.kwargs["scannable_extensions"] is None
-
-
-@patch("modelaudit.utils.sources.pytorch_hub.download_pytorch_hub_model_streaming")
-@patch("modelaudit.core.scan_model_streaming")
-def test_scan_pytorchhub_stream_passes_max_download_bytes(
-    mock_scan_streaming: MagicMock,
-    mock_download_streaming: MagicMock,
-) -> None:
-    mock_scan_streaming.return_value = create_mock_scan_result(
-        bytes_scanned=1,
-        issues=[],
-        files_scanned=1,
-        assets=[],
-        has_errors=False,
-        scanners=["test"],
-    )
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli,
-        ["scan", "https://pytorch.org/hub/pytorch_vision_resnet/", "--stream", "--max-size", "5KB"],
-    )
-
-    assert result.exit_code == 0
-    assert mock_download_streaming.call_args.kwargs["max_size"] == 5 * 1024
-    assert mock_download_streaming.call_args.kwargs["timeout"] > 0
-    assert mock_scan_streaming.call_args.kwargs["shard_family_group"].startswith("stream-invocation:")
-
-
-@pytest.mark.parametrize(
-    "selection_args",
-    [
-        ["--scanners", "pickle"],
-        ["--exclude-scanner", "onnx", "--exclude-scanner", "weight_distribution"],
-    ],
-)
-@patch("modelaudit.utils.sources.pytorch_hub.download_pytorch_hub_model_streaming")
-@patch("modelaudit.core.scan_model_streaming")
-def test_scan_pytorchhub_stream_passes_selected_scanner_extensions(
-    mock_scan_streaming: MagicMock,
-    mock_download_streaming: MagicMock,
-    selection_args: list[str],
-) -> None:
-    mock_download_streaming.return_value = iter(())
-    mock_scan_streaming.return_value = create_mock_scan_result(files_scanned=1, issues=[])
-
-    runner = CliRunner()
-    result = runner.invoke(
-        cli,
-        [
-            "scan",
-            "--stream",
-            *selection_args,
-            "--quiet",
-            "https://pytorch.org/hub/pytorch_vision_resnet/",
-        ],
-    )
-
-    assert result.exit_code == 0
-    extensions = mock_download_streaming.call_args.kwargs["scannable_extensions"]
-    assert ".pkl" in extensions
-    assert ".onnx" not in extensions
-
-
-@patch("modelaudit.cli.download_pytorch_hub_model")
-def test_scan_pytorchhub_url_download_failure(mock_download: MagicMock) -> None:
-    """Test download failure for PyTorch Hub URL."""
-    mock_download.side_effect = Exception("boom")
-    runner = CliRunner()
-    result = runner.invoke(cli, ["scan", "https://pytorch.org/hub/pytorch_vision_resnet/"])
+@pytest.mark.parametrize("options", [[], ["--stream"], ["--dry-run"]])
+def test_scan_rejects_pytorch_hub_pages_without_downloading(options: list[str]) -> None:
+    url = "https://pytorch.org/hub/pytorch_vision_resnet/"
+    with patch("requests.sessions.Session.request") as request:
+        result = CliRunner().invoke(cli, ["scan", *options, url])
 
     assert result.exit_code == 2
-    mock_download.assert_called_once()
-    assert "Error downloading model" in result.output
+    assert "PyTorch Hub pages are no longer supported" in result.stderr
+    assert "scan the local files" in result.stderr
+    request.assert_not_called()
+
+
+def test_rejected_pytorch_hub_page_preserves_local_detections() -> None:
+    model = Path(__file__).parent / "assets/samples/pytorch/malicious_eval.pt"
+    result = CliRunner().invoke(
+        cli,
+        ["scan", "--no-cache", "--format", "json", "https://pytorch.org/hub/pytorch_vision_resnet/", str(model)],
+    )
+
+    assert result.exit_code == 2, result.output
+    parsed = json.loads(result.stdout)
+    assert parsed["has_errors"] is True
+    assert parsed["files_scanned"] == 1
+    assert any(issue["rule_code"] == "S104" and issue["severity"] == "critical" for issue in parsed["issues"])
 
 
 @patch("modelaudit.utils.sources.huggingface.download_model_streaming")
@@ -4930,8 +4849,6 @@ def test_scan_huggingface_streaming_dry_run_does_not_download_or_scan() -> None:
             "modelaudit.utils.sources.huggingface.plan_huggingface_streaming_download",
             return_value=_hf_preview_plan(),
         ),
-        patch("modelaudit.cli.record_download_started") as mock_download_started,
-        patch("modelaudit.cli.record_download_completed") as mock_download_completed,
     ):
         result = _invoke_huggingface_dry_run(
             "--stream", "--format", "json", "--no-cache", "--max-size", "1KB", "hf://test/model"
@@ -4942,8 +4859,6 @@ def test_scan_huggingface_streaming_dry_run_does_not_download_or_scan() -> None:
     _assert_huggingface_preview(preview)
     assert preview["mode"] == "streaming"
     assert preview["model_id"] == "test/model"
-    mock_download_started.assert_not_called()
-    mock_download_completed.assert_not_called()
 
 
 def test_scan_huggingface_streaming_dry_run_multiple_paths_emits_single_json_payload() -> None:
@@ -6539,7 +6454,7 @@ def test_scan_rejects_cleartext_cloud_url_without_leaking_credentials(mock_downl
     mock_download.assert_not_called()
 
 
-@patch("modelaudit.cli.download_pytorch_hub_model")
+@patch("requests.sessions.Session.request")
 def test_scan_rejects_cleartext_pytorch_hub_url_without_downloading(mock_download: MagicMock) -> None:
     url = "HTTP://PYTORCH.ORG:80/hub/pytorch_vision_resnet/?token=hub-secret"
 
@@ -6552,21 +6467,12 @@ def test_scan_rejects_cleartext_pytorch_hub_url_without_downloading(mock_downloa
     mock_download.assert_not_called()
 
 
-def test_progress_initial_status_preserves_signed_stream_url() -> None:
-    """Initial progress status includes the requested stream URL."""
+def test_progress_initial_status_preserves_signed_stream_url(capsys: pytest.CaptureFixture[str]) -> None:
     url = "stream://https://bucket.s3.amazonaws.com/model.bin?X-Amz-Signature=deadbeef&token=secret-token"
-
-    messages: list[str] = []
-    tracker = types.SimpleNamespace(
-        stats=types.SimpleNamespace(total_bytes=0, total_items=0),
-        messages=messages,
-        set_phase=lambda _phase, message: messages.append(message),
-        update_bytes=lambda _bytes_processed, _message: None,
-    )
-    callback = _create_path_progress_callback(spinner=None, progress_tracker=tracker, actual_path=url)
-
+    callback = _create_path_progress_callback(show_progress=True)
     assert callback is not None
-    assert tracker.messages == [f"Starting scan: {url}"]
+    callback(f"Streaming analysis: {url}", 0.0)
+    assert url in capsys.readouterr().out
 
 
 def test_scan_path_state_preserves_stream_fallback_for_sbom() -> None:
@@ -6601,39 +6507,26 @@ def test_scan_path_state_preserves_local_asset_path_for_sbom() -> None:
     assert path_state.scanned_paths == [local_path]
 
 
-def test_progress_callback_escapes_model_controlled_messages(tmp_path: Path) -> None:
-    model_path = tmp_path / "model\nname.pkl"
-
-    messages: list[str] = []
-    tracker = types.SimpleNamespace(
-        stats=types.SimpleNamespace(total_bytes=0, total_items=0),
-        messages=messages,
-        set_phase=lambda _phase, message: messages.append(message),
-        update_bytes=lambda _bytes_processed, message: messages.append(message),
-    )
-    callback = _create_path_progress_callback(
-        spinner=None,
-        progress_tracker=tracker,
-        actual_path=str(model_path),
-    )
-
+def test_progress_callback_escapes_model_controlled_messages(capsys: pytest.CaptureFixture[str]) -> None:
+    callback = _create_path_progress_callback(show_progress=True)
     assert callback is not None
-    callback("Scanning member\nFORGED\x1b[2J", 50.0)
+    with patch("modelaudit.cli.time.monotonic", return_value=1):
+        callback("Scanning model\nname.pkl", 0.0)
+        callback("Intermediate update", 50.0)
+        callback("Scanning member\nFORGED\x1b[2J", 100.0)
+    assert capsys.readouterr().out.splitlines() == [
+        "Scanning model\\nname.pkl (0.0%)",
+        "Scanning member\\nFORGED\\x1b[2J (100.0%)",
+    ]
 
-    assert tracker.messages[0].endswith("model\\nname.pkl")
-    assert tracker.messages[1:] == ["Scanning member\\nFORGED\\x1b[2J", "Scanning member\\nFORGED\\x1b[2J"]
 
-
-def test_progress_callback_wrapper_escapes_spinner_message() -> None:
-    callback = MagicMock()
-    spinner = types.SimpleNamespace(text="")
-    wrapped_callback = cli_module.create_progress_callback_wrapper(callback, spinner)
-
-    assert wrapped_callback is not None
-    wrapped_callback("Scanning member\nFORGED\x1b[2J", 50.0)
-
-    callback.assert_called_once_with("Scanning member\nFORGED\x1b[2J", 50.0)
-    assert spinner.text == "Scanning member\\nFORGED\\x1b[2J"
+def test_progress_callback_escapes_interactive_message(capsys: pytest.CaptureFixture[str]) -> None:
+    with patch("sys.stdout.isatty", return_value=True):
+        assert _create_path_progress_callback(show_progress=False) is None
+        callback = _create_path_progress_callback(show_progress=True)
+        assert callback is not None
+        callback("Scanning member\nFORGED\x1b[2J", 50.0)
+    assert capsys.readouterr().out == "Scanning member\\nFORGED\\x1b[2J (50.0%)\n"
 
 
 def test_scan_stream_unexpected_verbose_error_omits_raw_traceback(caplog: pytest.LogCaptureFixture) -> None:
@@ -7022,11 +6915,8 @@ def test_scan_mlflow_uri_with_options(
     ],
     ids=["budget", "trust", "staging"],
 )
-@patch("modelaudit.cli.record_download_completed")
 @patch("modelaudit.integrations.mlflow.scan_mlflow_model")
-def test_scan_mlflow_uri_refusal_is_not_recorded_as_completed(
-    mock_scan_mlflow: MagicMock, mock_record_download_completed: MagicMock, issue_type: str, reason: str
-) -> None:
+def test_scan_mlflow_uri_refusal_reports_reason(mock_scan_mlflow: MagicMock, issue_type: str, reason: str) -> None:
     mock_scan_mlflow.return_value = create_mock_scan_result(
         bytes_scanned=0,
         issues=[{"message": "Refused download", "severity": "info", "type": issue_type}],
@@ -7041,7 +6931,6 @@ def test_scan_mlflow_uri_refusal_is_not_recorded_as_completed(
     assert result.exit_code == 2
     assert f"Download refused by {reason}" in result.output
     assert "Downloaded and scanned successfully" not in result.output
-    mock_record_download_completed.assert_not_called()
 
 
 @patch("modelaudit.integrations.mlflow.scan_mlflow_model")

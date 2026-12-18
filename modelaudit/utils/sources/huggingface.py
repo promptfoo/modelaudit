@@ -25,7 +25,7 @@ from functools import cache
 from glob import escape as escape_glob
 from io import BytesIO
 from pathlib import Path, PurePath, PurePosixPath
-from typing import TYPE_CHECKING, Any, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard, cast, overload
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 from modelaudit._size_format import _format_size_scaled as _format_size
@@ -55,11 +55,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_HF_INSTALL_MESSAGE = (
+    "huggingface-hub package is required for HuggingFace URL support. "
+    "Install with 'pip install modelaudit[huggingface]'"
+)
 _HF_CONTENT_SNIFF_BYTES = 8 * 1024
 _HF_CONTENT_SNIFF_MAX_FILES = 256
 _HF_CONTENT_SNIFF_MAX_TOTAL_BYTES = 64 * 1024 * 1024
-_TFLITE_MAGIC_OFFSET = 4
-_TFLITE_MAGIC_BYTES = b"TFL3"
 _MAX_HF_STREAMING_EXTENSIONLESS_FILES = 128
 _HF_SAFETENSORS_STRICT_RANGE_REDIRECTS = 5
 _HF_SAFETENSORS_RANGE_ATTEMPTS = 3
@@ -174,23 +176,24 @@ class _HuggingFaceSafeTensorsRetentionBudget:
 
     def preflight_result_count(self) -> dict[str, Any] | None:
         """Reject a result slot before materializing work that cannot be retained."""
-        projected_results = self.retained_results + 1
-        if projected_results < _MAX_HF_SAFETENSORS_RETAINED_RESULTS:
+        if self.retained_results + 1 < _MAX_HF_SAFETENSORS_RETAINED_RESULTS:
             return None
+        return {**self._failure(["result_count"], 0, 0, False), "candidate_scan_preflighted": True}
+
+    def _failure(self, exceeded: list[str], names: int, size: int, failed: bool) -> dict[str, Any]:
         return {
-            "exceeded": ["result_count"],
+            "exceeded": exceeded,
             "retained_results": self.retained_results,
             "retained_tensor_names": self.retained_tensor_names,
             "retained_result_bytes": self.retained_result_bytes,
-            "candidate_tensor_names": 0,
-            "candidate_result_bytes": 0,
-            "projected_results": projected_results,
-            "projected_tensor_names": self.retained_tensor_names,
-            "projected_result_bytes": self.retained_result_bytes,
+            "candidate_tensor_names": names,
+            "candidate_result_bytes": size,
+            "projected_results": self.retained_results + 1,
+            "projected_tensor_names": self.retained_tensor_names + names,
+            "projected_result_bytes": self.retained_result_bytes + size,
             "max_retained_results": _MAX_HF_SAFETENSORS_RETAINED_RESULTS,
             "max_retained_result_bytes": _MAX_HF_SAFETENSORS_RETAINED_RESULT_BYTES,
-            "candidate_serialization_failed": False,
-            "candidate_scan_preflighted": True,
+            "candidate_serialization_failed": failed,
         }
 
     def retain(self, result: Any) -> dict[str, Any] | None:
@@ -234,20 +237,7 @@ class _HuggingFaceSafeTensorsRetentionBudget:
         if projected_result_bytes > result_byte_limit:
             exceeded.append("result_bytes")
         if exceeded:
-            return {
-                "exceeded": exceeded,
-                "retained_results": self.retained_results,
-                "retained_tensor_names": self.retained_tensor_names,
-                "retained_result_bytes": self.retained_result_bytes,
-                "candidate_tensor_names": tensor_name_count,
-                "candidate_result_bytes": result_bytes,
-                "projected_results": projected_results,
-                "projected_tensor_names": projected_tensor_names,
-                "projected_result_bytes": projected_result_bytes,
-                "max_retained_results": _MAX_HF_SAFETENSORS_RETAINED_RESULTS,
-                "max_retained_result_bytes": _MAX_HF_SAFETENSORS_RETAINED_RESULT_BYTES,
-                "candidate_serialization_failed": serialization_failed,
-            }
+            return self._failure(exceeded, tensor_name_count, result_bytes, serialization_failed)
 
         self.retained_results = projected_results
         self.retained_tensor_names = projected_tensor_names
@@ -644,11 +634,7 @@ def _remote_safetensors_result_budget_failure_result(
         repo_id,
         filename,
         revision,
-        declared_size=(
-            declared_size
-            if isinstance(declared_size, int) and not isinstance(declared_size, bool) and declared_size >= 0
-            else None
-        ),
+        declared_size=_byte_count(declared_size),
         bytes_transferred=bytes_transferred,
         reason=_HF_SAFETENSORS_RESULT_BUDGET_REASON,
         error=ValueError("repository retained SafeTensors result budget exceeded"),
@@ -1277,9 +1263,7 @@ def _remote_safetensors_index_failure_result(
     from ...scanners.base import IssueSeverity
 
     source_path = f"hf://{repo_id}@{revision}/{index_filename}"
-    bytes_transferred = details.get("index_bytes_transferred", 0)
-    if not isinstance(bytes_transferred, int) or isinstance(bytes_transferred, bool) or bytes_transferred < 0:
-        bytes_transferred = 0
+    bytes_transferred = _byte_count(details.get("index_bytes_transferred")) or 0
     result = ScanResult(scanner_name="safetensors")
     result.metadata.update(
         {
@@ -1553,20 +1537,16 @@ def _remote_safetensors_index_details_by_file(
         metadata_total_size = metadata.get("total_size") if isinstance(metadata, dict) else None
         invalid_total_size = False
         if metadata_total_size is not None:
-            if (
-                not isinstance(metadata_total_size, int)
-                or isinstance(metadata_total_size, bool)
-                or metadata_total_size < 0
-            ):
+            total_size = _byte_count(metadata_total_size)
+            if total_size is None:
                 invalid_total_size = True
             else:
-                known_capacity = 0
-                for filename in referenced_files:
-                    file_size = path_sizes.get(filename)
-                    if isinstance(file_size, int) and not isinstance(file_size, bool):
-                        known_capacity += max(0, file_size - 8)
-                if known_capacity > 0 and metadata_total_size > known_capacity:
-                    invalid_total_size = True
+                known_capacity = sum(
+                    max(0, size - 8)
+                    for name in referenced_files
+                    if (size := _byte_count(path_sizes.get(name))) is not None
+                )
+                invalid_total_size = 0 < known_capacity < total_size
 
         try:
             tensor_digests_by_file = {
@@ -1929,13 +1909,13 @@ def _detect_huggingface_mxnet_symbol_route(member: _HuggingFaceProbe, prefix: by
     """Return a bounded MXNet JSON route for a suffix-skipped remote file."""
     from modelaudit.utils.file.detection import MXNET_SYMBOL_SIGNATURE_READ_BYTES, _detect_mxnet_symbol_prefix_route
 
-    normalized_prefix = prefix[3:] if prefix.startswith(b"\xef\xbb\xbf") else prefix
+    normalized_prefix = prefix.removeprefix(b"\xef\xbb\xbf")
     if not normalized_prefix.lstrip().startswith(b"{"):
         return None
 
     max_probe_size = MXNET_SYMBOL_SIGNATURE_READ_BYTES + 1
     mxnet_probe = member.expand(prefix, max_probe_size)
-    mxnet_probe = mxnet_probe[3:] if mxnet_probe.startswith(b"\xef\xbb\xbf") else mxnet_probe
+    mxnet_probe = mxnet_probe.removeprefix(b"\xef\xbb\xbf")
     return _detect_mxnet_symbol_prefix_route(
         mxnet_probe[:MXNET_SYMBOL_SIGNATURE_READ_BYTES],
         sample_is_prefix=len(mxnet_probe) > MXNET_SYMBOL_SIGNATURE_READ_BYTES,
@@ -2196,8 +2176,9 @@ def _detect_huggingface_text_owner_embedded_binary_route(member: _HuggingFacePro
         _has_bounded_protobuf_model_text_candidate_signal_bytes,
         _looks_like_proto0_or_1_pickle,
         _probe_flax_msgpack_checkpoint_stream,
-        detect_format_from_magic_bytes,
     )
+
+    from ._routing import _detect_remote_magic
 
     def detect_sample_route(sample: bytes) -> str | None:
         if not sample:
@@ -2216,15 +2197,7 @@ def _detect_huggingface_text_owner_embedded_binary_route(member: _HuggingFacePro
             return PROTOBUF_MODEL_CANDIDATE_FORMAT
         if _looks_like_proto0_or_1_pickle(sample, sample_is_prefix=True):
             return "pickle"
-        detected_format = detect_format_from_magic_bytes(
-            sample[:4],
-            sample[:8],
-            sample[:16],
-            max(len(sample), 1),
-            None,
-            pickle_probe_sample=sample,
-            pickle_probe_is_prefix=True,
-        )
+        detected_format = _detect_remote_magic(sample, sample_is_prefix=True)
         return None if detected_format == "unknown" else detected_format
 
     sample_size = FLAX_MSGPACK_STRUCTURE_READ_BYTES
@@ -2425,8 +2398,8 @@ def _detect_huggingface_content_route_format(
         _is_content_routed_lightgbm_signature,
         _is_torch7_signature,
         _looks_like_proto0_or_1_pickle,
+        _looks_like_tflite_header,
         _looks_like_uncompressed_tar_header,
-        detect_format_from_magic_bytes,
     )
 
     llamafile_route = _detect_huggingface_llamafile_route(member, prefix)
@@ -2438,7 +2411,7 @@ def _detect_huggingface_content_route_format(
     if is_zlib_header(prefix[:2]) and prefix[1] & 0x20:
         return "zlib"
 
-    from ._routing import _is_remote_safetensors_candidate
+    from ._routing import _detect_remote_magic, _is_remote_safetensors_candidate
 
     if prefix[8:9] == b"{" and _is_remote_safetensors_candidate(
         prefix,
@@ -2515,14 +2488,8 @@ def _detect_huggingface_content_route_format(
     if prefix[:4] == b"RKNN":
         return "rknn" if allow_binary else None
 
-    detected_format = detect_format_from_magic_bytes(
-        prefix[:4],
-        prefix[:8],
-        prefix[:16],
-        max(len(prefix), 1),
-        None,
-        pickle_probe_sample=prefix,
-        pickle_probe_is_prefix=member.sample_is_prefix(prefix, _HF_CONTENT_SNIFF_BYTES),
+    detected_format = _detect_remote_magic(
+        prefix, sample_is_prefix=member.sample_is_prefix(prefix, _HF_CONTENT_SNIFF_BYTES)
     )
     if detected_format in {"rknn", "torch7"} and not allow_binary:
         detected_format = "unknown"
@@ -2535,11 +2502,7 @@ def _detect_huggingface_content_route_format(
     tflite_route_blocked = suffix in _TFLITE_CONTENT_ROUTE_BLOCKED_EXTENSIONS
     if detected_format == "tflite" and tflite_route_blocked:
         detected_format = "unknown"
-    if (
-        detected_format == "unknown"
-        and not tflite_route_blocked
-        and prefix[_TFLITE_MAGIC_OFFSET : _TFLITE_MAGIC_OFFSET + len(_TFLITE_MAGIC_BYTES)] == _TFLITE_MAGIC_BYTES
-    ):
+    if detected_format == "unknown" and not tflite_route_blocked and _looks_like_tflite_header(prefix):
         return "tflite"
     if detected_format != "unknown":
         return detected_format
@@ -2719,22 +2682,24 @@ def _include_huggingface_openvino_companions(
     return expanded_files
 
 
+def _hub_field(item: Any, key: str) -> Any:
+    return item.get(key) if isinstance(item, dict) else getattr(item, key, None)
+
+
+def _sibling_name(item: Any) -> str | None:
+    name = _hub_field(item, "rfilename") or _hub_field(item, "path")
+    return name if isinstance(name, str) and name else None
+
+
+def _byte_count(value: object) -> int | None:
+    """Reject bools, negative sizes and approximate metadata."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
 def _extract_huggingface_repo_files(repo_info: Any) -> list[str] | None:
-    """Extract repository filenames from a Hugging Face repository response."""
+    """Distinguish a missing inventory from an empty one."""
     siblings = getattr(repo_info, "siblings", None)
-    if siblings is None:
-        return None
-
-    files: list[str] = []
-    for sibling in siblings:
-        if isinstance(sibling, dict):
-            file_name = sibling.get("rfilename") or sibling.get("path")
-        else:
-            file_name = getattr(sibling, "rfilename", None) or getattr(sibling, "path", None)
-
-        if isinstance(file_name, str) and file_name:
-            files.append(file_name)
-    return files
+    return None if siblings is None else [name for item in siblings if (name := _sibling_name(item))]
 
 
 def _validate_huggingface_repo_filename(repo_id: str, filename: str) -> str:
@@ -3238,15 +3203,11 @@ def _normalize_download_size_limit(max_size: int | None) -> int | None:
     return max_size or None
 
 
-def _is_huggingface_commit_sha(revision: object) -> bool:
-    """Return whether revision is a full immutable Git commit SHA."""
-    if not isinstance(revision, str) or len(revision) not in {40, 64}:
-        return False
-    try:
-        int(revision, 16)
-    except ValueError:
-        return False
-    return True
+def _is_huggingface_commit_sha(revision: object) -> TypeGuard[str]:
+    """Only full ASCII hex object IDs are suitable for pinning, not general integer literals."""
+    return (
+        isinstance(revision, str) and len(revision) in {40, 64} and re.fullmatch("[0-9a-fA-F]+", revision) is not None
+    )
 
 
 def _is_within_directory(base_dir: Path, target: Path) -> bool:
@@ -3320,7 +3281,6 @@ def _list_repo_files_with_timeout(
         worker_revision = value.get("revision")
         if not _is_huggingface_commit_sha(worker_revision):
             return None, None, "repository listing did not include an immutable commit SHA"
-        assert isinstance(worker_revision, str)
         try:
             worker_files = _normalize_huggingface_repo_files(repo_id, cast(list[str], raw_files))
         except ValueError as exc:
@@ -3631,7 +3591,6 @@ def _list_huggingface_repo_files_at_revision(
     raw_revision = getattr(repo_info, "sha", None)
     if not _is_huggingface_commit_sha(raw_revision):
         raise Exception("repository listing did not include an immutable commit SHA")
-    assert isinstance(raw_revision, str)
 
     files = _list_huggingface_repo_files_paginated(repo_id, raw_revision, timeout_seconds=timeout_seconds)
     return files, raw_revision
@@ -3661,7 +3620,7 @@ def _get_huggingface_path_sizes(
     sizes: dict[str, int | None] = {}
 
     def record(path: str, raw_size: object) -> None:
-        size = raw_size if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
+        size = _byte_count(raw_size)
         if path in sizes and sizes[path] != size:
             raise Exception(
                 f"Cannot enforce max-size for {repo_id}: inconsistent size metadata for selected file {path}"
@@ -3686,7 +3645,6 @@ def _get_huggingface_path_sizes(
         raw_revision = value.get("revision")
         if not _is_huggingface_commit_sha(raw_revision):
             raise Exception(f"Cannot enforce max-size for {repo_id}: repository revision unavailable")
-        assert isinstance(raw_revision, str)
         raw_sizes = value.get("sizes")
         if not isinstance(raw_sizes, list):
             raise Exception(f"Cannot enforce max-size for {repo_id}: file metadata unavailable")
@@ -3706,7 +3664,6 @@ def _get_huggingface_path_sizes(
         raw_revision = getattr(repo_info, "sha", None)
         if not _is_huggingface_commit_sha(raw_revision):
             raise Exception(f"Cannot enforce max-size for {repo_id}: repository revision unavailable")
-        assert isinstance(raw_revision, str)
         resolved_revision = raw_revision
     for item in _huggingface_path_info(api, repo_id, filenames, resolved_revision):
         path = getattr(item, "path", None)
@@ -4138,39 +4095,16 @@ def _hf_download_path_for_comparison(path: Path) -> str:
     return os.path.normcase(os.path.abspath(path))
 
 
-def _huggingface_metadata_size(item: Any) -> int | None:
-    """Extract a non-negative Hub-disclosed size from sibling/tree metadata."""
-    if isinstance(item, dict):
-        raw_size = item.get("size")
-        raw_lfs = item.get("lfs")
-    else:
-        raw_size = getattr(item, "size", None)
-        raw_lfs = getattr(item, "lfs", None)
-
-    if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0:
-        return raw_size
-
-    raw_lfs_size = raw_lfs.get("size") if isinstance(raw_lfs, dict) else getattr(raw_lfs, "size", None)
-    if isinstance(raw_lfs_size, int) and not isinstance(raw_lfs_size, bool) and raw_lfs_size >= 0:
-        return raw_lfs_size
-
-    return None
-
-
 def _extract_huggingface_repo_file_sizes(repo_info: Any) -> dict[str, int]:
-    """Return recursive file sizes disclosed by Hugging Face repo metadata."""
-    siblings = getattr(repo_info, "siblings", None) or ()
+    """Prefer explicit file sizes (including zero) to the Hub's LFS fallback."""
     sizes: dict[str, int] = {}
-    for sibling in siblings:
-        if isinstance(sibling, dict):
-            file_name = sibling.get("rfilename") or sibling.get("path")
-        else:
-            file_name = getattr(sibling, "rfilename", None) or getattr(sibling, "path", None)
-        if not isinstance(file_name, str) or not file_name:
-            continue
-        file_size = _huggingface_metadata_size(sibling)
-        if file_size is not None:
-            sizes[file_name] = file_size
+    for item in getattr(repo_info, "siblings", None) or ():
+        if name := _sibling_name(item):
+            size = _byte_count(_hub_field(item, "size"))
+            if size is None:
+                size = _byte_count(_hub_field(_hub_field(item, "lfs"), "size"))
+            if size is not None:
+                sizes[name] = size
     return sizes
 
 
@@ -4230,7 +4164,7 @@ def _build_huggingface_model_info(
 ) -> dict[str, Any]:
     """Build selected recursive inventory metadata using the downloader's selection policy."""
     inaccessible_probe_files: list[str] = []
-    allow_inaccessible_probe_errors = _is_huggingface_gated_repo(repo_info)
+    repo_is_gated = _is_huggingface_gated_repo(repo_info)
     if streaming_selection:
         selection = _select_streamable_hf_files(
             repo_id,
@@ -4252,14 +4186,13 @@ def _build_huggingface_model_info(
             repo_revision,
             model_extensions,
             allow_content_probes=allow_content_probes,
-            allow_inaccessible_probe_errors=allow_inaccessible_probe_errors,
-            inaccessible_probe_files=inaccessible_probe_files if allow_inaccessible_probe_errors else None,
+            allow_inaccessible_probe_errors=repo_is_gated,
+            inaccessible_probe_files=inaccessible_probe_files if repo_is_gated else None,
             deadline=deadline,
         )
     inventory_files = list(dict.fromkeys([*model_files, *inaccessible_probe_files]))
     inaccessible_probe_file_set = set(inaccessible_probe_files)
     repo_metadata_sizes = _extract_huggingface_repo_file_sizes(repo_info)
-    repo_is_gated = _is_huggingface_gated_repo(repo_info)
 
     path_size_error: str | None = None
     path_size_gated = False
@@ -4279,56 +4212,41 @@ def _build_huggingface_model_info(
     files: list[dict[str, Any]] = []
     accessible_bytes = 0
     inaccessible_gated_bytes = 0
-    inaccessible_gated_count = 0
-    unknown_size_count = 0
     unknown_size_files: list[str] = []
     inaccessible_gated_files: list[str] = []
-
     for filename in inventory_files:
-        path_size = selected_sizes.get(filename)
-        size = path_size if isinstance(path_size, int) and not isinstance(path_size, bool) else None
-        inaccessible_gated = filename in inaccessible_probe_file_set
-        gated_missing_path_size = repo_is_gated and (filename not in selected_sizes or path_size is None)
-        if size is None and (path_size_gated or inaccessible_gated or gated_missing_path_size):
-            metadata_size = repo_metadata_sizes.get(filename)
-            if metadata_size is not None:
-                size = metadata_size
-            inaccessible_gated = True
-
-        file_info: dict[str, Any] = {"name": filename, "size": size}
-        if inaccessible_gated:
-            inaccessible_gated_count += 1
-            inaccessible_gated_bytes += size or 0
-            inaccessible_gated_files.append(filename)
-            file_info["access"] = "gated"
+        size = _byte_count(selected_sizes.get(filename))
+        gated = filename in inaccessible_probe_file_set or (size is None and (repo_is_gated or path_size_gated))
+        if gated:
             if size is None:
-                unknown_size_count += 1
-                unknown_size_files.append(filename)
+                size = repo_metadata_sizes.get(filename)
+            inaccessible_gated_files.append(filename)
+            inaccessible_gated_bytes += size or 0
+            access = "gated"
         elif size is None:
-            unknown_size_count += 1
-            unknown_size_files.append(filename)
-            file_info["access"] = "unknown"
+            access = "unknown"
         else:
             accessible_bytes += size
-            file_info["access"] = "available"
-        files.append(file_info)
+            access = "available"
+        if size is None:
+            unknown_size_files.append(filename)
+        files.append({"name": filename, "size": size, "access": access})
 
-    total_size = accessible_bytes + inaccessible_gated_bytes
     inventory_status = "complete"
-    if inaccessible_gated_count:
+    if inaccessible_gated_files:
         inventory_status = "gated_inaccessible"
-    elif unknown_size_count:
+    elif unknown_size_files:
         inventory_status = "partial_unknown_size"
 
     return {
         "repo_id": repo_id,
         "revision": size_revision,
-        "total_size": total_size,
+        "total_size": accessible_bytes + inaccessible_gated_bytes,
         "accessible_size": accessible_bytes,
         "inaccessible_gated_bytes": inaccessible_gated_bytes,
-        "inaccessible_gated_file_count": inaccessible_gated_count,
+        "inaccessible_gated_file_count": len(inaccessible_gated_files),
         "inaccessible_gated_files": inaccessible_gated_files[:20],
-        "unknown_size_count": unknown_size_count,
+        "unknown_size_count": len(unknown_size_files),
         "unknown_size_files": unknown_size_files[:20],
         "file_count": len(inventory_files),
         "repo_file_count": len(repo_files),
@@ -4383,14 +4301,10 @@ def get_model_info(
     try:
         from huggingface_hub import HfApi
     except ImportError as e:
-        raise ImportError(
-            "huggingface-hub package is required for HuggingFace URL support. "
-            "Install with 'pip install modelaudit[huggingface]'"
-        ) from e
+        raise ImportError(_HF_INSTALL_MESSAGE) from e
 
     namespace, repo_name, requested_revision = parse_huggingface_url_with_revision(url)
     repo_id = f"{namespace}/{repo_name}" if repo_name else namespace
-    display_url = url
     deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
 
     api = HfApi()
@@ -4407,7 +4321,6 @@ def get_model_info(
         repo_revision = getattr(model_info, "sha", None)
         if not _is_huggingface_commit_sha(repo_revision):
             raise Exception("repository listing did not include an immutable commit SHA")
-        assert isinstance(repo_revision, str)
 
         return _build_huggingface_model_info(
             repo_id,
@@ -4423,7 +4336,7 @@ def get_model_info(
             include_all_files=include_all_files,
         )
     except Exception as e:
-        raise _huggingface_source_error("Failed to get model info for {source}: {error}", display_url, e) from e
+        raise _huggingface_source_error("Failed to get model info for {source}: {error}", url, e) from e
 
 
 def get_model_size(
@@ -4494,6 +4407,16 @@ def _get_model_size_with_deadline(
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
+def _configure_hub_progress(show_progress: bool) -> None:
+    from huggingface_hub.utils import disable_progress_bars, enable_progress_bars
+
+    if show_progress:
+        enable_progress_bars()
+        os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "0"
+    else:
+        disable_progress_bars()
+
+
 def download_model(
     url: str,
     cache_dir: Path | None = None,
@@ -4523,91 +4446,49 @@ def download_model(
     try:
         from huggingface_hub import snapshot_download
     except ImportError as e:
-        raise ImportError(
-            "huggingface-hub package is required for HuggingFace URL support. "
-            "Install with 'pip install modelaudit[huggingface]'"
-        ) from e
+        raise ImportError(_HF_INSTALL_MESSAGE) from e
 
     namespace, repo_name, requested_revision = parse_huggingface_url_with_revision(url)
     repo_id = f"{namespace}/{repo_name}" if repo_name else namespace
-    display_url = url
     deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
 
-    # Disk space check and path setup
     model_size = _get_model_size_with_deadline(repo_id, deadline, revision=requested_revision)
-    download_path = None  # Will be set only if cache_dir is provided
-    disk_check_path = None
-    download_path_preexisting = False
-
-    if cache_dir is not None:
-        # Create a structured, containment-checked cache directory.
-        download_path = _build_huggingface_download_path(cache_dir, namespace, repo_name)
-        download_path_preexisting = download_path.exists()
-        download_path.mkdir(parents=True, exist_ok=True)
-        disk_check_path = download_path
-
-    else:
-        disk_check_path = _get_hf_cache_root()
-        disk_check_path.mkdir(parents=True, exist_ok=True)
-
-    if model_size and disk_check_path is not None:
+    download_path = _build_huggingface_download_path(cache_dir, namespace, repo_name) if cache_dir is not None else None
+    download_path_preexisting = download_path is not None and download_path.exists()
+    disk_check_path = download_path or _get_hf_cache_root()
+    disk_check_path.mkdir(parents=True, exist_ok=True)
+    if model_size:
         has_space, message = check_disk_space(disk_check_path, model_size)
         if not has_space:
-            raise _huggingface_source_error("Cannot download model from {source}: {error}", display_url, message)
+            raise _huggingface_source_error("Cannot download model from {source}: {error}", url, message)
 
     try:
-        # Configure progress display based on environment
-        import os
-
-        from huggingface_hub.utils import disable_progress_bars, enable_progress_bars
-
-        # Enable/disable progress bars based on parameter
-        if not show_progress:
-            disable_progress_bars()
-        else:
-            enable_progress_bars()
-            # Force progress bar to show even in non-TTY environments
-            os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "0"
-
+        _configure_hub_progress(show_progress)
         plan = plan_huggingface_model_download(url, max_size, deadline=deadline)
-        deadline = plan.deadline
-        size_limit = plan.size_limit
         model_files = plan.selected_files
         if repository_file_inventory is not None:
             repository_file_inventory[:] = plan.repo_files
 
-        # Download strategy:
-        # - When cache_dir is provided: Use local_dir to place files directly there (safer)
-        # - When cache_dir is None: Use HF's default caching mechanism (avoid interfering)
-
         download_kwargs: dict[str, Any] = {
             "repo_id": repo_id,
-            "tqdm_class": None,  # Use default tqdm
+            "tqdm_class": None,
+            "revision": plan.download_revision,
+            "allow_patterns": [escape_glob(filename) for filename in model_files],
         }
-        download_kwargs["revision"] = plan.download_revision
-
-        if cache_dir is not None:
-            # User provided cache directory - use local_dir for direct placement
+        if download_path is not None:
             download_kwargs["local_dir"] = str(download_path)
-        else:
-            # No cache directory provided - let HF use its default cache
-            # This is safer as it doesn't risk deleting user's global cache
-            pass
-
-        # Escape repository filenames before passing them to the Hub glob filter.
-        download_kwargs["allow_patterns"] = [escape_glob(filename) for filename in model_files]
 
         local_path = _run_huggingface_download_with_deadline(
             "snapshot_download",
             download_kwargs,
-            deadline,
+            plan.deadline,
             repo_id,
             direct_download=snapshot_download,
         )
 
         # Verify we actually got model files
         downloaded_path = Path(local_path)
-        _verify_huggingface_selection_within_max_size(repo_id, downloaded_path, model_files, size_limit)
+        _verify_huggingface_selection_within_max_size(repo_id, downloaded_path, model_files, plan.size_limit)
         downloaded_files = {
             path.relative_to(downloaded_path).as_posix() for path in downloaded_path.rglob("*") if path.is_file()
         }
@@ -4618,7 +4499,7 @@ def download_model(
                 f"snapshot missing {len(missing_model_files)} selected file(s) for {repo_id}"
             )
 
-        return Path(local_path)
+        return downloaded_path
     except Exception as e:
         # Clean up directory on failure only if we created a custom cache directory
         # When cache_dir is None, we use HF's default cache and shouldn't clean it up
@@ -4629,10 +4510,8 @@ def download_model(
             and download_path.exists()
             and _is_within_directory(cache_dir / "huggingface", download_path)
         ):
-            import shutil
-
             shutil.rmtree(download_path)
-        raise _huggingface_source_error("Failed to download model from {source}: {error}", display_url, e) from e
+        raise _huggingface_source_error("Failed to download model from {source}: {error}", url, e) from e
 
 
 def plan_huggingface_model_download(
@@ -4650,12 +4529,8 @@ def plan_huggingface_model_download(
     if deadline is None and timeout_seconds is not None:
         deadline = time.monotonic() + timeout_seconds
 
-    listing_timeout = _huggingface_request_timeout(repo_id, deadline)
     repo_files, repo_revision, repo_listing_error = _list_repo_files_with_timeout(
-        repo_id,
-        listing_timeout,
-        deadline=deadline,
-        revision=requested_revision,
+        repo_id, _huggingface_request_timeout(repo_id, deadline), revision=requested_revision, deadline=deadline
     )
     if repo_files is None:
         raise ValueError(
@@ -4741,12 +4616,8 @@ def plan_huggingface_streaming_download(
     size_limit = _normalize_download_size_limit(max_size)
     deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
 
-    listing_timeout = _huggingface_request_timeout(repo_id, deadline)
     repo_files, repo_revision, repo_listing_error = _list_repo_files_with_timeout(
-        repo_id,
-        listing_timeout,
-        deadline=deadline,
-        revision=requested_revision,
+        repo_id, _huggingface_request_timeout(repo_id, deadline), revision=requested_revision, deadline=deadline
     )
     if repo_files is None:
         if repo_listing_error and repo_listing_error.startswith("timed out after"):
@@ -4943,26 +4814,10 @@ def download_model_streaming(
     try:
         from huggingface_hub import hf_hub_download
     except ImportError as e:
-        raise ImportError(
-            "huggingface-hub package is required for HuggingFace URL support. "
-            "Install with 'pip install modelaudit[huggingface]'"
-        ) from e
-
-    display_url = url
+        raise ImportError(_HF_INSTALL_MESSAGE) from e
 
     try:
-        # List all files in the repository
-        import os
-
-        from huggingface_hub.utils import disable_progress_bars, enable_progress_bars
-
-        # Configure progress display
-        if not show_progress:
-            disable_progress_bars()
-        else:
-            enable_progress_bars()
-            os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "0"
-
+        _configure_hub_progress(show_progress)
         plan = plan_huggingface_streaming_download(
             url,
             max_size,
@@ -5237,12 +5092,8 @@ def download_model_streaming(
                 active_scanner_ids=scannable_scanner_ids,
             )
             transferred_bytes = scan_result.bytes_scanned
-            remote_bytes_transferred = scan_result.metadata.get("remote_bytes_transferred")
-            if (
-                not isinstance(remote_bytes_transferred, int)
-                or isinstance(remote_bytes_transferred, bool)
-                or remote_bytes_transferred < 0
-            ):
+            remote_bytes_transferred = _byte_count(scan_result.metadata.get("remote_bytes_transferred"))
+            if remote_bytes_transferred is None:
                 raise ValueError("Remote SafeTensors scan returned invalid byte accounting")
             transferred_bytes = max(transferred_bytes, remote_bytes_transferred)
             if size_limit is not None and downloaded_total_size + transferred_bytes > size_limit:
@@ -5488,7 +5339,7 @@ def download_model_streaming(
     except _HfStreamingStagingCleanupError:
         raise
     except Exception as e:
-        raise _huggingface_source_error("Failed to download model from {source}: {error}", display_url, e) from e
+        raise _huggingface_source_error("Failed to download model from {source}: {error}", url, e) from e
 
 
 def download_file_from_hf(
@@ -5517,15 +5368,11 @@ def download_file_from_hf(
         Exception: If download fails
     """
     repo_id, branch, filename = parse_huggingface_file_url(url)
-    display_url = url
 
     try:
         from huggingface_hub import hf_hub_download
     except ImportError as e:
-        raise ImportError(
-            "huggingface-hub package is required for HuggingFace URL support. "
-            "Install with 'pip install modelaudit[huggingface]'"
-        ) from e
+        raise ImportError(_HF_INSTALL_MESSAGE) from e
 
     try:
         if max_size is not None and max_size < 0:
@@ -5538,20 +5385,11 @@ def download_file_from_hf(
         repo_revision: str | None = None
         repo_listing_error: str | None = None
         if repository_file_inventory is not None:
-            listing_timeout = _huggingface_request_timeout(repo_id, deadline)
             repo_files, repo_revision, repo_listing_error = _list_repo_files_with_timeout(
-                repo_id,
-                listing_timeout,
-                revision=branch,
-                deadline=deadline,
+                repo_id, _huggingface_request_timeout(repo_id, deadline), revision=branch, deadline=deadline
             )
-            inventory_revision: str | None = None
-            if _is_huggingface_commit_sha(repo_revision):
-                assert isinstance(repo_revision, str)
-                inventory_revision = repo_revision
-            elif _is_huggingface_commit_sha(branch):
-                inventory_revision = branch
-            if repository_file_inventory is not None and repo_files is not None and inventory_revision is not None:
+            inventory_revision = repo_revision if _is_huggingface_commit_sha(repo_revision) else branch
+            if repo_files is not None and _is_huggingface_commit_sha(inventory_revision):
                 repository_file_inventory[:] = repo_files
                 download_revision = inventory_revision
 
@@ -5560,39 +5398,38 @@ def download_file_from_hf(
                 error_suffix = f": {repo_listing_error}" if repo_listing_error else ""
                 raise _huggingface_source_error(
                     "Unable to determine immutable revision for {source}; refusing capped download{error}",
-                    display_url,
+                    url,
                     error_suffix,
                     ValueError,
                 )
-            pinned_revision = repo_revision if repository_file_inventory is not None else None
 
             try:
                 path_sizes, resolved_revision = _get_huggingface_path_sizes(
                     repo_id,
                     [filename],
                     requested_revision=branch,
-                    resolved_revision=pinned_revision,
+                    resolved_revision=repo_revision,
                     deadline=deadline,
                 )
             except Exception as exc:
                 if "repository revision unavailable" in str(exc):
                     raise _huggingface_source_error(
                         "Unable to determine immutable revision for {source}; refusing capped download",
-                        display_url,
+                        url,
                         error_type=ValueError,
                     ) from exc
                 raise
             if not _is_huggingface_commit_sha(resolved_revision):
                 raise _huggingface_source_error(
                     "Unable to determine immutable revision for {source}; refusing capped download",
-                    display_url,
+                    url,
                     error_type=ValueError,
                 )
-            file_size = path_sizes.get(filename)
-            if not isinstance(file_size, int) or isinstance(file_size, bool) or file_size < 0:
+            file_size = _byte_count(path_sizes.get(filename))
+            if file_size is None:
                 raise _huggingface_source_error(
                     "Unable to determine file size for {source}; refusing capped download",
-                    display_url,
+                    url,
                     error_type=ValueError,
                 )
             if file_size > size_limit:
@@ -5621,7 +5458,7 @@ def download_file_from_hf(
             except OSError as exc:
                 raise _huggingface_source_error(
                     "Unable to verify downloaded file size for {source}; refusing capped download",
-                    display_url,
+                    url,
                     error_type=ValueError,
                 ) from exc
             if downloaded_size > size_limit:
@@ -5631,4 +5468,4 @@ def download_file_from_hf(
                 )
         return downloaded_path
     except Exception as e:
-        raise _huggingface_source_error("Failed to download file from {source}: {error}", display_url, e) from e
+        raise _huggingface_source_error("Failed to download file from {source}: {error}", url, e) from e

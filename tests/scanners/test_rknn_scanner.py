@@ -300,3 +300,18 @@ def test_false_positive_common_labels_do_not_trigger_command_alert(tmp_path: Pat
         and check.status == CheckStatus.FAILED
     ]
     assert len(command_failures) == 0
+
+
+def test_structural_magic_ignores_ascii_identifiers(tmp_path: Path) -> None:
+    data = b"RKNN\0RKNN_OP_NNBG\0X0RKNN\0RKNN2\0_RKNN\0\xffRKNN\xfeRKNN"
+    path = _write_rknn_file(tmp_path, data)
+    result = RknnScanner().scan(str(path))
+    integrity = next(check for check in result.checks if check.name == "RKNN Structural Integrity")
+    assert integrity.details == {"structural_magic_count": 3}
+
+
+def test_command_sample_limit_does_not_hide_late_correlation(tmp_path: Path) -> None:
+    payload = b"RKNN\0" + b"description=os.system()\0" * 8 + b"notes=curl https://example.invalid/late"
+    result = RknnScanner().scan(str(_write_rknn_file(tmp_path, payload)))
+    critical = [issue for issue in result.issues if issue.severity == IssueSeverity.CRITICAL]
+    assert [issue.details["examples"] for issue in critical] == [["notes=curl https://example.invalid/late"]]

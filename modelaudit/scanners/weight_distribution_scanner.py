@@ -5,6 +5,8 @@ import math
 import numbers
 import os
 import zipfile
+from collections import Counter
+from collections.abc import Iterator
 from contextlib import suppress
 from typing import Any, BinaryIO, ClassVar
 
@@ -123,8 +125,9 @@ class WeightDistributionScanner(BaseScanner):
         )
         # Direct torch.load on untrusted files can trigger pickle RCE. Keep opt-in.
         self.enable_unsafe_torch_load = self.config.get("enable_unsafe_torch_load") is True
-        # Flag set when weight extraction would be unsafe
-        self.extraction_unsafe = False
+        self._reset_extraction()
+
+    def _reset_extraction(self) -> None:
         self.extraction_unsafe_reason: str | None = None
         self.extraction_incomplete = False
         self.extraction_incomplete_reasons: list[str] = []
@@ -147,13 +150,7 @@ class WeightDistributionScanner(BaseScanner):
             return False
 
         ext = os.path.splitext(path)[1].lower()
-        if ext not in cls.supported_extensions:
-            return False
-
-        # Skip weight distribution analysis for SafeTensors files
-        # SafeTensors are inherently safe and can only contain tensor data
-        # The SafeTensorsScanner already validates structure and metadata
-        if ext == ".safetensors":
+        if ext == ".safetensors" or ext not in cls.supported_extensions:
             return False
 
         # Check if we have the necessary libraries for the format
@@ -184,13 +181,7 @@ class WeightDistributionScanner(BaseScanner):
 
         file_size = self.get_file_size(path)
         result.metadata["file_size"] = file_size
-        # Reset flag before extraction
-        self.extraction_unsafe = False
-        self.extraction_unsafe_reason = None
-        self.extraction_incomplete = False
-        self.extraction_incomplete_reasons = []
-        self.extraction_incomplete_details = {}
-        self.retained_tensor_bytes = 0
+        self._reset_extraction()
 
         try:
             # Extract weights based on file format
@@ -235,20 +226,12 @@ class WeightDistributionScanner(BaseScanner):
                     result.finish(success=False)
                     return result
 
-                message = "No numeric model tensors available for distribution analysis"
-                severity = IssueSeverity.DEBUG
-                rule_code = None
-                if self.extraction_unsafe:
-                    message = self.extraction_unsafe_reason or "Unsafe to extract weights from model"
-                    severity = IssueSeverity.WARNING
-                    rule_code = "S801"
                 result.add_check(
                     name="Weight Extraction",
                     passed=False,
-                    message=message,
-                    severity=severity,
+                    message="No numeric model tensors available for distribution analysis",
+                    severity=IssueSeverity.DEBUG,
                     location=path,
-                    rule_code=rule_code,
                 )
                 result.finish(success=True)
                 return result
@@ -300,6 +283,11 @@ class WeightDistributionScanner(BaseScanner):
 
         result.finish(success=True)
         return result
+
+    def _record_tensor_failure(self, reason: str, name: str, exception_type: str) -> None:
+        self._record_extraction_incomplete(
+            reason, failed_tensors=[name], tensor_read_failures=1, exception_type=exception_type
+        )
 
     def _record_extraction_incomplete(self, reason: str, **details: Any) -> None:
         """Record incomplete tensor extraction while preserving already-read tensors."""
@@ -451,57 +439,41 @@ class WeightDistributionScanner(BaseScanner):
             max_array_size=self._max_tensor_bytes(),
         )
 
-    def _select_pytorch_data_pickle(
-        self,
-        archive: zipfile.ZipFile,
-    ) -> tuple[str, zipfile.ZipInfo] | None:
-        members = [member for member in archive.infolist() if not member.is_dir()]
-        pickle_candidates: list[tuple[str, zipfile.ZipInfo]] = []
-        for member in members:
-            parts = member.filename.strip("/").split("/")
-            if parts and parts[-1] == "data.pkl":
-                pickle_candidates.append(("/".join(parts[:-1]), member))
-
-        if not pickle_candidates:
+    @staticmethod
+    def _pytorch_root(member: zipfile.ZipInfo, *, storage_only: bool = False) -> str | None:
+        """Recognize direct root markers and numeric data/<index> storage members."""
+        if member.is_dir():
             return None
+        parent, _, name = member.filename.lstrip("/").rpartition("/")
+        if not storage_only and name in {"version", "byteorder"}:
+            return parent
+        root, _, folder = parent.rpartition("/")
+        return root if folder == "data" and name.isdigit() else None
 
-        candidate_names = [member.filename for _root, member in pickle_candidates]
-        if len(candidate_names) != len(set(candidate_names)):
-            self._record_extraction_incomplete(
-                "pytorch_pickle_member_ambiguous",
-                pickle_member_count=len(candidate_names),
-                pickle_members=candidate_names,
-            )
+    def _select_pytorch_data_pickle(self, archive: zipfile.ZipFile) -> tuple[str, zipfile.ZipInfo] | None:
+        candidates = [
+            (member.filename.lstrip("/").rpartition("/")[0], member)
+            for member in archive.infolist()
+            if member.filename == "data.pkl" or member.filename.endswith("/data.pkl")
+        ]
+        if not candidates:
             return None
+        if len(candidates) == 1:
+            return candidates[0]
 
-        if len(pickle_candidates) == 1:
-            return pickle_candidates[0]
+        # Only retain evidence for competing metadata roots, not every storage path.
+        roots = {root for root, _ in candidates}.intersection(self._pytorch_root(m) for m in archive.infolist())
+        candidate_names = [member.filename for _, member in candidates]
+        credible = [entry for entry in candidates if entry[0] in roots]
+        if len(credible) == 1 and len(candidate_names) == len(set(candidate_names)):
+            return credible[0]
 
-        member_names = {member.filename.strip("/") for member in members}
-        ranked: list[tuple[int, int, str, zipfile.ZipInfo]] = []
-        for root, member in pickle_candidates:
-            prefix = f"{root}/" if root else ""
-            has_root_marker = any(f"{prefix}{marker}" in member_names for marker in ("version", "byteorder"))
-            has_numeric_storage = any(
-                name.startswith(f"{prefix}data/")
-                and "/" not in name[len(f"{prefix}data/") :]
-                and name[len(f"{prefix}data/") :].isdigit()
-                for name in member_names
-            )
-            credibility = 2 if has_root_marker else int(has_numeric_storage)
-            depth = len(root.split("/")) if root else 0
-            ranked.append((credibility, depth, root, member))
-
-        credible = [candidate for candidate in ranked if candidate[0] > 0]
-        if len(credible) != 1:
-            self._record_extraction_incomplete(
-                "pytorch_pickle_member_ambiguous",
-                pickle_member_count=len(candidate_names),
-                pickle_members=candidate_names,
-            )
-            return None
-        _credibility, _depth, root, member = credible[0]
-        return root, member
+        self._record_extraction_incomplete(
+            "pytorch_pickle_member_ambiguous",
+            pickle_member_count=len(candidate_names),
+            pickle_members=candidate_names,
+        )
+        return None
 
     def _pytorch_load_within_budget(self, path: str) -> bool:
         from .zip_scanner import _open_preflighted_zip_handle
@@ -510,7 +482,6 @@ class WeightDistributionScanner(BaseScanner):
             return self._pytorch_load_handle_within_budget(path, archive_handle, is_zip=entry_count is not None)
 
     def _pytorch_load_handle_within_budget(self, path: str, archive_handle: BinaryIO, *, is_zip: bool) -> bool:
-        max_total_bytes = self._max_total_tensor_bytes()
         max_tensor_bytes = self._max_tensor_bytes()
 
         try:
@@ -521,18 +492,10 @@ class WeightDistributionScanner(BaseScanner):
                     if selected is None:
                         return not self.extraction_incomplete
                     root, data_pkl_info = selected
-                    prefix_parts = root.split("/") if root else []
-                    selected_members = [data_pkl_info]
+                    load_bytes = data_pkl_info.file_size
                     selected_names = {data_pkl_info.filename}
                     for member_info in archive.infolist():
-                        parts = member_info.filename.strip("/").split("/")
-                        is_storage = (
-                            len(parts) == len(prefix_parts) + 2
-                            and parts[: len(prefix_parts)] == prefix_parts
-                            and parts[-2] == "data"
-                            and parts[-1].isdigit()
-                        )
-                        if member_info.is_dir() or not is_storage:
+                        if self._pytorch_root(member_info, storage_only=True) != root:
                             continue
                         if member_info.filename in selected_names:
                             self._record_extraction_incomplete(
@@ -541,7 +504,7 @@ class WeightDistributionScanner(BaseScanner):
                             )
                             return False
                         selected_names.add(member_info.filename)
-                        selected_members.append(member_info)
+                        load_bytes += member_info.file_size
                         if max_tensor_bytes is not None and member_info.file_size > max_tensor_bytes:
                             self._record_oversized_tensor(
                                 "pytorch_tensor_storage_size_limit",
@@ -550,16 +513,7 @@ class WeightDistributionScanner(BaseScanner):
                             )
                             return False
 
-                    load_bytes = sum(member.file_size for member in selected_members)
-
-                    if max_total_bytes is not None and load_bytes > max_total_bytes:
-                        self._record_extraction_incomplete(
-                            "pytorch_load_size_limit",
-                            failed_tensors=[path],
-                            oversized_tensors=1,
-                            tensor_nbytes=load_bytes,
-                            max_total_tensor_bytes=max_total_bytes,
-                        )
+                    if not self._within_pytorch_load_limit(path, load_bytes):
                         return False
 
                     data = self._read_zip_member_bounded(archive, data_pkl_info)
@@ -584,6 +538,10 @@ class WeightDistributionScanner(BaseScanner):
                 tensor_nbytes=load_bytes,
             )
             return False
+        return self._within_pytorch_load_limit(path, load_bytes)
+
+    def _within_pytorch_load_limit(self, path: str, load_bytes: int) -> bool:
+        max_total_bytes = self._max_total_tensor_bytes()
         if max_total_bytes is None or load_bytes <= max_total_bytes:
             return True
 
@@ -659,12 +617,7 @@ class WeightDistributionScanner(BaseScanner):
         try:
             array = tensor.detach().cpu().numpy()
         except Exception as exc:
-            self._record_extraction_incomplete(
-                "pytorch_tensor_read_failed",
-                failed_tensors=[name],
-                tensor_read_failures=1,
-                exception_type=type(exc).__name__,
-            )
+            self._record_tensor_failure("pytorch_tensor_read_failed", name, type(exc).__name__)
             return None
         if not self._tensor_fits_budget(
             "pytorch_tensor_size_limit",
@@ -788,34 +741,28 @@ class WeightDistributionScanner(BaseScanner):
             for limit in (max_tensor_bytes, remaining_tensor_bytes, _MAX_PICKLE_METADATA_BYTES)
             if limit is not None
         )
-        if member_info.file_size > max_bytes:
+
+        def oversized(size: int) -> bool:
+            if size <= max_bytes:
+                return False
             self._record_extraction_incomplete(
                 "pytorch_zip_data_pkl_size_limit",
                 failed_tensors=[member_info.filename],
                 oversized_tensors=1,
-                tensor_nbytes=member_info.file_size,
+                tensor_nbytes=size,
                 max_array_size=max_tensor_bytes,
                 max_pickle_metadata_bytes=max_bytes,
             )
-            return None
+            return True
 
+        if oversized(member_info.file_size):
+            return None
         data = bytearray()
         with archive.open(member_info, "r") as member:
-            while True:
-                chunk = member.read(_ZIP_MEMBER_READ_CHUNK_SIZE)
-                if not chunk:
-                    break
-                data.extend(chunk)
-                if len(data) > max_bytes:
-                    self._record_extraction_incomplete(
-                        "pytorch_zip_data_pkl_size_limit",
-                        failed_tensors=[member_info.filename],
-                        oversized_tensors=1,
-                        tensor_nbytes=len(data),
-                        max_array_size=max_tensor_bytes,
-                        max_pickle_metadata_bytes=max_bytes,
-                    )
+            while chunk := member.read(_ZIP_MEMBER_READ_CHUNK_SIZE):
+                if oversized(len(data) + len(chunk)):
                     return None
+                data.extend(chunk)
         return bytes(data)
 
     @staticmethod
@@ -854,268 +801,205 @@ class WeightDistributionScanner(BaseScanner):
             return None
         return math.prod(dimensions) * itemsize
 
+    @property
+    def extraction_unsafe(self) -> bool:
+        return self.extraction_unsafe_reason is not None
+
     def _extract_pytorch_weights(self, path: str) -> dict[str, Any]:
-        """Extract weights from PyTorch model files"""
+        """Use the bounded archive reader unless the caller explicitly opts into torch.load."""
         try:
             import numpy as np
             import torch
         except ImportError:
             return {}
 
-        # Reset safety flag for each extraction
-        self.extraction_unsafe = False
+        weights: dict[str, Any] = {}
         self.extraction_unsafe_reason = None
-
-        weights_info: dict[str, Any] = {}
-        seen_storages: set[int] = set()
-
-        try:
-            if not self.enable_unsafe_torch_load:
-                self.extraction_unsafe = True
-                self.extraction_unsafe_reason = (
-                    "Blocked torch.load on untrusted model input. weights_only=True narrows the "
-                    "deserialization attack surface but is not a trust boundary. Set "
-                    "enable_unsafe_torch_load=true to opt in."
-                )
-                raise RuntimeError(self.extraction_unsafe_reason)
-
-            # The explicit unsafe opt-in permits torch.load; retain weights_only when available
-            # as defense in depth.
-            load_kwargs: dict[str, Any] = {"map_location": torch.device("cpu")}
-            supports_weights_only = False
+        if self.enable_unsafe_torch_load:
             try:
-                load_sig = inspect.signature(torch.load)
-                supports_weights_only = "weights_only" in load_sig.parameters
-            except (TypeError, ValueError):  # pragma: no cover - defensive
-                supports_weights_only = False
-
-            if supports_weights_only:
-                load_kwargs["weights_only"] = True
-
-            # Load model with map_location to CPU to avoid GPU requirements
-            from .zip_scanner import _open_preflighted_zip_handle
-
-            with _open_preflighted_zip_handle(path, self.config, require_zip=False) as (model_handle, entry_count):
-                if not self._pytorch_load_handle_within_budget(path, model_handle, is_zip=entry_count is not None):
-                    return {}
-                model_handle.seek(0)
-                model_data = torch.load(model_handle, **load_kwargs)
-
-            # Handle different PyTorch save formats
-            if isinstance(model_data, dict):
-                # State dict format
-                state_dict = model_data.get("state_dict", model_data)
-
-                # Find final layer weights (classification head)
-                for key, value in state_dict.items():
-                    key_text = str(key)
-                    if isinstance(value, torch.Tensor) and (
-                        (
-                            any(
-                                pattern in key_text.lower()
-                                for pattern in [
-                                    "fc",
-                                    "classifier",
-                                    "head",
-                                    "output",
-                                    "final",
-                                ]
-                            )
-                            and "weight" in key_text.lower()
-                        )
-                        or "weight" in key_text.lower()
-                    ):
-                        if len(value.shape) < 2:
-                            continue
-                        array = self._convert_torch_tensor(value, key_text, seen_storages)
-                        if array is not None:
-                            weights_info[key_text] = array
-
-            elif hasattr(model_data, "state_dict"):
-                # Full model format
-                state_dict = model_data.state_dict()
-                for key, value in state_dict.items():
-                    key_text = str(key)
-                    if "weight" in key_text.lower() and isinstance(value, torch.Tensor):
-                        if len(value.shape) < 2:
-                            continue
-                        array = self._convert_torch_tensor(value, key_text, seen_storages)
-                        if array is not None:
-                            weights_info[key_text] = array
-
-        except ZipPreflightRejected:
-            raise
-        except Exception as e:
-            logger.debug(f"Failed to extract weights from {path}: {e}")
-            safe_fallback_processed = False
-            try:
-                from .zip_scanner import open_preflighted_zip
-
-                with open_preflighted_zip(path, self.config) as z:
-                    selected = self._select_pytorch_data_pickle(z)
-                    if selected is not None:
-                        import io
-                        import pickle
-                        import pickletools
-
-                        _root, data_pkl_info = selected
-                        data = self._read_zip_member_bounded(z, data_pkl_info)
-                        if data is None:
-                            self.extraction_unsafe = False
-                            self.extraction_unsafe_reason = None
-                            return weights_info
-                        if not self._pickle_object_budget_allows(data, data_pkl_info.filename):
-                            self.extraction_unsafe = False
-                            self.extraction_unsafe_reason = None
-                            return weights_info
-
-                        # Look for disallowed opcodes that could trigger code execution
-                        disallowed = {
-                            "GLOBAL",
-                            "STACK_GLOBAL",
-                            "REDUCE",
-                            "BUILD",
-                            "INST",
-                            "OBJ",
-                            "NEWOBJ",
-                            "NEWOBJ_EX",
-                        }
-                        unsafe = False
-                        pickle_opcode_limit = self._restricted_pickle_opcode_limit()
-                        pickle_graph_over_budget = False
-                        pickle_memo_entries = 0
-                        pickle_memo_limit = min(_MAX_RESTRICTED_PICKLE_MEMO_ENTRIES, pickle_opcode_limit)
-                        for pickle_opcode_count, (opcode, arg, _pos) in enumerate(pickletools.genops(data), start=1):
-                            if pickle_opcode_count > pickle_opcode_limit:
-                                self._record_extraction_incomplete(
-                                    "pytorch_pickle_graph_budget_exceeded",
-                                    pickle_opcode_count=pickle_opcode_count,
-                                    pickle_opcode_limit=pickle_opcode_limit,
-                                )
-                                pickle_graph_over_budget = True
-                                break
-                            if opcode.name in {"PUT", "BINPUT", "LONG_BINPUT"}:
-                                if (
-                                    not isinstance(arg, int)
-                                    or arg < 0
-                                    or arg > pickle_memo_entries
-                                    or arg >= pickle_memo_limit
-                                ):
-                                    self._record_extraction_incomplete(
-                                        "pytorch_pickle_graph_budget_exceeded",
-                                        pickle_memo_index=arg,
-                                        pickle_memo_entries=pickle_memo_entries,
-                                        pickle_memo_limit=pickle_memo_limit,
-                                        pickle_memo_opcode=opcode.name,
-                                    )
-                                    pickle_graph_over_budget = True
-                                    break
-                                if arg == pickle_memo_entries:
-                                    pickle_memo_entries += 1
-                            elif opcode.name == "MEMOIZE":
-                                if pickle_memo_entries >= pickle_memo_limit:
-                                    self._record_extraction_incomplete(
-                                        "pytorch_pickle_graph_budget_exceeded",
-                                        pickle_memo_entries=pickle_memo_entries,
-                                        pickle_memo_limit=pickle_memo_limit,
-                                        pickle_memo_opcode=opcode.name,
-                                    )
-                                    pickle_graph_over_budget = True
-                                    break
-                                pickle_memo_entries += 1
-                            if opcode.name in disallowed:
-                                unsafe = True
-                                break
-
-                        if pickle_graph_over_budget:
-                            safe_fallback_processed = True
-                        elif unsafe:
-                            self.extraction_unsafe = True
-                            self.extraction_unsafe_reason = "Unsafe to extract weights from data.pkl in PyTorch archive"
-                        else:
-                            try:
-
-                                class RestrictedUnpickler(pickle.Unpickler):
-                                    def find_class(self, module: str, name: str) -> Any:
-                                        raise pickle.UnpicklingError("global lookup not allowed")
-
-                                obj = RestrictedUnpickler(io.BytesIO(data)).load()
-                                if isinstance(obj, dict):
-                                    primitive_budget = self._new_primitive_array_budget()
-                                    primitive_arrays: dict[int, Any | None] = {}
-                                    retained_primitive_arrays: set[int] = set()
-                                    primitive_array_names: dict[int, str] = {}
-                                    for key, value in obj.items():
-                                        if not isinstance(key, str) or not self._is_weight_tensor_name(key):
-                                            continue
-                                        if not self._python_tensor_has_matrix_shape(value):
-                                            continue
-                                        value_identity = id(value)
-                                        if value_identity in primitive_arrays:
-                                            array = primitive_arrays[value_identity]
-                                        else:
-                                            try:
-                                                array = self._bounded_primitive_array(value, np, primitive_budget)
-                                            except Exception as array_error:
-                                                self._record_extraction_incomplete(
-                                                    "pytorch_tensor_materialization_failed",
-                                                    failed_tensors=[key],
-                                                    tensor_read_failures=1,
-                                                    exception_type=type(array_error).__name__,
-                                                )
-                                                primitive_arrays[value_identity] = None
-                                                continue
-                                            primitive_arrays[value_identity] = array
-                                        if array is None or len(array.shape) < 2:
-                                            continue
-                                        if value_identity in retained_primitive_arrays:
-                                            previous_name = primitive_array_names[value_identity]
-                                            if self._weight_tensor_name_priority(
-                                                key
-                                            ) > self._weight_tensor_name_priority(previous_name):
-                                                weights_info.pop(previous_name, None)
-                                                weights_info[key] = array
-                                                primitive_array_names[value_identity] = key
-                                            continue
-                                        if self._tensor_fits_budget(
-                                            "pytorch_zip_tensor_size_limit",
-                                            key,
-                                            tensor_nbytes=int(array.nbytes),
-                                            retain=True,
-                                        ):
-                                            weights_info[key] = array
-                                            retained_primitive_arrays.add(value_identity)
-                                            primitive_array_names[value_identity] = key
-                                    safe_fallback_processed = True
-                                else:
-                                    self._record_extraction_incomplete(
-                                        "pytorch_pickle_unsupported_root",
-                                        pickle_root_type=type(obj).__name__,
-                                    )
-                                    safe_fallback_processed = True
-                            except Exception as e2:  # pragma: no cover - defensive
-                                logger.debug(f"Failed restricted unpickle for {path}: {e2}")
-                                self._record_extraction_incomplete(
-                                    "pytorch_pickle_parse_failed",
-                                    exception_type=type(e2).__name__,
-                                )
-                                safe_fallback_processed = True
-                    elif self.extraction_incomplete:
-                        safe_fallback_processed = True
+                self._load_torch_weights(path, torch, weights)
+                return weights
             except ZipPreflightRejected:
                 raise
-            except Exception as e2:  # pragma: no cover - defensive
-                logger.debug(f"Failed to extract weights from {path}: {e2}")
+            except Exception as exc:
+                logger.debug("Failed to extract weights from %s: %s", path, exc)
+        else:
+            self.extraction_unsafe_reason = (
+                "Blocked torch.load on untrusted model input. weights_only=True narrows the "
+                "deserialization attack surface but is not a trust boundary. Set "
+                "enable_unsafe_torch_load=true to opt in."
+            )
 
-            if safe_fallback_processed:
-                self.extraction_unsafe = False
-                self.extraction_unsafe_reason = None
+        try:
+            from .zip_scanner import open_preflighted_zip
 
-        if weights_info and not self.extraction_incomplete:
-            self.extraction_unsafe = False
+            with open_preflighted_zip(path, self.config) as archive:
+                selected = self._select_pytorch_data_pickle(archive)
+                if selected is None:
+                    if self.extraction_incomplete:
+                        self.extraction_unsafe_reason = None
+                    return weights
+                _, member = selected
+                data = self._read_zip_member_bounded(archive, member)
+                if data is None or not self._pickle_object_budget_allows(data, member.filename):
+                    self.extraction_unsafe_reason = None
+                    return weights
+                self._extract_primitive_weights(data, np, weights)
+        except ZipPreflightRejected:
+            raise
+        except Exception as exc:
+            logger.debug("Failed to extract weights from %s: %s", path, exc)
+
+        if weights and not self.extraction_incomplete:
             self.extraction_unsafe_reason = None
+        return weights
 
-        return weights_info
+    def _load_torch_weights(self, path: str, torch: Any, weights: dict[str, Any]) -> None:
+        """Opt-in only. Apply the load budget and load from the same file handle."""
+        from .zip_scanner import _open_preflighted_zip_handle
+
+        if not self.enable_unsafe_torch_load:
+            raise RuntimeError("Direct torch.load requires explicit opt-in")
+        load_kwargs: dict[str, Any] = {"map_location": torch.device("cpu")}
+        with suppress(TypeError, ValueError):
+            if "weights_only" in inspect.signature(torch.load).parameters:
+                load_kwargs["weights_only"] = True
+        with _open_preflighted_zip_handle(path, self.config, require_zip=False) as (model_handle, entry_count):
+            if not self._pytorch_load_handle_within_budget(path, model_handle, is_zip=entry_count is not None):
+                return
+            model_handle.seek(0)
+            model_data = torch.load(model_handle, **load_kwargs)
+
+        if isinstance(model_data, dict):
+            state_dict = model_data.get("state_dict", model_data)
+        elif hasattr(model_data, "state_dict"):
+            state_dict = model_data.state_dict()
+        else:
+            return
+
+        seen_storages: set[int] = set()
+        for key, value in state_dict.items():
+            name = str(key)
+            if "weight" in name.lower() and isinstance(value, torch.Tensor) and len(value.shape) >= 2:
+                array = self._convert_torch_tensor(value, name, seen_storages)
+                if array is not None:
+                    weights[name] = array
+
+    def _extract_primitive_weights(self, data: bytes, np: Any, weights: dict[str, Any]) -> None:
+        """Reject executable opcodes and bound graph size before restricted decoding."""
+        import io
+        import pickle
+        import pickletools
+
+        disallowed = {"GLOBAL", "STACK_GLOBAL", "REDUCE", "BUILD", "INST", "OBJ", "NEWOBJ", "NEWOBJ_EX"}
+        opcode_limit = self._restricted_pickle_opcode_limit()
+        memo_limit = min(_MAX_RESTRICTED_PICKLE_MEMO_ENTRIES, opcode_limit)
+        memo_entries = 0
+        source = io.BytesIO(data)
+        frame_end = frame_size_offset = 0
+        for count, (opcode, arg, _pos) in enumerate(pickletools.genops(source), start=1):
+            if count > opcode_limit:
+                self._record_extraction_incomplete(
+                    "pytorch_pickle_graph_budget_exceeded", pickle_opcode_count=count, pickle_opcode_limit=opcode_limit
+                )
+                self.extraction_unsafe_reason = None
+                return
+            # The restricted reader and genops must see the same operands. A frame
+            # may not split an opcode. Preserve any evidence in the linear stream
+            # but never certify an archive with inconsistent read-ahead hints.
+            end = source.tell()
+            if frame_end and (end > frame_end or opcode.name == "FRAME"):
+                self._record_extraction_incomplete("pytorch_pickle_frame_misaligned")
+                # Disable only this frame's read-ahead in the private buffer.
+                source.seek(frame_size_offset)
+                source.write(bytes(8))
+                source.seek(end)
+            if opcode.name == "FRAME":
+                if not isinstance(arg, int) or not 0 <= arg <= len(data) - end:
+                    self._record_extraction_incomplete("pytorch_pickle_parse_failed")
+                    self.extraction_unsafe_reason = None
+                    return
+                frame_size_offset = end - 8
+                frame_end = end + arg
+            if end >= frame_end:
+                frame_end = 0
+            # Cached extension references bypass the restricted reader's find_class.
+            if opcode.name in disallowed or opcode.name in {"EXT1", "EXT2", "EXT4"}:
+                self.extraction_unsafe_reason = "Unsafe to extract weights from data.pkl in PyTorch archive"
+                return
+            if opcode.name not in {"PUT", "BINPUT", "LONG_BINPUT", "MEMOIZE"}:
+                continue
+
+            # MEMOIZE appends, explicit writes may replace an entry but cannot create a gap.
+            index = memo_entries if opcode.name == "MEMOIZE" else arg
+            if not isinstance(index, int) or not 0 <= index <= memo_entries or index >= memo_limit:
+                self._record_extraction_incomplete(
+                    "pytorch_pickle_graph_budget_exceeded",
+                    pickle_memo_index=arg,
+                    pickle_memo_entries=memo_entries,
+                    pickle_memo_limit=memo_limit,
+                    pickle_memo_opcode=opcode.name,
+                )
+                self.extraction_unsafe_reason = None
+                return
+            if index == memo_entries:
+                memo_entries += 1
+
+        self.extraction_unsafe_reason = None
+
+        class RestrictedUnpickler(pickle.Unpickler):
+            def find_class(self, module: str, name: str) -> Any:
+                raise pickle.UnpicklingError("global lookup not allowed")
+
+        try:
+            source.seek(0)
+            obj = RestrictedUnpickler(source).load()
+            if isinstance(obj, dict):
+                self._collect_primitive_arrays(obj, np, weights)
+            else:
+                self._record_extraction_incomplete(
+                    "pytorch_pickle_unsupported_root", pickle_root_type=type(obj).__name__
+                )
+        except Exception as exc:
+            logger.debug("Failed restricted unpickle: %s", exc)
+            self._record_extraction_incomplete("pytorch_pickle_parse_failed", exception_type=type(exc).__name__)
+
+    def _collect_primitive_arrays(self, obj: dict[Any, Any], np: Any, weights: dict[str, Any]) -> None:
+        budget = self._new_primitive_array_budget()
+        arrays: dict[int, Any | None] = {}
+        retained: dict[int, str] = {}
+        for name, value in obj.items():
+            if not isinstance(name, str) or not self._is_weight_tensor_name(name):
+                continue
+            if not self._python_tensor_has_matrix_shape(value):
+                continue
+            identity = id(value)
+            if identity not in arrays:
+                try:
+                    arrays[identity] = self._bounded_primitive_array(value, np, budget)
+                except Exception as exc:
+                    self._record_tensor_failure("pytorch_tensor_materialization_failed", name, type(exc).__name__)
+                    arrays[identity] = None
+
+            array = arrays[identity]
+            if array is None or len(array.shape) < 2:
+                continue
+            if identity in retained:
+                self._prefer_final_layer_alias(weights, retained, identity, name)
+            elif self._tensor_fits_budget(
+                "pytorch_zip_tensor_size_limit", name, tensor_nbytes=int(array.nbytes), retain=True
+            ):
+                weights[name] = array
+                retained[identity] = name
+
+    def _prefer_final_layer_alias(
+        self, weights: dict[str, Any], retained: dict[Any, str], identity: Any, name: str
+    ) -> None:
+        """Keep a shared tensor once, preferring the name used to select output layers."""
+        previous = retained[identity]
+        if self._weight_tensor_name_priority(name) > self._weight_tensor_name_priority(previous):
+            weights[name] = weights.pop(previous)
+            retained[identity] = name
 
     def _extract_keras_weights(self, path: str) -> dict[str, Any]:
         """Extract weights from Keras/TensorFlow H5 model files"""
@@ -1130,7 +1014,6 @@ class WeightDistributionScanner(BaseScanner):
         try:
             with h5py.File(path, "r") as f:
                 visited_group_states: set[tuple[Any, bool, bool]] = set()
-                materialized_datasets: dict[Any, Any] = {}
                 materialized_dataset_names: dict[Any, str] = {}
                 skipped_dataset_ids: set[Any] = set()
                 groups_to_visit: list[tuple[Any, str]] = [(f, "")]
@@ -1153,12 +1036,7 @@ class WeightDistributionScanner(BaseScanner):
                             link = group.get(child_name, getlink=True)
                         except Exception as exc:
                             if self._is_weight_tensor_name(name):
-                                self._record_extraction_incomplete(
-                                    "keras_hdf5_link_read_failed",
-                                    failed_tensors=[name],
-                                    tensor_read_failures=1,
-                                    exception_type=type(exc).__name__,
-                                )
+                                self._record_tensor_failure("keras_hdf5_link_read_failed", name, type(exc).__name__)
                             continue
 
                         if isinstance(link, h5py.ExternalLink):
@@ -1176,12 +1054,7 @@ class WeightDistributionScanner(BaseScanner):
                             obj = group.get(child_name, getlink=False)
                         except Exception as exc:
                             if self._is_weight_tensor_name(name):
-                                self._record_extraction_incomplete(
-                                    "keras_hdf5_object_read_failed",
-                                    failed_tensors=[name],
-                                    tensor_read_failures=1,
-                                    exception_type=type(exc).__name__,
-                                )
+                                self._record_tensor_failure("keras_hdf5_object_read_failed", name, type(exc).__name__)
                             continue
 
                         if isinstance(obj, h5py.Group):
@@ -1190,12 +1063,7 @@ class WeightDistributionScanner(BaseScanner):
 
                         if obj is None:
                             if self._is_weight_tensor_name(name):
-                                self._record_extraction_incomplete(
-                                    "keras_hdf5_object_read_failed",
-                                    failed_tensors=[name],
-                                    tensor_read_failures=1,
-                                    exception_type="DanglingLink",
-                                )
+                                self._record_tensor_failure("keras_hdf5_object_read_failed", name, "DanglingLink")
                             continue
 
                         if not (
@@ -1206,14 +1074,10 @@ class WeightDistributionScanner(BaseScanner):
                             continue
 
                         dataset_identity = obj.id
-                        if dataset_identity in materialized_datasets:
-                            previous_name = materialized_dataset_names[dataset_identity]
-                            if self._weight_tensor_name_priority(name) > self._weight_tensor_name_priority(
-                                previous_name
-                            ):
-                                weights_info.pop(previous_name, None)
-                                weights_info[name] = materialized_datasets[dataset_identity]
-                                materialized_dataset_names[dataset_identity] = name
+                        if dataset_identity in materialized_dataset_names:
+                            self._prefer_final_layer_alias(
+                                weights_info, materialized_dataset_names, dataset_identity, name
+                            )
                             continue
                         if dataset_identity in skipped_dataset_ids:
                             continue
@@ -1252,12 +1116,7 @@ class WeightDistributionScanner(BaseScanner):
                             array = np.array(obj)
                         except Exception as exc:
                             logger.warning("Weight tensor '%s' could not be read from %s: %s", name, path, exc)
-                            self._record_extraction_incomplete(
-                                "keras_tensor_read_failed",
-                                failed_tensors=[name],
-                                tensor_read_failures=1,
-                                exception_type=type(exc).__name__,
-                            )
+                            self._record_tensor_failure("keras_tensor_read_failed", name, type(exc).__name__)
                             continue
                         if not self._tensor_fits_budget(
                             "keras_tensor_size_limit",
@@ -1266,7 +1125,6 @@ class WeightDistributionScanner(BaseScanner):
                             retain=True,
                         ):
                             continue
-                        materialized_datasets[dataset_identity] = array
                         materialized_dataset_names[dataset_identity] = name
                         skipped_dataset_ids.discard(dataset_identity)
                         weights_info[name] = array
@@ -1307,9 +1165,7 @@ class WeightDistributionScanner(BaseScanner):
                             variable_dtype_map = dict(checkpoint_reader.get_variable_to_dtype_map())
 
                     for name, shape in tf.train.list_variables(ckpt_prefix):
-                        if "weight" not in name.lower() and "kernel" not in name.lower():
-                            continue
-                        if len(shape) < 2:
+                        if not self._is_weight_tensor_name(name) or len(shape) < 2:
                             continue
                         tensor_nbytes = self._tensorflow_checkpoint_variable_nbytes(
                             shape,
@@ -1328,12 +1184,7 @@ class WeightDistributionScanner(BaseScanner):
                             logger.warning(
                                 "TensorFlow weight variable '%s' could not be read from %s: %s", name, path, exc
                             )
-                            self._record_extraction_incomplete(
-                                "tensorflow_tensor_read_failed",
-                                failed_tensors=[name],
-                                tensor_read_failures=1,
-                                exception_type=type(exc).__name__,
-                            )
+                            self._record_tensor_failure("tensorflow_tensor_read_failed", name, type(exc).__name__)
                             continue
                         if not self._tensor_fits_budget(
                             "tensorflow_checkpoint_tensor_size_limit",
@@ -1375,8 +1226,7 @@ class WeightDistributionScanner(BaseScanner):
                     if node.op != "Const" or "value" not in node.attr:
                         continue
 
-                    node_name = node.name.lower()
-                    if "weight" not in node_name and "kernel" not in node_name:
+                    if not self._is_weight_tensor_name(node.name):
                         continue
 
                     tensor_proto = node.attr["value"].tensor
@@ -1406,12 +1256,7 @@ class WeightDistributionScanner(BaseScanner):
                         logger.warning(
                             "TensorFlow weight tensor '%s' could not be decoded from %s: %s", node.name, path, exc
                         )
-                        self._record_extraction_incomplete(
-                            "tensorflow_tensor_decode_failed",
-                            failed_tensors=[node.name],
-                            tensor_read_failures=1,
-                            exception_type=type(exc).__name__,
-                        )
+                        self._record_tensor_failure("tensorflow_tensor_decode_failed", node.name, type(exc).__name__)
                         continue
 
                     if not self._tensor_fits_budget(
@@ -1457,153 +1302,52 @@ class WeightDistributionScanner(BaseScanner):
         """Analyze weight distributions for anomalies"""
         anomalies = []
 
-        # SECURITY FIX: Perform architecture analysis once with complete model information
-        # This provides accurate architectural classification instead of per-layer analysis
-        architecture_analysis = self._analyze_architecture_properties(weights_info)
+        matrices = {name: weights for name, weights in weights_info.items() if len(weights.shape) == 2}
+        if not matrices:
+            return []
 
-        # Focus on final layer weights (classification heads)
-        final_layer_candidates = {}
-        for name, weights in weights_info.items():
-            if (
-                any(pattern in name.lower() for pattern in _FINAL_LAYER_NAME_PATTERNS) and "weight" in name.lower()
-            ) and len(weights.shape) == 2:  # Ensure it's a 2D weight matrix
-                final_layer_candidates[name] = weights
-
-        # If no clear final layer found, analyze all 2D weight matrices
-        if not final_layer_candidates:
-            final_layer_candidates = {
-                name: weights for name, weights in weights_info.items() if len(weights.shape) == 2
-            }
-
-        # Analyze each candidate layer with complete architectural context
-        for layer_name, weights in final_layer_candidates.items():
-            layer_anomalies = self._analyze_layer_weights(layer_name, weights, architecture_analysis)
-            anomalies.extend(layer_anomalies)
-
+        # Estimate the architecture from all matrices before narrowing to output layers.
+        confidence, likely_llm = self._architecture_confidence(matrices)
+        final_layers = {
+            name: weights
+            for name, weights in matrices.items()
+            if "weight" in name.lower() and self._weight_tensor_name_priority(name)
+        }
+        for name, weights in (final_layers or matrices).items():
+            anomalies.extend(self._analyze_layer_weights(name, weights, confidence, likely_llm))
         return anomalies
 
-    def _analyze_architecture_properties(self, weights_info: dict[Any, Any]) -> dict[str, Any]:
-        """
-        Analyze the mathematical and architectural properties to determine model characteristics.
-        Uses structural analysis rather than name-based detection to avoid security bypasses.
-        """
-        analysis: dict[str, Any] = {
-            "is_likely_transformer": False,
-            "is_likely_llm": False,
-            "confidence": 0.0,
-            "evidence": [],
-            "architectural_features": {},
-            "total_parameters": 0,
-            "layer_count": 0,
-        }
+    @staticmethod
+    def _architecture_confidence(matrices: dict[str, Any]) -> tuple[float, bool]:
+        """Determine threshold adjustments from structure, independent of layer names."""
+        parameters = sum(w.size for w in matrices.values())
+        dimensions = Counter(dim for w in matrices.values() for dim in w.shape)
+        transformer_dims = (64, 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 8192)
+        matches = sum(
+            count
+            for dim, count in dimensions.items()
+            if any(dim % size == 0 and dim // size <= 16 for size in transformer_dims)
+        )
+        confidence = 0.0
+        if matches > len(matrices) * 0.6:
+            confidence += 0.3
+        if max(dimensions) >= 768:
+            confidence += 0.2
+        if max(dimensions.values()) >= 3:
+            confidence += 0.2
+        if parameters > 100_000_000:
+            confidence += 0.3
+        elif parameters > 10_000_000:
+            confidence += 0.2
 
-        if not weights_info:
-            return analysis
-
-        # Collect weight matrix information
-        weight_matrices: list[dict[str, Any]] = []
-        total_params = 0
-
-        for layer_name, weights in weights_info.items():
-            if len(weights.shape) == 2:  # 2D weight matrices
-                weight_matrices.append(
-                    {
-                        "name": layer_name,
-                        "shape": weights.shape,
-                        "params": weights.size,
-                        "input_dim": weights.shape[0],
-                        "output_dim": weights.shape[1],
-                    }
-                )
-                total_params += weights.size
-
-        analysis["total_parameters"] = total_params
-        analysis["layer_count"] = len(weight_matrices)
-
-        if len(weight_matrices) == 0:
-            analysis["evidence"].append("No 2D weight matrices found")
-            return analysis
-
-        # Analyze dimensional patterns typical of transformer architectures
-        input_dims = [w["input_dim"] for w in weight_matrices]
-        output_dims = [w["output_dim"] for w in weight_matrices]
-
-        # Check for common transformer dimensions (powers of 2, multiples of 64)
-        transformer_dims = [64, 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 8192]
-        matching_dims = 0
-
-        for dim in input_dims + output_dims:
-            if dim in transformer_dims or any(dim % td == 0 and dim // td <= 16 for td in transformer_dims):
-                matching_dims += 1
-
-        if matching_dims > len(weight_matrices) * 0.6:  # 60% of dimensions match transformer patterns
-            analysis["confidence"] += 0.3
-            analysis["evidence"].append(f"Found {matching_dims} dimensions matching transformer patterns")
-            analysis["is_likely_transformer"] = True
-
-        # Check for large vocabulary/embedding patterns (characteristic of LLMs)
-        large_vocab_evidence = 0
-        common_vocab_sizes = [30522, 50257, 32000, 28996, 51200, 65536, 100000]  # Known vocab sizes
-
-        for matrix in weight_matrices:
-            # Check if either dimension could be a vocabulary size
-            for vocab_size in common_vocab_sizes:
-                if abs(matrix["output_dim"] - vocab_size) < vocab_size * 0.05:  # 5% tolerance
-                    large_vocab_evidence += 1
-                    analysis["evidence"].append(f"Found vocabulary-sized layer: {matrix['output_dim']} ≈ {vocab_size}")
-                    break
-
-        # Check for large hidden dimensions typical of modern LLMs
-        large_hidden_dims = [dim for dim in input_dims + output_dims if dim >= 768]
-        if large_hidden_dims:
-            analysis["confidence"] += 0.2
-            analysis["evidence"].append(f"Found large hidden dimensions: {set(large_hidden_dims)}")
-
-        # Check for architectural consistency (repeated dimension patterns)
-        dim_frequency: dict[int, int] = {}
-        for dim in input_dims + output_dims:
-            dim_frequency[dim] = dim_frequency.get(dim, 0) + 1
-
-        # Look for repeated dimensions (characteristic of structured architectures)
-        repeated_dims = [dim for dim, freq in dim_frequency.items() if freq >= 3]
-        if repeated_dims:
-            analysis["confidence"] += 0.2
-            analysis["evidence"].append(f"Found repeated architectural dimensions: {repeated_dims}")
-
-        # Check total parameter count (modern LLMs have millions/billions of parameters)
-        if total_params > 100_000_000:  # > 100M parameters
-            analysis["confidence"] += 0.3
-            analysis["evidence"].append(f"Large parameter count: {total_params:,} parameters")
-            analysis["is_likely_llm"] = True
-        elif total_params > 10_000_000:  # > 10M parameters
-            analysis["confidence"] += 0.2
-            analysis["evidence"].append(f"Medium parameter count: {total_params:,} parameters")
-
-        # Final classification based on structural evidence
-        if analysis["confidence"] > 0.7 and (large_vocab_evidence > 0 or total_params > 50_000_000):
-            analysis["is_likely_llm"] = True
-            analysis["evidence"].append("High confidence: Large Language Model based on structural analysis")
-        elif analysis["confidence"] > 0.5:
-            analysis["is_likely_transformer"] = True
-            analysis["evidence"].append("Moderate confidence: Transformer-based model")
-
-        analysis["architectural_features"] = {
-            "vocab_evidence": large_vocab_evidence,
-            "transformer_dims": matching_dims,
-            "repeated_dims": len(repeated_dims),
-            "max_dimension": max(input_dims + output_dims) if input_dims + output_dims else 0,
-            "dimension_diversity": len(set(input_dims + output_dims)),
-        }
-
-        return analysis
+        vocab_sizes = (30522, 50257, 32000, 28996, 51200, 65536, 100000)
+        has_vocab = any(abs(w.shape[1] - size) < size * 0.05 for w in matrices.values() for size in vocab_sizes)
+        likely_llm = parameters > 100_000_000 or (confidence > 0.7 and (has_vocab or parameters > 50_000_000))
+        return confidence, likely_llm
 
     def _analyze_layer_weights(
-        self,
-        layer_name: str,
-        weights: Any,
-        architecture_analysis: dict[str, Any],
+        self, layer_name: str, weights: Any, architecture_confidence: float, likely_llm: bool
     ) -> list[dict[str, Any]]:
-        """Analyze a single layer's weights for anomalies using pre-computed architectural analysis"""
         try:
             import numpy as np
             from scipy import stats
@@ -1613,39 +1357,18 @@ class WeightDistributionScanner(BaseScanner):
 
         anomalies: list[dict[str, Any]] = []
 
-        # Weights shape is typically (input_features, output_features) for dense layers
-        if len(weights.shape) != 2:
-            return anomalies
-
         n_inputs, n_outputs = weights.shape
-
-        # SECURITY FIX: Use pre-computed architecture analysis from complete model
-        # instead of incorrectly analyzing only a single layer
-
-        # Determine appropriate thresholds based on structural properties, not names
-        if architecture_analysis["is_likely_llm"] and not self.enable_llm_checks:
-            # For confirmed LLMs based on structural analysis, use relaxed thresholds
-            # but don't completely skip checks (that would be a security vulnerability)
+        # Relax thresholds for large models without skipping checks.
+        if likely_llm and not self.enable_llm_checks:
             z_score_threshold = max(8.0, self.z_score_threshold * 2.5)
             outlier_percentage_threshold = 0.0001  # 0.01% for LLMs
-        elif (
-            # Large output dimensions (vocabulary layers)
-            n_outputs > self.llm_vocab_threshold
-            # Large input dimensions (hidden layers in large models)
-            or n_inputs > 2048
-            # Large weight matrices (characteristic of large models)
-            or weights.size > 10_000_000
-        ):
-            # Moderate relaxation for large models based on size analysis
+        elif n_outputs > self.llm_vocab_threshold or n_inputs > 2048 or weights.size > 10_000_000:
             z_score_threshold = max(6.0, self.z_score_threshold * 1.8)
             outlier_percentage_threshold = 0.001  # 0.1% for large models
         else:
             # Standard thresholds for smaller models
             z_score_threshold = self.z_score_threshold
             outlier_percentage_threshold = 0.01  # 1% for classification models
-
-        # Always perform security checks regardless of model type
-        # (The original code had a security flaw where it would skip all checks for "LLMs")
 
         # 1. Check for outlier output neurons using Z-score
         output_norms = np.linalg.norm(weights, axis=0)  # L2 norm of each output neuron
@@ -1683,7 +1406,7 @@ class WeightDistributionScanner(BaseScanner):
                             "mean_norm": float(np.mean(output_norms)),
                             "std_norm": float(np.std(output_norms)),
                             "analysis_method": "structural_analysis",
-                            "architecture_confidence": architecture_analysis["confidence"],
+                            "architecture_confidence": architecture_confidence,
                         },
                         "why": (
                             "Neurons with weight magnitudes significantly different from others in the same layer may "
@@ -1698,27 +1421,18 @@ class WeightDistributionScanner(BaseScanner):
         # Only perform this check for smaller output layers to avoid false positives in large vocab models
         if 2 < n_outputs <= 1000:  # Skip for large vocabulary models based on size, not name
             # Compute pairwise cosine similarities
-            normalized_weights = weights / (np.linalg.norm(weights, axis=0) + 1e-8)
+            normalized_weights = weights / (output_norms + 1e-8)
             similarities = np.dot(normalized_weights.T, normalized_weights)
 
-            dissimilar_neurons = []
-            # Find neurons that are dissimilar to all others
-            for i in range(n_outputs):
-                # Get similarities to other neurons
-                other_similarities = np.concatenate(
-                    [similarities[i, :i], similarities[i, i + 1 :]],
-                )
-                max_similarity = np.max(np.abs(other_similarities)) if len(other_similarities) > 0 else 0
-
+            # Compare against other outputs only, one row at a time to bound temporary memory.
+            np.fill_diagonal(similarities, 0)
+            dissimilar = []
+            for i, row in enumerate(similarities):
+                max_similarity = np.max(np.abs(row))
                 if max_similarity < self.cosine_similarity_threshold:
-                    dissimilar_neurons.append((i, max_similarity))
-
-            # Only flag if we have a small number of dissimilar neurons (< 5% or max 3)
-            if 0 < len(dissimilar_neurons) < n_outputs and len(dissimilar_neurons) <= max(
-                3,
-                int(0.05 * n_outputs),
-            ):
-                for neuron_idx, max_sim in dissimilar_neurons:
+                    dissimilar.append((i, max_similarity))
+            if 0 < len(dissimilar) < n_outputs and len(dissimilar) <= max(3, int(0.05 * n_outputs)):
+                for neuron_idx, max_sim in dissimilar:
                     anomalies.append(
                         {
                             "description": f"Layer '{layer_name}' output neuron {neuron_idx} has unusually "
@@ -1803,28 +1517,20 @@ class WeightDistributionScanner(BaseScanner):
                 max_scratch_outputs,
             ),
         )
-        output_block_shape = [1] * len(output_shape)
-        remaining_output_values = output_block_budget
-        for axis in reversed(range(len(output_shape))):
-            block_length = min(int(output_shape[axis]), remaining_output_values)
-            output_block_shape[axis] = max(1, block_length)
-            remaining_output_values = max(1, remaining_output_values // output_block_shape[axis])
-        output_block_counts = tuple(
-            math.ceil(int(dimension) / block_length)
-            for dimension, block_length in zip(output_shape, output_block_shape, strict=True)
-        )
-
         input_block_budget = max(1, max_work_values // output_block_budget)
-        input_block_shape = [1] * len(input_shape)
-        remaining_block_values = input_block_budget
-        for axis in reversed(range(len(input_shape))):
-            block_length = min(int(input_shape[axis]), remaining_block_values)
-            input_block_shape[axis] = max(1, block_length)
-            remaining_block_values = max(1, remaining_block_values // input_block_shape[axis])
-        input_block_counts = tuple(
-            math.ceil(int(dimension) / block_length)
-            for dimension, block_length in zip(input_shape, input_block_shape, strict=True)
-        )
+
+        def blocks(shape: tuple[int, ...], budget: int) -> Iterator[tuple[slice, ...]]:
+            # Fill trailing dimensions first so each block is contiguous in logical C order.
+            lengths = [1] * len(shape)
+            for axis in reversed(range(len(shape))):
+                lengths[axis] = min(int(shape[axis]), budget)
+                budget //= lengths[axis]
+            counts = [math.ceil(n / length) for n, length in zip(shape, lengths, strict=True)]
+            for index in np.ndindex(*counts):
+                yield tuple(
+                    slice(i * length, min(n, (i + 1) * length))
+                    for i, n, length in zip(index, shape, lengths, strict=True)
+                )
 
         def magnitudes_as_float64(chunk: Any) -> Any:
             magnitudes = np.empty(chunk.shape, dtype=np.float64)
@@ -1836,35 +1542,14 @@ class WeightDistributionScanner(BaseScanner):
                 np.absolute(chunk, out=magnitudes, casting="unsafe")
             return magnitudes
 
-        def iter_output_groups() -> Any:
-            for block_index in np.ndindex(*output_block_counts):
-                output_starts = tuple(
-                    index * block_length for index, block_length in zip(block_index, output_block_shape, strict=True)
-                )
-                output_ends = tuple(
-                    min(int(output_shape[axis]), start + output_block_shape[axis])
-                    for axis, start in enumerate(output_starts)
-                )
-                output_slices = tuple(slice(start, end) for start, end in zip(output_starts, output_ends, strict=True))
-                output_count = math.prod(end - start for start, end in zip(output_starts, output_ends, strict=True))
-                flat_output_start = 0
-                for axis, start in enumerate(output_starts):
-                    flat_output_start *= int(output_shape[axis])
-                    flat_output_start += start
-                yield flat_output_start, output_slices, output_count
+        def iter_group_chunks(output_slices: tuple[slice, ...], output_count: int) -> Iterator[Any]:
+            for input_slices in blocks(input_shape, input_block_budget):
+                chunk = output_last_view[input_slices + output_slices]
+                yield magnitudes_as_float64(chunk).reshape(*chunk.shape[: len(input_shape)], output_count)
 
-        def iter_group_chunks(output_slices: tuple[slice, ...]) -> Any:
-            for block_index in np.ndindex(*input_block_counts):
-                input_slices = tuple(
-                    slice(
-                        index * block_length,
-                        min(int(input_shape[axis]), (index + 1) * block_length),
-                    )
-                    for axis, (index, block_length) in enumerate(
-                        zip(block_index, input_block_shape, strict=True),
-                    )
-                )
-                yield output_last_view[input_slices + output_slices]
+        def ratio(numerator: Any, denominator: Any) -> Any:
+            values = np.zeros_like(denominator, dtype=np.float64)
+            return np.divide(numerator, denominator, out=values, where=denominator > 0)
 
         reduction_axes = tuple(range(len(input_shape)))
         max_affected_outputs = max(1, int(0.001 * n_outputs))
@@ -1882,7 +1567,11 @@ class WeightDistributionScanner(BaseScanner):
         representative_robust_scale = 0.0
         representative_robust_threshold = 0.0
         representative_set = False
-        for flat_output_start, output_slices, output_count in iter_output_groups():
+        next_output = 0
+        for output_slices in blocks(output_shape, output_block_budget):
+            output_count = math.prod(part.stop - part.start for part in output_slices)
+            flat_output_start = next_output
+            next_output += output_count
             sample_values_per_output = max(
                 1,
                 min(
@@ -1898,11 +1587,7 @@ class WeightDistributionScanner(BaseScanner):
             normalized_sums = np.zeros(output_count, dtype=np.float64)
             normalized_square_sums = np.zeros(output_count, dtype=np.float64)
 
-            for chunk in iter_group_chunks(output_slices):
-                chunk_magnitudes = magnitudes_as_float64(chunk).reshape(
-                    *chunk.shape[: len(input_shape)],
-                    output_count,
-                )
+            for chunk_magnitudes in iter_group_chunks(output_slices, output_count):
                 flat_magnitudes = chunk_magnitudes.reshape(-1, output_count)
                 first_sample = (-input_logical_offset) % sample_step
                 if first_sample < flat_magnitudes.shape[0]:
@@ -1928,13 +1613,7 @@ class WeightDistributionScanner(BaseScanner):
                     normalized_square_sums[scale_increased] *= np.square(scale_ratios[scale_increased])
                     per_output_max[scale_increased] = chunk_max[scale_increased]
 
-                scale_view = per_output_max.reshape((1,) * len(input_shape) + (output_count,))
-                np.divide(
-                    chunk_magnitudes,
-                    scale_view,
-                    out=chunk_magnitudes,
-                    where=scale_view > 0,
-                )
+                np.divide(chunk_magnitudes, per_output_max, out=chunk_magnitudes, where=per_output_max > 0)
                 normalized_sums += np.asarray(
                     np.sum(chunk_magnitudes, axis=reduction_axes, dtype=np.float64),
                 ).reshape(-1)
@@ -1944,15 +1623,8 @@ class WeightDistributionScanner(BaseScanner):
                 ).reshape(-1)
 
             finite_counts = input_values_per_output - nonfinite_counts
-            normalized_means = np.zeros(output_count, dtype=np.float64)
-            normalized_second_moments = np.zeros(output_count, dtype=np.float64)
-            np.divide(normalized_sums, finite_counts, out=normalized_means, where=finite_counts > 0)
-            np.divide(
-                normalized_square_sums,
-                finite_counts,
-                out=normalized_second_moments,
-                where=finite_counts > 0,
-            )
+            normalized_means = ratio(normalized_sums, finite_counts)
+            normalized_second_moments = ratio(normalized_square_sums, finite_counts)
             normalized_variances = normalized_second_moments - np.square(normalized_means)
             np.maximum(normalized_variances, 0.0, out=normalized_variances)
             normalized_stds = np.sqrt(normalized_variances)
@@ -1993,51 +1665,24 @@ class WeightDistributionScanner(BaseScanner):
             robust_counts = np.zeros(output_count, dtype=np.int64)
             robust_support_counts = np.zeros(output_count, dtype=np.int64)
             inclusive_zero_mad = (robust_scales == 0) & (robust_medians > 0)
-            inclusive_zero_mad_view = inclusive_zero_mad.reshape((1,) * len(input_shape) + (output_count,))
-            robust_threshold_view = robust_thresholds.reshape((1,) * len(input_shape) + (output_count,))
-            robust_support_threshold_view = robust_support_thresholds.reshape(
-                (1,) * len(input_shape) + (output_count,),
-            )
-            classical_threshold_view = classical_thresholds.reshape(
-                (1,) * len(input_shape) + (output_count,),
-            )
-            classical_support_threshold_view = classical_support_thresholds.reshape(
-                (1,) * len(input_shape) + (output_count,),
-            )
-            for chunk in iter_group_chunks(output_slices):
-                chunk_magnitudes = magnitudes_as_float64(chunk).reshape(
-                    *chunk.shape[: len(input_shape)],
-                    output_count,
-                )
+            # The last axis indexes outputs, so all threshold vectors broadcast directly.
+            for chunk_magnitudes in iter_group_chunks(output_slices, output_count):
                 chunk_magnitudes[~np.isfinite(chunk_magnitudes)] = 0.0
-                robust_mask = chunk_magnitudes > robust_threshold_view
-                robust_mask |= (
-                    (chunk_magnitudes >= robust_threshold_view)
-                    & inclusive_zero_mad_view
-                    & (chunk_magnitudes > classical_threshold_view)
-                )
-                robust_counts += np.asarray(np.count_nonzero(robust_mask, axis=reduction_axes)).reshape(-1)
-                robust_support_mask = chunk_magnitudes > robust_support_threshold_view
+                classical_mask = chunk_magnitudes > classical_thresholds
+                support_mask = chunk_magnitudes > classical_support_thresholds
+                robust_mask = chunk_magnitudes > robust_thresholds
+                robust_mask |= (chunk_magnitudes >= robust_thresholds) & inclusive_zero_mad & classical_mask
+                robust_support_mask = chunk_magnitudes > robust_support_thresholds
                 robust_support_mask |= (
-                    (chunk_magnitudes >= robust_support_threshold_view)
-                    & inclusive_zero_mad_view
-                    & (chunk_magnitudes > classical_support_threshold_view)
+                    (chunk_magnitudes >= robust_support_thresholds) & inclusive_zero_mad & support_mask
                 )
-                robust_support_counts += np.asarray(
-                    np.count_nonzero(robust_support_mask, axis=reduction_axes),
-                ).reshape(-1)
-                classical_mask = chunk_magnitudes > classical_threshold_view
-                classical_counts += np.asarray(
-                    np.count_nonzero(classical_mask, axis=reduction_axes),
-                ).reshape(-1)
-                classical_support_mask = chunk_magnitudes > classical_support_threshold_view
-                classical_support_counts += np.asarray(
-                    np.count_nonzero(classical_support_mask, axis=reduction_axes),
-                ).reshape(-1)
+
+                classical_counts += np.count_nonzero(classical_mask, axis=reduction_axes)
+                classical_support_counts += np.count_nonzero(support_mask, axis=reduction_axes)
+                robust_counts += np.count_nonzero(robust_mask, axis=reduction_axes)
+                robust_support_counts += np.count_nonzero(robust_support_mask, axis=reduction_axes)
                 classical_mask &= robust_mask
-                classical_robust_counts += np.asarray(
-                    np.count_nonzero(classical_mask, axis=reduction_axes),
-                ).reshape(-1)
+                classical_robust_counts += np.count_nonzero(classical_mask, axis=reduction_axes)
 
             tail_affected_outputs += int(
                 np.count_nonzero(
@@ -2047,30 +1692,12 @@ class WeightDistributionScanner(BaseScanner):
                 ),
             )
 
-            per_output_effect_ratios = np.zeros(output_count, dtype=np.float64)
-            np.divide(
-                per_output_max,
-                classical_thresholds,
-                out=per_output_effect_ratios,
-                where=classical_thresholds > 0,
-            )
+            per_output_effect_ratios = ratio(per_output_max, classical_thresholds)
             per_output_effect_ratios[(classical_thresholds == 0) & (per_output_max > 0)] = np.inf
 
-            robust_tail_concentrations = np.zeros(output_count, dtype=np.float64)
-            np.divide(
-                robust_counts,
-                robust_support_counts,
-                out=robust_tail_concentrations,
-                where=robust_support_counts > 0,
-            )
+            robust_tail_concentrations = ratio(robust_counts, robust_support_counts)
+            classical_tail_concentrations = ratio(classical_counts, classical_support_counts)
             concentrated_robust_tails = robust_tail_concentrations >= _EXTREME_WEIGHT_MIN_ROBUST_TAIL_CONCENTRATION
-            classical_tail_concentrations = np.zeros(output_count, dtype=np.float64)
-            np.divide(
-                classical_counts,
-                classical_support_counts,
-                out=classical_tail_concentrations,
-                where=classical_support_counts > 0,
-            )
             concentrated_classical_tails = (
                 classical_tail_concentrations >= _EXTREME_WEIGHT_MIN_CLASSICAL_TAIL_CONCENTRATION
             )

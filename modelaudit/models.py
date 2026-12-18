@@ -5,12 +5,12 @@ JSON structure that ModelAudit currently outputs for backward compatibility.
 """
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator
 
-from .finding_identity import finding_identity, readme_adjusted_occurrence
+from .finding_identity import finding_identity, post_budget_global_key, readme_adjusted_occurrence
 from .scanner_results import (
     INCONCLUSIVE_SCAN_OUTCOME,
     Check,
@@ -84,8 +84,8 @@ def _metadata_has_incomplete_coverage(metadata: Any, *, allow_bare_analysis_inco
     if allow_bare_analysis_incomplete and _metadata_value(metadata, "analysis_incomplete") is True:
         return True
     reason = _metadata_value(metadata, "scan_outcome_reason")
-    if isinstance(reason, str):
-        return bool(reason)
+    if isinstance(reason, str) and reason:
+        return True
 
     reasons = _metadata_value(metadata, "scan_outcome_reasons")
     if isinstance(reasons, str):
@@ -162,6 +162,39 @@ def _file_metadata_has_incomplete_coverage(file_metadata: Any) -> bool:
     return any(_metadata_has_incomplete_coverage(metadata) for metadata in file_metadata.values())
 
 
+def _snapshot_evidence(fields: dict[str, Any]) -> dict[str, Any]:
+    """Detach report containers without recursion or invoking opaque values' copy hooks."""
+    snapshot = dict(fields)
+    copies: dict[int, Any] = {id(fields): snapshot}
+    pending: list[Any] = [snapshot]
+    while pending:
+        target = pending.pop()
+        for key, value in target.items() if isinstance(target, dict) else enumerate(target):
+            if not isinstance(value, (dict, list, tuple, set, frozenset)):
+                continue
+            if id(value) not in copies:
+                copies[id(value)] = dict(value) if isinstance(value, dict) else list(value)
+                pending.append(copies[id(value)])
+            target[key] = copies[id(value)]
+    return snapshot
+
+
+def _snapshot_findings(records: Iterator[Any]) -> list[Any]:
+    """Keep one-shot findings available for status checks and the final merge."""
+    snapshot = []
+    for record in records:
+        # A provider can reuse its record for the next yield.
+        if isinstance(record, (Issue, Check)):
+            fields = {"details": record.details}
+            if hasattr(record, "finding_identity"):
+                fields["finding_identity"] = record.finding_identity
+            record = record.model_copy(update=_snapshot_evidence(fields))
+        elif isinstance(record, dict):
+            record = _snapshot_evidence(record)
+        snapshot.append(record)
+    return snapshot
+
+
 def _records_have_incomplete_coverage(
     records: Any,
     *,
@@ -170,13 +203,10 @@ def _records_have_incomplete_coverage(
     """Return True when any issue/check details identify incomplete scan coverage."""
     if not isinstance(records, list):
         return False
-    for record in records:
-        if _record_has_incomplete_coverage(
-            record,
-            allow_skipped_check_exemption=allow_skipped_check_exemption,
-        ):
-            return True
-    return False
+    return any(
+        _record_has_incomplete_coverage(record, allow_skipped_check_exemption=allow_skipped_check_exemption)
+        for record in records
+    )
 
 
 def _record_has_incomplete_coverage(
@@ -229,23 +259,6 @@ class JITScriptFinding(DetectorFinding):
     operation: str | None = Field(None, description="Detected operation or pattern")
     builtin: str | None = Field(None, description="Detected builtin function")
     import_: str | None = Field(None, description="Detected import statement", alias="import")
-
-
-class NetworkCommFinding(DetectorFinding):
-    """Pydantic model for network communication detector findings"""
-
-    url: str | None = Field(None, description="Detected URL")
-    ip_address: str | None = Field(None, description="Detected IP address")
-    domain: str | None = Field(None, description="Detected domain")
-    protocol: str | None = Field(None, description="Detected protocol")
-
-
-class SecretsFinding(DetectorFinding):
-    """Pydantic model for secrets detector findings"""
-
-    secret_type: str | None = Field(None, description="Type of secret detected")
-    location: str | None = Field(None, description="Location in file/data")
-    masked_value: str | None = Field(None, description="Masked version of detected secret")
 
 
 class DictCompatMixin:
@@ -620,13 +633,12 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
     # Legacy compatibility
     success: bool = Field(default=True, description="Whether the scan completed successfully")
 
-    def aggregate_scan_result(self, results: "dict[str, Any] | ModelAuditResultModel") -> None:
-        """Efficiently aggregate scan results into this model.
+    def _add_scanner_name(self, name: str) -> None:
+        if name and name not in self.scanner_names and name != "unknown":
+            self.scanner_names.append(name)
 
-        This method updates the current model in-place for performance.
-        Accepts either a dict or another ModelAuditResultModel.
-        """
-        # Handle ModelAuditResultModel input by converting to dict
+    def aggregate_scan_result(self, results: "dict[str, Any] | ModelAuditResultModel") -> None:
+        """Merge a saved report or child aggregate, retaining earlier failures."""
         results_dict = results.model_dump() if isinstance(results, ModelAuditResultModel) else results
 
         # Update scalar fields
@@ -638,8 +650,10 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
         if self.scanner_selection is None and isinstance(incoming_scanner_selection, dict):
             self.scanner_selection = incoming_scanner_selection
 
-        incoming_issues = results_dict.get("issues", [])
-        incoming_checks = results_dict.get("checks", [])
+        issue_source = results_dict.get("issues", [])
+        check_source = results_dict.get("checks", [])
+        incoming_issues = _snapshot_findings(issue_source) if isinstance(issue_source, Iterator) else issue_source
+        incoming_checks = _snapshot_findings(check_source) if isinstance(check_source, Iterator) else check_source
         # Incoming issue records contain security findings at WARNING/CRITICAL severity.
         incoming_has_security_findings = (
             any(_record_has_security_severity(record) for record in incoming_issues)
@@ -667,50 +681,31 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
         ):
             self.success = False
 
-        # Convert and extend issues
-        new_issues = convert_issues_to_models(results_dict.get("issues", []))
-        self.issues.extend(new_issues)
+        # A legacy getter or serializer can finish populating the next batch or
+        # replace an aggregate list. Resolve each batch before selecting its destination.
+        current_issues = results_dict.get("issues", [])
+        issues = convert_issues_to_models(incoming_issues if current_issues is issue_source else current_issues)
+        self.issues.extend(issues)
+        current_checks = results_dict.get("checks", [])
+        checks = convert_checks_to_models(incoming_checks if current_checks is check_source else current_checks)
+        self.checks.extend(checks)
+        assets = convert_assets_to_models(results_dict.get("assets", []))
+        self.assets.extend(assets)
 
-        # Convert and extend checks
-        new_checks = convert_checks_to_models(results_dict.get("checks", []))
-        self.checks.extend(new_checks)
-
-        # Convert and extend assets
-        new_assets = convert_assets_to_models(results_dict.get("assets", []))
-        self.assets.extend(new_assets)
-
-        # Merge file metadata
         for path, metadata in results_dict.get("file_metadata", {}).items():
-            if isinstance(metadata, dict):
-                # Convert ml_context if present
-                ml_context = metadata.get("ml_context")
-                if ml_context and isinstance(ml_context, dict):
-                    metadata = metadata.copy()
-                    metadata["ml_context"] = MLContextModel(**ml_context)
-                self.file_metadata[path] = FileMetadataModel(**metadata)
-            else:
-                self.file_metadata[path] = metadata
+            self.file_metadata[path] = _file_metadata_from_report(metadata) if isinstance(metadata, dict) else metadata
 
-        # Track scanner names (avoid duplicates)
-        def _normalize_scanner_names(value: Any) -> list[str]:
-            """Coerce scanner metadata into a list of scanner names."""
-            if value is None:
-                return []
-            if isinstance(value, str):
-                return [value]
-            if isinstance(value, list | tuple):
-                return [scanner for scanner in value if isinstance(scanner, str)]
-            if isinstance(value, set):
-                return sorted(scanner for scanner in value if isinstance(scanner, str))
-            return []
-
-        merged_scanners = [
-            *_normalize_scanner_names(results_dict.get("scanners")),
-            *_normalize_scanner_names(results_dict.get("scanner_names")),
-        ]
-        for scanner in merged_scanners:
-            if scanner and scanner not in self.scanner_names and scanner != "unknown":
-                self.scanner_names.append(scanner)
+        # A deferred report can refresh the destination while resolving the second field.
+        merged_names: list[str] = []
+        for key in ("scanners", "scanner_names"):
+            names = results_dict.get(key)
+            if isinstance(names, str):
+                merged_names.append(names)
+            elif isinstance(names, (list, tuple, set)):
+                strings = [name for name in names if isinstance(name, str)]
+                merged_names.extend(sorted(strings) if isinstance(names, set) else strings)
+        for scanner in merged_names:
+            self._add_scanner_name(scanner)
 
         # Merge content_hash if present (for streaming mode)
         if "content_hash" in results_dict and results_dict["content_hash"] is not None:
@@ -723,6 +718,10 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
         """
         if not isinstance(scan_result, ScanResult):
             raise TypeError(f"Expected ScanResult, got {type(scan_result)}")
+        if isinstance(issues := scan_result.issues, Iterator):
+            scan_result.issues = _snapshot_findings(issues)
+        if isinstance(checks := scan_result.checks, Iterator):
+            scan_result.checks = _snapshot_findings(checks)
         normalize_unclassified_scan_failure(scan_result)
 
         # Update scalar fields directly from ScanResult properties
@@ -764,7 +763,8 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
             )
             self.file_metadata[str(metadata_path)] = FileMetadataModel(**metadata_dict)
 
-        # Convert and extend issues directly from ScanResult objects
+        # Plugin iterators can refresh the destination lists. Resolve fields in producer
+        # order so lazy evidence is populated before reading the severity of a check.
         for issue in scan_result.issues:
             self.issues.append(
                 Issue(
@@ -774,13 +774,12 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
                     details=issue.details,
                     timestamp=issue.timestamp,
                     why=issue.why,
-                    type=getattr(issue, "type", None),  # Include type if available
+                    type=getattr(issue, "type", None),
                     rule_code=getattr(issue, "rule_code", None),
                     **({"finding_identity": issue.finding_identity} if hasattr(issue, "finding_identity") else {}),
                 )
             )
 
-        # Convert and extend checks directly from ScanResult objects
         for check in scan_result.checks:
             self.checks.append(
                 Check(
@@ -797,13 +796,7 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
                 )
             )
 
-        # Track scanner names
-        if (
-            scan_result.scanner_name
-            and scan_result.scanner_name not in self.scanner_names
-            and scan_result.scanner_name != "unknown"
-        ):
-            self.scanner_names.append(scan_result.scanner_name)
+        self._add_scanner_name(scan_result.scanner_name)
 
     def finalize_statistics(self) -> None:
         """Calculate final statistics after all scan results are aggregated."""
@@ -826,13 +819,13 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
         self.failed_checks = sum(1 for c in security_checks if c.status == CheckStatus.FAILED)
 
     def deduplicate_issues(self) -> None:
-        """Remove duplicate issues while preserving individually located README findings with adjusted severity."""
+        """Remove duplicate issues while preserving distinct README occurrences and pickle references."""
         seen_issues = set()
         deduplicated_issues = []
         for issue in self.issues:
             identity = finding_identity(issue)
             issue_key = (
-                identity.message,
+                post_budget_global_key(identity.details) or identity.message,
                 identity.severity,
                 identity.location or "",
                 readme_adjusted_occurrence(identity.details),
@@ -841,6 +834,15 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
                 seen_issues.add(issue_key)
                 deduplicated_issues.append(issue)
         self.issues = deduplicated_issues
+
+
+def _file_metadata_from_report(metadata: dict[str, Any]) -> FileMetadataModel:
+    """Resolve lazy context before validating the saved metadata snapshot."""
+    context = metadata.get("ml_context")
+    if context and isinstance(context, dict):
+        metadata = metadata.copy()
+        metadata["ml_context"] = MLContextModel(**context)
+    return FileMetadataModel(**metadata)
 
 
 def create_audit_result_model(aggregated_results: dict[str, Any]) -> ModelAuditResultModel:
@@ -865,22 +867,12 @@ def create_audit_result_model(aggregated_results: dict[str, Any]) -> ModelAuditR
         elif hasattr(check, "to_dict"):
             checks.append(Check(**check.to_dict()))
 
-    # Convert assets to AssetModel instances
-    assets = []
-    for asset in aggregated_results.get("assets", []):
-        if isinstance(asset, dict):
-            assets.append(AssetModel(**asset))
-
-    # Convert file_metadata to FileMetadataModel instances
-    file_metadata = {}
-    for path, metadata in aggregated_results.get("file_metadata", {}).items():
-        if isinstance(metadata, dict):
-            # Convert ml_context if present
-            ml_context = metadata.get("ml_context")
-            if ml_context and isinstance(ml_context, dict):
-                metadata = metadata.copy()
-                metadata["ml_context"] = MLContextModel(**ml_context)
-            file_metadata[path] = FileMetadataModel(**metadata)
+    assets = [AssetModel(**asset) for asset in aggregated_results.get("assets", []) if isinstance(asset, dict)]
+    file_metadata = {
+        path: _file_metadata_from_report(metadata)
+        for path, metadata in aggregated_results.get("file_metadata", {}).items()
+        if isinstance(metadata, dict)
+    }
 
     # Create the result model with all fields from aggregated_results
     return ModelAuditResultModel(
@@ -937,16 +929,11 @@ def convert_checks_to_models(checks: list[Any]) -> list["Check"]:
 
 def convert_assets_to_models(assets: list[Any]) -> list[AssetModel]:
     """Convert list of asset dicts to AssetModel instances."""
-    result = []
-    for asset in assets:
-        if isinstance(asset, dict):
-            result.append(AssetModel(**asset))
-        elif isinstance(asset, AssetModel):
-            result.append(asset)
-        else:
-            # Skip unknown asset types
-            continue
-    return result
+    return [
+        AssetModel(**asset) if isinstance(asset, dict) else asset
+        for asset in assets
+        if isinstance(asset, (dict, AssetModel))
+    ]
 
 
 def create_initial_audit_result() -> ModelAuditResultModel:
@@ -1005,40 +992,6 @@ class ScanConfigModel(BaseModel):
     def from_dict(cls, data: dict[str, Any]) -> "ScanConfigModel":
         """Create from dictionary with validation"""
         return cls(**data)
-
-
-class NetworkPatternModel(BaseModel):
-    """Pydantic model for network communication pattern detection"""
-
-    model_config = ConfigDict(
-        validate_assignment=True,
-        frozen=True,  # Make patterns immutable for performance
-    )
-
-    pattern: str = Field(..., description="The regex pattern or string to match")
-    category: str = Field(..., description="Category of pattern (url, ip, domain, library, function)")
-    severity: str = Field(default="warning", description="Severity level for matches")
-    description: str = Field(..., description="Human-readable description of what this pattern detects")
-
-    # Note: In a real implementation, these would be better as Enums, but keeping as strings for simplicity
-
-
-class ScannerCapabilities(BaseModel):
-    """Model for scanner capability information"""
-
-    model_config = ConfigDict(validate_assignment=True)
-
-    can_stream: bool = Field(default=False, description="Can handle streaming analysis")
-    can_partial_scan: bool = Field(default=False, description="Can perform partial file scans")
-    supports_metadata_only: bool = Field(default=False, description="Can extract just metadata")
-    parallel_safe: bool = Field(default=True, description="Safe to run in parallel")
-    memory_efficient: bool = Field(default=True, description="Uses memory efficiently")
-
-    # Analysis capabilities
-    detects_malicious_code: bool = Field(default=True, description="Detects malicious code patterns")
-    extracts_metadata: bool = Field(default=True, description="Extracts file metadata")
-    validates_format: bool = Field(default=True, description="Validates file format")
-    analyzes_structure: bool = Field(default=False, description="Performs structural analysis")
 
 
 class ScannerPerformanceMetrics(BaseModel):

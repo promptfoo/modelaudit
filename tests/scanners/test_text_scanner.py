@@ -7411,3 +7411,48 @@ def test_passive_references_do_not_displace_outbound_transfer(tmp_path: Path) ->
     assert not result.metadata.get("analysis_incomplete")
     assert any(check.details.get("function") == "requests.post" for check in _failed_network_detection_checks(result))
     assert not any("bit.ly" in check.message for check in _failed_network_detection_checks(result))
+
+
+def test_text_detector_failures_preserve_both_coverage_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "vocab.txt"
+    path.write_text("token\n", encoding="utf-8")
+
+    def fail_detector(*_args: object, **_kwargs: object) -> list[dict[str, object]]:
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(TextScanner, "collect_embedded_secret_findings", fail_detector)
+    monkeypatch.setattr(TextScanner, "collect_network_communication_findings", fail_detector)
+    result = TextScanner().scan(str(path))
+
+    assert not result.success
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    checks = [check for check in result.checks if check.name == "Text Content Security Coverage"]
+    assert [check.details["detector"] for check in checks] == ["secrets", "network_communication"]
+    assert all(check.status == CheckStatus.FAILED and check.details["analysis_incomplete"] for check in checks)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "end", "expected"),
+    [
+        (b"outer://example/?next=https://", b"host", b"https://host"),
+        (b"outer://example/?next=12://", b"host", b"outer://example/?next=12://host"),
+        (b"outer://example/?next=", b"inner://", b"outer://example/?next=inner://"),
+        (b"outer://example/?next=", b"nested://host", b"nested://host"),
+        (
+            b"",
+            b"x://" + b"a" * (MAX_TEXT_FINDING_CONTEXT_BYTES - 4),
+            b"x://" + b"a" * (MAX_TEXT_FINDING_CONTEXT_BYTES - 4),
+        ),
+        (b"", b"x://" + b"a" * (MAX_TEXT_FINDING_CONTEXT_BYTES - 3), None),
+    ],
+)
+def test_documentation_innermost_url_at_finding(prefix: bytes, end: bytes, expected: bytes | None) -> None:
+    payload = prefix + end + b'" next'
+    evidence = TextScanner._documentation_url_evidence_at_position(payload, len(prefix))
+    if expected is None:
+        assert evidence is None
+    else:
+        assert evidence is not None
+        assert evidence["span_start"] == len(prefix + end) - len(expected)
+        assert evidence["span_end"] == len(prefix + end)
+        assert payload[evidence["span_start"] : evidence["span_end"]] == expected

@@ -1372,6 +1372,21 @@ class TestTarScanner:
         finally:
             os.unlink(extracted_path)
 
+    def test_scan_honors_entry_limit_resolved_with_file_limit(self, tmp_path: Path) -> None:
+        class LazyLimits(dict[str, Any]):
+            def get(self, key: str, default: Any = None) -> Any:
+                if key == "max_file_size":
+                    self["max_entry_size"] = 64
+                return super().get(key, default)
+
+        archive_path = tmp_path / "limits.tar"
+        with tarfile.open(archive_path, "w") as archive:
+            _add_tar_bytes(archive, "payload.txt", b"B" * 128)
+
+        result = TarScanner(config=LazyLimits(max_file_size=32768)).scan(str(archive_path))
+        assert not result.success
+        assert "tar_entry_extraction_incomplete" in result.metadata["scan_outcome_reasons"]
+
     def test_scan_rejects_oversized_tar_member(self, tmp_path: Path) -> None:
         """Entries exceeding the configured limit should fail the scan before full extraction."""
         scanner = TarScanner(config={"max_entry_size": 64})
@@ -2407,6 +2422,28 @@ class TestTarScanner:
         assert ratio_checks[-1].details["compressed_size"] == len(wrapped)
         assert ratio_checks[-1].details["actual_ratio"] == pytest.approx(physical_ratio)
 
+    @pytest.mark.parametrize("compress", [gzip.compress, lzma.compress], ids=["gzip", "xz"])
+    @pytest.mark.parametrize("extra_byte", [0, 1], ids=["exact-limit", "over-limit"])
+    def test_tar_ratio_uses_only_payload_streams(
+        self, tmp_path: Path, compress: Callable[[bytes], bytes], extra_byte: int
+    ) -> None:
+        raw = io.BytesIO()
+        with tarfile.open(fileobj=raw, mode="w") as archive:
+            _add_tar_bytes(archive, "model.txt", b"safe")
+        payload = compress(raw.getvalue())
+        empty = compress(b"")
+        path = tmp_path / "wrapped.tar"
+        path.write_bytes(empty + bytes(8) + payload + bytes(4) + empty + bytes(12))
+
+        # Counting even one byte of padding or an empty stream would incorrectly pass both limits.
+        ratio = len(raw.getvalue()) / (len(payload) + extra_byte)
+        scanner = TarScanner({"compressed_max_decompression_ratio": ratio})
+        result = scanner.scan(str(path))
+        (check,) = [item for item in result.checks if item.name == "Compressed Wrapper Decompression Limits"]
+        assert check.details["compressed_size"] == len(payload)
+        assert check.status == (CheckStatus.FAILED if extra_byte else CheckStatus.PASSED)
+        assert result.success == (extra_byte == 0)
+
     def test_terminal_empty_gzip_member_is_excluded_once_from_ratio(self, tmp_path: Path) -> None:
         archive_path = tmp_path / "terminal-empty-member.tar.gz"
         raw_tar = io.BytesIO()
@@ -2973,3 +3010,16 @@ def _assert_truncated_nemo_tar_route(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert result.success is False
     assert any(check.name == "CVE-2025-23304: Dangerous Hydra _target_" for check in result.checks)
     assert any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+
+
+def test_renamed_tar_scanner_keeps_format_in_depth_report(tmp_path: Path) -> None:
+    class CustomScanner(TarScanner):
+        name = "custom"
+
+    path = tmp_path / "model.tar"
+    with tarfile.open(path, "w") as archive:
+        _add_tar_bytes(archive, "model.txt", b"hello")
+
+    result = CustomScanner({"max_tar_depth": 0}).scan(str(path))
+    assert "tar_depth_limit" in result.metadata["scan_outcome_reasons"]
+    assert any(check.name == "TAR Depth Bomb Protection" for check in result.checks)

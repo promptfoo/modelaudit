@@ -1,0 +1,1 @@
+Keep serialized PickleScan reports alive while reading metadata supplied by custom Python providers. This preserves incomplete coverage and critical findings when the metadata borrows values from other report fields. The first scan after upgrading ignores older cached results. A reader that reports incomplete coverage while listing imports no longer leaves a clean cache entry.

@@ -107,7 +107,7 @@ def base64_token_segments(token: bytes) -> tuple[tuple[int, int], ...] | None:
 def _matches_tokens(value: bytes, pattern: re.Pattern[bytes], check: Callable[[bytes], bool]) -> bool:
     count = 0
     for match in pattern.finditer(value):
-        token = re.sub(rb"\s+", b"", match.group())
+        token = match.group().translate(None, b" \t\r\n\v\f")
         if len(token) < 8:
             continue
         count += 1

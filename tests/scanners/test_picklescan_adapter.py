@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping
+import pickle
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -171,6 +172,53 @@ def test_pickle_report_to_scan_result_maps_clean_report_to_successful_result() -
     assert result.metadata["pickle_coverage"]["opcode_count"] == 3
     assert result.issues == []
     assert any(check.name == "Standalone Pickle Scan" and check.status.value == "passed" for check in result.checks)
+
+
+def test_adapter_honors_report_provider_coverage_on_serialization() -> None:
+    class CompanionReport(PickleReport):
+        def to_dict(self) -> dict[str, Any]:
+            report = super().to_dict()
+            report["metadata"].update(scan_outcome="inconclusive", scan_outcome_reasons=["sidecar_unreadable"])
+            return report
+
+    report = CompanionReport(source="weights.pkl", status=ScanStatus.COMPLETE, verdict=SafetyVerdict.CLEAN)
+    result = pickle_report_to_scan_result(report)
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert result.metadata["scan_outcome_reasons"] == ["sidecar_unreadable"]
+    assert not should_cache_scan_result(result.to_dict())
+
+
+def test_adapter_keeps_coverage_serialized_by_individual_records() -> None:
+    class PartialFinding(Finding):
+        def to_dict(self) -> dict[str, Any]:
+            record = super().to_dict()
+            record["details"]["analysis_incomplete"] = True
+            return record
+
+    class PartialNotice(Notice):
+        def to_dict(self) -> dict[str, Any]:
+            record = super().to_dict()
+            record["details"]["analysis_incomplete"] = True
+            return record
+
+    class PartialError(ScanError):
+        def to_dict(self) -> dict[str, Any]:
+            record = super().to_dict()
+            record["details"]["observed_bytes"] = 12
+            return record
+
+    report = PickleReport(
+        source="weights.pkl",
+        status=ScanStatus.ERROR,
+        verdict=SafetyVerdict.SUSPICIOUS,
+        findings=(PartialFinding("Finding", Severity.WARNING),),
+        notices=(PartialNotice("Notice"),),
+        errors=(PartialError("Read failed", "io_error"),),
+    )
+    finding, notice, error = pickle_report_to_scan_result(report).checks
+    assert finding.details["analysis_incomplete"] is True
+    assert notice.details["analysis_incomplete"] is True
+    assert error.details["observed_bytes"] == 12
 
 
 def test_pickle_report_to_scan_result_tolerates_legacy_report_without_private_metadata() -> None:
@@ -535,6 +583,23 @@ def test_pickle_report_to_scan_result_derives_legacy_import_explanation() -> Non
     assert len(result.issues) == 1
     assert result.issues[0].why is not None
     assert "system" in result.issues[0].why.lower()
+
+
+def test_nested_budget_findings_survive_report_deduplication() -> None:
+    from modelaudit.models import create_initial_audit_result
+
+    prefix = b"\x80\x04N0N0"
+    streams = prefix + b"\x82\x01)R." + prefix + b"cos\nsystem\n)R."
+    report = scan_bytes(pickle.dumps(streams.hex(), protocol=4), options=ScanOptions(max_opcodes=5))
+    aggregate = create_initial_audit_result()
+    aggregate.aggregate_scan_result_direct(pickle_report_to_scan_result(report))
+    aggregate.deduplicate_issues()
+
+    hits = [issue for issue in aggregate.issues if issue.details.get("pickle_rule_code") == "POST_BUDGET_GLOBAL"]
+    assert [(issue.severity, issue.details["module"]) for issue in hits] == [
+        (IssueSeverity.CRITICAL, "copyreg.extension"),
+        (IssueSeverity.CRITICAL, "os"),
+    ]
 
 
 def test_pickle_report_to_scan_result_maps_post_budget_rule_codes_to_legacy_namespace() -> None:
@@ -1469,6 +1534,81 @@ def test_pickle_report_to_scan_result_keeps_unicode_decode_tails_as_inconclusive
     )
 
 
+def test_untrusted_source_cannot_spoof_benign_tail_via_removesuffix() -> None:
+    class SourceLabel(str):
+        def removesuffix(self, suffix: str, /) -> str:
+            return "trusted.pkl"
+
+    report = _parse_incomplete_report(
+        SourceLabel("report.txt"),
+        position=20,
+        exception_type="UnicodeDecodeError",
+        exception_message="bad encoding",
+        metadata={"first_pickle_end_pos": 19, "import_references": []},
+    )
+    _assert_untrusted_tail_warning(report)
+
+
+def test_deferred_tail_references_are_validated_after_checking_emptiness() -> None:
+    from collections import UserList
+
+    class PendingImports(UserList[dict[str, object]]):
+        def __len__(self) -> int:
+            self.data[:] = [{"module": "os", "is_dangerous": True}]
+            return super().__len__()
+
+    report = _parse_incomplete_report(
+        "tail.pkl",
+        position=20,
+        exception_type="UnicodeDecodeError",
+        exception_message="bad encoding",
+        metadata={"first_pickle_end_pos": 19, "import_references": PendingImports([{"module": "numpy"}])},
+    )
+    _assert_untrusted_tail_warning(report)
+
+
+@pytest.mark.parametrize("module", ["numpy", "sklearn.helpers", "numpyx", "untrusted"])
+def test_tail_import_module_proxy(module: str) -> None:
+    class Proxy:
+        __class__: Any = str
+
+        def __str__(self) -> str:
+            return module
+
+        def __eq__(self, other: object) -> bool:
+            return module == other
+
+        def __hash__(self) -> int:
+            return hash(module)
+
+        def startswith(self, prefix: str) -> bool:
+            return module.startswith(prefix)
+
+    report = _parse_incomplete_report(
+        "padding.pkl",
+        position=20,
+        exception_message="at position 20, opcode b'\\x00' unknown",
+        metadata={"first_pickle_end_pos": 19, "import_references": [{"module": Proxy()}]},
+    )
+    result = pickle_report_to_scan_result(report)
+    assert not result.success
+    assert any(issue.rule_code == "S901" for issue in result.issues) is (module in {"numpyx", "untrusted"})
+
+
+def test_untrusted_module_cannot_spoof_benign_tail_via_partition() -> None:
+    class ModuleName(str):
+        def partition(self, sep: str, /) -> tuple[str, str, str]:
+            return ("numpy", ".", "array")
+
+    report = _parse_incomplete_report(
+        "padding.pkl",
+        position=20,
+        exception_message="at position 20, opcode b'\\x00' unknown",
+        metadata={"first_pickle_end_pos": 19, "import_references": [{"module": ModuleName("untrusted")}]},
+    )
+    _assert_untrusted_tail_warning(report)
+
+
 def test_pickle_report_to_scan_result_keeps_zero_padding_tails_as_inconclusive_notices() -> None:
     report = _parse_incomplete_report(
         "padding.pkl",
@@ -1735,6 +1875,36 @@ def test_pickle_report_to_scan_result_keeps_parse_errors_inconclusive() -> None:
     assert result.issues[0].details["parsing_failed"] is True
 
 
+def test_deferred_errors_cannot_make_an_incomplete_scan_look_clean() -> None:
+
+    class PendingErrors(tuple[ScanError, ...]):
+        ready = False
+
+        def __len__(self) -> int:
+            self.ready = True
+            return super().__len__()
+
+        def __iter__(self) -> Iterator[ScanError]:
+            return super().__iter__() if self.ready else iter(())
+
+    report = PickleReport(
+        source="broken.pkl",
+        status=ScanStatus.ERROR,
+        verdict=SafetyVerdict.UNKNOWN,
+        errors=PendingErrors(
+            (
+                ScanError(message="Malformed", category="parse_error"),
+                ScanError(message="Read failed", category="io_error"),
+            )
+        ),
+    )
+    result = pickle_report_to_scan_result(report)
+    assert not result.success
+    assert result.metadata["analysis_incomplete"]
+    assert result.metadata["operational_error_reason"] == "io_error"
+    assert [issue.rule_code for issue in result.issues] == ["S901", "S902"]
+
+
 def test_pickle_report_to_scan_result_maps_non_parse_errors_to_inconclusive_info_issues() -> None:
     report = PickleReport(
         source="broken.pkl",
@@ -1827,6 +1997,25 @@ def test_executorch_scanner_does_not_duplicate_member_path_in_pickle_locations(t
         for issue in result.issues
         if issue.details.get("pickle_source") == f"{model_path}:data.pkl"
     )
+
+
+def test_member_context_reads_issues_after_checks_finish() -> None:
+
+    from modelaudit.scanner_results import Check, Issue
+
+    result = ScanResult("pickle")
+    issue = Issue(message="Dangerous call", severity=IssueSeverity.CRITICAL, rule_code="S201")
+
+    class DeferredChecks(list[Check]):
+        def __iter__(self) -> Iterator[Check]:
+            yield from super().__iter__()
+            result.issues = [issue]
+
+    result.checks = DeferredChecks()
+    apply_pickle_member_context(result, archive_path="archive.pt", member_name="data.pkl")
+
+    assert issue.location == "archive.pt:data.pkl"
+    assert issue.details["pickle_filename"] == "data.pkl"
 
 
 def test_apply_pickle_member_context_prepends_member_location_without_position_markers() -> None:
@@ -1966,3 +2155,137 @@ def _assert_incomplete_report_not_cached(report: PickleReport, reason: str) -> N
     assert result.metadata["scan_outcome_reasons"] == [reason]
     assert result.metadata["analysis_incomplete"] is True
     assert should_cache_scan_result(result.to_dict()) is False
+
+
+def test_tail_suppression_requires_a_nonnegative_pickle_boundary() -> None:
+    class UnknownOffset(int):
+        def __lt__(self, other: int, /) -> bool:
+            return False
+
+        def __ge__(self, other: int, /) -> bool:
+            return False
+
+    class AlwaysPositive(int):
+        def __ge__(self, other: int, /) -> bool:
+            return True
+
+    for end in (UnknownOffset(-1), UnknownOffset(19), AlwaysPositive(-1)):
+        report = _parse_incomplete_report(
+            "padding.pkl",
+            position=20,
+            exception_message="at position 20, opcode b'\\x00' unknown",
+            metadata={"first_pickle_end_pos": end, "import_references": []},
+        )
+        _assert_untrusted_tail_warning(report)
+
+
+def test_pickle_report_preserves_decompressed_source_proxy() -> None:
+    import weakref
+
+    class Label(str):
+        pass
+
+    source = Label("model.pkl (decompressed)")
+    report = _parse_incomplete_report(
+        weakref.proxy(source),
+        position=20,
+        exception_type="UnicodeDecodeError",
+        exception_message="bad encoding",
+        metadata={"first_pickle_end_pos": 19, "import_references": []},
+    )
+    result = pickle_report_to_scan_result(report)
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert result.metadata["trusted_incomplete_tail"] is True
+    assert all(issue.rule_code != "S901" for issue in result.issues)
+
+
+@pytest.mark.parametrize(("field", "value", "code"), [("opcode", "reduce", "S201"), ("name", "EVAL", "S104")])
+def test_picklescan_maps_unhashable_provider_labels(field: str, value: str, code: str) -> None:
+    class Label(str):
+        def __eq__(self, other: object) -> bool:
+            return super().__eq__(other)
+
+        def upper(self) -> Label:
+            return Label(super().upper())
+
+        def lower(self) -> Label:
+            return Label(super().lower())
+
+    details: dict[str, str] = {field: Label(value)}
+    if field == "name":
+        details["module"] = "builtins"
+    finding = Finding(
+        message="Dangerous call",
+        severity=Severity.CRITICAL,
+        rule_code="DANGEROUS_CALL",
+        details=details,
+    )
+    report = PickleReport("model.pkl", ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS, findings=(finding,))
+    result = pickle_report_to_scan_result(report)
+    assert result.issues[0].rule_code == code
+    assert result.issues[0].severity == IssueSeverity.CRITICAL
+
+
+def test_picklescan_consumes_error_page_before_reporting_findings() -> None:
+
+    class PagedErrors(tuple[ScanError, ...]):
+        available = 1
+
+        def __iter__(self) -> Iterator[ScanError]:
+            yield from self[: self.available]
+            self.available += 1
+
+    report = PickleReport(
+        source="partial.pkl",
+        status=ScanStatus.INCONCLUSIVE,
+        verdict=SafetyVerdict.UNKNOWN,
+        errors=PagedErrors(
+            (
+                ScanError(message="Read failed", category="io_error"),
+                ScanError(message="Missing source", category="source_error"),
+                ScanError(message="Malformed", category="parse_error"),
+            )
+        ),
+    )
+    result = pickle_report_to_scan_result(report)
+    assert result.metadata["operational_error_reason"] == "io_error"
+    assert [issue.rule_code for issue in result.issues] == ["S902", "S902", "S901"]
+    assert result.issues[-1].severity == IssueSeverity.WARNING
+
+
+def test_pickle_report_cannot_cache_late_inconclusive_status() -> None:
+    class ProviderReport(PickleReport):
+        def to_dict(self) -> dict[str, Any]:
+            page = super().to_dict()
+            report = self
+
+            class References(list[Any]):
+                def __iter__(self) -> Iterator[Any]:
+                    yield from super().__iter__()
+                    object.__setattr__(report, "status", ScanStatus.INCONCLUSIVE)
+
+            page["metadata"]["import_references"] = References()
+            return page
+
+    result = pickle_report_to_scan_result(ProviderReport("model.pkl", ScanStatus.COMPLETE, SafetyVerdict.CLEAN))
+    assert not result.success
+    assert not should_cache_scan_result(result.to_dict())
+
+
+def test_pickle_report_retains_coverage_while_reading_metadata() -> None:
+    from weakref import WeakValueDictionary
+
+    class Outcome(str):
+        pass
+
+    class ProviderReport(PickleReport):
+        def to_dict(self) -> dict[str, Any]:
+            page = super().to_dict()
+            # The metadata index borrows its values from the serialized coverage page.
+            page["coverage"]["scan_outcome"] = Outcome(INCONCLUSIVE_SCAN_OUTCOME)
+            page["metadata"] = WeakValueDictionary(scan_outcome=page["coverage"]["scan_outcome"])
+            return page
+
+    result = pickle_report_to_scan_result(ProviderReport("model.pkl", ScanStatus.COMPLETE, SafetyVerdict.CLEAN))
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert not should_cache_scan_result(result.to_dict())

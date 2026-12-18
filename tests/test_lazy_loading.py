@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+from collections.abc import Collection
 from pathlib import Path
 
 import pytest
@@ -16,7 +17,7 @@ from modelaudit.scanners.zip_scanner import ZipScanner
 def test_cold_scanner_discovery_defers_framework_imports() -> None:
     code = """
 import sys
-import modelaudit.telemetry
+import modelaudit
 assert "modelaudit.scanners" not in sys.modules
 
 from modelaudit.scanners import SCANNER_REGISTRY, _registry
@@ -63,6 +64,7 @@ def test_loaded_scanner_remains_available_without_reimport(monkeypatch: pytest.M
 
 
 def test_legacy_registry_sequence_prioritizes_pickle_over_zip() -> None:
+    assert isinstance(SCANNER_REGISTRY, Collection)
     classes = list(SCANNER_REGISTRY)
     assert PickleScanner in SCANNER_REGISTRY
     assert classes.index(PickleScanner) < classes.index(ZipScanner)

@@ -1,0 +1,1 @@
+Preserve critical blacklist alerts in PyTorch ZIP members larger than 10 MiB when a Python caller supplies unhashable string patterns or distinct spellings that compare equal. Cached scans from older policies are ignored.

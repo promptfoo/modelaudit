@@ -15,8 +15,9 @@ import tempfile
 import time
 import zipfile
 from _collections import OrderedDict as _CANONICAL_COLLECTIONS_ORDERED_DICT
-from collections.abc import Mapping
-from contextlib import suppress
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from importlib import import_module
@@ -24,7 +25,7 @@ from importlib import metadata as importlib_metadata
 from pathlib import Path
 from typing import Any, BinaryIO, cast
 
-from ._storage_literals import StorageLiteralMatcher, base64_token_segments
+from ._storage_literals import _STANDARD_BASE64, StorageLiteralMatcher, base64_token_segments
 from .call_graph import (
     _BUILTIN_SINK_NAMES,
     _PYTORCH_FIXED_STORAGE_ITEM_SIZES,
@@ -33,7 +34,6 @@ from .call_graph import (
     UnanalyzedCallGraphReference,
     _begin_shared_source_report,
     _CallGraphAnalysisLimitError,
-    _class_base_targets,
     _ensure_shared_source_snapshot_stable,
     _find_module_spec_without_imports,
     _interpreter_reference_is_trusted,
@@ -72,6 +72,8 @@ _PYTORCH_ZIP_METADATA_BASENAMES = frozenset({"version", "byteorder"})
 _PYTORCH_CHECKPOINT_SUFFIXES = frozenset({".pt", ".pth", ".ckpt"})
 _PICKLE_MEMBER_SUFFIXES = (".pkl", ".pickle")
 _PICKLE_BINARY_PROTOCOL_PREFIXES = (b"\x80\x01", b"\x80\x02", b"\x80\x03", b"\x80\x04", b"\x80\x05")
+# Complete two-byte prefixes cannot overlap. Stop before a partial prefix at the probe boundary.
+_PICKLE_PROTOCOL_RE = re.compile(b"|".join(map(re.escape, _PICKLE_BINARY_PROTOCOL_PREFIXES)))
 _PICKLE_OPCODE_BYTES = frozenset(ord(opcode.code) for opcode in pickletools.opcodes)
 _PICKLE_SECURITY_RELEVANT_OPCODES = frozenset(
     {
@@ -115,6 +117,9 @@ _PROTO0_1_PREFIX_TRUNCATION_ERROR_PREFIXES = (
 )
 _PICKLE_FRAME_OPCODE_BYTES = 9
 _PICKLE_INCOMPLETE_FRAME_MIN_PAYLOAD_OPCODES = 4
+_PICKLE_NUMBER_OPCODES = frozenset(
+    {"BININT", "BININT1", "BININT2", "INT", "LONG", "LONG1", "LONG4", "FLOAT", "BINFLOAT"}
+)
 _PROTO0_1_TRIVIAL_LEADING_OPCODES = frozenset(
     {
         "MARK",
@@ -124,15 +129,7 @@ _PROTO0_1_TRIVIAL_LEADING_OPCODES = frozenset(
         "EMPTY_LIST",
         "EMPTY_DICT",
         "LIST",
-        "INT",
-        "BININT",
-        "BININT1",
-        "BININT2",
-        "LONG",
-        "LONG1",
-        "LONG4",
-        "FLOAT",
-        "BINFLOAT",
+        *_PICKLE_NUMBER_OPCODES,
         "NONE",
         "NEWTRUE",
         "NEWFALSE",
@@ -161,7 +158,8 @@ _PICKLE_LITERAL_OPCODES = _PROTO0_1_LITERAL_OPCODES | _PICKLE_BINARY_BYTE_LITERA
 _BASE64_NESTED_LITERAL_TOKEN_RE = re.compile(
     rb"[A-Za-z0-9+/_-][A-Za-z0-9+/_=\-\s\r\n\t!\"#$%&'()*.,:;<>?@\[\]\\^`{|}~]{7,}"
 )
-_BASE64_NESTED_LITERAL_SEPARATOR_RE = re.compile(rb"[^A-Za-z0-9+/_=-]+")
+# Drop separators and normalize URL-safe tokens without allocating a fragment per match.
+_BASE64_SEPARATORS = re.sub(rb"[A-Za-z0-9+/_=-]", b"", bytes(range(256)))
 _HEX_NESTED_LITERAL_TOKEN_RE = re.compile(rb"[0-9A-Fa-f][0-9A-Fa-f\s\r\n\t]{15,}")
 _RAW_NESTED_TEXT_SECURITY_PICKLE_START_BYTES = b"\x80(cioRbP\x82\x83\x84"
 _RAW_NESTED_BINARY_SECURITY_PICKLE_START_BYTES = b"\x8c\x8d\x95"
@@ -173,6 +171,19 @@ _RAW_NESTED_SECURITY_PICKLE_START_BYTES = (
 )
 _BINARY_EXTENSION_SECURITY_OPCODE_BYTES = b"\x82\x83\x84"
 _BINARY_EXTENSION_OPCODE_OPERAND_LENGTHS = {0x82: 1, 0x83: 2, 0x84: 4}
+# Byte widths after the opcode: a payload length field or a fixed operand.
+_BINARY_LENGTH_WIDTHS = {
+    **dict.fromkeys(b"CU\x8a\x8c", 1),
+    **dict.fromkeys(b"BTX\x8b", 4),
+    **dict.fromkeys(b"\x8d\x8e\x96", 8),
+}
+_FIXED_OPERAND_WIDTHS = {
+    **_BINARY_EXTENSION_OPCODE_OPERAND_LENGTHS,
+    **dict.fromkeys(b"Khq", 1),
+    ord("M"): 2,
+    **dict.fromkeys(b"Jjr", 4),
+    ord("G"): 8,
+}
 _BINARY_SECURITY_OPCODE_REQUIRING_EXISTING_STACK_BYTES = b"\x81\x92\x93"
 _MAX_RAW_NESTED_PICKLE_CANDIDATES = 64
 _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES = 8 * 1024
@@ -276,11 +287,8 @@ def _source_backed_import_requires_initialization_proof(
 
 
 class _StreamShortReadError(ValueError):
-    def __init__(self, *, expected_size: int, bytes_read: int, partial_payload: bytes) -> None:
+    def __init__(self) -> None:
         super().__init__("Stream ended before the declared size was read")
-        self.expected_size = expected_size
-        self.bytes_read = bytes_read
-        self.partial_payload = partial_payload
 
 
 class _PickleDiscoveryProbeBudgetExceeded(ValueError):
@@ -349,12 +357,14 @@ class _AbstractCallResult:
 
 @dataclass(frozen=True)
 class _PytorchStorageReferenceParse:
-    referenced_keys: set[str]
-    storage_refs_by_key: dict[str, _PytorchStorageRef]
-    storage_global_positions: set[int]
-    canonical_tensor_rebuild_invocations: set[tuple[int, int]]
-    parse_complete: bool
-    all_persistent_ids_are_pytorch_storage: bool
+    """An incomplete parse supplies no trust evidence. Keep each result's collections independent."""
+
+    referenced_keys: set[str] = field(default_factory=set)
+    storage_refs_by_key: dict[str, _PytorchStorageRef] = field(default_factory=dict)
+    storage_global_positions: set[int] = field(default_factory=set)
+    canonical_tensor_rebuild_invocations: set[tuple[int, int]] = field(default_factory=set)
+    parse_complete: bool = False
+    all_persistent_ids_are_pytorch_storage: bool = False
     discarded_tracked_storage_references: bool = False
     used_streaming_batch_compaction: bool = False
     accepted_oversized_state_batch: bool = False
@@ -370,10 +380,9 @@ class _PytorchZipDataPickleTrust:
 
 @dataclass(frozen=True)
 class _PytorchZipStorageEntries:
-    trusted_entry_ids: set[int]
-    expanded_trust_entry_ids: set[int]
-    storage_probe_entry_ids: set[int]
-    trusted_data_pkl_by_name: dict[str, _PytorchZipDataPickleTrust]
+    initial_probe_bytes: dict[int, int] = field(default_factory=dict)
+    expanded_trust_entry_ids: set[int] = field(default_factory=set)
+    trusted_data_pkl_by_name: dict[str, _PytorchZipDataPickleTrust] = field(default_factory=dict)
 
 
 _ABSTRACT_MARK = object()
@@ -417,83 +426,55 @@ class PickleScanner:
         _pytorch_zip_storage_member_sizes: Mapping[str, int] | None = None,
     ) -> PickleReport:
         """Scan pickle bytes from the current position of a binary stream."""
-        normalized_size = _normalize_stream_size(size)
+        size = _normalize_stream_size(size)
         try:
             position_offset = stream.tell()
         except (AttributeError, OSError, ValueError):
             position_offset = 0
 
         try:
-            payload, stream_truncated = _read_stream_payload(
-                stream,
-                normalized_size,
-                max_known_read_bytes=self.options.max_known_stream_read_bytes,
-                max_unbounded_read_bytes=self.options.max_unbounded_stream_read_bytes,
-            )
-        except _StreamShortReadError as error:
-            if error.partial_payload:
-                partial_report = _scan_pickle_payload_native(
-                    error.partial_payload,
-                    source=source,
-                    options=self.options,
-                    bytes_total=error.bytes_read,
-                    position_offset=position_offset,
-                    enrich_call_graph=enrich_call_graph,
-                )
-                return _with_short_read_error(
-                    partial_report,
-                    source=source,
-                    error=error,
-                    stream_start_offset=position_offset,
-                )
-            return _scan_error_report(
-                source=source,
-                message=f"Could not read pickle stream: {error!s}",
-                category="short_read",
-                exception=error,
-                bytes_total=error.expected_size,
-            )
+            # Resolve a provider's policy in order, once, before consuming the stream.
+            known_limit = self.options.max_known_stream_read_bytes
+            spool_limit = self.options.max_unbounded_stream_read_bytes
+            limit = spool_limit if size is None else known_limit
+            payload, read_status = _read_stream_payload(stream, size, limit=limit, spool_limit=spool_limit)
+            if read_status == ScanStatus.ERROR and not payload:
+                raise _StreamShortReadError()
         except Exception as error:
             return _scan_error_report(
                 source=source,
                 message=f"Could not read pickle stream: {error!s}",
-                category="io_error",
+                category="short_read" if isinstance(error, _StreamShortReadError) else "io_error",
                 exception=error,
-                bytes_total=normalized_size,
+                bytes_total=size,
             )
-        native_bytes_total = len(payload) if stream_truncated and normalized_size is not None else normalized_size
+
+        # Scan even a partial payload. Only Python knows whether coverage stopped at
+        # a configured limit, a premature EOF or an unverified stream boundary.
         report = _scan_pickle_payload_native(
             payload,
             source=source,
             options=self.options,
-            bytes_total=native_bytes_total,
+            bytes_total=len(payload) if read_status != ScanStatus.COMPLETE and size is not None else size,
             position_offset=position_offset,
             enrich_call_graph=enrich_call_graph,
         )
-        if not stream_truncated and _pytorch_zip_storage_member_sizes is not None:
-            trusted_data_pkl = _trusted_pytorch_data_pkl_from_storage_member_sizes(
-                payload,
-                _pytorch_zip_storage_member_sizes,
-            )
-            if trusted_data_pkl is not None:
-                report = _without_trusted_pytorch_data_pkl_findings(
-                    report,
-                    trusted_data_pkl,
-                    remove_persistent_ids=False,
-                )
-        if stream_truncated:
-            return _with_truncated_stream_notice(
+        if read_status != ScanStatus.COMPLETE:
+            return _with_incomplete_stream(
                 report,
                 source=source,
-                bytes_scanned=len(payload),
-                bytes_total=normalized_size,
-                max_read_bytes=(
-                    self.options.max_unbounded_stream_read_bytes
-                    if normalized_size is None
-                    else self.options.max_known_stream_read_bytes
-                ),
-                stream_start_offset=0 if normalized_size is None else position_offset,
+                bytes_read=len(payload),
+                bytes_total=size,
+                limit=limit,
+                stream_start_offset=0 if size is None else position_offset,
+                status=read_status,
             )
+        if _pytorch_zip_storage_member_sizes is not None:
+            trusted_data_pkl = _trusted_pytorch_data_pkl_from_storage_member_sizes(
+                payload, _pytorch_zip_storage_member_sizes
+            )
+            if trusted_data_pkl is not None:
+                return _without_trusted_pytorch_data_pkl_findings(report, trusted_data_pkl, remove_persistent_ids=False)
         return report
 
     def scan_file(self, path: str | Path, *, enrich_call_graph: bool = True) -> PickleReport:
@@ -515,32 +496,15 @@ class PickleScanner:
                     if container_report is not None:
                         return container_report
                     if _has_pytorch_checkpoint_suffix(path_obj):
-                        return PickleReport(
+                        return _scan_error_report(
                             source=source,
-                            status=ScanStatus.ERROR,
-                            verdict=SafetyVerdict.UNKNOWN,
-                            errors=(
-                                ScanError(
-                                    message=(
-                                        "ZIP archive is not a PyTorch checkpoint and cannot be scanned "
-                                        "as a pickle stream"
-                                    ),
-                                    category="unsupported_zip_container",
-                                    location=source,
-                                    exception_type="ValueError",
-                                    details={"analysis_incomplete": True},
-                                ),
+                            category="unsupported_zip_container",
+                            exception=ValueError(
+                                "ZIP archive is not a PyTorch checkpoint and cannot be scanned as a pickle stream"
                             ),
-                            coverage=CoverageSummary(
-                                bytes_scanned=0,
-                                bytes_total=size,
-                                raw_scan_complete=False,
-                                opcode_scan_complete=False,
-                            ),
-                            metadata={
-                                "container_type": "zip",
-                                "analysis_incomplete": True,
-                            },
+                            bytes_total=size,
+                            details={"analysis_incomplete": True},
+                            metadata={"container_type": "zip", "analysis_incomplete": True},
                         )
                 handle.seek(0)
                 return self.scan_stream(
@@ -616,20 +580,13 @@ class PickleScanner:
                     member_source = f"{source}:{member_name}"
                     if entry.file_size > _MAX_PYTORCH_ZIP_PICKLE_MEMBER_BYTES:
                         skipped_notices.append(
-                            Notice(
-                                message=(
-                                    "PyTorch ZIP pickle member skipped because it exceeds the standalone member "
-                                    "scan limit"
-                                ),
-                                severity=Severity.INFO,
-                                location=member_source,
-                                code="pytorch_zip_member_size_limit",
-                                details={
-                                    "member_name": member_name,
-                                    "member_size": entry.file_size,
-                                    "max_member_size": _MAX_PYTORCH_ZIP_PICKLE_MEMBER_BYTES,
-                                    "analysis_incomplete": True,
-                                },
+                            _zip_coverage_notice(
+                                member_source,
+                                "pytorch_zip_member_size_limit",
+                                "PyTorch ZIP pickle member skipped because it exceeds the standalone member scan limit",
+                                member_name=member_name,
+                                member_size=entry.file_size,
+                                max_member_size=_MAX_PYTORCH_ZIP_PICKLE_MEMBER_BYTES,
                             )
                         )
                         continue
@@ -670,25 +627,19 @@ class PickleScanner:
                     pickle_member_count = len(pickle_entries)
                     total_pickle_member_bytes = sum(entry.file_size for entry in pickle_entries)
                     skipped_notices.append(
-                        Notice(
-                            message=(
-                                "PyTorch ZIP analysis stopped scanning pickle members because the archive "
-                                "exceeds the standalone aggregate pickle-member budget"
-                            ),
-                            severity=Severity.INFO,
-                            location=source,
-                            code="pytorch_zip_pickle_member_budget",
-                            details={
-                                "pickle_member_count": pickle_member_count,
-                                "scanned_pickle_member_count": len(reports),
-                                "skipped_pickle_member_count": len(budget_skipped_entries),
-                                "max_pickle_members": _MAX_PYTORCH_ZIP_PICKLE_MEMBERS,
-                                "total_pickle_member_bytes": total_pickle_member_bytes,
-                                "scanned_pickle_member_bytes": scanned_pickle_member_bytes,
-                                "max_total_pickle_member_bytes": _MAX_PYTORCH_ZIP_PICKLE_TOTAL_MEMBER_BYTES,
-                                "skipped_pickle_members": [entry.filename for entry in budget_skipped_entries[:10]],
-                                "analysis_incomplete": True,
-                            },
+                        _zip_coverage_notice(
+                            source,
+                            "pytorch_zip_pickle_member_budget",
+                            "PyTorch ZIP analysis stopped scanning pickle members because the archive "
+                            "exceeds the standalone aggregate pickle-member budget",
+                            pickle_member_count=pickle_member_count,
+                            scanned_pickle_member_count=len(reports),
+                            skipped_pickle_member_count=len(budget_skipped_entries),
+                            max_pickle_members=_MAX_PYTORCH_ZIP_PICKLE_MEMBERS,
+                            total_pickle_member_bytes=total_pickle_member_bytes,
+                            scanned_pickle_member_bytes=scanned_pickle_member_bytes,
+                            max_total_pickle_member_bytes=_MAX_PYTORCH_ZIP_PICKLE_TOTAL_MEMBER_BYTES,
+                            skipped_pickle_members=[entry.filename for entry in budget_skipped_entries[:10]],
                         )
                     )
 
@@ -706,7 +657,7 @@ class PickleScanner:
                 size=size,
                 message="PyTorch ZIP analysis stopped at the configured timeout",
                 code="pytorch_zip_scan_timeout",
-                details={"timeout_s": self.options.timeout_s, "analysis_incomplete": True},
+                details={"timeout_s": self.options.timeout_s},
             )
 
 
@@ -837,6 +788,11 @@ def _check_pytorch_zip_deadline(deadline: float) -> None:
         raise _PytorchZipDeadlineExceeded
 
 
+class _ProbeRetry(Enum):
+    EXPAND = auto()
+    VERIFY_PADDING = auto()
+
+
 def _discover_pytorch_zip_pickle_entries(
     archive: zipfile.ZipFile,
     entries: list[zipfile.ZipInfo],
@@ -848,14 +804,14 @@ def _discover_pytorch_zip_pickle_entries(
     def remaining_probe_entries(*entry_groups: list[zipfile.ZipInfo]) -> list[zipfile.ZipInfo]:
         return list({id(entry): entry for group in entry_groups for entry in group}.values())
 
-    explicit_pickle_entries: dict[int, zipfile.ZipInfo] = {}
-    for entry in entries:
-        if entry.is_dir():
-            continue
-        lowered = entry.filename.lower()
-        if _is_data_pickle_member(lowered) or lowered.endswith(_PICKLE_MEMBER_SUFFIXES):
-            explicit_pickle_entries[id(entry)] = entry
+    def is_explicit(name: str) -> bool:
+        # Some ZIP providers implement single suffix checks only. Preserve the
+        # separate data.pkl test before applying the general suffix policy.
+        lowered = name.lower()
+        normalized = lowered.replace("\\", "/").lstrip("/").lower()
+        return normalized == "data.pkl" or normalized.endswith("/data.pkl") or lowered.endswith(_PICKLE_MEMBER_SUFFIXES)
 
+    explicit = [entry for entry in entries if not entry.is_dir() and is_explicit(entry.filename)]
     storage_entries, storage_notices = _validated_pytorch_storage_entry_ids(
         archive,
         entries,
@@ -864,7 +820,10 @@ def _discover_pytorch_zip_pickle_entries(
         deadline=deadline,
     )
     notices = list(storage_notices)
-    candidates = [entry for entry in entries if not entry.is_dir() and id(entry) not in explicit_pickle_entries]
+    # Deduplicate only aliases of the same explicit record. Recheck directory
+    # status after storage validation, when custom providers may have resolved it.
+    explicit_by_id = {id(entry): entry for entry in explicit}
+    candidates = [entry for entry in entries if not entry.is_dir() and id(entry) not in explicit_by_id]
     discovered_entry_ids: set[int] = set()
 
     probe_bytes_remaining = [_MAX_PYTORCH_ZIP_PICKLE_DISCOVERY_PROBE_BYTES]
@@ -883,36 +842,29 @@ def _discover_pytorch_zip_pickle_entries(
             _check_pytorch_zip_deadline(deadline)
             try:
                 entry_id = id(entry)
-                needs_deferred_expanded_probe = [False]
-                needs_deferred_padding_probe = [False]
-                storage_probe_bytes = None
-                if phase > 0 or entry_id in storage_entries.storage_probe_entry_ids:
-                    storage_probe_bytes = _PICKLE_DISCOVERY_LONG_PROBE_BYTES
-                if phase == 0 and entry_id in storage_entries.trusted_entry_ids:
-                    # Preserve the legacy trusted probe for every member before spending the shared
-                    # discovery budget on expanded coverage.
-                    storage_probe_bytes = _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
-                if storage_probe_bytes is None:
-                    looks_like_pickle = _zip_entry_looks_like_pickle(archive, entry, probe_bytes_remaining, deadline)
-                else:
-                    looks_like_pickle = _trusted_storage_zip_entry_looks_like_pickle(
-                        archive,
-                        entry,
-                        probe_bytes_remaining,
-                        deadline,
-                        nul_padding_verify_bytes_remaining=nul_padding_verify_bytes_remaining,
-                        max_probe_bytes=storage_probe_bytes,
-                        can_expand_all=can_expand_all,
-                        defer_expanded_probe=needs_deferred_expanded_probe if phase == 0 else None,
-                        defer_padding_probe=needs_deferred_padding_probe if phase < 2 else None,
-                    )
-                if looks_like_pickle:
+                # Complete each member's initial probe before charging expansion to the shared budget.
+                probe_size = (
+                    storage_entries.initial_probe_bytes.get(entry_id)
+                    if phase == 0
+                    else _PICKLE_DISCOVERY_LONG_PROBE_BYTES
+                )
+                decision = _probe_zip_entry(
+                    archive,
+                    entry,
+                    probe_bytes_remaining,
+                    deadline,
+                    nul_padding_verify_bytes_remaining=nul_padding_verify_bytes_remaining,
+                    max_probe_bytes=probe_size,
+                    can_expand_all=can_expand_all,
+                    allow_retry=phase < 2,
+                )
+                if decision is True:
                     discovered_entry_ids.add(entry_id)
                 elif phase == 0 and (
-                    entry_id in storage_entries.expanded_trust_entry_ids or needs_deferred_expanded_probe[0]
+                    entry_id in storage_entries.expanded_trust_entry_ids or decision is _ProbeRetry.EXPAND
                 ):
                     deferred_expanded_probe_entries.append(entry)
-                elif phase < 2 and needs_deferred_padding_probe[0]:
+                elif decision is _ProbeRetry.VERIFY_PADDING:
                     deferred_padding_probe_entries.append(entry)
                 if phase == 0:
                     probed_member_count += 1
@@ -939,7 +891,7 @@ def _discover_pytorch_zip_pickle_entries(
             break
 
     pickle_entries = [
-        *explicit_pickle_entries.values(),
+        *explicit_by_id.values(),
         *(entry for entry in candidates if id(entry) in discovered_entry_ids),
     ]
     return pickle_entries, tuple(notices), storage_entries.trusted_data_pkl_by_name
@@ -958,191 +910,135 @@ def _validated_pytorch_storage_entry_ids(
         if not entry.is_dir() and _is_canonical_pytorch_zip_member_name(entry.filename):
             entries_by_name.setdefault(entry.filename, []).append(entry)
 
-    trusted_entry_ids: set[int] = set()
-    expanded_trust_entry_ids: set[int] = set()
-    storage_probe_entry_ids: set[int] = set()
-    trusted_data_pkl_by_name: dict[str, _PytorchZipDataPickleTrust] = {}
-    notices: list[Notice] = []
-    storage_reference_bytes_read = 0
-    storage_reference_opcodes_remaining = [min(_PYTORCH_STORAGE_TRUST_MAX_OPCODES, options.max_opcodes)]
-    pid_validator = _PytorchZipStoragePidValidator(options.max_opcodes)
-    for data_pkl_name, data_pkl_entries in entries_by_name.items():
+    # Preserve every indexed checkpoint in order. Distinct provider keys
+    # can name the same exact path, so share only their storage listing.
+    checkpoints: list[tuple[str, list[str]]] = []
+    storage_by_checkpoint: dict[str, list[str]] = {}
+    for name, members in entries_by_name.items():
+        if len(members) == 1 and name.rsplit("/", 1)[-1] == "data.pkl":
+            path = name if type(name) is str else f"{name[: -len('data.pkl')]}data.pkl"
+            checkpoints.append((name, storage_by_checkpoint.setdefault(path, [])))
+    for name, members in entries_by_name.items():
         _check_pytorch_zip_deadline(deadline)
-        if data_pkl_name.rsplit("/", 1)[-1] != "data.pkl":
-            continue
-        prefix = data_pkl_name[: -len("data.pkl")]
-        if f"{prefix}version" not in entries_by_name or len(data_pkl_entries) != 1:
-            continue
+        prefix, separator, key = name.rpartition("data/")
+        if len(members) == 1 and separator and _is_ascii_decimal_digits(key):
+            group = storage_by_checkpoint.get(f"{prefix}data.pkl")
+            if group is not None:
+                group.append(name)
 
-        storage_entries_by_key: dict[str, zipfile.ZipInfo] = {}
-        data_prefix = f"{prefix}data/"
-        for candidate_name, candidate_entries in entries_by_name.items():
-            if not candidate_name.startswith(data_prefix) or len(candidate_entries) != 1:
-                continue
-            storage_key = candidate_name[len(data_prefix) :]
-            if _is_ascii_decimal_digits(storage_key):
-                storage_entries_by_key[storage_key] = candidate_entries[0]
-        if not storage_entries_by_key:
-            continue
+    result = _PytorchZipStorageEntries()
+    notices: list[Notice] = []
 
-        data_pkl_entry = data_pkl_entries[0]
-        if data_pkl_entry.file_size > _MAX_PYTORCH_ZIP_STORAGE_REFERENCE_DATA_PICKLE_BYTES:
-            notices.append(
-                _pytorch_zip_storage_reference_validation_notice(
-                    source=source,
-                    data_pkl_member=data_pkl_name,
-                    message=(
-                        f"PyTorch ZIP storage reference validation skipped oversized data.pkl member {data_pkl_name}"
-                    ),
-                    code="pytorch_zip_storage_reference_validation_size_limit",
-                    details={
-                        "member_size": data_pkl_entry.file_size,
-                        "max_member_size": _MAX_PYTORCH_ZIP_STORAGE_REFERENCE_DATA_PICKLE_BYTES,
-                    },
-                )
+    def warn(
+        member: str, message: str, *, code: str = "pytorch_zip_storage_reference_validation_failed", **details: Any
+    ) -> None:
+        notices.append(_zip_coverage_notice(f"{source}:{member}", code, message, data_pkl_member=member, **details))
+
+    bytes_read = 0
+    max_member_bytes = _MAX_PYTORCH_ZIP_STORAGE_REFERENCE_DATA_PICKLE_BYTES
+    max_total_bytes = _MAX_PYTORCH_ZIP_STORAGE_REFERENCE_TOTAL_DATA_PICKLE_BYTES
+    opcodes_remaining = [min(_PYTORCH_STORAGE_TRUST_MAX_OPCODES, options.max_opcodes)]
+    pid_validator = _PytorchZipStoragePidValidator(options.max_opcodes)
+    for name, storage_entries in checkpoints:
+        _check_pytorch_zip_deadline(deadline)
+        prefix = name[: -len("data.pkl")]
+        if not storage_entries or f"{prefix}version" not in entries_by_name:
+            continue
+        storage = {item.rsplit("/", 1)[-1]: entries_by_name[item][0] for item in storage_entries}
+        entry = entries_by_name[name][0]
+        if entry.file_size > max_member_bytes:
+            warn(
+                name,
+                f"PyTorch ZIP storage reference validation skipped oversized data.pkl member {name}",
+                code="pytorch_zip_storage_reference_validation_size_limit",
+                member_size=entry.file_size,
+                max_member_size=max_member_bytes,
             )
             continue
-
+        if bytes_read + entry.file_size > max_total_bytes:
+            warn(
+                name,
+                f"PyTorch ZIP storage reference validation skipped data.pkl members after {max_total_bytes} bytes",
+                member_size=entry.file_size,
+                bytes_read=bytes_read,
+                max_total_bytes=max_total_bytes,
+            )
+            continue
         try:
-            if (
-                storage_reference_bytes_read + data_pkl_entry.file_size
-                > _MAX_PYTORCH_ZIP_STORAGE_REFERENCE_TOTAL_DATA_PICKLE_BYTES
-            ):
-                notices.append(
-                    _pytorch_zip_storage_reference_validation_notice(
-                        source=source,
-                        data_pkl_member=data_pkl_name,
-                        message=(
-                            "PyTorch ZIP storage reference validation skipped data.pkl members after "
-                            f"{_MAX_PYTORCH_ZIP_STORAGE_REFERENCE_TOTAL_DATA_PICKLE_BYTES} bytes"
-                        ),
-                        code="pytorch_zip_storage_reference_validation_failed",
-                        details={
-                            "member_size": data_pkl_entry.file_size,
-                            "bytes_read": storage_reference_bytes_read,
-                            "max_total_bytes": _MAX_PYTORCH_ZIP_STORAGE_REFERENCE_TOTAL_DATA_PICKLE_BYTES,
-                        },
-                    )
-                )
-                continue
-            with archive.open(data_pkl_entry, "r") as member:
-                pickle_data = member.read(_MAX_PYTORCH_ZIP_STORAGE_REFERENCE_DATA_PICKLE_BYTES)
-            storage_reference_bytes_read += len(pickle_data)
+            with archive.open(entry, "r") as member:
+                pickle_data = member.read(max_member_bytes)
+            bytes_read += len(pickle_data)
         except Exception as error:
-            notices.append(
-                _pytorch_zip_storage_reference_validation_notice(
-                    source=source,
-                    data_pkl_member=data_pkl_name,
-                    message=f"Could not inspect PyTorch ZIP data.pkl storage references: {error!s}",
-                    code="pytorch_zip_storage_reference_validation_failed",
-                    details={"exception_type": type(error).__name__},
-                )
+            warn(
+                name,
+                f"Could not inspect PyTorch ZIP data.pkl storage references: {error!s}",
+                exception_type=type(error).__name__,
             )
             continue
 
-        reference_parse = _pytorch_storage_keys_from_pickle_bytes(
-            pickle_data,
-            opcode_budget_remaining=storage_reference_opcodes_remaining,
-            deadline=deadline,
+        parsed = _pytorch_storage_keys_from_pickle_bytes(
+            pickle_data, opcode_budget_remaining=opcodes_remaining, deadline=deadline
         )
         pid_trust = pid_validator.validate(
             pickle_data,
             archive,
             entries_by_name,
             prefix,
-            storage_entries_by_key,
-            discovery_complete=reference_parse.parse_complete,
+            storage,
+            discovery_complete=parsed.parse_complete,
             deadline=deadline,
         )
         if pid_trust is not None:
             # Only the PID finding receives this proof. Preserve storage probing and its coverage diagnostics.
-            trusted_data_pkl_by_name[data_pkl_name] = pid_trust
-        if not reference_parse.parse_complete:
-            notices.append(
-                _pytorch_zip_storage_reference_validation_notice(
-                    source=source,
-                    data_pkl_member=data_pkl_name,
-                    message=f"Could not parse PyTorch ZIP data.pkl storage references in {data_pkl_name}",
-                    code="pytorch_zip_storage_reference_validation_failed",
-                    details={},
-                )
-            )
+            result.trusted_data_pkl_by_name[name] = pid_trust
+        if not parsed.parse_complete:
+            warn(name, f"Could not parse PyTorch ZIP data.pkl storage references in {name}")
             continue
 
-        referenced_storage_keys = reference_parse.referenced_keys
-        existing_storage_keys = set(storage_entries_by_key)
-        missing_storage_keys = referenced_storage_keys - existing_storage_keys
-        storage_size_mismatch_keys = {
+        present = parsed.referenced_keys & storage.keys()
+        missing = parsed.referenced_keys - present
+        mismatches = {
             key
-            for key in referenced_storage_keys & existing_storage_keys
-            if _pytorch_storage_size_mismatches(
-                storage_entries_by_key[key].file_size,
-                reference_parse.storage_refs_by_key.get(key),
-            )
+            for key in present
+            if _pytorch_storage_size_mismatches(storage[key].file_size, parsed.storage_refs_by_key.get(key))
         }
-        if missing_storage_keys:
-            notices.append(
-                _pytorch_zip_storage_reference_validation_notice(
-                    source=source,
-                    data_pkl_member=data_pkl_name,
-                    message=f"PyTorch ZIP data.pkl references missing tensor storage members in {data_pkl_name}",
-                    code="pytorch_zip_storage_reference_missing_members",
-                    details={
-                        "missing_storage_keys": sorted(missing_storage_keys)[:10],
-                        "missing_storage_key_count": len(missing_storage_keys),
-                    },
-                )
+        if missing:
+            warn(
+                name,
+                f"PyTorch ZIP data.pkl references missing tensor storage members in {name}",
+                code="pytorch_zip_storage_reference_missing_members",
+                missing_storage_keys=sorted(missing)[:10],
+                missing_storage_key_count=len(missing),
+            )
+        if mismatches and parsed.canonical_tensor_rebuild_invocations:
+            warn(
+                name,
+                f"PyTorch ZIP data.pkl references tensor storage members with unexpected sizes in {name}",
+                code="pytorch_zip_storage_reference_size_mismatch",
+                storage_size_mismatch_keys=sorted(mismatches)[:10],
+                storage_size_mismatch_key_count=len(mismatches),
             )
 
-        trusted_storage_keys = referenced_storage_keys & existing_storage_keys
-        if storage_size_mismatch_keys and reference_parse.canonical_tensor_rebuild_invocations:
-            notices.append(
-                _pytorch_zip_storage_reference_validation_notice(
-                    source=source,
-                    data_pkl_member=data_pkl_name,
-                    message=(
-                        "PyTorch ZIP data.pkl references tensor storage members with unexpected sizes "
-                        f"in {data_pkl_name}"
-                    ),
-                    code="pytorch_zip_storage_reference_size_mismatch",
-                    details={
-                        "storage_size_mismatch_keys": sorted(storage_size_mismatch_keys)[:10],
-                        "storage_size_mismatch_key_count": len(storage_size_mismatch_keys),
-                    },
-                )
-            )
-        validated_storage_keys = trusted_storage_keys - storage_size_mismatch_keys
-        exact_trusted_storage_keys = (
-            validated_storage_keys
-            if reference_parse.all_persistent_ids_are_pytorch_storage
-            and not reference_parse.discarded_tracked_storage_references
-            else set()
-        )
-        storage_probe_keys = trusted_storage_keys - exact_trusted_storage_keys
-        if exact_trusted_storage_keys and not missing_storage_keys:
-            trusted_data_pkl_by_name[data_pkl_name] = _PytorchZipDataPickleTrust(
-                storage_keys=exact_trusted_storage_keys,
-                canonical_tensor_rebuild_invocations=frozenset(
-                    reference_parse.canonical_tensor_rebuild_invocations if not storage_size_mismatch_keys else set()
+        trusted = set[str]()
+        if parsed.all_persistent_ids_are_pytorch_storage and not parsed.discarded_tracked_storage_references:
+            trusted = present - mismatches
+        if trusted and not missing:
+            result.trusted_data_pkl_by_name[name] = _PytorchZipDataPickleTrust(
+                storage_keys=trusted,
+                canonical_tensor_rebuild_invocations=(
+                    frozenset() if mismatches else frozenset(parsed.canonical_tensor_rebuild_invocations)
                 ),
             )
-        for storage_key in exact_trusted_storage_keys:
-            entry_id = id(storage_entries_by_key[storage_key])
-            trusted_entry_ids.add(entry_id)
-            if reference_parse.used_streaming_batch_compaction or reference_parse.accepted_oversized_state_batch:
-                expanded_trust_entry_ids.add(entry_id)
-        for storage_key in storage_probe_keys:
-            storage_probe_entry_ids.add(id(storage_entries_by_key[storage_key]))
+        for key in present:
+            entry_id = id(storage[key])
+            if key in trusted:
+                result.initial_probe_bytes[entry_id] = _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
+                if parsed.used_streaming_batch_compaction or parsed.accepted_oversized_state_batch:
+                    result.expanded_trust_entry_ids.add(entry_id)
+            else:
+                result.initial_probe_bytes.setdefault(entry_id, _PICKLE_DISCOVERY_LONG_PROBE_BYTES)
 
-    return (
-        _PytorchZipStorageEntries(
-            trusted_entry_ids=trusted_entry_ids,
-            expanded_trust_entry_ids=expanded_trust_entry_ids,
-            storage_probe_entry_ids=storage_probe_entry_ids,
-            trusted_data_pkl_by_name=trusted_data_pkl_by_name,
-        ),
-        tuple(notices),
-    )
+    return result, tuple(notices)
 
 
 def _pytorch_storage_size_mismatches(
@@ -1279,83 +1175,48 @@ def _read_zip_entry_probe(
     return sample
 
 
-def _zip_entry_looks_like_pickle(
-    archive: zipfile.ZipFile,
-    entry: zipfile.ZipInfo,
-    probe_bytes_remaining: list[int],
-    deadline: float,
-) -> bool:
-    prefix = _read_zip_entry_probe(
-        archive,
-        entry,
-        _PICKLE_DISCOVERY_SHORT_PROBE_BYTES,
-        probe_bytes_remaining,
-        deadline,
-    )
-    if not prefix:
-        return False
-
-    binary = bool(prefix.startswith(_PICKLE_BINARY_PROTOCOL_PREFIXES))
-    if not binary and prefix[0] not in _PROTO0_1_START_BYTES:
-        return False
-
-    sample = prefix
-    if binary or entry.file_size > len(prefix):
-        sample = _read_zip_entry_probe(
-            archive,
-            entry,
-            _PICKLE_DISCOVERY_LONG_PROBE_BYTES,
-            probe_bytes_remaining,
-            deadline,
-        )
-    if binary:
-        return _looks_like_binary_pickle_prefix(sample, sample_is_prefix=entry.file_size > len(sample))
-    return _looks_like_proto0_or_1_pickle(sample, sample_is_prefix=entry.file_size > len(sample))
-
-
-def _trusted_storage_zip_entry_looks_like_pickle(
+def _probe_zip_entry(
     archive: zipfile.ZipFile,
     entry: zipfile.ZipInfo,
     probe_bytes_remaining: list[int],
     deadline: float,
     *,
     nul_padding_verify_bytes_remaining: list[int] | None = None,
-    max_probe_bytes: int = _TRUSTED_STORAGE_PICKLE_PROBE_BYTES,
+    max_probe_bytes: int | None = _TRUSTED_STORAGE_PICKLE_PROBE_BYTES,
     can_expand_all: bool = False,
-    defer_expanded_probe: list[bool] | None = None,
-    defer_padding_probe: list[bool] | None = None,
-) -> bool:
-    if nul_padding_verify_bytes_remaining is None:
-        nul_padding_verify_bytes_remaining = [_PICKLE_DISCOVERY_NUL_PADDING_VERIFY_BUDGET_BYTES]
-    prefix = _read_zip_entry_probe(
-        archive,
-        entry,
-        _PICKLE_DISCOVERY_SHORT_PROBE_BYTES,
-        probe_bytes_remaining,
-        deadline,
-    )
+    allow_retry: bool = False,
+) -> bool | _ProbeRetry:
+    """Return a verdict or request a later pass. Only referenced storage has an explicit probe size."""
+    size = entry.file_size if max_probe_bytes is not None else 0
+    prefix = _read_zip_entry_probe(archive, entry, _PICKLE_DISCOVERY_SHORT_PROBE_BYTES, probe_bytes_remaining, deadline)
     if not prefix:
         return False
-    is_frame_first_candidate = prefix.startswith(_PICKLE_FRAME_OPCODE)
-    is_binary_pickle_candidate = prefix.startswith(_PICKLE_BINARY_PROTOCOL_PREFIXES)
-    is_headerless_binary_pickle_candidate = (
-        not is_binary_pickle_candidate
-        and not is_frame_first_candidate
+    if max_probe_bytes is None:
+        binary = bool(prefix.startswith(_PICKLE_BINARY_PROTOCOL_PREFIXES))
+        if not binary and prefix[0] not in _PROTO0_1_START_BYTES:
+            return False
+        sample = prefix
+        if binary or entry.file_size > len(prefix):
+            sample = _read_zip_entry_probe(
+                archive, entry, _PICKLE_DISCOVERY_LONG_PROBE_BYTES, probe_bytes_remaining, deadline
+            )
+        probe = _looks_like_binary_pickle_prefix if binary else _looks_like_proto0_or_1_pickle
+        return probe(sample, sample_is_prefix=entry.file_size > len(sample))
+
+    expanded = max_probe_bytes > _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
+    frame_first = prefix.startswith(_PICKLE_FRAME_OPCODE)
+    binary = prefix.startswith(_PICKLE_BINARY_PROTOCOL_PREFIXES)
+    headerless = (
+        not binary
+        and not frame_first
         and prefix[0] in _HEADERLESS_BINARY_PICKLE_START_BYTES
-        and _headerless_binary_byte_literal_has_possible_size(prefix, entry_size=entry.file_size)
+        and _headerless_binary_byte_literal_has_possible_size(prefix, entry_size=size)
     )
-    if (
-        not is_binary_pickle_candidate
-        and not is_headerless_binary_pickle_candidate
-        and not is_frame_first_candidate
-        and prefix[0] not in _PROTO0_1_START_BYTES
-    ):
+    if not binary and not headerless and not frame_first and prefix[0] not in _PROTO0_1_START_BYTES:
         return False
-    if max_probe_bytes > _TRUSTED_STORAGE_PICKLE_PROBE_BYTES:
+    if expanded:
         if _has_complete_pickle_stream_without_frame_stop_overrun(prefix) and not (
-            is_headerless_binary_pickle_candidate
-            and entry.file_size > len(prefix)
-            and _complete_headerless_byte_literal_prefix_has_only_padding(prefix)
+            headerless and size > len(prefix) and _complete_headerless_byte_literal_prefix_has_only_padding(prefix)
         ):
             return True
         try:
@@ -1364,14 +1225,14 @@ def _trusted_storage_zip_entry_looks_like_pickle(
         except ValueError as error:
             message = str(error).lower()
             if "opcode" in message and "unknown" in message:
-                sample_is_prefix = entry.file_size > len(prefix)
-                if is_binary_pickle_candidate:
+                sample_is_prefix = size > len(prefix)
+                if binary:
                     return _binary_pickle_probe_should_scan(
                         prefix, sample_is_prefix=sample_is_prefix
                     ) or _looks_like_binary_pickle_prefix(prefix, sample_is_prefix=sample_is_prefix)
-                if is_headerless_binary_pickle_candidate:
+                if headerless:
                     return _raw_nested_binary_candidate_should_scan(prefix, candidate_is_prefix=sample_is_prefix)
-                if not is_frame_first_candidate:
+                if not frame_first:
                     return _proto0_or_1_trusted_storage_probe_should_scan(
                         prefix, sample_is_prefix=sample_is_prefix
                     ) or _looks_like_proto0_or_1_pickle(prefix, sample_is_prefix=sample_is_prefix)
@@ -1381,223 +1242,164 @@ def _trusted_storage_zip_entry_looks_like_pickle(
             pass
 
     sample = prefix
-    if entry.file_size > len(prefix):
+    if size > len(prefix):
         probe_bytes = max_probe_bytes
         if (
-            max_probe_bytes > _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
-            and entry.file_size > max_probe_bytes
+            expanded
+            and size > max_probe_bytes
             and (
                 _trivial_complete_pickle_prefix_has_only_padding(prefix)
                 or _complete_headerless_byte_literal_prefix_has_only_padding(prefix)
             )
-            and defer_padding_probe is None
+            and not allow_retry
         ):
-            padding_probe_bytes = min(entry.file_size, _PICKLE_DISCOVERY_PADDING_PROBE_BYTES)
+            padding_probe_bytes = min(size, _PICKLE_DISCOVERY_PADDING_PROBE_BYTES)
             if padding_probe_bytes <= probe_bytes_remaining[0]:
                 probe_bytes = padding_probe_bytes
-        sample = _read_zip_entry_probe(
-            archive,
-            entry,
-            probe_bytes,
-            probe_bytes_remaining,
-            deadline,
-        )
+        sample = _read_zip_entry_probe(archive, entry, probe_bytes, probe_bytes_remaining, deadline)
     # Widening a probe can flip sample_is_prefix. Recheck the short view in
     # this frame so the recursive text proof has the same stack budget as before.
-    expanded = max_probe_bytes > _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
     short_sample = sample[:_TRUSTED_STORAGE_PICKLE_PROBE_BYTES]
-    if is_binary_pickle_candidate:
+    partial = size > len(sample)
+    short_partial = size > len(short_sample)
+    if binary:
         return (
-            _binary_pickle_probe_should_scan(sample, sample_is_prefix=entry.file_size > len(sample))
-            or (
-                expanded
-                and _binary_pickle_probe_should_scan(short_sample, sample_is_prefix=entry.file_size > len(short_sample))
-            )
-            or (expanded and _looks_like_binary_pickle_prefix(sample, sample_is_prefix=entry.file_size > len(sample)))
+            _binary_pickle_probe_should_scan(sample, sample_is_prefix=partial)
+            or (expanded and _binary_pickle_probe_should_scan(short_sample, sample_is_prefix=short_partial))
+            or (expanded and _looks_like_binary_pickle_prefix(sample, sample_is_prefix=partial))
         )
-    if is_headerless_binary_pickle_candidate:
-        should_scan = (
-            _raw_nested_binary_candidate_should_scan(
-                sample,
-                candidate_is_prefix=entry.file_size > len(sample),
-            )
-            or _raw_nested_binary_candidate_should_scan(
-                short_sample,
-                candidate_is_prefix=entry.file_size > len(short_sample),
-            )
+    if headerless:
+        if (
+            _raw_nested_binary_candidate_should_scan(sample, candidate_is_prefix=partial)
+            or _raw_nested_binary_candidate_should_scan(short_sample, candidate_is_prefix=short_partial)
             or _headerless_extension_candidate_should_scan_trusted_storage_sample(sample)
             or _headerless_extension_candidate_should_scan_trusted_storage_sample(short_sample)
-        )
-        if should_scan:
+        ):
             return True
-        if (
-            max_probe_bytes == _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
-            and defer_padding_probe is not None
-            and entry.file_size > len(sample)
-            and _complete_headerless_byte_literal_prefix_has_only_padding(sample)
-        ):
-            defer_padding_probe[0] = True
-        if (
-            expanded
-            and entry.file_size > len(sample)
-            and _complete_headerless_byte_literal_prefix_has_only_padding(sample)
-        ):
-            raise ValueError("trusted PyTorch storage padding probe limit reached")
+        can_defer = max_probe_bytes == _TRUSTED_STORAGE_PICKLE_PROBE_BYTES and allow_retry
+        if (expanded or can_defer) and partial and _complete_headerless_byte_literal_prefix_has_only_padding(sample):
+            if expanded:
+                raise ValueError("trusted PyTorch storage padding probe limit reached")
+            return _ProbeRetry.VERIFY_PADDING
         return False
     # A full window of NONE/STOP pairs has no operands to inspect. Defer directly
     # when the expanded probe can cover the entire member, including its unread tail.
     if (
-        defer_expanded_probe is not None
+        allow_retry
         and max_probe_bytes == len(sample) == _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
-        and len(sample) < entry.file_size <= _PICKLE_DISCOVERY_LONG_PROBE_BYTES
+        and len(sample) < size <= _PICKLE_DISCOVERY_LONG_PROBE_BYTES
         and can_expand_all
         and sample.count(b"N.") * 2 == len(sample)
     ):
-        defer_expanded_probe[0] = True
-        return False
-    if is_frame_first_candidate:
+        return _ProbeRetry.EXPAND
+    if frame_first:
         if _frame_first_trusted_storage_probe_should_scan(sample) or (
             expanded and _frame_first_trusted_storage_probe_should_scan(short_sample)
         ):
             return True
-    elif _proto0_or_1_trusted_storage_probe_should_scan(sample, sample_is_prefix=entry.file_size > len(sample)):
-        return True
-    if (
-        defer_expanded_probe is not None
-        and max_probe_bytes == _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
-        and entry.file_size > len(sample)
-        and _proto0_or_1_trusted_storage_probe_needs_expanded_sample(sample, entry_size=entry.file_size)
-    ):
-        if _trivial_complete_pickle_prefix_has_only_padding(sample) and defer_padding_probe is not None:
-            defer_padding_probe[0] = True
-        else:
-            defer_expanded_probe[0] = True
-    if (
-        not is_frame_first_candidate
-        and expanded
-        and _proto0_or_1_trusted_storage_probe_should_scan(
-            short_sample, sample_is_prefix=entry.file_size > len(short_sample)
+    elif (
+        _proto0_or_1_trusted_storage_probe_should_scan(sample, sample_is_prefix=partial)
+        or (expanded and _proto0_or_1_trusted_storage_probe_should_scan(short_sample, sample_is_prefix=short_partial))
+        or (
+            expanded
+            and _has_security_relevant_pickle_opcode(sample)
+            and _looks_like_proto0_or_1_pickle(sample, sample_is_prefix=partial)
         )
     ):
         return True
     if (
-        not is_frame_first_candidate
-        and expanded
-        and _has_security_relevant_pickle_opcode(sample)
-        and _looks_like_proto0_or_1_pickle(sample, sample_is_prefix=entry.file_size > len(sample))
+        allow_retry
+        and max_probe_bytes == _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
+        and size > len(sample)
+        and _proto0_or_1_trusted_storage_probe_needs_expanded_sample(sample, entry_size=size)
     ):
-        return True
+        return (
+            _ProbeRetry.VERIFY_PADDING
+            if _trivial_complete_pickle_prefix_has_only_padding(sample)
+            else _ProbeRetry.EXPAND
+        )
+    if not partial or len(sample) < _PICKLE_DISCOVERY_LONG_PROBE_BYTES:
+        return False
 
-    def nul_padding_requires_scan(padded_sample: bytes) -> bool:
-        if entry.file_size > len(padded_sample):
-            padded_sample = _verified_nul_padding_storage_probe_sample(
-                archive,
-                entry,
-                padded_sample,
-                len(padded_sample),
-                probe_bytes_remaining,
-                nul_padding_verify_bytes_remaining,
-                deadline,
-            )
-        if is_frame_first_candidate and _frame_first_trusted_storage_probe_should_scan(padded_sample):
-            return True
-        if not is_frame_first_candidate and _proto0_or_1_trusted_storage_probe_should_scan(
-            padded_sample,
-            sample_is_prefix=False,
-        ):
-            return True
-        if _trivial_complete_pickle_prefix_has_only_padding(padded_sample):
-            return False
-        raise ValueError("trusted PyTorch storage padding probe limit reached")
-
-    if (
-        entry.file_size > len(sample)
-        and len(sample) >= _PICKLE_DISCOVERY_LONG_PROBE_BYTES
-        and _trivial_complete_pickle_prefix_has_only_padding(sample)
-    ):
-        if defer_padding_probe is not None:
-            defer_padding_probe[0] = True
-            return False
-        padding_probe_bytes = min(entry.file_size, _PICKLE_DISCOVERY_PADDING_PROBE_BYTES)
-        if padding_probe_bytes > len(sample):
-            sample = _read_zip_entry_probe(
-                archive,
-                entry,
-                padding_probe_bytes,
-                probe_bytes_remaining,
-                deadline,
-            )
-            if is_frame_first_candidate and _frame_first_trusted_storage_probe_should_scan(sample):
+    # Widen a padded prefix before verifying the remaining NUL padding.
+    # Other incomplete probes must fail closed if they still need more data.
+    padded = _trivial_complete_pickle_prefix_has_only_padding(sample)
+    if padded:
+        if allow_retry:
+            return _ProbeRetry.VERIFY_PADDING
+        padding_bytes = min(size, _PICKLE_DISCOVERY_PADDING_PROBE_BYTES)
+        if padding_bytes > len(sample):
+            sample = _read_zip_entry_probe(archive, entry, padding_bytes, probe_bytes_remaining, deadline)
+            if frame_first:
+                if _frame_first_trusted_storage_probe_should_scan(sample):
+                    return True
+            elif _proto0_or_1_trusted_storage_probe_should_scan(sample, sample_is_prefix=size > len(sample)):
                 return True
-            if not is_frame_first_candidate and _proto0_or_1_trusted_storage_probe_should_scan(
-                sample,
-                sample_is_prefix=entry.file_size > len(sample),
-            ):
-                return True
-            if _trivial_complete_pickle_prefix_has_only_padding(sample):
-                if entry.file_size > len(sample):
-                    if _trivial_complete_pickle_prefix_has_only_nul_padding(sample):
-                        return nul_padding_requires_scan(sample)
-                    raise ValueError("trusted PyTorch storage padding probe limit reached")
+            if size <= len(sample):
                 return False
-    if (
-        entry.file_size > len(sample)
-        and len(sample) >= _PICKLE_DISCOVERY_LONG_PROBE_BYTES
-        and _proto0_or_1_trusted_storage_probe_needs_expanded_sample(sample, entry_size=entry.file_size)
-    ):
-        if _trivial_complete_pickle_prefix_has_only_padding(sample):
-            if _trivial_complete_pickle_prefix_has_only_nul_padding(sample):
-                return nul_padding_requires_scan(sample)
-            raise ValueError("trusted PyTorch storage padding probe limit reached")
-        raise ValueError("trusted PyTorch storage prefix exceeds pickle discovery probe")
-    return False
+            padded = _trivial_complete_pickle_prefix_has_only_padding(sample)
+
+    if not padded:
+        if len(sample) < _PICKLE_DISCOVERY_LONG_PROBE_BYTES:
+            return False
+        if _proto0_or_1_trusted_storage_probe_needs_expanded_sample(sample, entry_size=size):
+            raise ValueError("trusted PyTorch storage prefix exceeds pickle discovery probe")
+        return False
+    return _nul_padding_requires_scan(
+        archive, entry, sample, probe_bytes_remaining, nul_padding_verify_bytes_remaining, deadline, frame_first
+    )
 
 
-def _verified_nul_padding_storage_probe_sample(
+def _nul_padding_requires_scan(
     archive: zipfile.ZipFile,
     entry: zipfile.ZipInfo,
     sample: bytes,
-    verified_prefix_bytes: int,
     probe_bytes_remaining: list[int],
-    nul_padding_verify_bytes_remaining: list[int],
+    nul_padding_verify_bytes_remaining: list[int] | None,
     deadline: float,
-) -> bytes:
-    remaining_bytes = max(entry.file_size - verified_prefix_bytes, 0)
+    frame_first: bool,
+) -> bool:
+    """Verify skipped padding in bounded reads. Retain the tail only on the first nonzero byte."""
+    if not _trivial_complete_pickle_prefix_has_only_nul_padding(sample):
+        raise ValueError("trusted PyTorch storage padding probe limit reached")
+    if nul_padding_verify_bytes_remaining is None:
+        nul_padding_verify_bytes_remaining = [_PICKLE_DISCOVERY_NUL_PADDING_VERIFY_BUDGET_BYTES]
+    remaining_bytes = entry.file_size - len(sample)
     if remaining_bytes > nul_padding_verify_bytes_remaining[0]:
         raise _PytorchZipNulPaddingVerificationBudgetExceeded(
             "trusted PyTorch storage NUL padding verification budget exceeded"
         )
-    if remaining_bytes == 0:
-        return sample
-
     nul_padding_verify_bytes_remaining[0] -= remaining_bytes
-    retained_chunks: list[bytes] = []
-    verified_nul_tail_bytes = 0
+    retained: list[bytes] = []
     with archive.open(entry, "r") as member:
-        member.seek(verified_prefix_bytes)
-        bytes_left = remaining_bytes
-        while bytes_left > 0:
+        member.seek(len(sample))
+        left = remaining_bytes
+        while left > 0:
             _check_pytorch_zip_deadline(deadline)
-            chunk = member.read(min(_PICKLE_DISCOVERY_NUL_PADDING_VERIFY_CHUNK_BYTES, bytes_left))
+            chunk = member.read(min(_PICKLE_DISCOVERY_NUL_PADDING_VERIFY_CHUNK_BYTES, left))
             _check_pytorch_zip_deadline(deadline)
             if not chunk:
                 raise ValueError("trusted PyTorch storage padding probe limit reached")
-            if retained_chunks:
-                retained_chunks.append(chunk)
-            elif chunk.rstrip(b"\x00"):
+            if not retained and chunk.rstrip(b"\x00"):
                 if remaining_bytes > probe_bytes_remaining[0]:
                     raise _PickleDiscoveryProbeBudgetExceeded
                 probe_bytes_remaining[0] -= remaining_bytes
-                if verified_nul_tail_bytes:
-                    retained_chunks.append(b"\x00" * verified_nul_tail_bytes)
-                    verified_nul_tail_bytes = 0
-                retained_chunks.append(chunk)
-            else:
-                verified_nul_tail_bytes += len(chunk)
-            bytes_left -= len(chunk)
-    if retained_chunks:
-        return sample + b"".join(retained_chunks)
-    return sample
+                retained = [sample, bytes(remaining_bytes - left)]
+            if retained:
+                retained.append(chunk)
+            left -= len(chunk)
+
+    if retained:
+        sample = b"".join(retained)
+        retained.clear()
+    if frame_first:
+        if _frame_first_trusted_storage_probe_should_scan(sample):
+            return True
+    elif _proto0_or_1_trusted_storage_probe_should_scan(sample, sample_is_prefix=False):
+        return True
+    if _trivial_complete_pickle_prefix_has_only_padding(sample):
+        return False
+    raise ValueError("trusted PyTorch storage padding probe limit reached")
 
 
 def _binary_pickle_probe_should_scan(sample: bytes, *, sample_is_prefix: bool) -> bool:
@@ -1735,43 +1537,6 @@ def _has_security_relevant_opcode_in_incomplete_frame(sample: bytes) -> bool:
     return False
 
 
-def _has_security_relevant_pickle_opcode(sample: bytes) -> bool:
-    stream = io.BytesIO(sample)
-    offset = 0
-    sample_length = len(sample)
-    while offset < sample_length:
-        if (
-            offset + 1 < sample_length
-            and sample[offset : offset + 1] == b"#"
-            and sample[offset + 1] in _PROTO0_1_START_BYTES
-        ):
-            offset += 1
-        trivial_offset = _repeated_trivial_stream_offset(sample, offset)
-        if trivial_offset != offset:
-            if (
-                trivial_offset < sample_length
-                and sample[trivial_offset] in _BINARY_SECURITY_OPCODE_REQUIRING_EXISTING_STACK_BYTES
-            ):
-                return False
-            offset = trivial_offset
-            continue
-        stream.seek(offset)
-        try:
-            for opcode, _arg, pos in pickletools.genops(stream):
-                if opcode.name in _PICKLE_SECURITY_RELEVANT_OPCODES:
-                    return True
-                if opcode.name == "STOP" and pos is not None:
-                    offset = pos + 1
-                    while offset < sample_length and sample[offset] in _PROTO0_1_IGNORABLE_TRAILING_BYTES:
-                        offset += 1
-                    break
-            else:
-                return False
-        except Exception:
-            return False
-    return False
-
-
 def _trailing_pickle_probe_should_scan(
     trailing: bytes,
     *,
@@ -1798,9 +1563,9 @@ def _trailing_pickle_probe_should_scan(
         )
     ):
         return True
-    if _trailing_candidate_has_raw_nested_security_pickle(
+    if _literal_value_has_raw_nested_security_pickle(
         candidate,
-        sample_is_prefix=sample_is_prefix,
+        trailing_sample_is_prefix=sample_is_prefix,
         nested_literal_depth=nested_literal_depth,
     ):
         return True
@@ -1844,34 +1609,14 @@ def _candidate_starts_with_binary_security_opcode_requiring_existing_stack(candi
 
 
 def _looks_like_truncated_binary_pickle_operand_prefix(candidate: bytes) -> bool:
-    if candidate.startswith((b"B", b"T", b"X", b"\x8b")):
-        if len(candidate) < 5:
-            return True
-        declared_size = int.from_bytes(candidate[1:5], "little")
-        return len(candidate) - 5 < declared_size
-    if candidate.startswith((b"C", b"U", b"\x8a", b"\x8c")):
-        if len(candidate) < 2:
-            return True
-        declared_size = candidate[1]
-        return len(candidate) - 2 < declared_size
-    if candidate.startswith((b"\x8d", b"\x8e", b"\x96")):
-        if len(candidate) < 9:
-            return True
-        declared_size = int.from_bytes(candidate[1:9], "little")
-        return len(candidate) - 9 < declared_size
-    return False
+    if not candidate or candidate[0] not in _BINARY_LENGTH_WIDTHS:
+        return False
+    header = 1 + _BINARY_LENGTH_WIDTHS[candidate[0]]
+    return len(candidate) < header or len(candidate) - header < int.from_bytes(candidate[1:header], "little")
 
 
 def _looks_like_truncated_fixed_width_pickle_operand_prefix(candidate: bytes) -> bool:
-    if candidate.startswith((b"K", b"h", b"q")):
-        return len(candidate) < 2
-    if candidate.startswith(b"M"):
-        return len(candidate) < 3
-    if candidate.startswith((b"J", b"j", b"r")):
-        return len(candidate) < 5
-    if candidate.startswith(b"G"):
-        return len(candidate) < 9
-    return _looks_like_truncated_security_opcode_prefix(candidate)
+    return bool(candidate) and len(candidate) <= _FIXED_OPERAND_WIDTHS.get(candidate[0], 0)
 
 
 def _looks_like_truncated_security_opcode_prefix(candidate: bytes) -> bool:
@@ -1899,98 +1644,57 @@ def _has_executable_extension_opcode_before_stop(
     fail_closed_on_truncated_extension: bool = True,
     fail_closed_on_unknown_after_extension: bool = False,
 ) -> bool:
-    stack: list[str] = []
-    memo: dict[str, str] = {}
+    # Keep one byte per entry. A consumed MARK and its suffix are never
+    # searched again, even when many empty batches follow a deep stack.
+    other, mark, extension = 0, 1, 2
+    stack = bytearray()
+    memo: dict[str, int] = {}
     saw_extension_opcode = False
     parsed_after_extension = False
-
-    def pop() -> None:
-        if stack:
-            stack.pop()
-
-    def pop_until_mark() -> None:
-        while stack:
-            if stack.pop() == "mark":
-                break
-
-    def callable_is_extension(offset_from_top: int) -> bool:
-        return len(stack) >= offset_from_top and stack[-offset_from_top] == "extension"
-
-    def last_mark_index() -> int:
-        try:
-            return len(stack) - 1 - stack[::-1].index("mark")
-        except ValueError:
-            return -1
-
-    def mark_target_is_extension() -> bool:
-        mark_index = last_mark_index()
-        return mark_index > 0 and stack[mark_index - 1] == "extension"
-
     try:
         for opcode, arg, _pos in pickletools.genops(candidate):
-            if opcode.name in _PICKLE_EXTENSION_OPCODES:
+            name = opcode.name
+            if name in _PICKLE_EXTENSION_OPCODES:
                 saw_extension_opcode = True
-                stack.append("extension")
+                stack.append(extension)
                 continue
             if saw_extension_opcode:
                 parsed_after_extension = True
-            if opcode.name == "MARK":
-                stack.append("mark")
-                continue
-            if opcode.name == "STOP":
+            if name == "STOP":
                 return False
-            if opcode.name == "POP_MARK":
-                pop_until_mark()
-                continue
-            if opcode.name in {"BINPUT", "LONG_BINPUT", "PUT"}:
+            if name == "MARK":
+                stack.append(mark)
+            elif name in {"BINPUT", "LONG_BINPUT", "PUT", "MEMOIZE"}:
                 if stack:
-                    memo[str(arg)] = stack[-1]
-                continue
-            if opcode.name == "MEMOIZE":
-                if stack:
-                    memo[str(len(memo))] = stack[-1]
-                continue
-            if opcode.name in {"BINGET", "LONG_BINGET", "GET"}:
-                stack.append(memo.get(str(arg), "other"))
-                continue
-            if opcode.name == "DUP":
-                stack.append(stack[-1] if stack else "other")
-                continue
-            if opcode.name in {"TUPLE", "LIST", "DICT", "FROZENSET"}:
-                pop_until_mark()
-                stack.append("other")
-                continue
-            if opcode.name in {"APPENDS", "SETITEMS", "ADDITEMS"}:
-                if mark_target_is_extension():
+                    memo[str(len(memo) if name == "MEMOIZE" else arg)] = stack[-1]
+            elif name in {"BINGET", "LONG_BINGET", "GET"}:
+                stack.append(memo.get(str(arg), other))
+            elif name == "DUP":
+                stack.append(stack[-1] if stack else other)
+            elif name in {"POP_MARK", "TUPLE", "LIST", "DICT", "FROZENSET", "OBJ", "APPENDS", "SETITEMS", "ADDITEMS"}:
+                index = stack.rfind(mark)
+                batch = name in {"APPENDS", "SETITEMS", "ADDITEMS"}
+                if batch and index > 0 and stack[index - 1] == extension:
                     return True
-                pop_until_mark()
-                continue
-            if opcode.name == "APPEND":
-                if callable_is_extension(2):
+                if name == "OBJ" and 0 <= index < len(stack) - 1 and stack[index + 1] == extension:
                     return True
-                pop()
-                continue
-            if opcode.name == "SETITEM":
-                if callable_is_extension(3):
+                del stack[max(index, 0) :]
+                if not batch and name != "POP_MARK":
+                    stack.append(other)
+            else:
+                count = len(opcode.stack_before)
+                if name in {"APPEND", "SETITEM", "REDUCE", "NEWOBJ", "NEWOBJ_EX", "BUILD"} and (
+                    len(stack) >= count and stack[-count] == extension
+                ):
                     return True
-                pop()
-                pop()
-                continue
-            if opcode.name in {"REDUCE", "NEWOBJ", "BUILD"} and callable_is_extension(2):
-                return True
-            if opcode.name == "NEWOBJ_EX" and callable_is_extension(3):
-                return True
-            if opcode.name == "OBJ":
-                mark_index = last_mark_index()
-                if mark_index >= 0 and mark_index + 1 < len(stack) and stack[mark_index + 1] == "extension":
-                    return True
-                pop_until_mark()
-                stack.append("other")
-                continue
-            for _ in opcode.stack_before:
-                pop()
-            for _ in opcode.stack_after:
-                stack.append("other")
+                if name in {"APPEND", "SETITEM"}:
+                    # Mutations leave their receiver on the stack.
+                    del stack[1 - count :]
+                    continue
+                if count:
+                    del stack[-count:]
+                for _ in opcode.stack_after:
+                    stack.append(other)
     except Exception as error:
         if not saw_extension_opcode:
             return False
@@ -2362,7 +2066,13 @@ def _literal_value_has_raw_nested_security_pickle(
     *,
     fail_closed_on_candidate_budget: bool = True,
     nested_literal_depth: int = 0,
+    trailing_sample_is_prefix: bool | None = None,
 ) -> bool:
+    """Scan a literal or a trailing sample without expanding either parse budget.
+
+    Only standalone literals need EXT context recovery. A trailing sample
+    inherits truncation from the outer member probe, even at its final byte.
+    """
     if nested_literal_depth > _MAX_NESTED_LITERAL_SCAN_DEPTH:
         return True
     candidate_count = 0
@@ -2373,34 +2083,20 @@ def _literal_value_has_raw_nested_security_pickle(
         candidate_count += 1
         if candidate_count > _MAX_RAW_NESTED_PICKLE_CANDIDATES:
             if not fail_closed_on_candidate_budget:
-                return _encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan(value[offset:])
+                return _raw_nested_security_pickle_candidate_has_structural_signal(value[offset:], decoded=True)
             return _raw_nested_security_pickle_candidate_budget_exhausted_needs_scan(value[offset:])
         candidate_start = offset
-        recovered_extension_context = False
-        if marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES:
-            extension_window_start = max(0, offset - _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES + 1)
-            recover_extension_context = (
-                value.rfind(
-                    bytes([_PICKLE_MARK_OPCODE_BYTE]),
-                    extension_window_start,
-                    offset,
-                )
-                >= extension_window_start
-            )
-        else:
-            recover_extension_context = False
-        if recover_extension_context:
-            recovered_start, exhausted_budget = _raw_nested_extension_candidate_start(
-                value,
-                offset,
-                extension_parse_budget_remaining,
+        extension = trailing_sample_is_prefix is None and marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES
+        window_start = max(0, offset - _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES + 1)
+        recovered_extension_context = extension and value.rfind(b"(", window_start, offset) >= 0
+        if recovered_extension_context:
+            candidate_start, exhausted_budget = _raw_nested_extension_candidate_start(
+                value, offset, extension_parse_budget_remaining
             )
             if exhausted_budget:
                 return True
-            candidate_start = recovered_start
-            recovered_extension_context = True
         candidate = value[candidate_start : candidate_start + _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
-        candidate_is_prefix = candidate_start + len(candidate) < len(value)
+        candidate_is_prefix = candidate_start + len(candidate) < len(value) or bool(trailing_sample_is_prefix)
         if recovered_extension_context and _candidate_truncates_extension_operand(
             candidate_start=candidate_start,
             candidate=candidate,
@@ -2409,9 +2105,7 @@ def _literal_value_has_raw_nested_security_pickle(
         ):
             return True
         if marker == 0x80 and _looks_like_binary_pickle_prefix(candidate, sample_is_prefix=candidate_is_prefix):
-            if _has_security_relevant_pickle_opcode(candidate):
-                return True
-            if candidate_is_prefix:
+            if _has_security_relevant_pickle_opcode(candidate) or candidate_is_prefix:
                 return True
             continue
         if marker in _RAW_NESTED_BINARY_SECURITY_PICKLE_START_BYTES and _raw_nested_binary_candidate_should_scan(
@@ -2420,7 +2114,7 @@ def _literal_value_has_raw_nested_security_pickle(
             nested_literal_depth=nested_literal_depth + 1,
         ):
             return True
-        if marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES:
+        if extension:
             if recovered_extension_context:
                 if _has_executable_extension_opcode_before_stop(
                     candidate,
@@ -2437,45 +2131,6 @@ def _literal_value_has_raw_nested_security_pickle(
                 fail_closed_on_unknown_after_extension=fail_closed_on_candidate_budget,
             ):
                 return True
-        if (
-            marker in _PROTO0_1_START_BYTES
-            and _has_security_relevant_pickle_opcode(candidate)
-            and (
-                _has_complete_pickle_stream_without_frame_stop_overrun(candidate)
-                or _looks_like_proto0_or_1_pickle(candidate, sample_is_prefix=candidate_is_prefix)
-            )
-        ):
-            return True
-    return False
-
-
-def _trailing_candidate_has_raw_nested_security_pickle(
-    value: bytes,
-    *,
-    sample_is_prefix: bool,
-    nested_literal_depth: int = 0,
-) -> bool:
-    if nested_literal_depth > _MAX_NESTED_LITERAL_SCAN_DEPTH:
-        return True
-    parse_attempt_count = 0
-    for offset, marker in enumerate(value):
-        if marker not in _RAW_NESTED_SECURITY_PICKLE_START_BYTES:
-            continue
-        candidate = value[offset : offset + _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
-        candidate_is_prefix = offset + len(candidate) < len(value) or sample_is_prefix
-        parse_attempt_count += 1
-        if parse_attempt_count > _MAX_RAW_NESTED_PICKLE_CANDIDATES:
-            return _raw_nested_security_pickle_candidate_budget_exhausted_needs_scan(value[offset:])
-        if marker == 0x80 and _looks_like_binary_pickle_prefix(candidate, sample_is_prefix=candidate_is_prefix):
-            if _has_security_relevant_pickle_opcode(candidate) or candidate_is_prefix:
-                return True
-            continue
-        if marker in _RAW_NESTED_BINARY_SECURITY_PICKLE_START_BYTES and _raw_nested_binary_candidate_should_scan(
-            candidate,
-            candidate_is_prefix=candidate_is_prefix,
-            nested_literal_depth=nested_literal_depth + 1,
-        ):
-            return True
         if (
             marker in _PROTO0_1_START_BYTES
             and _has_security_relevant_pickle_opcode(candidate)
@@ -2521,51 +2176,28 @@ def _budget_exhausted_suffix_is_only_incomplete_extension_after_text_noise(value
     return len(candidate) < 1 + operand_len
 
 
-def _encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan(value: bytes) -> bool:
-    if any(marker in value for marker in _RAW_NESTED_SECURITY_PICKLE_TEXT_MARKERS):
-        return True
-    value = value.lstrip(b"c \t\r\n\x00")
-    candidate = value[:_MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
-    candidate_is_prefix = len(value) > len(candidate)
-    if not candidate:
-        return False
-    marker = candidate[0]
-    if marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES:
-        return True
-    if marker == 0x80 and _looks_like_binary_pickle_prefix(candidate, sample_is_prefix=candidate_is_prefix):
-        return _has_security_relevant_pickle_opcode(candidate) or candidate_is_prefix
-    if marker in _RAW_NESTED_BINARY_SECURITY_PICKLE_START_BYTES and _raw_nested_binary_candidate_should_scan(
-        candidate,
-        candidate_is_prefix=candidate_is_prefix,
-    ):
-        return True
-    has_candidate_signal = (
-        marker in _PROTO0_1_START_BYTES
-        and _has_security_relevant_pickle_opcode(candidate)
-        and (
-            _has_complete_pickle_stream_without_frame_stop_overrun(candidate)
-            or _looks_like_proto0_or_1_pickle(candidate, sample_is_prefix=candidate_is_prefix)
-        )
-    )
-    if has_candidate_signal:
-        return True
-    return _raw_nested_security_pickle_candidate_has_structural_signal(value)
-
-
-def _raw_nested_security_pickle_candidate_has_structural_signal(value: bytes) -> bool:
-    parse_budget_remaining = [_MAX_RAW_NESTED_PICKLE_CANDIDATES]
-    if _raw_nested_proto0_global_ref_seen(value):
-        return True
-    if _raw_nested_binary_protocol_candidate_has_structural_signal(value, parse_budget_remaining):
-        return True
-    if _raw_nested_extension_opcode_candidate_has_structural_signal(
-        value,
-        parse_budget_remaining,
-    ):
-        return True
-    if _raw_nested_binary_opcode_candidate_has_structural_signal(value, parse_budget_remaining):
-        return True
-    stripped = value.lstrip(b" \t\r\n\x00")
+def _raw_nested_security_pickle_candidate_has_structural_signal(value: bytes, *, decoded: bool = False) -> bool:
+    # Decoded text gets a first look at its leading candidate before the
+    # structural search. A recognized binary protocol settles it either way.
+    if decoded:
+        if any(marker in value for marker in _RAW_NESTED_SECURITY_PICKLE_TEXT_MARKERS):
+            return True
+        stripped = value.lstrip(b"c \t\r\n\x00")
+        parse_budget_remaining = None
+    else:
+        parse_budget_remaining = [_MAX_RAW_NESTED_PICKLE_CANDIDATES]
+        if _raw_nested_proto0_global_ref_seen(value):
+            return True
+        if _raw_nested_binary_protocol_candidate_has_structural_signal(value, parse_budget_remaining):
+            return True
+        if _raw_nested_extension_opcode_candidate_has_structural_signal(
+            value,
+            parse_budget_remaining,
+        ):
+            return True
+        if _raw_nested_binary_opcode_candidate_has_structural_signal(value, parse_budget_remaining):
+            return True
+        stripped = value.lstrip(b" \t\r\n\x00")
     candidate = stripped[:_MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
     candidate_is_prefix = len(stripped) > len(candidate)
     if not candidate:
@@ -2573,7 +2205,7 @@ def _raw_nested_security_pickle_candidate_has_structural_signal(value: bytes) ->
     marker = candidate[0]
     if marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES:
         return True
-    if not _consume_raw_nested_structural_parse_budget(parse_budget_remaining):
+    if parse_budget_remaining is not None and not _consume_raw_nested_structural_parse_budget(parse_budget_remaining):
         return True
     if marker == 0x80 and _looks_like_binary_pickle_prefix(candidate, sample_is_prefix=candidate_is_prefix):
         return _has_security_relevant_pickle_opcode(candidate) or candidate_is_prefix
@@ -2582,16 +2214,18 @@ def _raw_nested_security_pickle_candidate_has_structural_signal(value: bytes) ->
         candidate_is_prefix=candidate_is_prefix,
     ):
         return True
-    if marker == ord("c"):
+    if not decoded and marker == ord("c"):
         return False
-    return (
+    if (
         marker in _PROTO0_1_START_BYTES
         and _has_security_relevant_pickle_opcode(candidate)
         and (
             _has_complete_pickle_stream_without_frame_stop_overrun(candidate)
             or _looks_like_proto0_or_1_pickle(candidate, sample_is_prefix=candidate_is_prefix)
         )
-    )
+    ):
+        return True
+    return decoded and _raw_nested_security_pickle_candidate_has_structural_signal(stripped)
 
 
 def _consume_raw_nested_structural_parse_budget(parse_budget_remaining: list[int]) -> bool:
@@ -2637,22 +2271,25 @@ def _raw_nested_proto0_global_ref_seen(value: bytes) -> bool:
     return False
 
 
+def _opcode_offsets(value: bytes, markers: bytes) -> Iterator[int]:
+    """Visit markers in byte order, advancing only the marker just consumed."""
+    end = min(len(value), _PICKLE_DISCOVERY_LONG_PROBE_BYTES)
+    # Distinct one-byte opcodes cannot occur at the same position.
+    pending = {pos: marker for marker in markers if (pos := value.find(marker, 0, end)) >= 0}
+    while pending:
+        offset = min(pending)
+        yield offset
+        marker = pending.pop(offset)
+        if (found := value.find(marker, offset + 1, end)) >= 0:
+            pending[found] = marker
+
+
 def _raw_nested_binary_protocol_candidate_has_structural_signal(
     value: bytes, parse_budget_remaining: list[int]
 ) -> bool:
     search_limit = min(len(value), _PICKLE_DISCOVERY_LONG_PROBE_BYTES)
-    search_start = 0
-    while search_start < search_limit:
-        offset = min(
-            (
-                found
-                for prefix in _PICKLE_BINARY_PROTOCOL_PREFIXES
-                if (found := value.find(prefix, search_start, search_limit)) >= 0
-            ),
-            default=-1,
-        )
-        if offset < 0:
-            return False
+    for match in _PICKLE_PROTOCOL_RE.finditer(value, 0, search_limit):
+        offset = match.start()
         if not _consume_raw_nested_structural_parse_budget(parse_budget_remaining):
             return True
         candidate = value[offset : offset + _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
@@ -2661,7 +2298,6 @@ def _raw_nested_binary_protocol_candidate_has_structural_signal(
             _has_security_relevant_pickle_opcode(candidate) or candidate_is_prefix
         ):
             return True
-        search_start = offset + 1
     return False
 
 
@@ -2671,19 +2307,7 @@ def _raw_nested_extension_opcode_candidate_has_structural_signal(
     *,
     fail_closed_on_unknown_after_extension: bool = False,
 ) -> bool:
-    search_limit = min(len(value), _PICKLE_DISCOVERY_LONG_PROBE_BYTES)
-    search_start = 0
-    while search_start < search_limit:
-        offset = min(
-            (
-                found
-                for marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES
-                if (found := value.find(bytes([marker]), search_start, search_limit)) >= 0
-            ),
-            default=-1,
-        )
-        if offset < 0:
-            return False
+    for offset in _opcode_offsets(value, _BINARY_EXTENSION_SECURITY_OPCODE_BYTES):
         candidate_start, exhausted_budget = _raw_nested_extension_candidate_start(
             value,
             offset,
@@ -2708,7 +2332,6 @@ def _raw_nested_extension_opcode_candidate_has_structural_signal(
             return True
         if _raw_nested_binary_candidate_should_scan(candidate, candidate_is_prefix=candidate_is_prefix):
             return True
-        search_start = offset + 1
     return False
 
 
@@ -2821,26 +2444,13 @@ def _parsed_raw_nested_extension_candidate_start(
 
 
 def _raw_nested_binary_opcode_candidate_has_structural_signal(value: bytes, parse_budget_remaining: list[int]) -> bool:
-    search_limit = min(len(value), _PICKLE_DISCOVERY_LONG_PROBE_BYTES)
-    search_start = 0
-    while search_start < search_limit:
-        offset = min(
-            (
-                found
-                for marker in _RAW_NESTED_BINARY_SECURITY_PICKLE_START_BYTES
-                if (found := value.find(bytes([marker]), search_start, search_limit)) >= 0
-            ),
-            default=-1,
-        )
-        if offset < 0:
-            return False
+    for offset in _opcode_offsets(value, _RAW_NESTED_BINARY_SECURITY_PICKLE_START_BYTES):
         if not _consume_raw_nested_structural_parse_budget(parse_budget_remaining):
             return True
         candidate = value[offset : offset + _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
         candidate_is_prefix = offset + len(candidate) < len(value)
         if _raw_nested_binary_candidate_should_scan(candidate, candidate_is_prefix=candidate_is_prefix):
             return True
-        search_start = offset + 1
     return False
 
 
@@ -2877,24 +2487,10 @@ def _raw_nested_binary_candidate_should_scan(
 def _headerless_binary_byte_literal_has_possible_size(candidate: bytes, *, entry_size: int) -> bool:
     if not candidate or candidate[0] not in _PICKLE_BINARY_BYTE_LITERAL_START_BYTES:
         return True
-    opcode = candidate[0]
-    if opcode == ord("C"):
-        header_bytes = 2
-    elif opcode == ord("B"):
-        header_bytes = 5
-    else:
-        header_bytes = 9
-    if entry_size < header_bytes + 1:
+    header = 1 + _BINARY_LENGTH_WIDTHS[candidate[0]]
+    if entry_size < header + 1:
         return False
-    if len(candidate) < header_bytes:
-        return True
-    if opcode == ord("C"):
-        literal_size = candidate[1]
-    elif opcode == ord("B"):
-        literal_size = int.from_bytes(candidate[1:5], "little")
-    else:
-        literal_size = int.from_bytes(candidate[1:9], "little")
-    return header_bytes + literal_size <= entry_size
+    return len(candidate) < header or header + int.from_bytes(candidate[1:header], "little") <= entry_size
 
 
 def _headerless_binary_pickle_prefix_needs_more_bytes(candidate: bytes, *, candidate_is_prefix: bool) -> bool:
@@ -2929,17 +2525,14 @@ def _literal_value_has_encoded_nested_security_pickle(value: bytes, *, nested_li
     if nested_literal_depth > _MAX_NESTED_LITERAL_SCAN_DEPTH:
         return True
     for match in _BASE64_NESTED_LITERAL_TOKEN_RE.finditer(value):
-        token = _BASE64_NESTED_LITERAL_SEPARATOR_RE.sub(b"", match.group(0)).translate(bytes.maketrans(b"-_", b"+/"))
+        token = match.group().translate(_STANDARD_BASE64, _BASE64_SEPARATORS)
         token_segments = base64_token_segments(token)
         if token_segments is None:
             return True
         for token_start, token_end in token_segments:
-            candidate_token = token[token_start:token_end]
+            candidate_token = token[token_start:token_end].rstrip(b"=")
             for shift in range(min(4, len(candidate_token))):
                 shifted_token = candidate_token[shift:]
-                shifted_token = shifted_token.rstrip(b"=")
-                if not shifted_token:
-                    continue
                 shifted_token += b"=" * (-len(shifted_token) % 4)
                 try:
                     decoded = base64.b64decode(shifted_token, validate=True)
@@ -2952,7 +2545,7 @@ def _literal_value_has_encoded_nested_security_pickle(value: bytes, *, nested_li
                 ):
                     return True
     for match in _HEX_NESTED_LITERAL_TOKEN_RE.finditer(value):
-        compact = re.sub(rb"\s+", b"", match.group(0))
+        compact = match.group().translate(None, b" \t\r\n\v\f")
         for shift in range(min(2, len(compact))):
             shifted_token = compact[shift:]
             shifted_token = shifted_token[: len(shifted_token) - (len(shifted_token) % 2)]
@@ -2978,62 +2571,79 @@ def _contains_pickle_frame_opcode(sample: bytes) -> bool:
         return False
 
 
-def _has_complete_pickle_stream_without_frame_stop_overrun(sample: bytes) -> bool:
-    stream = io.BytesIO(sample)
-    offset = 0
-    skipped_trivial_prefix = False
-    sample_length = len(sample)
-    while offset < sample_length:
-        if (
-            offset + 1 < sample_length
-            and sample[offset : offset + 1] == b"#"
-            and sample[offset + 1] in _PROTO0_1_START_BYTES
-        ):
-            offset += 1
-        trivial_offset = _repeated_trivial_stream_offset(sample, offset)
-        if trivial_offset != offset:
-            if trivial_offset >= sample_length:
+def _make_stream_probe(*, require_complete: bool) -> Callable[[bytes], bool]:
+    """Walk concatenated pickle streams. An opcode alone suffices for the
+    security probe, even in a malformed stream. The completeness probe needs
+    STOP and frame bounds before accepting the first nontrivial stream.
+    """
+
+    def probe(sample: bytes) -> bool:
+        stream = io.BytesIO(sample)
+        offset = 0
+        skipped_trivial_prefix = False
+        sample_length = len(sample)
+        while offset < sample_length:
+            if (
+                offset + 1 < sample_length
+                and sample[offset : offset + 1] == b"#"
+                and sample[offset + 1] in _PROTO0_1_START_BYTES
+            ):
+                offset += 1
+            trivial_offset = _repeated_trivial_stream_offset(sample, offset)
+            if trivial_offset != offset:
+                if trivial_offset >= sample_length:
+                    return False
+                if sample[trivial_offset] in _BINARY_SECURITY_OPCODE_REQUIRING_EXISTING_STACK_BYTES:
+                    return False
+                offset = trivial_offset
+                skipped_trivial_prefix = True
+                continue
+            stream.seek(offset)
+            active_frame_end = 0
+            opcode_count = 0
+            has_non_trivial_opcode = False
+            has_security_relevant_opcode = False
+            try:
+                for opcode, arg, pos in pickletools.genops(stream):
+                    opcode_count += 1
+                    if not require_complete and opcode.name in _PICKLE_SECURITY_RELEVANT_OPCODES:
+                        return True
+                    if pos is None:
+                        continue
+                    if opcode.name == "STOP":
+                        if require_complete:
+                            if opcode_count < 2 or active_frame_end > sample_length:
+                                return False
+                            if has_non_trivial_opcode:
+                                return has_security_relevant_opcode or not skipped_trivial_prefix
+                        offset = pos + 1
+                        while offset < sample_length and sample[offset] in _PROTO0_1_IGNORABLE_TRAILING_BYTES:
+                            offset += 1
+                        skipped_trivial_prefix = True
+                        break
+                    if not require_complete:
+                        continue
+                    if opcode.name == "FRAME":
+                        if not isinstance(arg, int):
+                            return False
+                        active_frame_end = max(active_frame_end, pos + _PICKLE_FRAME_OPCODE_BYTES + arg)
+                    elif opcode.name not in _PROTO0_1_TRIVIAL_LEADING_OPCODES:
+                        has_non_trivial_opcode = True
+                        if opcode.name in _PICKLE_SECURITY_RELEVANT_OPCODES:
+                            has_security_relevant_opcode = True
+                else:
+                    return False
+            except Exception:
                 return False
-            if sample[trivial_offset] in _BINARY_SECURITY_OPCODE_REQUIRING_EXISTING_STACK_BYTES:
-                return False
-            offset = trivial_offset
-            skipped_trivial_prefix = True
-            continue
-        stream.seek(offset)
-        active_frame_end = 0
-        opcode_count = 0
-        has_non_trivial_opcode = False
-        has_security_relevant_opcode = False
-        try:
-            for opcode, arg, pos in pickletools.genops(stream):
-                opcode_count += 1
-                if pos is None:
-                    continue
-                if opcode.name == "FRAME":
-                    if not isinstance(arg, int):
-                        return False
-                    active_frame_end = max(active_frame_end, pos + _PICKLE_FRAME_OPCODE_BYTES + arg)
-                elif opcode.name == "STOP":
-                    if opcode_count < 2 or active_frame_end > sample_length:
-                        return False
-                    if has_non_trivial_opcode:
-                        return has_security_relevant_opcode or not skipped_trivial_prefix
-                    offset = pos + 1
-                    while offset < sample_length and sample[offset] in _PROTO0_1_IGNORABLE_TRAILING_BYTES:
-                        offset += 1
-                    if offset >= sample_length:
-                        return False
-                    skipped_trivial_prefix = True
-                    break
-                elif opcode.name not in _PROTO0_1_TRIVIAL_LEADING_OPCODES:
-                    has_non_trivial_opcode = True
-                    if opcode.name in _PICKLE_SECURITY_RELEVANT_OPCODES:
-                        has_security_relevant_opcode = True
-            else:
-                return False
-        except Exception:
-            return False
-    return False
+        return False
+
+    return probe
+
+
+# Bind each mode once. Both wrappers and functools.partial can cost a
+# recursion level on Python 3.11, changing decisions near the stack limit.
+_has_security_relevant_pickle_opcode = _make_stream_probe(require_complete=False)
+_has_complete_pickle_stream_without_frame_stop_overrun = _make_stream_probe(require_complete=True)
 
 
 def _repeated_trivial_stream_offset(sample: bytes, offset: int) -> int:
@@ -3155,11 +2765,6 @@ def _looks_like_proto0_or_1_pickle(sample: bytes, *, sample_is_prefix: bool) -> 
         return True
 
     return sample.startswith(b"#") and matches_proto_stream(sample[1:])
-
-
-def _is_data_pickle_member(name: str) -> bool:
-    normalized = name.replace("\\", "/").lstrip("/").lower()
-    return normalized == "data.pkl" or normalized.endswith("/data.pkl")
 
 
 def _is_canonical_pytorch_zip_member_name(name: str) -> bool:
@@ -3481,7 +3086,7 @@ def _canonical_pytorch_tensor_rebuild_invocations_match(
     return bool(observed_invocations) and observed_invocations <= canonical_invocations
 
 
-def _complete_pickle_stream_payloads(payload: bytes) -> tuple[tuple[int, bytes], ...] | None:
+def _complete_pickle_stream_payloads(payload: bytes) -> list[tuple[int, bytes]] | None:
     streams: list[tuple[int, bytes]] = []
     opcode_count = 0
     stream = io.BytesIO(payload)
@@ -3498,37 +3103,7 @@ def _complete_pickle_stream_payloads(payload: bytes) -> tuple[tuple[int, bytes],
             streams.append((start, payload[start : stream.tell()]))
     except Exception:
         return None
-    return tuple(streams)
-
-
-def _merge_pytorch_storage_reference_parses(
-    parses: tuple[_PytorchStorageReferenceParse, ...],
-) -> _PytorchStorageReferenceParse:
-    referenced_keys: set[str] = set()
-    storage_refs_by_key: dict[str, _PytorchStorageRef] = {}
-    storage_global_positions: set[int] = set()
-    for parsed in parses:
-        if not parsed.parse_complete:
-            return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
-        for key, storage_ref in parsed.storage_refs_by_key.items():
-            existing_storage_ref = storage_refs_by_key.get(key)
-            if existing_storage_ref is not None and existing_storage_ref != storage_ref:
-                return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
-            storage_refs_by_key[key] = storage_ref
-        referenced_keys.update(parsed.referenced_keys)
-        storage_global_positions.update(parsed.storage_global_positions)
-    return _PytorchStorageReferenceParse(
-        referenced_keys=referenced_keys,
-        storage_refs_by_key=storage_refs_by_key,
-        storage_global_positions=storage_global_positions,
-        # Rebuild context is stream-local; only storage PID structure composes safely.
-        canonical_tensor_rebuild_invocations=set(),
-        parse_complete=True,
-        all_persistent_ids_are_pytorch_storage=all(parsed.all_persistent_ids_are_pytorch_storage for parsed in parses),
-        discarded_tracked_storage_references=any(parsed.discarded_tracked_storage_references for parsed in parses),
-        used_streaming_batch_compaction=any(parsed.used_streaming_batch_compaction for parsed in parses),
-        accepted_oversized_state_batch=any(parsed.accepted_oversized_state_batch for parsed in parses),
-    )
+    return streams
 
 
 def _pytorch_storage_keys_from_pickle_bytes(
@@ -3540,26 +3115,57 @@ def _pytorch_storage_keys_from_pickle_bytes(
 ) -> _PytorchStorageReferenceParse:
     pickle_streams = _complete_pickle_stream_payloads(pickle_data)
     if pickle_streams is None:
-        return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
-    if len(pickle_streams) > 1:
-        return _merge_pytorch_storage_reference_parses(
-            tuple(
-                _pytorch_storage_keys_from_pickle_bytes(
-                    stream_payload,
-                    opcode_budget_remaining=opcode_budget_remaining,
-                    deadline=deadline,
-                    position_offset=position_offset + stream_offset,
-                )
-                for stream_offset, stream_payload in pickle_streams
-            )
+        return _PytorchStorageReferenceParse()
+    if len(pickle_streams) <= 1:
+        return _parse_single_pytorch_storage_stream(
+            pickle_data,
+            opcode_budget_remaining=opcode_budget_remaining,
+            max_opcodes=_PYTORCH_STORAGE_TRUST_MAX_OPCODES,
+            deadline=deadline,
+            position_offset=position_offset,
         )
 
-    return _parse_single_pytorch_storage_stream(
-        pickle_data,
-        opcode_budget_remaining=opcode_budget_remaining,
-        max_opcodes=_PYTORCH_STORAGE_TRUST_MAX_OPCODES,
-        deadline=deadline,
-        position_offset=position_offset,
+    # Retain only cumulative PID evidence. Rebuild context is local to each stream.
+    parses = (
+        _pytorch_storage_keys_from_pickle_bytes(
+            payload,
+            opcode_budget_remaining=opcode_budget_remaining,
+            deadline=deadline,
+            position_offset=position_offset + offset,
+        )
+        for offset, payload in pickle_streams
+    )
+    references: dict[str, _PytorchStorageRef] = {}
+    keys: set[str] = set()
+    positions: set[int] = set()
+    complete = all_storage = True
+    discarded = compacted = oversized = False
+    for parsed in parses:
+        # Continue charging the shared opcode budget even after a failed proof.
+        if not complete or not parsed.parse_complete:
+            complete = False
+            continue
+        for key, reference in parsed.storage_refs_by_key.items():
+            if references.setdefault(key, reference) != reference:
+                complete = False
+                break
+        keys.update(parsed.referenced_keys)
+        positions.update(parsed.storage_global_positions)
+        all_storage &= parsed.all_persistent_ids_are_pytorch_storage
+        discarded |= parsed.discarded_tracked_storage_references
+        compacted |= parsed.used_streaming_batch_compaction
+        oversized |= parsed.accepted_oversized_state_batch
+    if not complete:
+        return _PytorchStorageReferenceParse()
+    return _PytorchStorageReferenceParse(
+        referenced_keys=keys,
+        storage_refs_by_key=references,
+        storage_global_positions=positions,
+        parse_complete=True,
+        all_persistent_ids_are_pytorch_storage=all_storage,
+        discarded_tracked_storage_references=discarded,
+        used_streaming_batch_compaction=compacted,
+        accepted_oversized_state_batch=oversized,
     )
 
 
@@ -3640,31 +3246,27 @@ def _parse_single_pytorch_storage_stream(
     accepted_oversized_state_batch = False
     provenance_nodes_inspected = 0
 
-    def invalidate_tensor_rebuild_proof() -> None:
-        nonlocal tensor_rebuild_proof_valid
+    def invalidate_tensor_rebuild_proof(*, discarded: bool = False) -> None:
+        nonlocal tensor_rebuild_proof_valid, discarded_tracked_storage_references
         tensor_rebuild_proof_valid = False
+        discarded_tracked_storage_references |= discarded
 
     def clear_stack_after_malformed_provenance(*discarded_values: object) -> None:
-        nonlocal canonical_batch_target, trusted_canonical_batch_seen, discarded_tracked_storage_references
+        nonlocal canonical_batch_target, trusted_canonical_batch_seen
 
-        if (
+        discarded = (
             any(value_contains_tracked_provenance(value) for value in discarded_values)
             or any(value_contains_tracked_provenance(value) for value in stack if value is not marker)
             or any(value_contains_tracked_provenance(value) for _key, value in canonical_batch_entries)
-        ):
-            discarded_tracked_storage_references = True
-        invalidate_tensor_rebuild_proof()
+        )
+        invalidate_tensor_rebuild_proof(discarded=discarded)
         stack.clear()
         canonical_batch_entries.clear()
         canonical_batch_target = None
         trusted_canonical_batch_seen = False
 
     def poison_stack_top() -> None:
-        nonlocal discarded_tracked_storage_references
-
-        if value_contains_tracked_provenance(stack[-1]):
-            discarded_tracked_storage_references = True
-        invalidate_tensor_rebuild_proof()
+        invalidate_tensor_rebuild_proof(discarded=value_contains_tracked_provenance(stack[-1]))
         stack[-1] = None
 
     def mutate_tracked_ordered_dict(value: _PytorchOrderedDictState) -> None:
@@ -3741,8 +3343,6 @@ def _parse_single_pytorch_storage_stream(
         )
 
     def apply_setitems_to_target(items: tuple[tuple[Any, Any], ...]) -> None:
-        nonlocal discarded_tracked_storage_references
-
         # Tuple keys may share nested tuples exponentially. Hashing them in
         # Python would bypass the retry's opcode, provenance, and time limits.
         if large_pid_provenance_remaining is not None and any(type(key) is not str for key, _value in items):
@@ -3770,8 +3370,7 @@ def _parse_single_pytorch_storage_stream(
             )
         )
         if canonical_storage_context and (items_contain_untrusted_storage or prior_state_contains_untrusted_storage):
-            discarded_tracked_storage_references = True
-            invalidate_tensor_rebuild_proof()
+            invalidate_tensor_rebuild_proof(discarded=True)
         if isinstance(stack[-1], _PytorchStorageRef):
             poison_stack_top()
         elif isinstance(stack[-1], _PytorchOrderedDictState):
@@ -3779,8 +3378,7 @@ def _parse_single_pytorch_storage_stream(
             target.contains_untrusted_storage = target.contains_untrusted_storage or items_contain_untrusted_storage
             for key, value in items:
                 if key in target.keys_with_tracked_provenance:
-                    discarded_tracked_storage_references = True
-                    invalidate_tensor_rebuild_proof()
+                    invalidate_tensor_rebuild_proof(discarded=True)
                 if value_contains_tracked_provenance(value):
                     target.keys_with_tracked_provenance.add(key)
                 else:
@@ -3791,15 +3389,14 @@ def _parse_single_pytorch_storage_stream(
                 stack[-1].contains_untrusted_storage |= items_contain_untrusted_storage
             for key, value in items:
                 if key in stack[-1] and value_contains_tracked_provenance(stack[-1][key]):
-                    discarded_tracked_storage_references = True
-                    invalidate_tensor_rebuild_proof()
+                    invalidate_tensor_rebuild_proof(discarded=True)
                 stack[-1][key] = value
         else:
             if any(
                 value_contains_tracked_provenance(key) or value_contains_tracked_provenance(value)
                 for key, value in items
             ):
-                discarded_tracked_storage_references = True
+                invalidate_tensor_rebuild_proof(discarded=True)
             poison_stack_top()
 
     def pop_marked_tuple(*, max_width: int = _PYTORCH_STORAGE_TRUST_MAX_TUPLE_WIDTH) -> tuple[Any, ...] | None:
@@ -3819,9 +3416,8 @@ def _parse_single_pytorch_storage_stream(
 
         if len(canonical_batch_entries) >= _PYTORCH_STORAGE_TRUST_MAX_STACK_DEPTH:
             return False
-        for marker_index in range(len(stack)):
-            item = stack[marker_index]
-            if item is not marker or marker_index == 0:
+        for marker_index, item in enumerate(stack):
+            if item is not marker or not marker_index:
                 continue
             target = stack[marker_index - 1]
             if not isinstance(target, dict | _PytorchOrderedDictState):
@@ -3877,9 +3473,7 @@ def _parse_single_pytorch_storage_stream(
         return key if key >= 0 else None
 
     def parse_binary_storage_id(pid: Any) -> _PytorchStorageRef | str | None:
-        if not isinstance(pid, tuple) or len(pid) < 4:
-            return None
-        if pid[0] != "storage":
+        if not isinstance(pid, tuple) or len(pid) < 4 or pid[0] != "storage":
             return None
         storage_type = pid[1]
         if not (
@@ -3888,22 +3482,15 @@ def _parse_single_pytorch_storage_stream(
         ):
             return None
         storage_key = _coerce_pickle_string_arg(pid[2])
-        if storage_key is None or storage_key == "":
-            return None
         location = _coerce_pickle_string_arg(pid[3])
-        if location is None:
+        if not storage_key or location is None:
             return None
         # PyTorch's v1 JIT writer appends a literal NONE for view metadata.
         has_view_field = legacy_module and not version_two_module
         if len(pid) != (6 if has_view_field else 5) or (has_view_field and pid[5] is not literal_none):
             return storage_key
         storage_size = pid[4]
-        if (
-            not isinstance(storage_size, int)
-            or isinstance(storage_size, bool)
-            or storage_size < 0
-            or storage_size > _PYTORCH_STORAGE_TRUST_MAX_TENSOR_INDEX
-        ):
+        if type(storage_size) is not int or not 0 <= storage_size <= _PYTORCH_STORAGE_TRUST_MAX_TENSOR_INDEX:
             return storage_key
         storage_global_positions.add(storage_type.position)
         return _PytorchStorageRef(
@@ -3921,10 +3508,8 @@ def _parse_single_pytorch_storage_stream(
             and len(args) == 6
             and isinstance(args[0], _PytorchStorageRef)
             and _pytorch_storage_ref_has_zip_size_proof(args[0])
-            and isinstance(args[1], int)
-            and not isinstance(args[1], bool)
-            and args[1] >= 0
-            and args[1] <= _PYTORCH_STORAGE_TRUST_MAX_TENSOR_INDEX
+            and type(args[1]) is int
+            and 0 <= args[1] <= _PYTORCH_STORAGE_TRUST_MAX_TENSOR_INDEX
             and _abstract_nonnegative_int_tuple(args[2])
             and _abstract_nonnegative_int_tuple(args[3])
             and len(args[2]) == len(args[3])
@@ -3934,35 +3519,23 @@ def _parse_single_pytorch_storage_stream(
         )
 
     def reduce_result(function: Any, args: Any, reduce_position: int) -> Any:
-        nonlocal discarded_tracked_storage_references
-
-        if isinstance(function, _PickleGlobalRef) and (function.module, function.name) == (
-            "collections",
-            "OrderedDict",
-        ):
+        target = (function.module, function.name) if isinstance(function, _PickleGlobalRef) else None
+        if target == ("collections", "OrderedDict"):
             if legacy_module and args != ():
                 raise ValueError("Unexpected TorchScript hook constructor arguments")
             if args != () and value_contains_tracked_provenance(args):
-                discarded_tracked_storage_references = True
-                invalidate_tensor_rebuild_proof()
+                invalidate_tensor_rebuild_proof(discarded=True)
             return _PytorchOrderedDictState() if args == () else None
-        if isinstance(function, _PickleGlobalRef) and (function.module, function.name) == (
-            "torch._utils",
-            "_rebuild_tensor_v2",
-        ):
+        if target == ("torch._utils", "_rebuild_tensor_v2"):
             if rebuild_tensor_v2_args_are_canonical(args):
                 canonical_tensor_rebuild_invocations.add((function.position, reduce_position))
                 return canonical_tensor
-            else:
-                if value_contains_tracked_provenance(args):
-                    discarded_tracked_storage_references = True
-                invalidate_tensor_rebuild_proof()
+            invalidate_tensor_rebuild_proof(discarded=value_contains_tracked_provenance(args))
             return None
         if legacy_module:
             raise ValueError("Unrecognized TorchScript reducer")
         if value_contains_tracked_provenance(function) or value_contains_tracked_provenance(args):
-            discarded_tracked_storage_references = True
-            invalidate_tensor_rebuild_proof()
+            invalidate_tensor_rebuild_proof(discarded=True)
         return None
 
     try:
@@ -3971,10 +3544,10 @@ def _parse_single_pytorch_storage_stream(
                 _check_pytorch_zip_deadline(deadline)
             if opcode_budget_remaining is not None:
                 if opcode_budget_remaining[0] <= 0:
-                    return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                    return _PytorchStorageReferenceParse()
                 opcode_budget_remaining[0] -= 1
             if opcode_count > max_opcodes:
-                return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                return _PytorchStorageReferenceParse()
             position = position_offset + (_pos if type(_pos) is int else 0)
             opcode_name = opcode.name
             if opcode_name in {"PROTO", "FRAME"}:
@@ -3988,25 +3561,29 @@ def _parse_single_pytorch_storage_stream(
                 )
             ):
                 # Reusing or replacing the root class memo would make its first GLOBAL ambiguous.
-                return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                return _PytorchStorageReferenceParse()
             if opcode_name == "STOP":
                 if legacy_module and (len(stack) != 1 or stack[0] is not legacy_built):
-                    return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                    return _PytorchStorageReferenceParse()
                 if canonical_batch_entries or (pending_uncanonical_metadata_batch and not trusted_canonical_batch_seen):
-                    return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                    return _PytorchStorageReferenceParse()
                 if (
                     stack
                     and isinstance(stack[-1], (tuple, list, dict, _PytorchOrderedDictState))
                     and canonical_tensor_rebuild_invocations
                     and (value_contains_tracked_provenance(stack[-1], storage_only=True))
                 ):
-                    discarded_tracked_storage_references = True
-                    invalidate_tensor_rebuild_proof()
+                    invalidate_tensor_rebuild_proof(discarded=True)
                 if any(value_contains_tracked_provenance(value) for value in stack[:-1] if value is not marker):
-                    discarded_tracked_storage_references = True
-                    invalidate_tensor_rebuild_proof()
+                    invalidate_tensor_rebuild_proof(discarded=True)
                 if not isinstance(_pos, int) or _pos + 1 != len(pickle_data):
-                    return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                    return _PytorchStorageReferenceParse()
+                continue
+            # These fixed-arity operations all discard the malformed stack on underflow.
+            if (opcode_name in {"STACK_GLOBAL", "APPEND", "REDUCE", "BUILD"} and len(stack) < 2) or (
+                opcode_name == "SETITEM" and len(stack) < 3
+            ):
+                clear_stack_after_malformed_provenance()
                 continue
             if opcode_name == "MARK":
                 stack.append(marker)
@@ -4026,7 +3603,7 @@ def _parse_single_pytorch_storage_stream(
                 }:
                     # PyTorch formats the original key into the member name.
                     # A bytes key b'0' does not address the text key's data/0.
-                    return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                    return _PytorchStorageReferenceParse()
                 stack.append(_coerce_pickle_string_arg(arg))
             elif opcode_name == "GLOBAL":
                 global_name = _coerce_pickle_string_arg(arg)
@@ -4035,17 +3612,13 @@ def _parse_single_pytorch_storage_stream(
                 else:
                     parts = global_name.split()
                     if large_pid_provenance_remaining is not None and global_name != " ".join(parts):
-                        return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                        return _PytorchStorageReferenceParse()
                     stack.append(_PickleGlobalRef(parts[0], parts[1], position) if len(parts) == 2 else None)
             elif opcode_name == "STACK_GLOBAL":
-                if len(stack) < 2:
-                    clear_stack_after_malformed_provenance()
-                    continue
                 name_value = stack.pop()
                 module_value = stack.pop()
                 if value_contains_tracked_provenance(name_value) or value_contains_tracked_provenance(module_value):
-                    discarded_tracked_storage_references = True
-                    invalidate_tensor_rebuild_proof()
+                    invalidate_tensor_rebuild_proof(discarded=True)
                 name = _coerce_pickle_string_arg(name_value)
                 module = _coerce_pickle_string_arg(module_value)
                 stack.append(
@@ -4068,23 +3641,18 @@ def _parse_single_pytorch_storage_stream(
                 if len(stack) < tuple_size:
                     clear_stack_after_malformed_provenance()
                     continue
-                tuple_items = stack[-tuple_size:]
-                del stack[-tuple_size:]
-                stack.append(tuple(tuple_items))
+                stack[-tuple_size:] = [tuple(stack[-tuple_size:])]
             elif opcode_name == "DICT":
                 dict_items = pop_marked_tuple()
                 if dict_items is None or len(dict_items) % 2 != 0:
                     clear_stack_after_malformed_provenance(*(dict_items or ()))
                 else:
                     built_dict = _PytorchDictionaryState()
-                    for index in range(0, len(dict_items), 2):
-                        key = dict_items[index]
-                        value = dict_items[index + 1]
+                    for key, value in zip(dict_items[::2], dict_items[1::2], strict=True):
                         if large_pid_provenance_remaining is not None and type(key) is not str:
                             raise ValueError("PyTorch tensor batch contains a non-text dictionary key")
                         if key in built_dict and value_contains_tracked_provenance(built_dict[key]):
-                            discarded_tracked_storage_references = True
-                            invalidate_tensor_rebuild_proof()
+                            invalidate_tensor_rebuild_proof(discarded=True)
                         if value_contains_tracked_provenance(key, storage_only=True) or (
                             value is not canonical_tensor
                             and value_contains_tracked_provenance(value, storage_only=True)
@@ -4096,10 +3664,8 @@ def _parse_single_pytorch_storage_stream(
                 stack.append(arg)
             elif opcode_name == "NONE":
                 stack.append(literal_none if legacy_module else None)
-            elif opcode_name == "NEWTRUE":
-                stack.append(True)
-            elif opcode_name == "NEWFALSE":
-                stack.append(False)
+            elif opcode_name in {"NEWTRUE", "NEWFALSE"}:
+                stack.append(opcode_name == "NEWTRUE")
             elif opcode_name in {"BINPUT", "LONG_BINPUT", "PUT", "MEMOIZE"}:
                 key = len(memo) if opcode_name == "MEMOIZE" else memo_key(arg)
                 if key is not None and stack and key not in memo:
@@ -4114,35 +3680,28 @@ def _parse_single_pytorch_storage_stream(
                 else:
                     stack.append(memo[key])
             elif opcode_name == "POP":
-                if stack:
-                    popped_value = stack.pop()
-                    if value_contains_tracked_provenance(popped_value):
-                        discarded_tracked_storage_references = True
-                        invalidate_tensor_rebuild_proof()
-                else:
+                if not stack:
                     invalidate_tensor_rebuild_proof()
+                elif value_contains_tracked_provenance(stack.pop()):
+                    invalidate_tensor_rebuild_proof(discarded=True)
             elif opcode_name == "POP_MARK":
                 popped_values = pop_marked_tuple()
                 if popped_values is None:
                     clear_stack_after_malformed_provenance()
                 elif any(value_contains_tracked_provenance(value) for value in popped_values):
-                    discarded_tracked_storage_references = True
-                    invalidate_tensor_rebuild_proof()
+                    invalidate_tensor_rebuild_proof(discarded=True)
             elif opcode_name == "DUP":
                 if stack:
                     stack.append(stack[-1])
                 else:
                     invalidate_tensor_rebuild_proof()
             elif opcode_name == "APPEND":
-                if len(stack) < 2:
-                    clear_stack_after_malformed_provenance()
-                    continue
                 value = stack.pop()
                 if isinstance(stack[-1], list):
                     stack[-1].append(value)
                 else:
                     if value_contains_tracked_provenance(value):
-                        discarded_tracked_storage_references = True
+                        invalidate_tensor_rebuild_proof(discarded=True)
                     poison_stack_top()
             elif opcode_name == "APPENDS":
                 appended_items = pop_marked_tuple(
@@ -4159,55 +3718,45 @@ def _parse_single_pytorch_storage_stream(
                     stack[-1].extend(appended_items)
                 else:
                     if any(value_contains_tracked_provenance(value) for value in appended_items):
-                        discarded_tracked_storage_references = True
+                        invalidate_tensor_rebuild_proof(discarded=True)
                     poison_stack_top()
-            elif opcode_name == "SETITEM":
-                if len(stack) < 3:
-                    clear_stack_after_malformed_provenance()
-                    continue
-                value = stack.pop()
-                key = stack.pop()
-                setitem_has_canonical_tensor = setitems_entry_contains_canonical_tensor(value)
-                apply_setitems_to_target(((key, value),))
-                if setitem_has_canonical_tensor:
-                    trusted_canonical_batch_seen = True
-                    pending_uncanonical_metadata_batch = False
-            elif opcode_name == "SETITEMS":
-                setitem_items = pop_marked_tuple(max_width=_PYTORCH_STORAGE_TRUST_MAX_STACK_DEPTH)
-                if setitem_items is None or not stack:
-                    clear_stack_after_malformed_provenance(*(setitem_items or ()))
-                    continue
-                if len(setitem_items) % 2 != 0:
-                    if setitem_items[0] is not canonical_batch_placeholder or stack[-1] is not canonical_batch_target:
-                        clear_stack_after_malformed_provenance(*setitem_items)
-                        continue
-                    remaining_items = setitem_items[1:]
-                    if (
-                        len(canonical_batch_entries) + len(remaining_items) // 2
-                        > _PYTORCH_STORAGE_TRUST_MAX_STACK_DEPTH
-                    ):
-                        return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
-                    setitem_pairs = tuple(canonical_batch_entries) + tuple(
-                        (remaining_items[index], remaining_items[index + 1])
-                        for index in range(0, len(remaining_items), 2)
-                    )
-                    canonical_batch_entries.clear()
-                    canonical_batch_target = None
+            elif opcode_name in {"SETITEM", "SETITEMS"}:
+                setitem_pairs: tuple[tuple[Any, Any], ...]
+                if opcode_name == "SETITEM":
+                    value = stack.pop()
+                    setitem_pairs = ((stack.pop(), value),)
+                    batch_has_canonical_tensor = setitems_entry_contains_canonical_tensor(value)
                 else:
-                    setitem_pairs = tuple(
-                        (setitem_items[index], setitem_items[index + 1]) for index in range(0, len(setitem_items), 2)
+                    items = pop_marked_tuple(max_width=_PYTORCH_STORAGE_TRUST_MAX_STACK_DEPTH)
+                    if items is None or not stack:
+                        clear_stack_after_malformed_provenance(*(items or ()))
+                        continue
+                    # Only a compacted batch has a leading placeholder. A nested
+                    # even-width batch must leave the outer entries untouched.
+                    compacted = len(items) % 2 == 1
+                    if compacted:
+                        if items[0] is not canonical_batch_placeholder or stack[-1] is not canonical_batch_target:
+                            clear_stack_after_malformed_provenance(*items)
+                            continue
+                        items = items[1:]
+                        if len(canonical_batch_entries) + len(items) // 2 > _PYTORCH_STORAGE_TRUST_MAX_STACK_DEPTH:
+                            return _PytorchStorageReferenceParse()
+                    setitem_pairs = tuple(zip(items[::2], items[1::2], strict=True))
+                    if compacted:
+                        setitem_pairs = tuple(canonical_batch_entries) + setitem_pairs
+                        canonical_batch_entries.clear()
+                        canonical_batch_target = None
+                    batch_has_canonical_tensor = any(
+                        setitems_entry_contains_canonical_tensor(value) for _key, value in setitem_pairs
                     )
-                batch_has_canonical_tensor = any(
-                    setitems_entry_contains_canonical_tensor(value) for _key, value in setitem_pairs
-                )
-                if len(setitem_pairs) * 2 > _PYTORCH_STORAGE_TRUST_MAX_TUPLE_WIDTH:
-                    accepted_oversized_state_batch = True
-                    if not tensor_rebuild_proof_valid or not all(
-                        setitems_entry_is_safe(key, value) for key, value in setitem_pairs
-                    ):
-                        return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
-                    if not batch_has_canonical_tensor and not trusted_canonical_batch_seen:
-                        pending_uncanonical_metadata_batch = True
+                    if len(setitem_pairs) * 2 > _PYTORCH_STORAGE_TRUST_MAX_TUPLE_WIDTH:
+                        accepted_oversized_state_batch = True
+                        if not tensor_rebuild_proof_valid or not all(
+                            setitems_entry_is_safe(key, value) for key, value in setitem_pairs
+                        ):
+                            return _PytorchStorageReferenceParse()
+                        if not batch_has_canonical_tensor and not trusted_canonical_batch_seen:
+                            pending_uncanonical_metadata_batch = True
                 apply_setitems_to_target(setitem_pairs)
                 if batch_has_canonical_tensor:
                     trusted_canonical_batch_seen = True
@@ -4237,9 +3786,6 @@ def _parse_single_pytorch_storage_stream(
                     storage_ref = None
                 stack.append(storage_ref)
             elif opcode_name == "REDUCE":
-                if len(stack) < 2:
-                    clear_stack_after_malformed_provenance()
-                    continue
                 args = stack.pop()
                 function = stack.pop()
                 stack.append(reduce_result(function, args, position))
@@ -4250,12 +3796,9 @@ def _parse_single_pytorch_storage_stream(
                     or not isinstance(stack[0], _PickleGlobalRef)
                     or (stack[0].module, stack[0].name) != ("__torch__", "Module")
                 ):
-                    return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                    return _PytorchStorageReferenceParse()
                 stack[:] = [legacy_instance]
             elif opcode_name == "BUILD":
-                if len(stack) < 2:
-                    clear_stack_after_malformed_provenance()
-                    continue
                 state = stack.pop()
                 obj = stack.pop()
                 if legacy_module:
@@ -4269,32 +3812,29 @@ def _parse_single_pytorch_storage_stream(
                         or (declared_parameters is not None and state.keys() != declared_parameters)
                         or not all(type(k) is str and v is canonical_tensor for k, v in state.items())
                     ):
-                        return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                        return _PytorchStorageReferenceParse()
                     stack.append(legacy_built)
                 elif isinstance(obj, _PytorchStorageRef):
-                    discarded_tracked_storage_references = True
-                    invalidate_tensor_rebuild_proof()
+                    invalidate_tensor_rebuild_proof(discarded=True)
                     stack.append(None)
                 elif isinstance(obj, _PytorchOrderedDictState):
                     if state is not None:
                         if value_contains_tracked_provenance(state, storage_only=True):
-                            discarded_tracked_storage_references = True
-                            invalidate_tensor_rebuild_proof()
+                            invalidate_tensor_rebuild_proof(discarded=True)
                         mutate_tracked_ordered_dict(obj)
                     stack.append(obj)
                 else:
                     if value_contains_tracked_provenance(obj) or value_contains_tracked_provenance(state):
-                        discarded_tracked_storage_references = True
-                        invalidate_tensor_rebuild_proof()
+                        invalidate_tensor_rebuild_proof(discarded=True)
                     stack.append(obj if state is None else None)
             else:
                 clear_stack_after_malformed_provenance()
             if not within_limits():
-                return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+                return _PytorchStorageReferenceParse()
     except _PytorchZipDeadlineExceeded:
         raise
     except Exception:
-        return _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
+        return _PytorchStorageReferenceParse()
     return _PytorchStorageReferenceParse(
         referenced_keys=referenced_keys,
         storage_refs_by_key=storage_refs_by_key,
@@ -4311,39 +3851,19 @@ def _parse_single_pytorch_storage_stream(
     )
 
 
-def _pytorch_zip_storage_reference_validation_notice(
-    *,
-    source: str,
-    data_pkl_member: str,
-    message: str,
-    code: str,
-    details: dict[str, Any],
-) -> Notice:
-    return Notice(
-        message=message,
-        severity=Severity.INFO,
-        location=f"{source}:{data_pkl_member}",
-        code=code,
-        details={
-            "data_pkl_member": data_pkl_member,
-            "analysis_incomplete": True,
-            **details,
-        },
-    )
+def _zip_coverage_notice(location: str, code: str, message: str, **details: Any) -> Notice:
+    """Record an incomplete ZIP check, including its exact archive or member location."""
+    return Notice(message=message, location=location, code=code, details={**details, "analysis_incomplete": True})
 
 
 def _pytorch_zip_member_probe_notice(*, source: str, entry: zipfile.ZipInfo, error: Exception) -> Notice:
-    return Notice(
-        message=f"Could not inspect PyTorch ZIP member for hidden pickle payloads: {error!s}",
-        severity=Severity.INFO,
-        location=f"{source}:{entry.filename}",
-        code="pytorch_zip_member_probe_failed",
-        details={
-            "member_name": entry.filename,
-            "member_size": entry.file_size,
-            "exception_type": type(error).__name__,
-            "analysis_incomplete": True,
-        },
+    return _zip_coverage_notice(
+        f"{source}:{entry.filename}",
+        "pytorch_zip_member_probe_failed",
+        f"Could not inspect PyTorch ZIP member for hidden pickle payloads: {error!s}",
+        member_name=entry.filename,
+        member_size=entry.file_size,
+        exception_type=type(error).__name__,
     )
 
 
@@ -4359,15 +3879,7 @@ def _pytorch_zip_notice_report(
         source=source,
         status=ScanStatus.INCONCLUSIVE,
         verdict=SafetyVerdict.UNKNOWN,
-        notices=(
-            Notice(
-                message=message,
-                severity=Severity.INFO,
-                location=source,
-                code=code,
-                details={"container_type": "pytorch_zip", **details},
-            ),
-        ),
+        notices=(_zip_coverage_notice(source, code, message, container_type="pytorch_zip", **details),),
         coverage=CoverageSummary(
             bytes_scanned=0,
             bytes_total=size,
@@ -4390,7 +3902,6 @@ def _pytorch_zip_entry_limit_report(*, source: str, size: int, entry_count: int)
         details={
             "entry_count": entry_count,
             "max_entries": _MAX_PYTORCH_ZIP_ENTRIES,
-            "analysis_incomplete": True,
         },
     )
 
@@ -4402,22 +3913,16 @@ def _pytorch_zip_pickle_discovery_probe_budget_notice(
     probed_member_count: int,
     skipped_entries: list[zipfile.ZipInfo],
 ) -> Notice:
-    return Notice(
-        message=(
-            "PyTorch ZIP analysis stopped hidden pickle-member discovery because the archive exceeds the "
-            "standalone aggregate decompressed probe-byte budget"
-        ),
-        severity=Severity.INFO,
-        location=source,
-        code="pytorch_zip_pickle_discovery_probe_budget",
-        details={
-            "probe_bytes_read": probe_bytes_read,
-            "max_probe_bytes": _MAX_PYTORCH_ZIP_PICKLE_DISCOVERY_PROBE_BYTES,
-            "probed_member_count": probed_member_count,
-            "skipped_member_count": len(skipped_entries),
-            "skipped_members": [entry.filename for entry in skipped_entries[:10]],
-            "analysis_incomplete": True,
-        },
+    return _zip_coverage_notice(
+        source,
+        "pytorch_zip_pickle_discovery_probe_budget",
+        "PyTorch ZIP analysis stopped hidden pickle-member discovery because the archive exceeds the "
+        "standalone aggregate decompressed probe-byte budget",
+        probe_bytes_read=probe_bytes_read,
+        max_probe_bytes=_MAX_PYTORCH_ZIP_PICKLE_DISCOVERY_PROBE_BYTES,
+        probed_member_count=probed_member_count,
+        skipped_member_count=len(skipped_entries),
+        skipped_members=[entry.filename for entry in skipped_entries[:10]],
     )
 
 
@@ -4500,7 +4005,7 @@ def _combine_call_graph_source_fingerprint_private_metadata(
             continue
         combined = _merge_call_graph_source_fingerprint_metadata(combined, fingerprint_metadata)
     if missing_member_fingerprints:
-        combined = dict(combined or {})
+        combined = combined or {}
         combined.pop("source_independent", None)
         combined.pop("critical_references_covered", None)
         combined["reusable"] = False
@@ -4518,70 +4023,48 @@ _CALL_GRAPH_FINGERPRINT_MAPPING_KEYS = (
 )
 
 
-def _merge_call_graph_fingerprint_mapping(
-    existing: Mapping[str, Any] | None,
-    incoming: Mapping[str, Any],
-    key: str,
-) -> tuple[dict[str, Any], bool]:
-    existing_value = existing.get(key) if existing is not None else None
-    incoming_value = incoming.get(key)
-    merged = dict(existing_value) if isinstance(existing_value, Mapping) else {}
-    conflict = False
-    if isinstance(incoming_value, Mapping):
-        for item_key, value in incoming_value.items():
-            if item_key in merged and merged[item_key] != value:
-                conflict = True
-            else:
-                merged[item_key] = value
-    return merged, conflict
-
-
 def _merge_call_graph_source_fingerprint_metadata(
-    existing: Mapping[str, Any] | None,
+    combined: dict[str, Any] | None,
     incoming: Mapping[str, Any],
 ) -> dict[str, Any]:
-    incoming_is_source_independent = _is_source_independent_call_graph_fingerprint_metadata(incoming)
-    existing_is_source_independent = existing is not None and _is_source_independent_call_graph_fingerprint_metadata(
-        existing
-    )
-    if incoming_is_source_independent and existing_is_source_independent:
-        return _source_independent_call_graph_fingerprint_metadata(
-            critical_references=(
-                incoming.get("critical_references_covered") is True
-                or (existing or {}).get("critical_references_covered") is True
+    """Extend the archive's own bindings without copying prior members on every merge."""
+    if _is_source_independent_call_graph_fingerprint_metadata(incoming):
+        if combined is None:
+            return dict(incoming)
+        if _is_source_independent_call_graph_fingerprint_metadata(combined):
+            return _source_independent_call_graph_fingerprint_metadata(
+                critical_references=(
+                    incoming.get("critical_references_covered") is True
+                    or combined.get("critical_references_covered") is True
+                )
             )
-        )
-    if incoming_is_source_independent:
-        return dict(existing) if existing is not None else dict(incoming)
-    if existing_is_source_independent:
-        return dict(incoming)
+        return combined
 
-    merged = dict(existing or {})
-    mapping_conflict = False
+    if combined is not None and _is_source_independent_call_graph_fingerprint_metadata(combined):
+        # A source-sensitive snapshot supersedes an independent proof. Own its mutable tables.
+        return {key: dict(value) if isinstance(value, Mapping) else value for key, value in incoming.items()}
+
+    contexts = {key: incoming.get(key) for key in ("search_context", "resolution_context")}
+    compatible = combined is None or not any(combined.get(key) != value for key, value in contexts.items())
+    reusable = incoming.get("reusable") is True and (combined is None or combined.get("reusable") is True)
+    if combined is None:
+        combined = {}
     for key in _CALL_GRAPH_FINGERPRINT_MAPPING_KEYS:
-        merged[key], conflict = _merge_call_graph_fingerprint_mapping(existing, incoming, key)
-        mapping_conflict = mapping_conflict or conflict
+        if not isinstance(combined.get(key), dict):
+            combined[key] = {}
+        bindings = combined[key]
+        additions = incoming.get(key)
+        if isinstance(additions, Mapping):
+            for name, value in additions.items():
+                if name in bindings and bindings[name] != value:
+                    reusable = False
+                else:
+                    bindings[name] = value
 
-    existing_search_context = existing.get("search_context") if existing is not None else incoming.get("search_context")
-    incoming_search_context = incoming.get("search_context")
-    existing_resolution_context = (
-        existing.get("resolution_context") if existing is not None else incoming.get("resolution_context")
-    )
-    incoming_resolution_context = incoming.get("resolution_context")
-    context_conflict = existing is not None and (
-        existing_search_context != incoming_search_context or existing_resolution_context != incoming_resolution_context
-    )
-    if context_conflict:
-        merged["reusable"] = False
-    else:
-        merged["search_context"] = incoming_search_context
-        merged["resolution_context"] = incoming_resolution_context
-        merged["reusable"] = incoming.get("reusable") is True and not mapping_conflict
-        if existing is not None:
-            merged["reusable"] = merged["reusable"] and existing.get("reusable") is True
-    if mapping_conflict:
-        merged["reusable"] = False
-    return merged
+    if compatible:
+        combined.update(contexts)
+    combined["reusable"] = reusable and compatible
+    return combined
 
 
 def _combine_status(member_reports: list[PickleReport], notices: tuple[Notice, ...]) -> ScanStatus:
@@ -4667,94 +4150,58 @@ def _without_unproven_oversized_frame_tamper(
     )
 
 
-def _with_truncated_stream_notice(
+def _with_incomplete_stream(
     report: PickleReport,
     *,
     source: str,
-    bytes_scanned: int,
+    bytes_read: int,
     bytes_total: int | None,
-    max_read_bytes: int,
+    limit: int,
     stream_start_offset: int,
+    status: ScanStatus,
 ) -> PickleReport:
     report = _without_unproven_oversized_frame_tamper(
         report,
         bytes_total=bytes_total,
         stream_start_offset=stream_start_offset,
     )
-    details = {"bytes_scanned": bytes_scanned}
-    if bytes_total is None:
-        message = "Unbounded pickle stream scan stopped at configured byte limit"
-        code = "unbounded_stream_truncated"
-        details["max_unbounded_stream_read_bytes"] = max_read_bytes
-    else:
-        message = "Known-size pickle stream coverage could not be proven complete"
-        code = "known_stream_truncated"
-        details.update(bytes_total=bytes_total, max_known_stream_read_bytes=max_read_bytes)
-    details["analysis_incomplete"] = True
-    notices = (
-        *report.notices,
-        Notice(message=message, severity=Severity.INFO, location=source, code=code, details=details),
-    )
-    verdict = SafetyVerdict.UNKNOWN if report.verdict == SafetyVerdict.CLEAN else report.verdict
-    return replace(
-        report,
-        status=ScanStatus.INCONCLUSIVE,
-        verdict=verdict,
-        notices=notices,
-        coverage=CoverageSummary(
-            bytes_scanned=report.coverage.bytes_scanned,
-            bytes_total=bytes_total,
-            opcode_count=report.coverage.opcode_count,
-            raw_scan_complete=False,
-            opcode_scan_complete=False,
-        ),
-        metadata={**report.metadata, "analysis_incomplete": True},
-    )
-
-
-def _with_short_read_error(
-    report: PickleReport,
-    *,
-    source: str,
-    error: _StreamShortReadError,
-    stream_start_offset: int,
-) -> PickleReport:
-    report = _without_unproven_oversized_frame_tamper(
-        report,
-        bytes_total=error.expected_size,
-        stream_start_offset=stream_start_offset,
-    )
-    errors = (
-        *report.errors,
-        ScanError(
-            message=f"Could not read pickle stream: {error!s}",
+    metadata = {**report.metadata, "analysis_incomplete": True}
+    notices, errors = report.notices, report.errors
+    bytes_scanned = report.coverage.bytes_scanned
+    if status == ScanStatus.ERROR:
+        short_read = _StreamShortReadError()
+        bytes_scanned = max(bytes_scanned, bytes_read)
+        metadata.update(stream_short_read=True, stream_bytes_read=bytes_read, stream_expected_size=bytes_total)
+        error = ScanError(
+            message=f"Could not read pickle stream: {short_read!s}",
             category="short_read",
             location=source,
-            exception_type=type(error).__name__,
-            details={
-                "bytes_read": error.bytes_read,
-                "expected_size": error.expected_size,
-                "analysis_incomplete": True,
-            },
-        ),
-    )
-    verdict = SafetyVerdict.UNKNOWN if report.verdict == SafetyVerdict.CLEAN else report.verdict
-    metadata = {
-        **report.metadata,
-        "analysis_incomplete": True,
-        "stream_short_read": True,
-        "stream_bytes_read": error.bytes_read,
-        "stream_expected_size": error.expected_size,
-    }
+            exception_type=type(short_read).__name__,
+            details={"bytes_read": bytes_read, "expected_size": bytes_total, "analysis_incomplete": True},
+        )
+        errors = (*errors, error)
+    else:
+        details = {"bytes_scanned": bytes_read}
+        if bytes_total is None:
+            message = "Unbounded pickle stream scan stopped at configured byte limit"
+            code = "unbounded_stream_truncated"
+            details["max_unbounded_stream_read_bytes"] = limit
+        else:
+            message = "Known-size pickle stream coverage could not be proven complete"
+            code = "known_stream_truncated"
+            details.update(bytes_total=bytes_total, max_known_stream_read_bytes=limit)
+        details["analysis_incomplete"] = True
+        notices = (*notices, Notice(message=message, location=source, code=code, details=details))
     return replace(
         report,
-        status=ScanStatus.ERROR,
-        verdict=verdict,
+        status=status,
+        verdict=SafetyVerdict.UNKNOWN if report.verdict == SafetyVerdict.CLEAN else report.verdict,
+        notices=notices,
         errors=errors,
-        coverage=CoverageSummary(
-            bytes_scanned=max(report.coverage.bytes_scanned, error.bytes_read),
-            bytes_total=error.expected_size,
-            opcode_count=report.coverage.opcode_count,
+        coverage=replace(
+            report.coverage,
+            bytes_scanned=bytes_scanned,
+            bytes_total=bytes_total,
             raw_scan_complete=False,
             opcode_scan_complete=False,
         ),
@@ -4765,29 +4212,27 @@ def _with_short_read_error(
 def _scan_error_report(
     *,
     source: str,
-    message: str,
     category: str,
     exception: Exception,
     bytes_total: int | None,
+    message: str | None = None,
+    details: Mapping[str, Any] | None = None,
+    metadata: Mapping[str, Any] | None = None,
 ) -> PickleReport:
+    error = ScanError(
+        message=message if message is not None else str(exception),
+        category=category,
+        location=source,
+        exception_type=type(exception).__name__,
+        details=details or {},
+    )
     return PickleReport(
         source=source,
         status=ScanStatus.ERROR,
         verdict=SafetyVerdict.UNKNOWN,
-        errors=(
-            ScanError(
-                message=message,
-                category=category,
-                location=source,
-                exception_type=type(exception).__name__,
-            ),
-        ),
-        coverage=CoverageSummary(
-            bytes_scanned=0,
-            bytes_total=bytes_total,
-            raw_scan_complete=False,
-            opcode_scan_complete=False,
-        ),
+        errors=(error,),
+        coverage=CoverageSummary(bytes_total=bytes_total, raw_scan_complete=False, opcode_scan_complete=False),
+        metadata=metadata or {},
     )
 
 
@@ -4887,62 +4332,56 @@ def _with_canonical_pytorch_storage_persistent_id_metadata(
     if not any(finding.rule_code == "PERSISTENT_ID" for finding in report.findings):
         return report
     try:
-        storage_reference_parse = _pytorch_storage_keys_from_pickle_bytes(payload, position_offset=position_offset)
+        parsed = _pytorch_storage_keys_from_pickle_bytes(payload, position_offset=position_offset)
     except Exception:
-        storage_reference_parse = _PytorchStorageReferenceParse(set(), {}, set(), set(), False, False)
-    trusted_storage_keys = storage_reference_parse.referenced_keys
-    proven_canonical_storage_ids = (
-        storage_reference_parse.parse_complete
-        and storage_reference_parse.all_persistent_ids_are_pytorch_storage
-        and bool(trusted_storage_keys)
-    )
-    rust_canonical_storage_ids = _rust_pytorch_storage_persistent_id_flags_are_canonical(report)
-    storage_global_positions = storage_reference_parse.storage_global_positions
-    single_storage_key = next(iter(trusted_storage_keys)) if len(trusted_storage_keys) == 1 else None
+        parsed = _PytorchStorageReferenceParse()
+    keys = parsed.referenced_keys
+    proven = parsed.parse_complete and parsed.all_persistent_ids_are_pytorch_storage and bool(keys)
 
-    findings = tuple(
-        replace(
-            finding,
-            details=_canonical_pytorch_storage_persistent_id_details(
-                finding.details,
-                proven_canonical_storage_ids=proven_canonical_storage_ids,
-                rust_canonical_storage_ids=rust_canonical_storage_ids,
-                single_storage_key=single_storage_key,
-            ),
-        )
-        for finding in report.findings
-    )
-    metadata = report.to_dict()["metadata"]
-    import_references = metadata.get("import_references")
-    if isinstance(import_references, list):
-        metadata["import_references"] = [
-            _canonical_pytorch_storage_import_reference(
-                _mapping(reference),
-                proven_canonical_storage_ids=proven_canonical_storage_ids,
-                rust_canonical_storage_ids=rust_canonical_storage_ids,
-                storage_global_positions=storage_global_positions,
-            )
-            for reference in import_references
-        ]
-    return replace(
-        report,
-        findings=findings,
-        metadata=metadata,
-    )
+    # Native flags are an independent proof only if every flagged import is a known storage type.
+    references = _sequence(report.metadata.get("import_references"))
+    native = False
+    for item in references:
+        reference = _mapping(item)
+        if reference.get("pytorch_storage_persistent_id") is True:
+            native = _is_storage_global(reference)
+            if not native:
+                break
 
-
-def _rust_pytorch_storage_persistent_id_flags_are_canonical(report: PickleReport) -> bool:
-    flagged_reference_found = False
-    for raw_reference in _sequence(report.metadata.get("import_references")):
-        reference = _mapping(raw_reference)
-        if reference.get("pytorch_storage_persistent_id") is not True:
+    # The report is frozen. Reuse unrelated findings instead of serializing and rebuilding them.
+    findings = list(report.findings)
+    for index, finding in enumerate(findings):
+        if finding.details.get("opcode") not in {"BINPERSID", "PERSID"}:
             continue
-        flagged_reference_found = True
-        module = reference.get("module")
-        name = reference.get("name")
-        if type(module) is not str or type(name) is not str or (module, name) not in _PYTORCH_STORAGE_GLOBALS:
-            return False
-    return flagged_reference_found
+        details = dict(finding.details)
+        if proven:
+            details["pytorch_storage_persistent_id"] = True
+            if len(keys) == 1:
+                details["pytorch_storage_key"] = next(iter(keys))
+        elif native and details.get("pytorch_storage_persistent_id") is True:
+            continue
+        else:
+            details.pop("pytorch_storage_persistent_id", None)
+            details.pop("pytorch_storage_key", None)
+        findings[index] = replace(finding, details=details)
+
+    metadata = dict(report.metadata)
+    if references:
+        metadata["import_references"] = tuple(
+            _canonical_pytorch_storage_import_reference(
+                _mapping(item),
+                proven_canonical_storage_ids=proven,
+                rust_canonical_storage_ids=native,
+                storage_global_positions=parsed.storage_global_positions,
+            )
+            for item in references
+        )
+    return replace(report, findings=tuple(findings), metadata=metadata)
+
+
+def _is_storage_global(reference: Mapping[str, Any]) -> bool:
+    module, name = reference.get("module"), reference.get("name")
+    return type(module) is str and type(name) is str and (module, name) in _PYTORCH_STORAGE_GLOBALS
 
 
 def _canonical_pytorch_storage_import_reference(
@@ -4953,39 +4392,13 @@ def _canonical_pytorch_storage_import_reference(
     storage_global_positions: set[int],
 ) -> dict[str, Any]:
     normalized = dict(reference)
-    module = normalized.get("module")
-    name = normalized.get("name")
-    if type(module) is str and type(name) is str and (module, name) in _PYTORCH_STORAGE_GLOBALS:
-        if rust_canonical_storage_ids and normalized.get("pytorch_storage_persistent_id") is True:
-            return normalized
-        if proven_canonical_storage_ids and _optional_int(normalized.get("position")) in storage_global_positions:
-            normalized["pytorch_storage_persistent_id"] = True
-        else:
-            normalized.pop("pytorch_storage_persistent_id", None)
-        return normalized
-    normalized.pop("pytorch_storage_persistent_id", None)
-    return normalized
-
-
-def _canonical_pytorch_storage_persistent_id_details(
-    details: Mapping[str, Any],
-    *,
-    proven_canonical_storage_ids: bool,
-    rust_canonical_storage_ids: bool,
-    single_storage_key: str | None,
-) -> dict[str, Any]:
-    normalized = dict(details)
-    if normalized.get("opcode") not in {"BINPERSID", "PERSID"}:
-        return normalized
-    if proven_canonical_storage_ids:
+    if _is_storage_global(reference) and (
+        (rust_canonical_storage_ids and reference.get("pytorch_storage_persistent_id") is True)
+        or (proven_canonical_storage_ids and _optional_int(reference.get("position")) in storage_global_positions)
+    ):
         normalized["pytorch_storage_persistent_id"] = True
-        if single_storage_key is not None:
-            normalized["pytorch_storage_key"] = single_storage_key
-        return normalized
-    if rust_canonical_storage_ids and normalized.get("pytorch_storage_persistent_id") is True:
-        return normalized
-    normalized.pop("pytorch_storage_persistent_id", None)
-    normalized.pop("pytorch_storage_key", None)
+    else:
+        normalized.pop("pytorch_storage_persistent_id", None)
     return normalized
 
 
@@ -5076,38 +4489,49 @@ def _is_source_independent_call_graph_fingerprint_metadata(metadata: Mapping[str
     )
 
 
+@dataclass(kw_only=True)
+class _ImportProofs:
+    """Evidence local to one report. Each set starts empty until its analysis supplies proof."""
+
+    safe_numpy_reconstruct: bool = False
+    invoked_positions: frozenset[int] = frozenset()
+    analyzed_positions: frozenset[int] = frozenset()
+    reconstruction_positions: frozenset[int] = frozenset()
+    trusted_invocation_positions: frozenset[int] = frozenset()
+    load_safe_modules: frozenset[str] = frozenset()
+    inert_modules: frozenset[str] = frozenset()
+    trusted_references: frozenset[tuple[str, str]] = frozenset()
+
+
 def _with_call_graph_findings(report: PickleReport, *, payload: bytes | None = None) -> PickleReport:
     import_references = report.metadata.get("import_references")
     callable_invocations = report.metadata.get("callable_invocations", ())
-    suppress_safe_numpy_reconstruct = _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload)
+    proofs = _ImportProofs(safe_numpy_reconstruct=_pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload))
     enrichment_errors: list[tuple[str, Exception]] = []
-    source_fingerprints: Mapping[str, Any] | None = None
-    inert_initialization_modules: frozenset[str] = frozenset()
-    trusted_import_references: frozenset[tuple[str, str]] = frozenset()
-    trusted_invocation_global_positions: frozenset[int] = frozenset()
-    analyzed_invocation_global_positions: frozenset[int] = frozenset()
-    invocation_load_safe_modules: frozenset[str] = frozenset()
+
+    @contextmanager
+    def analysis(name: str) -> Iterator[None]:
+        """Keep independent checks running, recording failures for the incomplete report."""
+        try:
+            yield
+        except Exception as error:
+            enrichment_errors.append((name, error))
+
     safe_getattr_reconstruction_keys: frozenset[tuple[int, int]] = frozenset()
     source_snapshot_stable = True
     ordinary_checkpoint_positions: frozenset[tuple[int, str, str]] = frozenset()
     callable_invocations_complete = not bool(report.metadata.get("callable_invocations_truncated"))
     non_allowlisted_global_imports_complete = not bool(report.metadata.get("non_allowlisted_global_imports_truncated"))
     try:
-        invoked_global_positions, trusted_reconstruction_global_positions = _classify_invocation_positions(
-            callable_invocations
-        )
+        proofs.invoked_positions, proofs.reconstruction_positions = _classify_invocation_positions(callable_invocations)
     except Exception as error:
-        invoked_global_positions = frozenset()
-        trusted_reconstruction_global_positions = frozenset()
         callable_invocations_complete = False
         enrichment_errors.append(("python_import_invocation_classification", error))
     with shared_source_sensitive_caches():
         report_generation = _begin_shared_source_report()
         call_graph_limit_exceeded = has_unanalyzed_call_graph_import_references(import_references)
-        try:
+        with analysis("python_import_allowlist_origin"):
             report = _with_untrusted_allowlisted_import_findings(report, import_references)
-        except Exception as error:
-            enrichment_errors.append(("python_import_allowlist_origin", error))
         try:
             call_graph_findings = find_dangerous_call_graphs(import_references, callable_invocations)
         except _CallGraphAnalysisLimitError as error:
@@ -5133,59 +4557,29 @@ def _with_call_graph_findings(report: PickleReport, *, payload: bytes | None = N
         except Exception as error:
             unanalyzed_references = ()
             enrichment_errors.append(("python_call_graph_source_unavailable", error))
-        try:
-            analyzed_invocation_global_positions = find_analyzed_callable_call_graph_global_positions(
-                callable_invocations
-            )
+        with analysis("python_import_invocation_analysis"):
+            proofs.analyzed_positions = find_analyzed_callable_call_graph_global_positions(callable_invocations)
             # Analysis deduplicates call shapes. Check positions even on records it skipped.
             for raw_invocation in _sequence(callable_invocations):
                 _optional_int(_mapping(raw_invocation).get("global_position"))
-        except Exception as error:
-            enrichment_errors.append(("python_import_invocation_analysis", error))
-        try:
-            trusted_invocation_global_positions = _proven_trusted_invocation_global_positions(callable_invocations)
-        except Exception as error:
-            enrichment_errors.append(("python_import_invocation_loaded_identity", error))
-        try:
-            invocation_load_safe_modules = _invocation_load_safe_modules(
-                callable_invocations,
-                invoked_global_positions,
-            )
-        except Exception as error:
-            enrichment_errors.append(("python_import_invocation_initialization", error))
-        try:
-            report = _with_untrusted_invoked_allowlisted_import_findings(
-                report,
-                import_references,
-                invoked_global_positions,
-                analyzed_invocation_global_positions,
-                invocation_load_safe_modules,
-                trusted_reconstruction_global_positions,
-                trusted_invocation_global_positions,
-                suppress_safe_numpy_reconstruct=suppress_safe_numpy_reconstruct,
-            )
-        except Exception as error:
-            enrichment_errors.append(("python_import_allowlist_loaded_identity", error))
-        try:
+        with analysis("python_import_invocation_loaded_identity"):
+            proofs.trusted_invocation_positions = _proven_trusted_invocation_global_positions(callable_invocations)
+        with analysis("python_import_invocation_initialization"):
+            proofs.load_safe_modules = _invocation_load_safe_modules(callable_invocations, proofs.invoked_positions)
+        with analysis("python_import_allowlist_loaded_identity"):
+            report = _with_untrusted_allowlisted_import_findings(report, import_references, proofs)
+        with analysis("python_getattr_reconstruction_analysis"):
             if callable_invocations_complete:
                 safe_getattr_reconstruction_keys = _proven_safe_getattr_reconstruction_keys(callable_invocations)
-        except Exception as error:
-            enrichment_errors.append(("python_getattr_reconstruction_analysis", error))
-        try:
-            inert_initialization_modules = _proven_inert_initialization_modules(report)
-        except Exception as error:
-            enrichment_errors.append(("python_import_initialization", error))
-        try:
-            trusted_import_references = _proven_trusted_import_references(report)
-        except Exception as error:
-            enrichment_errors.append(("python_import_reference_trust", error))
-        try:
+        with analysis("python_import_initialization"):
+            proofs.inert_modules = _proven_inert_initialization_modules(report)
+        with analysis("python_import_reference_trust"):
+            proofs.trusted_references = _proven_trusted_import_references(report)
+        with analysis("python_checkpoint_reconstruction"):
             if callable_invocations_complete and non_allowlisted_global_imports_complete:
                 ordinary_checkpoint_positions = _ordinary_checkpoint_positions(
-                    report, payload, suppress_safe_numpy_reconstruct
+                    report, payload, proofs.safe_numpy_reconstruct
                 )
-        except Exception as error:
-            enrichment_errors.append(("python_checkpoint_reconstruction", error))
         try:
             _ensure_shared_source_snapshot_stable(report_generation)
         except _CallGraphAnalysisLimitError as error:
@@ -5215,25 +4609,12 @@ def _with_call_graph_findings(report: PickleReport, *, payload: bytes | None = N
         source_snapshot_stable
         and callable_invocations_complete
         and non_allowlisted_global_imports_complete
-        and (inert_initialization_modules or trusted_import_references or trusted_invocation_global_positions)
+        and (proofs.inert_modules or proofs.trusted_references or proofs.trusted_invocation_positions)
     ):
-        report = _without_proven_safe_import_findings(
-            report,
-            inert_initialization_modules,
-            trusted_import_references,
-            invoked_global_positions,
-            analyzed_invocation_global_positions,
-            invocation_load_safe_modules,
-            trusted_reconstruction_global_positions,
-            trusted_invocation_global_positions,
-            suppress_safe_numpy_reconstruct=suppress_safe_numpy_reconstruct,
-        )
+        report = _without_proven_safe_import_findings(report, proofs)
     updated_report = _with_call_graph_source_fingerprint_metadata(report, source_fingerprints)
-    updated_report = (
-        _with_unanalyzed_call_graph_notices(updated_report, unanalyzed_references)
-        if unanalyzed_references
-        else updated_report
-    )
+    if unanalyzed_references:
+        updated_report = _with_unanalyzed_call_graph_notices(updated_report, unanalyzed_references)
     if (
         not call_graph_findings
         and not startup_hook_write_findings
@@ -5279,7 +4660,7 @@ def _with_call_graph_findings(report: PickleReport, *, payload: bytes | None = N
         if (finding.module, finding.name) not in existing_critical_globals
         and not _call_graph_finding_is_safe_numpy_reconstruction_noise(
             finding,
-            suppress_safe_numpy_reconstruct=suppress_safe_numpy_reconstruct,
+            suppress_safe_numpy_reconstruct=proofs.safe_numpy_reconstruct,
         )
     )
     startup_findings = tuple(
@@ -5374,15 +4755,19 @@ def _with_import_origin_findings(report: PickleReport) -> PickleReport:
     )
 
 
+def _is_getattr_reduce(details: Mapping[str, object]) -> bool:
+    return (
+        str(details.get("opcode", "")) == "REDUCE"
+        and str(details.get("module", "")) in {"builtins", "__builtin__", "__builtins__"}
+        and str(details.get("name", "")) == "getattr"
+    )
+
+
 def _proven_safe_getattr_reconstruction_keys(callable_invocations: object) -> frozenset[tuple[int, int]]:
     keys: set[tuple[int, int]] = set()
     for raw_invocation in _sequence(callable_invocations):
         invocation = _mapping(raw_invocation)
-        if not _trusted_static_getattr_reconstruction(invocation):
-            continue
-        if not _getattr_reconstruction_has_source_backed_proof(invocation):
-            continue
-        if _getattr_reconstruction_reaches_dangerous_call_graph(invocation):
+        if not _is_getattr_reduce(invocation) or not _getattr_target_is_proven_safe(invocation):
             continue
         global_position = _optional_int(invocation.get("global_position"))
         opcode_position = _optional_int(invocation.get("opcode_position"))
@@ -5392,20 +4777,13 @@ def _proven_safe_getattr_reconstruction_keys(callable_invocations: object) -> fr
     return frozenset(keys)
 
 
-def _trusted_static_getattr_reconstruction(invocation: Mapping[str, object]) -> bool:
-    if str(invocation.get("opcode", "")) != "REDUCE":
-        return False
-    module = str(invocation.get("module", ""))
-    name = str(invocation.get("name", ""))
-    if module not in {"builtins", "__builtin__", "__builtins__"} or name != "getattr":
-        return False
-    if invocation.get("getattr_reconstruction") is not True:
-        return False
-    if invocation.get("getattr_attribute_is_safe_identifier") is not True:
-        return False
-    if invocation.get("getattr_callable_is_direct") is not True:
-        return False
-    if invocation.get("getattr_target_is_direct") is not True:
+def _getattr_target_is_proven_safe(invocation: Mapping[str, object]) -> bool:
+    if (
+        invocation.get("getattr_reconstruction") is not True
+        or invocation.get("getattr_attribute_is_safe_identifier") is not True
+        or invocation.get("getattr_callable_is_direct") is not True
+        or invocation.get("getattr_target_is_direct") is not True
+    ):
         return False
     target_module = str(invocation.get("getattr_target_module", ""))
     target_name = str(invocation.get("getattr_target_name", ""))
@@ -5414,120 +4792,58 @@ def _trusted_static_getattr_reconstruction(invocation: Mapping[str, object]) -> 
     resolved_name = str(invocation.get("getattr_resolved_name", ""))
     if (target_module, target_name, attribute_name) not in _TRUSTED_STATIC_GETATTR_RECONSTRUCTIONS:
         return False
-    return resolved_module == target_module and resolved_name == f"{target_name}.{attribute_name}"
-
-
-def _getattr_reconstruction_has_source_backed_proof(invocation: Mapping[str, object]) -> bool:
-    target_module = str(invocation.get("getattr_target_module", ""))
-    target_name = str(invocation.get("getattr_target_name", ""))
-    attribute_name = str(invocation.get("getattr_attribute_name", ""))
+    if resolved_module != target_module or resolved_name != f"{target_name}.{attribute_name}":
+        return False
     if not module_initialization_is_proven_inert(target_module):
         return False
     if not class_static_attribute_lookup_is_proven_source_backed(target_module, target_name, attribute_name):
         return False
-    resolved_invocation = _getattr_reconstruction_resolved_source_proof_invocation(invocation)
-    analyzed_positions = find_analyzed_callable_call_graph_global_positions((resolved_invocation,))
-    return _GETATTR_RESOLVED_SOURCE_PROOF_POSITION in analyzed_positions
 
-
-def _getattr_reconstruction_reaches_dangerous_call_graph(invocation: Mapping[str, object]) -> bool:
-    resolved_invocation = _getattr_reconstruction_resolved_source_proof_invocation(invocation)
-    return bool(find_dangerous_call_graphs((), (resolved_invocation,)))
-
-
-def _getattr_reconstruction_resolved_source_proof_invocation(
-    invocation: Mapping[str, object],
-) -> dict[str, object]:
-    resolved_module = str(invocation.get("getattr_resolved_module", ""))
-    resolved_name = str(invocation.get("getattr_resolved_name", ""))
-    return {
-        "opcode": "REDUCE",
-        "module": resolved_module,
-        "name": resolved_name,
-        "import_reference": f"{resolved_module}.{resolved_name}",
-        "positional_arg_count": 0,
-        "global_position": _GETATTR_RESOLVED_SOURCE_PROOF_POSITION,
-        "opcode_position": invocation.get("opcode_position"),
-    }
+    # Both analyses must cover the same resolved method before dropping evidence.
+    resolved = (
+        {
+            "opcode": "REDUCE",
+            "module": resolved_module,
+            "name": resolved_name,
+            "import_reference": f"{resolved_module}.{resolved_name}",
+            "positional_arg_count": 0,
+            "global_position": _GETATTR_RESOLVED_SOURCE_PROOF_POSITION,
+            "opcode_position": invocation.get("opcode_position"),
+        },
+    )
+    analyzed = find_analyzed_callable_call_graph_global_positions(resolved)
+    return _GETATTR_RESOLVED_SOURCE_PROOF_POSITION in analyzed and not find_dangerous_call_graphs((), resolved)
 
 
 def _without_proven_safe_getattr_reconstruction_findings(
     report: PickleReport,
     safe_getattr_reconstruction_keys: frozenset[tuple[int, int]],
 ) -> PickleReport:
-    fallback_global_positions = _safe_getattr_global_position_fallbacks(
-        report.findings,
-        safe_getattr_reconstruction_keys,
-    )
-    findings = tuple(
-        finding
-        for finding in report.findings
-        if not _dangerous_getattr_call_is_proven_safe(
-            finding,
-            safe_getattr_reconstruction_keys,
-            fallback_global_positions,
-        )
-    )
-    if len(findings) == len(report.findings):
-        return report
-    return replace(
-        report,
-        verdict=_verdict_for_findings(report.status, findings),
-        findings=findings,
-    )
-
-
-def _safe_getattr_global_position_fallbacks(
-    findings: tuple[Finding, ...],
-    safe_getattr_reconstruction_keys: frozenset[tuple[int, int]],
-) -> frozenset[int]:
-    safe_counts: dict[int, int] = {}
-    missing_opcode_counts: dict[int, int] = {}
-    for global_position, _opcode_position in safe_getattr_reconstruction_keys:
-        safe_counts[global_position] = safe_counts.get(global_position, 0) + 1
-    for finding in findings:
-        if _optional_int(finding.details.get("opcode_position")) is not None:
+    """Drop exact matches and unambiguous legacy matches, preserving finding order."""
+    proof_counts = Counter(position for position, _ in safe_getattr_reconstruction_keys)
+    legacy: dict[int, int | None] = {}
+    remove: set[int] = set()
+    for index, finding in enumerate(report.findings):
+        details = finding.details
+        opcode = _optional_int(details.get("opcode_position"))
+        if finding.rule_code != "DANGEROUS_CALL" or not _is_getattr_reduce(details):
             continue
-        missing_opcode_global_position = _dangerous_getattr_call_global_position(finding)
-        if missing_opcode_global_position is not None:
-            missing_opcode_counts[missing_opcode_global_position] = (
-                missing_opcode_counts.get(missing_opcode_global_position, 0) + 1
-            )
-    return frozenset(
-        global_position
-        for global_position, count in missing_opcode_counts.items()
-        if count == 1 and safe_counts.get(global_position) == 1
-    )
+        position = _optional_int(details.get("global_position"))
+        if position is None:
+            continue
+        if opcode is not None:
+            if (position, opcode) in safe_getattr_reconstruction_keys:
+                remove.add(index)
+        elif proof_counts[position] == 1:
+            # Older records lack an opcode position. A second candidate makes
+            # the match ambiguous, so keep all such findings at this position.
+            legacy[position] = None if position in legacy else index
 
-
-def _dangerous_getattr_call_is_proven_safe(
-    finding: Finding,
-    safe_getattr_reconstruction_keys: frozenset[tuple[int, int]],
-    fallback_global_positions: frozenset[int],
-) -> bool:
-    key = _dangerous_getattr_call_key(finding)
-    if key is not None:
-        return key in safe_getattr_reconstruction_keys
-    global_position = _dangerous_getattr_call_global_position(finding)
-    return global_position is not None and global_position in fallback_global_positions
-
-
-def _dangerous_getattr_call_global_position(finding: Finding) -> int | None:
-    if finding.rule_code != "DANGEROUS_CALL" or str(finding.details.get("opcode", "")) != "REDUCE":
-        return None
-    module = str(finding.details.get("module", ""))
-    name = str(finding.details.get("name", ""))
-    if module not in {"builtins", "__builtin__", "__builtins__"} or name != "getattr":
-        return None
-    return _optional_int(finding.details.get("global_position"))
-
-
-def _dangerous_getattr_call_key(finding: Finding) -> tuple[int, int] | None:
-    global_position = _dangerous_getattr_call_global_position(finding)
-    opcode_position = _optional_int(finding.details.get("opcode_position"))
-    if global_position is None or opcode_position is None:
-        return None
-    return (global_position, opcode_position)
+    remove.update(index for index in legacy.values() if index is not None)
+    if not remove:
+        return report
+    findings = tuple(finding for index, finding in enumerate(report.findings) if index not in remove)
+    return replace(report, findings=findings, verdict=_verdict_for_findings(report.status, findings))
 
 
 def _verdict_for_findings(status: ScanStatus, findings: tuple[Finding, ...]) -> SafetyVerdict:
@@ -5539,16 +4855,13 @@ def _verdict_for_findings(status: ScanStatus, findings: tuple[Finding, ...]) -> 
 
 
 def _proven_inert_initialization_modules(report: PickleReport) -> frozenset[str]:
-    modules: list[str] = []
-    seen: set[str] = set()
+    modules: dict[str, None] = {}
     for finding in report.findings:
         if finding.rule_code != "NON_ALLOWLISTED_GLOBAL":
             continue
         module = str(finding.details.get("module", ""))
-        if not module or module in seen:
-            continue
-        seen.add(module)
-        modules.append(module)
+        if module:
+            modules[module] = None
         if len(modules) >= _MAX_INERT_INITIALIZATION_MODULES:
             break
     return frozenset(module for module in modules if module_initialization_is_proven_inert(module))
@@ -5557,12 +4870,13 @@ def _proven_inert_initialization_modules(report: PickleReport) -> frozenset[str]
 def _with_untrusted_allowlisted_import_findings(
     report: PickleReport,
     import_references: object,
+    proofs: _ImportProofs | None = None,
 ) -> PickleReport:
+    """Check origins first, then loaded implementations once invocation proofs are available."""
+    if proofs is not None and not proofs.invoked_positions:
+        return report
     existing_references = {
-        (
-            str(finding.details.get("import_reference", "")),
-            finding.details.get("position"),
-        )
+        (str(finding.details.get("import_reference", "")), finding.details.get("position"))
         for finding in report.findings
     }
     additional_findings: list[Finding] = []
@@ -5572,15 +4886,19 @@ def _with_untrusted_allowlisted_import_findings(
         name = str(reference.get("name", ""))
         import_reference = str(reference.get("import_reference", ""))
         raw_position = reference.get("position")
-        position = raw_position if type(raw_position) is int else None
+        if proofs is None:
+            position = raw_position if type(raw_position) is int else None
+            if _is_skippable_pytorch_storage_persistent_id_reference(reference):
+                continue
+            # Observe initialization before deduplication for source fingerprinting.
+            initialization_untrusted = (
+                _source_backed_import_requires_initialization_proof((module, name))
+                and not module_is_loaded_without_import_hooks(module)
+                and not module_initialization_is_proven_inert(module)
+            )
+        else:
+            position = _optional_int(raw_position)
         key = (import_reference, position)
-        if _is_skippable_pytorch_storage_persistent_id_reference(reference):
-            continue
-        source_backed_import_initialization_untrusted = (
-            _source_backed_import_requires_initialization_proof((module, name))
-            and not module_is_loaded_without_import_hooks(module)
-            and not module_initialization_is_proven_inert(module)
-        )
         if (
             not module
             or not name
@@ -5588,27 +4906,42 @@ def _with_untrusted_allowlisted_import_findings(
             or bool(reference.get("is_dangerous"))
             or not bool(reference.get("requires_origin_verification"))
             or key in existing_references
-            or (
-                not _allowlisted_import_requires_origin_finding(module, name)
-                and not source_backed_import_initialization_untrusted
-            )
         ):
             continue
-        if source_backed_import_initialization_untrusted:
-            message = (
-                f"Found source-backed allowlisted global without inert import initialization proof: {import_reference}"
-            )
+        if proofs is not None:
+            if (
+                position is None
+                or position not in proofs.invoked_positions
+                or (module, name) not in _SOURCE_BACKED_FRAMEWORK_IDENTITY_REFERENCES
+                or _invoked_allowlisted_import_reference_is_proven_safe(module, name, position, proofs)
+            ):
+                continue
+            extra = {"invoked": True}
+            message = f"Found invoked allowlisted global without trusted loaded implementation: {import_reference}"
             why = (
-                "Source-backed framework metadata can execute module-level code when pickle resolves an unloaded "
-                "GLOBAL; suppress it only when the module is already loaded or import-time initialization is "
-                "proven inert."
+                "Allowlisted callable globals are suppressible only when the loaded implementation can be "
+                "tied back to trusted inspected source or an approved extension owner."
             )
         else:
-            message = f"Found allowlisted global reference from an untrusted module origin: {import_reference}"
-            why = (
-                "Allowlisted modules are safe only when they resolve from the standard library or installed "
-                "site-packages; a project-local shadow module can execute arbitrary import-time code."
-            )
+            if not _allowlisted_import_requires_origin_finding(module, name) and not initialization_untrusted:
+                continue
+            extra = {"source_backed_import_initialization_untrusted": initialization_untrusted}
+            if initialization_untrusted:
+                message = (
+                    "Found source-backed allowlisted global without inert import initialization proof: "
+                    f"{import_reference}"
+                )
+                why = (
+                    "Source-backed framework metadata can execute module-level code when pickle resolves an unloaded "
+                    "GLOBAL; suppress it only when the module is already loaded or import-time initialization is "
+                    "proven inert."
+                )
+            else:
+                message = f"Found allowlisted global reference from an untrusted module origin: {import_reference}"
+                why = (
+                    "Allowlisted modules are safe only when they resolve from the standard library or installed "
+                    "site-packages; a project-local shadow module can execute arbitrary import-time code."
+                )
         additional_findings.append(
             Finding(
                 message=message,
@@ -5621,83 +4954,9 @@ def _with_untrusted_allowlisted_import_findings(
                     "name": name,
                     "import_reference": import_reference,
                     "position": position,
-                    "source_backed_import_initialization_untrusted": source_backed_import_initialization_untrusted,
+                    **extra,
                 },
                 why=why,
-            )
-        )
-        existing_references.add(key)
-    return _append_untrusted_import_findings(report, additional_findings)
-
-
-def _with_untrusted_invoked_allowlisted_import_findings(
-    report: PickleReport,
-    import_references: object,
-    invoked_global_positions: frozenset[int],
-    analyzed_invocation_global_positions: frozenset[int],
-    invocation_load_safe_modules: frozenset[str],
-    trusted_reconstruction_global_positions: frozenset[int],
-    trusted_invocation_global_positions: frozenset[int],
-    *,
-    suppress_safe_numpy_reconstruct: bool,
-) -> PickleReport:
-    if not invoked_global_positions:
-        return report
-    existing_references = {
-        (
-            str(finding.details.get("import_reference", "")),
-            finding.details.get("position"),
-        )
-        for finding in report.findings
-    }
-    additional_findings: list[Finding] = []
-    for raw_reference in _sequence(import_references):
-        reference = _mapping(raw_reference)
-        module = str(reference.get("module", ""))
-        name = str(reference.get("name", ""))
-        import_reference = str(reference.get("import_reference", ""))
-        position = _optional_int(reference.get("position"))
-        key = (import_reference, position)
-        if (
-            not module
-            or not name
-            or not import_reference
-            or position is None
-            or position not in invoked_global_positions
-            or bool(reference.get("is_dangerous"))
-            or not bool(reference.get("requires_origin_verification"))
-            or (module, name) not in _SOURCE_BACKED_FRAMEWORK_IDENTITY_REFERENCES
-            or key in existing_references
-            or _invoked_allowlisted_import_reference_is_proven_safe(
-                module,
-                name,
-                position,
-                analyzed_invocation_global_positions,
-                invocation_load_safe_modules,
-                trusted_reconstruction_global_positions,
-                trusted_invocation_global_positions,
-                suppress_safe_numpy_reconstruct=suppress_safe_numpy_reconstruct,
-            )
-        ):
-            continue
-        additional_findings.append(
-            Finding(
-                message=f"Found invoked allowlisted global without trusted loaded implementation: {import_reference}",
-                severity=Severity.WARNING,
-                location=f"{report.source} (pos {position})",
-                rule_code="NON_ALLOWLISTED_GLOBAL",
-                details={
-                    "opcode": str(reference.get("opcode", "")),
-                    "module": module,
-                    "name": name,
-                    "import_reference": import_reference,
-                    "position": position,
-                    "invoked": True,
-                },
-                why=(
-                    "Allowlisted callable globals are suppressible only when the loaded implementation can be "
-                    "tied back to trusted inspected source or an approved extension owner."
-                ),
             )
         )
         existing_references.add(key)
@@ -5708,31 +4967,26 @@ def _invoked_allowlisted_import_reference_is_proven_safe(
     module: str,
     name: str,
     position: int,
-    analyzed_invocation_global_positions: frozenset[int],
-    invocation_load_safe_modules: frozenset[str],
-    trusted_reconstruction_global_positions: frozenset[int],
-    trusted_invocation_global_positions: frozenset[int],
-    *,
-    suppress_safe_numpy_reconstruct: bool,
+    proofs: _ImportProofs,
 ) -> bool:
     reference = (module, name)
     if (
         not import_only_reference_is_proven_trusted(module, name)
-        and position not in trusted_invocation_global_positions
+        and position not in proofs.trusted_invocation_positions
     ):
         return False
-    if (module, name) in _NUMPY_RECONSTRUCT_REFERENCES and not suppress_safe_numpy_reconstruct:
+    if (module, name) in _NUMPY_RECONSTRUCT_REFERENCES and not proofs.safe_numpy_reconstruct:
         return False
-    if position in trusted_reconstruction_global_positions:
+    if position in proofs.reconstruction_positions:
         return True
-    if position in trusted_invocation_global_positions:
-        return module in invocation_load_safe_modules
+    if position in proofs.trusted_invocation_positions:
+        return module in proofs.load_safe_modules
     if _source_backed_import_requires_initialization_proof(
         reference,
-        suppress_safe_numpy_reconstruct=suppress_safe_numpy_reconstruct,
+        suppress_safe_numpy_reconstruct=proofs.safe_numpy_reconstruct,
     ):
         return False
-    return position in analyzed_invocation_global_positions and module in invocation_load_safe_modules
+    return position in proofs.analyzed_positions and module in proofs.load_safe_modules
 
 
 def _source_backed_framework_identity_requires_contextual_invocation(module: str, name: str) -> bool:
@@ -5921,10 +5175,9 @@ def _checkpoint_is_enum(target: str, depth: int = 0) -> bool:
         return _runtime_module_attribute_without_hooks("enum", "Enum") is Enum
     if depth >= 4 or (context := _source_class_context(target)) is None:
         return False
-    bases = _class_base_targets(context.class_node, context.module_name, context.aliases, context.local_defs)
     return any(
         resolved is not None and _checkpoint_is_enum(resolved, depth + 1)
-        for base in bases
+        for base in context.scope.base_targets(context.class_node)
         if (resolved := _resolve_class_target(base)) not in {"str", "builtins.str"}
     )
 
@@ -5938,9 +5191,7 @@ def _proven_trusted_invocation_global_positions(callable_invocations: object) ->
         name = str(invocation.get("name", ""))
         if position is None or not module or not name:
             continue
-        if module == "numpy" or module.startswith("numpy."):
-            continue
-        if (module, name) not in _SOURCE_BACKED_FRAMEWORK_IDENTITY_REFERENCES:
+        if not _source_backed_framework_identity_requires_contextual_invocation(module, name):
             continue
         grouped.setdefault(position, []).append(invocation)
     trusted_positions: list[int] = []
@@ -5990,33 +5241,12 @@ def _proven_trusted_import_references(report: PickleReport) -> frozenset[tuple[s
     return frozenset(references)
 
 
-def _without_proven_safe_import_findings(
-    report: PickleReport,
-    inert_initialization_modules: frozenset[str],
-    trusted_import_references: frozenset[tuple[str, str]],
-    invoked_global_positions: frozenset[int],
-    analyzed_invocation_global_positions: frozenset[int],
-    invocation_load_safe_modules: frozenset[str],
-    trusted_reconstruction_global_positions: frozenset[int],
-    trusted_invocation_global_positions: frozenset[int],
-    *,
-    suppress_safe_numpy_reconstruct: bool,
-) -> PickleReport:
+def _without_proven_safe_import_findings(report: PickleReport, proofs: _ImportProofs) -> PickleReport:
     findings = tuple(
         finding
         for finding in report.findings
         if finding.rule_code != "NON_ALLOWLISTED_GLOBAL"
-        or not _non_allowlisted_import_finding_is_proven_safe(
-            finding,
-            inert_initialization_modules,
-            trusted_import_references,
-            invoked_global_positions,
-            analyzed_invocation_global_positions,
-            invocation_load_safe_modules,
-            trusted_reconstruction_global_positions,
-            trusted_invocation_global_positions,
-            suppress_safe_numpy_reconstruct=suppress_safe_numpy_reconstruct,
-        )
+        or not _non_allowlisted_import_finding_is_proven_safe(finding, proofs)
     )
     if len(findings) == len(report.findings):
         return report
@@ -6031,51 +5261,38 @@ def _without_proven_safe_import_findings(
     )
 
 
-def _non_allowlisted_import_finding_is_proven_safe(
-    finding: Finding,
-    inert_initialization_modules: frozenset[str],
-    trusted_import_references: frozenset[tuple[str, str]],
-    invoked_global_positions: frozenset[int],
-    analyzed_invocation_global_positions: frozenset[int],
-    invocation_load_safe_modules: frozenset[str],
-    trusted_reconstruction_global_positions: frozenset[int],
-    trusted_invocation_global_positions: frozenset[int] = frozenset(),
-    *,
-    suppress_safe_numpy_reconstruct: bool = False,
-) -> bool:
+def _non_allowlisted_import_finding_is_proven_safe(finding: Finding, proofs: _ImportProofs) -> bool:
     module = str(finding.details.get("module", ""))
     name = str(finding.details.get("name", ""))
     raw_position = finding.details.get("position")
     position = raw_position if type(raw_position) is int else None
     reference = (module, name)
-    invoked = position is not None and (finding.details.get("invoked") is True or position in invoked_global_positions)
+    invoked = position is not None and (finding.details.get("invoked") is True or position in proofs.invoked_positions)
     requires_initialization_proof = _source_backed_import_requires_initialization_proof(
         reference,
-        suppress_safe_numpy_reconstruct=suppress_safe_numpy_reconstruct,
+        suppress_safe_numpy_reconstruct=proofs.safe_numpy_reconstruct,
     )
     # Observe the loaded module even when a nested finding lacks an outer pickle position.
     safe_import_only = not invoked and (
         not requires_initialization_proof
-        or module in inert_initialization_modules
+        or module in proofs.inert_modules
         or module_is_loaded_without_import_hooks(module)
     )
     if position is None:
         return False
-    if position in trusted_invocation_global_positions and module in invocation_load_safe_modules:
+    if position in proofs.trusted_invocation_positions and module in proofs.load_safe_modules:
         return True
-    if not invoked and module in inert_initialization_modules:
+    if not invoked and module in proofs.inert_modules:
         return True
-    if reference not in trusted_import_references or (invoked and requires_initialization_proof):
+    if reference not in proofs.trusted_references or (invoked and requires_initialization_proof):
         return False
     return (
         safe_import_only
-        or position in trusted_reconstruction_global_positions
+        or position in proofs.reconstruction_positions
         or (
-            position in analyzed_invocation_global_positions
+            position in proofs.analyzed_positions
             and not _source_backed_framework_identity_requires_contextual_invocation(module, name)
-            and (
-                reference not in _SOURCE_BACKED_FRAMEWORK_IDENTITY_REFERENCES or module in invocation_load_safe_modules
-            )
+            and (reference not in _SOURCE_BACKED_FRAMEWORK_IDENTITY_REFERENCES or module in proofs.load_safe_modules)
         )
     )
 
@@ -6103,31 +5320,30 @@ def _invocation_load_safe_modules(
 
 def _classify_invocation_positions(callable_invocations: object) -> tuple[frozenset[int], frozenset[int]]:
     """Return all invoked positions and those used only for trusted reconstruction."""
-    opcodes_by_position: dict[int, set[str]] = {}
-    references_by_position: dict[int, set[tuple[str, str]]] = {}
+    invoked: set[int] = set()
+    named: set[int] = set()
+    invalid_reductions: set[int] = set()
+    invalid_reconstructions: set[int] = set()
     for raw_invocation in _sequence(callable_invocations):
         invocation = _mapping(raw_invocation)
         position = _optional_int(invocation.get("global_position"))
         if position is None:
             continue
-        opcodes_by_position.setdefault(position, set()).add(str(invocation.get("opcode", "")))
+        invoked.add(position)
+        opcode = str(invocation.get("opcode", ""))
         module = str(invocation.get("module", ""))
         name = str(invocation.get("name", ""))
-        if module and name:
-            references_by_position.setdefault(position, set()).add((module, name))
-    trusted_reconstructions = frozenset(
-        position
-        for position, references in references_by_position.items()
-        if (
-            opcodes_by_position[position] <= _TRUSTED_REFERENCE_RECONSTRUCTION_OPCODES
-            and references <= _TRUSTED_RECONSTRUCTION_WITHOUT_SOURCE_ANALYSIS_REFERENCES
-        )
-        or (
-            opcodes_by_position[position] <= {"REDUCE"}
-            and references <= _TRUSTED_REDUCE_WITHOUT_SOURCE_ANALYSIS_REFERENCES
-        )
-    )
-    return frozenset(opcodes_by_position), trusted_reconstructions
+        reference = (module, name) if module and name else None
+        if reference:
+            named.add(position)
+        if opcode != "REDUCE" or (reference and reference not in _TRUSTED_REDUCE_WITHOUT_SOURCE_ANALYSIS_REFERENCES):
+            invalid_reductions.add(position)
+        if opcode not in _TRUSTED_REFERENCE_RECONSTRUCTION_OPCODES or (
+            reference and reference not in _TRUSTED_RECONSTRUCTION_WITHOUT_SOURCE_ANALYSIS_REFERENCES
+        ):
+            invalid_reconstructions.add(position)
+    # At least one named reference is required, and one policy must cover the entire group.
+    return frozenset(invoked), frozenset(named - (invalid_reductions & invalid_reconstructions))
 
 
 def _call_graph_finding_is_safe_numpy_reconstruction_noise(
@@ -6159,7 +5375,6 @@ def _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload: bytes | 
         return False
 
     saw_numpy_reconstruct = False
-    unsafe_numpy_reconstruct = False
     stack: list[object] = []
     memo: dict[int, object] = {}
 
@@ -6221,45 +5436,30 @@ def _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload: bytes | 
                         if isinstance(stack_module, str) and isinstance(stack_name, str)
                         else _ABSTRACT_UNKNOWN
                     )
-                elif opcode_name in {
-                    "BINUNICODE",
-                    "SHORT_BINUNICODE",
-                    "BINUNICODE8",
-                    "UNICODE",
-                    "STRING",
-                    "BINSTRING",
-                    "SHORT_BINSTRING",
-                }:
+                elif opcode_name in _PROTO0_1_LITERAL_OPCODES:
                     stack.append(str(arg))
-                elif opcode_name in {"BINBYTES", "SHORT_BINBYTES", "BINBYTES8", "BYTEARRAY8"}:
+                elif opcode_name in _PICKLE_BINARY_BYTE_LITERAL_OPCODES:
                     stack.append(_AbstractValue.BYTES)
-                elif opcode_name in {
-                    "BININT",
-                    "BININT1",
-                    "BININT2",
-                    "LONG",
-                    "LONG1",
-                    "LONG4",
-                    "INT",
-                    "FLOAT",
-                    "BINFLOAT",
-                }:
+                elif opcode_name in _PICKLE_NUMBER_OPCODES:
                     stack.append(arg)
                 elif opcode_name == "NONE":
                     stack.append(None)
-                elif opcode_name == "NEWTRUE":
-                    stack.append(True)
-                elif opcode_name == "NEWFALSE":
-                    stack.append(False)
+                elif opcode_name in {"NEWTRUE", "NEWFALSE"}:
+                    stack.append(opcode_name == "NEWTRUE")
                 elif opcode_name == "EMPTY_TUPLE":
                     stack.append(())
                 elif opcode_name == "EMPTY_LIST":
                     stack.append([])
                 elif opcode_name == "EMPTY_DICT":
                     stack.append({})
-                elif opcode_name == "TUPLE":
+                elif opcode_name in {"LIST", "DICT", "TUPLE"}:
                     items = pop_marked_items()
-                    stack.append(tuple(items) if items is not None else _ABSTRACT_UNKNOWN)
+                    if items is None:
+                        stack.append(_ABSTRACT_UNKNOWN)
+                    elif opcode_name == "DICT":
+                        stack.append(_abstract_dict_from_items(items))
+                    else:
+                        stack.append(tuple(items) if opcode_name == "TUPLE" else items)
                 elif opcode_name in {"TUPLE1", "TUPLE2", "TUPLE3"}:
                     tuple_size = int(opcode_name[-1])
                     if len(stack) < tuple_size:
@@ -6268,24 +5468,12 @@ def _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload: bytes | 
                     items = stack[-tuple_size:]
                     del stack[-tuple_size:]
                     stack.append(tuple(items))
-                elif opcode_name == "LIST":
-                    items = pop_marked_items()
-                    stack.append(items if items is not None else _ABSTRACT_UNKNOWN)
-                elif opcode_name == "APPEND":
-                    value = pop_value()
-                    if stack and isinstance(stack[-1], list):
-                        stack[-1].append(value)
-                    else:
-                        stack.append(_ABSTRACT_UNKNOWN)
-                elif opcode_name == "APPENDS":
-                    items = pop_marked_items()
+                elif opcode_name in {"APPEND", "APPENDS"}:
+                    items = [pop_value()] if opcode_name == "APPEND" else pop_marked_items()
                     if items is not None and stack and isinstance(stack[-1], list):
                         stack[-1].extend(items)
                     else:
                         stack.append(_ABSTRACT_UNKNOWN)
-                elif opcode_name == "DICT":
-                    items = pop_marked_items()
-                    stack.append(_abstract_dict_from_items(items) if items is not None else _ABSTRACT_UNKNOWN)
                 elif opcode_name == "SETITEM":
                     value = pop_value()
                     key = pop_value()
@@ -6299,13 +5487,10 @@ def _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload: bytes | 
                         stack[-1].update(_abstract_dict_from_items(items))
                     else:
                         stack.append(_ABSTRACT_UNKNOWN)
-                elif opcode_name in {"BINPUT", "LONG_BINPUT", "PUT"}:
-                    key = memo_key(arg)
+                elif opcode_name in {"BINPUT", "LONG_BINPUT", "PUT", "MEMOIZE"}:
+                    key = len(memo) if opcode_name == "MEMOIZE" else memo_key(arg)
                     if key is not None and stack:
                         memo[key] = stack[-1]
-                elif opcode_name == "MEMOIZE":
-                    if stack:
-                        memo[len(memo)] = stack[-1]
                 elif opcode_name in {"BINGET", "LONG_BINGET", "GET"}:
                     key = memo_key(arg)
                     stack.append(memo.get(key, _ABSTRACT_UNKNOWN) if key is not None else _ABSTRACT_UNKNOWN)
@@ -6314,44 +5499,29 @@ def _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload: bytes | 
                     function = pop_value()
                     if _abstract_global_is(function, _CODECS_ENCODE_REFERENCES):
                         if not _codecs_encode_args_are_safe(args):
-                            unsafe_numpy_reconstruct = True
-                        stack.append(
-                            _AbstractValue.BYTES
-                            if _codecs_encode_args_are_safe(args)
-                            else _AbstractCallResult(function, args)
-                        )
+                            return False
+                        stack.append(_AbstractValue.BYTES)
                     elif _abstract_global_is(function, _NUMPY_DTYPE_REFERENCES):
                         if not _numpy_dtype_reduce_args_are_safe(args):
-                            unsafe_numpy_reconstruct = True
-                        stack.append(
-                            _AbstractValue.NUMPY_DTYPE
-                            if _numpy_dtype_reduce_args_are_safe(args)
-                            else _AbstractCallResult(function, args)
-                        )
+                            return False
+                        stack.append(_AbstractValue.NUMPY_DTYPE)
                     elif _abstract_global_is(function, _NUMPY_RECONSTRUCT_REFERENCES):
+                        if not _numpy_reconstruct_args_are_safe(args):
+                            return False
                         saw_numpy_reconstruct = True
-                        if _numpy_reconstruct_args_are_safe(args):
-                            stack.append(_AbstractValue.NUMPY_ARRAY_SEED)
-                        else:
-                            unsafe_numpy_reconstruct = True
-                            stack.append(_AbstractCallResult(function, args))
+                        stack.append(_AbstractValue.NUMPY_ARRAY_SEED)
                     else:
                         stack.append(_AbstractCallResult(function, args))
                 elif opcode_name == "BUILD":
                     state = pop_value()
                     obj = pop_value()
                     if obj is _AbstractValue.NUMPY_ARRAY_SEED:
-                        if _numpy_ndarray_build_state_is_safe(state):
-                            stack.append(_AbstractValue.NUMPY_ARRAY)
-                        else:
-                            unsafe_numpy_reconstruct = True
-                            stack.append(_ABSTRACT_UNKNOWN)
-                    elif obj is _AbstractValue.NUMPY_DTYPE:
-                        if not _abstract_value_is_inert(state):
-                            unsafe_numpy_reconstruct = True
-                        stack.append(obj if _abstract_value_is_inert(state) else _ABSTRACT_UNKNOWN)
-                    else:
-                        stack.append(obj)
+                        if not _numpy_ndarray_build_state_is_safe(state):
+                            return False
+                        obj = _AbstractValue.NUMPY_ARRAY
+                    elif obj is _AbstractValue.NUMPY_DTYPE and not _abstract_value_is_inert(state):
+                        return False
+                    stack.append(obj)
                 elif opcode_name == "POP":
                     if stack:
                         stack.pop()
@@ -6366,7 +5536,7 @@ def _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload: bytes | 
     except Exception:
         return False
 
-    return saw_numpy_reconstruct and not unsafe_numpy_reconstruct
+    return saw_numpy_reconstruct
 
 
 def _pickle_global_arg_parts(arg: object) -> tuple[str, str]:
@@ -6479,34 +5649,38 @@ def _call_graph_enrichment_error_details(analysis: str, error: Exception) -> dic
     return details
 
 
+def _with_incomplete_call_graph(
+    report: PickleReport,
+    *,
+    errors: tuple[ScanError, ...] = (),
+    notices: tuple[Notice, ...] = (),
+) -> PickleReport:
+    """Downgrade clean reports without losing security findings or prior errors."""
+    return replace(
+        report,
+        status=ScanStatus.INCONCLUSIVE if report.status == ScanStatus.COMPLETE else report.status,
+        verdict=SafetyVerdict.UNKNOWN if report.verdict == SafetyVerdict.CLEAN else report.verdict,
+        notices=report.notices + notices,
+        errors=report.errors + errors,
+        metadata={**report.metadata, "analysis_incomplete": True},
+    )
+
+
 def _with_call_graph_enrichment_errors(
     report: PickleReport,
     enrichment_errors: tuple[tuple[str, Exception], ...],
 ) -> PickleReport:
-    errors = (
-        *report.errors,
-        *(
-            ScanError(
-                message=f"Python call-graph analysis could not complete: {error!s}",
-                category="call_graph_analysis_error",
-                location=report.source,
-                exception_type=type(error).__name__,
-                details=_call_graph_enrichment_error_details(analysis, error),
-            )
-            for analysis, error in enrichment_errors
-        ),
+    errors = tuple(
+        ScanError(
+            message=f"Python call-graph analysis could not complete: {error!s}",
+            category="call_graph_analysis_error",
+            location=report.source,
+            exception_type=type(error).__name__,
+            details=_call_graph_enrichment_error_details(analysis, error),
+        )
+        for analysis, error in enrichment_errors
     )
-    return replace(
-        report,
-        status=ScanStatus.INCONCLUSIVE if report.status == ScanStatus.COMPLETE else report.status,
-        verdict=(
-            report.verdict
-            if report.verdict in {SafetyVerdict.SUSPICIOUS, SafetyVerdict.MALICIOUS}
-            else SafetyVerdict.UNKNOWN
-        ),
-        errors=errors,
-        metadata={**report.metadata, "analysis_incomplete": True},
-    )
+    return _with_incomplete_call_graph(report, errors=errors)
 
 
 def _with_call_graph_source_fingerprint_metadata(
@@ -6524,72 +5698,62 @@ def _with_unanalyzed_call_graph_notices(
     report: PickleReport,
     references: tuple[UnanalyzedCallGraphReference, ...],
 ) -> PickleReport:
-    uncovered_references = tuple(
-        reference
-        for reference in references
-        if not _direct_critical_call_finding_covers_unanalyzed_reference(report, reference)
-    )
-    if not uncovered_references:
-        return report
-    notices = (
-        *report.notices,
-        *(
-            Notice(
-                message="Python call-graph analysis could not inspect invoked callable source",
-                severity=Severity.INFO,
-                location=report.source,
-                code="call_graph_source_unavailable",
-                details={
-                    "module": reference.module,
-                    "name": reference.name,
-                    "import_reference": reference.import_reference,
-                    "reason": reference.reason,
-                    "analysis_incomplete": True,
-                    "complete_before_source_check": (
-                        report.status == ScanStatus.COMPLETE and not report.metadata.get("analysis_incomplete")
-                    ),
-                },
-            )
-            for reference in uncovered_references
-        ),
-    )
-    return replace(
-        report,
-        status=ScanStatus.INCONCLUSIVE if report.status == ScanStatus.COMPLETE else report.status,
-        verdict=(
-            report.verdict
-            if report.verdict in {SafetyVerdict.SUSPICIOUS, SafetyVerdict.MALICIOUS}
-            else SafetyVerdict.UNKNOWN
-        ),
-        notices=notices,
-        metadata={**report.metadata, "analysis_incomplete": True},
-    )
-
-
-def _direct_critical_call_finding_covers_unanalyzed_reference(
-    report: PickleReport,
-    reference: UnanalyzedCallGraphReference,
-) -> bool:
+    # Only direct critical calls cover references that could not be inspected.
+    covered_names: set[tuple[str, str]] = set()
+    covered_imports: set[str] = set()
     for finding in report.findings:
         if finding.severity != Severity.CRITICAL or finding.rule_code != "DANGEROUS_CALL":
             continue
         module = finding.details.get("module")
         name = finding.details.get("name")
-        if module == reference.module and name == reference.name:
-            return True
-        import_reference = finding.details.get("import_reference")
-        if import_reference == reference.import_reference:
-            return True
-    return False
+        if isinstance(module, str) and isinstance(name, str):
+            covered_names.add((module, name))
+        imported = finding.details.get("import_reference")
+        if isinstance(imported, str):
+            covered_imports.add(imported)
+
+    notices = tuple(
+        Notice(
+            message="Python call-graph analysis could not inspect invoked callable source",
+            location=report.source,
+            code="call_graph_source_unavailable",
+            details={
+                "module": reference.module,
+                "name": reference.name,
+                "import_reference": reference.import_reference,
+                "reason": reference.reason,
+                "analysis_incomplete": True,
+                "complete_before_source_check": (
+                    report.status == ScanStatus.COMPLETE and not report.metadata.get("analysis_incomplete")
+                ),
+            },
+        )
+        for reference in references
+        if (reference.module, reference.name) not in covered_names and reference.import_reference not in covered_imports
+    )
+    return _with_incomplete_call_graph(report, notices=notices) if notices else report
 
 
 def _finding_from_native_dict(raw_finding: Mapping[str, Any]) -> Finding:
+    message = str(raw_finding["message"])
+    rule_code = _optional_str(raw_finding.get("rule_code"))
+    details = dict(_mapping(raw_finding.get("details", {})))
+    if rule_code == "POST_BUDGET_GLOBAL":
+        # Older consumers merge by message and location across independent member
+        # scans. Distinguish references without echoing untrusted names into text.
+        inner = details
+        while "nested_details" in inner:
+            inner = inner["nested_details"]
+        reference = hashlib.sha256(f"{len(inner['module'])}:{inner['reduce_proximate']}:".encode())
+        reference.update(inner["module"].encode())
+        reference.update(inner["name"].encode())
+        message += f" (reference {reference.hexdigest()[:32]})"
     return Finding(
-        message=str(raw_finding["message"]),
+        message=message,
         severity=Severity(str(raw_finding["severity"])),
         location=_optional_str(raw_finding.get("location")),
-        rule_code=_optional_str(raw_finding.get("rule_code")),
-        details=dict(_mapping(raw_finding.get("details", {}))),
+        rule_code=rule_code,
+        details=details,
         why=_optional_str(raw_finding.get("why")),
     )
 
@@ -6666,35 +5830,30 @@ def _stream_is_seekable(stream: BinaryIO) -> bool:
 
 
 def _read_stream_payload(
-    stream: BinaryIO,
-    size: int | None,
-    *,
-    max_known_read_bytes: int,
-    max_unbounded_read_bytes: int,
-) -> tuple[bytes, bool]:
-    with tempfile.SpooledTemporaryFile(max_size=max_unbounded_read_bytes, mode="w+b") as spool:
-        remaining = max_unbounded_read_bytes if size is None else min(size, max_known_read_bytes)
-        stream_truncated = size is not None and size > max_known_read_bytes
-        bytes_read = 0
+    stream: BinaryIO, size: int | None, *, limit: int, spool_limit: int
+) -> tuple[bytes, ScanStatus]:
+    """Distinguish premature EOF from a read cap or an unverified boundary."""
+    with tempfile.SpooledTemporaryFile(max_size=spool_limit, mode="w+b") as spool:
+        remaining = limit if size is None else min(size, limit)
+        # A size provider can depend on state released by read().
+        capped = size is not None and size > limit
         while remaining > 0:
             chunk = stream.read(min(_RUST_STREAM_READ_CHUNK_SIZE, remaining))
             if not chunk:
-                if size is None:
-                    break
                 spool.seek(0)
-                raise _StreamShortReadError(expected_size=size, bytes_read=bytes_read, partial_payload=spool.read())
+                return spool.read(), ScanStatus.ERROR if size is not None else ScanStatus.COMPLETE
             spool.write(chunk)
-            if size is not None:
-                bytes_read += len(chunk)
             remaining -= len(chunk)
-        if size is None:
-            if remaining == 0:
-                stream_truncated = bool(stream.read(1)) if _stream_is_seekable(stream) else True
-        elif not stream_truncated and _known_stream_has_uncovered_data(stream):
-            stream_truncated = True
 
+        if remaining < 0:
+            # The reader returned excess bytes. Keep the evidence without another read.
+            truncated = True
+        elif size is None:
+            truncated = not _stream_is_seekable(stream) or bool(stream.read(1))
+        else:
+            truncated = capped or _known_stream_has_uncovered_data(stream)
         spool.seek(0)
-        return spool.read(), stream_truncated
+        return spool.read(), ScanStatus.INCONCLUSIVE if truncated else ScanStatus.COMPLETE
 
 
 def _known_stream_has_uncovered_data(stream: BinaryIO) -> bool:

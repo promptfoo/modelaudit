@@ -609,6 +609,32 @@ class TestDvcIntegration:
         assert result.content_hash is None
         assert str(linked_file) in incomplete_issue.details["unresolved_outputs"]
 
+    def test_overlapping_pointers_report_link_gaps_per_owner(self, tmp_path: Path, requires_symlinks: None) -> None:
+        """Only the pointer declaring both directories covers the links between them."""
+        shared = tmp_path / "shared"
+        other = tmp_path / "other"
+        shared.mkdir()
+        other.mkdir()
+        payload = other / "model.pkl"
+        payload.write_bytes(pickle.dumps({"safe": True}))
+        directory_link = shared / "directory"
+        file_link = shared / "file.pkl"
+        directory_link.symlink_to(other, target_is_directory=True)
+        file_link.symlink_to(payload)
+        narrow = tmp_path / "narrow.dvc"
+        narrow.write_text("outs:\n- path: shared\n")
+        (tmp_path / "wide.dvc").write_text("outs:\n- path: shared\n- path: other\n")
+
+        result = scan_model_directory_or_file(str(tmp_path), cache_scan_results=False)
+
+        gaps = [i for i in result.issues if i.details.get("incomplete_reason") == "dvc_directory_symlink_unscanned"]
+        assert [(i.location, i.details["unresolved_outputs"]) for i in gaps] == [
+            (str(narrow), [str(directory_link), str(file_link)])
+        ]
+        assert result.files_scanned == 1
+        assert result.content_hash is None
+        assert determine_exit_code(result) == 2
+
     @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO creation is unavailable")
     def test_dvc_directory_special_file_marks_scan_incomplete(self, tmp_path: Path) -> None:
         """A model-suffixed FIFO must not reach hashing or scanner dispatch."""
@@ -1353,7 +1379,7 @@ class TestDvcSecurity:
 
         monkeypatch.setattr(cli, "resolve_dvc_file_with_metadata", resolve_then_rewrite)
 
-        resolved_paths = cli._resolve_scan_paths((str(dvc_file),), 0.0)
+        resolved_paths = cli._resolve_scan_paths((str(dvc_file),))
 
         assert resolved_paths == [str(dvc_file)]
 
@@ -1697,7 +1723,7 @@ class TestDvcSecurity:
         dvc_file = tmp_path / "cli_over_limit.dvc"
         dvc_file.write_text("\n".join(dvc_lines) + "\n")
 
-        assert _resolve_scan_paths((str(dvc_file),), 0.0) == [str(dvc_file)]
+        assert _resolve_scan_paths((str(dvc_file),)) == [str(dvc_file)]
 
     def test_cli_does_not_prewalk_directories_without_capped_dvc(
         self,
@@ -1709,7 +1735,7 @@ class TestDvcSecurity:
 
         monkeypatch.setattr(cli_module.os, "walk", lambda *_args, **_kwargs: pytest.fail("unexpected directory walk"))
 
-        assert cli_module._resolve_scan_paths((str(tmp_path),), 0.0) == [str(tmp_path)]
+        assert cli_module._resolve_scan_paths((str(tmp_path),)) == [str(tmp_path)]
 
     def test_cli_error_asset_does_not_count_as_dvc_coverage(self, tmp_path: Path) -> None:
         """An operationally failed sibling scan must not discharge a capped output."""
@@ -2121,7 +2147,7 @@ class TestDvcSecurity:
         dvc_file = tmp_path / "MODEL.DVC"
         dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + "- path: late.pkl\n")
 
-        resolved_paths = _resolve_scan_paths((str(dvc_file), str(late_target)), 0.0)
+        resolved_paths = _resolve_scan_paths((str(dvc_file), str(late_target)))
 
         assert resolved_paths == [str(late_target), str(dvc_file)]
 
@@ -2136,7 +2162,7 @@ class TestDvcSecurity:
         dvc_file = tmp_path / "cli_strict_sibling.dvc"
         dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + "- path: payload.py\n")
 
-        resolved_paths = _resolve_scan_paths((str(dvc_file), str(strict_target)), 0.0)
+        resolved_paths = _resolve_scan_paths((str(dvc_file), str(strict_target)))
 
         assert resolved_paths == [str(strict_target), str(dvc_file)]
 
@@ -2151,7 +2177,7 @@ class TestDvcSecurity:
         dvc_file = tmp_path / "cli_text_sibling.dvc"
         dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + "- path: vocab.txt\n")
 
-        resolved_paths = _resolve_scan_paths((str(dvc_file), str(vocabulary)), 0.0)
+        resolved_paths = _resolve_scan_paths((str(dvc_file), str(vocabulary)))
 
         assert resolved_paths == [str(vocabulary), str(dvc_file)]
 
@@ -2168,7 +2194,7 @@ class TestDvcSecurity:
         dvc_file = tmp_path / "cli_directory_sibling.dvc"
         dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + "- path: models/late.pkl\n")
 
-        resolved_paths = _resolve_scan_paths((str(dvc_file), str(models_dir)), 0.0)
+        resolved_paths = _resolve_scan_paths((str(dvc_file), str(models_dir)))
 
         assert resolved_paths == [str(models_dir), str(dvc_file)]
 
@@ -2185,7 +2211,7 @@ class TestDvcSecurity:
         dvc_file = tmp_path / "cli_directory_source_sibling.dvc"
         dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + "- path: models/payload.py\n")
 
-        resolved_paths = _resolve_scan_paths((str(dvc_file), str(models_dir)), 0.0)
+        resolved_paths = _resolve_scan_paths((str(dvc_file), str(models_dir)))
 
         assert resolved_paths == [str(models_dir), str(dvc_file)]
 
@@ -2206,7 +2232,7 @@ class TestDvcSecurity:
         dvc_file = tmp_path / "cli_symlinked_directory.dvc"
         dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 100 + "- path: bundle\n")
 
-        resolved_paths = _resolve_scan_paths((str(dvc_file), str(bundle_dir)), 0.0)
+        resolved_paths = _resolve_scan_paths((str(dvc_file), str(bundle_dir)))
 
         assert resolved_paths == [str(bundle_dir), str(dvc_file)]
 
@@ -2223,7 +2249,7 @@ class TestDvcSecurity:
         sibling_pointer = tmp_path / "late.dvc"
         sibling_pointer.write_text("outs:\n- path: late.pkl\n")
 
-        resolved_paths = _resolve_scan_paths((str(capped_pointer), str(sibling_pointer)), 0.0)
+        resolved_paths = _resolve_scan_paths((str(capped_pointer), str(sibling_pointer)))
 
         assert resolved_paths == [str(sibling_pointer), str(capped_pointer)]
 
@@ -2323,7 +2349,7 @@ class TestDvcSecurity:
         dvc_file = tmp_path / "cli_duplicate_padding.dvc"
         dvc_file.write_text("outs:\n" + "- path: benign.pkl\n" * 200 + "- path: late.pkl\n")
 
-        resolved_paths = _resolve_scan_paths((str(dvc_file), str(late_target)), 0.0)
+        resolved_paths = _resolve_scan_paths((str(dvc_file), str(late_target)))
 
         assert resolved_paths == [str(late_target), str(dvc_file)]
 

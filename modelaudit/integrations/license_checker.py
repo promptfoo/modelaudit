@@ -2,13 +2,12 @@ import itertools
 import json
 import os
 import re
-from collections.abc import Container, Mapping, MutableMapping
+from collections.abc import Callable, Container, Mapping, MutableMapping
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 import requests
 
-# Import Pydantic models instead of using dataclasses
 from modelaudit.models import CopyrightNoticeModel as CopyrightInfo
 from modelaudit.models import LicenseInfoModel as LicenseInfo
 
@@ -17,88 +16,62 @@ from .dataset_license import is_model_repository_metadata, is_pickled_training_d
 
 _CC_VERSION_4 = r"[\s,]+(?:(?:International|License|Version)[\s,]+)*4\.0"
 
+
+class _License(TypedDict):
+    spdx_id: str
+    name: str
+    commercial_allowed: bool
+
+
+def _license(spdx_id: str, name: str, *, commercial_allowed: bool = True) -> _License:
+    return {"spdx_id": spdx_id, "name": name, "commercial_allowed": commercial_allowed}
+
+
 # Common license patterns with SPDX IDs and commercial use status
 LICENSE_PATTERNS = {
     # Permissive licenses (commercial-friendly)
-    r"MIT\s+License|License\s*:\s*MIT|SPDX-License-Identifier:\s*MIT": {
-        "spdx_id": "MIT",
-        "name": "MIT License",
-        "commercial_allowed": True,
-    },
-    r"Apache\s+License,?\s*Version\s+2\.0|Apache-2\.0|SPDX-License-Identifier:\s*Apache-2\.0": {
-        "spdx_id": "Apache-2.0",
-        "name": "Apache License 2.0",
-        "commercial_allowed": True,
-    },
-    r"BSD\s+3-Clause|3-Clause\s+BSD|SPDX-License-Identifier:\s*BSD-3-Clause": {
-        "spdx_id": "BSD-3-Clause",
-        "name": "BSD 3-Clause License",
-        "commercial_allowed": True,
-    },
-    r"BSD\s+2-Clause|2-Clause\s+BSD|SPDX-License-Identifier:\s*BSD-2-Clause": {
-        "spdx_id": "BSD-2-Clause",
-        "name": "BSD 2-Clause License",
-        "commercial_allowed": True,
-    },
+    r"MIT\s+License|License\s*:\s*MIT|SPDX-License-Identifier:\s*MIT": _license("MIT", "MIT License"),
+    r"Apache\s+License,?\s*Version\s+2\.0|Apache-2\.0|SPDX-License-Identifier:\s*Apache-2\.0": _license(
+        "Apache-2.0", "Apache License 2.0"
+    ),
+    r"BSD\s+3-Clause|3-Clause\s+BSD|SPDX-License-Identifier:\s*BSD-3-Clause": _license(
+        "BSD-3-Clause", "BSD 3-Clause License"
+    ),
+    r"BSD\s+2-Clause|2-Clause\s+BSD|SPDX-License-Identifier:\s*BSD-2-Clause": _license(
+        "BSD-2-Clause", "BSD 2-Clause License"
+    ),
     # Copyleft licenses (require careful consideration)
-    r"GNU\s+General\s+Public\s+License.*version\s+3|GPL-3\.0|GPLv3|SPDX-License-Identifier:\s*GPL-3\.0": {
-        "spdx_id": "GPL-3.0",
-        "name": "GNU General Public License v3.0",
-        "commercial_allowed": True,  # But with obligations
-    },
-    r"GNU\s+General\s+Public\s+License.*version\s+2|GPL-2\.0|GPLv2|SPDX-License-Identifier:\s*GPL-2\.0": {
-        "spdx_id": "GPL-2.0",
-        "name": "GNU General Public License v2.0",
-        "commercial_allowed": True,  # But with obligations
-    },
-    r"GNU\s+Affero\s+General\s+Public\s+License|AGPL-3\.0|AGPLv3|SPDX-License-Identifier:\s*AGPL-3\.0": {
-        "spdx_id": "AGPL-3.0",
-        "name": "GNU Affero General Public License v3.0",
-        "commercial_allowed": True,  # But with strong network use obligations
-    },
-    r"GNU\s+Lesser\s+General\s+Public\s+License|LGPL-2\.1|LGPL-3\.0|LGPLv[23]|SPDX-License-Identifier:\s*LGPL-[23]\.": {
-        "spdx_id": "LGPL-2.1+",
-        "name": "GNU Lesser General Public License",
-        "commercial_allowed": True,  # But with linking obligations
-    },
+    r"GNU\s+General\s+Public\s+License.*version\s+3|GPL-3\.0|GPLv3|SPDX-License-Identifier:\s*GPL-3\.0": _license(
+        "GPL-3.0", "GNU General Public License v3.0"
+    ),
+    r"GNU\s+General\s+Public\s+License.*version\s+2|GPL-2\.0|GPLv2|SPDX-License-Identifier:\s*GPL-2\.0": _license(
+        "GPL-2.0", "GNU General Public License v2.0"
+    ),
+    r"GNU\s+Affero\s+General\s+Public\s+License|AGPL-3\.0|AGPLv3|SPDX-License-Identifier:\s*AGPL-3\.0": _license(
+        "AGPL-3.0", "GNU Affero General Public License v3.0"
+    ),
+    r"GNU\s+Lesser\s+General\s+Public\s+License|LGPL-2\.1|LGPL-3\.0|LGPLv[23]|"
+    r"SPDX-License-Identifier:\s*LGPL-[23]\.": _license("LGPL-2.1+", "GNU Lesser General Public License"),
     # Creative Commons licenses
-    rf"Creative\s+Commons[\s:,-]+Attribution{_CC_VERSION_4}|CC(?:\s+|-)BY(?:\s+|-)4\.0": {
-        "spdx_id": "CC-BY-4.0",
-        "name": "Creative Commons Attribution 4.0",
-        "commercial_allowed": True,
-    },
-    rf"Creative\s+Commons[\s:,-]+Attribution[\s-]+ShareAlike{_CC_VERSION_4}|CC(?:\s+|-)BY-SA(?:\s+|-)4\.0": {
-        "spdx_id": "CC-BY-SA-4.0",
-        "name": "Creative Commons Attribution ShareAlike 4.0",
-        "commercial_allowed": True,  # But with share-alike obligations
-    },
-    r"Creative\s+Commons.*Attribution.*NonCommercial|CC\s+BY-NC|CC-BY-NC": {
-        "spdx_id": "CC-BY-NC-4.0",
-        "name": "Creative Commons Attribution NonCommercial",
-        "commercial_allowed": False,
-    },
+    rf"Creative\s+Commons[\s:,-]+Attribution{_CC_VERSION_4}|CC(?:\s+|-)BY(?:\s+|-)4\.0": _license(
+        "CC-BY-4.0", "Creative Commons Attribution 4.0"
+    ),
+    rf"Creative\s+Commons[\s:,-]+Attribution[\s-]+ShareAlike{_CC_VERSION_4}|CC(?:\s+|-)BY-SA(?:\s+|-)4\.0": _license(
+        "CC-BY-SA-4.0", "Creative Commons Attribution ShareAlike 4.0"
+    ),
+    r"Creative\s+Commons.*Attribution.*NonCommercial|CC\s+BY-NC|CC-BY-NC": _license(
+        "CC-BY-NC-4.0", "Creative Commons Attribution NonCommercial", commercial_allowed=False
+    ),
     # Common dataset licenses
-    r"Open\s+Data\s+Commons.*Open\s+Database\s+License|ODbL-1\.0": {
-        "spdx_id": "ODbL-1.0",
-        "name": "Open Data Commons Open Database License",
-        "commercial_allowed": True,  # But with share-alike obligations
-    },
-    r"Open\s+Data\s+Commons.*Public\s+Domain\s+Dedication|PDDL-1\.0": {
-        "spdx_id": "PDDL-1.0",
-        "name": "Open Data Commons Public Domain Dedication",
-        "commercial_allowed": True,
-    },
+    r"Open\s+Data\s+Commons.*Open\s+Database\s+License|ODbL-1\.0": _license(
+        "ODbL-1.0", "Open Data Commons Open Database License"
+    ),
+    r"Open\s+Data\s+Commons.*Public\s+Domain\s+Dedication|PDDL-1\.0": _license(
+        "PDDL-1.0", "Open Data Commons Public Domain Dedication"
+    ),
     # BigScience and RAIL licenses
-    r"\bBigScience\s+(?:Open\s+)?RAIL(?:-M)?\b": {
-        "spdx_id": "BigScience-OpenRAIL-M",
-        "name": "BigScience Open RAIL License",
-        "commercial_allowed": True,
-    },
-    r"\b(?:Responsible\s+AI\s+License|(?:Open)?RAIL(?:\s+License)?)\b": {
-        "spdx_id": "RAIL",
-        "name": "Responsible AI License",
-        "commercial_allowed": True,
-    },
+    r"\bBigScience\s+(?:Open\s+)?RAIL(?:-M)?\b": _license("BigScience-OpenRAIL-M", "BigScience Open RAIL License"),
+    r"\b(?:Responsible\s+AI\s+License|(?:Open)?RAIL(?:\s+License)?)\b": _license("RAIL", "Responsible AI License"),
 }
 
 # Copyright notice patterns
@@ -181,9 +154,7 @@ def _read_header_text(file_path: str, max_lines: int) -> str | None:
         return header_sample.decode("utf-8", errors="ignore")
 
     decoded_header = header_sample.decode("utf-8", errors="ignore")
-    if not has_more_bytes:
-        return "".join(decoded_header.splitlines(keepends=True)[:max_lines])
-    if Path(file_path).name.lower() not in LICENSE_FILES:
+    if not has_more_bytes or Path(file_path).name.lower() not in LICENSE_FILES:
         return "".join(decoded_header.splitlines(keepends=True)[:max_lines])
 
     # Explicit license files keep the richer line-oriented behavior so long
@@ -195,14 +166,10 @@ def _read_header_text(file_path: str, max_lines: int) -> str | None:
         return None
 
 
-def _content_has_prefilter_term(
-    content: str,
-    terms: tuple[str, ...],
-    *,
-    lowered_content: str | None = None,
-) -> bool:
-    lowered = lowered_content if lowered_content is not None else content.lower()
-    return any(term in lowered for term in terms)
+def _header_views(file_path: str, max_lines: int) -> tuple[str, str]:
+    """Read once and share the lowercase prefilter view across both checks."""
+    content = _read_header_text(file_path, max_lines) or ""
+    return content, content.lower()
 
 
 def load_spdx_license_data(download: bool = False) -> dict[str, Any]:
@@ -229,25 +196,12 @@ def load_spdx_license_data(download: bool = False) -> dict[str, Any]:
     return _SPDX_LICENSES
 
 
-# File extensions that commonly contain license information
+# Only LICENSE and LICENCE accept Markdown, the remaining names are plain text.
 LICENSE_FILES = {
-    "license",
-    "license.txt",
-    "license.md",
-    "licence",
-    "licence.txt",
-    "licence.md",
-    "copying",
-    "copying.txt",
-    "copyright",
-    "copyright.txt",
-    "notice",
-    "notice.txt",
-    "legal",
-    "legal.txt",
-    "terms",
-    "terms.txt",
-}
+    name + suffix
+    for name in ("license", "licence", "copying", "copyright", "notice", "legal", "terms")
+    for suffix in ("", ".txt")
+} | {"license.md", "licence.md"}
 
 
 # Dataset file patterns that often lack proper licensing
@@ -266,108 +220,39 @@ DATASET_EXTENSIONS = {
 MODEL_EXTENSIONS = COMMON_MODEL_EXTENSIONS
 
 
-def _scan_license_headers_from_content(
-    content: str,
-    *,
-    lowered_content: str | None = None,
-) -> list[LicenseInfo]:
-    licenses: list[LicenseInfo] = []
-    if not _content_has_prefilter_term(content, _LICENSE_PREFILTER_TERMS, lowered_content=lowered_content):
-        return licenses
-
-    # Search for license patterns
-    for pattern_re, info in _COMPILED_LICENSE_PATTERNS:
-        if pattern_re.search(content):
-            license_info = LicenseInfo(
-                spdx_id=str(info["spdx_id"]) if info["spdx_id"] else None,
-                name=str(info["name"]) if info["name"] else None,
-                commercial_allowed=info["commercial_allowed"] if isinstance(info["commercial_allowed"], bool) else None,
-                source="file_header",
-                confidence=0.8,  # High confidence for explicit patterns
-                url=None,
-                text=None,
-            )
-            licenses.append(license_info)
-
-    return licenses
+def _licenses(content: str, lowered: str) -> list[LicenseInfo]:
+    if not any(term in lowered for term in _LICENSE_PREFILTER_TERMS):
+        return []
+    return [
+        LicenseInfo(**info, source="file_header", confidence=0.8, url=None, text=None)
+        for pattern, info in _COMPILED_LICENSE_PATTERNS
+        if pattern.search(content)
+    ]
 
 
 def scan_for_license_headers(file_path: str, max_lines: int = 50) -> list[LicenseInfo]:
-    """
-    Scan a file's header for license information.
+    """Scan a file's header for license information."""
+    return _licenses(*_header_views(file_path, max_lines))
 
-    Args:
-        file_path: Path to the file to scan
-        max_lines: Maximum number of lines to scan from the beginning
 
-    Returns:
-        List of detected license information
-    """
-    content = _read_header_text(file_path, max_lines)
-    if content is None:
+def _copyrights(content: str, lowered: str) -> list[CopyrightInfo]:
+    if not any(term in lowered for term in _COPYRIGHT_PREFILTER_TERMS):
         return []
-
-    return _scan_license_headers_from_content(content)
-
-
-def _extract_copyright_notices_from_content(
-    content: str,
-    *,
-    lowered_content: str | None = None,
-) -> list[CopyrightInfo]:
-    copyrights: list[CopyrightInfo] = []
-    if not _content_has_prefilter_term(content, _COPYRIGHT_PREFILTER_TERMS, lowered_content=lowered_content):
-        return copyrights
-
-    # Search for copyright patterns
-    for pattern_re in _COMPILED_COPYRIGHT_PATTERNS:
-        matches = pattern_re.findall(content)
-        for match in matches:
-            if len(match) >= 2:
-                year = match[0].strip()
-                holder = match[1].strip()
-                copyright_info = CopyrightInfo(
-                    holder=holder,
-                    year=year,
-                    text=f"Copyright {year} {holder}",
-                    confidence=0.8,
-                )
-                copyrights.append(copyright_info)
-
-    return copyrights
+    notices = []
+    for pattern in _COMPILED_COPYRIGHT_PATTERNS:
+        for match in pattern.finditer(content):
+            year, holder = match[1].strip(), match[2].strip()
+            notices.append(CopyrightInfo(holder=holder, year=year, text=f"Copyright {year} {holder}", confidence=0.8))
+    return notices
 
 
-def extract_copyright_notices(
-    file_path: str,
-    max_lines: int = 50,
-) -> list[CopyrightInfo]:
-    """
-    Extract copyright notices from a file.
-
-    Args:
-        file_path: Path to the file to scan
-        max_lines: Maximum number of lines to scan
-
-    Returns:
-        List of copyright information found
-    """
-    content = _read_header_text(file_path, max_lines)
-    if content is None:
-        return []
-
-    return _extract_copyright_notices_from_content(content)
+def extract_copyright_notices(file_path: str, max_lines: int = 50) -> list[CopyrightInfo]:
+    """Extract copyright notices from a file's header."""
+    return _copyrights(*_header_views(file_path, max_lines))
 
 
 def find_license_files(directory: str) -> list[str]:
-    """
-    Find license files in a directory.
-
-    Args:
-        directory: Directory to search
-
-    Returns:
-        List of paths to license files
-    """
+    """Find license files through the first three subdirectory levels."""
     license_files: list[str] = []
 
     if not os.path.isdir(directory):
@@ -426,28 +311,8 @@ def detect_unlicensed_datasets(
     return unlicensed
 
 
-def _get_license_info_from_metadata(metadata: Any) -> object | None:
-    if isinstance(metadata, dict):
-        return metadata.get("license_info")
-    if hasattr(metadata, "license_info"):
-        license_info: object | None = metadata.license_info
-        return license_info
-    if hasattr(metadata, "get"):
-        mapped_license_info: object | None = metadata.get("license_info")
-        return mapped_license_info
-    return None
-
-
 def _is_ml_config_file(filename: str) -> bool:
-    """
-    Determine if a filename represents an ML configuration file.
-
-    Args:
-        filename: Lowercase filename to check
-
-    Returns:
-        True if this appears to be an ML configuration file
-    """
+    """Check a lowercase filename for a known ML configuration."""
     return filename in {
         "config.json",
         "model.json",
@@ -471,15 +336,7 @@ def _is_ml_config_file(filename: str) -> bool:
 
 
 def _is_ml_model_directory(file_paths: list[str]) -> bool:
-    """
-    Determine if the file paths represent an ML model directory.
-
-    Args:
-        file_paths: List of file paths to analyze
-
-    Returns:
-        True if this appears to be an ML model directory
-    """
+    """Recognize a model marker or the combination of weights and configuration."""
     ml_indicators = {
         "config.json",
         "model.json",
@@ -513,26 +370,37 @@ def _spdx_id(license_info: Any) -> str | None:
     return spdx_id if isinstance(spdx_id, str) else None
 
 
-def detect_agpl_components(scan_results: dict[str, Any] | Any) -> list[str]:
-    """Find files that declare AGPL, counting each file once."""
+def _files_with_license(file_metadata: Mapping[str, Any], matches: Callable[[Any], bool]) -> list[str]:
+    """Count each file once per warning, preserving the scan order."""
     return [
         path
-        for path, metadata in scan_results.get("file_metadata", {}).items()
-        if any("AGPL" in (_spdx_id(info) or "") for info in metadata.get("license_info", []))
+        for path, metadata in file_metadata.items()
+        if any(matches(info) for info in metadata.get("license_info", []))
     ]
 
 
-def _license_warning(files: list[str], severity: str, message: str, **details: str) -> dict[str, Any]:
-    return {
-        "type": "license_warning",
-        "severity": severity,
-        "message": message,
-        "details": {"files": files[:5], "total_count": len(files), **details},
-    }
+def detect_agpl_components(scan_results: Any) -> list[str]:
+    """Find files that declare AGPL, counting each file once."""
+    return _files_with_license(scan_results.get("file_metadata", {}), lambda info: "AGPL" in (_spdx_id(info) or ""))
+
+
+def _add_license_warning(
+    warnings: list[dict[str, Any]], files: list[str], severity: str, message: str, **details: str
+) -> None:
+    if files:
+        warnings.append(
+            {
+                "type": "license_warning",
+                "severity": severity,
+                "message": message,
+                "details": {"files": files[:5], "total_count": len(files), **details},
+            }
+        )
 
 
 def check_spdx_license_issues(scan_results: dict[str, Any], strict: bool = False) -> list[dict[str, Any]]:
     """Report files that declare deprecated SPDX license identifiers."""
+
     deprecated_files: list[str] = []
     for file_path, metadata in scan_results.get("file_metadata", {}).items():
         for license_info in metadata.get("license_info", []):
@@ -541,64 +409,52 @@ def check_spdx_license_issues(scan_results: dict[str, Any], strict: bool = False
                 deprecated_files.append(file_path)
                 break
 
-    if not deprecated_files:
-        return []
-    return [
-        _license_warning(
-            deprecated_files,
-            "error" if strict else "warning",
-            f"Deprecated licenses detected ({len(deprecated_files)} files).",
-        )
-    ]
+    warnings: list[dict[str, Any]] = []
+    _add_license_warning(
+        warnings,
+        deprecated_files,
+        "error" if strict else "warning",
+        f"Deprecated licenses detected ({len(deprecated_files)} files).",
+    )
+    return warnings
 
 
-def check_commercial_use_warnings(scan_results: dict[str, Any] | Any, *, strict: bool = False) -> list[dict[str, Any]]:
-    """
-    Check for common license warnings related to commercial use.
+def check_commercial_use_warnings(scan_results: Any, *, strict: bool = False) -> list[dict[str, Any]]:
+    """Report potential obligations. Strict mode escalates non-commercial and deprecated licenses."""
+    warnings: list[dict[str, Any]] = []
+    agpl = detect_agpl_components(scan_results)
+    _add_license_warning(
+        warnings,
+        agpl,
+        "warning",
+        f"AGPL-licensed components detected ({len(agpl)} files). Review network use restrictions for SaaS deployment.",
+        license_type="AGPL",
+        impact="Requires source code disclosure for network services",
+    )
 
-    Args:
-        scan_results: Scan results dictionary
-        strict: Report non-commercial licenses and deprecated SPDX identifiers as errors
-
-    Returns:
-        List of warning dictionaries
-    """
-    warnings = []
-
-    # Check for AGPL components
-    agpl_files = detect_agpl_components(scan_results)
-    if agpl_files:
-        warnings.append(
-            _license_warning(
-                agpl_files,
-                "warning",
-                f"AGPL-licensed components detected ({len(agpl_files)} files). Review network use "
-                "restrictions for SaaS deployment.",
-                license_type="AGPL",
-                impact="Requires source code disclosure for network services",
-            )
-        )
-
-    # Check for datasets with unspecified licenses
-    # Only warn if we have multiple files or files that are clearly datasets
     file_metadata = scan_results.get("file_metadata", {})
-    all_files = list(file_metadata.keys())
+    # Nested multiprocessing proxies support keys() even when iteration is unavailable.
+    paths = list(file_metadata.keys())
+    # Preserve completed (possibly empty) scans without rereading headers.
     license_info_by_path = {}
     known_non_dataset_paths = set()
-    for file_path, metadata in file_metadata.items():
+    for path, metadata in file_metadata.items():
         if metadata.get("is_dataset") is False:
-            known_non_dataset_paths.add(file_path)
-        license_info = _get_license_info_from_metadata(metadata)
-        if license_info is not None:
-            license_info_by_path[file_path] = license_info
+            known_non_dataset_paths.add(path)
+        if not isinstance(metadata, dict) and hasattr(metadata, "license_info"):
+            info = metadata.license_info
+        else:
+            info = metadata.get("license_info")
+        if info is not None:
+            license_info_by_path[path] = info
     unlicensed_datasets = detect_unlicensed_datasets(
-        all_files, license_info_by_path=license_info_by_path, known_non_dataset_paths=known_non_dataset_paths
+        paths, license_info_by_path=license_info_by_path, known_non_dataset_paths=known_non_dataset_paths
     )
 
     dataset_files = []
     pickle_files = []
     for file_path in unlicensed_datasets:
-        if len(all_files) == 1:
+        if len(paths) == 1:
             # Only report a single candidate when it is substantial.
             try:
                 if os.path.getsize(file_path) <= 100 * 1024:
@@ -614,51 +470,32 @@ def check_commercial_use_warnings(scan_results: dict[str, Any] | Any, *, strict:
         (dataset_files, "Datasets", "Verify data usage rights."),
         (pickle_files, ".pkl files", "Verify usage rights for any data they contain."),
     ):
-        if not files:
-            continue
         file_count = "1 file" if len(files) == 1 else f"{len(files)} files"
-        warnings.append(
-            _license_warning(
-                files,
-                "info",
-                f"{kind} with unspecified licenses detected ({file_count}). {guidance}",
-                impact="May restrict commercial use or redistribution",
-            )
+        _add_license_warning(
+            warnings,
+            files,
+            "info",
+            f"{kind} with unspecified licenses detected ({file_count}). {guidance}",
+            impact="May restrict commercial use or redistribution",
         )
 
-    nc_files = [
-        path
-        for path, metadata in file_metadata.items()
-        if any(_license_field(info, "commercial_allowed") is False for info in metadata.get("license_info", []))
-    ]
-    if nc_files:
-        warnings.append(
-            _license_warning(
-                nc_files,
-                "error" if strict else "warning",
-                f"Non-commercial licensed components detected ({len(nc_files)} files). "
-                "These cannot be used commercially.",
-                impact="Prohibited for commercial use",
-            )
-        )
-
-    copyleft_files = [
-        path
-        for path, metadata in file_metadata.items()
-        if any("GPL-" in (_spdx_id(info) or "") for info in metadata.get("license_info", []))
-    ]
-    if copyleft_files:
-        warnings.append(
-            _license_warning(
-                copyleft_files,
-                "info",
-                f"Strong copyleft licensed components detected ({len(copyleft_files)} files). May "
-                "require derivative works to be open-sourced.",
-                impact="May require making derivative works available under the same license",
-            )
-        )
-
-    # Append SPDX license warnings
+    noncommercial = _files_with_license(file_metadata, lambda info: _license_field(info, "commercial_allowed") is False)
+    _add_license_warning(
+        warnings,
+        noncommercial,
+        "error" if strict else "warning",
+        f"Non-commercial licensed components detected ({len(noncommercial)} files). These cannot be used commercially.",
+        impact="Prohibited for commercial use",
+    )
+    copyleft = _files_with_license(file_metadata, lambda info: "GPL-" in (_spdx_id(info) or ""))
+    _add_license_warning(
+        warnings,
+        copyleft,
+        "info",
+        f"Strong copyleft licensed components detected ({len(copyleft)} files). May "
+        "require derivative works to be open-sourced.",
+        impact="May require making derivative works available under the same license",
+    )
     warnings.extend(check_spdx_license_issues(scan_results, strict=strict))
 
     return warnings
@@ -680,68 +517,43 @@ def collect_license_metadata(
     Returns:
         Dictionary containing license metadata
     """
-    metadata = {
-        "license_info": [],
-        "copyright_notices": [],
-        "license_files_nearby": [],
-        "is_dataset": False,
-        "is_model": False,
-    }
-
-    # Detect file type
-    ext = Path(file_path).suffix.lower()
+    path = Path(file_path)
+    ext = path.suffix.lower()
+    is_dataset: bool | None
     if ext == ".pkl":
         # A pickle can contain model state, training data, or other Python objects.
-        metadata["is_dataset"] = True if is_pickled_training_dataset(Path(file_path), pickle_probe_limit) else None
+        is_dataset = True if is_pickled_training_dataset(path, pickle_probe_limit) else None
     else:
-        metadata["is_dataset"] = ext in DATASET_EXTENSIONS and not (
-            ext == ".json" and is_model_repository_metadata(Path(file_path))
-        )
-    metadata["is_model"] = ext in MODEL_EXTENSIONS
+        is_dataset = ext in DATASET_EXTENSIONS and not (ext == ".json" and is_model_repository_metadata(path))
 
-    content = _read_header_text(file_path, max_lines=50)
+    header = _header_views(file_path, max_lines=50)
+    licenses = _licenses(*header)
+    copyrights = _copyrights(*header)
 
-    lowered_content = content.lower() if content is not None else None
-
-    # Scan for license headers
-    licenses = (
-        _scan_license_headers_from_content(content, lowered_content=lowered_content) if content is not None else []
-    )
-    metadata["license_info"] = [
-        {
-            "spdx_id": lic.spdx_id,
-            "name": lic.name,
-            "commercial_allowed": lic.commercial_allowed,
-            "source": lic.source,
-            "confidence": lic.confidence,
-        }
-        for lic in licenses
-    ]
-
-    # Extract copyright notices
-    copyrights = (
-        _extract_copyright_notices_from_content(content, lowered_content=lowered_content) if content is not None else []
-    )
-    metadata["copyright_notices"] = [
-        {
-            "holder": cr.holder,
-            "year": cr.year,
-            "text": cr.text,
-        }
-        for cr in copyrights
-    ]
-
-    # Find nearby license files
+    nearby: list[str] = []
     if os.path.isfile(file_path):
-        dir_path = str(Path(file_path).parent)
-        if nearby_license_cache is None:
-            nearby_licenses = find_license_files(dir_path)
+        directory = str(path.parent)
+        cached = nearby_license_cache.get(directory) if nearby_license_cache is not None else None
+        if cached is not None:
+            nearby = cached
         else:
-            cached_nearby_licenses = nearby_license_cache.get(dir_path)
-            if cached_nearby_licenses is None:
-                cached_nearby_licenses = find_license_files(dir_path)
-                nearby_license_cache[dir_path] = cached_nearby_licenses
-            nearby_licenses = cached_nearby_licenses
-        metadata["license_files_nearby"] = nearby_licenses
+            nearby = find_license_files(directory)
+            if nearby_license_cache is not None:
+                nearby_license_cache[directory] = nearby
 
-    return metadata
+    return {
+        "license_info": [
+            {
+                "spdx_id": lic.spdx_id,
+                "name": lic.name,
+                "commercial_allowed": lic.commercial_allowed,
+                "source": lic.source,
+                "confidence": lic.confidence,
+            }
+            for lic in licenses
+        ],
+        "copyright_notices": [notice.model_dump(include={"holder", "year", "text"}) for notice in copyrights],
+        "license_files_nearby": nearby,
+        "is_dataset": is_dataset,
+        "is_model": ext in MODEL_EXTENSIONS,
+    }

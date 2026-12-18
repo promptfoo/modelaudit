@@ -74,45 +74,42 @@ def test_default_routing_uses_the_final_extension_case_insensitively() -> None:
     assert not PreflightScanner.can_handle("model")
 
 
-def test_unavailable_network_detector_removes_and_suppresses_clean_summaries() -> None:
+def test_unavailable_network_detector_removes_and_suppresses_clean_checks() -> None:
     scanner = PreflightScanner()
     result = scanner._create_result()
-    scanner.summarize_network_communication_findings([], result, "before")
+    # Previously emitted summaries can still arrive when combining results.
+    result.add_check(name="Network Communication Summary", passed=True, message="Clean")
+    scanner.add_network_communication_findings([], result, "before")
 
     with patch.object(NetworkCommDetector, "scan", side_effect=ImportError("missing dependency")):
         with pytest.raises(ImportError, match="missing dependency"):
             scanner.collect_network_communication_findings(b"test", raise_on_error=True, result=result)
-        assert len(result.checks) == 1 and result.checks[0].status == CheckStatus.PASSED
+        assert [check.status for check in result.checks] == [CheckStatus.PASSED, CheckStatus.PASSED]
         assert scanner.collect_network_communication_findings(b"test", result=result) == []
         assert scanner.check_for_network_communication(b"test", result) == 0
 
-    scanner.summarize_network_communication_findings([], result, "after")
+    scanner.add_network_communication_findings([], result, "after")
     (failure,) = result.checks
     assert failure.rule_code == "S902"
     assert failure.details["coverage_gap"] == "detector_unavailable"
     assert "exception" not in failure.details
 
 
-def test_detector_summaries_limit_examples_without_dropping_later_risks() -> None:
+@pytest.mark.parametrize("detector", ["jit", "network"])
+def test_detector_checks_keep_all_evidence_and_late_risks(detector: str) -> None:
     scanner = PreflightScanner()
     result = scanner._create_result()
     findings = [
         {"message": "x" * 201, "matched_text": "raw", "severity": "INFO", "domain": "sample"} for _ in range(10)
     ]
-    findings.append({"severity": "CRITICAL", "domain": "outside sample"})
+    findings.append({"message": "late risk", "severity": "CRITICAL", "domain": "outside sample"})
 
-    scanner.summarize_jit_script_findings(findings, result)
-    scanner.summarize_network_communication_findings(findings, result)
-
-    jit, network = result.checks
-    assert (jit.severity, network.severity) == (IssueSeverity.CRITICAL, IssueSeverity.INFO)
-    assert network.details["patterns"] == ["sample"]
-    for check in (jit, network):
-        assert check.details["findings_count"] == check.details["total_findings"] == 11
-        assert (
-            check.details["findings"] == [{"message": "x" * 200 + "...", "severity": "INFO", "domain": "sample"}] * 10
-        )
-    assert findings[0]["matched_text"] == "raw" and len(findings[0]["message"]) == 201
+    emit = scanner.add_jit_script_findings if detector == "jit" else scanner.add_network_communication_findings
+    assert emit(findings, result) == len(result.checks) == 11
+    assert result.checks[0].details["matched_text"] == "raw"
+    assert result.checks[0].message == "x" * 201
+    assert result.checks[-1].severity == IssueSeverity.CRITICAL
+    assert result.checks[-1].details["domain"] == "outside sample"
 
 
 def test_collect_network_communication_findings_preserves_positional_result() -> None:
@@ -616,6 +613,9 @@ def test_whitelist_no_downgrade_local_spoofed_config(tmp_path: Path) -> None:
     assert scanner.context is not None
     assert scanner.context.model_id == whitelisted_model
     assert scanner.context.model_source == "local"
+    assert scanner.context.file_path == model_path
+    assert scanner.context.file_size == len(b"test")
+    assert scanner.context.file_type == ".test"
 
     _assert_warning_not_downgraded(scanner)
 

@@ -640,3 +640,21 @@ def test_remote_text_selection_identifies_content_routed_names() -> None:
             "classes.txt",
         }
     )
+
+
+@pytest.mark.parametrize(
+    ("scanner", "path", "expected"),
+    [
+        ("numpy", "archive.NPZ", True),
+        ("numpy", "array.npy", True),
+        ("numpy", "model.h5", False),
+        ("weight_distribution", "archive.npz", False),
+        ("weight_distribution", "model.H5", True),
+    ],
+)
+def test_extension_based_zip_routes_survive_policy_roundtrip(scanner: str, path: str, expected: bool) -> None:
+    policy = resolve_scanner_selection_policy(scanners=scanner)
+    restored = policy_from_config({"scanner_selection": policy.to_config()})
+    assert restored == policy
+    assert allows_zip_structure_analysis(restored, path) is expected
+    assert not allows_zip_content_analysis(restored)

@@ -132,7 +132,7 @@ def pytest_runtest_setup(item):
 
         # Only allow core XGBoost scanner tests and basic unit tests on problematic Python versions
         allowed_test_files = [
-            "test_triage.py",  # Optional API triage preserves scanner evidence and exits
+            "test_triage.py",  # Static documentation findings and --no-triage compatibility
             "test_python_compatibility.py",
             "test_xgboost_scanner.py",
             "test_pickle_scanner.py",
@@ -232,16 +232,16 @@ def pytest_runtest_setup(item):
             "test_evidence_redaction.py",  # Shared scanner evidence redaction tests
             "test_evidence_redaction_authorization_continuation.py",  # Folded auth-header redaction regressions
             "test_executorch_scanner.py",  # ExecuTorch scanner tests
-            "test_telemetry.py",  # telemetry payload and availability tests
-            "test_debug_command.py",  # debug output telemetry flags
-            "test_auth_config.py",  # auth config path and secret-storage hardening tests
+            "test_debug_command.py",  # scanner diagnostics
+            "test_telemetry.py",  # local scans without usage analytics
+            "test_auth_config.py",  # retired commands and delegated configuration trust
             "test_utils.py",  # archive path sanitization regression coverage
             "test_exit_codes.py",  # exit-code precedence regression tests
             "test_models.py",  # aggregate result model and exit-code propagation tests
             "test_file_filter.py",  # Directory file prefilter tests
             "test_huggingface.py",  # HuggingFace provenance and cache path tests
             "test_huggingface_fp_regression_harness.py",  # opt-in HuggingFace false-positive harness tests
-            "test_pytorch_hub.py",  # PyTorch Hub artifact URL and download budget regression tests
+            "test_pytorch_hub.py",  # PyTorch Hub URL recognition tests
             "test_oci_layer_scanner.py",  # OCI layer path safety regression tests
             "test_jfrog.py",  # JFrog utility tests
             "test_jfrog_integration.py",  # JFrog integration tests
@@ -274,7 +274,8 @@ def pytest_runtest_setup(item):
             "test_dill_joblib_enhanced.py",  # Dill/joblib pickle routing regression tests
             "test_pickle_context_filtering.py",  # Pickle context filtering regression tests
             "test_xdist_status.py",  # xdist worker progress reporting tests
-            "test_hooks_egress.py",  # progress hook egress allowlist regressions
+            "test_hooks_egress.py",  # progress must remain local
+            "test_progress.py",  # file, directory and streaming callbacks
             "test_release_workflow.py",  # release workflow regression tests
             "test_release_notes.py",  # per-package release note assembly and review
             "test_release_publication.py",  # release PR publication reports
@@ -301,13 +302,6 @@ def pytest_runtest_setup(item):
         marker = item.get_closest_marker(marker_name)
         if marker is not None and not _check_framework(module_name):
             pytest.skip(f"{marker_name} is not installed")
-
-
-@pytest.fixture(autouse=True)
-def disable_live_triage(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ordinary tests must never use a developer's API credentials."""
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("MODELAUDIT_TRIAGE_MODEL", raising=False)
 
 
 @pytest.fixture(autouse=True)

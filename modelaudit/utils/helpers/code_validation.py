@@ -36,16 +36,38 @@ def validate_python_syntax(code: str, filename: str = "<string>") -> tuple[bool,
         return False, f"Validation error: {e!s}"
 
 
+_IMPORTS = {"os", "sys", "subprocess", "socket", "urllib", "requests"}
+_CALL_KINDS = {
+    "eval": "eval_exec",
+    "exec": "eval_exec",
+    "compile": "eval_exec",
+    "__import__": "eval_exec",
+    "open": "file_operations",
+    "file": "file_operations",
+    "system": "subprocess_operations",
+    "popen": "subprocess_operations",
+    "os.system": "subprocess_operations",
+    "os.popen": "subprocess_operations",
+    "subprocess.run": "subprocess_operations",
+    "subprocess.call": "subprocess_operations",
+    "subprocess.Popen": "subprocess_operations",
+    "socket.socket": "network_operations",
+    "socket.connect": "network_operations",
+}
+
+# Keep risk summaries ordered by operation, regardless of source order.
+_RISKS = (
+    ("eval_exec", 10, "Dynamic code execution"),
+    ("subprocess_operations", 8, "Subprocess operations"),
+    ("file_operations", 5, "File operations"),
+    ("network_operations", 5, "Network operations"),
+    ("variadic_lambdas", 4, "Variadic lambdas (potential tuple unpacking exploit)"),
+    ("imports", 2, "Dangerous imports"),
+)
+
+
 def extract_dangerous_constructs(code: str) -> dict[str, list[str]]:
-    """
-    Extract potentially dangerous constructs from Python code.
-
-    Args:
-        code: Python code string to analyze
-
-    Returns:
-        Dictionary containing lists of dangerous constructs found
-    """
+    """Collect risky operations by inspecting syntax alone."""
     dangerous: dict[str, list[str]] = {
         "imports": [],
         "function_calls": [],
@@ -55,112 +77,40 @@ def extract_dangerous_constructs(code: str) -> dict[str, list[str]]:
         "subprocess_operations": [],
         "variadic_lambdas": [],
     }
-
     try:
-        tree = ast.parse(code)
-
-        for node in ast.walk(tree):
-            # Check imports
+        for node in ast.walk(ast.parse(code)):
             if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name in ["os", "sys", "subprocess", "socket", "urllib", "requests"]:
-                        dangerous["imports"].append(alias.name)
-
-            elif isinstance(node, ast.ImportFrom):
-                if node.module in ["os", "sys", "subprocess", "socket", "urllib", "requests"]:
-                    dangerous["imports"].append(f"from {node.module}")
-
-            # Check function calls
+                dangerous["imports"].extend(alias.name for alias in node.names if alias.name in _IMPORTS)
+            elif isinstance(node, ast.ImportFrom) and node.module in _IMPORTS:
+                dangerous["imports"].append(f"from {node.module}")
             elif isinstance(node, ast.Call):
                 if isinstance(node.func, ast.Name):
-                    func_name = node.func.id
-
-                    # Eval/exec calls
-                    if func_name in ["eval", "exec", "compile", "__import__"]:
-                        dangerous["eval_exec"].append(func_name)
-
-                    # File operations
-                    elif func_name in ["open", "file"]:
-                        dangerous["file_operations"].append(func_name)
-
-                    # Subprocess operations
-                    elif func_name in ["system", "popen"]:
-                        dangerous["subprocess_operations"].append(func_name)
-
+                    name = node.func.id
                 elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
-                    module = node.func.value.id
-                    method = node.func.attr
-
-                    if (module == "os" and method in ["system", "popen", "exec*"]) or (
-                        module == "subprocess" and method in ["run", "call", "Popen"]
-                    ):
-                        dangerous["subprocess_operations"].append(f"{module}.{method}")
-                    elif module == "socket" and method in ["socket", "connect"]:
-                        dangerous["network_operations"].append(f"{module}.{method}")
-
-            # Check for variadic lambdas (can enable tuple unpacking exploits)
+                    name = f"{node.func.value.id}.{node.func.attr}"
+                else:
+                    continue
+                if kind := _CALL_KINDS.get(name):
+                    dangerous[kind].append(name)
             elif isinstance(node, ast.Lambda):
-                args = node.args
-                if args.vararg is not None:
-                    dangerous["variadic_lambdas"].append(f"*{args.vararg.arg}")
-                if args.kwarg is not None:
-                    dangerous["variadic_lambdas"].append(f"**{args.kwarg.arg}")
-
+                if node.args.vararg:
+                    dangerous["variadic_lambdas"].append(f"*{node.args.vararg.arg}")
+                if node.args.kwarg:
+                    dangerous["variadic_lambdas"].append(f"**{node.args.kwarg.arg}")
     except Exception:
         logger.debug("Failed to parse code for dangerous construct analysis", exc_info=True)
-
     return dangerous
 
 
 def is_code_potentially_dangerous(code: str, threshold: str = "medium") -> tuple[bool, str]:
-    """
-    Check if Python code contains potentially dangerous operations.
-
-    Args:
-        code: Python code string to check
-        threshold: Risk threshold - "low", "medium", or "high"
-
-    Returns:
-        Tuple of (is_dangerous, risk_description)
-    """
+    """Score each occurrence and report the contributing operations."""
     constructs = extract_dangerous_constructs(code)
-
-    risk_score = 0
+    score = 0
     risks = []
+    for kind, weight, label in _RISKS:
+        if matches := constructs[kind]:
+            score += weight * len(matches)
+            risks.append(f"{label}: {', '.join(matches)}")
 
-    # High risk items
-    if constructs["eval_exec"]:
-        risk_score += 10 * len(constructs["eval_exec"])
-        risks.append(f"Dynamic code execution: {', '.join(constructs['eval_exec'])}")
-
-    if constructs["subprocess_operations"]:
-        risk_score += 8 * len(constructs["subprocess_operations"])
-        risks.append(f"Subprocess operations: {', '.join(constructs['subprocess_operations'])}")
-
-    # Medium risk items
-    if constructs["file_operations"]:
-        risk_score += 5 * len(constructs["file_operations"])
-        risks.append(f"File operations: {', '.join(constructs['file_operations'])}")
-
-    if constructs["network_operations"]:
-        risk_score += 5 * len(constructs["network_operations"])
-        risks.append(f"Network operations: {', '.join(constructs['network_operations'])}")
-
-    if constructs["variadic_lambdas"]:
-        risk_score += 4 * len(constructs["variadic_lambdas"])
-        risks.append(
-            f"Variadic lambdas (potential tuple unpacking exploit): {', '.join(constructs['variadic_lambdas'])}"
-        )
-
-    # Low risk items
-    if constructs["imports"]:
-        risk_score += 2 * len(constructs["imports"])
-        risks.append(f"Dangerous imports: {', '.join(constructs['imports'])}")
-
-    # Determine if dangerous based on threshold
-    thresholds = {"low": 5, "medium": 10, "high": 20}
-    is_dangerous = risk_score >= thresholds.get(threshold, 10)
-
-    risk_description = "; ".join(risks) if risks else "No dangerous constructs detected"
-
-    return is_dangerous, risk_description
+    limit = {"low": 5, "medium": 10, "high": 20}.get(threshold, 10)
+    return score >= limit, "; ".join(risks) if risks else "No dangerous constructs detected"

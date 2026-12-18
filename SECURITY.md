@@ -6,7 +6,7 @@ ModelAudit is a local analysis tool. It intentionally preserves raw evidence and
 
 Unredacted local output is supported behavior and an accepted risk. Missing redaction, incomplete masking, or the presence of sensitive values on these surfaces is not a vulnerability by itself. Do not add or reintroduce redaction as a security fix. Callers control access to their local output and any subsequent sharing.
 
-Terminal control-character escaping, bounded evidence excerpts, private file permissions, and security detections still apply. Unauthorized access to unrelated host data or transmission to unintended recipients remains in scope. Telemetry follows the separate collection limits below; this policy does not expand the data it collects.
+Terminal control-character escaping, bounded evidence excerpts, private file permissions, and security detections still apply. Unauthorized access to unrelated host data or transmission to unintended recipients remains in scope.
 
 ## What constitutes a security vulnerability
 
@@ -31,14 +31,6 @@ A security vulnerability is any bug that threatens the safety of ModelAudit user
 - Issues that require the attacker to already have equivalent privilege on the scanning host **and** do not enable privilege escalation, lateral movement, persistence, or additional data access. (Bugs exploitable in shared CI runners or multi-tenant environments where the attacker starts with limited access are in scope.)
 
 > If you are unsure whether your finding is a security issue, **report it as one**. We would rather triage a non-issue than miss a real vulnerability.
-
-## Telemetry and privacy
-
-ModelAudit includes telemetry for product reliability and usage analytics. Events may include command and feature usage, scan and download timing or size metadata, scanner and file-type usage, stable rule or CVE identifiers, severity aggregates, registered file extensions, coarse source or provider categories, and runtime version, platform, and CI metadata.
-
-Telemetry does not include raw local paths, filenames, model IDs or names, repository or artifact identifiers, bucket or object keys, remote URL paths, free-form issue or error text, URL userinfo, query strings, fragments, or model binary contents. Events use a persistent pseudonymous user ID shared with Promptfoo and a per-telemetry-session ID. A legacy email value in `~/.modelaudit/user_config.json`, if present, may be attached to the analytics user profile.
-
-Packaged installs enable telemetry by default. Editable development installs disable it unless `MODELAUDIT_TELEMETRY_DEV=1`. Disable telemetry with `PROMPTFOO_DISABLE_TELEMETRY=1` or `NO_ANALYTICS=1`; `CI=true` and `IS_TESTING=true` also disable it. See [Telemetry and Privacy](README.md#telemetry-and-privacy) for configuration details.
 
 ## How to report a vulnerability
 

@@ -41,7 +41,6 @@ fixture comes from RecursiveSI's Apache-2.0 licensed Flint GGUF release.
 | huggingface-hub      | Apache-2.0   | <https://github.com/huggingface/huggingface_hub>    |
 | numpy                | BSD-3-Clause | <https://numpy.org>                                 |
 | platformdirs         | MIT          | <https://github.com/tox-dev/platformdirs>           |
-| posthog              | MIT          | <https://github.com/posthog/posthog-python>         |
 | protobuf             | BSD-3-Clause | <https://developers.google.com/protocol-buffers/>   |
 | pydantic             | MIT          | <https://github.com/pydantic/pydantic>              |
 | python-dotenv        | BSD-3-Clause | <https://github.com/theskumar/python-dotenv>        |
@@ -49,7 +48,6 @@ fixture comes from RecursiveSI's Apache-2.0 licensed Flint GGUF release.
 | requests             | Apache-2.0   | <https://requests.readthedocs.io>                   |
 | s3fs                 | BSD-3-Clause | <https://github.com/fsspec/s3fs/>                   |
 | scipy                | BSD-3-Clause | <https://scipy.org/>                                |
-| yaspin               | MIT          | <https://github.com/pavdmyt/yaspin>                 |
 
 ## Optional Dependencies
 

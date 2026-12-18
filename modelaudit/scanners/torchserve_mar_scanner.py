@@ -13,17 +13,18 @@ import shlex
 import stat
 import tempfile
 import zipfile
+from collections import deque
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import PurePosixPath
-from typing import Any, ClassVar, Generic, NamedTuple, Protocol, TypeVar
+from typing import Any, ClassVar, Generic, Literal, NamedTuple, Protocol, TypeVar
 from urllib.parse import urlparse, urlunparse
 
 from ..scanner_results import INCONCLUSIVE_SCAN_OUTCOME, mark_inconclusive_scan_result
 from ..utils import is_absolute_archive_path, is_critical_system_path, sanitize_archive_path
 from ..utils.file.detection import _normalize_archive_member_name
 from ..utils.helpers.assets import asset_from_scan_result
-from ._archive_locations import rewrite_extracted_member_location
+from ._archive_locations import DEFAULT_CRITICAL_SYSTEM_PATHS, rewrite_extracted_member_location
 from .archive_member_security import (
     _CTYPES_LIBRARY_LOADER_INSTANCE_ROOT,
     _CTYPES_LIBRARY_LOADER_TYPE_ALIASES,
@@ -36,20 +37,7 @@ from .archive_member_security import (
 )
 from .base import BaseScanner, IssueSeverity, ScanResult, _scanner_int_config
 
-CRITICAL_SYSTEM_PATHS = [
-    "/etc",
-    "/bin",
-    "/usr",
-    "/var",
-    "/lib",
-    "/boot",
-    "/sys",
-    "/proc",
-    "/dev",
-    "/sbin",
-    "C:\\Windows",
-]
-
+CRITICAL_SYSTEM_PATHS = list(DEFAULT_CRITICAL_SYSTEM_PATHS)
 MANIFEST_ENTRY_PATH = "MAR-INF/MANIFEST.json"
 URL_SCHEME_PATTERN = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
 POPULAR_ML_PACKAGE_TYPOS = {
@@ -154,6 +142,7 @@ _DynamicLambdaAliases = dict[str, _DynamicAstAlternatives[ast.Lambda]]
 _DynamicLiteralIterableAliases = dict[str, _DynamicAstAlternatives[ast.List]]
 _DynamicFunctionAliases = dict[str, _DynamicAstAlternatives[ast.FunctionDef]]
 _Binding = TypeVar("_Binding")
+_ExitGoal = Literal["block", "scope", "loop_else", "without_exception"]
 
 
 class _DynamicAliasState(NamedTuple):
@@ -332,6 +321,34 @@ def redact_manifest_url_reference(value: str) -> str:
     return urlunparse((parsed.scheme, netloc, parsed.path, "", "", ""))
 
 
+def _incomplete_check(
+    result: ScanResult,
+    reason: str,
+    *,
+    name: str,
+    message: str,
+    location: str,
+    details: dict[str, Any],
+) -> None:
+    mark_inconclusive_scan_result(result, reason)
+    result.add_check(
+        name=name,
+        passed=False,
+        message=message,
+        severity=IssueSeverity.INFO,
+        location=location,
+        details={**details, "analysis_incomplete": True, "scan_outcome_reason": reason},
+    )
+
+
+@dataclass
+class _Manifest:
+    handlers: list[str] = field(default_factory=list)
+    handler_trees: dict[str, list[ast.Module]] = field(default_factory=dict)
+    serialized: set[str] = field(default_factory=set)
+    extra_files: set[str] = field(default_factory=set)
+
+
 class TorchServeMarScanner(BaseScanner):
     """Scan TorchServe .mar archives and embedded payloads."""
 
@@ -364,19 +381,19 @@ class TorchServeMarScanner(BaseScanner):
         return _normalize_archive_member_name(member_name)
 
     @classmethod
-    def _member_name_set(cls, archive: zipfile.ZipFile) -> set[str]:
-        return {cls._normalize_member_name(name) for name in archive.namelist() if name and not name.endswith("/")}
-
-    @classmethod
     def _build_member_lookup(
         cls,
         member_infos: list[zipfile.ZipInfo],
+        *,
+        resolve_relative_paths: bool = False,
     ) -> dict[str, list[zipfile.ZipInfo]]:
         member_lookup: dict[str, list[zipfile.ZipInfo]] = {}
         for member_info in member_infos:
             if not member_info.filename or member_info.is_dir():
                 continue
             normalized_member = cls._normalize_member_name(member_info.filename)
+            if resolve_relative_paths:
+                normalized_member = posixpath.normpath(normalized_member)
             member_lookup.setdefault(normalized_member, []).append(member_info)
         return member_lookup
 
@@ -417,18 +434,15 @@ class TorchServeMarScanner(BaseScanner):
             self._get_int_config("_archive_depth", 0, minimum=0),
         )
         if current_depth >= self.max_depth:
-            mark_inconclusive_scan_result(result, "torchserve_mar_depth_limit")
-            result.add_check(
+            _incomplete_check(
+                result,
+                "torchserve_mar_depth_limit",
                 name="TorchServe MAR Depth Limit",
-                passed=False,
                 message=f"Maximum .mar recursion depth ({self.max_depth}) exceeded",
-                severity=IssueSeverity.INFO,
                 location=path,
                 details={
                     "depth": current_depth,
                     "max_depth": self.max_depth,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "torchserve_mar_depth_limit",
                 },
             )
             result.finish(success=False)
@@ -447,14 +461,15 @@ class TorchServeMarScanner(BaseScanner):
         try:
             with open_preflighted_zip(path, self.config) as archive:
                 member_infos = archive.infolist()
-                member_set = self._member_name_set(archive)
+                members = self._build_member_lookup(member_infos)
 
-                manifest_context = self._parse_manifest(path, archive, member_set, result)
+                manifest = self._parse_manifest(path, archive, members, result)
                 self._scan_archive_members(
                     archive_path=path,
                     archive=archive,
                     member_infos=member_infos,
-                    manifest_context=manifest_context,
+                    manifest=manifest,
+                    member_names=set(members),
                     result=result,
                     current_depth=current_depth,
                 )
@@ -472,18 +487,15 @@ class TorchServeMarScanner(BaseScanner):
             result.finish(success=False)
             return result
         except Exception as exc:
-            mark_inconclusive_scan_result(result, "torchserve_mar_scan_failed")
-            result.add_check(
+            _incomplete_check(
+                result,
+                "torchserve_mar_scan_failed",
                 name="TorchServe MAR Scan",
-                passed=False,
                 message=f"Error scanning TorchServe .mar archive: {exc!s}",
-                severity=IssueSeverity.INFO,
                 location=path,
                 details={
                     "exception": str(exc),
                     "exception_type": type(exc).__name__,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "torchserve_mar_scan_failed",
                 },
             )
             result.finish(success=False)
@@ -553,14 +565,10 @@ class TorchServeMarScanner(BaseScanner):
         self,
         archive_path: str,
         archive: zipfile.ZipFile,
-        member_set: set[str],
+        members: dict[str, list[zipfile.ZipInfo]],
         result: ScanResult,
-    ) -> dict[str, Any]:
-        manifest_context: dict[str, Any] = {
-            "handler_paths": [],
-            "serialized_paths": [],
-            "path_references": [],
-        }
+    ) -> _Manifest:
+        manifest = _Manifest()
         manifest_name = self._normalize_member_name(MANIFEST_ENTRY_PATH)
 
         all_manifest_infos = [
@@ -575,7 +583,7 @@ class TorchServeMarScanner(BaseScanner):
                 severity=IssueSeverity.WARNING,
                 location=archive_path,
             )
-            return manifest_context
+            return manifest
 
         result.add_check(
             name="TorchServe Manifest Presence",
@@ -587,24 +595,21 @@ class TorchServeMarScanner(BaseScanner):
         manifest_infos = all_manifest_infos
         if len(all_manifest_infos) > self.max_entries:
             manifest_infos = all_manifest_infos[: self.max_entries]
-            mark_inconclusive_scan_result(result, "torchserve_manifest_entry_limit")
-            result.add_check(
+            _incomplete_check(
+                result,
+                "torchserve_manifest_entry_limit",
                 name="TorchServe Manifest Entry Limit",
-                passed=False,
                 message=(
                     "Archive contains "
                     f"{len(all_manifest_infos)} manifest entries, exceeding max processed entries "
                     f"({self.max_entries}); manifest declarations after the entry cap were skipped and "
                     "scan results are incomplete"
                 ),
-                severity=IssueSeverity.INFO,
                 location=f"{archive_path}:{MANIFEST_ENTRY_PATH}",
                 details={
                     "manifest_entry_count": len(all_manifest_infos),
                     "max_entries": self.max_entries,
                     "dropped_manifest_count": len(all_manifest_infos) - self.max_entries,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "torchserve_manifest_entry_limit",
                 },
             )
 
@@ -614,8 +619,6 @@ class TorchServeMarScanner(BaseScanner):
         scanned_manifest_count = 0
         processed_manifest_uncompressed = 0
         path_references: list[tuple[str, str]] = []
-        handler_paths: list[str] = []
-        serialized_paths: list[str] = []
         missing_required: set[str] = set()
         parsed_manifest_count = 0
 
@@ -628,22 +631,19 @@ class TorchServeMarScanner(BaseScanner):
 
             processed_manifest_uncompressed += max(manifest_info.file_size, 0)
             if processed_manifest_uncompressed > self.max_uncompressed_bytes:
-                mark_inconclusive_scan_result(result, "torchserve_manifest_uncompressed_budget")
-                result.add_check(
+                _incomplete_check(
+                    result,
+                    "torchserve_manifest_uncompressed_budget",
                     name="TorchServe Manifest Uncompressed Size Budget",
-                    passed=False,
                     message=(
                         "Manifest parsing uncompressed byte budget exceeded "
                         f"({processed_manifest_uncompressed} > {self.max_uncompressed_bytes}); "
                         "later manifest declarations were skipped and scan results are incomplete"
                     ),
-                    severity=IssueSeverity.INFO,
                     location=f"{archive_path}:{MANIFEST_ENTRY_PATH}",
                     details={
                         "processed_uncompressed": processed_manifest_uncompressed,
                         "max_uncompressed_bytes": self.max_uncompressed_bytes,
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": "torchserve_manifest_uncompressed_budget",
                     },
                 )
                 break
@@ -653,34 +653,23 @@ class TorchServeMarScanner(BaseScanner):
             try:
                 manifest_bytes = self._read_member_bounded(archive, manifest_info, self.MAX_MANIFEST_BYTES)
             except ValueError as exc:
-                mark_inconclusive_scan_result(result, "torchserve_manifest_size_limit")
-                result.add_check(
+                _incomplete_check(
+                    result,
+                    "torchserve_manifest_size_limit",
                     name="TorchServe Manifest Size Limit",
-                    passed=False,
                     message=str(exc),
-                    severity=IssueSeverity.INFO,
                     location=f"{archive_path}:{MANIFEST_ENTRY_PATH}",
-                    details={
-                        **manifest_details,
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": "torchserve_manifest_size_limit",
-                    },
+                    details=manifest_details,
                 )
                 continue
             except (OSError, RuntimeError, zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
-                mark_inconclusive_scan_result(result, "torchserve_manifest_read_failed")
-                result.add_check(
+                _incomplete_check(
+                    result,
+                    "torchserve_manifest_read_failed",
                     name="TorchServe Manifest Read",
-                    passed=False,
                     message=f"Unable to read TorchServe manifest entry: {exc}",
-                    severity=IssueSeverity.INFO,
                     location=f"{archive_path}:{MANIFEST_ENTRY_PATH}",
-                    details={
-                        **manifest_details,
-                        "exception_type": type(exc).__name__,
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": "torchserve_manifest_read_failed",
-                    },
+                    details={**manifest_details, "exception_type": type(exc).__name__},
                 )
                 continue
 
@@ -716,16 +705,9 @@ class TorchServeMarScanner(BaseScanner):
                 continue
 
             parsed_manifest_count += 1
-            (
-                manifest_path_references,
-                manifest_handler_paths,
-                manifest_serialized_paths,
-                manifest_missing_required,
-            ) = self._collect_manifest_references(manifest_data)
-            path_references.extend(manifest_path_references)
-            handler_paths.extend(manifest_handler_paths)
-            serialized_paths.extend(manifest_serialized_paths)
-            missing_required.update(manifest_missing_required)
+            references, missing = self._collect_manifest_references(manifest_data)
+            path_references.extend(references)
+            missing_required.update(missing)
 
         if scanned_manifest_count > 1 and (
             parsed_manifest_count != scanned_manifest_count
@@ -752,15 +734,16 @@ class TorchServeMarScanner(BaseScanner):
             )
 
         if parsed_manifest_count == 0:
-            return manifest_context
+            return manifest
 
         path_references = list(dict.fromkeys(path_references))
-        handler_paths = list(dict.fromkeys(handler_paths))
-        serialized_paths = list(dict.fromkeys(serialized_paths))
-
-        manifest_context["path_references"] = path_references
-        manifest_context["handler_paths"] = handler_paths
-        manifest_context["serialized_paths"] = serialized_paths
+        for key, value in path_references:
+            if key == "handler":
+                manifest.handlers.append(value)
+            elif key == "serializedFile":
+                manifest.serialized.add(self._normalize_member_name(value))
+            elif key == "extraFiles":
+                manifest.extra_files.add(self._normalize_member_name(value))
 
         if missing_required:
             result.add_check(
@@ -780,102 +763,41 @@ class TorchServeMarScanner(BaseScanner):
                 details={"required_fields": ["model", "handler", "serializedFile"]},
             )
 
-        self._validate_manifest_paths(
-            archive_path=archive_path,
-            path_references=path_references,
-            member_set=member_set,
-            result=result,
-        )
-        manifest_context["handler_trees"] = self._analyze_handlers(
-            archive_path=archive_path,
-            archive=archive,
-            member_set=member_set,
-            handler_paths=handler_paths,
-            result=result,
-        )
+        self._validate_manifest_paths(archive_path, path_references, set(members), result)
+        manifest.handler_trees = self._analyze_handlers(archive_path, archive, members, manifest.handlers, result)
+        return manifest
 
-        return manifest_context
+    def _collect_manifest_references(self, manifest_data: dict[str, Any]) -> tuple[list[tuple[str, str]], set[str]]:
+        references: list[tuple[str, str]] = []
+        missing: set[str] = set()
+        model = manifest_data.get("model")
+        if model is None:
+            missing.add("model")
+        elif isinstance(model, str):
+            references.append(("model", model))
 
-    def _collect_manifest_references(
-        self,
-        manifest_data: dict[str, Any],
-    ) -> tuple[list[tuple[str, str]], list[str], list[str], set[str]]:
-        path_references: list[tuple[str, str]] = []
-        handler_paths: list[str] = []
-        serialized_paths: list[str] = []
+        section = model if isinstance(model, dict) else {}
+        for key in ("model", "modelFile"):
+            references.extend(("model", path) for path in self._coerce_string_list(section.get(key)))
 
-        model_section = manifest_data.get("model")
-        model_dict = model_section if isinstance(model_section, dict) else {}
-        missing_required: set[str] = set()
+        for key in ("handler", "serializedFile"):
+            paths = self._coerce_string_list(section.get(key)) + self._coerce_string_list(manifest_data.get(key))
+            if not paths:
+                missing.add(key)
+            references.extend((key, path) for path in paths)
 
-        if model_section is None:
-            missing_required.add("model")
+        extra = section.get("extraFiles")
+        if extra is None:
+            extra = manifest_data.get("extraFiles")
+        if isinstance(extra, str):
+            extra = extra.split(",")
+        references.extend(("extraFiles", path) for path in self._coerce_string_list(extra))
+        return references, missing
 
-        if isinstance(model_section, str):
-            path_references.append(("model", model_section))
-
-        model_candidates = []
-        if isinstance(model_dict, dict):
-            model_candidates.extend(self._coerce_string_list(model_dict.get("model")))
-            model_candidates.extend(self._coerce_string_list(model_dict.get("modelFile")))
-
-        for model_path in model_candidates:
-            path_references.append(("model", model_path))
-
-        handler_candidates = []
-        if isinstance(model_dict, dict):
-            handler_candidates.extend(self._coerce_string_list(model_dict.get("handler")))
-        handler_candidates.extend(self._coerce_string_list(manifest_data.get("handler")))
-        if not handler_candidates:
-            missing_required.add("handler")
-        for handler_path in handler_candidates:
-            path_references.append(("handler", handler_path))
-            handler_paths.append(handler_path)
-
-        serialized_candidates = []
-        if isinstance(model_dict, dict):
-            serialized_candidates.extend(self._coerce_string_list(model_dict.get("serializedFile")))
-        serialized_candidates.extend(self._coerce_string_list(manifest_data.get("serializedFile")))
-        if not serialized_candidates:
-            missing_required.add("serializedFile")
-        for serialized_path in serialized_candidates:
-            path_references.append(("serializedFile", serialized_path))
-            serialized_paths.append(serialized_path)
-
-        extra_files = None
-        if isinstance(model_dict, dict):
-            extra_files = model_dict.get("extraFiles")
-        if extra_files is None:
-            extra_files = manifest_data.get("extraFiles")
-        for extra_path in self._parse_extra_files(extra_files):
-            path_references.append(("extraFiles", extra_path))
-
-        return path_references, handler_paths, serialized_paths, missing_required
-
-    def _coerce_string_list(self, value: Any) -> list[str]:
-        if isinstance(value, str):
-            stripped = value.strip()
-            return [stripped] if stripped else []
-        if isinstance(value, list):
-            collected = []
-            for item in value:
-                if isinstance(item, str):
-                    stripped = item.strip()
-                    if stripped:
-                        collected.append(stripped)
-            return collected
-        return []
-
-    def _parse_extra_files(self, value: Any) -> list[str]:
-        if isinstance(value, str):
-            return [entry.strip() for entry in value.split(",") if entry.strip()]
-        if isinstance(value, list):
-            entries = []
-            for item in value:
-                if isinstance(item, str) and item.strip():
-                    entries.append(item.strip())
-            return entries
-        return []
+    @staticmethod
+    def _coerce_string_list(value: Any) -> list[str]:
+        items = value if isinstance(value, list) else [value]
+        return [item.strip() for item in items if isinstance(item, str) and item.strip()]
 
     def _is_path_like_reference(self, field: str, value: str) -> bool:
         normalized = value.replace("\\", "/").strip()
@@ -923,34 +845,34 @@ class TorchServeMarScanner(BaseScanner):
         invalid_paths: list[dict[str, str]] = []
         url_like_paths: list[dict[str, str]] = []
 
-        for field, reference in path_references:
+        for key, reference in path_references:
             value = reference.strip()
             if not value:
                 continue
 
             if URL_SCHEME_PATTERN.match(value):
-                url_like_paths.append({"field": field, "value": redact_manifest_url_reference(value)})
+                url_like_paths.append({"field": key, "value": redact_manifest_url_reference(value)})
                 continue
 
             if is_absolute_archive_path(value):
-                invalid_paths.append({"field": field, "value": value, "reason": "absolute_path"})
+                invalid_paths.append({"field": key, "value": value, "reason": "absolute_path"})
                 continue
 
             _resolved, safe = sanitize_archive_path(value, tempfile.gettempdir())
             if not safe:
-                invalid_paths.append({"field": field, "value": value, "reason": "path_traversal"})
+                invalid_paths.append({"field": key, "value": value, "reason": "path_traversal"})
                 continue
 
             candidate_members = (
                 self._resolve_handler_member_candidates(value)
-                if field == "handler"
+                if key == "handler"
                 else [self._normalize_member_name(value)]
-                if self._is_path_like_reference(field, value)
+                if self._is_path_like_reference(key, value)
                 else []
             )
             if candidate_members and not any(candidate in member_set for candidate in candidate_members):
-                missing_record = {"field": field, "value": value}
-                if field == "handler":
+                missing_record = {"field": key, "value": value}
+                if key == "handler":
                     missing_record["candidates"] = ", ".join(candidate_members)
                 missing_members.append(missing_record)
 
@@ -1007,173 +929,131 @@ class TorchServeMarScanner(BaseScanner):
                 location=f"{archive_path}:{MANIFEST_ENTRY_PATH}",
             )
 
+    def _read_python_member(
+        self,
+        archive: zipfile.ZipFile,
+        info: zipfile.ZipInfo,
+        location: str,
+        details: dict[str, Any],
+        result: ScanResult,
+        *,
+        handler: bool,
+    ) -> ast.Module | None:
+        """Read and parse a Python member without executing its code."""
+        kind = "handler" if handler else "non-handler Python"
+        prefix = "torchserve_handler" if handler else "torchserve_non_handler_python"
+        name = "TorchServe Handler Static Analysis" if handler else "MAR Non-Handler Python Analysis"
+        try:
+            source = self._read_member_bounded(archive, info, self.max_member_bytes)
+        except ValueError as exc:
+            reason = f"{prefix}_size_limit"
+            message = str(exc)
+            if not handler:
+                details["analysis_kind"] = "bounded_read"
+        except (OSError, RuntimeError, zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
+            reason = f"{prefix}_read_failed"
+            message = f"Unable to read {kind} source for static analysis: {exc}"
+            details.update(analysis_kind="read", exception_type=type(exc).__name__)
+        else:
+            tree, error = self._parse_python_source(source)
+            if error is None:
+                assert tree is not None
+                return tree
+            reason = f"{prefix}_parse_failed"
+            message = f"Unable to parse {kind} source for static analysis: {error}"
+            details["analysis_kind"] = "syntax"
+        _incomplete_check(result, reason, name=name, location=location, message=message, details=details)
+        return None
+
     def _analyze_handlers(
         self,
         archive_path: str,
         archive: zipfile.ZipFile,
-        member_set: set[str],
+        members: dict[str, list[zipfile.ZipInfo]],
         handler_paths: list[str],
         result: ScanResult,
     ) -> dict[str, list[ast.Module]]:
         analyzed_handler = False
         handler_trees: dict[str, list[ast.Module]] = {}
-        member_lookup = self._build_member_lookup(archive.infolist())
-        processed_handler_entries = 0
         processed_handler_uncompressed = 0
-        handler_budget_exceeded = False
-
-        for handler_path in handler_paths:
-            if handler_budget_exceeded:
+        # Keep colliding ZIP entries distinct and stop resolving handlers when a budget runs out.
+        handlers = (
+            (candidate, info)
+            for path in handler_paths
+            for candidate in self._resolve_handler_member_candidates(path)
+            if candidate.endswith(".py")
+            for info in members.get(candidate, [])
+        )
+        for processed_handler_entries, (normalized_handler, handler_info) in enumerate(handlers):
+            if processed_handler_entries >= self.max_entries:
+                _incomplete_check(
+                    result,
+                    "torchserve_handler_entry_limit",
+                    name="TorchServe Handler Entry Limit",
+                    message=(
+                        "Handler static analysis reached the max processed entry budget "
+                        f"({self.max_entries}); later handler files were skipped and scan results "
+                        "are incomplete"
+                    ),
+                    location=f"{archive_path}:{normalized_handler}",
+                    details={
+                        "processed_handler_entries": processed_handler_entries,
+                        "max_entries": self.max_entries,
+                        "skipped_handler": normalized_handler,
+                    },
+                )
                 break
-            resolved_candidates = self._resolve_handler_member_candidates(handler_path)
-            normalized_handlers = [
-                candidate
-                for candidate in dict.fromkeys(resolved_candidates)
-                if candidate in member_set and candidate.endswith(".py")
-            ]
-            if not normalized_handlers:
+
+            processed_handler_uncompressed += max(handler_info.file_size, 0)
+            if processed_handler_uncompressed > self.max_uncompressed_bytes:
+                _incomplete_check(
+                    result,
+                    "torchserve_handler_uncompressed_budget",
+                    name="TorchServe Handler Uncompressed Size Budget",
+                    message=(
+                        "Handler static analysis uncompressed byte budget exceeded "
+                        f"({processed_handler_uncompressed} > {self.max_uncompressed_bytes}); "
+                        "later handler files were skipped and scan results are incomplete"
+                    ),
+                    location=f"{archive_path}:{normalized_handler}",
+                    details={
+                        "processed_uncompressed": processed_handler_uncompressed,
+                        "max_uncompressed_bytes": self.max_uncompressed_bytes,
+                        "handler": normalized_handler,
+                    },
+                )
+                break
+
+            analyzed_handler = True
+            handler_details = self._build_member_details(
+                member_info=handler_info,
+                normalized_member=normalized_handler,
+                handler=normalized_handler,
+            )
+            location = f"{archive_path}:{normalized_handler}"
+            tree = self._read_python_member(archive, handler_info, location, handler_details, result, handler=True)
+            if tree is None:
                 continue
+            handler_trees.setdefault(normalized_handler, []).append(tree)
 
-            for normalized_handler in normalized_handlers:
-                if handler_budget_exceeded:
-                    break
-                handler_infos = member_lookup.get(normalized_handler, [])
-                if not handler_infos:
-                    continue
-
-                for handler_info in handler_infos:
-                    if processed_handler_entries >= self.max_entries:
-                        mark_inconclusive_scan_result(result, "torchserve_handler_entry_limit")
-                        result.add_check(
-                            name="TorchServe Handler Entry Limit",
-                            passed=False,
-                            message=(
-                                "Handler static analysis reached the max processed entry budget "
-                                f"({self.max_entries}); later handler files were skipped and scan results "
-                                "are incomplete"
-                            ),
-                            severity=IssueSeverity.INFO,
-                            location=f"{archive_path}:{normalized_handler}",
-                            details={
-                                "processed_handler_entries": processed_handler_entries,
-                                "max_entries": self.max_entries,
-                                "skipped_handler": normalized_handler,
-                                "analysis_incomplete": True,
-                                "scan_outcome_reason": "torchserve_handler_entry_limit",
-                            },
-                        )
-                        handler_budget_exceeded = True
-                        break
-
-                    processed_handler_entries += 1
-                    processed_handler_uncompressed += max(handler_info.file_size, 0)
-                    if processed_handler_uncompressed > self.max_uncompressed_bytes:
-                        mark_inconclusive_scan_result(result, "torchserve_handler_uncompressed_budget")
-                        result.add_check(
-                            name="TorchServe Handler Uncompressed Size Budget",
-                            passed=False,
-                            message=(
-                                "Handler static analysis uncompressed byte budget exceeded "
-                                f"({processed_handler_uncompressed} > {self.max_uncompressed_bytes}); "
-                                "later handler files were skipped and scan results are incomplete"
-                            ),
-                            severity=IssueSeverity.INFO,
-                            location=f"{archive_path}:{normalized_handler}",
-                            details={
-                                "processed_uncompressed": processed_handler_uncompressed,
-                                "max_uncompressed_bytes": self.max_uncompressed_bytes,
-                                "handler": normalized_handler,
-                                "analysis_incomplete": True,
-                                "scan_outcome_reason": "torchserve_handler_uncompressed_budget",
-                            },
-                        )
-                        handler_budget_exceeded = True
-                        break
-
-                    analyzed_handler = True
-                    handler_details = self._build_member_details(
-                        member_info=handler_info,
-                        normalized_member=normalized_handler,
-                        handler=normalized_handler,
-                    )
-                    try:
-                        handler_bytes = self._read_member_bounded(archive, handler_info, self.max_member_bytes)
-                    except ValueError as exc:
-                        mark_inconclusive_scan_result(result, "torchserve_handler_size_limit")
-                        result.add_check(
-                            name="TorchServe Handler Static Analysis",
-                            passed=False,
-                            message=str(exc),
-                            severity=IssueSeverity.INFO,
-                            location=f"{archive_path}:{normalized_handler}",
-                            details={
-                                **handler_details,
-                                "analysis_incomplete": True,
-                                "scan_outcome_reason": "torchserve_handler_size_limit",
-                            },
-                        )
-                        continue
-                    except (OSError, RuntimeError, zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
-                        mark_inconclusive_scan_result(result, "torchserve_handler_read_failed")
-                        result.add_check(
-                            name="TorchServe Handler Static Analysis",
-                            passed=False,
-                            message=f"Unable to read handler source for static analysis: {exc}",
-                            severity=IssueSeverity.INFO,
-                            location=f"{archive_path}:{normalized_handler}",
-                            details={
-                                **handler_details,
-                                "analysis_kind": "read",
-                                "exception_type": type(exc).__name__,
-                                "analysis_incomplete": True,
-                                "scan_outcome_reason": "torchserve_handler_read_failed",
-                            },
-                        )
-                        continue
-
-                    tree, parse_error = self._parse_python_source(handler_bytes)
-                    if parse_error is not None:
-                        mark_inconclusive_scan_result(result, "torchserve_handler_parse_failed")
-                        result.add_check(
-                            name="TorchServe Handler Static Analysis",
-                            passed=False,
-                            message=f"Unable to parse handler source for static analysis: {parse_error}",
-                            severity=IssueSeverity.INFO,
-                            location=f"{archive_path}:{normalized_handler}",
-                            details={
-                                **handler_details,
-                                "analysis_kind": "syntax",
-                                "analysis_incomplete": True,
-                                "scan_outcome_reason": "torchserve_handler_parse_failed",
-                            },
-                        )
-                        continue
-                    assert tree is not None
-                    handler_trees.setdefault(normalized_handler, []).append(tree)
-
-                    risky_calls = self._find_high_risk_calls_from_tree(tree)
-                    if risky_calls:
-                        result.add_check(
-                            name="TorchServe Handler Static Analysis",
-                            passed=False,
-                            message=(
-                                f"Handler contains high-risk execution primitives: {', '.join(sorted(risky_calls))}"
-                            ),
-                            severity=IssueSeverity.CRITICAL,
-                            location=f"{archive_path}:{normalized_handler}",
-                            details={
-                                **handler_details,
-                                "risky_calls": sorted(risky_calls),
-                            },
-                        )
-                    else:
-                        result.add_check(
-                            name="TorchServe Handler Static Analysis",
-                            passed=True,
-                            message="Handler source does not contain high-risk execution primitives",
-                            location=f"{archive_path}:{normalized_handler}",
-                            details=handler_details,
-                        )
+            risky_calls = self._find_high_risk_calls_from_tree(tree)
+            if risky_calls:
+                result.add_check(
+                    name="TorchServe Handler Static Analysis",
+                    passed=False,
+                    message=f"Handler contains high-risk execution primitives: {', '.join(sorted(risky_calls))}",
+                    severity=IssueSeverity.CRITICAL,
+                    location=f"{archive_path}:{normalized_handler}",
+                    details={**handler_details, "risky_calls": sorted(risky_calls)},
+                )
+            else:
+                result.add_check(
+                    name="TorchServe Handler Static Analysis",
+                    passed=True,
+                    message="Handler source does not contain high-risk execution primitives",
+                    location=f"{archive_path}:{normalized_handler}",
+                    details=handler_details,
+                )
 
         if not analyzed_handler and handler_paths:
             result.add_check(
@@ -1432,60 +1312,10 @@ class TorchServeMarScanner(BaseScanner):
                     normalized_member=member_name,
                     member=member_name,
                 )
-                try:
-                    source_bytes = self._read_member_bounded(archive, member_info, self.max_member_bytes)
-                except ValueError as exc:
-                    mark_inconclusive_scan_result(result, "torchserve_non_handler_python_size_limit")
-                    result.add_check(
-                        name="MAR Non-Handler Python Analysis",
-                        passed=False,
-                        message=str(exc),
-                        severity=IssueSeverity.INFO,
-                        location=f"{archive_path}:{member_name}",
-                        details={
-                            **member_details,
-                            "analysis_kind": "bounded_read",
-                            "analysis_incomplete": True,
-                            "scan_outcome_reason": "torchserve_non_handler_python_size_limit",
-                        },
-                    )
+                location = f"{archive_path}:{member_name}"
+                tree = self._read_python_member(archive, member_info, location, member_details, result, handler=False)
+                if tree is None:
                     continue
-                except (OSError, RuntimeError, zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
-                    mark_inconclusive_scan_result(result, "torchserve_non_handler_python_read_failed")
-                    result.add_check(
-                        name="MAR Non-Handler Python Analysis",
-                        passed=False,
-                        message=f"Unable to read non-handler Python source for static analysis: {exc}",
-                        severity=IssueSeverity.INFO,
-                        location=f"{archive_path}:{member_name}",
-                        details={
-                            **member_details,
-                            "analysis_kind": "read",
-                            "analysis_incomplete": True,
-                            "scan_outcome_reason": "torchserve_non_handler_python_read_failed",
-                        },
-                    )
-                    continue
-
-                tree, parse_error = self._parse_python_source(source_bytes)
-                if parse_error is not None:
-                    mark_inconclusive_scan_result(result, "torchserve_non_handler_python_parse_failed")
-                    result.add_check(
-                        name="MAR Non-Handler Python Analysis",
-                        passed=False,
-                        message=f"Unable to parse non-handler Python source for static analysis: {parse_error}",
-                        severity=IssueSeverity.INFO,
-                        location=f"{archive_path}:{member_name}",
-                        details={
-                            **member_details,
-                            "analysis_kind": "syntax",
-                            "analysis_incomplete": True,
-                            "scan_outcome_reason": "torchserve_non_handler_python_parse_failed",
-                        },
-                    )
-                    continue
-
-                assert tree is not None
                 risky_calls = self._find_high_risk_calls_from_tree(tree)
                 has_import_time_execution = self._has_import_time_execution(tree)
                 is_init_module = member_name.endswith("/__init__.py") or member_name == "__init__.py"
@@ -1601,11 +1431,7 @@ class TorchServeMarScanner(BaseScanner):
         return frozenset({resolved}) if resolved is not None else frozenset()
 
     def _parse_python_source(self, source_bytes: bytes) -> tuple[ast.Module | None, str | None]:
-        try:
-            source = source_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            source = source_bytes.decode("utf-8", errors="replace")
-
+        source = source_bytes.decode("utf-8", errors="replace")
         try:
             tree = ast.parse(source)
         except (SyntaxError, ValueError) as exc:
@@ -1640,37 +1466,33 @@ class TorchServeMarScanner(BaseScanner):
                 return f"{left}{right}"
         return None
 
-    @staticmethod
-    def _static_truthiness(node: ast.AST) -> bool | None:
+    def _static_truthiness(self, node: ast.AST, state: _DynamicAliasState | None = None) -> bool | None:
+        """Resolve literal conditions, optionally using names in the current scope."""
+        if state is not None:
+            if isinstance(node, ast.Name):
+                return state.truthiness.get(node.id)
+            if isinstance(node, ast.Call) and self._dynamic_import_module_names(node, state):
+                return True
         if isinstance(node, ast.Constant):
             return bool(node.value)
         if isinstance(node, ast.List | ast.Tuple | ast.Set | ast.Dict):
-            return TorchServeMarScanner._static_iterable_truthiness(node)
+            return self._static_iterable_truthiness(node)
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-            operand_truthiness = TorchServeMarScanner._static_truthiness(node.operand)
-            return None if operand_truthiness is None else not operand_truthiness
+            value = self._static_truthiness(node.operand, state)
+            return None if value is None else not value
         if isinstance(node, ast.BoolOp):
-            value_truthiness = [TorchServeMarScanner._static_truthiness(value) for value in node.values]
-            if isinstance(node.op, ast.And):
-                if False in value_truthiness:
-                    return False
-                if all(value is True for value in value_truthiness):
-                    return True
-            elif isinstance(node.op, ast.Or):
-                if True in value_truthiness:
-                    return True
-                if all(value is False for value in value_truthiness):
-                    return False
+            values = [self._static_truthiness(value, state) for value in node.values]
+            decisive = isinstance(node.op, ast.Or)
+            if decisive in values:
+                return decisive
+            return None if None in values else not decisive
         if isinstance(node, ast.IfExp):
-            test_truthiness = TorchServeMarScanner._static_truthiness(node.test)
-            if test_truthiness is True:
-                return TorchServeMarScanner._static_truthiness(node.body)
-            if test_truthiness is False:
-                return TorchServeMarScanner._static_truthiness(node.orelse)
-            body_truthiness = TorchServeMarScanner._static_truthiness(node.body)
-            orelse_truthiness = TorchServeMarScanner._static_truthiness(node.orelse)
-            if body_truthiness == orelse_truthiness:
-                return body_truthiness
+            test = self._static_truthiness(node.test, state)
+            if test is not None:
+                return self._static_truthiness(node.body if test else node.orelse, state)
+            body = self._static_truthiness(node.body, state)
+            if body == self._static_truthiness(node.orelse, state):
+                return body
         return None
 
     @staticmethod
@@ -2379,40 +2201,6 @@ class TorchServeMarScanner(BaseScanner):
                 seed(state.iterables, source_state.iterables)
                 seed(state.functions, source_state.functions)
 
-            def _resolved_static_truthiness(self, node: ast.AST) -> bool | None:
-                if isinstance(node, ast.Name):
-                    return self.state.truthiness.get(node.id)
-                if isinstance(node, ast.Call) and scanner._dynamic_import_module_names(node, self.state):
-                    return True
-                if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-                    operand_truthiness = self._resolved_static_truthiness(node.operand)
-                    return None if operand_truthiness is None else not operand_truthiness
-                if isinstance(node, ast.BoolOp):
-                    value_truthiness = [self._resolved_static_truthiness(value) for value in node.values]
-                    if isinstance(node.op, ast.And):
-                        if False in value_truthiness:
-                            return False
-                        if all(value is True for value in value_truthiness):
-                            return True
-                    elif isinstance(node.op, ast.Or):
-                        if True in value_truthiness:
-                            return True
-                        if all(value is False for value in value_truthiness):
-                            return False
-                    return None
-                if isinstance(node, ast.IfExp):
-                    test_truthiness = self._resolved_static_truthiness(node.test)
-                    if test_truthiness is True:
-                        return self._resolved_static_truthiness(node.body)
-                    if test_truthiness is False:
-                        return self._resolved_static_truthiness(node.orelse)
-                    body_truthiness = self._resolved_static_truthiness(node.body)
-                    orelse_truthiness = self._resolved_static_truthiness(node.orelse)
-                    if body_truthiness == orelse_truthiness:
-                        return body_truthiness
-                    return None
-                return scanner._static_truthiness(node)
-
             def _invalidate_name(self, name: str) -> None:
                 self.state.clear_binding(name)
                 self.state.shadowed.add(name)
@@ -2450,7 +2238,7 @@ class TorchServeMarScanner(BaseScanner):
 
             def _record_name_assignment(self, name: str, value: ast.AST) -> None:
                 if isinstance(value, ast.IfExp):
-                    truthiness = self._resolved_static_truthiness(value.test)
+                    truthiness = scanner._static_truthiness(value.test, self.state)
                     if truthiness is True:
                         self._record_name_assignment(name, value.body)
                         return
@@ -2466,23 +2254,16 @@ class TorchServeMarScanner(BaseScanner):
                     return
                 if isinstance(value, ast.BoolOp):
                     possible_values: list[ast.expr] = []
+                    decisive = isinstance(value.op, ast.Or)
                     for index, possible_value in enumerate(value.values):
                         if index == len(value.values) - 1:
                             possible_values.append(possible_value)
                             break
-                        truthiness = self._resolved_static_truthiness(possible_value)
-                        if isinstance(value.op, ast.And):
-                            if truthiness is False:
-                                possible_values.append(possible_value)
-                                break
-                            if truthiness is None:
-                                possible_values.append(possible_value)
-                        elif isinstance(value.op, ast.Or):
-                            if truthiness is True:
-                                possible_values.append(possible_value)
-                                break
-                            if truthiness is None:
-                                possible_values.append(possible_value)
+                        truthiness = scanner._static_truthiness(possible_value, self.state)
+                        if truthiness is None or truthiness is decisive:
+                            possible_values.append(possible_value)
+                        if truthiness is decisive:
+                            break
 
                     initial_state = self._snapshot_state()
                     possible_states = []
@@ -2519,7 +2300,7 @@ class TorchServeMarScanner(BaseScanner):
                 )
                 assignable_alias_names = helper_names | eager_consumer_names
                 import_helper_names = helper_names & _DYNAMIC_IMPORT_HELPERS
-                static_truthiness = self._resolved_static_truthiness(value)
+                static_truthiness = scanner._static_truthiness(value, self.state)
                 if static_truthiness is None and module_names:
                     static_truthiness = True
 
@@ -2884,14 +2665,10 @@ class TorchServeMarScanner(BaseScanner):
                         if isinstance(return_node.value, ast.Name):
                             self.names.add(return_node.value.id)
 
-                    def visit_FunctionDef(self, function: ast.FunctionDef) -> None:
+                    def visit_FunctionDef(self, node: ast.AST) -> None:
                         return
 
-                    def visit_AsyncFunctionDef(self, function: ast.AsyncFunctionDef) -> None:
-                        return
-
-                    def visit_ClassDef(self, class_node: ast.ClassDef) -> None:
-                        return
+                    visit_AsyncFunctionDef = visit_ClassDef = visit_FunctionDef
 
                 return_visitor = ReturnNameVisitor()
                 for statement in node.body:
@@ -2975,11 +2752,10 @@ class TorchServeMarScanner(BaseScanner):
                 self.function_binding_state_stack.pop()
                 self.scopes.pop()
 
-            def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
                 self._visit_function_definition(node)
 
-            def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-                self._visit_function_definition(node)
+            visit_AsyncFunctionDef = visit_FunctionDef
 
             def visit_Lambda(self, node: ast.Lambda) -> None:
                 for default in [*node.args.defaults, *node.args.kw_defaults]:
@@ -3387,27 +3163,23 @@ class TorchServeMarScanner(BaseScanner):
 
             def visit_BoolOp(self, node: ast.BoolOp) -> None:
                 possible_exit_states = []
+                decisive = isinstance(node.op, ast.Or)
                 for index, value in enumerate(node.values):
                     self.visit(value)
-                    value_state = self._snapshot_state()
                     if index == len(node.values) - 1:
-                        possible_exit_states.append(value_state)
+                        possible_exit_states.append(self._snapshot_state())
                         break
-                    truthiness = self._resolved_static_truthiness(value)
-                    if isinstance(node.op, ast.And) and truthiness is False:
-                        possible_exit_states.append(value_state)
+                    truthiness = scanner._static_truthiness(value, self.state)
+                    if truthiness is None or truthiness is decisive:
+                        possible_exit_states.append(self._snapshot_state())
+                    if truthiness is decisive:
                         break
-                    if isinstance(node.op, ast.Or) and truthiness is True:
-                        possible_exit_states.append(value_state)
-                        break
-                    if truthiness is None:
-                        possible_exit_states.append(value_state)
 
                 self._restore_state(self._merge_state_list(possible_exit_states))
 
             def visit_IfExp(self, node: ast.IfExp) -> None:
                 self.visit(node.test)
-                truthiness = self._resolved_static_truthiness(node.test)
+                truthiness = scanner._static_truthiness(node.test, self.state)
                 if truthiness is True:
                     self.visit(node.body)
                     return
@@ -3421,17 +3193,39 @@ class TorchServeMarScanner(BaseScanner):
                 self.visit(node.orelse)
                 self._restore_state(self._merge_states(body_state, self._snapshot_state()))
 
-            def _statement_definitely_terminates(self, statement: ast.stmt) -> bool:
+            def _statement_definitely_terminates(self, statement: ast.stmt, goal: _ExitGoal = "block") -> bool:
+                if isinstance(statement, ast.If):
+                    if goal == "without_exception" and not self._expression_definitely_does_not_raise(statement.test):
+                        return False
+                    test = scanner._static_truthiness(statement.test, self.state)
+                    if test is not None:
+                        return self._statements_definitely_terminate(statement.body if test else statement.orelse, goal)
+                    return (
+                        bool(statement.orelse)
+                        and self._statements_definitely_terminate(statement.body, goal)
+                        and self._statements_definitely_terminate(statement.orelse, goal)
+                    )
+
+                # Loop control ends the current block, but only a break bypasses
+                # the loop's else clause, and neither leaves the enclosing scope.
+                if goal == "scope":
+                    return isinstance(statement, ast.Return | ast.Raise)
+                if goal == "loop_else":
+                    return isinstance(statement, ast.Break | ast.Return | ast.Raise)
+                if goal == "without_exception":
+                    if isinstance(statement, ast.Return):
+                        return statement.value is None or self._expression_definitely_does_not_raise(statement.value)
+                    return isinstance(statement, ast.Break | ast.Continue)
                 if isinstance(statement, ast.Return | ast.Raise | ast.Break | ast.Continue):
                     return True
                 if isinstance(statement, ast.For | ast.AsyncFor):
                     return scanner._static_iterable_truthiness(
                         statement.iter
-                    ) is True and self._statements_definitely_exit_scope(statement.body)
+                    ) is True and self._statements_definitely_terminate(statement.body, "scope")
                 if isinstance(statement, ast.While):
-                    return self._resolved_static_truthiness(statement.test) is True and not self._loop_body_may_break(
-                        statement.body
-                    )
+                    return scanner._static_truthiness(
+                        statement.test, self.state
+                    ) is True and not self._loop_body_may_break(statement.body)
                 if isinstance(statement, ast.Try):
                     if self._statements_definitely_terminate(statement.finalbody):
                         return True
@@ -3445,60 +3239,16 @@ class TorchServeMarScanner(BaseScanner):
                     return normal_path_terminates and all(
                         self._statements_definitely_terminate(handler.body) for handler in statement.handlers
                     )
-                if not isinstance(statement, ast.If):
+                return False
+
+            def _statements_definitely_terminate(self, statements: list[ast.stmt], goal: _ExitGoal = "block") -> bool:
+                if goal == "without_exception":
+                    # Only pass can precede a guaranteed non-raising exit.
+                    for statement in statements:
+                        if not isinstance(statement, ast.Pass):
+                            return self._statement_definitely_terminates(statement, goal)
                     return False
-
-                truthiness = self._resolved_static_truthiness(statement.test)
-                if truthiness is True:
-                    return self._statements_definitely_terminate(statement.body)
-                if truthiness is False:
-                    return self._statements_definitely_terminate(statement.orelse)
-                return (
-                    bool(statement.orelse)
-                    and self._statements_definitely_terminate(statement.body)
-                    and self._statements_definitely_terminate(statement.orelse)
-                )
-
-            def _statements_definitely_terminate(self, statements: list[ast.stmt]) -> bool:
-                return any(self._statement_definitely_terminates(statement) for statement in statements)
-
-            def _statement_definitely_exits_scope(self, statement: ast.stmt) -> bool:
-                if isinstance(statement, ast.Return | ast.Raise):
-                    return True
-                if not isinstance(statement, ast.If):
-                    return False
-                truthiness = self._resolved_static_truthiness(statement.test)
-                if truthiness is True:
-                    return self._statements_definitely_exit_scope(statement.body)
-                if truthiness is False:
-                    return self._statements_definitely_exit_scope(statement.orelse)
-                return (
-                    bool(statement.orelse)
-                    and self._statements_definitely_exit_scope(statement.body)
-                    and self._statements_definitely_exit_scope(statement.orelse)
-                )
-
-            def _statements_definitely_exit_scope(self, statements: list[ast.stmt]) -> bool:
-                return any(self._statement_definitely_exits_scope(statement) for statement in statements)
-
-            def _statement_definitely_prevents_loop_else(self, statement: ast.stmt) -> bool:
-                if isinstance(statement, ast.Break | ast.Return | ast.Raise):
-                    return True
-                if not isinstance(statement, ast.If):
-                    return False
-                truthiness = self._resolved_static_truthiness(statement.test)
-                if truthiness is True:
-                    return self._statements_definitely_prevent_loop_else(statement.body)
-                if truthiness is False:
-                    return self._statements_definitely_prevent_loop_else(statement.orelse)
-                return (
-                    bool(statement.orelse)
-                    and self._statements_definitely_prevent_loop_else(statement.body)
-                    and self._statements_definitely_prevent_loop_else(statement.orelse)
-                )
-
-            def _statements_definitely_prevent_loop_else(self, statements: list[ast.stmt]) -> bool:
-                return any(self._statement_definitely_prevents_loop_else(statement) for statement in statements)
+                return any(self._statement_definitely_terminates(statement, goal) for statement in statements)
 
             @staticmethod
             def _expression_definitely_does_not_raise(node: ast.AST) -> bool:
@@ -3522,33 +3272,6 @@ class TorchServeMarScanner(BaseScanner):
                         DynamicImportExecutionVisitor._expression_definitely_does_not_raise(value)
                         for value in node.values
                     )
-                return False
-
-            def _statement_definitely_exits_without_exception(self, statement: ast.stmt) -> bool:
-                if isinstance(statement, ast.Return):
-                    return statement.value is None or self._expression_definitely_does_not_raise(statement.value)
-                if isinstance(statement, ast.Break | ast.Continue):
-                    return True
-                if not isinstance(statement, ast.If) or not self._expression_definitely_does_not_raise(statement.test):
-                    return False
-
-                truthiness = self._resolved_static_truthiness(statement.test)
-                if truthiness is True:
-                    return self._statements_definitely_exit_without_exception(statement.body)
-                if truthiness is False:
-                    return self._statements_definitely_exit_without_exception(statement.orelse)
-                return (
-                    bool(statement.orelse)
-                    and self._statements_definitely_exit_without_exception(statement.body)
-                    and self._statements_definitely_exit_without_exception(statement.orelse)
-                )
-
-            def _statements_definitely_exit_without_exception(self, statements: list[ast.stmt]) -> bool:
-                for statement in statements:
-                    if self._statement_definitely_exits_without_exception(statement):
-                        return True
-                    if not isinstance(statement, ast.Pass):
-                        return False
                 return False
 
             def _statements_definitely_do_not_raise(self, statements: list[ast.stmt]) -> bool:
@@ -3634,14 +3357,10 @@ class TorchServeMarScanner(BaseScanner):
                             alias.name != "*" and (alias.asname or alias.name) in target_names for alias in node.names
                         )
 
-                    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+                    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> None:
                         self.rebound |= node.name in target_names
 
-                    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-                        self.rebound |= node.name in target_names
-
-                    def visit_ClassDef(self, node: ast.ClassDef) -> None:
-                        self.rebound |= node.name in target_names
+                    visit_AsyncFunctionDef = visit_ClassDef = visit_FunctionDef
 
                     def visit_Lambda(self, node: ast.Lambda) -> None:
                         return
@@ -3662,7 +3381,7 @@ class TorchServeMarScanner(BaseScanner):
                         self.found = True
 
                     def visit_If(self, node: ast.If) -> None:
-                        truthiness = visitor._resolved_static_truthiness(node.test)
+                        truthiness = scanner._static_truthiness(node.test, visitor.state)
                         if truthiness is True:
                             for statement in node.body:
                                 self.visit(statement)
@@ -3680,26 +3399,13 @@ class TorchServeMarScanner(BaseScanner):
                             return
                         self.generic_visit(node)
 
-                    def visit_For(self, node: ast.For) -> None:
+                    # A break in a nested scope or loop never exits this loop.
+                    def _skip_nested(self, node: ast.AST) -> None:
                         return
 
-                    def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
-                        return
-
-                    def visit_While(self, node: ast.While) -> None:
-                        return
-
-                    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-                        return
-
-                    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-                        return
-
-                    def visit_ClassDef(self, node: ast.ClassDef) -> None:
-                        return
-
-                    def visit_Lambda(self, node: ast.Lambda) -> None:
-                        return
+                    visit_For = visit_AsyncFor = visit_While = _skip_nested
+                    visit_FunctionDef = visit_AsyncFunctionDef = _skip_nested
+                    visit_ClassDef = visit_Lambda = _skip_nested
 
                 break_visitor = BreakVisitor()
                 for statement in body:
@@ -3813,7 +3519,7 @@ class TorchServeMarScanner(BaseScanner):
                 model_first_iteration = bool(
                     literal_elements
                     and literal_elements[0] is not None
-                    and self._statements_definitely_prevent_loop_else(node.body)
+                    and self._statements_definitely_terminate(node.body, "loop_else")
                 )
                 if model_first_iteration and literal_elements is not None:
                     first_element = literal_elements[0]
@@ -3837,7 +3543,7 @@ class TorchServeMarScanner(BaseScanner):
                         self._record_target_assignment(node.target, last_element)
                 if not (
                     scanner._static_iterable_truthiness(node.iter) is True
-                    and self._statements_definitely_prevent_loop_else(node.body)
+                    and self._statements_definitely_terminate(node.body, "loop_else")
                 ):
                     self._visit_statement_block(node.orelse)
                     if break_states:
@@ -3847,11 +3553,10 @@ class TorchServeMarScanner(BaseScanner):
                 elif break_states:
                     self._restore_state(self._merge_state_list(break_states))
 
-            def visit_For(self, node: ast.For) -> None:
+            def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
                 self._visit_for(node)
 
-            def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
-                self._visit_for(node)
+            visit_AsyncFor = visit_For
 
             def _visit_comprehension(
                 self,
@@ -3885,7 +3590,7 @@ class TorchServeMarScanner(BaseScanner):
                     first_element = literal_elements[0]
                     assert first_element is not None
                     self._record_target_assignment(generators[0].target, first_element)
-                    result_truthiness = self._resolved_static_truthiness(result_nodes[0])
+                    result_truthiness = scanner._static_truthiness(result_nodes[0], self.state)
                     if (
                         result_truthiness is None
                         and isinstance(generators[0].target, ast.Name)
@@ -3895,7 +3600,7 @@ class TorchServeMarScanner(BaseScanner):
                         and not result_nodes[0].keywords
                         and scanner._resolve_call_name(result_nodes[0].func) == generators[0].target.id
                     ):
-                        result_truthiness = self._resolved_static_truthiness(first_element.body)
+                        result_truthiness = scanner._static_truthiness(first_element.body, self.state)
                     self._restore_state(initial_state)
                     model_first_item = result_truthiness is short_circuit_on
                 for generator_index, generator in enumerate(generators):
@@ -3912,18 +3617,17 @@ class TorchServeMarScanner(BaseScanner):
                         self._record_target_from_iterable(generator.target, generator.iter)
                     for condition in generator.ifs:
                         self.visit(condition)
-                        if self._resolved_static_truthiness(condition) is False:
+                        if scanner._static_truthiness(condition, self.state) is False:
                             self.scopes.pop()
                             return
                 for result_node in result_nodes:
                     self.visit(result_node)
                 self.scopes.pop()
 
-            def visit_ListComp(self, node: ast.ListComp) -> None:
+            def visit_ListComp(self, node: ast.ListComp | ast.SetComp) -> None:
                 self._visit_comprehension(node.generators, [node.elt])
 
-            def visit_SetComp(self, node: ast.SetComp) -> None:
-                self._visit_comprehension(node.generators, [node.elt])
+            visit_SetComp = visit_ListComp
 
             def _visit_eager_generator_expression(
                 self,
@@ -3963,7 +3667,7 @@ class TorchServeMarScanner(BaseScanner):
 
             def visit_If(self, node: ast.If) -> None:
                 self.visit(node.test)
-                truthiness = self._resolved_static_truthiness(node.test)
+                truthiness = scanner._static_truthiness(node.test, self.state)
                 if truthiness is True:
                     self._visit_statement_block(node.body)
                     return
@@ -3997,7 +3701,7 @@ class TorchServeMarScanner(BaseScanner):
 
             def visit_While(self, node: ast.While) -> None:
                 self.visit(node.test)
-                truthiness = self._resolved_static_truthiness(node.test)
+                truthiness = scanner._static_truthiness(node.test, self.state)
                 if truthiness is False:
                     self._visit_statement_block(node.orelse)
                     return
@@ -4022,7 +3726,7 @@ class TorchServeMarScanner(BaseScanner):
             def _visit_try(self, node: _DynamicTryNode, *, sequential_handlers: bool) -> None:
                 break_state_start = len(self.loop_break_state_stack[-1]) if self.loop_break_state_stack else None
                 initial_state = self._snapshot_state()
-                body_exits_without_exception = self._statements_definitely_exit_without_exception(node.body)
+                body_exits_without_exception = self._statements_definitely_terminate(node.body, "without_exception")
                 body_cannot_raise = self._statements_definitely_do_not_raise(node.body)
                 exception_states = self._visit_try_body(node.body)
                 body_state = self._snapshot_state()
@@ -4107,7 +3811,7 @@ class TorchServeMarScanner(BaseScanner):
                     if case.guard is not None:
                         self.visit(case.guard)
                         guard_state = self._snapshot_state()
-                        guard_truthiness = self._resolved_static_truthiness(case.guard)
+                        guard_truthiness = scanner._static_truthiness(case.guard, self.state)
                     else:
                         guard_state = self._snapshot_state()
 
@@ -4161,11 +3865,10 @@ class TorchServeMarScanner(BaseScanner):
                             self._record_target_assignment(item.optional_vars, bound_value)
                 self._visit_statement_block(node.body)
 
-            def visit_With(self, node: ast.With) -> None:
+            def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
                 self._visit_with(node)
 
-            def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
-                self._visit_with(node)
+            visit_AsyncWith = visit_With
 
             @staticmethod
             def _eager_generator_argument_indexes(
@@ -4368,54 +4071,33 @@ class TorchServeMarScanner(BaseScanner):
         archive_path: str,
         archive: zipfile.ZipFile,
         member_infos: list[zipfile.ZipInfo],
-        manifest_context: dict[str, Any],
+        manifest: _Manifest,
+        member_names: set[str],
         result: ScanResult,
         current_depth: int,
     ) -> None:
         contents: list[dict[str, Any]] = []
-        serialized_refs = {
-            self._normalize_member_name(path)
-            for path in manifest_context.get("serialized_paths", [])
-            if self._is_path_like_reference("serializedFile", path)
-        }
-        extra_file_refs = {
-            self._normalize_member_name(path)
-            for field, path in manifest_context.get("path_references", [])
-            if field == "extraFiles" and self._is_path_like_reference(field, path)
-        }
-        archive_member_names = {
-            self._normalize_member_name(info.filename)
-            for info in member_infos
-            if info.filename and not info.filename.endswith("/")
-        }
-        referenced_payloads = {
-            self._normalize_member_name(path)
-            for field, path in manifest_context.get("path_references", [])
-            if field in {"serializedFile", "extraFiles"}
-            and self._is_path_like_reference(field, path)
-            and self._normalize_member_name(path) in archive_member_names
-        }
+        serialized_refs = manifest.serialized
+        extra_file_refs = manifest.extra_files
+        referenced_payloads = (serialized_refs | extra_file_refs) & member_names
         scanned_referenced_payloads: set[str] = set()
         serialized_findings: dict[str, list[IssueSeverity]] = {}
 
         total_entries = len(member_infos)
         if total_entries > self.max_entries:
-            result.add_check(
+            _incomplete_check(
+                result,
+                "torchserve_mar_entry_limit",
                 name="TorchServe MAR Entry Limit",
-                passed=False,
                 message=(
                     f"Archive contains {total_entries} entries, exceeding max processed entries ({self.max_entries})"
                 ),
-                severity=IssueSeverity.INFO,
                 location=archive_path,
                 details={
                     "entry_count": total_entries,
                     "max_entries": self.max_entries,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "torchserve_mar_entry_limit",
                 },
             )
-            mark_inconclusive_scan_result(result, "torchserve_mar_entry_limit")
             entries_to_process = member_infos[: self.max_entries]
             self._add_skipped_named_executable_extra_file_findings(
                 result,
@@ -4433,60 +4115,67 @@ class TorchServeMarScanner(BaseScanner):
             )
             entries_to_process = member_infos
 
+        # Reserve the archive prefix before following any forward requirements
+        # references. An include cannot spend bytes reserved for earlier entries.
         processed_uncompressed = 0
-        analyzable_member_lookup: dict[str, list[zipfile.ZipInfo]] = {}
-        requirements_member_lookup = self._build_requirements_member_lookup(member_infos)
         for member_index, member_info in enumerate(entries_to_process):
-            self.check_interrupted()
-
-            member_name = member_info.filename
-            normalized_member = self._normalize_member_name(member_name)
-
-            if not member_name or member_name.endswith("/"):
+            if not member_info.filename or member_info.is_dir():
                 continue
-
-            named_executable_rule_code = (
-                executable_archive_member_name_rule_code(normalized_member)
-                if normalized_member in extra_file_refs
-                else None
-            )
-
-            if PurePosixPath(normalized_member).name == "requirements.txt":
-                self._analyze_requirements_txt(
-                    archive_path=archive_path,
-                    archive=archive,
-                    member_info=member_info,
-                    members_by_normalized=requirements_member_lookup,
-                    normalized_member=normalized_member,
-                    result=result,
-                )
-
             processed_uncompressed += max(member_info.file_size, 0)
             if processed_uncompressed > self.max_uncompressed_bytes:
-                result.add_check(
+                _incomplete_check(
+                    result,
+                    "torchserve_mar_uncompressed_budget",
                     name="TorchServe MAR Uncompressed Size Budget",
-                    passed=False,
                     message=(
                         "Archive uncompressed byte budget exceeded "
                         f"({processed_uncompressed} > {self.max_uncompressed_bytes})"
                     ),
-                    severity=IssueSeverity.INFO,
-                    location=f"{archive_path}:{member_name}",
+                    location=f"{archive_path}:{member_info.filename}",
                     details={
                         "processed_uncompressed": processed_uncompressed,
                         "max_uncompressed_bytes": self.max_uncompressed_bytes,
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": "torchserve_mar_uncompressed_budget",
                     },
                 )
-                mark_inconclusive_scan_result(result, "torchserve_mar_uncompressed_budget")
                 self._add_skipped_named_executable_extra_file_findings(
                     result,
                     archive_path=archive_path,
                     member_infos=entries_to_process[member_index:],
                     extra_file_refs=extra_file_refs,
                 )
+                entries_to_process = entries_to_process[:member_index]
                 break
+
+        analyzable_member_lookup: dict[str, list[zipfile.ZipInfo]] = {}
+        requirements_member_lookup = {
+            name: deque(matches)
+            for name, matches in self._build_member_lookup(member_infos, resolve_relative_paths=True).items()
+        }
+        admitted = set(entries_to_process)
+        visited_requirements: set[zipfile.ZipInfo] = set()
+        for member_info in entries_to_process:
+            self.check_interrupted()
+            member_name = member_info.filename
+            if not member_name or member_info.is_dir():
+                continue
+            normalized_member = self._normalize_member_name(member_name)
+            named_executable_rule_code = (
+                executable_archive_member_name_rule_code(normalized_member)
+                if normalized_member in extra_file_refs
+                else None
+            )
+
+            if PurePosixPath(normalized_member).name == "requirements.txt" and member_info not in visited_requirements:
+                self._analyze_requirements_txt(
+                    archive_path=archive_path,
+                    archive=archive,
+                    member_info=member_info,
+                    members_by_normalized=requirements_member_lookup,
+                    admitted=admitted,
+                    visited=visited_requirements,
+                    normalized_member=normalized_member,
+                    result=result,
+                )
 
             if member_info.compress_size > 0:
                 compression_ratio = member_info.file_size / member_info.compress_size
@@ -4558,20 +4247,17 @@ class TorchServeMarScanner(BaseScanner):
                     max_bytes=self.max_member_bytes,
                 )
             except ValueError as exc:
-                result.add_check(
+                _incomplete_check(
+                    result,
+                    "torchserve_mar_member_size_limit",
                     name="TorchServe MAR Member Size Limit",
-                    passed=False,
                     message=str(exc),
-                    severity=IssueSeverity.INFO,
                     location=f"{archive_path}:{member_name}",
                     details={
                         "entry": member_name,
                         "max_member_bytes": self.max_member_bytes,
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": "torchserve_mar_member_size_limit",
                     },
                 )
-                mark_inconclusive_scan_result(result, "torchserve_mar_member_size_limit")
                 if named_executable_rule_code is not None:
                     self._add_executable_extra_file_finding(
                         result,
@@ -4581,20 +4267,17 @@ class TorchServeMarScanner(BaseScanner):
                     )
                 continue
             except Exception as exc:
-                result.add_check(
+                _incomplete_check(
+                    result,
+                    "torchserve_mar_member_extraction_failed",
                     name="TorchServe MAR Member Extraction",
-                    passed=False,
                     message=f"Failed to extract archive member for scanning: {exc!s}",
-                    severity=IssueSeverity.INFO,
                     location=f"{archive_path}:{member_name}",
                     details={
                         "entry": member_name,
                         "exception_type": type(exc).__name__,
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": "torchserve_mar_member_extraction_failed",
                     },
                 )
-                mark_inconclusive_scan_result(result, "torchserve_mar_member_extraction_failed")
                 if named_executable_rule_code is not None:
                     self._add_executable_extra_file_finding(
                         result,
@@ -4655,14 +4338,14 @@ class TorchServeMarScanner(BaseScanner):
 
         handler_members = self._resolve_handler_members(
             member_set=set(analyzable_member_lookup),
-            handler_paths=manifest_context.get("handler_paths", []),
+            handler_paths=manifest.handlers,
         )
         self._analyze_non_handler_python_files(
             archive_path=archive_path,
             archive=archive,
             member_lookup=analyzable_member_lookup,
             handler_members=handler_members,
-            handler_trees=manifest_context.get("handler_trees", {}),
+            handler_trees=manifest.handler_trees,
             result=result,
         )
 
@@ -4716,7 +4399,9 @@ class TorchServeMarScanner(BaseScanner):
         archive_path: str,
         archive: zipfile.ZipFile,
         member_info: zipfile.ZipInfo,
-        members_by_normalized: dict[str, list[zipfile.ZipInfo]],
+        members_by_normalized: dict[str, deque[zipfile.ZipInfo]],
+        admitted: set[zipfile.ZipInfo],
+        visited: set[zipfile.ZipInfo],
         normalized_member: str,
         result: ScanResult,
     ) -> None:
@@ -4725,13 +4410,29 @@ class TorchServeMarScanner(BaseScanner):
             member_info=member_info,
             normalized_member=normalized_member,
         )
-        requirement_findings, incomplete_members = self._collect_requirements_findings(
-            archive,
-            members_by_normalized,
-            member_info,
-            normalized_member,
-            visited=set(),
-        )
+        requirement_findings: list[dict[str, Any]] = []
+        incomplete_members: list[dict[str, str]] = []
+        skipped = False
+        # Suspend each file at the include, preserving depth-first evidence order
+        # without tying the permitted include depth to Python's call stack.
+        pending: list[Iterator[zipfile.ZipInfo]] = [iter([member_info])]
+        while pending:
+            included = next(pending[-1], None)
+            if included is None:
+                pending.pop()
+                continue
+            if included not in admitted:
+                skipped = True
+                continue
+            if included in visited:
+                continue
+            visited.add(included)
+            self.check_interrupted()
+            pending.append(
+                self._requirements_includes(
+                    archive, members_by_normalized, admitted, included, requirement_findings, incomplete_members
+                )
+            )
 
         if requirement_findings:
             highest_severity = (
@@ -4749,48 +4450,38 @@ class TorchServeMarScanner(BaseScanner):
             )
 
         if incomplete_members:
-            mark_inconclusive_scan_result(result, "torchserve_requirements_size_limit")
-            result.add_check(
+            _incomplete_check(
+                result,
+                "torchserve_requirements_size_limit",
                 name="TorchServe Requirements Supply Chain Coverage",
-                passed=False,
                 message="requirements.txt analysis was incomplete because a referenced file exceeded the size limit",
-                severity=IssueSeverity.INFO,
                 location=location,
                 details={
                     **member_details,
                     "incomplete_requirements_members": incomplete_members,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "torchserve_requirements_size_limit",
                 },
             )
 
-        if requirement_findings or incomplete_members:
+        if skipped:
+            _incomplete_check(
+                result,
+                "torchserve_requirements_archive_limit",
+                name="TorchServe Requirements Supply Chain Coverage",
+                message="A referenced requirements file was outside the archive entry or uncompressed byte limit",
+                location=location,
+                details=member_details,
+            )
+
+        if requirement_findings or incomplete_members or skipped:
             return
 
         result.add_check(
             name="TorchServe Requirements Supply Chain Analysis",
             passed=True,
-            message="requirements.txt does not contain known supply-chain attack patterns",
+            message="No additional supply-chain attack patterns found in requirements.txt",
             location=location,
             details=member_details,
         )
-
-    @classmethod
-    def _build_requirements_member_lookup(
-        cls,
-        member_infos: list[zipfile.ZipInfo],
-    ) -> dict[str, list[zipfile.ZipInfo]]:
-        members_by_normalized: dict[str, list[zipfile.ZipInfo]] = {}
-        for member_info in member_infos:
-            if member_info.is_dir() or not member_info.filename:
-                continue
-            include_key = cls._normalize_archive_member_name(member_info.filename)
-            members_by_normalized.setdefault(include_key, []).append(member_info)
-        return members_by_normalized
-
-    @classmethod
-    def _normalize_archive_member_name(cls, member_name: str) -> str:
-        return posixpath.normpath(cls._normalize_member_name(member_name))
 
     def _resolve_local_requirements_reference(self, current_member: str, reference: str) -> str | None:
         stripped_reference = reference.strip().strip("'\"")
@@ -4870,267 +4561,130 @@ class TorchServeMarScanner(BaseScanner):
 
         return direct_url
 
-    def _build_requirements_finding(
-        self,
-        *,
-        requirements_file: str,
-        line_number: int,
-        line_content: str,
-        severity: IssueSeverity,
-        reason: str,
-        message: str,
-    ) -> dict[str, Any]:
-        return {
-            "line": line_number,
-            "line_content": line_content,
-            "requirements_file": requirements_file,
-            "severity": severity,
-            "reason": reason,
-            "message": message,
-        }
+    @staticmethod
+    def _pip_option(line: str) -> tuple[str, str]:
+        """Parse --option value, --option=value and concatenated short forms such as -rdeps.txt."""
+        try:
+            tokens = shlex.split(line)
+        except ValueError:
+            tokens = line.split()
+        if not tokens:
+            return "", ""
 
-    def _collect_requirements_findings(
+        first = tokens[0]
+        lowered = first.lower()
+        short = lowered[:2]
+        if short in {"-r", "-c", "-i", "-f", "-e"} and lowered[2:3] != "=" and (value := first[2:].strip()):
+            return short, value
+
+        option, sep, value = first.partition("=")
+        if sep:
+            return option.lower(), value.strip()
+        if len(tokens) > 1:
+            return option.lower(), tokens[1].strip()
+        return "", ""
+
+    @staticmethod
+    def _requirements_lines(data: bytes) -> Iterator[str]:
+        # Match str.splitlines() on UTF-8 without allocating a list of lines
+        # for every suspended include. Keep only the bounded input and current line.
+        start = 0
+        for match in re.finditer(rb"\r\n?|[\n\v\f\x1c-\x1e]|\xc2\x85|\xe2\x80[\xa8\xa9]", data):
+            yield data[start : match.start()].decode("utf-8", errors="replace")
+            start = match.end()
+        if start < len(data):
+            yield data[start:].decode("utf-8", errors="replace")
+
+    def _requirements_includes(
         self,
         archive: zipfile.ZipFile,
-        members_by_normalized: dict[str, list[zipfile.ZipInfo]],
+        members_by_normalized: dict[str, deque[zipfile.ZipInfo]],
+        admitted: set[zipfile.ZipInfo],
         member_info: zipfile.ZipInfo,
-        normalized_member: str,
-        *,
-        visited: set[tuple[str, int]],
-    ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-        visit_key = (member_info.filename, member_info.header_offset)
-        if visit_key in visited:
-            return [], []
-        visited.add(visit_key)
-
+        findings: list[dict[str, Any]],
+        incomplete_members: list[dict[str, str]],
+    ) -> Iterator[zipfile.ZipInfo]:
+        """Record supply-chain findings in one file, yielding local references as encountered."""
+        normalized_member = self._normalize_member_name(member_info.filename)
         try:
-            requirements_bytes = self._read_member_bounded(archive, member_info, self.MAX_REQUIREMENTS_TXT_BYTES)
+            data = self._read_member_bounded(
+                archive, member_info, min(self.MAX_REQUIREMENTS_TXT_BYTES, self.max_member_bytes)
+            )
         except ValueError as exc:
-            return [], [{"requirements_file": normalized_member, "message": str(exc)}]
+            incomplete_members.append({"requirements_file": normalized_member, "message": str(exc)})
+            return
 
-        try:
-            requirements_text = requirements_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            requirements_text = requirements_bytes.decode("utf-8", errors="replace")
+        def report(reason: str, message: str, severity: IssueSeverity = IssueSeverity.WARNING) -> None:
+            findings.append(
+                {
+                    **source,
+                    "severity": severity,
+                    "reason": reason,
+                    "message": message,
+                }
+            )
 
-        findings: list[dict[str, Any]] = []
-        incomplete_members: list[dict[str, str]] = []
-        for line_number, raw_line in enumerate(requirements_text.splitlines(), start=1):
+        for line_number, raw_line in enumerate(self._requirements_lines(data), start=1):
             line = self._strip_inline_requirement_comment(raw_line)
             if not line:
                 continue
 
-            lowered = line.lower()
-
-            include_target = self._extract_pip_option_value(
-                line,
-                long_options=("--requirement", "--constraint"),
-                short_options=("-r", "-c"),
-                allow_concatenated_short=True,
-            )
-            if include_target is not None:
-                if self._is_remote_requirement_url(include_target):
-                    findings.append(
-                        self._build_requirements_finding(
-                            requirements_file=normalized_member,
-                            line_number=line_number,
-                            line_content=line,
-                            severity=IssueSeverity.WARNING,
-                            reason="remote_requirements_include",
-                            message="requirements.txt includes a remote requirements file",
-                        )
+            source = {"line": line_number, "line_content": line, "requirements_file": normalized_member}
+            option, value = self._pip_option(line)
+            if option in {"--requirement", "--constraint", "-r", "-c"}:
+                if self._is_remote_requirement_url(value):
+                    report("remote_requirements_include", "requirements.txt includes a remote requirements file")
+                elif self._is_external_requirements_reference(value):
+                    report(
+                        "external_requirements_include",
+                        "requirements.txt includes a local requirements file outside the archive",
                     )
-                    continue
-
-                if self._is_external_requirements_reference(include_target):
-                    findings.append(
-                        self._build_requirements_finding(
-                            requirements_file=normalized_member,
-                            line_number=line_number,
-                            line_content=line,
-                            severity=IssueSeverity.WARNING,
-                            reason="external_requirements_include",
-                            message="requirements.txt includes a local requirements file outside the archive",
-                        )
-                    )
-                    continue
-
-                resolved_include = self._resolve_local_requirements_reference(normalized_member, include_target)
-                if resolved_include:
-                    for included_member_info in members_by_normalized.get(resolved_include, []):
-                        included_findings, included_incomplete_members = self._collect_requirements_findings(
-                            archive,
-                            members_by_normalized,
-                            included_member_info,
-                            self._normalize_member_name(included_member_info.filename),
-                            visited=visited,
-                        )
-                        findings.extend(included_findings)
-                        incomplete_members.extend(included_incomplete_members)
+                elif include := self._resolve_local_requirements_reference(normalized_member, value):
+                    # Consume aliases in archive order, including when a match
+                    # references its own name. Keep a blocked tail visible to every root.
+                    matches = members_by_normalized.get(include)
+                    while matches:
+                        if matches[0] not in admitted:
+                            yield matches[0]
+                            break
+                        yield matches.popleft()
                 continue
 
-            index_url = self._extract_pip_option_value(
-                line,
-                long_options=("--index-url", "--extra-index-url"),
-                short_options=("-i",),
-                allow_concatenated_short=True,
-            )
-            if index_url is not None:
-                if self._is_non_pypi_index(index_url):
-                    findings.append(
-                        self._build_requirements_finding(
-                            requirements_file=normalized_member,
-                            line_number=line_number,
-                            line_content=line,
-                            severity=IssueSeverity.CRITICAL,
-                            reason="non_pypi_index_url",
-                            message="requirements.txt redirects package resolution to a non-PyPI index",
-                        )
+            insecure_http = "http://" in line.lower()
+            if option in {"--index-url", "--extra-index-url", "-i"}:
+                if self._is_non_pypi_index(value):
+                    report(
+                        "non_pypi_index_url",
+                        "requirements.txt redirects package resolution to a non-PyPI index",
+                        IssueSeverity.CRITICAL,
                     )
-                if "http://" in lowered:
-                    findings.append(
-                        self._build_requirements_finding(
-                            requirements_file=normalized_member,
-                            line_number=line_number,
-                            line_content=line,
-                            severity=IssueSeverity.WARNING,
-                            reason="insecure_http_transport",
-                            message="requirements.txt uses insecure HTTP transport",
-                        )
+            elif option in {"--find-links", "-f"}:
+                if self._is_remote_requirement_url(value):
+                    report("remote_find_links", "requirements.txt uses remote --find-links source")
+                insecure_http = "http://" in value.lower()
+            else:
+                if option in {"--editable", "-e"}:
+                    report(
+                        "editable_install",
+                        "requirements.txt uses editable install, which can execute arbitrary setup code",
                     )
-                continue
+                if "git+" in line.lower():
+                    report(
+                        "git_install",
+                        "requirements.txt installs directly from git, which can execute arbitrary setup code",
+                    )
+                if self._extract_direct_requirement_url(line) is not None:
+                    report("direct_url_install", "requirements.txt installs package directly from a remote URL")
 
-            find_links_url = self._extract_pip_option_value(
-                line,
-                long_options=("--find-links",),
-                short_options=("-f",),
-                allow_concatenated_short=True,
-            )
-            if find_links_url is not None:
-                if self._is_remote_requirement_url(find_links_url):
-                    findings.append(
-                        self._build_requirements_finding(
-                            requirements_file=normalized_member,
-                            line_number=line_number,
-                            line_content=line,
-                            severity=IssueSeverity.WARNING,
-                            reason="remote_find_links",
-                            message="requirements.txt uses remote --find-links source",
-                        )
-                    )
-                if "http://" in find_links_url.lower():
-                    findings.append(
-                        self._build_requirements_finding(
-                            requirements_file=normalized_member,
-                            line_number=line_number,
-                            line_content=line,
-                            severity=IssueSeverity.WARNING,
-                            reason="insecure_http_transport",
-                            message="requirements.txt uses insecure HTTP transport",
-                        )
-                    )
-                continue
-
-            editable_target = self._extract_pip_option_value(
-                line,
-                long_options=("--editable",),
-                short_options=("-e",),
-                allow_concatenated_short=True,
-            )
-            if editable_target is not None:
-                findings.append(
-                    self._build_requirements_finding(
-                        requirements_file=normalized_member,
-                        line_number=line_number,
-                        line_content=line,
-                        severity=IssueSeverity.WARNING,
-                        reason="editable_install",
-                        message="requirements.txt uses editable install, which can execute arbitrary setup code",
-                    )
-                )
-
-            if "git+" in lowered:
-                findings.append(
-                    self._build_requirements_finding(
-                        requirements_file=normalized_member,
-                        line_number=line_number,
-                        line_content=line,
-                        severity=IssueSeverity.WARNING,
-                        reason="git_install",
-                        message="requirements.txt installs directly from git, which can execute arbitrary setup code",
-                    )
-                )
-
-            direct_url = self._extract_direct_requirement_url(line)
-            if direct_url is not None:
-                findings.append(
-                    self._build_requirements_finding(
-                        requirements_file=normalized_member,
-                        line_number=line_number,
-                        line_content=line,
-                        severity=IssueSeverity.WARNING,
-                        reason="direct_url_install",
-                        message="requirements.txt installs package directly from a remote URL",
-                    )
-                )
-
-            if "http://" in lowered:
-                findings.append(
-                    self._build_requirements_finding(
-                        requirements_file=normalized_member,
-                        line_number=line_number,
-                        line_content=line,
-                        severity=IssueSeverity.WARNING,
-                        reason="insecure_http_transport",
-                        message="requirements.txt uses insecure HTTP transport",
-                    )
-                )
+            if insecure_http:
+                report("insecure_http_transport", "requirements.txt uses insecure HTTP transport")
 
             package_name = self._extract_requirement_name(line)
-            typo_target = POPULAR_ML_PACKAGE_TYPOS.get(package_name)
-            if typo_target:
-                findings.append(
-                    self._build_requirements_finding(
-                        requirements_file=normalized_member,
-                        line_number=line_number,
-                        line_content=line,
-                        severity=IssueSeverity.WARNING,
-                        reason="typosquatting_pattern",
-                        message=f"Potential typosquatting package '{package_name}' (did you mean '{typo_target}'?)",
-                    )
+            if typo_target := POPULAR_ML_PACKAGE_TYPOS.get(package_name):
+                report(
+                    "typosquatting_pattern",
+                    f"Potential typosquatting package '{package_name}' (did you mean '{typo_target}'?)",
                 )
-
-        return findings, incomplete_members
-
-    def _extract_pip_option_value(
-        self,
-        line: str,
-        *,
-        long_options: tuple[str, ...],
-        short_options: tuple[str, ...] = (),
-        allow_concatenated_short: bool = False,
-    ) -> str | None:
-        try:
-            tokens = shlex.split(line, comments=False, posix=True)
-        except ValueError:
-            tokens = line.split()
-
-        if not tokens:
-            return None
-
-        first_token = tokens[0]
-        lowered_first = first_token.lower()
-        for option in (*long_options, *short_options):
-            option_prefix = f"{option}="
-            if lowered_first == option:
-                return tokens[1].strip() if len(tokens) > 1 else None
-            if lowered_first.startswith(option_prefix):
-                return first_token[len(option_prefix) :].strip()
-            if allow_concatenated_short and option in short_options and lowered_first.startswith(option):
-                value = first_token[len(option) :].strip()
-                if value:
-                    return value
-        return None
 
     def _is_non_pypi_index(self, url: str) -> bool:
         stripped_url = url.strip().strip("'\"")
@@ -5167,17 +4721,14 @@ class TorchServeMarScanner(BaseScanner):
             raw_target = self._read_member_bounded(archive, member_info, 4096)
             target = raw_target.decode("utf-8", "replace")
         except Exception as exc:
-            mark_inconclusive_scan_result(result, "torchserve_mar_symlink_target_read_failed")
-            result.add_check(
+            _incomplete_check(
+                result,
+                "torchserve_mar_symlink_target_read_failed",
                 name="TorchServe MAR Symlink Safety Validation",
-                passed=False,
                 message=f"Unable to read symlink target for safety validation: {exc!s}",
-                severity=IssueSeverity.INFO,
                 location=f"{archive_path}:{member_name}",
                 details={
                     "exception_type": type(exc).__name__,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "torchserve_mar_symlink_target_read_failed",
                 },
             )
             return
@@ -5220,21 +4771,10 @@ class TorchServeMarScanner(BaseScanner):
         archive_location = f"{archive_path}:{member_name}"
 
         for issue in file_result.issues:
-            issue.location = rewrite_extracted_member_location(
-                issue.location,
-                temp_path,
-                archive_location,
-                preserve_non_delimited_suffix=True,
-            )
+            issue.location = rewrite_extracted_member_location(issue.location, temp_path, archive_location)
             issue.details = dict(issue.details or {})
             issue.details.setdefault("mar_entry", member_name)
-
         for check in file_result.checks:
-            check.location = rewrite_extracted_member_location(
-                check.location,
-                temp_path,
-                archive_location,
-                preserve_non_delimited_suffix=True,
-            )
+            check.location = rewrite_extracted_member_location(check.location, temp_path, archive_location)
             check.details = dict(check.details or {})
             check.details.setdefault("mar_entry", member_name)

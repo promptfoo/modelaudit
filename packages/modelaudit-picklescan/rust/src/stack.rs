@@ -53,7 +53,13 @@ impl GlobalRef {
     }
 
     pub(crate) fn symbol(&self) -> String {
-        format!("{}.{}", self.module, self.name)
+        self.to_string()
+    }
+}
+
+impl std::fmt::Display for GlobalRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.module, self.name)
     }
 }
 
@@ -141,54 +147,52 @@ pub(crate) enum StackValue {
 }
 
 pub(crate) fn resolve_global_operand(value: Option<&StackValue>, payload: &[u8]) -> Option<String> {
+    let value = value?;
     match value {
-        Some(StackValue::Text { value, .. }) => Some(value.clone()),
-        Some(StackValue::TextSpan { start, end, .. }) if start <= end && *end <= payload.len() => {
-            Some(String::from_utf8_lossy(&payload[*start..*end]).to_string())
-        }
+        StackValue::Text { .. } | StackValue::TextSpan { .. } => stack_value_string(value, payload),
         _ => None,
     }
 }
 
 pub(crate) fn operand_preview(value: Option<&StackValue>) -> String {
+    fn number(value: Option<impl ToString>, fallback: &str) -> String {
+        value.map_or_else(|| fallback.to_owned(), |n| n.to_string())
+    }
+
+    let Some(value) = value else {
+        return "NoneType:None".to_owned();
+    };
     match value {
-        Some(StackValue::Global(reference)) => format!("_GlobalRef({})", reference.symbol()),
-        Some(StackValue::Constructed { reference, .. }) => {
-            format!("constructed:{}", reference.symbol())
-        }
-        Some(StackValue::CallIterator { callable }) => {
-            format!("call_iterator:{}", callable.symbol())
-        }
-        Some(StackValue::CallIteratorTuple {
+        StackValue::Global(reference) => format!("_GlobalRef({reference})"),
+        StackValue::Constructed { reference, .. } => format!("constructed:{reference}"),
+        StackValue::CallIterator { callable } => format!("call_iterator:{callable}"),
+        StackValue::CallIteratorTuple {
             callable,
             item_count,
-        }) => format!(
-            "call_iterator_tuple(callable={}, len={})",
-            callable.symbol(),
-            item_count.map_or_else(|| "unknown".to_string(), |count| count.to_string())
+        } => format!(
+            "call_iterator_tuple(callable={callable}, len={})",
+            number(*item_count, "unknown")
         ),
-        Some(StackValue::DefaultDict { default_factory }) => {
-            format!("defaultdict(factory={})", default_factory.symbol())
+        StackValue::DefaultDict { default_factory } => {
+            format!("defaultdict(factory={default_factory})")
         }
-        Some(StackValue::DynamicType {
+        StackValue::DynamicType {
             type_name,
             memo_index,
-        }) => format!(
+        } => format!(
             "dynamic_type(name={}, memo={})",
             type_name.as_deref().unwrap_or("unknown"),
-            memo_index.map_or_else(|| "none".to_string(), |index| index.to_string())
+            number(*memo_index, "none")
         ),
-        Some(StackValue::TrackedDict {
-            entries,
-            unknown_key_values,
-            ..
-        }) if entries.is_empty() && unknown_key_values.is_empty() => "dict:{}".to_string(),
-        Some(StackValue::TrackedDict {
+        StackValue::TrackedDict {
             entries,
             unknown_key_values,
             unknown_key_values_overflowed,
             ..
-        }) => {
+        } => {
+            if entries.is_empty() && unknown_key_values.is_empty() {
+                return "dict:{}".to_owned();
+            }
             let overflow = if *unknown_key_values_overflowed {
                 "+overflow"
             } else {
@@ -201,80 +205,64 @@ pub(crate) fn operand_preview(value: Option<&StackValue>) -> String {
                 overflow
             )
         }
-        Some(StackValue::MappingWrapper {
+        StackValue::MappingWrapper {
             reference,
             mappings,
-        }) => format!(
-            "mapping_wrapper:{}(mappings={})",
-            reference.symbol(),
-            mappings.len()
-        ),
-        Some(StackValue::StringTemplate { template }) => {
+        } => format!("mapping_wrapper:{reference}(mappings={})", mappings.len()),
+        StackValue::StringTemplate { template } => {
             format!("string_template:{template:?}")
         }
-        Some(StackValue::RegexPattern { pattern, flags }) => {
+        StackValue::RegexPattern { pattern, flags } => {
             format!(
                 "regex_pattern:{pattern:?},flags={}",
-                regex_flags_preview(*flags)
+                number(*flags, "unknown")
             )
         }
-        Some(StackValue::RegexScannerLexicon { rules }) => {
+        StackValue::RegexScannerLexicon { rules } => {
             format!("regex_scanner_lexicon(rules={})", rules.len())
         }
-        Some(StackValue::RegexScanner { rules, flags }) => {
+        StackValue::RegexScanner { rules, flags } => {
             format!(
                 "regex_scanner(rules={}, flags={})",
                 rules.len(),
-                regex_flags_preview(*flags)
+                number(*flags, "unknown")
             )
         }
-        Some(StackValue::FutureCallbacks(callbacks)) => format!(
+        StackValue::FutureCallbacks(callbacks) => format!(
             "future_callbacks(callbacks={}, done={}, memo={})",
             callbacks.callbacks.len(),
             callbacks.done,
-            callbacks
-                .memo_index
-                .map_or_else(|| "none".to_string(), |index| index.to_string())
+            number(callbacks.memo_index, "none")
         ),
-        Some(StackValue::TextSpan { start, end, .. }) => {
+        StackValue::TextSpan { start, end, .. } => {
             format!("str_span(len={})", end.saturating_sub(*start))
         }
-        Some(StackValue::Bytes { start, end }) => {
+        StackValue::Bytes { start, end } => {
             format!("bytes(len={})", end.saturating_sub(*start))
         }
-        Some(StackValue::ExternalBuffer) => "external_buffer".to_string(),
-        Some(StackValue::Mark) => "MARK".to_string(),
-        Some(StackValue::Text { value, .. }) => format!("str:{:?}", value),
-        Some(StackValue::Tuple(values)) => format!("tuple(len={})", values.len()),
-        Some(StackValue::Primitive { type_name, repr }) => format!("{type_name}:{repr}"),
-        Some(StackValue::Other) => "object".to_string(),
-        None => "NoneType:None".to_string(),
+        StackValue::ExternalBuffer => "external_buffer".to_string(),
+        StackValue::Mark => "MARK".to_string(),
+        StackValue::Text { value, .. } => format!("str:{value:?}"),
+        StackValue::Tuple(values) => format!("tuple(len={})", values.len()),
+        StackValue::Primitive { type_name, repr } => format!("{type_name}:{repr}"),
+        StackValue::Other => "object".to_string(),
     }
 }
 
 pub(crate) fn collapse_tuple_values(values: Vec<StackValue>) -> StackValue {
-    if values.len() > MAX_TRACKED_TUPLE_ITEMS
-        || tuple_depth_for_values(&values) > MAX_TRACKED_TUPLE_DEPTH
-    {
-        StackValue::Other
-    } else {
+    if values.len() <= MAX_TRACKED_TUPLE_ITEMS && tuple_fits(&values, MAX_TRACKED_TUPLE_DEPTH) {
         StackValue::Tuple(values)
+    } else {
+        StackValue::Other
     }
 }
 
-fn tuple_depth_for_values(values: &[StackValue]) -> usize {
-    1 + values
-        .iter()
-        .map(stack_value_tuple_depth)
-        .max()
-        .unwrap_or(0)
-}
-
-fn stack_value_tuple_depth(value: &StackValue) -> usize {
-    match value {
-        StackValue::Tuple(values) => tuple_depth_for_values(values),
-        _ => 0,
-    }
+fn tuple_fits(values: &[StackValue], remaining: usize) -> bool {
+    remaining > 0
+        && values.iter().all(|value| match value {
+            StackValue::Tuple(items) => tuple_fits(items, remaining - 1),
+            _ => true,
+        })
 }
 
 pub(crate) fn stack_value_preview(value: &StackValue, depth: usize) -> String {
@@ -283,7 +271,7 @@ pub(crate) fn stack_value_preview(value: &StackValue, depth: usize) -> String {
     }
 
     match value {
-        StackValue::Global(reference) => format!("global:{}", reference.symbol()),
+        StackValue::Global(reference) => format!("global:{reference}"),
         StackValue::Tuple(values) => {
             let mut parts: Vec<String> = values
                 .iter()
@@ -299,49 +287,33 @@ pub(crate) fn stack_value_preview(value: &StackValue, depth: usize) -> String {
     }
 }
 
-fn regex_flags_preview(flags: Option<isize>) -> String {
-    flags.map_or_else(|| "unknown".to_string(), |value| value.to_string())
-}
-
 pub(crate) fn stack_value_string(value: &StackValue, payload: &[u8]) -> Option<String> {
     stack_value_text(value, payload).map(Cow::into_owned)
 }
 
 pub(crate) fn stack_value_from_integer_arg(arg: &ArgValue, payload: &[u8]) -> StackValue {
-    match arg {
-        ArgValue::Int(value) => StackValue::Primitive {
-            type_name: "int",
-            repr: value.to_string(),
-        },
-        ArgValue::UInt(value) => StackValue::Primitive {
-            type_name: "int",
-            repr: value.to_string(),
-        },
+    let repr = match arg {
+        ArgValue::Int(value) => Some(value.to_string()),
+        ArgValue::UInt(value) => Some(value.to_string()),
         ArgValue::Text(value) | ArgValue::DecodedString { text: value, .. } => {
-            integer_text_repr(value).map_or(StackValue::Other, |repr| StackValue::Primitive {
-                type_name: "int",
-                repr,
-            })
+            integer_text_repr(value)
         }
-        ArgValue::Bytes { start, end } if start <= end && *end <= payload.len() => {
-            little_endian_signed_integer_repr(&payload[*start..*end]).map_or(
-                StackValue::Other,
-                |repr| StackValue::Primitive {
-                    type_name: "int",
-                    repr,
-                },
-            )
-        }
-        _ => StackValue::Other,
+        ArgValue::Bytes { start, end } => payload
+            .get(*start..*end)
+            .and_then(little_endian_signed_integer_repr),
+        _ => None,
+    };
+    match repr {
+        Some(repr) => StackValue::Primitive {
+            type_name: "int",
+            repr,
+        },
+        None => StackValue::Other,
     }
 }
 
 pub(crate) fn stack_value_from_text_arg(arg: &ArgValue, payload: &[u8]) -> StackValue {
     match arg {
-        ArgValue::Text(value) | ArgValue::DecodedString { text: value, .. } => StackValue::Text {
-            value: value.clone(),
-            memo_read: false,
-        },
         ArgValue::TextSpan { start, end } | ArgValue::Bytes { start, end }
             if start <= end && *end <= payload.len() =>
         {
@@ -364,18 +336,16 @@ fn stack_value_text<'payload>(
 ) -> Option<Cow<'payload, str>> {
     match value {
         StackValue::Text { value, .. } => Some(Cow::Borrowed(value)),
-        StackValue::TextSpan { start, end, .. } if start <= end && *end <= payload.len() => {
-            Some(String::from_utf8_lossy(&payload[*start..*end]))
+        StackValue::TextSpan { start, end, .. } => {
+            payload.get(*start..*end).map(String::from_utf8_lossy)
         }
         StackValue::Primitive { repr, .. } => Some(Cow::Borrowed(repr)),
-        StackValue::Bytes { start, end }
-            if start <= end
-                && *end <= payload.len()
-                && end.saturating_sub(*start) <= MAX_STACK_BYTES_PREVIEW =>
-        {
-            std::str::from_utf8(&payload[*start..*end])
-                .ok()
-                .map(Cow::Borrowed)
+        StackValue::Bytes { start, end } => {
+            let bytes = payload.get(*start..*end)?;
+            if bytes.len() > MAX_STACK_BYTES_PREVIEW {
+                return None;
+            }
+            std::str::from_utf8(bytes).ok().map(Cow::Borrowed)
         }
         _ => None,
     }
@@ -460,18 +430,13 @@ fn is_known_pytorch_storage_reference_text(text: &str) -> bool {
 fn integer_text_repr(value: &str) -> Option<String> {
     let trimmed = value.trim();
     let trimmed = trimmed.strip_suffix('L').unwrap_or(trimmed);
-    if trimmed.parse::<i64>().is_ok() {
-        return Some(trimmed.to_string());
-    }
-    None
+    trimmed.parse::<i64>().ok()?;
+    Some(trimmed.to_owned())
 }
 
 fn little_endian_signed_integer_repr(value: &[u8]) -> Option<String> {
     if value.len() > 16 {
         return None;
-    }
-    if value.is_empty() {
-        return Some("0".to_string());
     }
 
     let sign_extend = value.last().is_some_and(|byte| byte & 0x80 != 0);
@@ -483,6 +448,36 @@ fn little_endian_signed_integer_repr(value: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tuple_collapse_respects_depth_even_for_empty_tuples() {
+        let mut value = StackValue::Tuple(vec![]);
+        for _ in 1..MAX_TRACKED_TUPLE_DEPTH {
+            value = collapse_tuple_values(vec![value]);
+            assert!(matches!(value, StackValue::Tuple(_)));
+        }
+        assert!(matches!(
+            collapse_tuple_values(vec![value]),
+            StackValue::Other
+        ));
+    }
+
+    #[test]
+    fn global_operands_require_text_even_when_bytes_look_like_names() {
+        let text = StackValue::TextSpan {
+            start: 0,
+            end: 2,
+            memo_read: false,
+        };
+        let bytes = StackValue::Bytes { start: 0, end: 2 };
+        assert_eq!(
+            resolve_global_operand(Some(&text), b"os").as_deref(),
+            Some("os")
+        );
+        assert!(resolve_global_operand(Some(&text), b"o").is_none());
+        assert!(resolve_global_operand(Some(&bytes), b"os").is_none());
+        assert!(resolve_global_operand(None, b"os").is_none());
+    }
 
     #[test]
     fn stack_previews_preserve_recursive_format_and_limits() {

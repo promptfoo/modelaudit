@@ -1,6 +1,7 @@
 """Tests for the ModelAudit rule system."""
 
 import logging
+import sys
 from pathlib import Path
 
 import pytest
@@ -235,6 +236,40 @@ def test_load_can_discover_local_config_when_opted_in(tmp_path: Path, monkeypatc
     config = ModelAuditConfig.load(discover_local=True)
 
     assert "S710" in config.suppress
+
+
+def test_discovery_stops_at_malformed_explicit_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".modelaudit.toml").write_text('suppress = ["S101"]')
+    explicit = tmp_path / "rules.toml"
+    explicit.write_text("invalid toml")
+
+    assert ModelAuditConfig.load(explicit, discover_local=True).suppress == set()
+
+
+def test_failed_range_does_not_partially_apply_ignores(tmp_path: Path) -> None:
+    limit = sys.get_int_max_str_digits()
+    if not 0 < limit <= 10000:
+        pytest.skip("Requires a bounded integer conversion limit")
+    path = tmp_path / "rules.toml"
+    oversized = "0" * limit + "1"
+    path.write_text(f'[ignore]\n"*.pkl" = ["ALL"]\n"*.pt" = ["S{oversized}-S1"]\n', encoding="utf-8")
+
+    config = ModelAuditConfig.load(path)
+    assert not config.is_suppressed("S101", "model.pkl")
+
+
+def test_all_is_only_valid_in_path_specific_ignores(tmp_path: Path) -> None:
+    config_path = tmp_path / "rules.toml"
+    config_path.write_text(
+        'suppress = ["all", "s101"]\n[ignore]\n"model.pkl" = ["ALL"]\n"other.pkl" = ["S102", "S101-S103", "s102"]\n'
+    )
+
+    config = ModelAuditConfig.load(config_path)
+    assert config.suppress == {"S101"}
+    assert config.ignore["other.pkl"] == ["S102", "S101", "S103"]
+    assert config.is_suppressed("S201", "nested/model.pkl")
+    assert not config.is_suppressed("S201", "nested/other.pkl")
 
 
 def test_find_local_config_for_paths_uses_shared_ancestor(tmp_path: Path) -> None:
@@ -482,3 +517,16 @@ class TestRulePatterns:
             assert match is not None, f"No match for '{message}'"
             code, _ = match
             assert code == expected_code, f"Expected {expected_code} for '{message}', got {code}"
+
+
+def test_local_config_stops_at_same_directory(tmp_path: Path) -> None:
+    """Do not allocate every ancestor when the current directory already has a policy."""
+    from unittest.mock import patch
+
+    path = tmp_path / ".modelaudit.toml"
+    path.write_text('suppress = ["S710"]\n')
+    with patch.object(Path, "parents") as parents:
+        candidate = find_local_config_for_paths([str(tmp_path)])
+
+    assert candidate is not None and candidate.config_path == path.resolve()
+    parents.__iter__.assert_not_called()

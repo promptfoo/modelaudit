@@ -5,6 +5,12 @@ import os
 from typing import Any, ClassVar
 
 from ..scanner_results import mark_inconclusive_scan_result
+from ..utils.file.detection import (
+    _TFLITE_CONTENT_ROUTE_BLOCKED_EXTENSIONS,
+    _TFLITE_MAGIC_OFFSET,
+    _TFLITE_MIN_HEADER_SIZE,
+    _looks_like_tflite_header,
+)
 from .base import BaseScanner, IssueSeverity, ScanResult
 
 
@@ -44,28 +50,6 @@ except Exception:  # pragma: no cover - optional dependency
 
 _MAX_COUNT = 100000  # Guardrail for excessive tensor/operator/subgraph counts
 _MAX_DIM = 10_000_000  # Guardrail for pathological tensor dimensions
-_TFLITE_MAGIC_OFFSET = 4
-_TFLITE_MAGIC_SIZE = 4
-_TFLITE_MIN_HEADER_SIZE = _TFLITE_MAGIC_OFFSET + _TFLITE_MAGIC_SIZE
-_TFLITE_MAGIC_BYTES = b"TFL3"
-_CONTENT_ROUTE_BLOCKED_EXTENSIONS = frozenset(
-    {
-        ".bin",
-        ".cmf",
-        ".dnn",
-        ".exe",
-        ".lgb",
-        ".lightgbm",
-        ".llamafile",
-        ".meta",
-        ".model",
-        ".net",
-        ".pb",
-        ".rknn",
-        ".t7",
-        ".th",
-    }
-)
 TFLITE_MAGIC_INCONCLUSIVE_REASON = "tflite_magic_validation_failed"
 TFLITE_PARSE_INCONCLUSIVE_REASON = "tflite_parse_incomplete"
 TFLITE_STRUCTURE_INCONCLUSIVE_REASON = "tflite_structure_validation_failed"
@@ -73,21 +57,52 @@ TFLITE_DEPENDENCY_INCONCLUSIVE_REASON = "tflite_dependency_unavailable"
 TFLITE_READ_INCONCLUSIVE_REASON = "tflite_read_failed"
 
 
-def _has_tflite_magic_bytes(data: bytes) -> bool:
-    return (
-        len(data) >= _TFLITE_MIN_HEADER_SIZE
-        and data[_TFLITE_MAGIC_OFFSET : _TFLITE_MAGIC_OFFSET + _TFLITE_MAGIC_SIZE] == _TFLITE_MAGIC_BYTES
-    )
-
-
-def _mark_inconclusive_scan_result(result: ScanResult, reason: str) -> None:
+def _finish_inconclusive(
+    result: ScanResult,
+    path: str,
+    reason: str,
+    *,
+    name: str,
+    message: str,
+    details: dict[str, Any],
+    why: str | None = None,
+    operational: bool = False,
+) -> ScanResult:
     mark_inconclusive_scan_result(result, reason)
+    if operational:
+        result.metadata.update(operational_error=True, operational_error_reason=reason)
+        details.update(analysis_incomplete=True, operational_error=True, scan_outcome_reason=reason)
+
+    result.add_check(
+        name=name,
+        passed=False,
+        message=message,
+        severity=IssueSeverity.INFO,
+        location=path,
+        details=details,
+        why=why,
+        rule_code="S902" if operational else None,
+    )
+    result.finish(success=False)
+    return result
 
 
-def _mark_operational_inconclusive_scan_result(result: ScanResult, reason: str) -> None:
-    _mark_inconclusive_scan_result(result, reason)
-    result.metadata["operational_error"] = True
-    result.metadata["operational_error_reason"] = reason
+def _tensor_info(tensor: Any, fallback_name: str) -> dict[str, Any]:
+    name = tensor.Name()
+    return {
+        "name": name.decode("utf-8") if name else fallback_name,
+        "shape": [tensor.Shape(i) for i in range(tensor.ShapeLength())],
+        "type": tensor.Type(),
+    }
+
+
+def _operator(model: Any, subgraph: Any, index: int) -> tuple[int, str | None]:
+    opcode = model.OperatorCodes(subgraph.Operators(index).OpcodeIndex())
+    builtin = opcode.BuiltinCode()
+    if builtin != tflite.BuiltinOperator.CUSTOM:
+        return builtin, None
+    custom = opcode.CustomCode()
+    return builtin, custom.decode("utf-8", "ignore") if custom else "unknown"
 
 
 class TFLiteScanner(BaseScanner):
@@ -105,7 +120,7 @@ class TFLiteScanner(BaseScanner):
         ext = os.path.splitext(path)[1].lower()
         if ext in cls.supported_extensions:
             return True
-        if ext in _CONTENT_ROUTE_BLOCKED_EXTENSIONS:
+        if ext in _TFLITE_CONTENT_ROUTE_BLOCKED_EXTENSIONS:
             return False
 
         try:
@@ -114,7 +129,7 @@ class TFLiteScanner(BaseScanner):
         except OSError:
             return False
 
-        return _has_tflite_magic_bytes(header)
+        return _looks_like_tflite_header(header)
 
     def scan(self, path: str) -> ScanResult:
         result = self._create_scan_result_after_preflight(path)
@@ -124,23 +139,15 @@ class TFLiteScanner(BaseScanner):
         result.metadata["file_size"] = self.get_file_size(path)
 
         if not HAS_TFLITE:
-            _mark_operational_inconclusive_scan_result(result, TFLITE_DEPENDENCY_INCONCLUSIVE_REASON)
-            result.add_check(
+            return _finish_inconclusive(
+                result,
+                path,
+                TFLITE_DEPENDENCY_INCONCLUSIVE_REASON,
                 name="TFLite Library Check",
-                passed=False,
                 message="tflite package not installed. Install with 'pip install modelaudit[tflite]'",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "required_package": "tflite",
-                    "analysis_incomplete": True,
-                    "operational_error": True,
-                    "scan_outcome_reason": TFLITE_DEPENDENCY_INCONCLUSIVE_REASON,
-                },
-                rule_code="S902",
+                details={"required_package": "tflite"},
+                operational=True,
             )
-            result.finish(success=False)
-            return result
 
         try:
             file_size = self.get_file_size(path)
@@ -149,63 +156,46 @@ class TFLiteScanner(BaseScanner):
                 raise ValueError(f"File too large: {file_size} bytes (max: {max_read})")
             data = _memory_map(path, file_size)
         except (OSError, ValueError) as e:
-            _mark_operational_inconclusive_scan_result(result, TFLITE_READ_INCONCLUSIVE_REASON)
-            result.add_check(
+            return _finish_inconclusive(
+                result,
+                path,
+                TFLITE_READ_INCONCLUSIVE_REASON,
                 name="TFLite File Read",
-                passed=False,
                 message=f"Unable to read TFLite file for analysis: {e}",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "exception": str(e),
-                    "exception_type": type(e).__name__,
-                    "analysis_incomplete": True,
-                    "operational_error": True,
-                    "scan_outcome_reason": TFLITE_READ_INCONCLUSIVE_REASON,
-                },
-                rule_code="S902",
+                details={"exception": str(e), "exception_type": type(e).__name__},
+                operational=True,
             )
-            result.finish(success=False)
-            return result
 
         result.bytes_scanned = len(data)
 
         # Check for TFLite magic bytes "TFL3" at offset 4.
-        if not _has_tflite_magic_bytes(data):
-            _mark_inconclusive_scan_result(result, TFLITE_MAGIC_INCONCLUSIVE_REASON)
-            result.add_check(
+        if not _looks_like_tflite_header(data):
+            return _finish_inconclusive(
+                result,
+                path,
+                TFLITE_MAGIC_INCONCLUSIVE_REASON,
                 name="TFLite Magic Bytes Check",
-                passed=False,
                 message="File does not have valid TFLite magic bytes (expected 'TFL3' at offset 4)",
-                severity=IssueSeverity.INFO,
-                location=path,
                 details={
-                    "magic_bytes_at_offset_4": data[
-                        _TFLITE_MAGIC_OFFSET : _TFLITE_MAGIC_OFFSET + _TFLITE_MAGIC_SIZE
-                    ].hex()
+                    "magic_bytes_at_offset_4": data[_TFLITE_MAGIC_OFFSET:_TFLITE_MIN_HEADER_SIZE].hex()
                     if len(data) >= _TFLITE_MIN_HEADER_SIZE
                     else "file_too_short"
                 },
                 why="Valid TFLite files use FlatBuffer format with 'TFL3' identifier at bytes 4-7. "
                 "Missing or incorrect identifier may indicate file corruption or spoofing.",
             )
-            result.finish(success=False)
-            return result
 
         try:
             model = tflite.Model.GetRootAsModel(data, 0)
         except Exception as e:  # pragma: no cover - parse errors
-            _mark_inconclusive_scan_result(result, TFLITE_PARSE_INCONCLUSIVE_REASON)
-            result.add_check(
+            return _finish_inconclusive(
+                result,
+                path,
+                TFLITE_PARSE_INCONCLUSIVE_REASON,
                 name="TFLite File Parse",
-                passed=False,
                 message=f"Invalid TFLite file or parse error: {e}",
-                severity=IssueSeverity.INFO,
-                location=path,
                 details={"exception": str(e), "exception_type": type(e).__name__},
             )
-            result.finish(success=False)
-            return result
 
         try:
             subgraph_count = model.SubgraphsLength()
@@ -256,12 +246,8 @@ class TFLiteScanner(BaseScanner):
                             rule_code="S703",
                         )
                 for o_index in range(operators_len):
-                    op = subgraph.Operators(o_index)
-                    opcode = model.OperatorCodes(op.OpcodeIndex())
-                    builtin = opcode.BuiltinCode()
-                    if builtin == tflite.BuiltinOperator.CUSTOM:
-                        custom = opcode.CustomCode()
-                        name = custom.decode("utf-8", "ignore") if custom else "unknown"
+                    _, name = _operator(model, subgraph, o_index)
+                    if name is not None:
                         result.add_check(
                             name="Custom Operator Detection",
                             passed=False,
@@ -272,20 +258,17 @@ class TFLiteScanner(BaseScanner):
                             details={"operator_name": name, "operator_index": o_index},
                         )
         except Exception as e:  # pragma: no cover - malformed structure traversal
-            _mark_inconclusive_scan_result(result, TFLITE_STRUCTURE_INCONCLUSIVE_REASON)
-            result.add_check(
+            return _finish_inconclusive(
+                result,
+                path,
+                TFLITE_STRUCTURE_INCONCLUSIVE_REASON,
                 name="TFLite Model Structure Parse",
-                passed=False,
                 message=f"Invalid TFLite model structure or traversal error: {e}",
-                severity=IssueSeverity.INFO,
-                location=path,
                 details={"exception": str(e), "exception_type": type(e).__name__},
                 why=(
                     "Malformed TFLite FlatBuffer tables can raise parser exceptions during subgraph/operator traversal."
                 ),
             )
-            result.finish(success=False)
-            return result
 
         result.finish(success=not result.has_errors)
         return result
@@ -299,8 +282,6 @@ class TFLiteScanner(BaseScanner):
             return metadata
 
         try:
-            import tflite
-
             # Limit file read to avoid OOM on very large files
             max_size = 2 * 1024 * 1024 * 1024  # 2GB
             file_size = os.path.getsize(file_path)
@@ -308,21 +289,14 @@ class TFLiteScanner(BaseScanner):
                 metadata["error"] = f"File too large for metadata extraction ({file_size} bytes)"
                 return metadata
 
-            # Zero-copy mmap: GetRootAsModel indexes into the buffer lazily, so
-            # this avoids loading the whole file into RAM (bounded already by the
-            # 2GB guard above, but mmap keeps actual RSS far lower).
-            model_data = _memory_map(file_path, file_size)
-
-            model = tflite.Model.GetRootAsModel(model_data, 0)
-
-            # Basic model info
+            model = tflite.Model.GetRootAsModel(_memory_map(file_path, file_size), 0)
+            version = model.Version()
+            description = model.Description()
             metadata.update(
-                {
-                    "tflite_version": model.Version(),
-                    "model_description": model.Description().decode("utf-8") if model.Description() else None,
-                    "subgraph_count": model.SubgraphsLength(),
-                    "operator_codes_count": model.OperatorCodesLength(),
-                }
+                tflite_version=version,
+                model_description=description.decode("utf-8") if description else None,
+                subgraph_count=model.SubgraphsLength(),
+                operator_codes_count=model.OperatorCodesLength(),
             )
 
             if metadata["subgraph_count"] > _MAX_COUNT:
@@ -330,76 +304,40 @@ class TFLiteScanner(BaseScanner):
                     f"Model declares {metadata['subgraph_count']} subgraphs which exceeds the safe limit"
                 )
                 return metadata
+            if not metadata["subgraph_count"]:
+                return metadata
 
-            # Analyze subgraphs
-            if model.SubgraphsLength() > 0:
-                subgraph = model.Subgraphs(0)  # Main subgraph
+            subgraph = model.Subgraphs(0)
+            metadata.update(
+                tensors_count=subgraph.TensorsLength(),
+                operators_count=subgraph.OperatorsLength(),
+                inputs_count=subgraph.InputsLength(),
+                outputs_count=subgraph.OutputsLength(),
+            )
+            metadata.update(
+                inputs=[
+                    _tensor_info(subgraph.Tensors(subgraph.Inputs(i)), f"input_{i}")
+                    for i in range(metadata["inputs_count"])
+                ],
+                outputs=[
+                    _tensor_info(subgraph.Tensors(subgraph.Outputs(i)), f"output_{i}")
+                    for i in range(metadata["outputs_count"])
+                ],
+            )
 
-                metadata.update(
-                    {
-                        "tensors_count": subgraph.TensorsLength(),
-                        "operators_count": subgraph.OperatorsLength(),
-                        "inputs_count": subgraph.InputsLength(),
-                        "outputs_count": subgraph.OutputsLength(),
-                    }
-                )
-
-                # Get input/output tensor info
-                inputs = []
-                outputs = []
-
-                for i in range(subgraph.InputsLength()):
-                    tensor_idx = subgraph.Inputs(i)
-                    tensor = subgraph.Tensors(tensor_idx)
-                    inputs.append(
-                        {
-                            "name": tensor.Name().decode("utf-8") if tensor.Name() else f"input_{i}",
-                            "shape": [tensor.Shape(j) for j in range(tensor.ShapeLength())],
-                            "type": tensor.Type(),
-                        }
-                    )
-
-                for i in range(subgraph.OutputsLength()):
-                    tensor_idx = subgraph.Outputs(i)
-                    tensor = subgraph.Tensors(tensor_idx)
-                    outputs.append(
-                        {
-                            "name": tensor.Name().decode("utf-8") if tensor.Name() else f"output_{i}",
-                            "shape": [tensor.Shape(j) for j in range(tensor.ShapeLength())],
-                            "type": tensor.Type(),
-                        }
-                    )
-
-                metadata.update(
-                    {
-                        "inputs": inputs,
-                        "outputs": outputs,
-                    }
-                )
-
-                # Analyze operators
-                operator_types = []
-                custom_operators = []
-
-                for i in range(subgraph.OperatorsLength()):
-                    op = subgraph.Operators(i)
-                    opcode = model.OperatorCodes(op.OpcodeIndex())
-                    builtin = opcode.BuiltinCode()
-
-                    if builtin == tflite.BuiltinOperator.CUSTOM:
-                        custom = opcode.CustomCode()
-                        name = custom.decode("utf-8", "ignore") if custom else "unknown"
-                        custom_operators.append(name)
-                    else:
-                        operator_types.append(builtin)
-
-                metadata.update(
-                    {
-                        "operator_types": list(set(operator_types)),
-                        "custom_operators": custom_operators,
-                        "has_custom_operators": len(custom_operators) > 0,
-                    }
-                )
+            operator_types = []
+            custom_operators = []
+            for i in range(metadata["operators_count"]):
+                builtin, name = _operator(model, subgraph, i)
+                if name is None:
+                    operator_types.append(builtin)
+                else:
+                    custom_operators.append(name)
+            metadata.update(
+                operator_types=list(set(operator_types)),
+                custom_operators=custom_operators,
+                has_custom_operators=bool(custom_operators),
+            )
 
         except Exception as e:
             metadata["extraction_error"] = str(e)

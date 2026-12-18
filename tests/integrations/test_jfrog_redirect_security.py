@@ -195,3 +195,37 @@ def test_download_isolates_cookies_between_untrusted_redirect_origins(
     assert host_a_cookies is not host_b_cookies
     assert host_a_cookies.get("CDN_SESSION") == "host-a"
     assert host_b_cookies.get("CDN_SESSION") is None
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+@patch("modelaudit.utils.sources.jfrog.requests.get")
+def test_download_distinguishes_ports_after_relative_redirect(
+    mock_get: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned: bool
+) -> None:
+    """Only ordinary downloads may change ports, and they must leave all credentials behind."""
+    monkeypatch.setenv("MODELAUDIT_JFROG_ALLOWED_HOSTS", "company.jfrog.io")
+    url = "https://company.jfrog.io/artifactory/repo/model.bin"
+    relative = _FakeStreamingResponse(b"", status_code=302, headers={"Location": "/stage"})
+    relative.cookies.set("session", "private")
+    other_port = _FakeStreamingResponse(
+        b"", status_code=307, headers={"Location": "https://company.jfrog.io:444/model"}
+    )
+    final = _FakeStreamingResponse(b"data")
+    mock_get.side_effect = [relative, other_port, final]
+
+    if pinned:
+        with pytest.raises(Exception, match="Refusing cross-origin JFrog redirect"):
+            download_artifact(url, tmp_path, api_token="test-token", require_same_origin_redirects=True)
+        assert mock_get.call_count == 2
+        assert not any(tmp_path.iterdir())
+    else:
+        assert download_artifact(url, tmp_path, api_token="test-token").read_bytes() == b"data"
+        forwarded = mock_get.call_args_list[2].kwargs
+        assert forwarded["headers"] == {}
+        assert not forwarded["cookies"]
+        assert final.closed
+
+    assert relative.closed and other_port.closed
+    same_origin = mock_get.call_args_list[1].kwargs
+    assert same_origin["headers"] == {"X-JFrog-Art-Api": "test-token"}
+    assert same_origin["cookies"].get("session") == "private"

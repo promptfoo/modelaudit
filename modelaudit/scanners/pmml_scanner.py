@@ -287,99 +287,53 @@ class PmmlScanner(BaseScanner):
 
     def _check_suspicious_content(self, root: Any, result: ScanResult, path: str) -> None:
         """Check for suspicious patterns and external references in PMML content."""
-        parent_by_child = {child: parent for parent in root.iter() for child in parent}
         root_namespace = self._xml_namespace(root.tag)
-        root_is_pmml = self._is_pmml_root(root.tag, root_namespace)
+        root_is_pmml = self._local_xml_name(root.tag) == "pmml" and (
+            root_namespace is None or PMML_NAMESPACE_PATTERN.fullmatch(root_namespace) is not None
+        )
+        # Only direct Application children of a PMML Header get the reference exemption.
+        header_applications: set[Any] = set()
         for elem in root.iter():
             tag_name = self._local_xml_name(elem.tag)
-            is_pmml_element = self._is_pmml_element(elem.tag, root_namespace, root_is_pmml=root_is_pmml)
-            parent = parent_by_child.get(elem)
-            parent_tag_name = self._local_xml_name(parent.tag) if parent is not None else ""
-            parent_is_pmml_element = parent is not None and self._is_pmml_element(
-                parent.tag,
-                root_namespace,
-                root_is_pmml=root_is_pmml,
-            )
-            in_header_metadata = (is_pmml_element and tag_name == "header") or (
-                is_pmml_element and parent_is_pmml_element and tag_name == "application" and parent_tag_name == "header"
-            )
-
-            # Combine element text content with attributes for comprehensive scanning
-            elem_text = elem.text or ""
-            attr_text = " ".join(f"{k}={v}" for k, v in elem.attrib.items())
-
-            # For Extension elements, also include all child element text content and names
             if tag_name == "extension":
-                all_text, truncated = self._get_all_text_content(elem)
-                if truncated:
-                    mark_inconclusive_scan_result(result, self.EXTENSION_TRAVERSAL_INCOMPLETE_REASON)
-                    result.add_check(
-                        name="Extension Element Completeness Check",
-                        passed=False,
-                        message=("PMML <Extension> content exceeds the safe inspection node limit; scan is incomplete"),
-                        severity=IssueSeverity.INFO,
-                        location=path,
-                        details={
-                            "tag": elem.tag,
-                            "max_extension_text_nodes": self.MAX_EXTENSION_TEXT_NODES,
-                            "analysis_incomplete": True,
-                            "scan_outcome_reason": self.EXTENSION_TRAVERSAL_INCOMPLETE_REASON,
-                        },
-                        why=(
-                            "Attackers can pad nested Extension trees to move malicious code beyond "
-                            "a bounded traversal window. Reporting incomplete coverage prevents a "
-                            "false sense of safety without claiming observed malicious content."
-                        ),
-                    )
-                combined = f"{elem_text} {attr_text} {all_text}".lower()
-            else:
-                combined = f"{elem_text} {attr_text}".lower()
+                self._check_extension(elem, result, path)
+                continue
 
-            # Check for external resource references
-            if tag_name == "extension":
-                self._add_external_resource_check_if_url(result, path, elem.tag, combined, context="extension")
-            else:
-                is_pmml_documentation_element = is_pmml_element and tag_name in DOCUMENTATION_ELEMENT_NAMES
-                if not is_pmml_documentation_element:
-                    self._add_external_resource_check_if_url(result, path, elem.tag, elem_text, context="text")
+            is_pmml = root_is_pmml and self._xml_namespace(elem.tag) == root_namespace
+            if is_pmml and tag_name == "header":
+                header_applications.update(child for child in elem if self._local_xml_name(child.tag) == "application")
+
+            self._check_resource_url(
+                result,
+                path,
+                elem.tag,
+                elem.text or "",
+                context="text",
+                documentation=is_pmml and tag_name in DOCUMENTATION_ELEMENT_NAMES,
+            )
+            for name, value in elem.attrib.items():
+                attr = self._local_xml_name(name)
+                if attr in DOCUMENTATION_ATTRIBUTE_NAMES:
+                    documentation = is_pmml
+                elif attr == "reference":
+                    documentation = is_pmml and (tag_name == "header" or elem in header_applications)
+                elif attr in EXTERNAL_RESOURCE_ATTRIBUTE_NAMES or (
+                    attr == "value" and tag_name == "value" and elem.get("property", "").lower() == "external"
+                ):
+                    documentation = False
                 else:
-                    url_pattern = self._find_url_pattern(
-                        elem_text,
-                        ignored_patterns=BENIGN_DOCUMENTATION_URL_PATTERNS,
-                    )
-                    if url_pattern is not None:
-                        self._add_external_resource_check_if_url(
-                            result,
-                            path,
-                            elem.tag,
-                            elem_text,
-                            context="text",
-                            url_pattern=url_pattern,
-                        )
+                    continue
 
-                for attr_name, attr_value in elem.attrib.items():
-                    normalized_attr_name = self._local_xml_name(attr_name)
-                    url_pattern = self._external_resource_attribute_url_pattern(
-                        tag_name,
-                        attr_name,
-                        normalized_attr_name,
-                        str(attr_value),
-                        elem.attrib,
-                        in_pmml_element=is_pmml_element,
-                        in_header_metadata=in_header_metadata,
-                    )
-                    if url_pattern is not None:
-                        self._add_external_resource_check_if_url(
-                            result,
-                            path,
-                            elem.tag,
-                            str(attr_value),
-                            context="attribute",
-                            attribute=attr_name,
-                            url_pattern=url_pattern,
-                        )
+                self._check_resource_url(
+                    result,
+                    path,
+                    elem.tag,
+                    value,
+                    context="attribute",
+                    attribute=name,
+                    documentation=documentation and self._xml_namespace(name) is None and ":" not in name,
+                )
 
-            # Check for suspicious element names (like <script>)
             if tag_name in SUSPICIOUS_ELEMENT_NAMES:
                 result.add_check(
                     name="Suspicious XML Element Check",
@@ -392,84 +346,72 @@ class PmmlScanner(BaseScanner):
                     rule_code="S902",
                 )
 
-            # Special attention to Extension elements which can contain arbitrary content
-            if tag_name == "extension":
-                for pattern, compiled_pattern in _COMPILED_SUSPICIOUS_PATTERNS:
-                    if compiled_pattern.search(combined):
-                        result.add_check(
-                            name="Extension Element Security Check",
-                            passed=False,
-                            message="Suspicious content in <Extension> element",
-                            severity=IssueSeverity.WARNING,
-                            location=path,
-                            details={"tag": elem.tag, "pattern": pattern},
-                            why=(
-                                "Extension elements can contain arbitrary content and may be used to embed "
-                                "malicious code or scripts."
-                            ),
-                            rule_code="S902",
-                        )
-                        break
+    def _check_extension(self, elem: Any, result: ScanResult, path: str) -> None:
+        """Bound nested text collection while continuing independent element checks."""
+        parts: list[str] = []
+        for index, node in enumerate(elem.iter()):
+            if index >= self.MAX_EXTENSION_TEXT_NODES:
+                mark_inconclusive_scan_result(result, self.EXTENSION_TRAVERSAL_INCOMPLETE_REASON)
+                result.add_check(
+                    name="Extension Element Completeness Check",
+                    passed=False,
+                    message=("PMML <Extension> content exceeds the safe inspection node limit; scan is incomplete"),
+                    severity=IssueSeverity.INFO,
+                    location=path,
+                    details={
+                        "tag": elem.tag,
+                        "max_extension_text_nodes": self.MAX_EXTENSION_TEXT_NODES,
+                        "analysis_incomplete": True,
+                        "scan_outcome_reason": self.EXTENSION_TRAVERSAL_INCOMPLETE_REASON,
+                    },
+                    why=(
+                        "Attackers can pad nested Extension trees to move malicious code beyond "
+                        "a bounded traversal window. Reporting incomplete coverage prevents a "
+                        "false sense of safety without claiming observed malicious content."
+                    ),
+                )
+                break
+            parts.extend((self._local_xml_name(node.tag), (node.text or "").strip(), (node.tail or "").strip()))
+
+        attributes = " ".join(f"{k}={v}" for k, v in elem.attrib.items())
+        nested = " ".join(filter(None, parts))
+        combined = f"{elem.text or ''} {attributes} {nested}".lower()
+        self._check_resource_url(result, path, elem.tag, combined, context="extension")
+        for pattern, compiled_pattern in _COMPILED_SUSPICIOUS_PATTERNS:
+            if compiled_pattern.search(combined):
+                result.add_check(
+                    name="Extension Element Security Check",
+                    passed=False,
+                    message="Suspicious content in <Extension> element",
+                    severity=IssueSeverity.WARNING,
+                    location=path,
+                    details={"tag": elem.tag, "pattern": pattern},
+                    why=(
+                        "Extension elements can contain arbitrary content and may be used to embed "
+                        "malicious code or scripts."
+                    ),
+                    rule_code="S902",
+                )
+                break
 
     @staticmethod
-    def _find_url_pattern(text: str, *, ignored_patterns: frozenset[str] | None = None) -> str | None:
-        """Return the first URL scheme pattern found in text."""
-        normalized_text = text.lower()
-        for url_pattern in URL_PATTERNS:
-            if ignored_patterns is not None and url_pattern in ignored_patterns:
-                continue
-            if url_pattern in normalized_text:
-                return url_pattern
-        return None
-
-    @staticmethod
-    def _external_resource_attribute_url_pattern(
-        tag_name: str,
-        attr_name: str,
-        normalized_attr_name: str,
-        attr_value: str,
-        attributes: dict[str, Any],
-        *,
-        in_pmml_element: bool,
-        in_header_metadata: bool,
-    ) -> str | None:
-        """Return the URL pattern when an attribute is an external resource reference."""
-        normalized_attr_name_lower = normalized_attr_name.lower()
-        is_unqualified_attr = PmmlScanner._xml_namespace(attr_name) is None and ":" not in attr_name
-        if normalized_attr_name_lower in DOCUMENTATION_ATTRIBUTE_NAMES:
-            ignored_patterns = BENIGN_DOCUMENTATION_URL_PATTERNS if in_pmml_element and is_unqualified_attr else None
-            return PmmlScanner._find_url_pattern(
-                attr_value,
-                ignored_patterns=ignored_patterns,
-            )
-        if normalized_attr_name_lower == "reference":
-            ignored_patterns = BENIGN_DOCUMENTATION_URL_PATTERNS if is_unqualified_attr and in_header_metadata else None
-            return PmmlScanner._find_url_pattern(attr_value, ignored_patterns=ignored_patterns)
-        if normalized_attr_name_lower in EXTERNAL_RESOURCE_ATTRIBUTE_NAMES:
-            return PmmlScanner._find_url_pattern(attr_value)
-
-        if (
-            tag_name == "value"
-            and normalized_attr_name_lower == "value"
-            and attributes.get("property", "").lower() == "external"
-        ):
-            return PmmlScanner._find_url_pattern(attr_value)
-        return None
-
-    def _add_external_resource_check_if_url(
-        self,
+    def _check_resource_url(
         result: ScanResult,
         path: str,
-        tag: Any,
+        tag: str,
         text: str,
         *,
         context: str,
         attribute: str | None = None,
-        url_pattern: str | None = None,
+        documentation: bool = False,
     ) -> None:
-        """Add an external resource warning when text contains a resource URL."""
-        url_pattern = url_pattern or self._find_url_pattern(text)
-        if url_pattern is None:
+        normalized = text.lower()
+        for url_pattern in URL_PATTERNS:
+            if documentation and url_pattern in BENIGN_DOCUMENTATION_URL_PATTERNS:
+                continue
+            if url_pattern in normalized:
+                break
+        else:
             return
 
         details = {"tag": tag, "url_pattern": url_pattern, "context": context}
@@ -501,58 +443,3 @@ class PmmlScanner(BaseScanner):
         if not isinstance(name, str) or not name.startswith("{") or "}" not in name:
             return None
         return name[1:].split("}", 1)[0]
-
-    @classmethod
-    def _is_pmml_root(cls, tag: Any, root_namespace: str | None) -> bool:
-        """Return whether the document root is a recognized PMML root."""
-        if cls._local_xml_name(tag) != "pmml":
-            return False
-        return root_namespace is None or PMML_NAMESPACE_PATTERN.fullmatch(root_namespace) is not None
-
-    @classmethod
-    def _is_pmml_element(cls, tag: Any, root_namespace: str | None, *, root_is_pmml: bool) -> bool:
-        """Return whether a tag belongs to the PMML document namespace."""
-        if not root_is_pmml:
-            return False
-        if root_namespace is None:
-            return cls._xml_namespace(tag) is None
-        return cls._xml_namespace(tag) == root_namespace
-
-    def _get_all_text_content(self, element: Any) -> tuple[str, bool]:
-        """Collect Extension text and report whether traversal hit the node budget."""
-        text_parts: list[str] = []
-        stack = [element]
-        nodes_seen = 0
-        truncated = False
-
-        while stack:
-            if nodes_seen >= self.MAX_EXTENSION_TEXT_NODES:
-                truncated = True
-                break
-
-            current = stack.pop()
-            nodes_seen += 1
-
-            tag_name = self._local_xml_name(current.tag)
-            if tag_name:
-                text_parts.append(tag_name)
-
-            if current.text:
-                text_parts.append(current.text.strip())
-            if current.tail:
-                text_parts.append(current.tail.strip())
-
-            try:
-                child_count = len(current)
-            except TypeError:
-                continue
-
-            remaining_budget = self.MAX_EXTENSION_TEXT_NODES - nodes_seen
-            if child_count > remaining_budget:
-                truncated = True
-                child_count = max(remaining_budget, 0)
-
-            for child_index in range(child_count - 1, -1, -1):
-                stack.append(current[child_index])
-
-        return " ".join(filter(None, text_parts)), truncated

@@ -73,6 +73,9 @@ def test_joblib_metadata_extraction_ignores_deserialization_opt_in(tmp_path: Pat
         ({"max_file_read_size": 128}, 128),
         ({"max_file_size": 128}, 128),
         ({"max_file_read_size": 0, "max_decompressed_size": 128}, 128),
+        ({"max_file_size": 0}, 64),
+        ({"max_file_size": 0, "max_decompressed_size": 128}, 128),
+        ({"max_file_size": 0, "max_file_read_size": 32, "max_decompressed_size": 128}, 32),
         ({"max_file_read_size": 128, "max_file_size": 256, "max_decompressed_size": 512}, 128),
         ({"max_file_size": 128, "max_decompressed_size": 256}, 128),
     ],
@@ -109,6 +112,24 @@ def test_joblib_decompression_cap_is_exact_for_all_supported_codecs(
     assert scanner._safe_decompress(compress(b"A" * 128)) == b"A" * 128
     with pytest.raises(ValueError, match=r"Decompressed size too large: 129 bytes \(max: 128\)"):
         scanner._safe_decompress(compress(b"A" * 129))
+
+
+@pytest.mark.parametrize("derive_from_default", [False, True])
+def test_joblib_reads_deferred_decompression_limit(tmp_path: Path, derive_from_default: bool) -> None:
+    class Limits(dict[str, object]):
+        def get(self, key: str, default: object = None) -> object:
+            if key == "max_file_size" and not derive_from_default:
+                self.setdefault("max_decompressed_size", 64)
+            if key == "max_decompressed_size" and derive_from_default and isinstance(default, int):
+                return default // 16
+            return super().get(key, default)
+
+    path = tmp_path / "bounded.joblib"
+    joblib.dump("x" * 128, path, compress=3)
+    result = JoblibScanner(Limits(max_file_read_size=1024)).scan(str(path))
+    assert not result.success
+    assert result.metadata["operational_error_reason"] == "joblib_wrapper_decode_failed"
+    assert any(issue.rule_code == "S902" and "65 bytes (max: 64)" in issue.message for issue in result.issues)
 
 
 def test_joblib_scanner_fails_before_large_decompression_allocation(tmp_path: Path) -> None:
@@ -155,3 +176,24 @@ def test_joblib_scanner_preserves_pickle_rule_codes_on_embedded_pickle() -> None
         issue.rule_code == "S604" and issue.details.get("legacy_rule_aliases") == ["S104"]
         for issue in decode_chain_result.issues
     )
+
+
+@pytest.mark.parametrize(
+    ("method", "reason", "name"),
+    [
+        ("_safe_decompress", "joblib_decompression_failed", "Joblib Decompression"),
+        ("_read_file_safely", "joblib_scan_failed", "Joblib File Scan"),
+    ],
+)
+def test_internal_joblib_errors_keep_phase_and_severity(tmp_path: Path, method: str, reason: str, name: str) -> None:
+    path = tmp_path / "weights.joblib"
+    path.write_bytes(zlib.compress(b"\x80\x04]."))
+    scanner = JoblibScanner()
+    with patch.object(scanner, method, side_effect=RuntimeError("scanner failure")):
+        result = scanner.scan(str(path))
+    assert not result.success and result.metadata["operational_error"]
+    assert result.metadata["operational_error_reason"] == reason
+    (check,) = [c for c in result.checks if c.name == name]
+    assert check.rule_code == "S902"
+    assert check.severity and check.severity.value == "critical"
+    assert check.details == {"exception": "scanner failure", "exception_type": "RuntimeError"}

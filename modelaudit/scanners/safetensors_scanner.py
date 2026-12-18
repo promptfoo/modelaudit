@@ -10,7 +10,7 @@ import os
 import re
 import struct
 from collections.abc import Iterator
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NamedTuple, TypeGuard
 
 from modelaudit.detectors.network_comm import METADATA_NETWORK_CALL_PATTERN, iter_credential_urls
 from modelaudit.detectors.suspicious_symbols import SUSPICIOUS_METADATA_PATTERNS
@@ -275,6 +275,35 @@ _CREDENTIAL_METADATA_PATTERNS = (
     r"xox[boaprs]-[0-9]{12}-[0-9]{12}-[0-9a-zA-Z]{24}",
     r"ghp_[a-zA-Z0-9]{36}",
 )
+
+
+def _nonnegative_int(value: Any) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+class _InjectionRule(NamedTuple):
+    flag: str
+    title: str
+    patterns: tuple[str, ...]
+    severity: IssueSeverity
+    include_matches: bool = True
+
+
+_HTML_INJECTION = _InjectionRule(
+    "xss_html_injection", "XSS/HTML Injection", _HTML_METADATA_PATTERNS, IssueSeverity.CRITICAL
+)
+_INJECTION_RULES = (
+    _HTML_INJECTION,
+    _InjectionRule("code_injection", "Code Injection", _CODE_METADATA_PATTERNS, IssueSeverity.CRITICAL),
+    _InjectionRule("path_traversal", "Path Traversal", _PATH_TRAVERSAL_METADATA_PATTERNS, IssueSeverity.WARNING),
+    _InjectionRule(
+        "credential_exposure",
+        "Embedded Credentials",
+        _CREDENTIAL_METADATA_PATTERNS,
+        IssueSeverity.CRITICAL,
+        include_matches=False,
+    ),
+)
 _WRAPPED_OPAQUE_TOKEN_METADATA_PATTERN = "wrapped-opaque-token"
 _LICENSE_METADATA_KEYS = frozenset({"license"})
 _LICENSE_DOCUMENT_MARKERS = (
@@ -476,9 +505,7 @@ class SafeTensorsScanner(BaseScanner):
     @staticmethod
     def _is_valid_shape(shape: Any) -> bool:
         """Return True when shape is a safetensors-compatible list of non-negative ints."""
-        return isinstance(shape, list) and all(
-            isinstance(dim, int) and not isinstance(dim, bool) and dim >= 0 for dim in shape
-        )
+        return isinstance(shape, list) and all(_nonnegative_int(dim) for dim in shape)
 
     @staticmethod
     def _summarize_custom_metadata_structure(custom_metadata: Any) -> dict[str, Any]:
@@ -934,17 +961,7 @@ class SafeTensorsScanner(BaseScanner):
         if next(iter_credential_urls(value), None) is not None:
             return True
 
-        active_pattern_groups = (
-            _HTML_METADATA_PATTERNS,
-            _CODE_METADATA_PATTERNS,
-            _PATH_TRAVERSAL_METADATA_PATTERNS,
-            _CREDENTIAL_METADATA_PATTERNS,
-        )
-        if any(
-            re.search(pattern, value, re.IGNORECASE)
-            for pattern_group in active_pattern_groups
-            for pattern in pattern_group
-        ):
+        if any(re.search(pattern, value, re.IGNORECASE) for rule in _INJECTION_RULES for pattern in rule.patterns):
             return True
 
         return any(re.search(pattern, value, re.IGNORECASE) for pattern in SUSPICIOUS_METADATA_PATTERNS)
@@ -984,20 +1001,11 @@ class SafeTensorsScanner(BaseScanner):
         flags: set[str] = set()
         metadata_is_valid = summary["custom_metadata_valid"] is True
         serialized = json.dumps(custom_metadata, ensure_ascii=False)
-        _, html_tag_match_count = cls._find_html_tag_matches(serialized)
-        _, event_handler_match_count = cls._find_html_event_handler_matches(serialized)
-        if (
-            html_tag_match_count
-            or event_handler_match_count
-            or any(re.search(pattern, serialized, re.IGNORECASE) for pattern in _HTML_METADATA_PATTERNS)
-        ):
-            flags.add("xss_html_injection")
-        if any(re.search(pattern, serialized, re.IGNORECASE) for pattern in _CODE_METADATA_PATTERNS):
-            flags.add("code_injection")
-        if any(re.search(pattern, serialized, re.IGNORECASE) for pattern in _PATH_TRAVERSAL_METADATA_PATTERNS):
-            flags.add("path_traversal")
-        if any(re.search(pattern, serialized, re.IGNORECASE) for pattern in _CREDENTIAL_METADATA_PATTERNS):
-            flags.add("credential_exposure")
+        if cls._find_html_tag_matches(serialized)[1] or cls._find_html_event_handler_matches(serialized)[1]:
+            flags.add(_HTML_INJECTION.flag)
+        for rule in _INJECTION_RULES:
+            if any(re.search(pattern, serialized, re.IGNORECASE) for pattern in rule.patterns):
+                flags.add(rule.flag)
 
         for key, value in cls._iter_custom_metadata_strings(custom_metadata):
             if next(iter_credential_urls(value), None) is not None:
@@ -1045,51 +1053,49 @@ class SafeTensorsScanner(BaseScanner):
         if not result.success or result.has_errors:
             return result
 
-        if remote_header_only:
-            remote_integrity = self.config.get(_REMOTE_HEADER_INTEGRITY_CONFIG_KEY)
-            remote_declared_size = (
-                remote_integrity.get("remote_declared_size") if isinstance(remote_integrity, dict) else None
-            )
-            file_size = (
-                remote_declared_size
-                if isinstance(remote_declared_size, int)
-                and not isinstance(remote_declared_size, bool)
-                and remote_declared_size >= 0
-                else self.get_file_size(path)
-            )
-        else:
-            file_size = self.get_file_size(path)
-
+        integrity = self.config.get(_REMOTE_HEADER_INTEGRITY_CONFIG_KEY) if remote_header_only else None
+        integrity_details = integrity if isinstance(integrity, dict) else {}
+        declared_size = integrity_details.get("remote_declared_size")
+        file_size = declared_size if _nonnegative_int(declared_size) else self.get_file_size(path)
+        remote_bytes = self.config.get(_REMOTE_HEADER_BYTES_SCANNED_CONFIG_KEY)
+        result.bytes_scanned = remote_bytes if remote_header_only and _nonnegative_int(remote_bytes) else file_size
         result.metadata["file_size"] = file_size
-        structural_validation_failed = False
+        metadata_valid = True
 
         def add_integrity_evidence() -> None:
             if remote_header_only:
-                integrity_details = self.config.get(_REMOTE_HEADER_INTEGRITY_CONFIG_KEY)
                 result.add_check(
                     name="Remote SafeTensors Header Integrity",
                     passed=True,
                     message="SafeTensors header was fetched with bounded remote range validation",
                     location=path,
-                    details=integrity_details if isinstance(integrity_details, dict) else {},
+                    details=integrity_details,
                 )
                 result.metadata["remote_header_only"] = True
                 result.metadata["content_hash_unavailable_reason"] = "remote_safetensors_header_only"
             else:
                 self.add_file_integrity_check(path, result)
 
-        def scanned_bytes_for_result() -> int:
-            remote_bytes_scanned = self.config.get(_REMOTE_HEADER_BYTES_SCANNED_CONFIG_KEY)
-            return (
-                remote_bytes_scanned
-                if remote_header_only
-                and isinstance(remote_bytes_scanned, int)
-                and not isinstance(remote_bytes_scanned, bool)
-                and remote_bytes_scanned >= 0
-                else file_size
+        def invalid_header(
+            name: str,
+            message: str,
+            details: dict[str, Any] | None = None,
+            *,
+            why: str | None = None,
+            reason: str = SAFETENSORS_HEADER_INCONCLUSIVE_REASON,
+        ) -> ScanResult:
+            result.add_check(
+                name=name,
+                passed=False,
+                message=message,
+                severity=IssueSeverity.INFO,
+                location=path,
+                details=details,
+                why=why,
             )
-
-        result.bytes_scanned = scanned_bytes_for_result()
+            self._mark_inconclusive(result, reason)
+            result.finish(success=False)
+            return result
 
         try:
             self.current_file_path = path
@@ -1097,61 +1103,40 @@ class SafeTensorsScanner(BaseScanner):
                 header_len_bytes = f.read(8)
                 if len(header_len_bytes) != 8:
                     add_integrity_evidence()
-                    result.add_check(
-                        name="SafeTensors Header Size Check",
-                        passed=False,
-                        message="File too small to contain SafeTensors header length",
-                        severity=IssueSeverity.INFO,
-                        location=path,
+                    return invalid_header(
+                        "SafeTensors Header Size Check",
+                        "File too small to contain SafeTensors header length",
                         details={"bytes_read": len(header_len_bytes), "required": 8},
                     )
-                    self._mark_inconclusive(result, SAFETENSORS_HEADER_INCONCLUSIVE_REASON)
-                    result.finish(success=False)
-                    return result
 
                 header_len = struct.unpack("<Q", header_len_bytes)[0]
                 max_header_bytes = int(self.config.get("max_safetensors_header_bytes", MAX_HEADER_BYTES))
                 if header_len <= 0 or header_len > file_size - 8:
                     add_integrity_evidence()
-                    result.add_check(
-                        name="Header Length Validation",
-                        passed=False,
-                        message="Invalid SafeTensors header length",
-                        severity=IssueSeverity.INFO,
-                        location=path,
+                    return invalid_header(
+                        "Header Length Validation",
+                        "Invalid SafeTensors header length",
                         details={"header_len": header_len, "max_allowed": file_size - 8},
                     )
-                    self._mark_inconclusive(result, SAFETENSORS_HEADER_INCONCLUSIVE_REASON)
-                    result.finish(success=False)
-                    return result
-                else:
-                    result.add_check(
-                        name="Header Length Validation",
-                        passed=True,
-                        message="SafeTensors header length is valid",
-                        location=path,
-                        details={"header_len": header_len},
-                    )
+                result.add_check(
+                    name="Header Length Validation",
+                    passed=True,
+                    message="SafeTensors header length is valid",
+                    location=path,
+                    details={"header_len": header_len},
+                )
 
                 if header_len > max_header_bytes:
-                    result.add_check(
-                        name="Header Size Limit",
-                        passed=False,
-                        message=(
-                            f"SafeTensors header exceeds maximum allowed size ({header_len} > {max_header_bytes})"
-                        ),
-                        severity=IssueSeverity.INFO,
-                        location=path,
+                    return invalid_header(
+                        "Header Size Limit",
+                        f"SafeTensors header exceeds maximum allowed size ({header_len} > {max_header_bytes})",
                         details={"header_len": header_len, "max_allowed": max_header_bytes},
                         why=(
                             "Large metadata headers can trigger expensive regular-expression processing and increase "
                             "denial-of-service risk."
                         ),
+                        reason=SAFETENSORS_HEADER_LIMIT_INCONCLUSIVE_REASON,
                     )
-                    result.metadata["analysis_incomplete"] = True
-                    self._mark_inconclusive(result, SAFETENSORS_HEADER_LIMIT_INCONCLUSIVE_REASON)
-                    result.finish(success=False)
-                    return result
 
                 result.add_check(
                     name="Header Size Limit",
@@ -1166,36 +1151,23 @@ class SafeTensorsScanner(BaseScanner):
 
                 header_bytes = f.read(header_len)
                 if len(header_bytes) != header_len:
-                    result.add_check(
-                        name="SafeTensors Header Read",
-                        passed=False,
-                        message="Failed to read SafeTensors header",
-                        severity=IssueSeverity.INFO,
-                        location=path,
+                    return invalid_header(
+                        "SafeTensors Header Read",
+                        "Failed to read SafeTensors header",
                         details={"bytes_read": len(header_bytes), "expected": header_len},
                     )
-                    self._mark_inconclusive(result, SAFETENSORS_HEADER_INCONCLUSIVE_REASON)
-                    result.finish(success=False)
-                    return result
 
                 if not header_bytes.strip().startswith(b"{"):
-                    result.add_check(
-                        name="Header Format Validation",
-                        passed=False,
-                        message="SafeTensors header does not start with '{'",
-                        severity=IssueSeverity.INFO,
-                        location=path,
+                    return invalid_header(
+                        "Header Format Validation",
+                        "SafeTensors header does not start with '{'",
                     )
-                    self._mark_inconclusive(result, SAFETENSORS_HEADER_INCONCLUSIVE_REASON)
-                    result.finish(success=False)
-                    return result
-                else:
-                    result.add_check(
-                        name="Header Format Validation",
-                        passed=True,
-                        message="First non-whitespace SafeTensors header byte is '{'",
-                        location=path,
-                    )
+                result.add_check(
+                    name="Header Format Validation",
+                    passed=True,
+                    message="First non-whitespace SafeTensors header byte is '{'",
+                    location=path,
+                )
 
                 try:
                     (
@@ -1215,14 +1187,9 @@ class SafeTensorsScanner(BaseScanner):
                     }
                     if isinstance(e, JSONTokenLimitError):
                         parse_details.update(json_tokens_observed=e.observed, max_json_tokens=e.limit)
-                    result.add_check(
-                        name="SafeTensors JSON Parse",
-                        passed=False,
-                        message=f"Invalid JSON header: {e}"
-                        if invalid_json
-                        else f"JSON header validation incomplete: {e}",
-                        severity=IssueSeverity.INFO,
-                        location=path,
+                    return invalid_header(
+                        "SafeTensors JSON Parse",
+                        f"Invalid JSON header: {e}" if invalid_json else f"JSON header validation incomplete: {e}",
                         details=parse_details,
                         why=(
                             "SafeTensors header contained invalid JSON."
@@ -1230,17 +1197,11 @@ class SafeTensorsScanner(BaseScanner):
                             else "The scanner stopped parsing before it could validate the SafeTensors header."
                         ),
                     )
-                    self._mark_inconclusive(result, SAFETENSORS_HEADER_INCONCLUSIVE_REASON)
-                    result.finish(success=False)
-                    return result
 
                 if duplicate_keys:
-                    result.add_check(
-                        name="SafeTensors Duplicate Key Detection",
-                        passed=False,
-                        message="SafeTensors header contains duplicate JSON keys",
-                        severity=IssueSeverity.INFO,
-                        location=path,
+                    return invalid_header(
+                        "SafeTensors Duplicate Key Detection",
+                        "SafeTensors header contains duplicate JSON keys",
                         details={
                             "duplicate_keys": duplicate_keys,
                             "duplicate_key_count": duplicate_key_count,
@@ -1250,9 +1211,6 @@ class SafeTensorsScanner(BaseScanner):
                             or duplicate_key_preview_truncated_count > 0,
                         },
                     )
-                    self._mark_inconclusive(result, SAFETENSORS_HEADER_INCONCLUSIVE_REASON)
-                    result.finish(success=False)
-                    return result
 
                 if "__metadata__" in header:
                     custom_metadata_summary = self._summarize_custom_metadata_structure(header["__metadata__"])
@@ -1279,7 +1237,7 @@ class SafeTensorsScanner(BaseScanner):
                             },
                         )
                         self._mark_inconclusive(result, SAFETENSORS_STRUCTURE_INCONCLUSIVE_REASON)
-                        structural_validation_failed = True
+                        metadata_valid = False
 
                 tensor_count = max(len(header) - (1 if "__metadata__" in header else 0), 0)
                 tensor_names: list[str] = []
@@ -1327,274 +1285,28 @@ class SafeTensorsScanner(BaseScanner):
                         )
                     result.metadata["tensor_names_digest"] = tensor_name_digest.hexdigest()
 
-                custom_metadata_security_flags = self._detect_metadata_injection_attacks(
-                    header=header,
-                    result=result,
-                    path=path,
-                    analyze_metadata_content=True,
-                    analyze_tensor_entries=not tensor_cardinality_exceeded,
-                )
                 if "__metadata__" in header:
-                    result.metadata["custom_metadata_security_flags"] = sorted(custom_metadata_security_flags)
+                    flags = self._analyze_metadata_content(header["__metadata__"], result, path)
+                    result.metadata["custom_metadata_security_flags"] = sorted(flags)
 
                 if tensor_cardinality_exceeded:
-                    result.add_check(
-                        name="SafeTensors Tensor Cardinality Limit",
-                        passed=False,
-                        message="SafeTensors header exceeds the bounded tensor validation limit",
-                        severity=IssueSeverity.INFO,
-                        location=path,
+                    return invalid_header(
+                        "SafeTensors Tensor Cardinality Limit",
+                        "SafeTensors header exceeds the bounded tensor validation limit",
                         details={
                             "tensor_count": tensor_count,
                             "max_tensors": self.max_tensors,
                             "scan_outcome_reason": SAFETENSORS_STRUCTURE_INCONCLUSIVE_REASON,
                             "analysis_incomplete": True,
                         },
-                    )
-                    self._mark_inconclusive(result, SAFETENSORS_STRUCTURE_INCONCLUSIVE_REASON)
-                    result.finish(success=False)
-                    return result
-
-                # Validate tensor offsets and sizes
-                data_size = file_size - (8 + header_len)
-                offsets = []
-                tensor_validation_counts: dict[str, dict[str, int]] = {}
-
-                def add_tensor_check(
-                    *,
-                    name: str,
-                    passed: bool,
-                    message: str,
-                    severity: IssueSeverity | None = None,
-                    details: dict[str, Any],
-                ) -> None:
-                    counts = tensor_validation_counts.setdefault(name, {"passed": 0, "failed": 0, "reported": 0})
-                    outcome = "passed" if passed else "failed"
-                    counts[outcome] += 1
-                    report_limit = 1 if passed else _MAX_REPORTED_TENSOR_FINDINGS
-                    if counts["reported"] >= report_limit:
-                        return
-                    counts["reported"] += 1
-                    result.add_check(
-                        name=name,
-                        passed=passed,
-                        message=message,
-                        severity=severity,
-                        location=path,
-                        details=details,
+                        reason=SAFETENSORS_STRUCTURE_INCONCLUSIVE_REASON,
                     )
 
-                for name, info in header.items():
-                    if name == "__metadata__":
-                        continue
-                    reported_name = tensor_name_previews[name]
-                    if not isinstance(info, dict):
-                        add_tensor_check(
-                            name="Tensor Entry Type Validation",
-                            passed=False,
-                            message=f"Invalid tensor entry for {reported_name}",
-                            severity=IssueSeverity.INFO,
-                            details={
-                                "tensor": reported_name,
-                                "actual_type": type(info).__name__,
-                                "expected_type": "dict",
-                            },
-                        )
-                        self._mark_inconclusive(result, SAFETENSORS_STRUCTURE_INCONCLUSIVE_REASON)
-                        structural_validation_failed = True
-                        continue
+                self._check_tensor_injections(header, result, path)
 
-                    raw_offsets = info.get("data_offsets")
-                    dtype = info.get("dtype")
-                    shape = info.get("shape")
-
-                    if not isinstance(raw_offsets, list) or len(raw_offsets) != 2:
-                        add_tensor_check(
-                            name="Tensor Offset Structure Validation",
-                            passed=False,
-                            message=f"Invalid data_offsets structure for {reported_name}",
-                            severity=IssueSeverity.INFO,
-                            details={
-                                "tensor": reported_name,
-                                "actual_type": type(raw_offsets).__name__,
-                                "expected_type": "list",
-                                "expected_length": 2,
-                            },
-                        )
-                        self._mark_inconclusive(result, SAFETENSORS_STRUCTURE_INCONCLUSIVE_REASON)
-                        structural_validation_failed = True
-                        continue
-
-                    begin, end = raw_offsets
-
-                    if (
-                        not isinstance(begin, int)
-                        or isinstance(begin, bool)
-                        or not isinstance(end, int)
-                        or isinstance(end, bool)
-                    ):
-                        add_tensor_check(
-                            name="Tensor Offset Type Validation",
-                            passed=False,
-                            message=f"Invalid data_offsets for {reported_name}",
-                            severity=IssueSeverity.INFO,
-                            details={
-                                "tensor": reported_name,
-                                "begin_type": type(begin).__name__,
-                                "end_type": type(end).__name__,
-                            },
-                        )
-                        self._mark_inconclusive(result, SAFETENSORS_STRUCTURE_INCONCLUSIVE_REASON)
-                        structural_validation_failed = True
-                        continue
-
-                    if (
-                        begin < 0
-                        or end < begin
-                        or begin > _MAX_PLATFORM_USIZE
-                        or end > _MAX_PLATFORM_USIZE
-                        or end > data_size
-                    ):
-                        add_tensor_check(
-                            name="Tensor Offset Validation",
-                            passed=False,
-                            message=f"Tensor {reported_name} offsets out of bounds",
-                            severity=IssueSeverity.CRITICAL,
-                            details={
-                                "tensor": reported_name,
-                                "begin": begin,
-                                "end": end,
-                                "data_size": data_size,
-                                "max_platform_offset": _MAX_PLATFORM_USIZE,
-                            },
-                        )
-                        continue
-                    else:
-                        add_tensor_check(
-                            name="Tensor Offset Validation",
-                            passed=True,
-                            message=f"Tensor {reported_name} offsets are valid",
-                            details={"tensor": reported_name, "begin": begin, "end": end},
-                        )
-
-                    offsets.append((begin, end))
-
-                    # Validate dtype/shape size
-                    if not isinstance(dtype, str) or dtype not in _DTYPE_BITS:
-                        add_tensor_check(
-                            name="Tensor Dtype Validation",
-                            passed=False,
-                            message=f"Invalid dtype for tensor {reported_name}",
-                            severity=IssueSeverity.INFO,
-                            details={
-                                "tensor": reported_name,
-                                "dtype": dtype,
-                                "actual_type": type(dtype).__name__,
-                            },
-                        )
-                        self._mark_inconclusive(result, SAFETENSORS_STRUCTURE_INCONCLUSIVE_REASON)
-                        structural_validation_failed = True
-                        continue
-
-                    if not self._is_valid_shape(shape):
-                        add_tensor_check(
-                            name="Tensor Shape Validation",
-                            passed=False,
-                            message=f"Invalid shape for tensor {reported_name}",
-                            severity=IssueSeverity.INFO,
-                            details={
-                                "tensor": reported_name,
-                                "shape": shape,
-                                "actual_type": type(shape).__name__,
-                            },
-                        )
-                        self._mark_inconclusive(result, SAFETENSORS_STRUCTURE_INCONCLUSIVE_REASON)
-                        structural_validation_failed = True
-                        continue
-
-                    expected_size = self._expected_size(dtype, shape)
-                    if expected_size is None:
-                        add_tensor_check(
-                            name="Tensor Size Computation Check",
-                            passed=False,
-                            message=f"Unable to compute expected size for tensor {reported_name}",
-                            severity=IssueSeverity.INFO,
-                            details={
-                                "tensor": reported_name,
-                                "dtype": dtype,
-                                "shape": shape,
-                            },
-                        )
-                        self._mark_inconclusive(result, SAFETENSORS_STRUCTURE_INCONCLUSIVE_REASON)
-                        structural_validation_failed = True
-                        continue
-
-                    if expected_size != end - begin:
-                        add_tensor_check(
-                            name="Tensor Size Consistency Check",
-                            passed=False,
-                            message=f"Size mismatch for tensor {reported_name}",
-                            severity=IssueSeverity.CRITICAL,
-                            details={
-                                "tensor": reported_name,
-                                "expected_size": expected_size,
-                                "actual_size": end - begin,
-                            },
-                        )
-                    else:
-                        add_tensor_check(
-                            name="Tensor Size Consistency Check",
-                            passed=True,
-                            message=f"Tensor {reported_name} size matches dtype/shape",
-                            details={
-                                "tensor": reported_name,
-                                "size": expected_size,
-                            },
-                        )
-
-                result.metadata["tensor_validation_record_counts"] = tensor_validation_counts
-
-                # Check offset continuity
-                offsets.sort()
-                last_end = 0
-                has_gap_or_overlap = False
-                for begin, end in offsets:
-                    if begin != last_end:
-                        has_gap_or_overlap = True
-                        result.add_check(
-                            name="Offset Continuity Check",
-                            passed=False,
-                            message="Tensor data offsets have gaps or overlap",
-                            severity=IssueSeverity.INFO,
-                            location=path,
-                            details={"gap_at": begin, "expected": last_end},
-                        )
-                        self._mark_inconclusive(result, SAFETENSORS_STRUCTURE_INCONCLUSIVE_REASON)
-                        structural_validation_failed = True
-                        break
-                    last_end = end
-
-                if not has_gap_or_overlap and offsets:
-                    result.add_check(
-                        name="Offset Continuity Check",
-                        passed=True,
-                        message="Tensor offsets are continuous without gaps",
-                        location=path,
-                        details={"total_offsets": len(offsets)},
-                    )
-
-                data_size = file_size - (8 + header_len)
-                if last_end != data_size:
-                    result.add_check(
-                        name="Tensor Data Coverage Check",
-                        passed=False,
-                        message="Tensor data does not cover entire file",
-                        severity=IssueSeverity.INFO,
-                        location=path,
-                        details={"last_offset": last_end, "data_size": data_size},
-                    )
-                    self._mark_inconclusive(result, SAFETENSORS_STRUCTURE_INCONCLUSIVE_REASON)
-                    structural_validation_failed = True
+                tensors_valid, tensor_validation_counts = self._validate_tensors(
+                    header, tensor_name_previews, file_size - (8 + header_len), result, path
+                )
 
         except OSError as e:
             return self._finish_read_failure(result, path, e)
@@ -1610,7 +1322,7 @@ class SafeTensorsScanner(BaseScanner):
             result.finish(success=False)
             return result
 
-        result.finish(success=not result.has_errors and not structural_validation_failed)
+        result.finish(success=not result.has_errors and metadata_valid and tensors_valid)
         if (
             result.success
             and not remote_header_only
@@ -1623,6 +1335,219 @@ class SafeTensorsScanner(BaseScanner):
             result._private_metadata["safetensors_structure_validated"] = True
         return result
 
+    def _validate_tensors(
+        self,
+        header: dict[str, Any],
+        tensor_name_previews: dict[str, str],
+        data_size: int,
+        result: ScanResult,
+        path: str,
+    ) -> tuple[bool, dict[str, dict[str, int]]]:
+        """Validate tensor layout, counting all checks even when the report is capped."""
+        structurally_valid = True
+        offsets = []
+        tensor_validation_counts: dict[str, dict[str, int]] = {}
+
+        def add_tensor_check(
+            *,
+            name: str,
+            passed: bool,
+            message: str,
+            severity: IssueSeverity | None = None,
+            details: dict[str, Any],
+        ) -> None:
+            counts = tensor_validation_counts.setdefault(name, {"passed": 0, "failed": 0, "reported": 0})
+            outcome = "passed" if passed else "failed"
+            counts[outcome] += 1
+            report_limit = 1 if passed else _MAX_REPORTED_TENSOR_FINDINGS
+            if counts["reported"] >= report_limit:
+                return
+            counts["reported"] += 1
+            result.add_check(
+                name=name,
+                passed=passed,
+                message=message,
+                severity=severity,
+                location=path,
+                details=details,
+            )
+
+        def invalid_tensor(tensor: str, name: str, message: str, **details: Any) -> None:
+            nonlocal structurally_valid
+            add_tensor_check(
+                name=name,
+                passed=False,
+                message=message,
+                severity=IssueSeverity.INFO,
+                details={"tensor": tensor, **details},
+            )
+            self._mark_inconclusive(result, SAFETENSORS_STRUCTURE_INCONCLUSIVE_REASON)
+            structurally_valid = False
+
+        for name, info in header.items():
+            if name == "__metadata__":
+                continue
+            reported_name = tensor_name_previews[name]
+            if not isinstance(info, dict):
+                invalid_tensor(
+                    reported_name,
+                    "Tensor Entry Type Validation",
+                    f"Invalid tensor entry for {reported_name}",
+                    actual_type=type(info).__name__,
+                    expected_type="dict",
+                )
+                continue
+
+            raw_offsets = info.get("data_offsets")
+            dtype = info.get("dtype")
+            shape = info.get("shape")
+
+            if not isinstance(raw_offsets, list) or len(raw_offsets) != 2:
+                invalid_tensor(
+                    reported_name,
+                    "Tensor Offset Structure Validation",
+                    f"Invalid data_offsets structure for {reported_name}",
+                    actual_type=type(raw_offsets).__name__,
+                    expected_type="list",
+                    expected_length=2,
+                )
+                continue
+
+            begin, end = raw_offsets
+
+            if not all(isinstance(value, int) and not isinstance(value, bool) for value in raw_offsets):
+                invalid_tensor(
+                    reported_name,
+                    "Tensor Offset Type Validation",
+                    f"Invalid data_offsets for {reported_name}",
+                    begin_type=type(begin).__name__,
+                    end_type=type(end).__name__,
+                )
+                continue
+
+            if not 0 <= begin <= end <= min(data_size, _MAX_PLATFORM_USIZE):
+                add_tensor_check(
+                    name="Tensor Offset Validation",
+                    passed=False,
+                    message=f"Tensor {reported_name} offsets out of bounds",
+                    severity=IssueSeverity.CRITICAL,
+                    details={
+                        "tensor": reported_name,
+                        "begin": begin,
+                        "end": end,
+                        "data_size": data_size,
+                        "max_platform_offset": _MAX_PLATFORM_USIZE,
+                    },
+                )
+                continue
+            add_tensor_check(
+                name="Tensor Offset Validation",
+                passed=True,
+                message=f"Tensor {reported_name} offsets are valid",
+                details={"tensor": reported_name, "begin": begin, "end": end},
+            )
+
+            offsets.append((begin, end))
+
+            # Validate dtype/shape size
+            if not isinstance(dtype, str) or dtype not in _DTYPE_BITS:
+                invalid_tensor(
+                    reported_name,
+                    "Tensor Dtype Validation",
+                    f"Invalid dtype for tensor {reported_name}",
+                    dtype=dtype,
+                    actual_type=type(dtype).__name__,
+                )
+                continue
+
+            if not self._is_valid_shape(shape):
+                invalid_tensor(
+                    reported_name,
+                    "Tensor Shape Validation",
+                    f"Invalid shape for tensor {reported_name}",
+                    shape=shape,
+                    actual_type=type(shape).__name__,
+                )
+                continue
+
+            expected_size = self._expected_size(dtype, shape)
+            if expected_size is None:
+                invalid_tensor(
+                    reported_name,
+                    "Tensor Size Computation Check",
+                    f"Unable to compute expected size for tensor {reported_name}",
+                    dtype=dtype,
+                    shape=shape,
+                )
+                continue
+
+            if expected_size != end - begin:
+                add_tensor_check(
+                    name="Tensor Size Consistency Check",
+                    passed=False,
+                    message=f"Size mismatch for tensor {reported_name}",
+                    severity=IssueSeverity.CRITICAL,
+                    details={
+                        "tensor": reported_name,
+                        "expected_size": expected_size,
+                        "actual_size": end - begin,
+                    },
+                )
+            else:
+                add_tensor_check(
+                    name="Tensor Size Consistency Check",
+                    passed=True,
+                    message=f"Tensor {reported_name} size matches dtype/shape",
+                    details={
+                        "tensor": reported_name,
+                        "size": expected_size,
+                    },
+                )
+
+        result.metadata["tensor_validation_record_counts"] = tensor_validation_counts
+
+        # Check offset continuity
+        offsets.sort()
+        last_end = 0
+        for begin, end in offsets:
+            if begin != last_end:
+                result.add_check(
+                    name="Offset Continuity Check",
+                    passed=False,
+                    message="Tensor data offsets have gaps or overlap",
+                    severity=IssueSeverity.INFO,
+                    location=path,
+                    details={"gap_at": begin, "expected": last_end},
+                )
+                self._mark_inconclusive(result, SAFETENSORS_STRUCTURE_INCONCLUSIVE_REASON)
+                structurally_valid = False
+                break
+            last_end = end
+
+        else:
+            if offsets:
+                result.add_check(
+                    name="Offset Continuity Check",
+                    passed=True,
+                    message="Tensor offsets are continuous without gaps",
+                    location=path,
+                    details={"total_offsets": len(offsets)},
+                )
+
+        if last_end != data_size:
+            result.add_check(
+                name="Tensor Data Coverage Check",
+                passed=False,
+                message="Tensor data does not cover entire file",
+                severity=IssueSeverity.INFO,
+                location=path,
+                details={"last_offset": last_end, "data_size": data_size},
+            )
+            self._mark_inconclusive(result, SAFETENSORS_STRUCTURE_INCONCLUSIVE_REASON)
+            structurally_valid = False
+
+        return structurally_valid, tensor_validation_counts
+
     @staticmethod
     def _expected_size(dtype: str | None, shape: Any) -> int | None:
         """Return expected tensor byte size from dtype and shape."""
@@ -1633,7 +1558,7 @@ class SafeTensorsScanner(BaseScanner):
         bits = _DTYPE_BITS[dtype]
         total = 1
         for dim in shape:
-            if not isinstance(dim, int) or isinstance(dim, bool) or dim < 0:
+            if not _nonnegative_int(dim):
                 return None
             if dim > _MAX_PLATFORM_USIZE or (dim and total > _MAX_PLATFORM_USIZE // dim):
                 return None
@@ -1646,103 +1571,68 @@ class SafeTensorsScanner(BaseScanner):
             return None
         return total_bytes
 
-    def _detect_metadata_injection_attacks(
-        self,
-        header: dict[str, Any],
-        result: ScanResult,
-        path: str,
-        analyze_metadata_content: bool = True,
-        analyze_tensor_entries: bool = True,
-    ) -> set[str]:
-        """Detect metadata injection attacks in SafeTensors files"""
-        security_flags: set[str] = set()
-
-        # Check if __metadata__ exists and analyze it
-        metadata = header.get("__metadata__", {})
-
-        if "__metadata__" in header and analyze_metadata_content:
-            # Analyze the metadata for injection patterns
-            security_flags.update(self._analyze_metadata_content(metadata, result, path))
-
-        if not analyze_tensor_entries:
-            return security_flags
-
-        # Check tensor names for injection attempts
+    def _check_tensor_injections(self, header: dict[str, Any], result: ScanResult, path: str) -> None:
+        # Keep findings in header order, reporting name checks before metadata checks.
         suspicious_tensor_name_count = 0
-        for tensor_name in header:
-            if tensor_name == "__metadata__":
+        for name in header:
+            if name == "__metadata__" or not self._is_suspicious_tensor_name(name):
                 continue
-            if self._is_suspicious_tensor_name(tensor_name):
-                suspicious_tensor_name_count += 1
-                if suspicious_tensor_name_count <= _MAX_REPORTED_TENSOR_FINDINGS:
-                    tensor_name_preview, tensor_name_utf8_bytes, preview_truncated = _safetensors_name_preview(
-                        tensor_name
-                    )
-                    result.add_check(
-                        name="SafeTensors Tensor Name Injection Check",
-                        passed=False,
-                        message=f"Suspicious tensor name detected: {tensor_name_preview}",
-                        severity=IssueSeverity.WARNING,
-                        location=path,
-                        details={
-                            "tensor_name": tensor_name_preview,
-                            "tensor_name_utf8_bytes": tensor_name_utf8_bytes,
-                            "tensor_name_preview_truncated": preview_truncated,
-                            "attack_type": "tensor_name_injection",
-                            "reason": "Contains path traversal or dangerous characters",
-                        },
-                    )
+            suspicious_tensor_name_count += 1
+            if suspicious_tensor_name_count > _MAX_REPORTED_TENSOR_FINDINGS:
+                continue
+            preview, size, truncated = _safetensors_name_preview(name)
+            result.add_check(
+                name="SafeTensors Tensor Name Injection Check",
+                passed=False,
+                message=f"Suspicious tensor name detected: {preview}",
+                severity=IssueSeverity.WARNING,
+                location=path,
+                details={
+                    "tensor_name": preview,
+                    "tensor_name_utf8_bytes": size,
+                    "tensor_name_preview_truncated": truncated,
+                    "attack_type": "tensor_name_injection",
+                    "reason": "Contains path traversal or dangerous characters",
+                },
+            )
 
-        # Check tensor metadata for injection
         unexpected_tensor_metadata_count = 0
-        for tensor_name, tensor_info in header.items():
-            if tensor_name == "__metadata__":
+        for name, info in header.items():
+            if name == "__metadata__" or not isinstance(info, dict):
                 continue
-
-            if isinstance(tensor_info, dict):
-                # Check for unusual keys in tensor metadata
-                expected_keys = {"dtype", "shape", "data_offsets"}
-                unexpected_keys = set(tensor_info.keys()) - expected_keys
-
-                if unexpected_keys:
-                    unexpected_tensor_metadata_count += 1
-                    if unexpected_tensor_metadata_count <= _MAX_REPORTED_TENSOR_FINDINGS:
-                        reported_unexpected_keys: list[str] = []
-                        unexpected_key_utf8_bytes = 0
-                        unexpected_key_preview_truncated_count = 0
-                        for key in sorted(unexpected_keys):
-                            key_preview, key_utf8_bytes, key_preview_truncated = _safetensors_name_preview(key)
-                            unexpected_key_utf8_bytes += key_utf8_bytes
-                            unexpected_key_preview_truncated_count += int(key_preview_truncated)
-                            if len(reported_unexpected_keys) < _MAX_REPORTED_TENSOR_FINDINGS:
-                                reported_unexpected_keys.append(key_preview)
-                        tensor_name_preview, tensor_name_utf8_bytes, preview_truncated = _safetensors_name_preview(
-                            tensor_name
-                        )
-                        result.add_check(
-                            name="SafeTensors Tensor Metadata Injection Check",
-                            passed=False,
-                            message=(
-                                f"Tensor {tensor_name_preview} contains unexpected metadata keys: "
-                                f"{reported_unexpected_keys}"
-                            ),
-                            severity=IssueSeverity.INFO,
-                            location=path,
-                            details={
-                                "tensor_name": tensor_name_preview,
-                                "tensor_name_utf8_bytes": tensor_name_utf8_bytes,
-                                "tensor_name_preview_truncated": preview_truncated,
-                                "unexpected_key_count": len(unexpected_keys),
-                                "unexpected_key_utf8_bytes": unexpected_key_utf8_bytes,
-                                "unexpected_key_preview_truncated_count": unexpected_key_preview_truncated_count,
-                                "unexpected_keys": reported_unexpected_keys,
-                                "unexpected_keys_truncated": (
-                                    len(unexpected_keys) > len(reported_unexpected_keys)
-                                    or unexpected_key_preview_truncated_count > 0
-                                ),
-                                "attack_type": "tensor_metadata_injection",
-                            },
-                        )
+            unexpected = info.keys() - {"dtype", "shape", "data_offsets"}
+            if not unexpected:
+                continue
+            unexpected_tensor_metadata_count += 1
+            if unexpected_tensor_metadata_count > _MAX_REPORTED_TENSOR_FINDINGS:
+                continue
+            previews: list[str] = []
+            key_bytes = truncated_keys = 0
+            for key in sorted(unexpected):
+                preview, size, truncated = _safetensors_name_preview(key)
+                key_bytes += size
+                truncated_keys += int(truncated)
+                if len(previews) < _MAX_REPORTED_TENSOR_FINDINGS:
+                    previews.append(preview)
+            preview, size, truncated = _safetensors_name_preview(name)
+            result.add_check(
+                name="SafeTensors Tensor Metadata Injection Check",
+                passed=False,
+                message=f"Tensor {preview} contains unexpected metadata keys: {previews}",
+                severity=IssueSeverity.INFO,
+                location=path,
+                details={
+                    "tensor_name": preview,
+                    "tensor_name_utf8_bytes": size,
+                    "tensor_name_preview_truncated": truncated,
+                    "unexpected_key_count": len(unexpected),
+                    "unexpected_key_utf8_bytes": key_bytes,
+                    "unexpected_key_preview_truncated_count": truncated_keys,
+                    "unexpected_keys": previews,
+                    "unexpected_keys_truncated": len(unexpected) > len(previews) or truncated_keys > 0,
+                    "attack_type": "tensor_metadata_injection",
+                },
+            )
 
         result.metadata["tensor_name_injection_count"] = suspicious_tensor_name_count
         result.metadata["tensor_name_injection_findings_truncated"] = (
@@ -1753,8 +1643,6 @@ class SafeTensorsScanner(BaseScanner):
             unexpected_tensor_metadata_count > _MAX_REPORTED_TENSOR_FINDINGS
         )
 
-        return security_flags
-
     def _analyze_metadata_content(self, metadata: Any, result: ScanResult, path: str) -> set[str]:
         """Analyze SafeTensors metadata content for injection attacks"""
         security_flags: set[str] = set()
@@ -1762,98 +1650,31 @@ class SafeTensorsScanner(BaseScanner):
         # Convert metadata to string for pattern analysis
         metadata_str = json.dumps(metadata, indent=2, ensure_ascii=False)
 
-        # XSS/HTML injection patterns
-        for pattern in _HTML_METADATA_PATTERNS:
-            matches, total_matches = self._find_bounded_matches(pattern, metadata_str, re.IGNORECASE)
-            if total_matches:
-                security_flags.add("xss_html_injection")
-                result.add_check(
-                    name="SafeTensors XSS/HTML Injection Detection",
-                    passed=False,
-                    message="Potential XSS/HTML injection detected in metadata",
-                    severity=IssueSeverity.CRITICAL,
-                    location=path,
-                    details={
-                        "pattern_matched": pattern,
-                        "matches": matches,
-                        "attack_type": "xss_html_injection",
-                        "total_matches": total_matches,
-                    },
-                )
-
-        html_tag_matches, html_tag_match_count = self._find_html_tag_matches(metadata_str)
-        event_handler_matches, event_handler_match_count = self._find_html_event_handler_matches(metadata_str)
-        if html_tag_match_count or event_handler_match_count:
-            security_flags.add("xss_html_injection")
+        def report(rule: _InjectionRule, pattern: str, matches: list[str], count: int) -> None:
+            if not count:
+                return
+            security_flags.add(rule.flag)
+            details: dict[str, Any] = {"pattern_matched": pattern}
+            if rule.include_matches:
+                details["matches"] = matches
+            details.update(attack_type=rule.flag, total_matches=count)
+            description = "XSS/HTML injection" if rule is _HTML_INJECTION else rule.title.lower()
             result.add_check(
-                name="SafeTensors XSS/HTML Injection Detection",
+                name=f"SafeTensors {rule.title} Detection",
                 passed=False,
-                message="Potential XSS/HTML injection detected in metadata",
-                severity=IssueSeverity.CRITICAL,
+                message=f"Potential {description} detected in metadata",
+                severity=rule.severity,
                 location=path,
-                details={
-                    "pattern_matched": "HTML tag or event handler attribute",
-                    "matches": (html_tag_matches + event_handler_matches)[:5],
-                    "attack_type": "xss_html_injection",
-                    "total_matches": html_tag_match_count + event_handler_match_count,
-                },
+                details=details,
             )
 
-        # Code injection patterns
-        for pattern in _CODE_METADATA_PATTERNS:
-            matches, total_matches = self._find_bounded_matches(pattern, metadata_str, re.IGNORECASE)
-            if total_matches:
-                security_flags.add("code_injection")
-                result.add_check(
-                    name="SafeTensors Code Injection Detection",
-                    passed=False,
-                    message="Potential code injection detected in metadata",
-                    severity=IssueSeverity.CRITICAL,
-                    location=path,
-                    details={
-                        "pattern_matched": pattern,
-                        "matches": matches,
-                        "attack_type": "code_injection",
-                        "total_matches": total_matches,
-                    },
-                )
-
-        # Path traversal patterns
-        for pattern in _PATH_TRAVERSAL_METADATA_PATTERNS:
-            matches, total_matches = self._find_bounded_matches(pattern, metadata_str, re.IGNORECASE)
-            if total_matches:
-                security_flags.add("path_traversal")
-                result.add_check(
-                    name="SafeTensors Path Traversal Detection",
-                    passed=False,
-                    message="Potential path traversal detected in metadata",
-                    severity=IssueSeverity.WARNING,
-                    location=path,
-                    details={
-                        "pattern_matched": pattern,
-                        "matches": matches,
-                        "attack_type": "path_traversal",
-                        "total_matches": total_matches,
-                    },
-                )
-
-        # Check for embedded credentials or secrets
-        for pattern in _CREDENTIAL_METADATA_PATTERNS:
-            _, total_matches = self._find_bounded_matches(pattern, metadata_str, re.IGNORECASE)
-            if total_matches:
-                security_flags.add("credential_exposure")
-                result.add_check(
-                    name="SafeTensors Embedded Credentials Detection",
-                    passed=False,
-                    message="Potential embedded credentials detected in metadata",
-                    severity=IssueSeverity.CRITICAL,
-                    location=path,
-                    details={
-                        "pattern_matched": pattern,
-                        "attack_type": "credential_exposure",
-                        "total_matches": total_matches,
-                    },
-                )
+        for rule in _INJECTION_RULES:
+            for pattern in rule.patterns:
+                report(rule, pattern, *self._find_bounded_matches(pattern, metadata_str, re.IGNORECASE))
+            if rule is _HTML_INJECTION:
+                tags, tag_count = self._find_html_tag_matches(metadata_str)
+                handlers, handler_count = self._find_html_event_handler_matches(metadata_str)
+                report(rule, "HTML tag or event handler attribute", (tags + handlers)[:5], tag_count + handler_count)
 
         metadata_is_valid = result.metadata.get("custom_metadata_valid") is True
         finding_counts = {

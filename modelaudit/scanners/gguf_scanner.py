@@ -123,7 +123,7 @@ _GGUF_METADATA_COMMAND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     ("backtick_command", re.compile(r"(?i)`\s*(?:rm|curl|wget|bash|sh|python(?:3)?|powershell|pwsh|cmd(?:\.exe)?)\b")),
 )
-_GGUF_DESTRUCTIVE_COMMAND_PREFIXES = ("sudo", "doas", "command", "env", "nohup", "nice", "setsid", "timeout")
+_GGUF_COMMAND_WRAPPERS = ("sudo", "doas", "command", "env", "nohup", "nice", "setsid")
 _GGUF_METADATA_COMMAND_API_PREFILTERS = (
     "`",
     "__import__",
@@ -198,40 +198,22 @@ _GGUF_FETCH_OPTIONS_WITH_VALUE = frozenset(
     }
 )
 _GGUF_FETCH_DESTINATION_OPTIONS_WITH_VALUE = frozenset({"--url", "-uri"})
-_GGUF_CURL_FETCH_SHORT_OPTIONS_WITH_VALUE = frozenset({"A", "a", "d", "e", "F", "H", "K", "m", "o", "u", "x", "X"})
-_GGUF_WGET_FETCH_SHORT_OPTIONS_WITH_VALUE = frozenset({"O", "U", "a", "d", "h", "m", "o", "u", "x"})
-_GGUF_POWERSHELL_FETCH_SHORT_OPTIONS_WITH_VALUE: frozenset[str] = frozenset()
-_GGUF_PYTHON_EXEC_CALLS = ("eval", "exec", "__import__")
-_GGUF_METADATA_NETWORK_APIS = (
-    "httpx.get",
-    "httpx.post",
-    "httpx.put",
-    "httpx.patch",
-    "httpx.delete",
-    "httpx.head",
-    "httpx.options",
-    "httpx.request",
-    "httpx.stream",
-    "requests.get",
-    "requests.post",
-    "requests.put",
-    "requests.patch",
-    "requests.delete",
-    "requests.head",
-    "requests.options",
-    "requests.request",
-    "urllib.request.urlopen",
-    "urllib.request.urlretrieve",
-    "urlopen",
-    "urlretrieve",
-    "fetch",
-)
+_GGUF_FETCH_SHORT_OPTIONS_WITH_VALUE = {
+    "curl": frozenset("AadeFHKmouxX"),
+    "wget": frozenset("OUadhmoux"),
+}
+_GGUF_PYTHON_EXEC_CALL = re.compile(r"\b(?:eval|exec|__import__)\s*\(")
 _GGUF_NETWORK_API_PREFILTERS = ("requests", "httpx", "urllib", "urlopen", "urlretrieve", "fetch")
-_GGUF_NETWORK_CLIENT_ALIAS_METHODS = {
+_GGUF_NETWORK_METHODS = {
     "httpx": ("get", "post", "put", "patch", "delete", "head", "options", "request", "stream"),
     "requests": ("get", "post", "put", "patch", "delete", "head", "options", "request"),
     "urllib.request": ("urlopen", "urlretrieve"),
 }
+_GGUF_METADATA_NETWORK_APIS = (
+    *(f"{module}.{method}" for module, methods in _GGUF_NETWORK_METHODS.items() for method in methods),
+    *_GGUF_NETWORK_METHODS["urllib.request"],
+    "fetch",
+)
 _GGUF_NETWORK_CLIENT_ALIAS_PATTERN = re.compile(
     r"(?is)\bimport\s+(?P<module>requests|httpx|urllib\.request)\s+as\s+(?P<alias>[a-z_][a-z0-9_]*)",
 )
@@ -248,6 +230,9 @@ _GGUF_REMOTE_URL_PATTERN = re.compile(r"(?i)\b(?:https?|ftp)://[^\s'\"<>)\]}]+")
 _GGUF_REMOTE_URL_POSITION_LIMIT = 512
 _GGUF_EXECUTION_SINK_COMMANDS = frozenset(
     {"bash", "sh", "zsh", "fish", "cmd", "powershell", "pwsh", "python", "python3", "perl", "ruby", "node"}
+)
+_GGUF_EXECUTION_SINK_TOKEN = re.compile(
+    r"(?<![\w.-])(?:" + "|".join(sorted(_GGUF_EXECUTION_SINK_COMMANDS)) + r")(?![\w.-])"
 )
 _GGUF_DOCUMENTATION_URL_HOSTS = frozenset({"hf.co", "huggingface.co", "www.huggingface.co"})
 _GGUF_SHELL_IFS_PATTERN = re.compile(r"(?i)\$\{ifs(?:[^}]*)?\}|\$ifs\b")
@@ -270,7 +255,7 @@ _GGUF_LITERAL_OUTPUT_START = re.compile(r"""{{[-+]?\s*(?=['"])""")
 _GGUF_TIMEOUT_OPTIONS_WITH_VALUE = frozenset({"-k", "--kill-after"})
 _GGUF_TIMEOUT_DURATION_PATTERN = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
 _GGUF_REMOTE_URL_SCHEMES = ("http://", "https://", "ftp://")
-_GGUF_SHELL_SEGMENT_SEPARATORS = ";&|`()"
+_GGUF_SHELL_SEGMENT_SEPARATORS = ";&|`()\r\n"
 
 
 class _GgufMetadataLimitExceeded(ValueError):
@@ -295,6 +280,14 @@ _GGUF_SCALARS = {
     11: struct.Struct("<q"),
     12: struct.Struct("<d"),
 }
+
+
+def _read_gguf_header(stream: BinaryIO) -> tuple[int, int, int]:
+    """Read the version and counts after the GGUF magic."""
+    (version,) = struct.unpack("<I", stream.read(4))
+    (tensors,) = struct.unpack("<Q", stream.read(8))
+    (keys,) = struct.unpack("<Q", stream.read(8))
+    return version, tensors, keys
 
 
 class _GgufSectionReader:
@@ -387,51 +380,46 @@ class GgufScanner(BaseScanner):
 
     def __init__(self, config: dict[str, Any] | None = None):
         super().__init__(config)
-        self.max_uncompressed = self.config.get(
-            "max_uncompressed",
-            100 * 1024 * 1024 * 1024,
-        )  # 100GB for large GGUF models
-        self.max_metadata_keys = self._normalize_positive_int_config(
-            self.config.get("gguf_max_metadata_keys"),
-            self.DEFAULT_MAX_METADATA_KEYS,
+        self.max_uncompressed = self.config.get("max_uncompressed", 100 * 1024**3)
+
+        def limit(key: str, default: int) -> int:
+            return self._normalize_positive_int_config(self.config.get(key), default)
+
+        self.max_metadata_keys = limit("gguf_max_metadata_keys", self.DEFAULT_MAX_METADATA_KEYS)
+        self.max_metadata_bytes = limit("gguf_max_metadata_bytes", self.DEFAULT_MAX_METADATA_BYTES)
+        self.max_metadata_array_items = limit("gguf_max_metadata_array_items", self.DEFAULT_MAX_METADATA_ARRAY_ITEMS)
+        self.max_total_metadata_array_items = limit(
+            "gguf_max_total_metadata_array_items", self.DEFAULT_MAX_TOTAL_METADATA_ARRAY_ITEMS
         )
-        self.max_metadata_bytes = self._normalize_positive_int_config(
-            self.config.get("gguf_max_metadata_bytes"),
-            self.DEFAULT_MAX_METADATA_BYTES,
-        )
-        self.max_metadata_array_items = self._normalize_positive_int_config(
-            self.config.get("gguf_max_metadata_array_items"),
-            self.DEFAULT_MAX_METADATA_ARRAY_ITEMS,
-        )
-        self.max_total_metadata_array_items = self._normalize_positive_int_config(
-            self.config.get("gguf_max_total_metadata_array_items"),
-            self.DEFAULT_MAX_TOTAL_METADATA_ARRAY_ITEMS,
-        )
-        self.max_metadata_array_depth = self._normalize_positive_int_config(
-            self.config.get("gguf_max_metadata_array_depth"),
-            self.DEFAULT_MAX_METADATA_ARRAY_DEPTH,
-        )
-        self.max_tensors = self._normalize_positive_int_config(
-            self.config.get("gguf_max_tensors"),
-            self.DEFAULT_MAX_TENSORS,
-        )
-        self.max_tensor_info_bytes = self._normalize_positive_int_config(
-            self.config.get("gguf_max_tensor_info_bytes"),
-            self.DEFAULT_MAX_TENSOR_INFO_BYTES,
-        )
-        self.max_reported_tensors = self._normalize_positive_int_config(
-            self.config.get("gguf_max_reported_tensors"),
-            self.DEFAULT_MAX_REPORTED_TENSORS,
-        )
-        self.max_reported_tokenizer_metadata_array_items = self._normalize_positive_int_config(
-            self.config.get("gguf_max_reported_tokenizer_metadata_array_items"),
-            self.DEFAULT_MAX_REPORTED_TOKENIZER_METADATA_ARRAY_ITEMS,
+        self.max_metadata_array_depth = limit("gguf_max_metadata_array_depth", self.DEFAULT_MAX_METADATA_ARRAY_DEPTH)
+        self.max_tensors = limit("gguf_max_tensors", self.DEFAULT_MAX_TENSORS)
+        self.max_tensor_info_bytes = limit("gguf_max_tensor_info_bytes", self.DEFAULT_MAX_TENSOR_INFO_BYTES)
+        self.max_reported_tensors = limit("gguf_max_reported_tensors", self.DEFAULT_MAX_REPORTED_TENSORS)
+        self.max_reported_tokenizer_metadata_array_items = limit(
+            "gguf_max_reported_tokenizer_metadata_array_items", self.DEFAULT_MAX_REPORTED_TOKENIZER_METADATA_ARRAY_ITEMS
         )
 
-    @staticmethod
-    def _mark_inconclusive(result: ScanResult, reason: str) -> None:
-        """Mark malformed GGUF/GGML framing as an explicit inconclusive scan."""
-        BaseScanner._mark_inconclusive_metadata_first(result, reason, INCONCLUSIVE_SCAN_OUTCOME)
+    def _report_inconclusive(
+        self,
+        result: ScanResult,
+        reason: str,
+        *,
+        name: str,
+        message: str,
+        details: dict[str, Any],
+        rule_code: str | None = None,
+    ) -> None:
+        """Record incomplete coverage even when the user suppresses the diagnostic."""
+        self._mark_inconclusive_metadata_first(result, reason, INCONCLUSIVE_SCAN_OUTCOME)
+        result.add_check(
+            name=name,
+            passed=False,
+            message=message,
+            severity=IssueSeverity.INFO,
+            location=self.current_file_path,
+            details=details,
+            rule_code=rule_code,
+        )
 
     @staticmethod
     def _has_security_findings(result: ScanResult) -> bool:
@@ -483,16 +471,14 @@ class GgufScanner(BaseScanner):
                 elif magic in GGML_VARIANT_MAGICS:
                     self._scan_ggml(f, file_size, magic, result)
                 else:
-                    result.add_check(
+                    self._report_inconclusive(
+                        result,
+                        GGUF_INVALID_HEADER_REASON,
                         name="File Format Recognition",
-                        passed=False,
                         message="Invalid GGUF/GGML file header. Scan stopped before reading model metadata or tensors.",
-                        severity=IssueSeverity.INFO,
-                        location=path,
                         details={"magic_bytes": magic.hex(), "scan_outcome_reason": GGUF_INVALID_HEADER_REASON},
                         rule_code="S903",
                     )
-                    self._mark_inconclusive(result, GGUF_INVALID_HEADER_REASON)
                     result.finish(success=False)
                     return result
                 # Nested scanners reopen the path, so coverage requires every view to match this source.
@@ -505,29 +491,25 @@ class GgufScanner(BaseScanner):
                 except OSError:
                     source_changed = True
                 if source_changed:
-                    result.add_check(
+                    self._report_inconclusive(
+                        result,
+                        GGUF_SOURCE_CHANGED_REASON,
                         name="GGUF/GGML Source Stability",
-                        passed=False,
                         message="File changed during GGUF/GGML analysis; coverage is incomplete",
-                        severity=IssueSeverity.INFO,
-                        location=path,
                         details={
                             "analysis_incomplete": True,
                             "scan_outcome_reason": GGUF_SOURCE_CHANGED_REASON,
                         },
                     )
-                    self._mark_inconclusive(result, GGUF_SOURCE_CHANGED_REASON)
         except Exception as e:
-            result.add_check(
+            self._report_inconclusive(
+                result,
+                GGUF_PARSE_INCONCLUSIVE_REASON,
                 name="GGUF/GGML File Scan",
-                passed=False,
                 message=f"Error scanning GGUF/GGML file: {e!s}",
-                severity=IssueSeverity.INFO,
-                location=path,
                 details={"exception": str(e), "exception_type": type(e).__name__},
                 rule_code="S1005",  # Invalid signature/corrupted file
             )
-            self._mark_inconclusive(result, GGUF_PARSE_INCONCLUSIVE_REASON)
             result.finish(success=False)
             return result
 
@@ -539,31 +521,18 @@ class GgufScanner(BaseScanner):
         is_zip_polyglot = self._scan_zip_polyglot(result)
 
         if file_size < 24:
-            result.add_check(
+            self._report_inconclusive(
+                result,
+                GGUF_PARSE_INCONCLUSIVE_REASON,
                 name="GGUF File Size Validation",
-                passed=False,
                 message="File too small to contain GGUF metadata",
-                severity=IssueSeverity.INFO,
-                location=self.current_file_path,
                 details={"file_size": file_size, "min_required": 24},
                 rule_code="S902",
             )
-            self._mark_inconclusive(result, GGUF_PARSE_INCONCLUSIVE_REASON)
             return
 
-        # Read header
-        version = struct.unpack("<I", f.read(4))[0]
-        n_tensors = struct.unpack("<Q", f.read(8))[0]
-        n_kv = struct.unpack("<Q", f.read(8))[0]
-
-        result.metadata.update(
-            {
-                "format": "gguf",
-                "version": version,
-                "n_tensors": n_tensors,
-                "n_kv": n_kv,
-            },
-        )
+        version, n_tensors, n_kv = _read_gguf_header(f)
+        result.metadata.update(format="gguf", version=version, n_tensors=n_tensors, n_kv=n_kv)
 
         metadata_key_limit_exceeded = n_kv > self.max_metadata_keys
         if metadata_key_limit_exceeded:
@@ -692,20 +661,19 @@ class GgufScanner(BaseScanner):
         # Only check bounds if there are tensors (empty models don't have tensor data)
         tensor_data_section_out_of_bounds = n_tensors > 0 and tensor_data_start > file_size
         if tensor_data_section_out_of_bounds:
-            result.add_check(
+            self._report_inconclusive(
+                result,
+                GGUF_STRUCTURE_INCONCLUSIVE_REASON,
                 name="Tensor Data Section Bounds",
-                passed=False,
                 message="Tensor data start exceeds file size",
-                severity=IssueSeverity.INFO,
-                location=self.current_file_path,
                 details={"tensor_data_start": tensor_data_start, "file_size": file_size},
             )
-            self._mark_inconclusive(result, GGUF_STRUCTURE_INCONCLUSIVE_REASON)
 
         # Validate tensor sizes and offsets in a second streaming pass so large
         # GGUFs do not require retaining every tensor record in memory.
         f.seek(tensor_info_start)
         tensors = _GgufSectionReader(f, self.max_tensor_info_bytes, "Tensor information", _GgufTensorLimitExceeded)
+        logical_end = metadata_end if n_tensors == 0 else file_size
         previous_tensor: _GgufTensorInfo | None = None
         control_vector_candidate = True
         control_vector_width: int | None = None
@@ -739,7 +707,7 @@ class GgufScanner(BaseScanner):
                 previous_tensor = tensor
 
             if previous_tensor is not None:
-                self._validate_tensor_info(
+                logical_end = self._validate_tensor_info(
                     previous_tensor,
                     next_offset=None,
                     tensor_data_start=tensor_data_start,
@@ -756,26 +724,6 @@ class GgufScanner(BaseScanner):
 
         if tensor_data_section_out_of_bounds:
             return
-
-        logical_end = metadata_end
-        if previous_tensor is not None:
-            logical_end = file_size
-            type_info = _GGML_TYPE_INFO.get(previous_tensor.tensor_type)
-            if type_info is not None and all(0 < dimension <= 2**31 for dimension in previous_tensor.dims):
-                block_size, type_size = type_info
-                tensor_abs_start = tensor_data_start + previous_tensor.offset
-                available_bytes = max(0, file_size - tensor_abs_start)
-                max_elements = (available_bytes // type_size) * block_size
-                element_count = 1
-                for dimension in previous_tensor.dims:
-                    if element_count > max_elements // dimension:
-                        break
-                    element_count *= dimension
-                else:
-                    tensor_size = ((element_count + block_size - 1) // block_size) * type_size
-                    logical_end = tensor_abs_start + tensor_size
-        elif n_tensors > 0:
-            logical_end = file_size
 
         self._validate_trailing_content(
             f,
@@ -900,11 +848,11 @@ class GgufScanner(BaseScanner):
     ) -> None:
         """Inspect unexplained bytes without letting file-controlled alignment hide content."""
         trailing_size = file_size - logical_end
-        if trailing_size <= 0 and not is_zip_polyglot:
+        if trailing_size <= 0:
             return
 
         padding_limit = min(tensor_data_alignment, self.MAX_TRAILING_PADDING_BYTES)
-        if 0 < trailing_size <= padding_limit and not is_zip_polyglot:
+        if trailing_size <= padding_limit and not is_zip_polyglot:
             position = f.tell()
             f.seek(logical_end)
             padding = f.read(trailing_size)
@@ -927,16 +875,15 @@ class GgufScanner(BaseScanner):
         if is_zip_polyglot:
             details["embedded_format"] = "zip"
 
-        if trailing_size > 0:
-            result.add_check(
-                name="GGUF Trailing Content Validation",
-                passed=False,
-                message=f"GGUF file contains {trailing_size} unexplained bytes after its declared content",
-                severity=IssueSeverity.WARNING,
-                location=self.current_file_path,
-                details=details,
-                rule_code="S902",
-            )
+        result.add_check(
+            name="GGUF Trailing Content Validation",
+            passed=False,
+            message=f"GGUF file contains {trailing_size} unexplained bytes after its declared content",
+            severity=IssueSeverity.WARNING,
+            location=self.current_file_path,
+            details=details,
+            rule_code="S902",
+        )
 
     @staticmethod
     def _tensor_metadata_summary(tensor: _GgufTensorInfo) -> dict[str, Any]:
@@ -1021,52 +968,49 @@ class GgufScanner(BaseScanner):
         file_size: int,
         tensor_data_alignment: int,
         result: ScanResult,
-    ) -> None:
+    ) -> int:
+        """Return the validated end, falling back to EOF when the boundary is unknown."""
         try:
             nelements = 1
             for dimension in tensor.dims:
                 if dimension <= 0 or dimension > 2**31:
-                    result.add_check(
+                    self._report_inconclusive(
+                        result,
+                        GGUF_STRUCTURE_INCONCLUSIVE_REASON,
                         name="Tensor Dimension Value Validation",
-                        passed=False,
                         message=f"Tensor {tensor.name} has invalid dimension: {dimension}",
-                        severity=IssueSeverity.INFO,
-                        location=self.current_file_path,
                         details={"tensor_name": tensor.name, "invalid_dimension": dimension},
                         rule_code="S902",
                     )
-                    self._mark_inconclusive(result, GGUF_STRUCTURE_INCONCLUSIVE_REASON)
-                    return
+                    return file_size
                 nelements *= dimension
 
             info = _GGML_TYPE_INFO.get(tensor.tensor_type)
             if info is None:
-                result.add_check(
+                self._report_inconclusive(
+                    result,
+                    GGUF_STRUCTURE_INCONCLUSIVE_REASON,
                     name="Tensor Type Validation",
-                    passed=False,
                     message=f"Tensor {tensor.name} uses unknown GGML type {tensor.tensor_type}",
-                    severity=IssueSeverity.INFO,
-                    location=self.current_file_path,
                     details={"tensor_name": tensor.name, "tensor_type": tensor.tensor_type},
                     rule_code="S902",
                 )
-                self._mark_inconclusive(result, GGUF_STRUCTURE_INCONCLUSIVE_REASON)
-                return
+                return file_size
 
             blck, ts = info
-            estimated_size = ((nelements + blck - 1) // blck) * ts
+            expected = ((nelements + blck - 1) // blck) * ts
 
-            if estimated_size > self.max_uncompressed:
+            if expected > self.max_uncompressed:
                 result.add_check(
                     name="Tensor Size Limit Check",
                     passed=False,
-                    message=f"Tensor {tensor.name} estimated size ({estimated_size}) exceeds limit",
+                    message=f"Tensor {tensor.name} estimated size ({expected}) exceeds limit",
                     rule_code="S902",
                     severity=IssueSeverity.CRITICAL,
                     location=self.current_file_path,
                     details={
                         "tensor_name": tensor.name,
-                        "estimated_size": estimated_size,
+                        "estimated_size": expected,
                         "limit": self.max_uncompressed,
                     },
                 )
@@ -1110,7 +1054,6 @@ class GgufScanner(BaseScanner):
                     rule_code="S804",
                 )
 
-            expected = ((nelements + blck - 1) // blck) * ts
             tensor_abs_start = tensor_data_start + tensor.offset
             tensor_abs_end = tensor_abs_start + expected
             offset_overflows_uint64 = tensor.offset > _UINT64_MAX - tensor_data_start
@@ -1141,7 +1084,7 @@ class GgufScanner(BaseScanner):
                     },
                     rule_code="S902",
                 )
-                return
+                return file_size
 
             if next_offset is not None:
                 if next_offset < tensor.offset:
@@ -1153,7 +1096,7 @@ class GgufScanner(BaseScanner):
                         location=self.current_file_path,
                         details={"current_offset": tensor.offset, "next_offset": next_offset},
                     )
-                    return
+                    return file_size
                 actual = next_offset - tensor.offset
             else:
                 actual = file_size - tensor_abs_start
@@ -1173,17 +1116,17 @@ class GgufScanner(BaseScanner):
                     },
                     rule_code="S902",
                 )
+            return tensor_abs_end
         except (OverflowError, ValueError) as e:
-            result.add_check(
+            self._report_inconclusive(
+                result,
+                GGUF_STRUCTURE_INCONCLUSIVE_REASON,
                 name="Tensor Validation Error",
-                passed=False,
                 message=f"Error validating tensor {tensor.name}: {e}",
-                severity=IssueSeverity.INFO,
-                location=self.current_file_path,
                 details={"tensor_name": tensor.name, "error": str(e)},
                 rule_code="S804",
             )
-            self._mark_inconclusive(result, GGUF_STRUCTURE_INCONCLUSIVE_REASON)
+            return file_size
 
     def _scan_ggml(
         self,
@@ -1199,32 +1142,28 @@ class GgufScanner(BaseScanner):
         result.bytes_scanned = max(result.bytes_scanned, file_size)
 
         if file_size < 32:
-            result.add_check(
+            self._report_inconclusive(
+                result,
+                GGUF_PARSE_INCONCLUSIVE_REASON,
                 name="GGML File Size Validation",
-                passed=False,
                 message="File too small to be valid GGML",
-                severity=IssueSeverity.INFO,
-                location=self.current_file_path,
                 details={"file_size": file_size, "min_required": 32},
                 rule_code="S1005",  # Invalid signature/corrupted file
             )
-            self._mark_inconclusive(result, GGUF_PARSE_INCONCLUSIVE_REASON)
             return
 
         # Basic heuristic validation
         try:
             version_bytes = f.read(4)
             if len(version_bytes) < 4:
-                result.add_check(
+                self._report_inconclusive(
+                    result,
+                    GGUF_PARSE_INCONCLUSIVE_REASON,
                     name="GGML Header Integrity Check",
-                    passed=False,
                     message="Truncated GGML header",
-                    severity=IssueSeverity.INFO,
-                    location=self.current_file_path,
                     details={"header_bytes_read": len(version_bytes), "expected": 4},
                     rule_code="S902",
                 )
-                self._mark_inconclusive(result, GGUF_PARSE_INCONCLUSIVE_REASON)
                 return
 
             version = struct.unpack("<I", version_bytes)[0]
@@ -1308,28 +1247,17 @@ class GgufScanner(BaseScanner):
             output["max_reported_tokenizer_metadata_array_items"] = limit
 
     @staticmethod
-    def _metadata_decode_variants(value: str) -> tuple[str, ...]:
-        variants: list[str] = []
-        current = value
-        for _ in range(3):
-            if current not in variants:
-                variants.append(current)
-            decoded = unquote(current)
-            if decoded == current:
-                break
-            current = decoded
-        if current not in variants:
-            variants.append(current)
-        return tuple(variants)
-
-    @classmethod
-    def _contains_path_traversal(cls, value: str) -> bool:
-        for candidate in cls._metadata_decode_variants(value):
-            if ".." not in candidate:
-                continue
-            normalized = candidate.replace("\\", "/")
-            if normalized == ".." or normalized.startswith("../") or normalized.endswith("/..") or "/../" in normalized:
+    def _contains_path_traversal(value: str) -> bool:
+        # Inspect the original and up to three successive URL decodings.
+        for depth in range(4):
+            if ".." in value and re.search(r"(?:^|[\\/])\.\.(?:[\\/]|\Z)", value):
                 return True
+            if depth == 3 or "%" not in value:
+                break
+            decoded = unquote(value)
+            if decoded == value:
+                break
+            value = decoded
         return False
 
     @staticmethod
@@ -1344,34 +1272,19 @@ class GgufScanner(BaseScanner):
             if quote is not None:
                 if character == quote:
                     quote = None
-                    continue
-                current_word.append(character)
-                continue
-            if character in {"'", '"'}:
+                else:
+                    current_word.append(character)
+            elif character in {"'", '"'}:
                 quote = character
-                continue
-            if character in "\r\n":
+            elif character.isspace() or character in _GGUF_SHELL_SEGMENT_SEPARATORS:
                 if current_word:
                     current_segment.append("".join(current_word))
-                    current_word = []
-                if current_segment:
+                    current_word.clear()
+                if current_segment and character in _GGUF_SHELL_SEGMENT_SEPARATORS:
                     segments.append(current_segment)
                     current_segment = []
-                continue
-            if character.isspace():
-                if current_word:
-                    current_segment.append("".join(current_word))
-                    current_word = []
-                continue
-            if character in _GGUF_SHELL_SEGMENT_SEPARATORS:
-                if current_word:
-                    current_segment.append("".join(current_word))
-                    current_word = []
-                if current_segment:
-                    segments.append(current_segment)
-                    current_segment = []
-                continue
-            current_word.append(character)
+            else:
+                current_word.append(character)
 
         if current_word:
             current_segment.append("".join(current_word))
@@ -1413,7 +1326,7 @@ class GgufScanner(BaseScanner):
             if lowered.startswith(("```", "~~~")):
                 if in_fence:
                     fenced_text = "\n".join(fenced_lines)
-                    if cls._text_contains_actionable_fenced_evidence(fenced_text):
+                    if cls._has_actionable_evidence(fenced_text):
                         return False
                     doc_lines += len(fenced_lines)
                     fenced_lines = []
@@ -1424,33 +1337,24 @@ class GgufScanner(BaseScanner):
                 fenced_lines.append(line)
                 continue
             if lowered.startswith(("#", "//", "*", "-", ">")) or cls._line_looks_like_documentation(lowered):
-                if cls._line_contains_security_evidence(line):
-                    if cls._text_contains_only_benign_documentation_fetch(line):
-                        doc_lines += 1
-                    else:
-                        possible_evidence_lines.append(line)
-                    continue
-                doc_lines += 1
+                if cls._has_actionable_evidence(line):
+                    possible_evidence_lines.append(line)
+                else:
+                    doc_lines += 1
                 continue
             if cls._line_may_contain_security_evidence(lowered):
                 possible_evidence_lines.append(line)
 
         if in_fence:
             fenced_text = "\n".join(fenced_lines)
-            if cls._text_contains_actionable_fenced_evidence(fenced_text):
+            if cls._has_actionable_evidence(fenced_text):
                 return False
             doc_lines += len(fenced_lines)
 
         if doc_lines <= len(lines) / 2:
             return False
 
-        if not possible_evidence_lines:
-            return True
-
-        possible_evidence_text = "\n".join(possible_evidence_lines)
-        if not cls._line_contains_security_evidence(possible_evidence_text):
-            return True
-        return cls._text_contains_only_benign_documentation_fetch(possible_evidence_text)
+        return not possible_evidence_lines or not cls._has_actionable_evidence("\n".join(possible_evidence_lines))
 
     @classmethod
     def _line_may_contain_security_evidence(cls, lowered_line: str) -> bool:
@@ -1493,33 +1397,13 @@ class GgufScanner(BaseScanner):
         )
 
     @classmethod
-    def _text_contains_actionable_fenced_evidence(cls, text: str) -> bool:
-        if not cls._line_contains_security_evidence(text):
+    def _has_actionable_evidence(cls, text: str) -> bool:
+        """Only a standalone fetch from documentation hosts may be treated as an example."""
+        if cls._contains_path_traversal(text) or cls._command_pattern(text):
+            return True
+        if not cls._remote_fetch_pattern(text):
             return False
-        return not cls._text_contains_only_benign_documentation_fetch(text)
-
-    @classmethod
-    def _line_contains_security_evidence(cls, line: str) -> bool:
-        return (
-            cls._contains_path_traversal(line)
-            or cls._destructive_rm_pattern(line)
-            or cls._shell_remote_fetch_pattern(line) is not None
-            or cls._network_api_remote_fetch_pattern(line) is not None
-            or cls._metadata_command_pattern(line) is not None
-        )
-
-    @classmethod
-    def _text_contains_only_benign_documentation_fetch(cls, text: str) -> bool:
-        if (
-            cls._contains_path_traversal(text)
-            or cls._destructive_rm_pattern(text)
-            or cls._metadata_command_pattern(text) is not None
-            or cls._text_pipes_to_execution_sink(text)
-        ):
-            return False
-        if cls._shell_remote_fetch_pattern(text) is None and cls._network_api_remote_fetch_pattern(text) is None:
-            return False
-        return cls._text_contains_only_documentation_reference_urls(text)
+        return cls._text_pipes_to_execution_sink(text) or not cls._text_contains_only_documentation_reference_urls(text)
 
     @staticmethod
     def _is_documentation_reference_url(url: str) -> bool:
@@ -1561,40 +1445,48 @@ class GgufScanner(BaseScanner):
         )
 
     @classmethod
-    def _text_may_contain_execution_sink(cls, value_lower: str) -> bool:
-        for command in _GGUF_EXECUTION_SINK_COMMANDS:
-            for position in cls._iter_substring_positions(value_lower, command):
-                if cls._has_token_boundary(value_lower, position, command):
+    def _text_pipes_to_execution_sink(cls, text: str) -> bool:
+        for piped_part in text.split("|")[1:]:
+            segments = cls._shell_command_segments(piped_part)
+            if segments:
+                words = segments[0]
+                index = cls._shell_command_index(words)
+                if index < len(words) and cls._shell_command_name(words[index]) in _GGUF_EXECUTION_SINK_COMMANDS:
                     return True
         return False
 
     @classmethod
-    def _text_pipes_to_execution_sink(cls, text: str) -> bool:
-        for piped_part in text.split("|")[1:]:
-            segments = cls._shell_command_segments(piped_part)
-            if segments and cls._segment_starts_with_execution_sink(segments[0]):
-                return True
-        return False
-
-    @classmethod
-    def _segment_starts_with_execution_sink(cls, words: list[str]) -> bool:
+    def _shell_command_index(cls, words: list[str]) -> int:
+        """Skip assignments and wrapper-specific options, including their operands."""
         index = 0
         while index < len(words):
             word = words[index]
-            command_name = cls._shell_command_name(word)
-            if command_name in _GGUF_DESTRUCTIVE_COMMAND_PREFIXES:
-                index += 1
-                if command_name == "timeout":
-                    index = cls._skip_timeout_prefix_arguments(words, index)
-                    continue
-                index = cls._skip_command_prefix_arguments(command_name, words, index)
-                continue
-            if "=" in word and not word.startswith("-"):
+            command = cls._shell_command_name(word)
+            if command != "timeout" and command not in _GGUF_COMMAND_WRAPPERS:
+                if "=" not in word or word.startswith("-"):
+                    break
                 index += 1
                 continue
-            break
 
-        return index < len(words) and cls._shell_command_name(words[index]) in _GGUF_EXECUTION_SINK_COMMANDS
+            index += 1
+            while index < len(words):
+                argument = words[index]
+                if argument.startswith("-"):
+                    index += 1
+                    if "=" not in argument and (
+                        (command == "timeout" and argument in _GGUF_TIMEOUT_OPTIONS_WITH_VALUE)
+                        or (command in {"sudo", "doas"} and argument in _GGUF_PREFIX_OPTIONS_WITH_VALUE)
+                    ):
+                        index += 1
+                elif command == "timeout":
+                    if _GGUF_TIMEOUT_DURATION_PATTERN.fullmatch(argument.strip("\"'")):
+                        index += 1
+                    break
+                elif "=" in argument:
+                    index += 1
+                else:
+                    break
+        return index
 
     @staticmethod
     def _shell_command_name(word: str) -> str:
@@ -1604,100 +1496,23 @@ class GgufScanner(BaseScanner):
         return command.lower()
 
     @staticmethod
-    def _is_destructive_rm_target(word: str) -> bool:
-        target = word.strip("\"'").replace("\\", "/")
-        return bool(target)
-
-    @staticmethod
-    def _rm_option_flags(word: str) -> tuple[bool, bool]:
-        option = word.lower().split("=", 1)[0]
-        if option in {"--recursive", "--force"}:
-            return option == "--recursive", option == "--force"
-        if option.startswith("--"):
-            return False, False
-        short_options = option.lstrip("-")
-        return "r" in short_options, "f" in short_options
-
-    @staticmethod
-    def _is_timeout_duration(word: str) -> bool:
-        return bool(_GGUF_TIMEOUT_DURATION_PATTERN.fullmatch(word.strip("\"'")))
-
-    @classmethod
-    def _skip_timeout_prefix_arguments(cls, words: list[str], index: int) -> int:
-        while index < len(words):
+    def _destructive_rm(words: list[str], start: int) -> bool:
+        recursive = force = target = False
+        for index in range(start, len(words)):
             word = words[index]
-            option = word.split("=", 1)[0]
-            if option in _GGUF_TIMEOUT_OPTIONS_WITH_VALUE:
-                index += 1 if "=" in word else 2
-                continue
-            if word.startswith("-"):
-                index += 1
-                continue
-            if cls._is_timeout_duration(word):
-                return index + 1
-            return index
-        return index
-
-    @staticmethod
-    def _skip_command_prefix_arguments(command_name: str, words: list[str], index: int) -> int:
-        while index < len(words):
-            word = words[index]
-            option = word.split("=", 1)[0]
-            if word.startswith("-"):
-                if command_name in {"sudo", "doas"} and option in _GGUF_PREFIX_OPTIONS_WITH_VALUE:
-                    index += 1 if "=" in word else 2
-                    continue
-                index += 1
-                continue
-            if "=" in word:
-                index += 1
-                continue
-            break
-        return index
-
-    @classmethod
-    def _destructive_rm_segment(cls, words: list[str]) -> bool:
-        index = 0
-        while index < len(words):
-            word = words[index]
-            command_name = cls._shell_command_name(word)
-            if command_name in _GGUF_DESTRUCTIVE_COMMAND_PREFIXES:
-                index += 1
-                if command_name == "timeout":
-                    index = cls._skip_timeout_prefix_arguments(words, index)
-                    continue
-                index = cls._skip_command_prefix_arguments(command_name, words, index)
-                continue
-            if "=" in word and not word.startswith("-"):
-                index += 1
-                continue
-            break
-
-        if index >= len(words) or cls._shell_command_name(words[index]) != "rm":
-            return False
-
-        has_recursive = False
-        has_force = False
-        has_target = False
-        index += 1
-        while index < len(words):
-            word = words[index]
-            if word.startswith("-"):
-                option_recursive, option_force = cls._rm_option_flags(word)
-                has_recursive = has_recursive or option_recursive
-                has_force = has_force or option_force
+            if not word.startswith("-"):
+                target |= bool(word.strip("\"'"))
             else:
-                has_target = has_target or cls._is_destructive_rm_target(word)
-            index += 1
-
-        return has_recursive and has_force and has_target
-
-    @classmethod
-    def _destructive_rm_pattern(cls, value: str) -> bool:
-        value_lower = value.lower()
-        if "rm" not in value_lower:
-            return False
-        return any(cls._destructive_rm_segment(segment) for segment in cls._shell_command_segments(value_lower))
+                option = word.partition("=")[0]
+                if option.startswith("--"):
+                    recursive |= option == "--recursive"
+                    force |= option == "--force"
+                else:
+                    recursive |= "r" in option
+                    force |= "f" in option
+            if recursive and force and target:
+                return True
+        return False
 
     @staticmethod
     def _iter_substring_positions(value: str, needle: str) -> Iterable[int]:
@@ -1710,55 +1525,48 @@ class GgufScanner(BaseScanner):
             start = position + 1
 
     @staticmethod
-    def _previous_nonspace_character(value: str, position: int) -> str:
-        index = position - 1
-        while index >= 0 and value[index].isspace():
-            index -= 1
-        return value[index] if index >= 0 else ""
-
-    @staticmethod
     def _next_nonspace_position(value: str, position: int) -> int:
         index = position
         while index < len(value) and value[index].isspace():
             index += 1
         return index
 
-    @staticmethod
-    def _has_python_identifier_boundary(value: str, position: int, token: str) -> bool:
-        before = value[position - 1] if position else ""
-        after_position = position + len(token)
-        after = value[after_position] if after_position < len(value) else ""
-        if before and (before.isalnum() or before == "_"):
-            return False
-        return not (after and (after.isalnum() or after == "_"))
-
     @classmethod
-    def _standalone_python_exec_call_pattern(cls, value: str) -> str | None:
-        value_lower = value.lower()
-        for call_name in _GGUF_PYTHON_EXEC_CALLS:
-            for position in cls._iter_substring_positions(value_lower, call_name):
-                if not cls._has_python_identifier_boundary(value_lower, position, call_name):
+    def _command_pattern(cls, value: str) -> str | None:
+        lowered = value.lower()
+        check_api = any(marker in lowered for marker in _GGUF_METADATA_COMMAND_API_PREFILTERS) or bool(
+            _GGUF_EXECUTION_SINK_TOKEN.search(lowered)
+        )
+        # Parse each segment once. Destructive removal takes priority over all
+        # other matches, then explicit API signatures, then shell options.
+        check_rm = "rm" in lowered
+        check_shell = check_api and any(command in lowered for command in _GGUF_EXECUTION_SINK_COMMANDS)
+        shell_command = False
+        if check_rm or check_shell:
+            for words in cls._shell_command_segments(lowered):
+                index = cls._shell_command_index(words)
+                if index + 1 >= len(words):
                     continue
-                if cls._previous_nonspace_character(value_lower, position) == ".":
-                    continue
-                open_position = cls._next_nonspace_position(value_lower, position + len(call_name))
-                if open_position < len(value_lower) and value_lower[open_position] == "(":
-                    return "python_command_api"
-        return None
-
-    @classmethod
-    def _metadata_command_pattern(cls, value: str) -> str | None:
-        value_lower = value.lower()
-        if not any(marker in value_lower for marker in _GGUF_METADATA_COMMAND_API_PREFILTERS) and not (
-            cls._text_may_contain_execution_sink(value_lower)
-        ):
+                command = cls._shell_command_name(words[index])
+                if check_rm and command == "rm" and cls._destructive_rm(words, index + 1):
+                    return "destructive_rm"
+                if check_shell and command in _GGUF_EXECUTION_SINK_COMMANDS:
+                    shell_command |= cls._shell_execution_payload_option(command, words[index + 1])
+        if not check_api:
             return None
         for pattern_name, pattern in _GGUF_METADATA_COMMAND_PATTERNS:
             if pattern.search(value):
                 return pattern_name
-        if cls._shell_execution_command_pattern(value):
+        if shell_command:
             return "shell_command"
-        return cls._standalone_python_exec_call_pattern(value)
+        for match in _GGUF_PYTHON_EXEC_CALL.finditer(lowered):
+            # Ignore method calls, including whitespace after the dot.
+            index = match.start() - 1
+            while index >= 0 and lowered[index].isspace():
+                index -= 1
+            if index < 0 or lowered[index] != ".":
+                return "python_command_api"
+        return None
 
     @staticmethod
     def _shell_execution_payload_option(command: str, word: str) -> bool:
@@ -1767,41 +1575,10 @@ class GgufScanner(BaseScanner):
             return option in {"/c", "-c", "-command", "-encodedcommand"}
         return option in {"-c", "-e"}
 
-    @classmethod
-    def _shell_execution_command_pattern(cls, value: str) -> bool:
-        value_lower = value.lower()
-        if not any(command in value_lower for command in _GGUF_EXECUTION_SINK_COMMANDS):
-            return False
-
-        for segment in cls._shell_command_segments(value_lower):
-            index = 0
-            while index < len(segment):
-                command_name = cls._shell_command_name(segment[index])
-                if command_name in _GGUF_DESTRUCTIVE_COMMAND_PREFIXES:
-                    index += 1
-                    if command_name == "timeout":
-                        index = cls._skip_timeout_prefix_arguments(segment, index)
-                        continue
-                    index = cls._skip_command_prefix_arguments(command_name, segment, index)
-                    continue
-                if "=" in segment[index] and not segment[index].startswith("-"):
-                    index += 1
-                    continue
-                break
-
-            if index + 1 < len(segment):
-                command_name = cls._shell_command_name(segment[index])
-                if command_name in _GGUF_EXECUTION_SINK_COMMANDS and cls._shell_execution_payload_option(
-                    command_name,
-                    segment[index + 1],
-                ):
-                    return True
-        return False
-
     @staticmethod
     def _is_remote_url_token(word: str) -> bool:
         token = word.strip("\"'<>[]{}(),")
-        return any(token.lower().startswith(scheme) for scheme in _GGUF_REMOTE_URL_SCHEMES)
+        return token.lower().startswith(_GGUF_REMOTE_URL_SCHEMES)
 
     @classmethod
     def _shell_url_variable_name(cls, word: str) -> str | None:
@@ -1813,83 +1590,31 @@ class GgufScanner(BaseScanner):
             return name
         return None
 
-    @classmethod
-    def _shell_url_variable_names(cls, words: list[str]) -> set[str]:
-        names: set[str] = set()
-        for word in words:
-            name = cls._shell_url_variable_name(word)
-            if name is not None:
-                names.add(name)
-        return names
-
     @staticmethod
     def _shell_word_references_variable(word: str, names: set[str]) -> bool:
         if not names:
             return False
 
         token = word.strip("\"'<>[](),")
-        if token.startswith("${"):
-            close_position = token.find("}", 2)
-            if close_position == -1:
-                return False
-            name = token[2:close_position]
-            return name in names
-
-        if not token.startswith("$"):
-            return False
-
-        name_chars: list[str] = []
-        for character in token[1:]:
-            if character.isalnum() or character == "_":
-                name_chars.append(character)
-                continue
-            break
-        return "".join(name_chars) in names
+        match = re.match(r"\$(?:\{([^}]*)\}|(\w+))", token)
+        return match is not None and (match[1] or match[2]) in names
 
     @staticmethod
-    def _fetch_short_options_with_value(command: str) -> frozenset[str]:
-        if command == "curl":
-            return _GGUF_CURL_FETCH_SHORT_OPTIONS_WITH_VALUE
-        if command == "wget":
-            return _GGUF_WGET_FETCH_SHORT_OPTIONS_WITH_VALUE
-        return _GGUF_POWERSHELL_FETCH_SHORT_OPTIONS_WITH_VALUE
-
-    @classmethod
-    def _fetch_option_value_mode(cls, word: str, command: str) -> str:
-        if not word.startswith("-"):
-            return "none"
-        if word in {"-", "--"}:
-            return "none"
-
+    def _fetch_option_value_mode(word: str, command: str) -> str:
         normalized_word = word.lower() if command in _GGUF_POWERSHELL_FETCH_COMMANDS else word
-        if normalized_word.startswith("--"):
-            option_name, separator, _option_value = normalized_word.partition("=")
-            if option_name in _GGUF_FETCH_OPTIONS_WITH_VALUE:
-                return "attached" if separator else "separate"
-            return "none"
-
         option_name, separator, _option_value = normalized_word.partition("=")
         if option_name in _GGUF_FETCH_OPTIONS_WITH_VALUE:
             return "attached" if separator else "separate"
+        if normalized_word.startswith("--"):
+            return "none"
 
         short_options = normalized_word[1:]
-        value_options = cls._fetch_short_options_with_value(command)
+        value_options = _GGUF_FETCH_SHORT_OPTIONS_WITH_VALUE.get(command, frozenset())
         for index, option in enumerate(short_options):
             if option not in value_options:
                 continue
             return "separate" if index == len(short_options) - 1 else "attached"
         return "none"
-
-    @staticmethod
-    def _is_fetch_destination_option_with_value(word: str, command: str) -> bool:
-        option_name = word.split("=", 1)[0]
-        if command in _GGUF_POWERSHELL_FETCH_COMMANDS:
-            option_name = option_name.lower()
-        return option_name in _GGUF_FETCH_DESTINATION_OPTIONS_WITH_VALUE
-
-    @staticmethod
-    def _is_powershell_hashtable_option(word: str, command: str) -> bool:
-        return command in _GGUF_POWERSHELL_FETCH_COMMANDS and word.lower().split("=", 1)[0] == "-headers"
 
     @staticmethod
     def _skip_powershell_hashtable_value(words: list[str], index: int) -> int:
@@ -1911,67 +1636,51 @@ class GgufScanner(BaseScanner):
         same_segment_url_variables: set[str] = set()
         for command_index, word in enumerate(words):
             if cls._shell_command_name(word) != command:
-                name = cls._shell_url_variable_name(word)
-                if name is not None:
+                if name := cls._shell_url_variable_name(word):
                     same_segment_url_variables.add(name)
                 continue
-            available_url_variables = shell_url_variables | same_segment_url_variables
+            available = shell_url_variables | same_segment_url_variables
             index = command_index + 1
             while index < len(words):
                 candidate = words[index]
-                if cls._is_remote_url_token(candidate) or cls._shell_word_references_variable(
-                    candidate,
-                    available_url_variables,
+                index += 1
+                if cls._is_remote_url_token(candidate) or cls._shell_word_references_variable(candidate, available):
+                    return True
+                if not candidate.startswith("-"):
+                    break
+                if not any(character.isalnum() for character in candidate):
+                    continue
+                mode = cls._fetch_option_value_mode(candidate, command)
+                if mode == "none":
+                    if cls._has_remote_url(candidate):
+                        return True
+                    continue
+
+                option, separator, argument = candidate.partition("=")
+                if command in _GGUF_POWERSHELL_FETCH_COMMANDS:
+                    option = option.lower()
+                if not separator:
+                    if mode != "separate" or index >= len(words):
+                        continue
+                    if command in _GGUF_POWERSHELL_FETCH_COMMANDS and option == "-headers":
+                        index = cls._skip_powershell_hashtable_value(words, index)
+                        continue
+                    argument = words[index]
+                    index += 1
+                if option in _GGUF_FETCH_DESTINATION_OPTIONS_WITH_VALUE and (
+                    cls._is_remote_url_token(argument) or cls._shell_word_references_variable(argument, available)
                 ):
                     return True
-                if candidate.startswith("-"):
-                    if not any(character.isalnum() for character in candidate):
-                        index += 1
-                        continue
-                    value_mode = cls._fetch_option_value_mode(candidate, command)
-                    if value_mode == "none" and any(scheme in candidate.lower() for scheme in _GGUF_REMOTE_URL_SCHEMES):
-                        return True
-                    if value_mode != "none":
-                        if "=" in candidate:
-                            _option_name, option_value = candidate.split("=", 1)
-                            if cls._is_fetch_destination_option_with_value(candidate, command) and (
-                                cls._is_remote_url_token(option_value)
-                                or cls._shell_word_references_variable(option_value, available_url_variables)
-                            ):
-                                return True
-                            index += 1
-                            continue
-                        if value_mode == "separate":
-                            index += 1
-                        if (
-                            value_mode == "separate"
-                            and cls._is_fetch_destination_option_with_value(candidate, command)
-                            and index < len(words)
-                            and (
-                                cls._is_remote_url_token(words[index])
-                                or cls._shell_word_references_variable(words[index], available_url_variables)
-                            )
-                        ):
-                            return True
-                        if value_mode == "separate" and cls._is_powershell_hashtable_option(candidate, command):
-                            index = cls._skip_powershell_hashtable_value(words, index)
-                            continue
-                        if value_mode == "attached":
-                            index += 1
-                            continue
-                    index += 1
-                    continue
-                break
         return False
 
     @classmethod
-    def _has_fetch_command_with_url(cls, value: str, commands: tuple[str, ...]) -> bool:
+    def _has_fetch_command_with_url(cls, segments: list[list[str]], commands: tuple[str, ...]) -> bool:
         shell_url_variables: set[str] = set()
-        for segment in cls._shell_command_segments(value):
+        for segment in segments:
             for command in commands:
                 if cls._fetch_segment_has_remote_url(segment, command, shell_url_variables):
                     return True
-            shell_url_variables.update(cls._shell_url_variable_names(segment))
+            shell_url_variables.update(name for word in segment if (name := cls._shell_url_variable_name(word)))
         return False
 
     @staticmethod
@@ -2019,11 +1728,9 @@ class GgufScanner(BaseScanner):
             return not (after and (after.isalnum() or after in "._-"))
         return cls._has_token_boundary(value, position, token)
 
-    @staticmethod
-    def _api_argument_window(value: str, after_position: int) -> str | None:
-        open_position = after_position
-        while open_position < len(value) and value[open_position].isspace():
-            open_position += 1
+    @classmethod
+    def _api_argument_window(cls, value: str, after_position: int) -> str | None:
+        open_position = cls._next_nonspace_position(value, after_position)
         if open_position >= len(value) or value[open_position] != "(":
             return None
         end_limit = min(len(value), open_position + 2048)
@@ -2071,18 +1778,13 @@ class GgufScanner(BaseScanner):
     def _remote_url_assignments_truncated_before(assignments: _GgufRemoteUrlAssignments, position: int) -> bool:
         return assignments.truncated_after_position is not None and assignments.truncated_after_position < position
 
-    @classmethod
-    def _argument_window_uses_variable(cls, argument_window: str, names: set[str]) -> bool:
-        for name in names:
-            if not name:
-                continue
-            for position in cls._iter_substring_positions(argument_window, name):
-                if cls._has_token_boundary(argument_window, position, name):
-                    return True
-        return False
-
     @staticmethod
-    def _argument_window_variable_names(argument_window: str) -> set[str]:
+    def _argument_window_uses_variable(argument_window: str, names: set[str]) -> bool:
+        # Match whole tokens using the same boundaries as network API names.
+        return any(match[0] in names for match in re.finditer(r"[\w.-]+", argument_window))
+
+    @classmethod
+    def _argument_window_variable_names(cls, argument_window: str) -> set[str]:
         names: set[str] = set()
         quote: str | None = None
         escaped = False
@@ -2108,9 +1810,7 @@ class GgufScanner(BaseScanner):
             if name in {"false", "none", "true"}:
                 cursor = match.end()
                 continue
-            next_position = match.end()
-            while next_position < len(argument_window) and argument_window[next_position].isspace():
-                next_position += 1
+            next_position = cls._next_nonspace_position(argument_window, match.end())
             if next_position < len(argument_window) and argument_window[next_position] in {"=", "("}:
                 cursor = match.end()
                 continue
@@ -2155,26 +1855,24 @@ class GgufScanner(BaseScanner):
                 truncated_tokens.append(token)
             return True
 
-        for match in _GGUF_NETWORK_CLIENT_ALIAS_PATTERN.finditer(value):
-            module = match.group("module")
+        def add_client(match: re.Match[str], module: str) -> None:
+            methods = _GGUF_NETWORK_METHODS[module]
             alias = match.group("alias")
-            alias_was_truncated = False
-            for method in _GGUF_NETWORK_CLIENT_ALIAS_METHODS[module]:
-                alias_was_truncated = add_token(match.start(), f"{alias}.{method}") or alias_was_truncated
-            if alias_was_truncated and len(truncated_client_aliases) < _GGUF_NETWORK_REFERENCE_LIMIT:
-                truncated_client_aliases.append((alias, _GGUF_NETWORK_CLIENT_ALIAS_METHODS[module]))
+            truncated = False
+            for method in methods:
+                if add_token(match.start(), f"{alias}.{method}"):
+                    truncated = True
+            if truncated and len(truncated_client_aliases) < _GGUF_NETWORK_REFERENCE_LIMIT:
+                truncated_client_aliases.append((alias, methods))
 
+        for match in _GGUF_NETWORK_CLIENT_ALIAS_PATTERN.finditer(value):
+            add_client(match, match.group("module"))
         for match in _GGUF_URLLIB_REQUEST_ALIAS_PATTERN.finditer(value):
-            alias = match.group("alias")
-            alias_was_truncated = False
-            for method in _GGUF_NETWORK_CLIENT_ALIAS_METHODS["urllib.request"]:
-                alias_was_truncated = add_token(match.start(), f"{alias}.{method}") or alias_was_truncated
-            if alias_was_truncated and len(truncated_client_aliases) < _GGUF_NETWORK_REFERENCE_LIMIT:
-                truncated_client_aliases.append((alias, _GGUF_NETWORK_CLIENT_ALIAS_METHODS["urllib.request"]))
+            add_client(match, "urllib.request")
 
         for match in _GGUF_NETWORK_FUNCTION_IMPORT_PATTERN.finditer(value):
             module = match.group("module")
-            methods = _GGUF_NETWORK_CLIENT_ALIAS_METHODS[module]
+            methods = _GGUF_NETWORK_METHODS[module]
             for imported_name in match.group("imports").split(","):
                 parts = imported_name.strip().split()
                 if not parts:
@@ -2197,13 +1895,18 @@ class GgufScanner(BaseScanner):
         )
 
     @classmethod
-    def _argument_window_has_remote_variable_evidence(
+    def _api_call_fetches_url(
         cls,
         value: str,
-        argument_window: str,
         assignments: _GgufRemoteUrlAssignments,
         api_position: int,
+        after_position: int,
     ) -> bool:
+        argument_window = cls._api_argument_window(value, after_position)
+        if argument_window is None:
+            return False
+        if cls._has_remote_url(argument_window):
+            return True
         remote_url_variables = cls._remote_url_variable_names_before(assignments, api_position)
         if remote_url_variables and cls._argument_window_uses_variable(argument_window, remote_url_variables):
             return True
@@ -2232,25 +1935,11 @@ class GgufScanner(BaseScanner):
                     continue
                 if not cls._has_network_api_boundary(value, api_position, api_name):
                     continue
-                argument_window = cls._api_argument_window(value, api_position + len(api_name))
-                if argument_window is None:
-                    continue
-                if cls._has_remote_url(argument_window):
+                if cls._api_call_fetches_url(value, assignments, api_position, api_position + len(api_name)):
                     return True
-                if cls._argument_window_has_remote_variable_evidence(value, argument_window, assignments, api_position):
-                    return True
-        return cls._truncated_alias_call_remote_fetch_pattern(value, aliases, assignments)
 
-    @classmethod
-    def _truncated_alias_call_remote_fetch_pattern(
-        cls,
-        value: str,
-        aliases: _GgufNetworkApiAliases,
-        assignments: _GgufRemoteUrlAssignments,
-    ) -> bool:
-        if aliases.truncated_after_position is None:
-            return False
-
+        # A truncated import may reference a method beyond the token cap. Check a
+        # bounded number of calls, including those with whitespace around the dot.
         checked_calls = 0
         patterns: list[re.Pattern[str]] = []
         for alias, methods in aliases.truncated_client_aliases:
@@ -2273,35 +1962,21 @@ class GgufScanner(BaseScanner):
                 checked_calls += 1
                 if checked_calls > _GGUF_NETWORK_REFERENCE_LIMIT:
                     return False
-                argument_window = cls._api_argument_window(value, match.end() - 1)
-                if argument_window is None:
-                    continue
-                if cls._has_remote_url(argument_window):
-                    return True
-                if cls._argument_window_has_remote_variable_evidence(
-                    value, argument_window, assignments, match.start()
-                ):
+                if cls._api_call_fetches_url(value, assignments, match.start(), match.end() - 1):
                     return True
         return False
 
     @classmethod
-    def _shell_remote_fetch_pattern(cls, value: str) -> str | None:
+    def _remote_fetch_pattern(cls, value: str) -> str | None:
         value_lower = value.lower()
         if not cls._has_remote_url(value_lower):
             return None
-        if not _GGUF_SHELL_FETCH_COMMAND_PATTERN.search(value):
-            return None
+        if _GGUF_SHELL_FETCH_COMMAND_PATTERN.search(value):
+            segments = cls._shell_command_segments(value)
+            for pattern_name, commands in _GGUF_METADATA_SHELL_FETCH_COMMANDS:
+                if cls._has_fetch_command_with_url(segments, commands):
+                    return pattern_name
 
-        for pattern_name, commands in _GGUF_METADATA_SHELL_FETCH_COMMANDS:
-            if cls._has_fetch_command_with_url(value, commands):
-                return pattern_name
-        return None
-
-    @classmethod
-    def _network_api_remote_fetch_pattern(cls, value: str) -> str | None:
-        value_lower = value.lower()
-        if not cls._has_remote_url(value_lower):
-            return None
         if not any(marker in value_lower for marker in _GGUF_NETWORK_API_PREFILTERS):
             return None
 
@@ -2323,17 +1998,7 @@ class GgufScanner(BaseScanner):
                     min(len(value_lower), after_position + 2048),
                 ):
                     continue
-                argument_window = cls._api_argument_window(value_lower, after_position)
-                if argument_window is None:
-                    continue
-                if cls._has_remote_url(argument_window):
-                    return "network_api"
-                if cls._argument_window_has_remote_variable_evidence(
-                    value_lower,
-                    argument_window,
-                    remote_url_assignments,
-                    api_position,
-                ):
+                if cls._api_call_fetches_url(value_lower, remote_url_assignments, api_position, after_position):
                     return "network_api"
         if cls._truncated_alias_remote_fetch_pattern(value_lower, api_aliases, remote_url_assignments):
             return "network_api"
@@ -2392,14 +2057,12 @@ class GgufScanner(BaseScanner):
         value_lower = value.lower()
         if any(marker in value_lower for marker in _GGUF_NETWORK_API_PREFILTERS):
             return False
-        if cls._contains_path_traversal(value) or cls._destructive_rm_pattern(value):
-            return False
-        if cls._metadata_command_pattern(value) is not None:
+        if cls._contains_path_traversal(value) or cls._command_pattern(value):
             return False
 
         return not (
             "|" in value
-            and cls._text_may_contain_execution_sink(value_lower)
+            and _GGUF_EXECUTION_SINK_TOKEN.search(value_lower) is not None
             and cls._text_pipes_to_execution_sink(value)
         )
 
@@ -2425,37 +2088,29 @@ class GgufScanner(BaseScanner):
         if cls._contains_path_traversal(value):
             evidence.append({"evidence_type": "path_traversal", "pattern": "dot_dot_path_segment"})
 
-        if cls._destructive_rm_pattern(value):
-            evidence.append({"evidence_type": "command_execution", "pattern": "destructive_rm"})
-        else:
-            command_pattern = cls._metadata_command_pattern(value)
-            if command_pattern is not None:
-                evidence.append({"evidence_type": "command_execution", "pattern": command_pattern})
-
-        shell_remote_fetch_pattern = cls._shell_remote_fetch_pattern(value)
-        if shell_remote_fetch_pattern is not None:
-            evidence.append({"evidence_type": "remote_fetch", "pattern": shell_remote_fetch_pattern})
-            return evidence
-
-        network_remote_fetch_pattern = cls._network_api_remote_fetch_pattern(value)
-        if network_remote_fetch_pattern is not None:
-            evidence.append({"evidence_type": "remote_fetch", "pattern": network_remote_fetch_pattern})
-
+        if command := cls._command_pattern(value):
+            evidence.append({"evidence_type": "command_execution", "pattern": command})
+        if fetch := cls._remote_fetch_pattern(value):
+            evidence.append({"evidence_type": "remote_fetch", "pattern": fetch})
         return evidence
 
-    @classmethod
-    def _iter_metadata_strings(cls, value: Any) -> Iterable[tuple[str, str]]:
-        stack: list[tuple[str, Any]] = [("", value)]
-        while stack:
-            path, current = stack.pop()
-            if isinstance(current, str):
-                yield path, current
-                continue
-            if isinstance(current, list):
-                for index in range(len(current) - 1, -1, -1):
-                    item = current[index]
-                    item_path = f"{path}[{index}]" if path else f"[{index}]"
-                    stack.append((item_path, item))
+    @staticmethod
+    def _iter_metadata_strings(value: Any) -> Iterable[tuple[str, str]]:
+        if isinstance(value, str):
+            yield "", value
+        elif isinstance(value, list):
+            # Retain one iterator per level, even for million-item tokenizer arrays.
+            stack = [("", enumerate(value))]
+            while stack:
+                path, items = stack[-1]
+                for index, item in items:
+                    if isinstance(item, str):
+                        yield f"{path}[{index}]", item
+                    elif isinstance(item, list):
+                        stack.append((f"{path}[{index}]", enumerate(item)))
+                        break
+                else:
+                    stack.pop()
 
     def _report_metadata_value_security_checks(self, key: str, value: Any, result: ScanResult) -> None:
         if self._is_inert_tokenizer_array_key(key, value):
@@ -2515,43 +2170,36 @@ class GgufScanner(BaseScanner):
         if not duplicate_keys:
             return
 
-        self._mark_inconclusive(result, GGUF_DUPLICATE_METADATA_INCONCLUSIVE_REASON)
-        result.add_check(
+        self._report_inconclusive(
+            result,
+            GGUF_DUPLICATE_METADATA_INCONCLUSIVE_REASON,
             name="GGUF Duplicate Metadata Keys",
-            passed=False,
             message="Duplicate metadata keys have ambiguous consumer interpretation",
-            severity=IssueSeverity.INFO,
-            location=self.current_file_path,
             details={
                 "duplicate_keys": sorted(duplicate_keys),
                 "occurrences": duplicate_keys,
                 "analysis_incomplete": True,
                 "scan_outcome_reason": GGUF_DUPLICATE_METADATA_INCONCLUSIVE_REASON,
             },
-            rule_code=None,
         )
 
     def _report_parse_error(self, result: ScanResult, section: str, error: Exception) -> None:
         """Record an incomplete parse independently of actionable security findings."""
-        result.add_check(
+        self._report_inconclusive(
+            result,
+            GGUF_PARSE_INCONCLUSIVE_REASON,
             name=f"GGUF {section} Parsing",
-            passed=False,
             message=f"GGUF {section.lower()} parse error: {error}",
-            severity=IssueSeverity.INFO,
-            location=self.current_file_path,
             details={"error": str(error), "error_type": type(error).__name__},
             rule_code="S902",
         )
-        self._mark_inconclusive(result, GGUF_PARSE_INCONCLUSIVE_REASON)
 
     def _report_metadata_limit(self, result: ScanResult, message: str, **details: Any) -> None:
-        self._mark_inconclusive(result, GGUF_METADATA_LIMIT_INCONCLUSIVE_REASON)
-        result.add_check(
+        self._report_inconclusive(
+            result,
+            GGUF_METADATA_LIMIT_INCONCLUSIVE_REASON,
             name="GGUF Metadata Resource Limits",
-            passed=False,
             message=message,
-            severity=IssueSeverity.INFO,
-            location=self.current_file_path,
             details={
                 "max_metadata_keys": self.max_metadata_keys,
                 "max_metadata_bytes": self.max_metadata_bytes,
@@ -2562,17 +2210,14 @@ class GgufScanner(BaseScanner):
                 "scan_outcome_reason": GGUF_METADATA_LIMIT_INCONCLUSIVE_REASON,
                 **details,
             },
-            rule_code=None,
         )
 
     def _report_tensor_limit(self, result: ScanResult, declared_tensors: int, *, message: str | None = None) -> None:
-        self._mark_inconclusive(result, GGUF_TENSOR_LIMIT_INCONCLUSIVE_REASON)
-        result.add_check(
+        self._report_inconclusive(
+            result,
+            GGUF_TENSOR_LIMIT_INCONCLUSIVE_REASON,
             name="GGUF Tensor Resource Limits",
-            passed=False,
             message=message or f"File declares {declared_tensors} tensors, exceeding limit {self.max_tensors}",
-            severity=IssueSeverity.INFO,
-            location=self.current_file_path,
             details={
                 "declared_tensors": declared_tensors,
                 "max_tensors": self.max_tensors,
@@ -2580,7 +2225,6 @@ class GgufScanner(BaseScanner):
                 "analysis_incomplete": True,
                 "scan_outcome_reason": GGUF_TENSOR_LIMIT_INCONCLUSIVE_REASON,
             },
-            rule_code=None,
         )
 
     def _scan_embedded_chat_templates(self, templates: dict[str, str], result: ScanResult) -> None:
@@ -2608,17 +2252,8 @@ class GgufScanner(BaseScanner):
                     metadata["error"] = "Invalid GGUF magic bytes"
                     return metadata
 
-                version = struct.unpack("<I", f.read(4))[0]
-                tensor_count = struct.unpack("<Q", f.read(8))[0]
-                metadata_count = struct.unpack("<Q", f.read(8))[0]
-
-                metadata.update(
-                    {
-                        "gguf_version": version,
-                        "tensor_count": tensor_count,
-                        "metadata_count": metadata_count,
-                    }
-                )
+                version, tensor_count, metadata_count = _read_gguf_header(f)
+                metadata.update(gguf_version=version, tensor_count=tensor_count, metadata_count=metadata_count)
 
                 # Read metadata fields
                 gguf_metadata = {}
@@ -2639,11 +2274,7 @@ class GgufScanner(BaseScanner):
 
                 self._truncate_reported_metadata(gguf_metadata, metadata)
 
-                # Extract key model information
-                model_info = {}
-
-                # Common GGUF metadata keys
-                key_fields = [
+                key_fields = (
                     "general.name",
                     "general.architecture",
                     "general.quantization_version",
@@ -2653,12 +2284,8 @@ class GgufScanner(BaseScanner):
                     "tokenizer.ggml.model",
                     "tokenizer.ggml.tokens",
                     "tokenizer.chat_template",
-                ]
-
-                for field in key_fields:
-                    if field in gguf_metadata:
-                        model_info[field.replace(".", "_")] = gguf_metadata[field]
-
+                )
+                model_info = {key.replace(".", "_"): gguf_metadata[key] for key in key_fields if key in gguf_metadata}
                 if model_info:
                     metadata["model_info"] = model_info
 
@@ -2673,12 +2300,9 @@ class GgufScanner(BaseScanner):
                     }
                 )
 
-                # Security relevant info
-                if "tokenizer.chat_template" in gguf_metadata:
-                    template = gguf_metadata["tokenizer.chat_template"]
-                    if isinstance(template, str) and len(template) > 1000:
-                        metadata["large_chat_template"] = True
-                        metadata["chat_template_size"] = len(template)
+                template = gguf_metadata.get("tokenizer.chat_template")
+                if isinstance(template, str) and len(template) > 1000:
+                    metadata.update(large_chat_template=True, chat_template_size=len(template))
 
         except Exception as e:
             metadata["extraction_error"] = str(e)

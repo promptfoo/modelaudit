@@ -147,3 +147,44 @@ def test_size_units(size: int, label: str) -> None:
 def test_download_command_uses_repo_hint() -> None:
     steps = get_lfs_remediation_steps(repo_hint="org/model")
     assert any("huggingface-cli download org/model" in step for step in steps)
+
+
+def test_lfs_probe_uses_one_bounded_open_even_when_pointer_grows(tmp_path: Path) -> None:
+    from io import BytesIO
+
+    path = tmp_path / "model.bin"
+    path.write_bytes(_POINTER)
+    stream = BytesIO(_POINTER.ljust(8192, b"\n"))
+    with patch.object(Path, "open") as opened:
+        opened.return_value.__enter__.return_value = stream
+        assert check_lfs_pointer(path) == (True, None)
+        opened.assert_called_once_with("rb")
+    assert stream.tell() == LFS_MAX_POINTER_SIZE + 1
+
+
+def test_lfs_standalone_parser_accepts_another_version(tmp_path: Path) -> None:
+    path = tmp_path / "model.bin"
+    path.write_bytes(b"version alternate\roid sha256:abcd\rsize 12\r")
+    assert check_lfs_pointer(path) == (False, None)
+    assert parse_lfs_pointer(path) == LFSPointerInfo("alternate", "sha256:abcd", 12)
+
+
+def test_lfs_oversized_declaration_still_reports_missing_weights(tmp_path: Path) -> None:
+    path = tmp_path / "model.bin"
+    digits = "9" * 400
+    path.write_bytes(_HEADER + b"oid sha256:abc\nsize " + digits.encode() + b"\n")
+    result = scan_file(str(path))
+    assert result.scanner_name == "lfs_check"
+    assert not result.success
+    (issue,) = result.issues
+    assert issue.severity.value == "critical"
+    assert issue.details is not None
+    assert issue.details["expected_size_human"] == f"{digits} B"
+
+
+def test_pickle_with_embedded_pointer_cannot_hide_dangerous_global(tmp_path: Path) -> None:
+    path = tmp_path / "model.pkl"
+    path.write_bytes(b"cos\nsystem\n(Vnever-run\ntR." + _POINTER)
+    result = scan_file(str(path))
+    assert result.scanner_name == "pickle"
+    assert any(issue.rule_code == "S201" and issue.severity.value == "critical" for issue in result.issues)

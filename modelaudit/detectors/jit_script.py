@@ -17,10 +17,13 @@ import re
 import textwrap
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
 
 from modelaudit.detectors._jit_builtins import (
     _BUILTINS_MODULE_NAMES,
+    _SEQUENCE_LIMIT_REASON,
     _ClassInstanceBuiltinVisitor,
     _DangerousBuiltinCallVisitor,
     _visit_callable_defaults,
@@ -43,6 +46,12 @@ def create_jit_finding(**kwargs: Any) -> "JITScriptFinding":
     if "import_" in kwargs:
         kwargs["import"] = kwargs.pop("import_")
     return JITScriptFinding(**kwargs)
+
+
+# Preserve explicit nulls for callers using model_dump(exclude_unset=True).
+_finding = partial(
+    create_jit_finding, pattern=None, framework=None, code_snippet=None, operation=None, builtin=None, import_=None
+)
 
 
 # Dangerous TorchScript operations that can execute arbitrary code
@@ -253,22 +262,17 @@ _PRIORITY_CALL_MEMBER_NAMES = frozenset(
         "oledll",
     }
 )
-_PRIORITY_EMBEDDED_PYTHON_IMPORT_PATTERN = re.compile(
-    rb"(?m)^\s*(?:"
+_PYTHON_BOUNDARY = rb"(?<![A-Za-z0-9_'\".])"
+_PRIORITY_IMPORT = (
+    rb"(?:"
     rb"import\s+(?:[a-z_][\w.]*(?:\s+as\s+[a-z_]\w*)?\s*,(?:\s|\\\r?\n)*)*(?:"
     + _PRIORITY_EMBEDDED_PYTHON_MODULE_PATTERN
     + rb")(?:[.\s,]|$)|"
     rb"from\s+(?:" + _PRIORITY_EMBEDDED_PYTHON_MODULE_PATTERN + rb")(?:[.\s]|\\\r?\n|$)"
     rb")"
 )
-_PRIORITY_EMBEDDED_PYTHON_IMPORT_START_PATTERN = re.compile(
-    rb"(?<![A-Za-z0-9_'\".])(?:"
-    rb"import\s+(?:[a-z_][\w.]*(?:\s+as\s+[a-z_]\w*)?\s*,(?:\s|\\\r?\n)*)*(?:"
-    + _PRIORITY_EMBEDDED_PYTHON_MODULE_PATTERN
-    + rb")(?:[.\s,]|$)|"
-    rb"from\s+(?:" + _PRIORITY_EMBEDDED_PYTHON_MODULE_PATTERN + rb")(?:[.\s]|\\\r?\n|$)"
-    rb")"
-)
+_PRIORITY_EMBEDDED_PYTHON_IMPORT_PATTERN = re.compile(rb"(?m)^\s*" + _PRIORITY_IMPORT)
+_PRIORITY_EMBEDDED_PYTHON_IMPORT_START_PATTERN = re.compile(_PYTHON_BOUNDARY + _PRIORITY_IMPORT)
 _PASSIVE_PRIORITY_PRINT_ASSIGNMENT_PATTERN = re.compile(
     rb"([A-Za-z_]\w*)\s*=\s*print\s*\(\s*([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s*\)"
 )
@@ -279,9 +283,8 @@ _EMBEDDED_PYTHON_ASSIGNMENT_VALUE_LINE_PATTERN = (
     + str(_MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES).encode("ascii")
     + rb"}(?:\r?\n|$))"
 )
-_EMBEDDED_PYTHON_ASSIGNMENT_VALUE_START_PATTERN = (
-    rb"(?=[ \t]*(?:[A-Za-z0-9_\"'({\[\-+~.]|\\\r?\n))" + _EMBEDDED_PYTHON_ASSIGNMENT_VALUE_LINE_PATTERN
-)
+_ASSIGNMENT_VALUE = rb"[ \t]*(?:[A-Za-z0-9_\"'({\[\-+~.]|\\\r?\n)"
+_POSSIBLE_ASSIGNMENT = re.compile(b"=" + _ASSIGNMENT_VALUE)
 _EMBEDDED_PYTHON_CONTEXT_EXPR_BYTES_PATTERN = rb"[^\]\r\n#\x00-\x08\x0b-\x1f\x7f]+"
 _EMBEDDED_PYTHON_CONTEXT_ANNOTATION_PATTERN = rb"[^=\r\n#\x00-\x08\x0b-\x1f\x7f]+"
 _EMBEDDED_PYTHON_CONTEXT_ASSIGNMENT_LHS_PATTERN = (
@@ -290,38 +293,25 @@ _EMBEDDED_PYTHON_CONTEXT_ASSIGNMENT_LHS_PATTERN = (
     rb"[\(\[][A-Za-z_][^=\r\n#\x00-\x08\x0b-\x1f\x7f]*[\)\]])"
 )
 _EMBEDDED_PYTHON_BLOCK_PATTERN = re.compile(rb"def\s+\w+\s*\([^)]*\):[^}\x00]+|class\s+\w+[^}\x00]+")
-_EMBEDDED_PYTHON_START_PATTERN = re.compile(
-    rb"(?<![A-Za-z0-9_'\".])"
-    rb"(?:(?:async\s+)?def\s+\w+|class\s+\w+|import\s+[A-Za-z_][\w.]*|"
-    rb"from\s+[A-Za-z_][\w.]*(?:\s|\\\r?\n)+import|(?:globals|locals)\s*\()"
-    rb"|(?<![A-Za-z0-9_'\".])"
-    + _EMBEDDED_PYTHON_CONTEXT_ASSIGNMENT_LHS_PATTERN
-    + rb"\s*"
-    + _EMBEDDED_PYTHON_ASSIGNMENT_OPERATOR_PATTERN
-    + _EMBEDDED_PYTHON_ASSIGNMENT_VALUE_START_PATTERN
-    + rb"|(?<![A-Za-z0-9_'\".])(?:async\s+)?for\s+[^:\n]+:"
-    rb"|(?<![A-Za-z0-9_'\".])match\s+[^:\n]+:"
-    rb"|(?<![A-Za-z0-9_'\".])\(\s*lambda\b"
-    rb"|(?<![A-Za-z0-9_'\".])next\s*\("
+_ASSIGNMENT = _EMBEDDED_PYTHON_CONTEXT_ASSIGNMENT_LHS_PATTERN + rb"\s*" + _EMBEDDED_PYTHON_ASSIGNMENT_OPERATOR_PATTERN
+_ASSIGNMENT_START = _ASSIGNMENT + b"(?=" + _ASSIGNMENT_VALUE + b")" + _EMBEDDED_PYTHON_ASSIGNMENT_VALUE_LINE_PATTERN
+_STATEMENT_START = (
+    rb"(?:async\s+)?def\s+\w+|class\s+\w+|import\s+[A-Za-z_][\w.]*|"
+    rb"from\s+[A-Za-z_][\w.]*(?:\s|\\\r?\n)+import|(?:globals|locals)\s*\("
 )
+_LOOP_OR_CALL = rb"(?:async\s+)?for\s+[^:\n]+:|match\s+[^:\n]+:|\(\s*lambda\b|next\s*\("
+_EMBEDDED_PYTHON_START_PATTERN = re.compile(
+    _PYTHON_BOUNDARY + rb"(?:" + _STATEMENT_START + b"|" + _ASSIGNMENT_START + b"|" + _LOOP_OR_CALL + b")"
+)
+_NON_ASSIGNMENT_START = re.compile(_PYTHON_BOUNDARY + rb"(?:" + _STATEMENT_START + b"|" + _LOOP_OR_CALL + b")")
 _UNAMBIGUOUS_EMBEDDED_PYTHON_START_PATTERN = re.compile(
-    rb"(?:(?:async\s+)?def\s+\w+\s*[\[(]|"
-    rb"class\s+\w+\s*[\[(:]|"
+    rb"(?:async\s+)?def\s+\w+\s*[\[(]|class\s+\w+\s*[\[(:]|"
     rb"import\s+[A-Za-z_][\w.]*(?:\s*(?:,|as\b|\\\r?\n|\r?\n|$))|"
     rb"from\s+[A-Za-z_][\w.]*(?:\s|\\\r?\n)+import(?:\s|\\\r?\n)+(?:\(|[A-Za-z_*])|"
-    rb"(?:globals|locals)\s*\(|"
-    + _EMBEDDED_PYTHON_CONTEXT_ASSIGNMENT_LHS_PATTERN
-    + rb"\s*"
-    + _EMBEDDED_PYTHON_ASSIGNMENT_OPERATOR_PATTERN
-    + _EMBEDDED_PYTHON_ASSIGNMENT_VALUE_START_PATTERN
-    + rb"|(?:async\s+)?for\s+[^:\n]+:|match\s+[^:\n]+:|\(\s*lambda\b|next\s*\()"
+    rb"(?:globals|locals)\s*\(|" + _ASSIGNMENT_START + b"|" + _LOOP_OR_CALL
 )
 _EMBEDDED_PYTHON_CONTEXT_START_PATTERN = re.compile(
-    rb"(?<![A-Za-z0-9_'\".])(?:if\s+[^:\n]+\s*:|import\s+[A-Za-z_][\w.]*|from\s+[A-Za-z_][\w.]*|"
-    + _EMBEDDED_PYTHON_CONTEXT_ASSIGNMENT_LHS_PATTERN
-    + rb"\s*"
-    + _EMBEDDED_PYTHON_ASSIGNMENT_OPERATOR_PATTERN
-    + rb")"
+    _PYTHON_BOUNDARY + rb"(?:if\s+[^:\n]+\s*:|(?:import|from)\s+[A-Za-z_][\w.]*|" + _ASSIGNMENT + b")"
 )
 _EMBEDDED_PYTHON_COMPOUND_CONTEXT_START_PATTERN = re.compile(
     rb"(?<![A-Za-z0-9_'\".])if\s+[^:\n]+\s*:\s*(?:import|from)\s+"
@@ -342,9 +332,16 @@ _EmbeddedPythonCandidate = tuple[_EmbeddedPythonCandidateData, tuple[int, int], 
 _SelectedEmbeddedPythonCandidate = tuple[bytes, tuple[int, int], tuple[tuple[int, int], ...]]
 
 
+def _embedded_python_starts(data: bytes, offset: int = 0) -> Iterator[re.Match[bytes]]:
+    # All assignment operators end with "=" followed by a possible value.
+    # Otherwise avoid retrying a long dotted assignment target at every word.
+    pattern = _EMBEDDED_PYTHON_START_PATTERN if _POSSIBLE_ASSIGNMENT.search(data, offset) else _NON_ASSIGNMENT_START
+    return pattern.finditer(data, offset)
+
+
 def _embedded_python_start_offsets(data: bytes, start_offset: int) -> Iterator[int]:
     """Yield markers following source indentation or binary framing."""
-    for match in _EMBEDDED_PYTHON_START_PATTERN.finditer(data, start_offset):
+    for match in _embedded_python_starts(data, start_offset):
         cursor = match.start()
         while cursor > 0 and data[cursor - 1] in b" \t\r":
             cursor -= 1
@@ -436,6 +433,16 @@ def _is_redundant_forwarding_source_start(bounded: bytes, start: int) -> bool:
     )
 
 
+def _priority_sample(starts: set[int], budget: int) -> list[int]:
+    """Keep both ends when there are too many priority sites, giving an odd extra slot to the tail."""
+    ordered = sorted(starts)
+    if len(ordered) <= budget:
+        return ordered
+    leading = budget // 2
+    trailing = budget - leading
+    return ordered[:leading] + ordered[-trailing:]
+
+
 def _candidate_embedded_python_snippets(
     bounded: bytes,
     *,
@@ -443,20 +450,20 @@ def _candidate_embedded_python_snippets(
 ) -> list[_EmbeddedPythonCandidate]:
     candidates: list[_EmbeddedPythonCandidate] = []
     bounded_view = memoryview(bounded)
-    block_matches = list(_EMBEDDED_PYTHON_BLOCK_PATTERN.finditer(bounded))
-    block_spans = [match.span() for match in block_matches]
-    priority_block_starts = {
-        match.start()
-        for match in block_matches
-        if any(marker in match.group(0) for marker in _BUILTIN_ALIAS_CONTEXT_MARKERS)
-    }
+    block_spans: list[tuple[int, int]] = []
+    priority_block_starts: set[int] = set()
+    for block in _EMBEDDED_PYTHON_BLOCK_PATTERN.finditer(bounded):
+        block_spans.append(block.span())
+        block_data = block.group()
+        if any(marker in block_data for marker in _BUILTIN_ALIAS_CONTEXT_MARKERS):
+            priority_block_starts.add(block.start())
     priority_import_sites = _priority_import_sites(bounded)
     compound_import_ranges = [
         (header_start, import_offset)
         for import_offset, header_start in priority_import_sites
         if header_start is not None
     ]
-    compound_priority_starts: set[int] = set()
+    priority_starts: set[int] = set()
     continuation_header_starts: set[int] = set()
     for header_start, import_offset in compound_import_ranges:
         line_start = bounded.rfind(b"\n", 0, header_start) + 1
@@ -474,14 +481,14 @@ def _candidate_embedded_python_snippets(
             clause_keyword,
         )
         if clause_context:
-            compound_priority_starts.add(clause_context[0][0])
+            priority_starts.add(clause_context[0][0])
         elif clause_keyword in {b"else", b"elif", b"except", b"finally"}:
-            compound_priority_starts.add(import_offset)
+            priority_starts.add(import_offset)
         else:
-            compound_priority_starts.add(header_start)
-    ordinary_start_offsets: list[int] = []
+            priority_starts.add(header_start)
+    allowed_offsets = priority_starts.copy()
     compound_range_index = 0
-    for match in _EMBEDDED_PYTHON_START_PATTERN.finditer(bounded):
+    for match in _embedded_python_starts(bounded):
         start = match.start()
         if start in continuation_header_starts:
             continue
@@ -494,13 +501,8 @@ def _candidate_embedded_python_snippets(
             header_start, import_offset = compound_import_ranges[compound_range_index]
             if header_start < start <= import_offset:
                 continue
-        ordinary_start_offsets.append(start)
-    all_start_offsets = sorted(
-        {
-            *ordinary_start_offsets,
-            *compound_priority_starts,
-        }
-    )
+        allowed_offsets.add(start)
+    all_start_offsets = sorted(allowed_offsets)
     if (
         all_start_offsets
         and b"__future__" in bounded
@@ -509,105 +511,63 @@ def _candidate_embedded_python_snippets(
     ):
         span = (all_start_offsets[0], len(bounded))
         return [(bounded[span[0] : span[1]], span, (span,))]
-    priority_offsets = _priority_import_offsets(bounded, start_offsets=all_start_offsets)
-    priority_starts = set(compound_priority_starts)
+    priority_offsets = [
+        offset for offset, header in priority_import_sites if offset in allowed_offsets or header in allowed_offsets
+    ]
     for priority_offset in priority_offsets[: _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPETS + 1]:
-        insertion_index = bisect_right(all_start_offsets, priority_offset)
-        if insertion_index == 0:
-            continue
-        priority_starts.add(all_start_offsets[insertion_index - 1])
-        if insertion_index >= 2:
-            priority_starts.add(all_start_offsets[insertion_index - 2])
+        stop = bisect_right(all_start_offsets, priority_offset)
+        priority_starts.update(all_start_offsets[max(0, stop - 2) : stop])
     start_offsets: list[int] = []
     for start in all_start_offsets:
-        line_end = bounded.find(b"\n", start)
-        line = bounded[start : line_end if line_end >= 0 else len(bounded)]
-        if start not in priority_starts and _is_redundant_forwarding_source_start(bounded, start):
-            continue
-        if (
-            start not in priority_starts
-            and priority_offsets
-            and start > priority_offsets[0]
-            and _simple_late_binding_name(line) is not None
-        ):
-            continue
+        if start not in priority_starts:
+            if _is_redundant_forwarding_source_start(bounded, start):
+                continue
+            if priority_offsets and start > priority_offsets[0]:
+                line_end = bounded.find(b"\n", start)
+                line = bounded[start : line_end if line_end >= 0 else len(bounded)]
+                if _simple_late_binding_name(line) is not None:
+                    continue
         start_offsets.append(start)
-    if len(start_offsets) > _MAX_EMBEDDED_PYTHON_SOURCE_START_PROBES:
-        selected_required_starts = sorted(priority_starts)
-        if len(selected_required_starts) > _MAX_EMBEDDED_PYTHON_SOURCE_START_PROBES:
-            leading_starts = _MAX_EMBEDDED_PYTHON_SOURCE_START_PROBES // 2
-            trailing_starts = _MAX_EMBEDDED_PYTHON_SOURCE_START_PROBES - leading_starts
-            selected_required_starts = [
-                *selected_required_starts[:leading_starts],
-                *selected_required_starts[-trailing_starts:],
-            ]
-        block_budget = _MAX_EMBEDDED_PYTHON_SOURCE_START_PROBES - len(selected_required_starts)
-        required_block_starts = sorted(priority_block_starts - priority_starts)
-        if block_budget <= 0:
-            required_block_starts = []
-        elif len(required_block_starts) > block_budget:
-            leading_blocks = block_budget // 2
-            required_block_starts = [
-                *required_block_starts[:leading_blocks],
-                *required_block_starts[-(block_budget - leading_blocks) :],
-            ]
-        selected_required_starts.extend(required_block_starts)
-        selected_required = set(selected_required_starts)
-        ordinary_budget = _MAX_EMBEDDED_PYTHON_SOURCE_START_PROBES - len(selected_required)
-        start_offsets = sorted(
-            [
-                *selected_required,
-                *[start for start in start_offsets if start not in selected_required][:ordinary_budget],
-            ]
-        )
+    budget = _MAX_EMBEDDED_PYTHON_SOURCE_START_PROBES
+    if len(start_offsets) > budget:
+        required = set(_priority_sample(priority_starts, budget))
+        if len(required) < budget:
+            required.update(_priority_sample(priority_block_starts - priority_starts, budget - len(required)))
+        ordinary = [start for start in start_offsets if start not in required]
+        start_offsets = sorted(required.union(ordinary[: budget - len(required)]))
 
     if include_full_source:
         span = (0, len(bounded))
         candidates.append((bounded, span, (span,)))
 
     selected_start_offsets = set(start_offsets)
-    for match in block_matches:
-        span = match.span()
-        if span[0] not in selected_start_offsets or (include_full_source and span[0] == 0):
-            continue
-        candidates.append((bounded_view[span[0] : span[1]], span, (span,)))
+    for span in block_spans:
+        if span[0] in selected_start_offsets and not (include_full_source and span[0] == 0):
+            candidates.append((bounded_view[span[0] : span[1]], span, (span,)))
 
+    prioritized_starts = priority_starts | priority_block_starts
     for start in start_offsets:
         if include_full_source and start == 0:
             continue
-        if any(block_start < start < block_end for block_start, block_end in block_spans):
+        # finditer yields disjoint spans. Only the preceding block can enclose this start.
+        index = bisect_left(block_spans, (start, 0))
+        if index and start < block_spans[index - 1][1]:
             continue
-        matching_block = next(
-            ((block_start, block_end) for block_start, block_end in block_spans if block_start == start),
-            None,
-        )
-        if matching_block is not None and start not in priority_starts:
-            block_start, block_end = matching_block
-            if not any(marker in bounded[block_start:block_end] for marker in _BUILTIN_ALIAS_CONTEXT_MARKERS):
-                continue
+        if index < len(block_spans) and block_spans[index][0] == start and start not in prioritized_starts:
+            continue
         candidate_start = _candidate_start_with_enclosing_header(bounded, start)
         span = (candidate_start, len(bounded))
         candidates.append((bounded_view[candidate_start:], span, (span,)))
 
-    preserved_prefix = candidates[:1] if include_full_source else []
-    prioritized_starts = priority_starts | priority_block_starts
-    remaining_candidates = candidates[len(preserved_prefix) :]
-    remaining_candidates.sort(key=lambda candidate: (candidate[1][0] not in prioritized_starts, candidate[1][0]))
-    candidates = [*preserved_prefix, *remaining_candidates]
+    prefix_length = 1 if include_full_source else 0
+    candidates[prefix_length:] = sorted(
+        candidates[prefix_length:], key=lambda candidate: (candidate[1][0] not in prioritized_starts, candidate[1][0])
+    )
     return candidates
 
 
-def _priority_import_offsets(
-    bounded: bytes,
-    *,
-    start_offsets: list[int] | None = None,
-) -> list[int]:
-    allowed_offsets = set(start_offsets) if start_offsets is not None else None
-    return [
-        offset
-        for offset, header_start in _priority_import_sites(bounded)
-        if allowed_offsets is None or offset in allowed_offsets or header_start in allowed_offsets
-    ]
+def _priority_import_offsets(bounded: bytes) -> list[int]:
+    return [offset for offset, _header in _priority_import_sites(bounded)]
 
 
 def _same_line_compound_header_start(prefix: bytes, line_start: int) -> int | None:
@@ -1188,13 +1148,7 @@ def _unsafe_typed_member_aliases(
             _replay_static_update_items(update, record_item, invalidate_unknown)
 
         reference = _simple_reference_name(call.func)
-        evicted_name = _static_sys_modules_eviction_name(
-            call,
-            set(sys_aliases),
-            set(sys_modules_aliases),
-            set(sys_modules_pop_aliases),
-            set(sys_modules_clear_aliases),
-        )
+        evicted_name = module_aliases.eviction(call)
         if evicted_name is not None:
             invalidate_cached_typed_identity(evicted_name)
             return
@@ -1683,11 +1637,6 @@ def _priority_alias_usage_lines(
     forwarded_safe_names: set[str] = set()
     runpy_member_state_spans: dict[str, list[tuple[int, int]]] = {}
     fail_closed_runpy_members: set[str] = set()
-    runpy_namespace_update_aliases: dict[str, str] = {}
-    runpy_namespace_setitem_aliases: dict[str, str] = {}
-    runpy_namespace_setdefault_aliases: dict[str, str] = {}
-    runpy_namespace_delete_aliases: dict[str, str] = {}
-    runpy_descriptor_delete_aliases: set[str] = set()
     definitely_deleted_runpy_members: set[str] = set()
     uncertain_runpy_namespace_names: set[str] = set()
     shadowed_descriptor_names: set[str] = set()
@@ -1903,14 +1852,15 @@ def _priority_alias_usage_lines(
             return None
         return late_definitions[name][definition_index]
 
-    def mapping_owner(node: ast.AST) -> str | None:
+    def mapping_owner(node: ast.AST, owners: Collection[str] = retained_alias_names) -> str | None:
         if isinstance(node, ast.Name):
-            return typed_member_mapping_aliases.get(node.id)
+            owner = typed_member_mapping_aliases.get(node.id)
+            return owner if owner in owners else None
         if (
             isinstance(node, ast.Attribute)
             and node.attr == "__dict__"
             and isinstance(node.value, ast.Name)
-            and node.value.id in retained_alias_names
+            and node.value.id in owners
         ):
             return node.value.id
         if (
@@ -1918,7 +1868,7 @@ def _priority_alias_usage_lines(
             and is_active_builtin_helper(_simple_reference_name(node.func), "vars")
             and len(node.args) == 1
             and isinstance(node.args[0], ast.Name)
-            and node.args[0].id in retained_alias_names
+            and node.args[0].id in owners
         ):
             return node.args[0].id
         return None
@@ -1981,140 +1931,152 @@ def _priority_alias_usage_lines(
             if tracked is not None:
                 tracked_keys.add(tracked)
 
-        if tree is None:
-            return tracked_keys
+        if tree is not None:
+            tracked_keys.update(typed_member_writes(tree, deleted_members=deleted_members))
+        return tracked_keys
 
-        def static_member_reference(owner: str | None, key: ast.AST | None) -> str | None:
+    def typed_member_writes(
+        tree: ast.Module, *, deleted_members: Collection[str] = (), proof_keys: set[str] | None = None
+    ) -> dict[str, bool]:
+        """Discover possible writes, or prove which members are assigned only print.
+
+        Discovery includes incomplete calls and unpacking. The proof can see a
+        wider statement and checks actual values for all requested keys at once.
+        """
+        proving = proof_keys is not None
+        owners = {key.partition(".")[0] for key in proof_keys} if proof_keys is not None else retained_alias_names
+        writes: dict[str, bool] = {}
+        # One name may have overlapping alias interpretations. For a given call
+        # the first matching alias takes precedence for each member in the proof.
+        handled_by_alias: set[str] = set()
+
+        def record(
+            owner: str | None,
+            key: str | ast.AST | None,
+            value: ast.AST | None,
+            *,
+            default: bool = False,
+            alias: bool = False,
+        ) -> None:
             if owner is None or key is None:
-                return None
-            member_name = _static_getattr_member_name(key)
-            return (
-                f"{owner}.{member_name}"
-                if member_name is not None and member_name in _TYPED_STATE_MEMBER_NAMES
-                else None
-            )
+                return
+            member = key if isinstance(key, str) else _static_getattr_member_name(key)
+            if member not in _TYPED_STATE_MEMBER_NAMES:
+                return
+            reference = f"{owner}.{member}"
+            if proof_keys is None:
+                if not default or reference in deleted_members:
+                    writes[reference] = False
+            elif reference in proof_keys and reference not in handled_by_alias:
+                is_print = isinstance(value, ast.Name) and value.id == "print"
+                writes[reference] = writes.get(reference, True) and is_print
+                if alias:
+                    handled_by_alias.add(reference)
 
-        def record_target(target: ast.AST) -> None:
+        def record_target(target: ast.AST, value: ast.AST | None) -> None:
             if isinstance(target, (ast.Tuple, ast.List)):
-                for element in target.elts:
-                    record_target(element)
-                return
-            if isinstance(target, ast.Starred):
-                record_target(target.value)
-                return
-            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
-                tracked = tracked_reference(target.value.id.encode("utf-8"), target.attr.encode("utf-8"))
-                if tracked is not None:
-                    tracked_keys.add(tracked)
+                if not proving:
+                    for element in target.elts:
+                        record_target(element, None)
+                elif isinstance(value, (ast.Tuple, ast.List)):
+                    for element, item in zip(target.elts, value.elts, strict=False):
+                        record_target(element, item)
+            elif isinstance(target, ast.Starred) and not proving:
+                record_target(target.value, None)
+            elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id in owners:
+                record(target.value.id, target.attr, value)
             elif isinstance(target, ast.Subscript):
-                static_reference = static_member_reference(mapping_owner(target.value), target.slice)
-                if static_reference is not None:
-                    tracked_keys.add(static_reference)
+                record(mapping_owner(target.value, owners), target.slice, value)
 
-        def record_call(node: ast.Call) -> None:
-            if isinstance(node.func, ast.Attribute) and node.func.attr in {"__setitem__", "setdefault"} and node.args:
-                static_reference = static_member_reference(mapping_owner(node.func.value), node.args[0])
-                if static_reference is not None and (
-                    node.func.attr != "setdefault" or static_reference in deleted_members
-                ):
-                    tracked_keys.add(static_reference)
-            helper_reference = _simple_reference_name(node.func)
+        def record_update(owner: str, argument: ast.AST) -> None:
+            for key, value in _runpy_static_update_items(argument) or []:
+                record(owner, key, value)
+
+        def record_call(call: ast.Call) -> None:
+            func, args = call.func, call.args
             if (
-                is_active_builtin_helper(helper_reference, "setattr")
-                and len(node.args) >= 2
-                and isinstance(node.args[0], ast.Name)
+                is_active_builtin_helper(_simple_reference_name(func), "setattr")
+                and len(args) >= 2
+                and isinstance(args[0], ast.Name)
             ):
-                static_reference = static_member_reference(node.args[0].id, node.args[1])
-                if static_reference is not None:
-                    tracked_keys.add(static_reference)
-            if (
-                isinstance(node.func, ast.Name)
-                and node.func.id in typed_member_setdefault_aliases
-                and len(node.args) >= 2
-            ):
-                static_reference = static_member_reference(typed_member_setdefault_aliases[node.func.id], node.args[0])
-                if static_reference is not None and static_reference in deleted_members:
-                    tracked_keys.add(static_reference)
-            if isinstance(node.func, ast.Name) and node.func.id in typed_member_setitem_aliases and len(node.args) >= 2:
-                static_reference = static_member_reference(typed_member_setitem_aliases[node.func.id], node.args[0])
-                if static_reference is not None:
-                    tracked_keys.add(static_reference)
-            if (
-                isinstance(node.func, ast.Name)
-                and node.func.id in typed_member_descriptor_setdefault_aliases
-                and len(node.args) >= 3
-            ):
-                static_reference = static_member_reference(mapping_owner(node.args[0]), node.args[1])
-                if static_reference is not None and static_reference in deleted_members:
-                    tracked_keys.add(static_reference)
-            update_owner: str | None = None
-            update_arguments = node.args
-            if isinstance(node.func, ast.Name) and node.func.id in typed_member_update_aliases:
-                update_owner = typed_member_update_aliases[node.func.id]
-            if isinstance(node.func, ast.Attribute) and node.func.attr in {
-                "update",
-                "__ior__",
-                "__setitem__",
-                "setdefault",
-            }:
-                update_owner = mapping_owner(node.func.value)
-                descriptor_name = _simple_reference_name(node.func.value)
+                if len(args) >= 3:
+                    record(args[0].id, args[1], args[2], alias=True)
+                elif not proving:
+                    record(args[0].id, args[1], None)
+            if isinstance(func, ast.Name):
+                name = func.id
+                if len(args) >= 2:
+                    record(typed_member_setdefault_aliases.get(name), args[0], args[1], default=True, alias=True)
+                    if name in typed_member_setitem_aliases:
+                        record(typed_member_setitem_aliases[name], args[0], args[1])
+                        if proving:
+                            return
+                if name in typed_member_descriptor_setdefault_aliases and len(args) >= 3:
+                    record(mapping_owner(args[0], owners), args[1], args[2], default=True, alias=True)
+                update_owner = typed_member_update_aliases.get(name)
+                if update_owner is not None and update_owner in owners:
+                    record_mapping_call(update_owner, "update", args, call.keywords)
+            elif isinstance(func, ast.Attribute) and func.attr in {"update", "__ior__", "__setitem__", "setdefault"}:
+                owner = mapping_owner(func.value, owners)
+                if owner is not None:
+                    record_mapping_call(owner, func.attr, args, call.keywords)
+                    if not proving or len(owners) == 1:
+                        return
+                descriptor = _simple_reference_name(func.value)
                 if (
-                    update_owner is None
-                    and descriptor_name in builtin_dict_descriptor_aliases
-                    and descriptor_name not in shadowed_descriptor_names | uncertain_descriptor_names
-                    and node.args
+                    args
+                    and descriptor in builtin_dict_descriptor_aliases
+                    and descriptor not in shadowed_descriptor_names | uncertain_descriptor_names
                 ):
-                    update_owner = mapping_owner(node.args[0])
-                    update_arguments = node.args[1:]
-            if update_owner is None:
+                    other = mapping_owner(args[0], owners)
+                    if other is not None and other != owner:
+                        record_mapping_call(other, func.attr, args[1:], call.keywords, descriptor=True)
+
+        def record_mapping_call(
+            owner: str, method: str, args: list[ast.expr], keywords: list[ast.keyword], *, descriptor: bool = False
+        ) -> None:
+            if method in {"__setitem__", "setdefault"}:
+                if len(args) >= 2:
+                    record(owner, args[0], args[1], default=method == "setdefault")
+                elif args and not descriptor and not proving:
+                    record(owner, args[0], None, default=method == "setdefault")
                 return
-            if isinstance(node.func, ast.Attribute) and node.func.attr in {"__setitem__", "setdefault"}:
-                if len(update_arguments) >= 2:
-                    static_reference = static_member_reference(update_owner, update_arguments[0])
-                    if static_reference is not None and (
-                        node.func.attr == "__setitem__" or static_reference in deleted_members
-                    ):
-                        tracked_keys.add(static_reference)
-                return
-            for argument in update_arguments:
-                for static_key_node, _value in _runpy_static_update_items(argument) or []:
-                    static_reference = static_member_reference(update_owner, static_key_node)
-                    if static_reference is not None:
-                        tracked_keys.add(static_reference)
-            for keyword in node.keywords:
+            for argument in args:
+                record_update(owner, argument)
+            for keyword in keywords:
                 if keyword.arg is not None:
-                    static_reference = tracked_reference(update_owner.encode("utf-8"), keyword.arg.encode("utf-8"))
-                    if static_reference is not None:
-                        tracked_keys.add(static_reference)
+                    record(owner, keyword.arg, keyword.value)
                 elif isinstance(keyword.value, ast.Dict):
-                    for static_keyword_key_node in keyword.value.keys:
-                        static_reference = static_member_reference(update_owner, static_keyword_key_node)
-                        if static_reference is not None:
-                            tracked_keys.add(static_reference)
+                    for key, value in zip(keyword.value.keys, keyword.value.values, strict=True):
+                        record(owner, key, value)
 
         for ast_statement in _deterministically_executed_statements(tree.body):
             if isinstance(ast_statement, ast.Assign):
                 for target in ast_statement.targets:
-                    record_target(target)
+                    record_target(target, ast_statement.value)
             elif isinstance(ast_statement, ast.AnnAssign):
-                record_target(ast_statement.target)
-            elif isinstance(ast_statement, ast.AugAssign) and isinstance(ast_statement.op, ast.BitOr):
-                augmented_owner = mapping_owner(ast_statement.target)
-                if augmented_owner is not None:
-                    for key, _value in _runpy_static_update_items(ast_statement.value) or []:
-                        static_reference = static_member_reference(augmented_owner, key)
-                        if static_reference is not None:
-                            tracked_keys.add(static_reference)
+                record_target(ast_statement.target, ast_statement.value)
+            elif (
+                isinstance(ast_statement, ast.AugAssign)
+                and isinstance(ast_statement.op, ast.BitOr)
+                and (owner := mapping_owner(ast_statement.target, owners)) is not None
+            ):
+                record_update(owner, ast_statement.value)
             elif (
                 isinstance(ast_statement, (ast.For, ast.AsyncFor))
                 and _static_late_iter_truth(ast_statement.iter) is not False
             ):
-                record_target(ast_statement.target)
+                loop_value = (
+                    ast_statement.iter.elts[0]
+                    if isinstance(ast_statement.iter, (ast.List, ast.Tuple)) and len(ast_statement.iter.elts) == 1
+                    else None
+                )
+                record_target(ast_statement.target, loop_value)
             elif isinstance(ast_statement, (ast.With, ast.AsyncWith)):
                 for item in ast_statement.items:
-                    if item.optional_vars is not None:
-                        record_target(item.optional_vars)
+                    if item.optional_vars is None:
+                        continue
+                    record_target(item.optional_vars, None)
             for value in _deterministically_evaluated_statement_expressions(
                 ast_statement, evaluate_annotations=not deferred_annotations
             ):
@@ -2122,7 +2084,8 @@ def _priority_alias_usage_lines(
                     value, eager_generator_consumers=canonical_eager_generator_consumer_aliases
                 ):
                     record_call(call)
-        return tracked_keys
+                    handled_by_alias.clear()
+        return writes
 
     def typed_member_delete_keys(tree: ast.Module | None) -> set[str]:
         if tree is None:
@@ -2205,181 +2168,21 @@ def _priority_alias_usage_lines(
         signatures = typed_member_state_signatures.get(reference, [])
         return tuple(signatures[: len(spans)])
 
-    def typed_member_state_is_proven_safe(tree: ast.Module | None, offset: int, reference: str) -> bool:
-        if tree is None or "print" in shadowed_truthy_builtin_names:
-            return False
-        owner, _separator, member = reference.partition(".")
+    print_assignment = re.compile(rb"(?m)(?<![.\w])print\s*(?::[^=\n]+)?=")
 
-        def is_builtin_print(node: ast.AST | None) -> bool:
-            return (
-                isinstance(node, ast.Name)
-                and node.id == "print"
-                and "print" not in late_definitions
-                and "print" not in fail_closed_dangerous_names
-                and "print" not in forwarded_rule_codes
-                and re.search(rb"(?m)(?<![.\w])print\s*(?::[^=\n]+)?=", candidate[:offset]) is None
-            )
-
-        def is_tracked_member_key(node: ast.AST | None) -> bool:
-            return node is not None and _static_getattr_member_name(node) == member
-
-        def mapping_targets_owner(node: ast.AST) -> bool:
-            if isinstance(node, ast.Name):
-                return typed_member_mapping_aliases.get(node.id) == owner
-            return (
-                isinstance(node, ast.Attribute)
-                and node.attr == "__dict__"
-                and isinstance(node.value, ast.Name)
-                and node.value.id == owner
-            ) or (
-                isinstance(node, ast.Call)
-                and is_active_builtin_helper(_simple_reference_name(node.func), "vars")
-                and len(node.args) == 1
-                and isinstance(node.args[0], ast.Name)
-                and node.args[0].id == owner
-            )
-
-        tracked_values: list[ast.AST | None] = []
-
-        def record_target_value(target: ast.AST, value: ast.AST | None) -> None:
-            if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
-                for element, element_value in zip(target.elts, value.elts, strict=False):
-                    record_target_value(element, element_value)
-                return
-            if isinstance(target, ast.Starred):
-                return
-            if (
-                isinstance(target, ast.Attribute)
-                and isinstance(target.value, ast.Name)
-                and target.value.id == owner
-                and target.attr == member
-            ) or (
-                isinstance(target, ast.Subscript)
-                and mapping_targets_owner(target.value)
-                and is_tracked_member_key(target.slice)
-            ):
-                tracked_values.append(value)
-
-        def record_call(call: ast.Call) -> None:
-            if (
-                is_active_builtin_helper(_simple_reference_name(call.func), "setattr")
-                and len(call.args) >= 3
-                and isinstance(call.args[0], ast.Name)
-                and call.args[0].id == owner
-                and is_tracked_member_key(call.args[1])
-            ):
-                tracked_values.append(call.args[2])
-                return
-            if (
-                isinstance(call.func, ast.Name)
-                and call.func.id in typed_member_setdefault_aliases
-                and len(call.args) >= 2
-                and typed_member_setdefault_aliases[call.func.id] == owner
-                and is_tracked_member_key(call.args[0])
-            ):
-                tracked_values.append(call.args[1])
-                return
-            if isinstance(call.func, ast.Name) and call.func.id in typed_member_setitem_aliases and len(call.args) >= 2:
-                if typed_member_setitem_aliases[call.func.id] == owner and is_tracked_member_key(call.args[0]):
-                    tracked_values.append(call.args[1])
-                return
-            if (
-                isinstance(call.func, ast.Name)
-                and call.func.id in typed_member_descriptor_setdefault_aliases
-                and len(call.args) >= 3
-                and mapping_targets_owner(call.args[0])
-                and is_tracked_member_key(call.args[1])
-            ):
-                tracked_values.append(call.args[2])
-                return
-            if (
-                isinstance(call.func, ast.Attribute)
-                and call.func.attr in {"__setitem__", "setdefault"}
-                and len(call.args) >= 2
-                and mapping_targets_owner(call.func.value)
-                and is_tracked_member_key(call.args[0])
-            ):
-                tracked_values.append(call.args[1])
-                return
-            update_owner_matches = False
-            update_arguments = call.args
-            if isinstance(call.func, ast.Name) and call.func.id in typed_member_update_aliases:
-                update_owner_matches = typed_member_update_aliases[call.func.id] == owner
-            if isinstance(call.func, ast.Attribute) and call.func.attr in {
-                "update",
-                "__ior__",
-                "__setitem__",
-                "setdefault",
-            }:
-                update_owner_matches = mapping_targets_owner(call.func.value)
-                descriptor_name = _simple_reference_name(call.func.value)
-                if (
-                    not update_owner_matches
-                    and descriptor_name in builtin_dict_descriptor_aliases
-                    and descriptor_name not in shadowed_descriptor_names | uncertain_descriptor_names
-                    and call.args
-                ):
-                    update_owner_matches = mapping_targets_owner(call.args[0])
-                    update_arguments = call.args[1:]
-            if not update_owner_matches:
-                return
-            if isinstance(call.func, ast.Attribute) and call.func.attr in {"__setitem__", "setdefault"}:
-                if len(update_arguments) >= 2 and is_tracked_member_key(update_arguments[0]):
-                    tracked_values.append(update_arguments[1])
-                return
-            for argument in update_arguments:
-                tracked_values.extend(
-                    value for key, value in _runpy_static_update_items(argument) or [] if is_tracked_member_key(key)
-                )
-            for keyword in call.keywords:
-                if keyword.arg == member:
-                    tracked_values.append(keyword.value)
-                elif keyword.arg is None and isinstance(keyword.value, ast.Dict):
-                    tracked_values.extend(
-                        value
-                        for key, value in zip(keyword.value.keys, keyword.value.values, strict=True)
-                        if is_tracked_member_key(key)
-                    )
-
-        for ast_statement in _deterministically_executed_statements(tree.body):
-            if isinstance(ast_statement, ast.Assign):
-                for target in ast_statement.targets:
-                    record_target_value(target, ast_statement.value)
-            elif isinstance(ast_statement, ast.AnnAssign):
-                record_target_value(ast_statement.target, ast_statement.value)
-            elif (
-                isinstance(ast_statement, ast.AugAssign)
-                and isinstance(ast_statement.op, ast.BitOr)
-                and mapping_targets_owner(ast_statement.target)
-            ):
-                tracked_values.extend(
-                    value
-                    for key, value in _runpy_static_update_items(ast_statement.value) or []
-                    if is_tracked_member_key(key)
-                )
-            elif (
-                isinstance(ast_statement, (ast.For, ast.AsyncFor))
-                and _static_late_iter_truth(ast_statement.iter) is not False
-            ):
-                loop_value = (
-                    ast_statement.iter.elts[0]
-                    if isinstance(ast_statement.iter, (ast.List, ast.Tuple)) and len(ast_statement.iter.elts) == 1
-                    else None
-                )
-                record_target_value(ast_statement.target, loop_value)
-            elif isinstance(ast_statement, (ast.With, ast.AsyncWith)):
-                for item in ast_statement.items:
-                    if item.optional_vars is None:
-                        continue
-                    record_target_value(item.optional_vars, None)
-            for value in _deterministically_evaluated_statement_expressions(
-                ast_statement, evaluate_annotations=not deferred_annotations
-            ):
-                for call in _deterministically_executed_expression_calls(
-                    value, eager_generator_consumers=canonical_eager_generator_consumer_aliases
-                ):
-                    record_call(call)
-        return bool(tracked_values) and all(is_builtin_print(value) for value in tracked_values)
+    def proven_print_writes(tree: ast.Module | None, offset: int, keys: set[str]) -> set[str]:
+        if (
+            tree is None
+            or "print" in shadowed_truthy_builtin_names
+            or "print" in late_definitions
+            or "print" in fail_closed_dangerous_names
+            or "print" in forwarded_rule_codes
+        ):
+            return set()
+        proven = {key for key, only_print in typed_member_writes(tree, proof_keys=keys).items() if only_print}
+        if proven and print_assignment.search(candidate, 0, offset):
+            return set()
+        return proven
 
     def typed_member_write_is_inert_forwarding(statement: bytes, reference: str | None) -> bool:
         if reference is None:
@@ -2636,11 +2439,21 @@ def _priority_alias_usage_lines(
             else:
                 shadowed_descriptor_names.add("builtins.dict")
 
+    runpy = _RunpyBindings(
+        shadowed_descriptors=shadowed_descriptor_names,
+        builtins_names=builtins_alias_names,
+        shadowed_helpers=shadowed_builtin_helper_names,
+        helpers=canonical_builtin_helper_aliases,
+        dict_aliases=builtin_dict_descriptor_aliases,
+        descriptor_updates=builtin_dict_update_aliases,
+        descriptor_setitems=builtin_dict_descriptor_setitem_aliases,
+        descriptor_defaults=builtin_dict_descriptor_setdefault_aliases,
+    )
     runpy_namespace_aliases = {
-        "update": runpy_namespace_update_aliases,
-        "setitem": runpy_namespace_setitem_aliases,
-        "setdefault": runpy_namespace_setdefault_aliases,
-        "delete": runpy_namespace_delete_aliases,
+        "update": runpy.updates,
+        "setitem": runpy.setitems,
+        "setdefault": runpy.defaults,
+        "delete": runpy.deletes,
     }
 
     runpy_member_mutators = (
@@ -2662,35 +2475,13 @@ def _priority_alias_usage_lines(
         return any(not identifiers.isdisjoint(group) for group in groups)
 
     def runpy_member_changes(statement: bytes, code_line: bytes) -> tuple[tuple[str, str] | None, str | None]:
-        members = frozenset(name.encode("utf-8") for name in relevant_binding_names)
-        deleted_runpy_member_key = _runpy_priority_deleted_member_key(
-            statement,
-            members,
-            runpy_namespace_update_aliases,
-            runpy_namespace_delete_aliases,
-            runpy_descriptor_delete_aliases,
-            builtin_dict_descriptor_aliases,
-            builtins_alias_names,
-            shadowed_descriptor_names,
-            shadowed_builtin_helper_names,
-            canonical_builtin_helper_aliases,
-        )
-        member_update = _runpy_priority_member_update_key(
-            statement,
-            code_line,
-            members,
-            runpy_namespace_update_aliases,
-            runpy_namespace_setitem_aliases,
-            runpy_namespace_setdefault_aliases,
-            shadowed_descriptor_names,
-            builtin_dict_update_aliases,
-            builtin_dict_descriptor_setitem_aliases,
-            builtin_dict_descriptor_setdefault_aliases,
-            builtins_alias_names,
-            shadowed_builtin_helper_names,
-            canonical_builtin_helper_aliases,
-        )
-        return member_update, deleted_runpy_member_key
+        tree = _parse_dedented_statement(statement.lstrip(b"\x00\xff"))
+        deleted = runpy.deleted_member(tree, relevant_binding_names)
+        update = runpy.member_update(tree, relevant_binding_names)
+        if update is None:
+            members = frozenset(name.encode("utf-8") for name in relevant_binding_names)
+            update = runpy.text_update(statement, code_line, members)
+        return update, deleted
 
     def bind_runpy_namespace_alias(name: str, owner: str, kind: str) -> None:
         # A mapping and its bound update method share the update alias table.
@@ -2710,7 +2501,7 @@ def _priority_alias_usage_lines(
 
     namespace_mutators = (
         *runpy_member_mutators,
-        runpy_descriptor_delete_aliases,
+        runpy.descriptor_deletes,
         *(bindings for _, bindings in typed_mutators),
         typed_member_descriptor_setdefault_aliases,
         typed_member_descriptor_delete_aliases,
@@ -2772,8 +2563,8 @@ def _priority_alias_usage_lines(
             typed_member_mapping_aliases.pop(binding_name, None)
             typed_member_delete_aliases.pop(binding_name, None)
             typed_member_descriptor_delete_aliases.discard(binding_name)
-            runpy_namespace_delete_aliases.pop(binding_name, None)
-            runpy_descriptor_delete_aliases.discard(binding_name)
+            runpy.deletes.pop(binding_name, None)
+            runpy.descriptor_deletes.discard(binding_name)
             builtin_dict_descriptor_aliases.discard(binding_name)
             if (owner := typed_mapping_owner(descriptor_reference)) is not None:
                 typed_member_mapping_aliases[binding_name] = owner
@@ -2787,25 +2578,21 @@ def _priority_alias_usage_lines(
                 and is_active_builtin_dict_delete_descriptor(descriptor_reference)
             ):
                 typed_member_descriptor_delete_aliases.add(binding_name)
-                runpy_descriptor_delete_aliases.add(binding_name)
+                runpy.descriptor_deletes.add(binding_name)
             if descriptor_reference in typed_member_delete_aliases:
                 typed_member_delete_aliases[binding_name] = typed_member_delete_aliases[descriptor_reference]
             if descriptor_reference in typed_member_descriptor_delete_aliases:
                 typed_member_descriptor_delete_aliases.add(binding_name)
-            if descriptor_reference in runpy_namespace_delete_aliases:
-                runpy_namespace_delete_aliases[binding_name] = runpy_namespace_delete_aliases[descriptor_reference]
-            if descriptor_reference in runpy_descriptor_delete_aliases:
-                runpy_descriptor_delete_aliases.add(binding_name)
+            if descriptor_reference in runpy.deletes:
+                runpy.deletes[binding_name] = runpy.deletes[descriptor_reference]
+            if descriptor_reference in runpy.descriptor_deletes:
+                runpy.descriptor_deletes.add(binding_name)
             bind_vars_delete_alias(statement, binding_name)
-            runpy_delete_binding = _runpy_priority_namespace_update_binding(
-                statement,
-                frozenset(name.encode("utf-8") for name in runpy_namespace_owner_names),
-                runpy_namespace_update_aliases,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
+            runpy_delete_binding = runpy.binding(
+                _parse_dedented_statement(statement.lstrip(b"\x00\xff")), runpy_namespace_owner_names
             )
             if runpy_delete_binding is not None and runpy_delete_binding[2] == "delete":
-                runpy_namespace_delete_aliases[runpy_delete_binding[0]] = runpy_delete_binding[1]
+                runpy.deletes[runpy_delete_binding[0]] = runpy_delete_binding[1]
 
         tree = _parse_replay_statement(statement)
         deleted_typed_member_keys = typed_member_delete_keys(tree)
@@ -2828,8 +2615,9 @@ def _priority_alias_usage_lines(
                 eager_generator_consumers=canonical_eager_generator_consumer_aliases,
             )
             normalized_state = re.sub(rb"\s+", b"", statement)
+            proven_members = proven_print_writes(tree, span[0], typed_member_keys)
             for typed_member_key in typed_member_keys:
-                state_is_proven_safe = typed_member_state_is_proven_safe(tree, span[0], typed_member_key)
+                state_is_proven_safe = typed_member_key in proven_members
                 state_is_fail_closed = (
                     state_has_uncertain_execution
                     or restores_deleted_member
@@ -2932,7 +2720,7 @@ def _priority_alias_usage_lines(
             typed_member_descriptor_delete_aliases,
             runpy_namespace_owner_names,
             *runpy_namespace_aliases.values(),
-            runpy_descriptor_delete_aliases,
+            runpy.descriptor_deletes,
         )
         if (
             replay_only
@@ -3378,6 +3166,9 @@ def _priority_alias_usage_lines(
                     typed_member_span = (state_start, typed_member_span[1])
                     typed_member_statement = candidate[typed_member_span[0] : typed_member_span[1]]
                     typed_member_tree = _parse_replay_statement(typed_member_statement)
+                # Skip the statement proof entirely for repeated or over-budget writes.
+                proven_members: set[str] | None = None
+                state_has_uncertain_execution = False
                 normalized_state = re.sub(rb"\s+", b"", typed_member_statement)
                 for typed_member_key in typed_member_keys:
                     state_spans = typed_member_state_spans.setdefault(typed_member_key, [])
@@ -3403,14 +3194,18 @@ def _priority_alias_usage_lines(
                             typed_member_write_spans.add(state_span)
                             state_spans.append(state_span)
                             state_signatures.append(normalized_state)
-                            state_has_uncertain_execution = _statement_has_uncertain_expression_execution(
-                                typed_member_tree,
-                                evaluate_annotations=not deferred_annotations,
-                                eager_generator_consumers=canonical_eager_generator_consumer_aliases,
+                            if proven_members is None:
+                                state_has_uncertain_execution = _statement_has_uncertain_expression_execution(
+                                    typed_member_tree,
+                                    evaluate_annotations=not deferred_annotations,
+                                    eager_generator_consumers=canonical_eager_generator_consumer_aliases,
+                                )
+                                proven_members = proven_print_writes(
+                                    typed_member_tree, state_span[0], typed_member_keys
+                                )
+                            state_is_proven_safe = typed_member_key in proven_members or (
+                                inert_forwarding_state and previous_state_is_safe
                             )
-                            state_is_proven_safe = typed_member_state_is_proven_safe(
-                                typed_member_tree, state_span[0], typed_member_key
-                            ) or (inert_forwarding_state and previous_state_is_safe)
                             if state_is_proven_safe and not state_has_uncertain_execution:
                                 typed_safe_member_write_spans.add((typed_member_key, state_span))
                             elif (
@@ -3621,21 +3416,15 @@ def _priority_alias_usage_lines(
                     )
                     or (
                         (b".update" in line or b"__ior__" in line)
-                        and not _python_identifier_names(code_line).isdisjoint(runpy_namespace_update_aliases)
+                        and not _python_identifier_names(code_line).isdisjoint(runpy.updates)
                     )
                     or (
                         (b"__setitem__" in line or b"setdefault" in line or b".pop" in line or b"__delitem__" in line)
-                        and not _python_identifier_names(code_line).isdisjoint(runpy_namespace_update_aliases)
+                        and not _python_identifier_names(code_line).isdisjoint(runpy.updates)
                     )
                 )
                 update_alias = (
-                    _runpy_priority_namespace_update_binding(
-                        line,
-                        frozenset(name.encode("utf-8") for name in runpy_namespace_owner_names),
-                        runpy_namespace_update_aliases,
-                        shadowed_builtin_helper_names,
-                        canonical_builtin_helper_aliases,
-                    )
+                    runpy.binding(_parse_dedented_statement(line.lstrip(b"\x00\xff")), runpy_namespace_owner_names)
                     if may_bind_namespace_update
                     else None
                 )
@@ -3757,11 +3546,11 @@ def _priority_alias_usage_lines(
                     if guard_value is True:
                         bind_vars_delete_alias(assignment_expression, binding_name)
                     if binds_delete_descriptor or (
-                        guard_value is True and forwarded_dependency in runpy_descriptor_delete_aliases
+                        guard_value is True and forwarded_dependency in runpy.descriptor_deletes
                     ):
-                        runpy_descriptor_delete_aliases.add(binding_name)
+                        runpy.descriptor_deletes.add(binding_name)
                     else:
-                        runpy_descriptor_delete_aliases.discard(binding_name)
+                        runpy.descriptor_deletes.discard(binding_name)
                     if bind_helper_alias(
                         binding_name, descriptor_reference, guard_value, line_start, line, in_context=False
                     ):
@@ -3877,9 +3666,7 @@ def _priority_alias_usage_lines(
                     alias_dependencies.add(update_alias[1])
                     alias_dependencies.update(
                         referenced_identifiers.intersection(
-                            set(runpy_namespace_update_aliases)
-                            | set(runpy_namespace_setitem_aliases)
-                            | set(runpy_namespace_setdefault_aliases)
+                            set(runpy.updates) | set(runpy.setitems) | set(runpy.defaults)
                         )
                     )
                     alias_dependencies.update(
@@ -4222,7 +4009,7 @@ def _priority_alias_usage_lines(
         member_identifiers = _python_identifier_names(member_statement)
         uses_runpy_setdefault = (
             b"setdefault" in member_statement
-            or not member_identifiers.isdisjoint(runpy_namespace_setdefault_aliases)
+            or not member_identifiers.isdisjoint(runpy.defaults)
             or not member_identifiers.isdisjoint(builtin_dict_descriptor_setdefault_aliases)
         )
         ignored_runpy_setdefault = False
@@ -4270,18 +4057,7 @@ def _priority_alias_usage_lines(
                 member_start,
                 min(member_statement_span[1], member_start + _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES),
             )
-            member_dependencies = _runpy_priority_member_update_dependency_names(
-                candidate[member_span[0] : member_span[1]],
-                member_key,
-                runpy_namespace_update_aliases,
-                runpy_namespace_setitem_aliases,
-                runpy_namespace_setdefault_aliases,
-                builtin_dict_update_aliases,
-                builtin_dict_descriptor_setitem_aliases,
-                builtin_dict_descriptor_setdefault_aliases,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
-            )
+            member_dependencies = runpy.dependencies(candidate[member_span[0] : member_span[1]], member_key)
             member_dependencies.add(owner_name)
             dependent_spans, reaches_retained_alias, overflowed = retained_state_spans(
                 member_dependencies, member_start
@@ -4298,9 +4074,9 @@ def _priority_alias_usage_lines(
                 b"__setitem__" in member_statement
                 or b"|=" in member_statement
                 or not member_identifiers.isdisjoint(
-                    set(runpy_namespace_setitem_aliases)
+                    set(runpy.setitems)
                     | builtin_dict_descriptor_setitem_aliases
-                    | set(runpy_namespace_setdefault_aliases)
+                    | set(runpy.defaults)
                     | builtin_dict_descriptor_setdefault_aliases
                 )
                 or bool(
@@ -5096,30 +4872,18 @@ def _static_late_truth_value(node: ast.AST, *, _remaining: int = 128) -> bool | 
     except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
         result = None
     if result is None and isinstance(node, ast.Compare):
-        result = True
         prior = node.left
         for operator, comparator in zip(node.ops, node.comparators, strict=True):
-            comparison = _static_late_comparison_value(prior, operator, comparator)
-            if comparison is None:
-                return None
-            if not comparison:
-                result = False
+            result = _static_late_comparison_value(prior, operator, comparator)
+            if result is not True:
                 break
             prior = comparator
     elif result is None and isinstance(node, ast.BoolOp):
-        result = not isinstance(node.op, ast.Or)
-        for index, operand in enumerate(node.values):
-            value = _static_late_truth_value(operand, _remaining=_remaining - 1)
-            if value is None:
-                return None
-            if isinstance(node.op, ast.And) and not value:
-                result = False
+        stop_at = isinstance(node.op, ast.Or)
+        for operand in node.values:
+            result = _static_late_truth_value(operand, _remaining=_remaining - 1)
+            if result is None or result is stop_at:
                 break
-            if isinstance(node.op, ast.Or) and value:
-                result = True
-                break
-            if index == len(node.values) - 1:
-                result = value
     elif result is None and isinstance(node, ast.IfExp):
         condition = _static_late_truth_value(node.test, _remaining=_remaining - 1)
         if condition is not None:
@@ -5342,21 +5106,38 @@ def _preceding_static_scalar_guard_value(candidate: bytes, header_start: int, na
 
 
 def _static_late_iter_truth(node: ast.AST) -> bool | None:
-    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set, ast.Dict)):
         try:
             ast.literal_eval(node)
         except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
             return None
-        return bool(node.elts)
-    if isinstance(node, ast.Dict):
-        try:
-            ast.literal_eval(node)
-        except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
-            return None
-        return bool(node.keys)
+        return bool(node.keys if isinstance(node, ast.Dict) else node.elts)
     if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
         return bool(node.value)
     return None
+
+
+def _short_circuit_operands(node: ast.BoolOp | ast.Compare, *, uncertain_only: bool) -> list[ast.expr]:
+    """Select reachable operands or only the suffix whose writes might be conditional.
+
+    The first unknown condition makes the entire suffix uncertain. Comparisons
+    stop at a proven false link. For write safety, keep the conservative check
+    for a later unknown even after a constant boolean operand.
+    """
+    operands = node.values if isinstance(node, ast.BoolOp) else node.comparators
+    for index in range(len(operands) - 1):
+        if isinstance(node, ast.Compare):
+            left = operands[index - 1] if index else node.left
+            result = _static_late_comparison_value(left, node.ops[index], operands[index])
+            stop = result is False
+        else:
+            result = _static_late_truth_value(operands[index])
+            stop = not uncertain_only and result != isinstance(node.op, ast.And)
+        if result is None:
+            return operands[index + 1 :] if uncertain_only else operands
+        if stop:
+            return [] if uncertain_only else operands[: index + 1]
+    return [] if uncertain_only else operands
 
 
 def _deterministically_executed_expression_nodes(
@@ -5419,33 +5200,10 @@ def _deterministically_executed_expression_nodes(
                 branch_nodes.append(current.body if condition else current.orelse)
             pending.extend(reversed(branch_nodes))
             continue
-        if isinstance(current, ast.Compare):
-            evaluated_nodes = [current.left]
-            prior = current.left
-            for index, (operator, comparator) in enumerate(zip(current.ops, current.comparators, strict=True)):
-                evaluated_nodes.append(comparator)
-                comparison = _static_late_comparison_value(prior, operator, comparator)
-                if comparison is False:
-                    break
-                if comparison is None:
-                    evaluated_nodes.extend(current.comparators[index + 1 :])
-                    break
-                prior = comparator
-            pending.extend(reversed(evaluated_nodes))
-            continue
-        if isinstance(current, ast.BoolOp):
-            evaluated_operands: list[ast.AST] = []
-            for index, operand in enumerate(current.values):
-                evaluated_operands.append(operand)
-                value = _static_late_truth_value(operand)
-                if value is None:
-                    evaluated_operands.extend(current.values[index + 1 :])
-                    break
-                if isinstance(current.op, ast.And) and not value:
-                    break
-                if isinstance(current.op, ast.Or) and value:
-                    break
-            pending.extend(reversed(evaluated_operands))
+        if isinstance(current, (ast.Compare, ast.BoolOp)):
+            pending.extend(reversed(_short_circuit_operands(current, uncertain_only=False)))
+            if isinstance(current, ast.Compare):
+                pending.append(current.left)
             continue
         pending.extend(reversed(list(ast.iter_child_nodes(current))))
     return nodes
@@ -5607,25 +5365,12 @@ def _statement_has_uncertain_expression_execution(
                 contains_conditional_member_write(current.body) or contains_conditional_member_write(current.orelse)
             ):
                 return True
-        elif isinstance(current, ast.BoolOp):
-            for index, operand in enumerate(current.values[:-1]):
-                if _static_late_truth_value(operand) is None and any(
-                    contains_conditional_member_write(candidate) for candidate in current.values[index + 1 :]
-                ):
-                    return True
-        elif isinstance(current, ast.Compare):
-            prior = current.left
-            for index, (operator, comparator) in enumerate(
-                zip(current.ops[:-1], current.comparators[:-1], strict=True)
+        elif isinstance(current, (ast.BoolOp, ast.Compare)):
+            if any(
+                contains_conditional_member_write(item)
+                for item in _short_circuit_operands(current, uncertain_only=True)
             ):
-                comparison = _static_late_comparison_value(prior, operator, comparator)
-                if comparison is None and any(
-                    contains_conditional_member_write(candidate) for candidate in current.comparators[index + 1 :]
-                ):
-                    return True
-                if comparison is False:
-                    break
-                prior = comparator
+                return True
         elif (
             isinstance(current, ast.Call)
             and _eager_generator_consumer_name(current.func, eager_generator_consumers) is not None
@@ -7171,95 +6916,9 @@ def _line_is_continued_priority_name_piece(code_line: bytes, names: set[str]) ->
 _RUNPY_PRIORITY_MEMBER_NAMES = frozenset({"_run_module_as_main", "run_module", "run_path"})
 
 
-def _runpy_static_namespace_owner(
-    node: ast.AST,
-    aliases: frozenset[bytes],
-    namespace_aliases: dict[str, str] | None = None,
-    shadowed_builtin_helper_names: set[str] | None = None,
-    canonical_builtin_helper_aliases: dict[str, str] | None = None,
-) -> str | None:
-    alias_names = {alias.decode("utf-8") for alias in aliases}
-    canonical_helpers = canonical_builtin_helper_aliases or _builtin_helper_aliases("vars")
-    if isinstance(node, ast.Name) and node.id in (namespace_aliases or {}):
-        return (namespace_aliases or {})[node.id]
-    if (
-        isinstance(node, ast.Attribute)
-        and node.attr == "__dict__"
-        and isinstance(node.value, ast.Name)
-        and node.value.id in alias_names
-    ):
-        return node.value.id
-    if (
-        isinstance(node, ast.Call)
-        and (helper_reference := _simple_reference_name(node.func)) is not None
-        and _canonical_builtin_helper(helper_reference, canonical_helpers, shadowed_builtin_helper_names or set())
-        == "vars"
-        and len(node.args) == 1
-        and not node.keywords
-        and isinstance(node.args[0], ast.Name)
-        and node.args[0].id in alias_names
-    ):
-        return node.args[0].id
-    return None
-
-
 def _runpy_static_member_key(node: ast.AST) -> str | None:
     member_name = _static_getattr_member_name(node)
     return member_name if member_name in _RUNPY_PRIORITY_MEMBER_NAMES else None
-
-
-def _runpy_priority_namespace_update_binding(
-    line: bytes,
-    aliases: frozenset[bytes],
-    namespace_aliases: dict[str, str] | None = None,
-    shadowed_builtin_helper_names: set[str] | None = None,
-    canonical_builtin_helper_aliases: dict[str, str] | None = None,
-) -> tuple[str, str, str] | None:
-    tree = _parse_dedented_statement(line.lstrip(b"\x00\xff"))
-    if tree is None:
-        return None
-    for statement in _deterministically_executed_statements(tree.body):
-        if (
-            isinstance(statement, ast.Assign)
-            and len(statement.targets) == 1
-            and isinstance(statement.targets[0], ast.Name)
-        ):
-            value = statement.value
-            if isinstance(value, ast.Attribute) and value.attr in {
-                "update",
-                "__ior__",
-                "__setitem__",
-                "setdefault",
-                "pop",
-                "__delitem__",
-            }:
-                owner_name = _runpy_static_namespace_owner(
-                    value.value,
-                    aliases,
-                    namespace_aliases,
-                    shadowed_builtin_helper_names,
-                    canonical_builtin_helper_aliases,
-                )
-                if owner_name is not None:
-                    if value.attr == "__setitem__":
-                        mutator_kind = "setitem"
-                    elif value.attr == "setdefault":
-                        mutator_kind = "setdefault"
-                    elif value.attr in {"pop", "__delitem__"}:
-                        mutator_kind = "delete"
-                    else:
-                        mutator_kind = "update"
-                    return statement.targets[0].id, owner_name, mutator_kind
-            owner_name = _runpy_static_namespace_owner(
-                value,
-                aliases,
-                namespace_aliases,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
-            )
-            if owner_name is not None:
-                return statement.targets[0].id, owner_name, "mapping"
-    return None
 
 
 def _static_builtin_dict_descriptor_name(
@@ -7371,576 +7030,363 @@ def _replay_static_update_call(
             record_item(keyword.arg, keyword.value)
 
 
-def _runpy_priority_ast_member_update(
-    line: bytes,
-    aliases: frozenset[bytes],
-    update_aliases: dict[str, str],
-    setitem_aliases: dict[str, str],
-    setdefault_aliases: dict[str, str],
-    shadowed_descriptor_names: set[str],
-    descriptor_update_aliases: set[str],
-    descriptor_setitem_aliases: set[str],
-    descriptor_setdefault_aliases: set[str],
-    builtins_alias_names: set[str],
-    shadowed_builtin_helper_names: set[str],
-    canonical_builtin_helper_aliases: dict[str, str] | None = None,
-) -> tuple[str, str] | None:
-    tree = _parse_dedented_statement(line.lstrip(b"\x00\xff"))
-    if tree is None:
-        return None
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Assign, ast.Delete)):
-            for target in node.targets:
-                if isinstance(target, ast.Subscript):
-                    subscript_owner = _runpy_static_namespace_owner(
-                        target.value,
-                        aliases,
-                        update_aliases,
-                        shadowed_builtin_helper_names,
-                        canonical_builtin_helper_aliases,
-                    )
-                    member_name = _runpy_static_member_key(target.slice)
-                    if subscript_owner is not None and member_name is not None:
-                        return f"runpy.{member_name}", subscript_owner
-        if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.BitOr):
-            update_owner = _runpy_static_namespace_owner(
-                node.target,
-                aliases,
-                update_aliases,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
-            )
-            if update_owner is not None:
-                for key, _value in _runpy_static_update_items(node.value) or []:
-                    if (member_name := _runpy_static_member_key(key)) is not None:
-                        return f"runpy.{member_name}", update_owner
-        if not isinstance(node, ast.Call):
-            continue
-        helper_reference = _simple_reference_name(node.func)
-        canonical_helpers = canonical_builtin_helper_aliases or _builtin_helper_aliases("getattr", "vars", "setattr")
-        if (
-            _canonical_builtin_helper(helper_reference, canonical_helpers, shadowed_builtin_helper_names) == "setattr"
-            and len(node.args) >= 3
-            and isinstance(node.args[0], ast.Name)
-            and node.args[0].id in {alias.decode("utf-8") for alias in aliases}
-            and (member_name := _runpy_static_member_key(node.args[1])) is not None
-        ):
-            return f"runpy.{member_name}", node.args[0].id
-        descriptor_setitem_name = (
-            _static_builtin_dict_descriptor_name(
-                node.func.value,
-                builtins_alias_names,
-                shadowed_builtin_helper_names=shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases=canonical_builtin_helper_aliases,
-            )
-            if isinstance(node.func, ast.Attribute) and node.func.attr == "__setitem__"
-            else None
-        )
-        is_local_descriptor_setitem = descriptor_setitem_name == "dict" and "dict" not in shadowed_descriptor_names
-        is_builtin_descriptor_setitem = (
-            descriptor_setitem_name == "builtins.dict" and "builtins.dict" not in shadowed_descriptor_names
-        )
-        is_bound_descriptor_setitem = (
-            isinstance(node.func, ast.Name) and node.func.id in descriptor_setitem_aliases and len(node.args) >= 3
-        )
-        if (
-            (is_local_descriptor_setitem or is_builtin_descriptor_setitem) and len(node.args) >= 3
-        ) or is_bound_descriptor_setitem:
-            setitem_owner = _runpy_static_namespace_owner(
-                node.args[0],
-                aliases,
-                update_aliases,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
-            )
-            if setitem_owner is not None and (member_name := _runpy_static_member_key(node.args[1])) is not None:
-                return f"runpy.{member_name}", setitem_owner
-            continue
-        if isinstance(node.func, ast.Name) and node.func.id in setitem_aliases and len(node.args) >= 2:
-            if (member_name := _runpy_static_member_key(node.args[0])) is not None:
-                return f"runpy.{member_name}", setitem_aliases[node.func.id]
-            continue
-        descriptor_setdefault_name = (
-            _static_builtin_dict_descriptor_name(
-                node.func.value,
-                builtins_alias_names,
-                shadowed_builtin_helper_names=shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases=canonical_builtin_helper_aliases,
-            )
-            if isinstance(node.func, ast.Attribute) and node.func.attr == "setdefault"
-            else None
-        )
-        is_bound_descriptor_setdefault = (
-            isinstance(node.func, ast.Name) and node.func.id in descriptor_setdefault_aliases and len(node.args) >= 3
-        )
-        if (
-            descriptor_setdefault_name is not None
-            and descriptor_setdefault_name not in shadowed_descriptor_names
-            and len(node.args) >= 3
-        ) or is_bound_descriptor_setdefault:
-            setdefault_owner = _runpy_static_namespace_owner(
-                node.args[0],
-                aliases,
-                update_aliases,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
-            )
-            if setdefault_owner is not None and (member_name := _runpy_static_member_key(node.args[1])) is not None:
-                return f"runpy.{member_name}", setdefault_owner
-            continue
-        if isinstance(node.func, ast.Name) and node.func.id in setdefault_aliases and len(node.args) >= 2:
-            if (member_name := _runpy_static_member_key(node.args[0])) is not None:
-                return f"runpy.{member_name}", setdefault_aliases[node.func.id]
-            continue
-        call_owner: str | None = None
-        update_arguments = node.args
-        descriptor_name = (
-            _static_builtin_dict_descriptor_name(
-                node.func.value,
-                builtins_alias_names,
-                shadowed_builtin_helper_names=shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases=canonical_builtin_helper_aliases,
-            )
-            if isinstance(node.func, ast.Attribute) and node.func.attr in {"update", "__ior__"}
-            else None
-        )
-        is_local_descriptor = descriptor_name == "dict" and "dict" not in shadowed_descriptor_names
-        is_builtin_descriptor = descriptor_name == "builtins.dict" and "builtins.dict" not in shadowed_descriptor_names
-        is_bound_descriptor = (
-            isinstance(node.func, ast.Name) and node.func.id in descriptor_update_aliases and bool(node.args)
-        )
-        if ((is_local_descriptor or is_builtin_descriptor) and node.args) or is_bound_descriptor:
-            call_owner = _runpy_static_namespace_owner(
-                node.args[0],
-                aliases,
-                update_aliases,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
-            )
-            update_arguments = node.args[1:]
-        elif isinstance(node.func, ast.Attribute) and node.func.attr in {
-            "__setitem__",
-            "update",
-            "__ior__",
-            "setdefault",
-            "pop",
-            "__delitem__",
-        }:
-            call_owner = _runpy_static_namespace_owner(
-                node.func.value,
-                aliases,
-                update_aliases,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
-            )
-        elif isinstance(node.func, ast.Name):
-            call_owner = update_aliases.get(node.func.id)
-        if call_owner is None:
-            continue
-        if (
-            isinstance(node.func, ast.Attribute)
-            and node.func.attr in {"__setitem__", "setdefault", "pop", "__delitem__"}
-            and node.args
-        ):
-            member_name = _runpy_static_member_key(node.args[0])
-            if member_name is not None:
-                return f"runpy.{member_name}", call_owner
-            continue
-        if not (
-            (isinstance(node.func, ast.Attribute) and node.func.attr in {"update", "__ior__"})
-            or isinstance(node.func, ast.Name)
-        ):
-            continue
-        for argument in update_arguments:
-            for static_key_node, _value in _runpy_static_update_items(argument) or []:
-                member_name = _runpy_static_member_key(static_key_node)
-                if member_name is not None:
-                    return f"runpy.{member_name}", call_owner
-        for keyword in node.keywords:
-            if keyword.arg in _RUNPY_PRIORITY_MEMBER_NAMES:
-                return f"runpy.{keyword.arg}", call_owner
-            if keyword.arg is None and isinstance(keyword.value, ast.Dict):
-                for key_node in keyword.value.keys:
-                    if key_node is not None:
-                        member_name = _runpy_static_member_key(key_node)
-                        if member_name is not None:
-                            return f"runpy.{member_name}", call_owner
-    return None
+def _runpy_update_items(arguments: list[ast.expr], keywords: list[ast.keyword]) -> Iterator[tuple[str | None, ast.AST]]:
+    """Keep positional updates in order. Only unpack statically visible keyword keys."""
+    for argument in arguments:
+        for key, value in _runpy_static_update_items(argument) or ():
+            yield _static_getattr_member_name(key), value
+    for keyword in keywords:
+        if keyword.arg is not None:
+            yield keyword.arg, keyword.value
+        elif isinstance(keyword.value, ast.Dict):
+            for unpacked_key, value in zip(keyword.value.keys, keyword.value.values, strict=True):
+                if unpacked_key is not None:
+                    yield _static_getattr_member_name(unpacked_key), value
 
 
-def _runpy_priority_deleted_member_key(
-    line: bytes,
-    aliases: frozenset[bytes],
-    namespace_aliases: dict[str, str] | None = None,
-    delete_aliases: dict[str, str] | None = None,
-    descriptor_delete_aliases: set[str] | None = None,
-    builtin_dict_descriptor_aliases: set[str] | None = None,
-    builtins_alias_names: set[str] | None = None,
-    shadowed_descriptor_names: set[str] | None = None,
-    shadowed_builtin_helper_names: set[str] | None = None,
-    canonical_builtin_helper_aliases: dict[str, str] | None = None,
-) -> str | None:
-    tree = _parse_dedented_statement(line.lstrip(b"\x00\xff"))
-    if tree is None:
-        return None
-    alias_names = {alias.decode("utf-8") for alias in aliases}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Delete):
-            for target in node.targets:
-                if (
-                    isinstance(target, ast.Attribute)
-                    and isinstance(target.value, ast.Name)
-                    and target.value.id in alias_names
-                    and target.attr in _RUNPY_PRIORITY_MEMBER_NAMES
-                ):
-                    return f"runpy.{target.attr}"
-                if isinstance(target, ast.Subscript):
-                    owner = _runpy_static_namespace_owner(
-                        target.value,
-                        aliases,
-                        namespace_aliases,
-                        shadowed_builtin_helper_names,
-                        canonical_builtin_helper_aliases,
-                    )
-                    member_name = _runpy_static_member_key(target.slice)
-                    if owner is not None and member_name is not None:
-                        return f"runpy.{member_name}"
-        if not isinstance(node, ast.Call):
-            continue
-        helper_reference = _simple_reference_name(node.func)
-        canonical_helpers = canonical_builtin_helper_aliases or _builtin_helper_aliases("delattr")
-        shadowed_helpers = shadowed_builtin_helper_names or set()
+_RUNPY_MUTATORS = {
+    "update": "update",
+    "__ior__": "update",
+    "__setitem__": "setitem",
+    "setdefault": "setdefault",
+    "pop": "delete",
+    "__delitem__": "delete",
+}
+
+
+@dataclass
+class _RunpyBindings:
+    """Live namespace and builtin aliases for one pass over a source fragment."""
+
+    updates: dict[str, str] = field(default_factory=dict)
+    setitems: dict[str, str] = field(default_factory=dict)
+    defaults: dict[str, str] = field(default_factory=dict)
+    deletes: dict[str, str] = field(default_factory=dict)
+    descriptor_updates: set[str] = field(default_factory=set)
+    descriptor_setitems: set[str] = field(default_factory=set)
+    descriptor_defaults: set[str] = field(default_factory=set)
+    descriptor_deletes: set[str] = field(default_factory=set)
+    dict_aliases: set[str] = field(default_factory=set)
+    shadowed_descriptors: set[str] = field(default_factory=set)
+    builtins_names: set[str] = field(default_factory=set)
+    shadowed_helpers: set[str] = field(default_factory=set)
+    helpers: dict[str, str] = field(default_factory=dict)
+
+    def owner(self, node: ast.AST, aliases: set[str]) -> str | None:
+        if isinstance(node, ast.Name):
+            return self.updates.get(node.id)
+        if isinstance(node, ast.Attribute) and node.attr == "__dict__" and isinstance(node.value, ast.Name):
+            return node.value.id if node.value.id in aliases else None
         if (
-            canonical_helpers.get(helper_reference or "") == "delattr"
-            and helper_reference not in shadowed_helpers
-            and "builtins.delattr" not in shadowed_helpers
-            and len(node.args) >= 2
+            isinstance(node, ast.Call)
+            and _canonical_builtin_helper(
+                _simple_reference_name(node.func),
+                self.helpers or _builtin_helper_aliases("vars"),
+                self.shadowed_helpers,
+            )
+            == "vars"
+            and len(node.args) == 1
+            and not node.keywords
             and isinstance(node.args[0], ast.Name)
-            and node.args[0].id in alias_names
-            and (member_name := _runpy_static_member_key(node.args[1])) is not None
+            and node.args[0].id in aliases
         ):
-            return f"runpy.{member_name}"
-        if (
-            isinstance(node.func, ast.Name)
-            and node.func.id in (delete_aliases or {})
-            and node.args
-            and (member_name := _runpy_static_member_key(node.args[0])) is not None
-        ):
-            return f"runpy.{member_name}"
-        if (
-            isinstance(node.func, ast.Name)
-            and node.func.id in (descriptor_delete_aliases or set())
-            and len(node.args) >= 2
-        ):
-            owner = _runpy_static_namespace_owner(
-                node.args[0],
-                aliases,
-                namespace_aliases,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
-            )
-            member_name = _runpy_static_member_key(node.args[1])
-            if owner is not None and member_name is not None:
-                return f"runpy.{member_name}"
-        if isinstance(node.func, ast.Attribute) and node.func.attr in {"pop", "__delitem__"} and node.args:
-            owner = _runpy_static_namespace_owner(
-                node.func.value,
-                aliases,
-                namespace_aliases,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
-            )
-            member_name = _runpy_static_member_key(node.args[0])
-            if owner is not None and member_name is not None:
-                return f"runpy.{member_name}"
-            descriptor_name = _static_builtin_dict_descriptor_name(
-                node.func.value,
-                builtins_alias_names or {"builtins"},
-                builtin_dict_descriptor_aliases,
-                shadowed_builtin_helper_names=shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases=canonical_builtin_helper_aliases,
-            )
+            return node.args[0].id
+        return None
+
+    def binding(self, tree: ast.Module | None, aliases: set[str]) -> tuple[str, str, str] | None:
+        if tree is None:
+            return None
+        for statement in _deterministically_executed_statements(tree.body):
             if (
-                descriptor_name is not None
-                and descriptor_name not in (shadowed_descriptor_names or set())
-                and len(node.args) >= 2
+                not isinstance(statement, ast.Assign)
+                or len(statement.targets) != 1
+                or not isinstance(statement.targets[0], ast.Name)
             ):
-                owner = _runpy_static_namespace_owner(
-                    node.args[0],
-                    aliases,
-                    namespace_aliases,
-                    shadowed_builtin_helper_names,
-                    canonical_builtin_helper_aliases,
-                )
-                member_name = _runpy_static_member_key(node.args[1])
-                if owner is not None and member_name is not None:
-                    return f"runpy.{member_name}"
-    return None
-
-
-def _runpy_priority_member_update_key(
-    line: bytes,
-    code_line: bytes,
-    aliases: frozenset[bytes],
-    update_aliases: dict[str, str] | None = None,
-    setitem_aliases: dict[str, str] | None = None,
-    setdefault_aliases: dict[str, str] | None = None,
-    shadowed_descriptor_names: set[str] | None = None,
-    descriptor_update_aliases: set[str] | None = None,
-    descriptor_setitem_aliases: set[str] | None = None,
-    descriptor_setdefault_aliases: set[str] | None = None,
-    builtins_alias_names: set[str] | None = None,
-    shadowed_builtin_helper_names: set[str] | None = None,
-    canonical_builtin_helper_aliases: dict[str, str] | None = None,
-) -> tuple[str, str] | None:
-    ast_update = _runpy_priority_ast_member_update(
-        line,
-        aliases,
-        update_aliases or {},
-        setitem_aliases or {},
-        setdefault_aliases or {},
-        shadowed_descriptor_names or set(),
-        descriptor_update_aliases or set(),
-        descriptor_setitem_aliases or set(),
-        descriptor_setdefault_aliases or set(),
-        builtins_alias_names or {"builtins"},
-        shadowed_builtin_helper_names or set(),
-        canonical_builtin_helper_aliases,
-    )
-    if ast_update is not None:
-        return ast_update
-    if not any(member_name in line for member_name in (b"_run_module_as_main", b"run_module", b"run_path")):
-        return None
-    member_names = rb"(_run_module_as_main|run_module|run_path)"
-    for alias in aliases:
-        match = re.search(
-            rb"(?<![A-Za-z0-9_])" + re.escape(alias) + rb"\s*\.\s*" + member_names + rb"\s*(?::[^=\n]+)?=",
-            code_line,
-        )
-        if match is None:
-            match = re.search(
-                rb"\bdel\s+" + re.escape(alias) + rb"\s*\.\s*" + member_names + rb"\b",
-                code_line,
-            )
-        if match is not None:
-            return f"runpy.{match.group(1).decode('utf-8')}", alias.decode("utf-8")
-        for raw_pattern, structural_pattern in (
-            (
-                re.escape(alias) + rb"\s*\.\s*__dict__\s*\[\s*['\"]" + member_names + rb"['\"]\s*\]\s*=",
-                re.escape(alias) + rb"\s*\.\s*__dict__\s*\[\s*\]\s*=",
-            ),
-            (
-                rb"\bvars\s*\(\s*" + re.escape(alias) + rb"\s*\)\s*\[\s*['\"]" + member_names + rb"['\"]\s*\]\s*=",
-                rb"\bvars\s*\(\s*" + re.escape(alias) + rb"\s*\)\s*\[\s*\]\s*=",
-            ),
-            (
-                re.escape(alias) + rb"\s*\.\s*__dict__\s*\.\s*__setitem__\s*\(\s*['\"]" + member_names + rb"['\"]\s*,",
-                re.escape(alias) + rb"\s*\.\s*__dict__\s*\.\s*__setitem__\s*\(\s*,",
-            ),
-            (
-                rb"\bvars\s*\(\s*"
-                + re.escape(alias)
-                + rb"\s*\)\s*\.\s*__setitem__\s*\(\s*['\"]"
-                + member_names
-                + rb"['\"]\s*,",
-                rb"\bvars\s*\(\s*" + re.escape(alias) + rb"\s*\)\s*\.\s*__setitem__\s*\(\s*,",
-            ),
-            (
-                re.escape(alias)
-                + rb"\s*\.\s*__dict__\s*\.\s*update\s*\(\s*\{[^}\n]*?['\"]"
-                + member_names
-                + rb"['\"]\s*:",
-                re.escape(alias) + rb"\s*\.\s*__dict__\s*\.\s*update\s*\(",
-            ),
-            (
-                rb"\bvars\s*\(\s*"
-                + re.escape(alias)
-                + rb"\s*\)\s*\.\s*update\s*\(\s*\{[^}\n]*?['\"]"
-                + member_names
-                + rb"['\"]\s*:",
-                rb"\bvars\s*\(\s*" + re.escape(alias) + rb"\s*\)\s*\.\s*update\s*\(",
-            ),
-            (
-                re.escape(alias) + rb"\s*\.\s*__dict__\s*\.\s*update\s*\([^)\n]*?\b" + member_names + rb"\s*=",
-                re.escape(alias) + rb"\s*\.\s*__dict__\s*\.\s*update\s*\([^)\n]*?\b" + member_names + rb"\s*=",
-            ),
-            (
-                rb"\bvars\s*\(\s*"
-                + re.escape(alias)
-                + rb"\s*\)\s*\.\s*update\s*\([^)\n]*?\b"
-                + member_names
-                + rb"\s*=",
-                rb"\bvars\s*\(\s*"
-                + re.escape(alias)
-                + rb"\s*\)\s*\.\s*update\s*\([^)\n]*?\b"
-                + member_names
-                + rb"\s*=",
-            ),
-        ):
-            match = re.search(raw_pattern, line)
-            if match is not None and b"vars" in raw_pattern and "vars" in (shadowed_builtin_helper_names or set()):
                 continue
-            if match is not None and re.search(structural_pattern, code_line) is not None:
-                return f"runpy.{match.group(1).decode('utf-8')}", alias.decode("utf-8")
-    return None
+            value = statement.value
+            if isinstance(value, ast.Attribute) and value.attr in _RUNPY_MUTATORS:
+                owner = self.owner(value.value, aliases)
+                if owner is not None:
+                    return statement.targets[0].id, owner, _RUNPY_MUTATORS[value.attr]
+            owner = self.owner(value, aliases)
+            if owner is not None:
+                return statement.targets[0].id, owner, "mapping"
+        return None
 
-
-def _runpy_priority_member_update_dependency_names(
-    statement: bytes,
-    member_key: str,
-    update_aliases: dict[str, str] | None = None,
-    setitem_aliases: dict[str, str] | None = None,
-    setdefault_aliases: dict[str, str] | None = None,
-    descriptor_update_aliases: set[str] | None = None,
-    descriptor_setitem_aliases: set[str] | None = None,
-    descriptor_setdefault_aliases: set[str] | None = None,
-    shadowed_builtin_helper_names: set[str] | None = None,
-    canonical_builtin_helper_aliases: dict[str, str] | None = None,
-) -> set[str]:
-    normalized_statement = statement.lstrip(b"\x00\xff")
-    dependencies = _assignment_value_dependency_names(normalized_statement)
-    member_name = member_key.removeprefix("runpy.")
-    tree = _parse_dedented_statement(normalized_statement)
-    if tree is None:
-        return dependencies
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if (
-                    isinstance(target, ast.Subscript)
-                    and isinstance(target.value, ast.Name)
-                    and target.value.id in (update_aliases or {})
-                    and _static_getattr_member_name(target.slice) == member_name
-                ):
-                    dependencies.add(target.value.id)
-        if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.BitOr):
-            if isinstance(node.target, ast.Name) and node.target.id in (update_aliases or {}):
-                dependencies.add(node.target.id)
-            for key, value in _runpy_static_update_items(node.value) or []:
-                if _static_getattr_member_name(key) == member_name:
-                    dependencies.update(_alias_reference_root_names(value))
-        if not isinstance(node, ast.Call):
-            continue
-        helper_reference = _simple_reference_name(node.func)
-        canonical_helpers = canonical_builtin_helper_aliases or _builtin_helper_aliases("setattr")
-        if (
-            _canonical_builtin_helper(helper_reference, canonical_helpers, shadowed_builtin_helper_names or set())
-            == "setattr"
-            and len(node.args) >= 3
-            and _static_getattr_member_name(node.args[1]) == member_name
-        ):
-            if helper_reference is not None and helper_reference not in {"setattr", "builtins.setattr"}:
-                dependencies.add(helper_reference)
-            dependencies.update(_alias_reference_root_names(node.args[2]))
-        if (
-            isinstance(node.func, ast.Name)
-            and node.func.id in (setitem_aliases or {})
-            and len(node.args) >= 2
-            and _static_getattr_member_name(node.args[0]) == member_name
-        ):
-            dependencies.add(node.func.id)
-            dependencies.update(_alias_reference_root_names(node.args[1]))
-        if (
-            isinstance(node.func, ast.Name)
-            and node.func.id in (setdefault_aliases or {})
-            and len(node.args) >= 2
-            and _static_getattr_member_name(node.args[0]) == member_name
-        ):
-            dependencies.add(node.func.id)
-            dependencies.update(_alias_reference_root_names(node.args[1]))
-        if (
-            isinstance(node.func, ast.Name)
-            and node.func.id in (descriptor_setitem_aliases or set())
-            and len(node.args) >= 3
-            and _static_getattr_member_name(node.args[1]) == member_name
-        ):
-            dependencies.add(node.func.id)
-            dependencies.update(_alias_reference_root_names(node.args[2]))
-        if (
-            isinstance(node.func, ast.Name)
-            and node.func.id in (descriptor_setdefault_aliases or set())
-            and len(node.args) >= 3
-            and _static_getattr_member_name(node.args[1]) == member_name
-        ):
-            dependencies.add(node.func.id)
-            dependencies.update(_alias_reference_root_names(node.args[2]))
-        descriptor_setitem_name = (
-            _static_builtin_dict_descriptor_name(
-                node.func.value,
-                {"builtins"},
-                shadowed_builtin_helper_names=shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases=canonical_builtin_helper_aliases,
-            )
-            if isinstance(node.func, ast.Attribute) and node.func.attr in {"__setitem__", "setdefault"}
-            else None
+    def is_descriptor(self, node: ast.AST, *, deleting: bool = False) -> bool:
+        # Only deletion tracks aliases of the dict type itself.
+        name = _static_builtin_dict_descriptor_name(
+            node,
+            self.builtins_names or {"builtins"},
+            self.dict_aliases if deleting else None,
+            self.shadowed_helpers,
+            self.helpers,
         )
-        if (
-            descriptor_setitem_name is not None
-            and len(node.args) >= 3
-            and _static_getattr_member_name(node.args[1]) == member_name
-        ):
-            dependencies.update(_alias_reference_root_names(node.args[2]))
-        if (
-            isinstance(node.func, ast.Attribute)
-            and node.func.attr in {"__setitem__", "setdefault"}
-            and len(node.args) >= 2
-        ):
-            key = node.args[0]
-            if _static_getattr_member_name(key) == member_name:
-                dependencies.update(_alias_reference_root_names(node.args[1]))
-        elif (isinstance(node.func, ast.Attribute) and node.func.attr in {"update", "__ior__"}) or (
-            isinstance(node.func, ast.Name)
-            and node.func.id in {*((update_aliases or {}).keys()), *(descriptor_update_aliases or set())}
-        ):
-            if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Call):
-                helper_reference = _simple_reference_name(node.func.value.func)
-                if _canonical_builtin_helper(
-                    helper_reference, canonical_helpers, shadowed_builtin_helper_names or set()
-                ) not in {"getattr", "vars"}:
-                    dependencies.update(_alias_reference_root_names(node.func.value.func))
-            if isinstance(node.func, ast.Name) and node.func.id in (update_aliases or {}):
-                dependencies.add(node.func.id)
-            if isinstance(node.func, ast.Name) and node.func.id in (descriptor_update_aliases or set()):
-                dependencies.add(node.func.id)
-            descriptor_name = _simple_reference_name(node.func)
-            if descriptor_name is not None and descriptor_name.endswith(".dict.update"):
-                descriptor_owner = descriptor_name.removesuffix(".dict.update")
-                if descriptor_owner != "builtins":
-                    dependencies.add(descriptor_owner)
+        return name is not None and name not in self.shadowed_descriptors
+
+    def member_update(self, tree: ast.Module | None, aliases: set[str]) -> tuple[str, str] | None:
+        if tree is None:
+            return None
+        helpers = self.helpers or _builtin_helper_aliases("getattr", "vars", "setattr")
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Assign, ast.Delete)):
+                for target in node.targets:
+                    if isinstance(target, ast.Subscript):
+                        owner = self.owner(target.value, aliases)
+                        key = _runpy_static_member_key(target.slice)
+                        if owner is not None and key is not None:
+                            return f"runpy.{key}", owner
+            if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.BitOr):
+                owner = self.owner(node.target, aliases)
+                if owner is not None:
+                    for item, _ in _runpy_static_update_items(node.value) or ():
+                        if (key := _runpy_static_member_key(item)) is not None:
+                            return f"runpy.{key}", owner
+            if not isinstance(node, ast.Call):
+                continue
+            func, args = node.func, node.args
             if (
-                isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id in (update_aliases or {})
+                _canonical_builtin_helper(_simple_reference_name(func), helpers, self.shadowed_helpers) == "setattr"
+                and len(args) >= 3
+                and isinstance(args[0], ast.Name)
+                and args[0].id in aliases
+                and (key := _runpy_static_member_key(args[1])) is not None
             ):
-                dependencies.add(node.func.value.id)
-            update_arguments = (
-                node.args[1:]
+                return f"runpy.{key}", args[0].id
+
+            # Bound setters take (key, value), unbound descriptors take (mapping, key, value).
+            if isinstance(func, ast.Name):
+                if len(args) >= 3 and func.id in self.descriptor_setitems:
+                    owner, key = self.owner(args[0], aliases), _runpy_static_member_key(args[1])
+                elif len(args) >= 2 and func.id in self.setitems:
+                    owner, key = self.setitems[func.id], _runpy_static_member_key(args[0])
+                elif len(args) >= 3 and func.id in self.descriptor_defaults:
+                    owner, key = self.owner(args[0], aliases), _runpy_static_member_key(args[1])
+                elif len(args) >= 2 and func.id in self.defaults:
+                    owner, key = self.defaults[func.id], _runpy_static_member_key(args[0])
+                else:
+                    if args and func.id in self.descriptor_updates:
+                        owner, args = self.owner(args[0], aliases), args[1:]
+                    else:
+                        owner = self.updates.get(func.id)
+                    key = self.update_key(owner, args, node.keywords)
+            elif isinstance(func, ast.Attribute) and func.attr in _RUNPY_MUTATORS:
+                if func.attr in {"update", "__ior__"}:
+                    if args and self.is_descriptor(func.value):
+                        owner, args = self.owner(args[0], aliases), args[1:]
+                    else:
+                        owner = self.owner(func.value, aliases)
+                    key = self.update_key(owner, args, node.keywords)
+                elif func.attr in {"__setitem__", "setdefault"} and len(args) >= 3 and self.is_descriptor(func.value):
+                    owner, key = self.owner(args[0], aliases), _runpy_static_member_key(args[1])
+                elif args:
+                    owner, key = self.owner(func.value, aliases), _runpy_static_member_key(args[0])
+                else:
+                    continue
+            else:
+                continue
+            if owner is not None and key is not None:
+                return f"runpy.{key}", owner
+        return None
+
+    @staticmethod
+    def update_key(owner: str | None, args: list[ast.expr], keywords: list[ast.keyword]) -> str | None:
+        if owner is not None:
+            for key, _ in _runpy_update_items(args, keywords):
+                if key in _RUNPY_PRIORITY_MEMBER_NAMES:
+                    return key
+        return None
+
+    def deleted_member(self, tree: ast.Module | None, aliases: set[str]) -> str | None:
+        if tree is None:
+            return None
+        helpers = self.helpers or _builtin_helper_aliases("delattr")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Delete):
+                for target in node.targets:
+                    if (
+                        isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id in aliases
+                        and target.attr in _RUNPY_PRIORITY_MEMBER_NAMES
+                    ):
+                        return f"runpy.{target.attr}"
+                    if (
+                        isinstance(target, ast.Subscript)
+                        and self.owner(target.value, aliases) is not None
+                        and (key := _runpy_static_member_key(target.slice)) is not None
+                    ):
+                        return f"runpy.{key}"
+            if not isinstance(node, ast.Call):
+                continue
+            func, args = node.func, node.args
+            reference = _simple_reference_name(func)
+            if (
+                helpers.get(reference or "") == "delattr"
+                and reference not in self.shadowed_helpers
+                and "builtins.delattr" not in self.shadowed_helpers
+                and len(args) >= 2
+                and isinstance(args[0], ast.Name)
+                and args[0].id in aliases
+                and (key := _runpy_static_member_key(args[1])) is not None
+            ):
+                return f"runpy.{key}"
+            if isinstance(func, ast.Name):
+                if func.id in self.deletes and args and (key := _runpy_static_member_key(args[0])) is not None:
+                    return f"runpy.{key}"
+                descriptor = func.id in self.descriptor_deletes
+            elif isinstance(func, ast.Attribute) and func.attr in {"pop", "__delitem__"} and args:
                 if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr in {"update", "__ior__"}
-                    and isinstance(node.func.value, ast.Name)
-                    and node.func.value.id in {"dict", "builtins"}
-                    and node.args
+                    self.owner(func.value, aliases) is not None
+                    and (key := _runpy_static_member_key(args[0])) is not None
+                ):
+                    return f"runpy.{key}"
+                descriptor = self.is_descriptor(func.value, deleting=True)
+            else:
+                continue
+            if (
+                descriptor
+                and len(args) >= 2
+                and self.owner(args[0], aliases) is not None
+                and (key := _runpy_static_member_key(args[1])) is not None
+            ):
+                return f"runpy.{key}"
+        return None
+
+    def text_update(self, line: bytes, code_line: bytes, aliases: frozenset[bytes]) -> tuple[str, str] | None:
+        """Recover visible writes in malformed fragments. Require the same structure outside literals."""
+        if not any(name in line for name in (b"_run_module_as_main", b"run_module", b"run_path")):
+            return None
+        member = rb"(_run_module_as_main|run_module|run_path)"
+        quoted = rb"['\"]" + member + rb"['\"]"
+        update = rb"\s*\.\s*update\s*\("
+        keyword = update + rb"[^)\n]*?\b" + member + rb"\s*="
+        for alias in aliases:
+            escaped = re.escape(alias)
+            attribute = escaped + rb"\s*\.\s*" + member
+            match = re.search(rb"(?<![A-Za-z0-9_])" + attribute + rb"\s*(?::[^=\n]+)?=", code_line)
+            if match is None:
+                match = re.search(rb"\bdel\s+" + attribute + rb"\b", code_line)
+            if match is not None:
+                return f"runpy.{match.group(1).decode('utf-8')}", alias.decode("utf-8")
+
+            owners = (escaped + rb"\s*\.\s*__dict__", rb"\bvars\s*\(\s*" + escaped + rb"\s*\)")
+            for raw, structural in (
+                (rb"\s*\[\s*" + quoted + rb"\s*\]\s*=", rb"\s*\[\s*\]\s*="),
+                (rb"\s*\.\s*__setitem__\s*\(\s*" + quoted + rb"\s*,", rb"\s*\.\s*__setitem__\s*\(\s*,"),
+                (update + rb"\s*\{[^}\n]*?" + quoted + rb"\s*:", update),
+                (keyword, keyword),
+            ):
+                for owner in owners:
+                    if b"vars" in owner and "vars" in self.shadowed_helpers:
+                        continue
+                    match = re.search(owner + raw, line)
+                    if match is not None and re.search(owner + structural, code_line) is not None:
+                        return f"runpy.{match.group(1).decode('utf-8')}", alias.decode("utf-8")
+        return None
+
+    def dependencies(self, statement: bytes, member_key: str) -> set[str]:
+        """Collect all potential sources for the selected key, even when ownership is uncertain."""
+        normalized = statement.lstrip(b"\x00\xff")
+        dependencies = _assignment_value_dependency_names(normalized)
+        member_name = member_key.removeprefix("runpy.")
+        tree = _parse_dedented_statement(normalized)
+        if tree is None:
+            return dependencies
+        helpers = self.helpers or _builtin_helper_aliases("setattr")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if (
+                        isinstance(target, ast.Subscript)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id in self.updates
+                        and _static_getattr_member_name(target.slice) == member_name
+                    ):
+                        dependencies.add(target.value.id)
+            if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.BitOr):
+                if isinstance(node.target, ast.Name) and node.target.id in self.updates:
+                    dependencies.add(node.target.id)
+                for key, value in _runpy_static_update_items(node.value) or ():
+                    if _static_getattr_member_name(key) == member_name:
+                        dependencies.update(_alias_reference_root_names(value))
+            if not isinstance(node, ast.Call):
+                continue
+            func, args = node.func, node.args
+            reference = _simple_reference_name(func)
+            if (
+                _canonical_builtin_helper(reference, helpers, self.shadowed_helpers) == "setattr"
+                and len(args) >= 3
+                and _static_getattr_member_name(args[1]) == member_name
+            ):
+                if reference is not None and reference not in {"setattr", "builtins.setattr"}:
+                    dependencies.add(reference)
+                dependencies.update(_alias_reference_root_names(args[2]))
+
+            if isinstance(func, ast.Name):
+                if (
+                    (func.id in self.setitems or func.id in self.defaults)
+                    and len(args) >= 2
+                    and _static_getattr_member_name(args[0]) == member_name
+                ):
+                    dependencies.add(func.id)
+                    dependencies.update(_alias_reference_root_names(args[1]))
+                if (
+                    (func.id in self.descriptor_setitems or func.id in self.descriptor_defaults)
+                    and len(args) >= 3
+                    and _static_getattr_member_name(args[1]) == member_name
+                ):
+                    dependencies.add(func.id)
+                    dependencies.update(_alias_reference_root_names(args[2]))
+                if func.id not in self.updates and func.id not in self.descriptor_updates:
+                    continue
+                dependencies.add(func.id)
+                if func.id in self.descriptor_updates:
+                    args = args[1:]
+            elif isinstance(func, ast.Attribute) and func.attr in {"__setitem__", "setdefault"}:
+                descriptor = _static_builtin_dict_descriptor_name(
+                    func.value,
+                    {"builtins"},
+                    shadowed_builtin_helper_names=self.shadowed_helpers,
+                    canonical_builtin_helper_aliases=self.helpers,
                 )
-                or (
-                    isinstance(node.func, ast.Name)
-                    and node.func.id in (descriptor_update_aliases or set())
-                    and node.args
-                )
-                else node.args
-            )
-            for argument in update_arguments:
-                for static_member_key_node, member_value in _runpy_static_update_items(argument) or []:
-                    if _static_getattr_member_name(static_member_key_node) == member_name:
-                        dependencies.update(_alias_reference_root_names(member_value))
-            for keyword in node.keywords:
-                if keyword.arg == member_name:
-                    dependencies.update(_alias_reference_root_names(keyword.value))
-                elif keyword.arg is None and isinstance(keyword.value, ast.Dict):
-                    for member_key_node, member_value in zip(keyword.value.keys, keyword.value.values, strict=True):
-                        if member_key_node is not None and _static_getattr_member_name(member_key_node) == member_name:
-                            dependencies.update(_alias_reference_root_names(member_value))
-    return dependencies
+                if descriptor is not None and len(args) >= 3 and _static_getattr_member_name(args[1]) == member_name:
+                    dependencies.update(_alias_reference_root_names(args[2]))
+                if len(args) >= 2 and _static_getattr_member_name(args[0]) == member_name:
+                    dependencies.update(_alias_reference_root_names(args[1]))
+                continue
+            elif isinstance(func, ast.Attribute) and func.attr in {"update", "__ior__"}:
+                if isinstance(func.value, ast.Call):
+                    helper = _simple_reference_name(func.value.func)
+                    if _canonical_builtin_helper(helper, helpers, self.shadowed_helpers) not in {"getattr", "vars"}:
+                        dependencies.update(_alias_reference_root_names(func.value.func))
+                if reference is not None and reference.endswith(".dict.update"):
+                    descriptor_owner = reference.removesuffix(".dict.update")
+                    if descriptor_owner != "builtins":
+                        dependencies.add(descriptor_owner)
+                if isinstance(func.value, ast.Name):
+                    if func.value.id in self.updates:
+                        dependencies.add(func.value.id)
+                    if func.value.id in {"dict", "builtins"}:
+                        args = args[1:]
+            else:
+                continue
+            for name, item_value in _runpy_update_items(args, node.keywords):
+                if name == member_name:
+                    dependencies.update(_alias_reference_root_names(item_value))
+        return dependencies
+
+    def touches_namespace(
+        self, line: bytes, code_line: bytes, aliases: frozenset[bytes], *, include_delete: bool
+    ) -> bool:
+        names = {alias.decode("utf-8") for alias in aliases}
+        tree = _parse_dedented_statement(line.lstrip(b"\x00\xff"))
+        return (
+            self.binding(tree, names) is not None
+            or self.member_update(tree, names) is not None
+            or self.text_update(line, code_line, aliases) is not None
+            or (include_delete and self.deleted_member(tree, names) is not None)
+        )
 
 
 def _line_calls_fail_closed_runpy_member(
@@ -8179,37 +7625,6 @@ def _static_getattr_member_name(node: ast.AST) -> str | None:
     return member_name if len(member_name) <= 256 else None
 
 
-def _static_sys_modules_eviction_name(
-    call: ast.Call,
-    sys_aliases: set[str],
-    modules_aliases: set[str],
-    pop_aliases: set[str],
-    clear_aliases: set[str],
-) -> str | None:
-    if isinstance(call.func, ast.Name):
-        if call.func.id in clear_aliases:
-            return "*"
-        if call.func.id in pop_aliases and (module_node := _static_call_argument(call, 0)) is not None:
-            return _static_getattr_member_name(module_node)
-        return None
-    if not isinstance(call.func, ast.Attribute):
-        return None
-    is_modules_mapping = (isinstance(call.func.value, ast.Name) and call.func.value.id in modules_aliases) or (
-        isinstance(call.func.value, ast.Attribute)
-        and call.func.value.attr == "modules"
-        and isinstance(call.func.value.value, ast.Name)
-        and call.func.value.value.id in sys_aliases
-    )
-    if not is_modules_mapping:
-        return None
-    if call.func.attr == "clear":
-        return "*"
-    module_node = _static_call_argument(call, 0)
-    if call.func.attr not in {"pop", "__delitem__"} or module_node is None:
-        return None
-    return _static_getattr_member_name(module_node)
-
-
 def _static_call_argument(call: ast.Call, position: int, keyword: str | None = None) -> ast.AST | None:
     if position < len(call.args):
         argument = call.args[position]
@@ -8249,70 +7664,26 @@ def _deterministic_named_expressions(
     )
 
 
-def _prior_deterministic_named_expressions(
-    expression: ast.AST,
-    call: ast.Call,
-    *,
-    eager_generator_consumers: dict[str, str] | None = None,
-) -> list[ast.NamedExpr]:
-    call_position = (getattr(call, "lineno", 0), getattr(call, "col_offset", 0))
-    return [
-        node
-        for node in _deterministic_named_expressions(
-            expression,
-            eager_generator_consumers=eager_generator_consumers,
-        )
-        if (
-            getattr(node, "end_lineno", getattr(node, "lineno", 0)),
-            getattr(node, "end_col_offset", getattr(node, "col_offset", 0)),
-        )
-        <= call_position
-    ]
+def _unpacked_targets(target: ast.AST, value: ast.AST) -> Iterator[tuple[ast.AST, ast.AST]]:
+    """Replay exact unpacking left to right. Starred or mismatched targets lose their aliases."""
+    pending = [(target, value)]
+    while pending:
+        target, value = pending.pop()
+        if isinstance(target, ast.Starred):
+            pending.append((target.value, ast.Constant(value=None)))
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
+                pending.extend(zip(reversed(target.elts), reversed(value.elts), strict=True))
+            else:
+                pending.extend((item, ast.Constant(value=None)) for item in reversed(target.elts))
+        else:
+            yield target, value
 
 
-def _reload_aliases_before_call(
-    expression: ast.AST,
-    call: ast.Call,
-    aliases_before: frozenset[str],
-    importlib_aliases: set[str],
-    *,
-    eager_generator_consumers: dict[str, str] | None = None,
-) -> frozenset[str]:
-    aliases = set(aliases_before)
-    for named_expression in _prior_deterministic_named_expressions(
-        expression,
-        call,
-        eager_generator_consumers=eager_generator_consumers,
-    ):
-        reference = _simple_reference_name(named_expression.value)
-        aliases.discard(named_expression.target.id)
-        if reference in aliases or (
-            reference is not None
-            and reference.endswith(".reload")
-            and reference.removesuffix(".reload") in importlib_aliases
-        ):
-            aliases.add(named_expression.target.id)
-    return frozenset(aliases)
-
-
-def _name_aliases_before_call(
-    expression: ast.AST,
-    call: ast.Call,
-    aliases_before: Mapping[str, _ContainerValue],
-    *,
-    eager_generator_consumers: dict[str, str] | None = None,
-) -> dict[str, _ContainerValue]:
-    aliases = dict(aliases_before)
-    for named_expression in _prior_deterministic_named_expressions(
-        expression,
-        call,
-        eager_generator_consumers=eager_generator_consumers,
-    ):
-        value = aliases.get(named_expression.value.id) if isinstance(named_expression.value, ast.Name) else None
-        aliases.pop(named_expression.target.id, None)
-        if value is not None:
-            aliases[named_expression.target.id] = value
-    return aliases
+def _alias_bindings(assignment: ast.AST, source: ast.AST) -> Iterator[tuple[str, ast.AST]]:
+    for item, value in _unpacked_targets(assignment, source):
+        if isinstance(item, ast.Name):
+            yield item.id, value
 
 
 class _ModuleAliases(NamedTuple):
@@ -8328,53 +7699,91 @@ class _ModuleAliases(NamedTuple):
     def bind(
         self,
         target: ast.AST,
-        value: ast.AST,
+        source: ast.AST,
         before: "_ModuleAliases",
         *,
         dotted_importlib: bool = False,
     ) -> None:
-        if isinstance(target, ast.Name):
+        for name, value in _alias_bindings(target, source):
             reference = _simple_reference_name(value) if dotted_importlib else None
             for names in self:
-                names.discard(target.id)
+                names.discard(name)
             if isinstance(value, ast.Name):
                 for previous, names in zip(before, self, strict=True):
                     if value.id in previous:
-                        names.add(target.id)
+                        names.add(name)
                         break
             elif _is_sys_modules_mapping(value, before.sys, before.modules):
-                self.modules.add(target.id)
+                self.modules.add(name)
             elif isinstance(value, ast.Attribute) and value.attr in {"pop", "__delitem__", "clear"}:
                 if _is_sys_modules_mapping(value.value, before.sys, before.modules):
                     names = self.clear if value.attr == "clear" else self.pop
-                    names.add(target.id)
+                    names.add(name)
             elif reference in before.importlib:
-                self.importlib.add(target.id)
-        elif (
-            isinstance(target, (ast.Tuple, ast.List))
-            and isinstance(value, (ast.Tuple, ast.List))
-            and len(target.elts) == len(value.elts)
-        ):
-            for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                self.bind(target_item, value_item, before, dotted_importlib=dotted_importlib)
+                self.importlib.add(name)
+
+    def eviction(self, call: ast.Call) -> str | None:
+        if isinstance(call.func, ast.Name):
+            if call.func.id in self.clear:
+                return "*"
+            if call.func.id not in self.pop:
+                return None
+        elif isinstance(call.func, ast.Attribute) and _is_sys_modules_mapping(call.func.value, self.sys, self.modules):
+            if call.func.attr == "clear":
+                return "*"
+            if call.func.attr not in {"pop", "__delitem__"}:
+                return None
         else:
-            _module_alias_clearer(*self)(target)
+            return None
+        argument = _static_call_argument(call, 0)
+        return _static_getattr_member_name(argument) if argument is not None else None
 
 
-def _module_helper_aliases_before_call(
-    expression: ast.AST,
-    call: ast.Call,
-    before: _ModuleAliases,
-    *,
-    eager_generator_consumers: dict[str, str] | None = None,
-) -> _ModuleAliases:
-    active = before.snapshot()
-    for named_expression in _prior_deterministic_named_expressions(
-        expression, call, eager_generator_consumers=eager_generator_consumers
-    ):
-        # Each walrus resolves against the live aliases after clearing its target.
-        active.bind(named_expression.target, named_expression.value, active)
-    return active
+class _CallBindings:
+    """Replay only assignments known to execute before this call, in source order."""
+
+    def __init__(self, assignments: list[ast.NamedExpr], call: ast.Call) -> None:
+        call_position = (getattr(call, "lineno", 0), getattr(call, "col_offset", 0))
+        self.prior = [
+            node
+            for node in assignments
+            if (
+                getattr(node, "end_lineno", getattr(node, "lineno", 0)),
+                getattr(node, "end_col_offset", getattr(node, "col_offset", 0)),
+            )
+            <= call_position
+        ]
+
+    def names(self, before: Mapping[str, _ContainerValue]) -> dict[str, _ContainerValue]:
+        aliases = dict(before)
+        for node in self.prior:
+            value = aliases.get(node.value.id) if isinstance(node.value, ast.Name) else None
+            if value is None:
+                aliases.pop(node.target.id, None)
+            else:
+                aliases[node.target.id] = value
+        return aliases
+
+    def modules(self, before: _ModuleAliases, reload_before: frozenset[str]) -> tuple[_ModuleAliases, set[str]]:
+        active = before.snapshot()
+        for node in self.prior:
+            # Each walrus resolves against the live aliases after clearing its target.
+            active.bind(node.target, node.value, active)
+        # Reload bindings depend on the resulting importlib names.
+        reloads = set(reload_before)
+        for node in self.prior:
+            reference = _simple_reference_name(node.value)
+            reloads.discard(node.target.id)
+            if _is_reload(reference, reloads, active):
+                reloads.add(node.target.id)
+        return active, reloads
+
+
+def _is_reload(reference: str | None, reloads: Collection[str], modules: _ModuleAliases) -> bool:
+    return reference is not None and (
+        reference in reloads
+        or (reference.endswith(".reload") and reference.removesuffix(".reload") in modules.importlib)
+    )
 
 
 def _line_calls_priority_alias(code_line: bytes, aliases: frozenset[bytes]) -> bool:
@@ -8800,21 +8209,8 @@ def _select_prioritized_embedded_python_snippets(
         oversized_priority_candidate = (
             has_priority_marker and bounded is not None and len(candidate) > _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES
         )
-        if oversized_priority_candidate:
-            if selected_priority_candidates >= _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPETS:
-                omitted_budgeted_spans.append(span)
-                continue
-            candidate, span, real_ranges = _bounded_priority_embedded_python_candidate(
-                bytes(candidate), span, priority_offsets
-            )
-            if span in selected_spans:
-                continue
-            selected_priority_candidates += 1
-        elif selected_default_candidates >= _MAX_DEFAULT_EMBEDDED_PYTHON_SNIPPETS:
-            if not has_priority_marker:
-                omitted_budgeted_spans.append(span)
-                continue
-            if selected_priority_candidates >= _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPETS:
+        if oversized_priority_candidate or selected_default_candidates >= _MAX_DEFAULT_EMBEDDED_PYTHON_SNIPPETS:
+            if not has_priority_marker or selected_priority_candidates >= _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPETS:
                 omitted_budgeted_spans.append(span)
                 continue
             if bounded is not None:
@@ -9156,14 +8552,9 @@ def _is_priority_prefix_context_statement(
     ):
         return True
     aliases = frozenset(name.encode("utf-8") for name in active_priority_names)
-    if (
-        aliases
-        and _runpy_priority_member_update_key(statement, _python_structural_line_bytes(statement), aliases) is not None
+    if aliases and _RunpyBindings().touches_namespace(
+        statement, _python_structural_line_bytes(statement), aliases, include_delete=True
     ):
-        return True
-    if aliases and _runpy_priority_namespace_update_binding(statement, aliases) is not None:
-        return True
-    if aliases and _runpy_priority_deleted_member_key(statement, aliases) is not None:
         return True
     if aliases:
         if descriptor_reference is not None and (
@@ -9430,7 +8821,7 @@ def _append_single_window_prefix_context_windows(
         return
     starts = [
         match.start()
-        for match in _EMBEDDED_PYTHON_START_PATTERN.finditer(bounded)
+        for match in _embedded_python_starts(bounded)
         if match.start() > 0 and not _is_redundant_forwarding_source_start(bounded, match.start())
     ]
     # The base extraction window already covers the first default candidates.
@@ -9469,9 +8860,7 @@ def _embedded_python_extraction_windows(data: bytes) -> list[tuple[bytes, bool]]
         extraction_windows.append((contextual_source, True))
         if len(contextual_source) <= _EMBEDDED_PYTHON_SCAN_WINDOW_BYTES:
             extraction_windows.extend(_contextual_priority_framed_windows(contextual_source))
-        tail_starts = [
-            match.start() for match in _EMBEDDED_PYTHON_START_PATTERN.finditer(contextual_tail) if match.start() > 0
-        ]
+        tail_starts = [match.start() for match in _embedded_python_starts(contextual_tail) if match.start() > 0]
         context_aliases = _priority_import_aliases(import_context)
         priority_tail_start_values, proved_rule_codes = _tail_starts_for_priority_alias_uses(
             contextual_tail,
@@ -9563,6 +8952,7 @@ def _contextual_priority_framed_windows(data: bytes) -> list[tuple[bytes, bool]]
     aliases = _priority_import_aliases(full_context)
     if not aliases:
         return []
+    runpy = _RunpyBindings()
     framed_call_starts = [
         start
         for start, raw_line, structural_line in potential_framed_calls
@@ -9572,8 +8962,7 @@ def _contextual_priority_framed_windows(data: bytes) -> list[tuple[bytes, bool]]
             or _line_is_continued_priority_alias_piece(structural_line, aliases)
             or _line_starts_continued_priority_getattr(structural_line)
             or _line_parenthesis_delta(structural_line) > 0
-            or _runpy_priority_namespace_update_binding(raw_line, aliases) is not None
-            or _runpy_priority_member_update_key(raw_line, structural_line, aliases) is not None
+            or runpy.touches_namespace(raw_line, structural_line, aliases, include_delete=False)
             or (
                 _simple_late_binding_name(structural_line) is not None
                 and not _python_identifier_names(raw_line).isdisjoint({alias.decode("utf-8") for alias in aliases})
@@ -9630,20 +9019,15 @@ def _embedded_python_analysis_incomplete_finding(
     if candidates_count is not None:
         details["candidate_snippets"] = candidates_count
 
-    return create_jit_finding(
+    return _finding(
         message=message,
         severity="INFO",
         context=context,
-        pattern=None,
         recommendation="Treat JIT/embedded Python coverage as inconclusive and review the model source.",
         confidence=1.0,
         details=details,
         framework=framework,
-        code_snippet=None,
         type="analysis_incomplete",
-        operation=None,
-        builtin=None,
-        import_=None,
     )
 
 
@@ -9668,14 +9052,6 @@ def _tail_starts_for_priority_alias_uses(
         if start_index >= 0:
             selected_starts.append(tail_starts[start_index])
     return selected_starts, proved_rule_codes
-
-
-def _has_raw_match_outside_parsed_spans(raw_spans: list[tuple[int, int]], parsed_spans: list[tuple[int, int]]) -> bool:
-    """Return whether any raw regex hit sits outside AST-validated source."""
-    for raw_start, raw_end in raw_spans:
-        if not any(parsed_start <= raw_start and raw_end <= parsed_end for parsed_start, parsed_end in parsed_spans):
-            return True
-    return False
 
 
 def _parsed_real_spans(
@@ -9915,29 +9291,14 @@ def _update_compact_runpy_aliases(
     *,
     for_suppression: bool = False,
 ) -> None:
-    def clear_target(target: ast.AST) -> None:
-        if isinstance(target, ast.Name):
-            runpy_aliases.discard(target.id)
-        elif isinstance(target, ast.Starred):
-            clear_target(target.value)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            for element in target.elts:
-                clear_target(element)
+    clear_target = _module_alias_clearer(runpy_aliases)
 
-    def bind_target(target: ast.AST, value: ast.AST, aliases_before: frozenset[str]) -> None:
-        if isinstance(target, ast.Name):
+    def bind_target(target: ast.AST, source: ast.AST, aliases_before: frozenset[str]) -> None:
+        for name, value in _alias_bindings(target, source):
             source_is_alias = isinstance(value, ast.Name) and value.id in aliases_before
-            runpy_aliases.discard(target.id)
+            runpy_aliases.discard(name)
             if source_is_alias:
-                runpy_aliases.add(target.id)
-        elif isinstance(target, ast.Starred):
-            clear_target(target.value)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_target(target_item, value_item, aliases_before)
-            else:
-                clear_target(target)
+                runpy_aliases.add(name)
 
     aliases_before = frozenset(runpy_aliases)
     condition_is_unknown = not isinstance(statement, ast.If) or _static_late_truth_value(statement.test) is None
@@ -10819,27 +10180,19 @@ def _reload_target_handlers(
 
     def bind_reload_target(
         target: ast.AST,
-        value: ast.AST,
+        source: ast.AST,
         aliases_before: frozenset[str],
         importlib_before: Collection[str],
     ) -> None:
-        if isinstance(target, ast.Name):
+        for name, value in _alias_bindings(target, source):
             reference = _simple_reference_name(value)
-            reload_aliases.discard(target.id)
+            reload_aliases.discard(name)
             if reference in aliases_before or (
                 reference is not None
                 and reference.endswith(".reload")
                 and reference.removesuffix(".reload") in importlib_before
             ):
-                reload_aliases.add(target.id)
-        elif isinstance(target, ast.Starred):
-            clear_reload_target(target.value)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_reload_target(target_item, value_item, aliases_before, importlib_before)
-            else:
-                clear_reload_target(target)
+                reload_aliases.add(name)
 
     return clear_reload_target, bind_reload_target
 
@@ -10939,37 +10292,19 @@ def _compact_snippet_runpy_print_overwrite_calls(
         if module_name in {"runpy", None}:
             cached_runpy_id = None
 
-    def bind_runpy_target(target: ast.AST, value: ast.AST, aliases_before: Mapping[str, int]) -> None:
-        if isinstance(target, ast.Name):
+    def bind_runpy_target(target: ast.AST, source: ast.AST, aliases_before: Mapping[str, int]) -> None:
+        for name, value in _alias_bindings(target, source):
             module_id = aliases_before.get(value.id) if isinstance(value, ast.Name) else None
-            runpy_alias_ids.pop(target.id, None)
+            runpy_alias_ids.pop(name, None)
             if module_id is not None:
-                runpy_alias_ids[target.id] = module_id
-        elif isinstance(target, ast.Starred):
-            bind_runpy_target(target.value, ast.Constant(value=None), aliases_before)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_runpy_target(target_item, value_item, aliases_before)
-            else:
-                for target_item in target.elts:
-                    bind_runpy_target(target_item, ast.Constant(value=None), aliases_before)
+                runpy_alias_ids[name] = module_id
 
-    def bind_mapping_target(target: ast.AST, value: ast.AST, aliases_before: Mapping[str, int]) -> None:
-        if isinstance(target, ast.Name):
+    def bind_mapping_target(target: ast.AST, source: ast.AST, aliases_before: Mapping[str, int]) -> None:
+        for name, value in _alias_bindings(target, source):
             module_id = runpy_mapping_id(value, aliases_before)
-            mapping_aliases.pop(target.id, None)
+            mapping_aliases.pop(name, None)
             if module_id is not None:
-                mapping_aliases[target.id] = module_id
-        elif isinstance(target, ast.Starred):
-            bind_mapping_target(target.value, ast.Constant(value=None), aliases_before)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_mapping_target(target_item, value_item, aliases_before)
-            else:
-                for target_item in target.elts:
-                    bind_mapping_target(target_item, ast.Constant(value=None), aliases_before)
+                mapping_aliases[name] = module_id
 
     def record_assignment_target(target: ast.AST, value: ast.AST) -> None:
         if isinstance(target, ast.Starred):
@@ -11036,8 +10371,9 @@ def _compact_snippet_runpy_print_overwrite_calls(
                 clear_module_helper_target(ast.Name(id=local_name))
                 if alias.name == "modules":
                     sys_modules_aliases.add(local_name)
-        elif isinstance(statement, ast.Assign):
-            for target in statement.targets:
+        elif isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value is not None:
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            for target in targets:
                 bind_runpy_target(target, statement.value, runpy_alias_ids_before)
                 bind_mapping_target(target, statement.value, mapping_aliases_before)
                 module_aliases.bind(target, statement.value, module_aliases_before, dotted_importlib=True)
@@ -11046,20 +10382,6 @@ def _compact_snippet_runpy_print_overwrite_calls(
                 _invalidate_sys_modules_assignment(
                     target, module_aliases_before.sys, module_aliases_before.modules, invalidate_cached_runpy_name
                 )
-        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
-            bind_runpy_target(statement.target, statement.value, runpy_alias_ids_before)
-            bind_mapping_target(statement.target, statement.value, mapping_aliases_before)
-            module_aliases.bind(statement.target, statement.value, module_aliases_before, dotted_importlib=True)
-            bind_reload_target(
-                statement.target,
-                statement.value,
-                reload_aliases_before,
-                module_aliases_before.importlib,
-            )
-            record_assignment_target(statement.target, statement.value)
-            _invalidate_sys_modules_assignment(
-                statement.target, module_aliases_before.sys, module_aliases_before.modules, invalidate_cached_runpy_name
-            )
         elif isinstance(statement, ast.Delete):
             for target in statement.targets:
                 if isinstance(target, ast.Name):
@@ -11136,29 +10458,15 @@ def _compact_snippet_runpy_print_overwrite_calls(
             expression_mapping_aliases = (
                 mapping_aliases_before if isinstance(statement, ast.Assign) else mapping_aliases
             )
+            assignments = _deterministic_named_expressions(value)
             for node in _deterministically_executed_expression_calls(value):
                 reference = _simple_reference_name(node.func)
-                active_runpy_alias_ids = _name_aliases_before_call(value, node, expression_runpy_alias_ids)
-                active_mapping_aliases = _name_aliases_before_call(value, node, expression_mapping_aliases)
-                (
-                    active_sys_aliases,
-                    active_sys_modules_aliases,
-                    active_sys_modules_pop_aliases,
-                    active_sys_modules_clear_aliases,
-                    active_importlib_aliases,
-                ) = _module_helper_aliases_before_call(
-                    value,
-                    node,
-                    module_aliases_before,
-                )
-                active_reload_aliases = _reload_aliases_before_call(
-                    value,
-                    node,
-                    reload_aliases_before,
-                    set(active_importlib_aliases),
-                )
+                bindings = _CallBindings(assignments, node)
+                active_runpy_alias_ids = bindings.names(expression_runpy_alias_ids)
+                active_mapping_aliases = bindings.names(expression_mapping_aliases)
+                active_modules, active_reload_aliases = bindings.modules(module_aliases_before, reload_aliases_before)
                 if _invalidate_sys_modules_update(
-                    node, active_sys_aliases, active_sys_modules_aliases, invalidate_cached_runpy_name
+                    node, active_modules.sys, active_modules.modules, invalidate_cached_runpy_name
                 ):
                     continue
                 if (
@@ -11179,24 +10487,11 @@ def _compact_snippet_runpy_print_overwrite_calls(
                     (reload_argument := _static_call_argument(node, 0, "module")) is not None
                     and isinstance(reload_argument, ast.Name)
                     and (module_id := active_runpy_alias_ids.get(reload_argument.id)) is not None
-                    and (
-                        reference in active_reload_aliases
-                        or (
-                            reference is not None
-                            and reference.endswith(".reload")
-                            and reference.removesuffix(".reload") in active_importlib_aliases
-                        )
-                    )
+                    and _is_reload(reference, active_reload_aliases, active_modules)
                 ):
                     invalidate_module(module_id)
                     continue
-                evicted_name = _static_sys_modules_eviction_name(
-                    node,
-                    set(active_sys_aliases),
-                    set(active_sys_modules_aliases),
-                    set(active_sys_modules_pop_aliases),
-                    set(active_sys_modules_clear_aliases),
-                )
+                evicted_name = active_modules.eviction(node)
                 if evicted_name in {"runpy", "*"}:
                     cached_runpy_id = None
                     continue
@@ -11250,7 +10545,7 @@ def _compact_snippet_runpy_print_overwrite_calls(
                         suppressed_calls.add((f"runpy.{node.func.attr}", "S108"))
                     elif node.func.attr in _RUNPY_PRIORITY_MEMBER_NAMES:
                         unsafe_called_members.add(node.func.attr)
-            for named_expression in _deterministic_named_expressions(value):
+            for named_expression in assignments:
                 module_aliases.bind(
                     named_expression.target, named_expression.value, module_aliases_before, dotted_importlib=True
                 )
@@ -11427,16 +10722,11 @@ def _compact_snippet_captured_runpy_high_risk_calls(
     dangerous_calls: set[tuple[str, str]] = set()
 
     def clear_captured_target(target: ast.AST) -> None:
-        if isinstance(target, ast.Name):
-            captured_members.pop(target.id, None)
-        elif isinstance(target, ast.Starred):
-            clear_captured_target(target.value)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            for element in target.elts:
-                clear_captured_target(element)
+        for name in _assignment_target_names(target):
+            captured_members.pop(name, None)
 
-    def bind_captured_target(target: ast.AST, value: ast.AST, lineno: int) -> None:
-        if isinstance(target, ast.Name):
+    def bind_captured_target(target: ast.AST, source: ast.AST, lineno: int) -> None:
+        for name, value in _alias_bindings(target, source):
             captured: tuple[str, int] | None = None
             if (
                 isinstance(value, ast.Attribute)
@@ -11447,17 +10737,9 @@ def _compact_snippet_captured_runpy_high_risk_calls(
                 captured = (value.attr, lineno)
             elif isinstance(value, ast.Name):
                 captured = captured_members.get(value.id)
-            captured_members.pop(target.id, None)
+            captured_members.pop(name, None)
             if captured is not None:
-                captured_members[target.id] = captured
-        elif isinstance(target, ast.Starred):
-            clear_captured_target(target.value)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_captured_target(target_item, value_item, lineno)
-            else:
-                clear_captured_target(target)
+                captured_members[name] = captured
 
     parents, executed_statement_ids = _compact_module_scope_context(tree)
 
@@ -11905,20 +11187,22 @@ def _compact_snippet_typed_print_overwrite_replay(
             },
         }
 
-    def expression_eager_generator_consumer_aliases(expression: ast.AST) -> dict[str, str]:
+    def expression_bindings(expression: ast.AST) -> tuple[dict[str, str], list[ast.NamedExpr]]:
         consumers = active_eager_generator_consumer_aliases()
+        if not any(isinstance(node, ast.NamedExpr) for node in ast.walk(expression)):
+            return consumers, []
         aliases_before = dict.fromkeys(active_print_builtins_aliases | eager_builtins_aliases, True)
+        assignments = _deterministic_named_expressions(expression, eager_generator_consumers=consumers)
         for node in ast.walk(expression):
             if not isinstance(node, ast.Call):
                 continue
-            active_aliases = _name_aliases_before_call(
-                expression,
-                node,
-                aliases_before,
-                eager_generator_consumers=consumers,
-            )
+            active_aliases = _CallBindings(assignments, node).names(aliases_before)
+            # Only a new consumer can make another generator execute.
+            before = len(consumers)
             consumers.update(active_eager_generator_consumer_aliases(active_aliases))
-        return consumers
+            if len(consumers) != before:
+                assignments = _deterministic_named_expressions(expression, eager_generator_consumers=consumers)
+        return consumers, assignments
 
     def is_conditionally_evaluated_typed_call(node: ast.AST) -> bool:
         def generator_reaches_node_unconditionally(generator_expression: ast.GeneratorExp) -> bool:
@@ -11949,11 +11233,10 @@ def _compact_snippet_typed_print_overwrite_replay(
                 expression: ast.AST = outer_call
                 while expression in parents and not isinstance(parents[expression], ast.stmt):
                     expression = parents[expression]
-                active_builtins_aliases: Collection[str] = _name_aliases_before_call(
-                    expression,
-                    outer_call,
-                    dict.fromkeys(active_print_builtins_aliases, True),
-                    eager_generator_consumers=expression_eager_generator_consumer_aliases(expression),
+                _, assignments = expression_bindings(expression)
+                bindings = _CallBindings(assignments, outer_call)
+                active_builtins_aliases: Collection[str] = bindings.names(
+                    dict.fromkeys(active_print_builtins_aliases, True)
                 ).keys()
             else:
                 active_builtins_aliases = ()
@@ -12235,103 +11518,59 @@ def _compact_snippet_typed_print_overwrite_replay(
         record_member(owner, member_name, value, conditional=conditional)
 
     def record_assignment_target(
-        target: ast.AST,
-        value: ast.AST,
+        assignment: ast.AST,
+        source: ast.AST,
         aliases_before: Mapping[str, tuple[str, int]],
         mapping_aliases_before: Mapping[str, tuple[str, int]],
-        target_builtins_aliases: set[str] | None = None,
-        target_builtins_mapping_aliases: set[str] | None = None,
-        value_builtins_aliases: frozenset[str] | None = None,
-        value_builtins_mapping_aliases: frozenset[str] | None = None,
+        target_builtins_aliases: set[str],
+        target_builtins_mapping_aliases: set[str],
+        value_builtins_aliases: frozenset[str],
+        value_builtins_mapping_aliases: frozenset[str],
     ) -> None:
-        if target_builtins_aliases is None:
-            target_builtins_aliases = set(active_print_builtins_aliases)
-        if target_builtins_mapping_aliases is None:
-            target_builtins_mapping_aliases = set(builtins_mapping_aliases)
-        if value_builtins_aliases is None:
-            value_builtins_aliases = frozenset(active_print_builtins_aliases)
-        if value_builtins_mapping_aliases is None:
-            value_builtins_mapping_aliases = frozenset(builtins_mapping_aliases)
-
-        if (
-            isinstance(target, ast.Attribute)
-            and isinstance(target.value, ast.Name)
-            and target.value.id in target_builtins_aliases
-        ):
-            record_builtins_helper_assignment(target.attr, value)
-        elif isinstance(target, ast.Subscript) and is_builtins_mapping_with_aliases(
-            target.value,
-            target_builtins_aliases,
-            target_builtins_mapping_aliases,
-        ):
-            record_builtins_helper_assignment(
-                _static_getattr_member_name(target.slice),
-                value,
-                conditional=mapping_expression_is_uncertain(target.value),
-            )
-        elif isinstance(target, ast.Name):
-            aliases_builtins_object = isinstance(value, ast.Name) and value.id in value_builtins_aliases
-            aliases_builtins_mapping = is_builtins_mapping_with_aliases(
-                value,
-                value_builtins_aliases,
-                value_builtins_mapping_aliases,
-            )
-            target_builtins_aliases.discard(target.id)
-            target_builtins_mapping_aliases.discard(target.id)
-            if aliases_builtins_object:
-                target_builtins_aliases.add(target.id)
-            if aliases_builtins_mapping:
-                target_builtins_mapping_aliases.add(target.id)
-        elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
-            record_attribute(aliases_before.get(target.value.id), target.attr, value)
-        elif isinstance(target, ast.Subscript):
-            owner = owner_name(target.value, mapping_aliases_before, aliases_before)
-            member_name = _static_getattr_member_name(target.slice)
-            if owner is not None and member_name is None:
-                safe_members.difference_update({member for member in safe_members if member[0] == owner})
-                deleted_members.difference_update({member for member in deleted_members if member[0] == owner})
-            else:
-                record_member(
-                    owner,
-                    member_name,
+        for target, value in _unpacked_targets(assignment, source):
+            if (
+                isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id in target_builtins_aliases
+            ):
+                record_builtins_helper_assignment(target.attr, value)
+            elif isinstance(target, ast.Subscript) and is_builtins_mapping_with_aliases(
+                target.value,
+                target_builtins_aliases,
+                target_builtins_mapping_aliases,
+            ):
+                record_builtins_helper_assignment(
+                    _static_getattr_member_name(target.slice),
                     value,
                     conditional=mapping_expression_is_uncertain(target.value),
                 )
-        elif isinstance(target, ast.Starred):
-            record_assignment_target(
-                target.value,
-                ast.Constant(value=None),
-                aliases_before,
-                mapping_aliases_before,
-                target_builtins_aliases,
-                target_builtins_mapping_aliases,
-                value_builtins_aliases,
-                value_builtins_mapping_aliases,
-            )
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    record_assignment_target(
-                        target_item,
-                        value_item,
-                        aliases_before,
-                        mapping_aliases_before,
-                        target_builtins_aliases,
-                        target_builtins_mapping_aliases,
-                        value_builtins_aliases,
-                        value_builtins_mapping_aliases,
-                    )
-            else:
-                for target_item in target.elts:
-                    record_assignment_target(
-                        target_item,
-                        ast.Constant(value=None),
-                        aliases_before,
-                        mapping_aliases_before,
-                        target_builtins_aliases,
-                        target_builtins_mapping_aliases,
-                        value_builtins_aliases,
-                        value_builtins_mapping_aliases,
+            elif isinstance(target, ast.Name):
+                aliases_builtins_object = isinstance(value, ast.Name) and value.id in value_builtins_aliases
+                aliases_builtins_mapping = is_builtins_mapping_with_aliases(
+                    value,
+                    value_builtins_aliases,
+                    value_builtins_mapping_aliases,
+                )
+                target_builtins_aliases.discard(target.id)
+                target_builtins_mapping_aliases.discard(target.id)
+                if aliases_builtins_object:
+                    target_builtins_aliases.add(target.id)
+                if aliases_builtins_mapping:
+                    target_builtins_mapping_aliases.add(target.id)
+            elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+                record_attribute(aliases_before.get(target.value.id), target.attr, value)
+            elif isinstance(target, ast.Subscript):
+                owner = owner_name(target.value, mapping_aliases_before, aliases_before)
+                member_name = _static_getattr_member_name(target.slice)
+                if owner is not None and member_name is None:
+                    safe_members.difference_update({member for member in safe_members if member[0] == owner})
+                    deleted_members.difference_update({member for member in deleted_members if member[0] == owner})
+                else:
+                    record_member(
+                        owner,
+                        member_name,
+                        value,
+                        conditional=mapping_expression_is_uncertain(target.value),
                     )
 
     def invalidate_owner_state(owner: tuple[str, int]) -> None:
@@ -12371,16 +11610,12 @@ def _compact_snippet_typed_print_overwrite_replay(
     ) -> None:
         payload = ast.Tuple(elts=[*call.args, *(keyword.value for keyword in call.keywords)])
         eager_generator_consumers = active_eager_generator_consumer_aliases()
+        assignments = _deterministic_named_expressions(payload, eager_generator_consumers=eager_generator_consumers)
         for nested_call in _deterministically_executed_expression_calls(
             payload,
             eager_generator_consumers=eager_generator_consumers,
         ):
-            aliases_before_call = _name_aliases_before_call(
-                payload,
-                nested_call,
-                active_aliases,
-                eager_generator_consumers=eager_generator_consumers,
-            )
+            aliases_before_call = _CallBindings(assignments, nested_call).names(active_aliases)
             record_typed_call(nested_call, aliases_before_call)
 
     def record_builtins_helper_assignment(
@@ -12531,21 +11766,12 @@ def _compact_snippet_typed_print_overwrite_replay(
             else:
                 aliases.discard(name)
 
-    def bind_safe_print_alias(target: ast.AST, value: ast.AST) -> None:
-        if isinstance(target, ast.Name):
+    def bind_safe_print_alias(target: ast.AST, source: ast.AST) -> None:
+        for name, value in _alias_bindings(target, source):
             is_safe_alias = is_safe_print_value(value)
-            safe_print_aliases.discard(target.id)
+            safe_print_aliases.discard(name)
             if is_safe_alias:
-                safe_print_aliases.add(target.id)
-        elif isinstance(target, ast.Starred):
-            bind_safe_print_alias(target.value, ast.Constant(value=None))
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_safe_print_alias(target_item, value_item)
-            else:
-                for target_item in target.elts:
-                    bind_safe_print_alias(target_item, ast.Constant(value=None))
+                safe_print_aliases.add(name)
 
     def clear_local_helper_alias(name: str) -> None:
         vars_helper_aliases.discard(name)
@@ -12562,24 +11788,15 @@ def _compact_snippet_typed_print_overwrite_replay(
 
     def bind_typed_alias(
         target: ast.AST,
-        value: ast.AST,
+        source: ast.AST,
         aliases_before: Mapping[str, tuple[str, int]] | None = None,
     ) -> None:
         current_aliases = typed_aliases if aliases_before is None else aliases_before
-        if isinstance(target, ast.Name):
+        for name, value in _alias_bindings(target, source):
             identity = current_aliases.get(_simple_reference_name(value) or "")
-            typed_aliases.pop(target.id, None)
+            typed_aliases.pop(name, None)
             if identity is not None:
-                typed_aliases[target.id] = identity
-        elif isinstance(target, ast.Starred):
-            bind_typed_alias(target.value, ast.Constant(value=None), current_aliases)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_typed_alias(target_item, value_item, current_aliases)
-            else:
-                for target_item in target.elts:
-                    bind_typed_alias(target_item, ast.Constant(value=None), current_aliases)
+                typed_aliases[name] = identity
 
     def typed_member_callable_value(
         value: ast.AST,
@@ -12606,7 +11823,7 @@ def _compact_snippet_typed_print_overwrite_replay(
 
     def bind_typed_member_callable_alias(
         target: ast.AST,
-        value: ast.AST,
+        source: ast.AST,
         member_aliases_before: Mapping[str, _TypedMemberCallableValue] | None = None,
         module_aliases_before: Mapping[str, tuple[str, int]] | None = None,
     ) -> None:
@@ -12614,35 +11831,11 @@ def _compact_snippet_typed_print_overwrite_replay(
             typed_member_callable_aliases if member_aliases_before is None else member_aliases_before
         )
         current_module_aliases = typed_aliases if module_aliases_before is None else module_aliases_before
-        if isinstance(target, ast.Name):
+        for name, value in _alias_bindings(target, source):
             member = typed_member_callable_value(value, current_member_aliases, current_module_aliases)
-            typed_member_callable_aliases.pop(target.id, None)
+            typed_member_callable_aliases.pop(name, None)
             if member:
-                typed_member_callable_aliases[target.id] = member
-        elif isinstance(target, ast.Starred):
-            bind_typed_member_callable_alias(
-                target.value,
-                ast.Constant(value=None),
-                current_member_aliases,
-                current_module_aliases,
-            )
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_typed_member_callable_alias(
-                        target_item,
-                        value_item,
-                        current_member_aliases,
-                        current_module_aliases,
-                    )
-            else:
-                for target_item in target.elts:
-                    bind_typed_member_callable_alias(
-                        target_item,
-                        ast.Constant(value=None),
-                        current_member_aliases,
-                        current_module_aliases,
-                    )
+                typed_member_callable_aliases[name] = member
 
     def merge_uncertain_typed_member_callable_alias(
         target: ast.AST,
@@ -13241,12 +12434,13 @@ def _compact_snippet_typed_print_overwrite_replay(
             clear_module_helper_target(ast.Name(id=statement.name))
             reload_aliases.discard(statement.name)
             clear_local_helper_alias(statement.name)
-        elif isinstance(statement, ast.Assign):
+        elif isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value is not None:
             target_builtins_aliases = set(active_print_builtins_aliases)
             target_builtins_mapping_aliases = set(builtins_mapping_aliases)
             value_builtins_aliases = frozenset(active_print_builtins_aliases)
             value_builtins_mapping_aliases = frozenset(builtins_mapping_aliases)
-            for target in statement.targets:
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            for target in targets:
                 bind_typed_alias(target, statement.value, typed_aliases_before)
                 bind_typed_member_callable_alias(
                     target,
@@ -13274,40 +12468,9 @@ def _compact_snippet_typed_print_overwrite_replay(
                     bind_builtins_mapping_alias(target.id, statement.value)
                 module_aliases.bind(target, statement.value, module_aliases_before)
                 bind_reload_target(target, statement.value, reload_aliases_before, module_aliases_before.importlib)
-                bind_mapping_alias(target, statement.value, mapping_aliases_before)
-        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
-            bind_typed_alias(statement.target, statement.value, typed_aliases_before)
-            bind_typed_member_callable_alias(
-                statement.target,
-                statement.value,
-                typed_member_callable_aliases_before,
-                typed_aliases_before,
-            )
-            record_helper_shadow(statement.target, statement.value)
-            record_assignment_target(
-                statement.target,
-                statement.value,
-                typed_aliases_before,
-                mapping_aliases_before,
-            )
-            bind_safe_print_alias(statement.target, statement.value)
-            _invalidate_sys_modules_assignment(
-                statement.target,
-                module_aliases_before.sys,
-                module_aliases_before.modules,
-                invalidate_cached_module_name,
-            )
-            if isinstance(statement.target, ast.Name):
-                bind_local_helper_alias(statement.target.id, statement.value)
-                bind_builtins_mapping_alias(statement.target.id, statement.value)
-            module_aliases.bind(statement.target, statement.value, module_aliases_before)
-            bind_reload_target(
-                statement.target,
-                statement.value,
-                reload_aliases_before,
-                module_aliases_before.importlib,
-            )
-            bind_mapping_alias(statement.target, statement.value)
+                bind_mapping_alias(
+                    target, statement.value, mapping_aliases_before if isinstance(statement, ast.Assign) else None
+                )
         elif isinstance(statement, ast.Delete):
             for target in statement.targets:
                 if (
@@ -13397,49 +12560,17 @@ def _compact_snippet_typed_print_overwrite_replay(
             expression_mapping_aliases = (
                 mapping_aliases_before if isinstance(statement, (ast.Assign, ast.AnnAssign)) else mapping_aliases
             )
-            eager_generator_consumers = expression_eager_generator_consumer_aliases(value)
+            eager_generator_consumers, assignments = expression_bindings(value)
             for node in _deterministically_executed_expression_calls(
                 value,
                 eager_generator_consumers=eager_generator_consumers,
             ):
                 reference = _simple_reference_name(node.func)
-                active_typed_aliases = _name_aliases_before_call(
-                    value,
-                    node,
-                    expression_typed_aliases,
-                    eager_generator_consumers=eager_generator_consumers,
-                )
-                active_typed_member_callable_aliases = _name_aliases_before_call(
-                    value,
-                    node,
-                    expression_typed_member_callable_aliases,
-                    eager_generator_consumers=eager_generator_consumers,
-                )
-                active_mapping_aliases = _name_aliases_before_call(
-                    value,
-                    node,
-                    expression_mapping_aliases,
-                    eager_generator_consumers=eager_generator_consumers,
-                )
-                (
-                    active_sys_aliases,
-                    active_sys_modules_aliases,
-                    active_sys_modules_pop_aliases,
-                    active_sys_modules_clear_aliases,
-                    active_importlib_aliases,
-                ) = _module_helper_aliases_before_call(
-                    value,
-                    node,
-                    module_aliases_before,
-                    eager_generator_consumers=eager_generator_consumers,
-                )
-                active_reload_aliases = _reload_aliases_before_call(
-                    value,
-                    node,
-                    reload_aliases_before,
-                    set(active_importlib_aliases),
-                    eager_generator_consumers=eager_generator_consumers,
-                )
+                bindings = _CallBindings(assignments, node)
+                active_typed_aliases = bindings.names(expression_typed_aliases)
+                active_typed_member_callable_aliases = bindings.names(expression_typed_member_callable_aliases)
+                active_mapping_aliases = bindings.names(expression_mapping_aliases)
+                active_modules, active_reload_aliases = bindings.modules(module_aliases_before, reload_aliases_before)
                 record_typed_call(node, active_typed_aliases)
                 if isinstance(node.func, ast.Name) and node.func.id in active_typed_member_callable_aliases:
                     for owner_name_value, imported_member_name, imported_safe in active_typed_member_callable_aliases[
@@ -13451,8 +12582,8 @@ def _compact_snippet_typed_print_overwrite_replay(
                             unsafe_called_members.add((owner_name_value, imported_member_name))
                 if _invalidate_sys_modules_update(
                     node,
-                    active_sys_aliases,
-                    active_sys_modules_aliases,
+                    active_modules.sys,
+                    active_modules.modules,
                     invalidate_cached_module_name,
                     cached_modules=cached_typed_identities,
                 ):
@@ -13461,24 +12592,11 @@ def _compact_snippet_typed_print_overwrite_replay(
                     (reload_argument := _static_call_argument(node, 0, "module")) is not None
                     and isinstance(reload_argument, ast.Name)
                     and reload_argument.id in active_typed_aliases
-                    and (
-                        reference in active_reload_aliases
-                        or (
-                            reference is not None
-                            and reference.endswith(".reload")
-                            and reference.removesuffix(".reload") in active_importlib_aliases
-                        )
-                    )
+                    and _is_reload(reference, active_reload_aliases, active_modules)
                 ):
                     reload_owner = active_typed_aliases[reload_argument.id]
                     safe_members.difference_update({member for member in safe_members if member[0] == reload_owner})
-                evicted_owner = _static_sys_modules_eviction_name(
-                    node,
-                    set(active_sys_aliases),
-                    set(active_sys_modules_aliases),
-                    set(active_sys_modules_pop_aliases),
-                    set(active_sys_modules_clear_aliases),
-                )
+                evicted_owner = active_modules.eviction(node)
                 if evicted_owner == "*":
                     cached_typed_identities.clear()
                     continue
@@ -13571,43 +12689,27 @@ def _compact_snippet_typed_print_overwrite_replay(
                         conditional=is_conditionally_evaluated_typed_call(node),
                     )
                     continue
-                if (
-                    active_dict_update_reference(reference)
-                    and node.args
-                    and (
-                        update_owner := owner_name(
-                            node.args[0],
-                            active_mapping_aliases,
-                            active_typed_aliases,
+                # Dict descriptors take the mapping as the first argument. Aliases
+                # can be shadowed, so keep their proof separate from bound methods.
+                if active_dict_update_reference(reference) and node.args:
+                    update_owner = owner_name(node.args[0], active_mapping_aliases, active_typed_aliases)
+                    if update_owner is not None:
+                        record_nested_typed_calls(node, active_typed_aliases)
+                        record_update(
+                            update_owner,
+                            node,
+                            conditional=(
+                                is_conditionally_evaluated_typed_call(node)
+                                or uncertain_dict_mutator_reference(reference)
+                            ),
                         )
-                    )
-                    is not None
-                ):
-                    record_nested_typed_calls(node, active_typed_aliases)
-                    record_update(
-                        update_owner,
-                        node,
-                        conditional=(
-                            is_conditionally_evaluated_typed_call(node) or uncertain_dict_mutator_reference(reference)
-                        ),
-                    )
-                    continue
+                        continue
                 if active_dict_setitem_reference(reference) and len(node.args) >= 3:
-                    if (
-                        setitem_owner := owner_name(
-                            node.args[0],
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    ) is not None:
+                    setitem_owner = owner_name(node.args[0], active_mapping_aliases, active_typed_aliases)
+                    if setitem_owner is not None:
                         member_name = _static_getattr_member_name(node.args[1])
                         if member_name is None:
-                            safe_members.difference_update(
-                                {member for member in safe_members if member[0] == setitem_owner}
-                            )
-                            deleted_members.difference_update(
-                                {member for member in deleted_members if member[0] == setitem_owner}
-                            )
+                            invalidate_owner_state(setitem_owner)
                         else:
                             record_member(
                                 setitem_owner,
@@ -13629,108 +12731,35 @@ def _compact_snippet_typed_print_overwrite_replay(
                         ),
                     )
                     continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "clear"
-                    and (
-                        clear_owner := owner_name(
-                            node.func.value,
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    )
-                    is not None
-                ):
-                    invalidate_owner_state(clear_owner)
+
+                if not isinstance(node.func, ast.Attribute):
                     continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr in {"update", "__ior__"}
-                    and (
-                        update_owner := owner_name(
-                            node.func.value,
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    )
-                    is not None
-                ):
+                method = node.func.attr
+                if method not in {"clear", "update", "__ior__", "__setitem__", "setdefault", "pop", "__delitem__"}:
+                    continue
+                mapping_owner = owner_name(node.func.value, active_mapping_aliases, active_typed_aliases)
+                if mapping_owner is None:
+                    continue
+                if method == "clear":
+                    invalidate_owner_state(mapping_owner)
+                elif method in {"update", "__ior__"}:
                     record_nested_typed_calls(node, active_typed_aliases)
-                    record_update(
-                        update_owner,
-                        node,
-                        conditional=is_conditionally_evaluated_typed_call(node),
-                    )
-                    continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "__setitem__"
-                    and (
-                        setitem_owner := owner_name(
-                            node.func.value,
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    )
-                    is not None
-                    and len(node.args) >= 2
-                ):
+                    record_update(mapping_owner, node, conditional=is_conditionally_evaluated_typed_call(node))
+                elif method in {"__setitem__", "setdefault"} and len(node.args) >= 2:
                     member_name = _static_getattr_member_name(node.args[0])
-                    if member_name is None:
-                        safe_members.difference_update(
-                            {member for member in safe_members if member[0] == setitem_owner}
-                        )
-                        deleted_members.difference_update(
-                            {member for member in deleted_members if member[0] == setitem_owner}
-                        )
+                    if method == "__setitem__" and member_name is None:
+                        invalidate_owner_state(mapping_owner)
                     else:
-                        record_member(
-                            setitem_owner,
+                        write_member = record_member if method == "__setitem__" else record_member_setdefault
+                        write_member(
+                            mapping_owner,
                             member_name,
                             node.args[1],
                             conditional=is_conditionally_evaluated_typed_call(node),
                         )
-                    continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "setdefault"
-                    and (
-                        setdefault_owner := owner_name(
-                            node.func.value,
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    )
-                    is not None
-                    and len(node.args) >= 2
-                ):
-                    record_member_setdefault(
-                        setdefault_owner,
-                        _static_getattr_member_name(node.args[0]),
-                        node.args[1],
-                        conditional=is_conditionally_evaluated_typed_call(node),
-                    )
-                    continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr in {"pop", "__delitem__"}
-                    and (
-                        delete_owner := owner_name(
-                            node.func.value,
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    )
-                    is not None
-                    and node.args
-                    and not is_conditionally_evaluated_typed_call(node)
-                ):
-                    record_member_delete(delete_owner, _static_getattr_member_name(node.args[0]))
-                    continue
-            for named_expression in _deterministic_named_expressions(
-                value,
-                eager_generator_consumers=eager_generator_consumers,
-            ):
+                elif method in {"pop", "__delitem__"} and node.args and not is_conditionally_evaluated_typed_call(node):
+                    record_member_delete(mapping_owner, _static_getattr_member_name(node.args[0]))
+            for named_expression in assignments:
                 target_name = named_expression.target.id
                 canonical_module = expression_typed_aliases.get(_simple_reference_name(named_expression.value) or "")
                 if canonical_module is None:
@@ -14383,15 +13412,12 @@ def _compact_snippet_inactive_restore_high_risk_calls(
             _update_compact_runpy_aliases(statement, runpy_aliases)
             _update_compact_runpy_aliases(statement, proven_runpy_aliases, for_suppression=True)
             continue
+        assignments = _deterministic_named_expressions(statement)
         for node in ast.walk(statement):
             if not isinstance(node, ast.Call):
                 continue
             conditionally_evaluated = _is_conditionally_evaluated_expression(node, parents)
-            active_runpy_aliases = _name_aliases_before_call(
-                statement,
-                node,
-                {alias_name: alias_name for alias_name in runpy_aliases},
-            )
+            active_runpy_aliases = _CallBindings(assignments, node).names({name: name for name in runpy_aliases})
             if isinstance(node.func, ast.Name) and node.func.id in dangerous_runpy_value_names:
                 member_name = dangerous_runpy_value_names[node.func.id]
                 high_risk_calls.add((f"runpy.{member_name}", "S108"))
@@ -14600,6 +13626,35 @@ _CODE_EXECUTION_PATTERN_BUILTINS = {
 }
 
 
+def _import_names(node: ast.Import | ast.ImportFrom) -> Iterator[str]:
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            yield alias.name
+    elif node.module:
+        yield node.module
+
+
+def _dangerous_imports(node: ast.Import | ast.ImportFrom) -> Iterator[str]:
+    """Map imports to their configured module roots, including dotted names."""
+    for name in _import_names(node):
+        for root in DANGEROUS_IMPORTS:
+            if name == root or name.startswith(f"{root}."):
+                yield root
+
+
+def _operation_text(data: bytes) -> str:
+    try:
+        return data.decode("utf-8", errors="ignore")
+    except Exception:
+        return str(data)
+
+
+def _has_saved_python_function(data: bytes) -> bool:
+    return (b"SavedFunction" in data or b"saved_model.pb" in data) and (
+        b"python_function" in data or b"function_spec" in data
+    )
+
+
 class JITScriptDetector:
     """Detects dangerous JIT/Script code execution patterns in ML models."""
 
@@ -14630,10 +13685,8 @@ class JITScriptDetector:
     @staticmethod
     def _looks_like_dangerous_python_source(data: bytes) -> bool:
         """Return whether marker-free bytes look like dangerous embedded Python source."""
-        bounded = data
         try:
-            source = textwrap.dedent(bounded.decode("utf-8"))
-            full_tree = ast.parse(source)
+            full_tree = ast.parse(textwrap.dedent(data.decode("utf-8")))
         except (SyntaxError, UnicodeDecodeError, ValueError):
             return False
 
@@ -14651,31 +13704,24 @@ class JITScriptDetector:
             return False
         windows = extraction_windows if extraction_windows is not None else _embedded_python_extraction_windows(data)
         for window_index, (window, include_full_source) in enumerate(windows):
-            bounded = window if include_full_source else window[:1000000]
+            bounded = window if include_full_source else window[:_EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT]
             candidates = _candidate_embedded_python_snippets(bounded, include_full_source=include_full_source)
-            prioritized_snippets = _select_prioritized_embedded_python_snippets(candidates, bounded)[0]
-            if prioritized_snippets_by_window is not None:
+            prioritized_snippets, omitted = _select_prioritized_embedded_python_snippets(candidates, bounded)
+            # Keep the whole window selection. If snippets were omitted, let
+            # extraction recompute the selection to report incomplete coverage.
+            if prioritized_snippets_by_window is not None and not omitted:
                 prioritized_snippets_by_window[window_index] = prioritized_snippets
-            for candidate, span, real_ranges in prioritized_snippets:
-                if any(probe in candidate for _name, probe in _PROVEN_HIGH_RISK_CALL_PROBES.values()):
-                    if prioritized_snippets_by_window is not None:
-                        prioritized_snippets_by_window[window_index] = [(candidate, span, real_ranges)]
-                    return True
-                code_str = candidate.decode("utf-8", errors="ignore")
-                parsed_snippet = _parse_embedded_python_snippet(code_str)
-                if parsed_snippet is None:
-                    continue
-                snippet_tree, _parsed_chars = parsed_snippet
-                try:
-                    if JITScriptDetector._ast_contains_dangerous_python(snippet_tree):
-                        if prioritized_snippets_by_window is not None:
-                            prioritized_snippets_by_window[window_index] = [(candidate, span, real_ranges)]
-                        return True
-                except RecursionError:
-                    if any(probe in candidate for _name, probe in _PROVEN_HIGH_RISK_CALL_PROBES.values()):
-                        if prioritized_snippets_by_window is not None:
-                            prioritized_snippets_by_window[window_index] = [(candidate, span, real_ranges)]
-                        return True
+            for candidate, _, _ in prioritized_snippets:
+                if not any(probe in candidate for _name, probe in _PROVEN_HIGH_RISK_CALL_PROBES.values()):
+                    parsed = _parse_embedded_python_snippet(candidate.decode("utf-8", errors="ignore"))
+                    if parsed is None:
+                        continue
+                    try:
+                        if not JITScriptDetector._ast_contains_dangerous_python(parsed[0]):
+                            continue
+                    except RecursionError:
+                        continue
+                return True
         return False
 
     @staticmethod
@@ -14683,49 +13729,29 @@ class JITScriptDetector:
         """Return whether parsed Python contains modeled dangerous operations."""
         if _resolve_alias_aware_high_risk_calls(tree):
             return True
-        if JITScriptDetector._dangerous_builtin_calls_in_tree(tree):
+        # Retain source without a marker when the alias pass needs to report a limit.
+        limits: set[str] = set()
+        if JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) or limits:
             return True
 
-        def is_dangerous_import(module_name: str) -> bool:
-            return any(
-                module_name == dangerous_import or module_name.startswith(f"{dangerous_import}.")
-                for dangerous_import in DANGEROUS_IMPORTS
-            )
-
-        def dotted_name(node: ast.AST) -> str | None:
-            if isinstance(node, ast.Name):
-                return node.id
-            if isinstance(node, ast.Attribute):
-                parent = dotted_name(node.value)
-                return f"{parent}.{node.attr}" if parent else None
-            return None
-
         for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                if any(is_dangerous_import(alias.name) for alias in node.names):
-                    return True
-            elif isinstance(node, ast.ImportFrom):
-                if node.module and is_dangerous_import(node.module):
-                    return True
-            elif isinstance(node, ast.Call):
-                operation = dotted_name(node.func)
-                if operation is None:
-                    continue
-                if operation in {
-                    "socket.socket",
-                    "socket.create_connection",
-                    "urllib.urlopen",
-                    "urllib.request.urlopen",
-                    "requests.get",
-                    "requests.post",
-                    "requests.put",
-                    "requests.delete",
-                    "subprocess.call",
-                    "subprocess.run",
-                    "subprocess.Popen",
-                    "subprocess.check_output",
-                }:
-                    return True
+            if isinstance(node, (ast.Import, ast.ImportFrom)) and any(_dangerous_imports(node)):
+                return True
+            if isinstance(node, ast.Call) and _simple_reference_name(node.func) in {
+                "socket.socket",
+                "socket.create_connection",
+                "urllib.urlopen",
+                "urllib.request.urlopen",
+                "requests.get",
+                "requests.post",
+                "requests.put",
+                "requests.delete",
+                "subprocess.call",
+                "subprocess.run",
+                "subprocess.Popen",
+                "subprocess.check_output",
+            }:
+                return True
         return False
 
     @staticmethod
@@ -14736,25 +13762,20 @@ class JITScriptDetector:
         return import_pattern.search(source) is not None or from_pattern.search(source) is not None
 
     @staticmethod
-    def _dangerous_builtin_calls_in_tree(tree: ast.AST) -> set[str]:
+    def _dangerous_builtin_calls_in_tree(tree: ast.AST, *, limits: set[str] | None = None) -> set[str]:
         dangerous_builtins = set(DANGEROUS_BUILTINS)
-
-        visitor = _DangerousBuiltinCallVisitor(dangerous_builtins)
-        try:
-            visitor.visit(tree)
-        except RecursionError:
-            return visitor.findings
-        class_visitor = _ClassInstanceBuiltinVisitor(dangerous_builtins)
-        try:
-            class_visitor.visit(tree)
-        except RecursionError:
-            visitor.findings.update(class_visitor.findings)
-            return visitor.findings
-        visitor.findings.update(class_visitor.findings)
-        return visitor.findings
+        visitor = _DangerousBuiltinCallVisitor(dangerous_builtins, limits=limits)
+        class_visitor = _ClassInstanceBuiltinVisitor(dangerous_builtins, limits=limits)
+        for analysis in (visitor, class_visitor):
+            try:
+                analysis.visit(tree)
+            except RecursionError:
+                if limits is not None:
+                    limits.add(_SEQUENCE_LIMIT_REASON)
+        return visitor.findings | class_visitor.findings
 
     @staticmethod
-    def _contextual_dangerous_builtin_sources(data: bytes) -> dict[str, str]:
+    def _contextual_dangerous_builtin_sources(data: bytes, *, limits: set[str] | None = None) -> dict[str, str]:
         """Return builtin calls that require framed prefix alias context."""
         sources: dict[str, str] = {}
         if not any(builtin.encode("utf-8") in data for builtin in DANGEROUS_BUILTINS):
@@ -14766,26 +13787,44 @@ class JITScriptDetector:
             parsed_snippet = _parse_embedded_python_snippet(code_str)
             if parsed_snippet is None:
                 continue
-            for builtin in JITScriptDetector._dangerous_builtin_calls_in_tree(parsed_snippet[0]):
+            for builtin in JITScriptDetector._dangerous_builtin_calls_in_tree(parsed_snippet[0], limits=limits):
                 sources.setdefault(builtin, code_str)
         return sources
 
     @staticmethod
     def _dangerous_imports_in_tree(tree: ast.AST) -> set[str]:
-        dangerous_imports: set[str] = set()
-        for node in ast.walk(tree):
-            imported_modules: list[str] = []
-            if isinstance(node, ast.Import):
-                imported_modules.extend(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module is not None:
-                imported_modules.append(node.module)
-            for module_name in imported_modules:
-                dangerous_imports.update(
-                    dangerous_import
-                    for dangerous_import in DANGEROUS_IMPORTS
-                    if module_name == dangerous_import or module_name.startswith(f"{dangerous_import}.")
-                )
-        return dangerous_imports
+        return {
+            module
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+            for module in _dangerous_imports(node)
+        }
+
+    def _operation_findings(
+        self, data: bytes, context: str, framework: Literal["TorchScript", "TensorFlow"]
+    ) -> list["JITScriptFinding"]:
+        torchscript = framework == "TorchScript"
+        operations = self.dangerous_torch_ops if torchscript else self.dangerous_tf_ops
+        text = _operation_text(data)
+        return [
+            _finding(
+                message=f"Dangerous {framework} operation found: {op}",
+                severity="CRITICAL",
+                context=context,
+                pattern=op if torchscript else None,
+                recommendation=(
+                    "Review the model source - this operation can execute arbitrary code"
+                    if torchscript
+                    else "This operation can execute arbitrary Python code"
+                ),
+                confidence=1.0 if torchscript else 0.9,
+                framework=framework,
+                type="dangerous_operation",
+                operation=op,
+            )
+            for op in operations
+            if op in text
+        ]
 
     def scan_torchscript(
         self,
@@ -14803,51 +13842,21 @@ class JITScriptDetector:
         Returns:
             List of findings with details
         """
-        findings = []
-
-        # Convert to string for pattern matching
-        try:
-            text_data = data.decode("utf-8", errors="ignore")
-        except Exception:
-            text_data = str(data)
-
-        # Check for dangerous Torch operations
-        for op in self.dangerous_torch_ops:
-            if op in text_data:
-                findings.append(
-                    create_jit_finding(
-                        message=f"Dangerous TorchScript operation found: {op}",
-                        severity="CRITICAL",
-                        context=context,
-                        pattern=op,
-                        recommendation="Review the model source - this operation can execute arbitrary code",
-                        confidence=1.0,
-                        framework="TorchScript",
-                        code_snippet=None,
-                        type="dangerous_operation",
-                        operation=op,
-                        builtin=None,
-                        import_=None,
-                    )
-                )
+        findings = self._operation_findings(data, context, "TorchScript")
 
         # Check for TorchScript markers
         if self.strict_mode and (b"TorchScript" in data or b"torch.jit" in data):
-            finding_data = {
-                "message": "TorchScript JIT compilation detected",
-                "severity": "WARNING",
-                "context": context,
-                "pattern": None,
-                "recommendation": "JIT-compiled models can contain arbitrary code - verify source",
-                "confidence": 0.8,
-                "framework": "TorchScript",
-                "code_snippet": None,
-                "type": "jit_usage",
-                "operation": None,
-                "builtin": None,
-                "import": None,
-            }
-            findings.append(create_jit_finding(**finding_data))
+            findings.append(
+                _finding(
+                    message="TorchScript JIT compilation detected",
+                    severity="WARNING",
+                    context=context,
+                    recommendation="JIT-compiled models can contain arbitrary code - verify source",
+                    confidence=0.8,
+                    framework="TorchScript",
+                    type="jit_usage",
+                )
+            )
 
         # Look for embedded Python code even when framework markers are absent.
         # Scanner callers can hand us raw code-bearing blobs, and an attacker can
@@ -14855,25 +13864,19 @@ class JITScriptDetector:
         if source_like_embedded_python is None:
             source_like_embedded_python = _has_source_like_embedded_python_start(data)
         if source_like_embedded_python:
-            code_findings = self._extract_and_check_python_code(data, "TorchScript", context)
-            findings.extend(code_findings)
+            findings.extend(self._extract_and_check_python_code(data, "TorchScript", context))
 
         # Check for pickle within TorchScript (common attack vector)
         if b"GLOBAL" in data and b"torch" in data:
             findings.append(
-                create_jit_finding(
+                _finding(
                     message="Embedded pickle data in TorchScript model",
                     severity="WARNING",
                     context=context,
-                    pattern=None,
                     recommendation="TorchScript with pickle can execute arbitrary code during loading",
                     confidence=0.9,
                     framework="TorchScript",
-                    code_snippet=None,
                     type="embedded_pickle",
-                    operation=None,
-                    builtin=None,
-                    import_=None,
                 )
             )
 
@@ -14889,75 +13892,38 @@ class JITScriptDetector:
         Returns:
             List of findings with details
         """
-        findings: list[JITScriptFinding] = []
-
-        # Convert to string for pattern matching
-        try:
-            text_data = data.decode("utf-8", errors="ignore")
-        except Exception:
-            text_data = str(data)
-
-        # Check for dangerous TF operations
-        for op in self.dangerous_tf_ops:
-            if op in text_data:
-                findings.append(
-                    create_jit_finding(
-                        message=f"Dangerous TensorFlow operation found: {op}",
-                        severity="CRITICAL",
-                        context=context,
-                        pattern=None,
-                        recommendation="This operation can execute arbitrary Python code",
-                        confidence=0.9,
-                        framework="TensorFlow",
-                        code_snippet=None,
-                        type="dangerous_operation",
-                        operation=op,
-                        builtin=None,
-                        import_=None,
-                    )
-                )
+        findings = self._operation_findings(data, context, "TensorFlow")
 
         # Check for SavedFunction markers
-        if b"SavedFunction" in data or b"saved_model.pb" in data:
-            if b"py_func" in data or b"numpy_function" in data:
-                findings.append(
-                    create_jit_finding(
-                        message="TensorFlow py_func/numpy_function allows arbitrary code execution",
-                        severity="CRITICAL",
-                        context=context,
-                        pattern=None,
-                        recommendation="Remove py_func operations or verify their implementation",
-                        confidence=0.9,
-                        framework="TensorFlow",
-                        code_snippet=None,
-                        type="py_func_usage",
-                        operation=None,
-                        builtin=None,
-                        import_=None,
-                    )
+        if (b"SavedFunction" in data or b"saved_model.pb" in data) and (
+            b"py_func" in data or b"numpy_function" in data
+        ):
+            findings.append(
+                _finding(
+                    message="TensorFlow py_func/numpy_function allows arbitrary code execution",
+                    severity="CRITICAL",
+                    context=context,
+                    recommendation="Remove py_func operations or verify their implementation",
+                    confidence=0.9,
+                    framework="TensorFlow",
+                    type="py_func_usage",
                 )
+            )
 
-            # Check for embedded Python code in SavedFunction
-            if b"python_function" in data or b"function_spec" in data:
-                code_findings = self._extract_and_check_python_code(data, "TensorFlow", context)
-                findings.extend(code_findings)
+        if _has_saved_python_function(data):
+            findings.extend(self._extract_and_check_python_code(data, "TensorFlow", context))
 
         # Check for Keras Lambda layers (can contain arbitrary code)
-        if b"Lambda" in data and (b"keras" in data or b"tensorflow.keras" in data):
+        if b"Lambda" in data and b"keras" in data:
             findings.append(
-                create_jit_finding(
+                _finding(
                     message="Keras Lambda layer detected - may contain arbitrary code",
                     severity="WARNING",
                     context=context,
-                    pattern=None,
                     recommendation="Lambda layers can execute arbitrary Python - verify implementation",
                     confidence=0.8,
                     framework="TensorFlow/Keras",
-                    code_snippet=None,
                     type="lambda_layer",
-                    operation=None,
-                    builtin=None,
-                    import_=None,
                 )
             )
 
@@ -14973,26 +13939,19 @@ class JITScriptDetector:
         Returns:
             List of findings with details
         """
-        from modelaudit.models import JITScriptFinding
-
         findings: list[JITScriptFinding] = []
 
         # Check for custom operators (potential security risk)
         if b"custom_op" in data or b"ai.onnx.contrib" in data:
             findings.append(
-                create_jit_finding(
+                _finding(
                     message="Custom ONNX operator detected",
                     severity="WARNING",
                     context=context,
-                    pattern=None,
                     recommendation="Custom operators can contain native code - verify implementation",
                     confidence=0.7,
                     framework="ONNX",
-                    code_snippet=None,
                     type="custom_operator",
-                    operation=None,
-                    builtin=None,
-                    import_=None,
                 )
             )
 
@@ -15003,38 +13962,28 @@ class JITScriptDetector:
         )
         if python_op_pattern.search(data):
             findings.append(
-                create_jit_finding(
+                _finding(
                     message="Python operator in ONNX model - can execute arbitrary code",
                     severity="CRITICAL",
                     context=context,
-                    pattern=None,
                     recommendation="Remove Python operators or thoroughly audit their code",
                     confidence=0.9,
                     framework="ONNX",
-                    code_snippet=None,
                     type="python_operator",
-                    operation=None,
-                    builtin=None,
-                    import_=None,
                 )
             )
 
         # Check for function extensions
         if b"onnx.function" in data:
             findings.append(
-                create_jit_finding(
+                _finding(
                     message="ONNX function extension detected",
                     severity="INFO",
                     context=context,
-                    pattern=None,
                     recommendation="Review function implementations for security",
                     confidence=0.5,
                     framework="ONNX",
-                    code_snippet=None,
                     type="function_extension",
-                    operation=None,
-                    builtin=None,
-                    import_=None,
                 )
             )
 
@@ -15059,8 +14008,6 @@ class JITScriptDetector:
         Returns:
             List of findings from code analysis
         """
-        from modelaudit.models import JITScriptFinding
-
         findings: list[JITScriptFinding] = []
 
         if not self.check_ast:
@@ -15115,8 +14062,11 @@ class JITScriptDetector:
             for match, _span, _real_ranges in prioritized_matches
             for _name, probe in _PROVEN_HIGH_RISK_CALL_PROBES.values()
         )
+        builtin_limits: set[str] = set()
         contextual_builtin_sources = (
-            {} if has_proven_priority_candidate else self._contextual_dangerous_builtin_sources(bounded)
+            {}
+            if has_proven_priority_candidate
+            else self._contextual_dangerous_builtin_sources(bounded, limits=builtin_limits)
         )
         parsed_snippet_spans: list[tuple[int, int]] = []
         skips_unbounded_ast_prepass = len(bounded) > _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES and (
@@ -15147,12 +14097,27 @@ class JITScriptDetector:
                     }
                 bounded_high_risk_calls.difference_update(bounded_suppressed_calls)
                 bounded_high_risk_calls.update(bounded_explicit_high_risk_calls)
-                bounded_builtin_calls = self._dangerous_builtin_calls_in_tree(bounded_tree)
+                bounded_builtin_calls = self._dangerous_builtin_calls_in_tree(bounded_tree, limits=builtin_limits)
             except (SyntaxError, UnicodeDecodeError, ValueError):
                 # Binary model blobs commonly contain non-Python framing bytes; keep
                 # raw pattern detection active and fall back to extracted snippets.
                 bounded_high_risk_calls = None
                 bounded_builtin_calls = None
+
+        def report_builtin(builtin: str, source: str) -> None:
+            findings.append(
+                _finding(
+                    message=f"Dangerous builtin '{builtin}' used in embedded code",
+                    severity="CRITICAL",
+                    context=context,
+                    recommendation=f"Remove {builtin} usage - it can execute arbitrary code",
+                    confidence=0.9,
+                    framework=framework,
+                    code_snippet=format_evidence_string(source, max_chars=200),
+                    type="dangerous_builtin",
+                    builtin=builtin,
+                )
+            )
 
         for match, span, real_ranges in prioritized_matches:
             proven_high_risk_calls: set[tuple[str, str]] = set()
@@ -15182,7 +14147,7 @@ class JITScriptDetector:
                     self._dangerous_imports_in_tree(parsed_snippet[0]) if parsed_snippet is not None else None
                 )
                 parsed_builtin_calls = (
-                    self._dangerous_builtin_calls_in_tree(parsed_snippet[0])
+                    self._dangerous_builtin_calls_in_tree(parsed_snippet[0], limits=builtin_limits)
                     if parsed_snippet is not None and not proven_high_risk_calls
                     else set()
                     if parsed_snippet is not None
@@ -15204,18 +14169,15 @@ class JITScriptDetector:
                     )
                     if has_dangerous_import:
                         findings.append(
-                            create_jit_finding(
+                            _finding(
                                 message=f"Dangerous import '{dangerous_import}' in embedded code",
                                 severity="CRITICAL",
                                 context=context,
-                                pattern=None,
                                 recommendation=f"Remove {dangerous_import} import - it can be used maliciously",
                                 confidence=0.9,
                                 framework=framework,
                                 code_snippet=format_evidence_string(code_str, max_chars=200),
                                 type="dangerous_import",
-                                operation=None,
-                                builtin=None,
                                 import_=dangerous_import,
                             )
                         )
@@ -15228,22 +14190,7 @@ class JITScriptDetector:
                         else re.search(rf"(?<![.\w]){re.escape(builtin)}\s*\(", code_str) is not None
                     )
                     if has_builtin_call:
-                        findings.append(
-                            create_jit_finding(
-                                message=f"Dangerous builtin '{builtin}' used in embedded code",
-                                severity="CRITICAL",
-                                context=context,
-                                pattern=None,
-                                recommendation=f"Remove {builtin} usage - it can execute arbitrary code",
-                                confidence=0.9,
-                                framework=framework,
-                                code_snippet=format_evidence_string(code_str, max_chars=200),
-                                type="dangerous_builtin",
-                                operation=None,
-                                builtin=builtin,
-                                import_=None,
-                            )
-                        )
+                        report_builtin(builtin, code_str)
 
                 # Use the parsed source, including a completed same-line candidate when applicable.
                 if parsed_snippet is not None:
@@ -15307,22 +14254,16 @@ class JITScriptDetector:
         }
         for builtin, code_str in contextual_builtin_sources.items():
             snippet_builtin_calls.add(builtin)
-            if builtin in reported_builtins:
-                continue
+            if builtin not in reported_builtins:
+                report_builtin(builtin, code_str)
+
+        if _SEQUENCE_LIMIT_REASON in builtin_limits:
             findings.append(
-                create_jit_finding(
-                    message=f"Dangerous builtin '{builtin}' used in embedded code",
-                    severity="CRITICAL",
-                    context=context,
-                    pattern=None,
-                    recommendation=f"Remove {builtin} usage - it can execute arbitrary code",
-                    confidence=0.9,
+                _embedded_python_analysis_incomplete_finding(
                     framework=framework,
-                    code_snippet=format_evidence_string(code_str, max_chars=200),
-                    type="dangerous_builtin",
-                    operation=None,
-                    builtin=builtin,
-                    import_=None,
+                    context=context,
+                    reason=_SEQUENCE_LIMIT_REASON,
+                    message="Embedded Python alias analysis exceeded its work or recursion limit",
                 )
             )
 
@@ -15358,40 +14299,39 @@ class JITScriptDetector:
         resolved_rule_codes = {code for _, code in resolved_high_risk_calls}
         resolved_builtin_calls = (bounded_builtin_calls or set()) | snippet_builtin_calls
         for pattern, description in CODE_EXECUTION_PATTERNS:
-            raw_pattern_spans = [match.span() for match in re.finditer(pattern, bounded)]
-            pattern_match = len(raw_pattern_spans) > 0
-            raw_match_only_in_parsed_snippets = bool(parsed_snippet_spans) and not _has_raw_match_outside_parsed_spans(
-                raw_pattern_spans, parsed_snippet_spans
-            )
             pattern_builtin = _CODE_EXECUTION_PATTERN_BUILTINS.get(description)
-            if pattern_builtin is not None:
-                if pattern_builtin in resolved_builtin_calls:
-                    pattern_match = True
-                elif bounded_builtin_calls is not None or raw_match_only_in_parsed_snippets:
-                    continue
             pattern_rule = _CODE_EXECUTION_PATTERN_RULES.get(description)
-            if pattern_rule is not None:
-                if pattern_rule in resolved_rule_codes:
-                    pattern_match = True
-                elif bounded_high_risk_calls is not None or raw_match_only_in_parsed_snippets:
+            if pattern_builtin is not None:
+                resolved = pattern_builtin in resolved_builtin_calls
+                analyzed = bounded_builtin_calls is not None
+            elif pattern_rule is not None:
+                resolved = pattern_rule in resolved_rule_codes
+                analyzed = bounded_high_risk_calls is not None
+            else:
+                # Raw-only patterns apply even inside parsed source.
+                resolved = re.search(pattern, bounded) is not None
+                analyzed = True
+
+            if not resolved:
+                if analyzed:
                     continue
-            if pattern_match:  # Limit search size
-                findings.append(
-                    create_jit_finding(
-                        message=description,
-                        severity="CRITICAL",
-                        context=context,
-                        pattern=description,
-                        recommendation="This pattern indicates potential code execution - review carefully",
-                        confidence=0.8,
-                        framework=framework,
-                        code_snippet=None,
-                        type="code_execution_pattern",
-                        operation=None,
-                        builtin=None,
-                        import_=None,
-                    )
+                for hit in re.finditer(pattern, bounded):
+                    if not _is_span_inside_parsed_spans(hit.span(), parsed_snippet_spans):
+                        break
+                else:
+                    continue
+            findings.append(
+                _finding(
+                    message=description,
+                    severity="CRITICAL",
+                    context=context,
+                    pattern=description,
+                    recommendation="This pattern indicates potential code execution - review carefully",
+                    confidence=0.8,
+                    framework=framework,
+                    type="code_execution_pattern",
                 )
+            )
 
         return findings
 
@@ -15403,18 +14343,7 @@ class JITScriptDetector:
         *,
         resolved_dangerous_builtins: set[str] | None = None,
     ) -> list["JITScriptFinding"]:
-        """Analyze Python AST for dangerous patterns.
-
-        Args:
-            tree: Python AST tree
-            framework: The ML framework
-            context: Context string
-
-        Returns:
-            List of findings from AST analysis
-        """
-        from modelaudit.models import JITScriptFinding
-
+        """Report exact imports and direct builtin calls in AST traversal order."""
         findings: list[JITScriptFinding] = []
         dangerous_builtin_calls = (
             self._dangerous_builtin_calls_in_tree(tree)
@@ -15423,85 +14352,50 @@ class JITScriptDetector:
         )
 
         class DangerousNodeVisitor(ast.NodeVisitor):
-            def __init__(self) -> None:
-                self.findings: list[JITScriptFinding] = []
-
-            def visit_Import(self, node: ast.Import) -> None:
-                for alias in node.names:
-                    if alias.name in DANGEROUS_IMPORTS:
-                        self.findings.append(
-                            create_jit_finding(
-                                message=f"AST analysis: Dangerous import '{alias.name}'",
+            def visit_Import(self, node: ast.Import | ast.ImportFrom) -> None:
+                # AST findings identify exact imports, unlike the broader module root check.
+                label = "import" if isinstance(node, ast.Import) else "import from"
+                for name in _import_names(node):
+                    if name in DANGEROUS_IMPORTS:
+                        findings.append(
+                            _finding(
+                                message=f"AST analysis: Dangerous {label} '{name}'",
                                 severity="CRITICAL",
                                 context=context,
-                                pattern=None,
                                 recommendation="Remove dangerous imports to prevent code execution",
                                 confidence=0.9,
                                 framework=framework,
-                                code_snippet=None,
                                 type="ast_dangerous_import",
-                                operation=None,
-                                builtin=None,
-                                import_=alias.name,
+                                import_=name,
                             )
                         )
-                self.generic_visit(node)
 
-            def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-                if node.module and node.module in DANGEROUS_IMPORTS:
-                    self.findings.append(
-                        create_jit_finding(
-                            message=f"AST analysis: Dangerous import from '{node.module}'",
-                            severity="CRITICAL",
-                            context=context,
-                            pattern=None,
-                            recommendation="Remove dangerous imports to prevent code execution",
-                            confidence=0.9,
-                            framework=framework,
-                            code_snippet=None,
-                            type="ast_dangerous_import",
-                            operation=None,
-                            builtin=None,
-                            import_=node.module,
-                        )
-                    )
-                self.generic_visit(node)
+            visit_ImportFrom = visit_Import
 
             def visit_Call(self, node: ast.Call) -> None:
-                # Check for dangerous function calls
                 if isinstance(node.func, ast.Name) and node.func.id in dangerous_builtin_calls:
-                    self.findings.append(
-                        create_jit_finding(
+                    findings.append(
+                        _finding(
                             message=f"AST analysis: Dangerous function call '{node.func.id}'",
                             severity="CRITICAL",
                             context=context,
-                            pattern=None,
                             recommendation="Remove dangerous function calls to prevent code execution",
                             confidence=0.9,
                             framework=framework,
-                            code_snippet=None,
                             type="ast_dangerous_call",
-                            operation=None,
                             builtin=node.func.id,
-                            import_=None,
                         )
                     )
                 self.generic_visit(node)
 
-        visitor = DangerousNodeVisitor()
-        visitor.visit(tree)
-        findings.extend(visitor.findings)
-
+        DangerousNodeVisitor().visit(tree)
         return findings
 
     def scan_advanced_torchscript_vulnerabilities(self, data: bytes, context: str = "") -> list["JITScriptFinding"]:
         """Advanced TorchScript vulnerability scanning for sophisticated attacks"""
         findings: list[JITScriptFinding] = []
 
-        try:
-            text_data = data.decode("utf-8", errors="ignore")
-        except Exception:
-            text_data = str(data)
+        text_data = _operation_text(data)
 
         def scan(
             patterns: tuple[tuple[str, str], ...],
@@ -15541,12 +14435,12 @@ class JITScriptDetector:
                 (r"pickle\.loads.*torch", "Unsafe pickle deserialization with torch"),
             ),
             kind="torchscript_serialization_injection",
+            builtin=None,
+            import_=None,
             heading="TorchScript serialization vulnerability",
             severity="CRITICAL",
             confidence=0.9,
             recommendation="Use safe serialization methods and validate all model sources",
-            builtin=None,
-            import_=None,
         )
         scan(
             (
@@ -15558,13 +14452,13 @@ class JITScriptDetector:
                 (r"torch\.jit\.unused.*__import__", "Unused decorator bypass"),
             ),
             kind="torchscript_module_manipulation",
+            builtin=None,
+            import_=None,
             heading="TorchScript module manipulation",
             severity="HIGH",
             confidence=0.8,
             recommendation="Review model architecture for unauthorized module modifications",
             flags=re.DOTALL,
-            builtin=None,
-            import_=None,
         )
         scan(
             (
@@ -15672,77 +14566,40 @@ class JITScriptDetector:
                 model_type = "pytorch"
             elif b"tensorflow" in data or b"saved_model.pb" in data:
                 model_type = "tensorflow"
-            elif b"onnx" in data or b"ai.onnx" in data:
+            elif b"onnx" in data:
                 model_type = "onnx"
 
-        source_like_embedded_python = (
-            _has_source_like_embedded_python_start(data)
-            if model_type == "pickle"
-            or (
-                model_type in ["pytorch", "torchscript", "unknown"] and len(data) <= _EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT
-            )
-            else False
-        )
-        model_specific_embedded_python_fully_scanned = False
-        model_specific_embedded_python_prefix_scanned = False
+        # Only use all framework detectors for genuinely unknown inputs. For
+        # example, applying TorchScript patterns to ONNX metadata causes false positives.
+        unknown = model_type == "unknown"
+        torch = model_type in ("pytorch", "torchscript")
+        within_limit = len(data) <= _EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT
+        prefix_scanned = fully_scanned = False
 
-        # Scan based on model type
-        if model_type in ["pytorch", "torchscript"]:
-            torchscript_source_like_embedded_python = (
-                source_like_embedded_python
-                if len(data) <= _EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT
-                else _has_source_like_embedded_python_start(data)
-            )
-            findings.extend(
-                self.scan_torchscript(
-                    data,
-                    context,
-                    source_like_embedded_python=torchscript_source_like_embedded_python,
-                )
-            )
+        if torch or unknown:
+            has_source = _has_source_like_embedded_python_start(data)
+            findings.extend(self.scan_torchscript(data, context, source_like_embedded_python=has_source))
             findings.extend(self.scan_advanced_torchscript_vulnerabilities(data, context))
-            model_specific_embedded_python_prefix_scanned = torchscript_source_like_embedded_python
-            model_specific_embedded_python_fully_scanned = (
-                source_like_embedded_python and len(data) <= _EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT
-            )
+            # Unknown inputs still need the generic framed prefix check.
+            prefix_scanned = torch and has_source
+            fully_scanned = within_limit and has_source
 
-        if model_type in ["tensorflow", "tf", "keras"]:
+        if unknown or model_type in ("tensorflow", "tf", "keras"):
             findings.extend(self.scan_tensorflow(data, context))
-            model_specific_embedded_python_fully_scanned = (
-                len(data) <= _EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT
-                and (b"SavedFunction" in data or b"saved_model.pb" in data)
-                and (b"python_function" in data or b"function_spec" in data)
-                and _has_source_like_embedded_python_start(data)
-            )
+            if not unknown:
+                fully_scanned = (
+                    within_limit and _has_saved_python_function(data) and _has_source_like_embedded_python_start(data)
+                )
 
-        if model_type == "onnx":
+        if unknown or model_type == "onnx":
             findings.extend(self.scan_onnx(data, context))
 
-        if model_type == "pickle" and source_like_embedded_python:
+        if model_type == "pickle" and _has_source_like_embedded_python_start(data):
             findings.extend(self._extract_and_check_python_code(data, "Generic Python", context))
-            model_specific_embedded_python_fully_scanned = len(data) <= _EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT
-
-        # Always check for generic dangerous patterns
-        # Only run fallback scanners if model type is truly unknown
-        # Don't run fallback on known types (pytorch, tensorflow, onnx) even if they have no findings
-        # because that causes false positives (e.g. TorchScript patterns matching ONNX metadata)
-        if model_type == "unknown":
-            # Check all frameworks if type is unknown
-            findings.extend(self.scan_torchscript(data, context))
-            findings.extend(self.scan_advanced_torchscript_vulnerabilities(data, context))
-            findings.extend(self.scan_tensorflow(data, context))
-            findings.extend(self.scan_onnx(data, context))
-            model_specific_embedded_python_fully_scanned = len(data) <= _EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT and (
-                source_like_embedded_python
-                or (
-                    (b"SavedFunction" in data or b"saved_model.pb" in data)
-                    and (b"python_function" in data or b"function_spec" in data)
-                    and _has_source_like_embedded_python_start(data)
-                )
-            )
+            fully_scanned = within_limit
 
         dangerous_python_source = self._looks_like_dangerous_python_source(data)
-        if not model_specific_embedded_python_fully_scanned and dangerous_python_source:
+        if not fully_scanned and dangerous_python_source:
             findings.extend(
                 self._extract_and_check_python_code(
                     data,
@@ -15752,7 +14609,7 @@ class JITScriptDetector:
                 )
             )
         elif not dangerous_python_source and (
-            not model_specific_embedded_python_fully_scanned or any(marker in data[2:] for marker in (b"\x00", b"\xff"))
+            not fully_scanned or any(marker in data[2:] for marker in (b"\x00", b"\xff"))
         ):
             prioritized_snippets_by_window: dict[int, list[_SelectedEmbeddedPythonCandidate]] = {}
             extraction_windows = _embedded_python_extraction_windows(data)
@@ -15762,11 +14619,7 @@ class JITScriptDetector:
                 extraction_windows=extraction_windows,
             ):
                 for window_index, (window, include_full_source) in enumerate(extraction_windows):
-                    if (
-                        model_specific_embedded_python_prefix_scanned
-                        and not include_full_source
-                        and window == data[: len(window)]
-                    ):
+                    if prefix_scanned and not include_full_source and window == data[: len(window)]:
                         continue
                     findings.extend(
                         self._extract_and_check_python_code(
@@ -15795,38 +14648,26 @@ def detect_jit_script_risks(file_path: str, max_size: int = 500 * 1024 * 1024) -
 
     if not os.path.exists(file_path):
         return [
-            create_jit_finding(
+            _finding(
                 message=f"File not found: {file_path}",
                 severity="WARNING",
                 context=file_path,
-                pattern=None,
                 recommendation="Verify the file path is correct",
                 confidence=1.0,
-                framework=None,
-                code_snippet=None,
                 type="error",
-                operation=None,
-                builtin=None,
-                import_=None,
             )
         ]
 
     file_size = os.path.getsize(file_path)
     if file_size > max_size:
         return [
-            create_jit_finding(
+            _finding(
                 message=f"File too large: {file_size} bytes (max: {max_size})",
                 severity="INFO",
                 context=file_path,
-                pattern=None,
                 recommendation="Consider increasing the max_size parameter for large model files",
                 confidence=1.0,
-                framework=None,
-                code_snippet=None,
                 type="error",
-                operation=None,
-                builtin=None,
-                import_=None,
             )
         ]
 

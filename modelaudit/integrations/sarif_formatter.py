@@ -21,7 +21,7 @@ from modelaudit.core_results import (
     results_have_inconclusive_outcome,
     results_have_operational_error,
 )
-from modelaudit.finding_identity import finding_identity, readme_adjusted_occurrence
+from modelaudit.finding_identity import finding_identity, post_budget_global_key, readme_adjusted_occurrence
 from modelaudit.integrations._sarif_baseline import SarifBaseline, result_key
 from modelaudit.integrations._sarif_identity import (
     redact_source_identifier as _identity_location,
@@ -222,46 +222,36 @@ def _create_rules(issues: list, *, prefiltered: bool = False) -> list[dict[str, 
     """Create SARIF rules from unique issue types."""
     if not prefiltered:
         issues = _primary_sarif_issues(issues)
-    rules = []
-    seen_rules = set()
-
+    rules: dict[str, dict[str, Any]] = {}
     for issue in issues:
-        identity_issue = finding_identity(issue)
-        # Create a rule ID from the issue type or message
-        rule_id = _get_rule_id(identity_issue)
+        identity = finding_identity(issue)
+        rule_id = _get_rule_id(identity)
+        if rule_id in rules:
+            continue
 
-        if rule_id not in seen_rules:
-            seen_rules.add(rule_id)
+        name = _get_rule_name(identity)
+        short = _get_rule_short_description(issue)
+        why = serialize_source_text(issue.why) if hasattr(issue, "why") and issue.why else None
+        level, rank = _sarif_severity(issue.severity)
+        rule: dict[str, Any] = {
+            "id": rule_id,
+            "name": name,
+            "shortDescription": {"text": short},
+            "fullDescription": {"text": f"{short} {why}" if why is not None else short},
+            "defaultConfiguration": {"enabled": True, "level": level, "rank": rank},
+            "properties": {
+                "tags": _get_tags_for_issue(identity.message.lower()),
+                "precision": "high",
+                "problem.severity": level,
+            },
+        }
+        rules[rule_id] = rule
+        if rule_code := _get_issue_rule_code(identity):
+            rule["properties"]["rule_code"] = rule_code
+        if why is not None:
+            rule["help"] = {"text": why, "markdown": why}
 
-            rule: dict[str, Any] = {
-                "id": rule_id,
-                "name": _get_rule_name(identity_issue),
-                "shortDescription": {"text": _get_rule_short_description(issue)},
-                "fullDescription": {"text": _get_rule_full_description(issue)},
-                "defaultConfiguration": {
-                    "enabled": True,
-                    "level": _severity_to_sarif_level(issue.severity),
-                    "rank": _severity_to_rank(issue.severity),
-                },
-                "properties": {
-                    "tags": _get_tags_for_issue(issue),
-                    "precision": "high",
-                    "problem.severity": _severity_to_sarif_level(issue.severity).lower(),
-                },
-            }
-
-            rule_code = _get_issue_rule_code(identity_issue)
-            if rule_code:
-                rule["properties"]["rule_code"] = rule_code
-
-            # Add help information if available
-            if hasattr(issue, "why") and issue.why:
-                redacted_why = serialize_source_text(issue.why)
-                rule["help"] = {"text": redacted_why, "markdown": redacted_why}
-
-            rules.append(rule)
-
-    return rules
+    return list(rules.values())
 
 
 def _sarif_source_identifier_key(paths: Iterable[str]) -> Callable[[str], str] | None:
@@ -306,41 +296,35 @@ def _create_results(
     for issue, properties in zip(issues, serialized_properties, strict=True):
         identity_issue = finding_identity(issue)
         rule_id = _get_rule_id(identity_issue)
-        result = {
+        level, rank = _sarif_severity(issue.severity)
+        result: dict[str, Any] = {
             "ruleId": rule_id,
             "ruleIndex": rule_indices[rule_id],
-            "level": _severity_to_sarif_level(issue.severity),
+            "level": level,
             "message": {"text": serialize_source_text(issue.message)},
             "locations": [],
             "partialFingerprints": {"primaryLocationLineHash": _fingerprint(issue, identity_issue, issue.severity)},
             "relatedLocations": [],
             "suppressions": [],
             "baselineState": "new",
-            "rank": _severity_to_rank(issue.severity),
+            "rank": rank,
             "kind": "fail" if issue.severity in [IssueSeverity.CRITICAL, IssueSeverity.WARNING] else "informational",
         }
 
-        # Add location if available
         if issue.location:
-            location = {
-                "physicalLocation": {
-                    "artifactLocation": {
-                        "uri": _normalize_path_to_uri(issue.location, source_identifiers),
-                        "uriBaseId": "%SRCROOT%",
-                    }
+            physical = {
+                "artifactLocation": {
+                    "uri": _normalize_path_to_uri(issue.location, source_identifiers),
+                    "uriBaseId": "%SRCROOT%",
                 }
             }
-
-            # Add region information if available in details
             if issue.details and "line" in issue.details:
-                location["physicalLocation"]["region"] = {
+                physical["region"] = {
                     "startLine": issue.details.get("line", 1),
                     "startColumn": issue.details.get("column", 1),
                 }
+            result["locations"].append({"physicalLocation": physical})
 
-            result["locations"].append(location)  # type: ignore[attr-defined]
-
-        # Add properties with additional details
         properties.pop("rule_code", None)
         properties.pop("issue_type", None)
         rule_code = _get_issue_rule_code(identity_issue)
@@ -351,7 +335,6 @@ def _create_results(
         if properties:
             result["properties"] = properties
 
-        # Add fix suggestions if available
         if hasattr(issue, "recommendation") and issue.recommendation:
             result["fixes"] = [{"description": {"text": serialize_source_text(issue.recommendation)}}]
 
@@ -360,11 +343,21 @@ def _create_results(
     return results
 
 
+def _symbol_label(value: str) -> str:
+    """Exclude arbitrary paths and credentials from SARIF identity, retaining raw evidence in the report."""
+    if len(value) <= 256 and all(part.isidentifier() for part in value.split(".")):
+        return value
+    return "<unclassified>"
+
+
 def _fingerprint(issue: Issue, identity: Issue, severity: IssueSeverity) -> str:
     location = _identity_location(identity.location or "")
     evidence = _identity_text(str(identity.details.get("evidence_fingerprint", ""))) if issue.details else ""
     if evidence:
         material = "\x1f".join((evidence, location, str(severity)))
+    elif symbol := post_budget_global_key(identity.details):
+        module, name, proximate, depth = symbol
+        material = json.dumps((_symbol_label(module), _symbol_label(name), proximate, depth, location, str(severity)))
     else:
         material = f"{_identity_text(identity.message)}{location}{severity}"
         occurrence = readme_adjusted_occurrence(identity.details)
@@ -393,7 +386,7 @@ def _annotate_baseline(results: list[dict[str, Any]], issues: list[Issue], basel
             # Existing reports hash severity into the fingerprint. Check the prior
             # level using only the current issue's producer-derived identity.
             for severity in IssueSeverity:
-                prior = _severity_to_sarif_level(severity)
+                prior, _ = _sarif_severity(severity)
                 if prior != level and (rule, locations, prior) in prior_levels:
                     identity = (rule, locations, prior, _fingerprint(issue, finding_identity(issue), severity))
                     if remaining[identity]:
@@ -418,22 +411,18 @@ def _create_artifacts(
             "properties": {"type": asset.type},
         }
 
-        # Add size if available
         if hasattr(asset, "size") and asset.size:
-            artifact["length"] = asset.size  # type: ignore[assignment]
+            artifact["length"] = asset.size
 
-        # Add hashes if available from file metadata
+        # Lazy producers may finish collecting coverage and hashes on indexed access.
         if asset.path in audit_result.file_metadata:
             metadata = audit_result.file_metadata[asset.path]
+            # Providers can materialize each hash and finalize coverage on access.
             if hasattr(metadata, "file_hashes") and metadata.file_hashes:
                 hashes = {}
-                if metadata.file_hashes.sha256:
-                    hashes["sha-256"] = metadata.file_hashes.sha256
-                if metadata.file_hashes.sha1:
-                    hashes["sha-1"] = metadata.file_hashes.sha1
-                if metadata.file_hashes.md5:
-                    hashes["md5"] = metadata.file_hashes.md5
-
+                for field, algorithm in (("sha256", "sha-256"), ("sha1", "sha-1"), ("md5", "md5")):
+                    if getattr(metadata.file_hashes, field):
+                        hashes[algorithm] = getattr(metadata.file_hashes, field)
                 if hashes:
                     artifact["hashes"] = hashes
             member_file_hashes = getattr(metadata, "member_file_hashes", None)
@@ -448,14 +437,10 @@ def _create_artifacts(
                         for member_path, record in member_file_hashes.items()
                     }
                 )
-            member_file_hash_summary = {
-                "memberFileHashesTotal": getattr(metadata, "member_file_hashes_total", None),
-                "memberFileHashesTruncated": getattr(metadata, "member_file_hashes_truncated", None),
-                "memberFileHashesOmitted": getattr(metadata, "member_file_hashes_omitted", None),
-            }
-            for property_name, property_value in member_file_hash_summary.items():
-                if property_value is not None:
-                    artifact["properties"][property_name] = property_value
+            for suffix in ("total", "truncated", "omitted"):
+                value = getattr(metadata, f"member_file_hashes_{suffix}", None)
+                if value is not None:
+                    artifact["properties"][f"memberFileHashes{suffix.title()}"] = value
 
         artifacts.append(artifact)
 
@@ -529,44 +514,21 @@ def _get_rule_short_description(issue: Any) -> str:
         return str(serialize_source_text(issue.message)[:100])
 
 
-def _get_rule_full_description(issue: Any) -> str:
-    """Get a full description for a rule."""
-    desc = _get_rule_short_description(issue)
-
-    if hasattr(issue, "why") and issue.why:
-        desc += f" {serialize_source_text(issue.why)}"
-
-    return desc
+_SEVERITIES = {
+    IssueSeverity.CRITICAL: ("error", 90.0),
+    IssueSeverity.WARNING: ("warning", 60.0),
+    IssueSeverity.INFO: ("note", 30.0),
+    IssueSeverity.DEBUG: ("none", 10.0),
+}
 
 
-def _severity_to_sarif_level(severity: IssueSeverity) -> str:
-    """Convert ModelAudit severity to SARIF level."""
-    mapping = {
-        IssueSeverity.CRITICAL: "error",
-        IssueSeverity.WARNING: "warning",
-        IssueSeverity.INFO: "note",
-        IssueSeverity.DEBUG: "none",
-    }
-    return mapping.get(severity, "warning")
+def _sarif_severity(severity: IssueSeverity) -> tuple[str, float]:
+    """Use the same level and rank in results, rule defaults and baseline matching."""
+    return _SEVERITIES.get(severity, ("warning", 50.0))
 
 
-def _severity_to_rank(severity: IssueSeverity) -> float:
-    """Convert severity to SARIF rank (0.0-100.0)."""
-    mapping = {
-        IssueSeverity.CRITICAL: 90.0,
-        IssueSeverity.WARNING: 60.0,
-        IssueSeverity.INFO: 30.0,
-        IssueSeverity.DEBUG: 10.0,
-    }
-    return mapping.get(severity, 50.0)
-
-
-def _get_tags_for_issue(issue: Any) -> list[str]:
-    """Get relevant tags for an issue."""
+def _get_tags_for_issue(message_lower: str) -> list[str]:
     tags = ["security", "ml-model"]
-
-    message_lower = finding_identity(issue).message.lower()
-
     if "pickle" in message_lower:
         tags.append("pickle")
         tags.append("deserialization")
@@ -587,30 +549,19 @@ def _get_tags_for_issue(issue: Any) -> list[str]:
 def _normalize_path_to_uri(path: str, source_identifiers: dict[str, str] | None = None) -> str:
     """Normalize a file path to a URI format."""
     path = source_identifiers[path] if source_identifiers is not None else serialize_source_identifier(path)
-    # Convert to Path object for normalization
     p = Path(path)
-
-    # Make relative if possible
     with contextlib.suppress(ValueError):
         p = p.relative_to(Path.cwd())
-
-    # Convert to POSIX-style path for URI
-    uri_path = p.as_posix()
-
-    # URL-encode special characters
-    return quote(uri_path, safe="/", errors="backslashreplace")
+    return quote(p.as_posix(), safe="/", errors="backslashreplace")
 
 
 def _get_mime_type(file_type: str) -> str:
     """Get MIME type for a file type."""
     mime_types = {
-        "pickle": "application/octet-stream",
-        "pytorch": "application/octet-stream",
         "tensorflow": "application/x-tensorflow",
         "onnx": "application/x-onnx",
         "keras": "application/x-keras",
         "safetensors": "application/x-safetensors",
-        "joblib": "application/octet-stream",
         "numpy": "application/x-numpy",
         "zip": "application/zip",
         "tar": "application/x-tar",

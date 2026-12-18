@@ -31,13 +31,6 @@ from ..utils.helpers.interrupt_handler import check_interrupted
 from ._evidence_redaction import redact_evidence_string, redact_untrusted_error_message
 from .rule_mapper import get_embedded_code_rule_code, get_network_rule_code, get_secret_rule_code
 
-try:
-    from ..progress import ProgressTracker
-except (ImportError, RecursionError):
-    ProgressTracker = None  # type: ignore[assignment, misc]
-
-PROGRESS_AVAILABLE = ProgressTracker is not None
-
 # Configure logging
 logger = logging.getLogger("modelaudit.scanners")
 
@@ -183,22 +176,6 @@ def _log_raw_detector_failure(detector: str, context: str, error: Exception) -> 
     return {"detector": detector, "context": context, "error": error}
 
 
-def _detector_summary_examples(findings: list[dict]) -> list[dict[str, Any]]:
-    """Bound summary examples without modifying the full detector findings."""
-    examples = []
-    for finding in findings[:10]:
-        try:
-            example = dict(finding)
-        except Exception:
-            example = {"value": str(finding)}
-        example.pop("matched_text", None)
-        for key, value in example.items():
-            if isinstance(value, str) and len(value) > 200:
-                example[key] = value[:200] + "..."
-        examples.append(example)
-    return examples
-
-
 @lru_cache(maxsize=16)
 def _warn_if_whitelist_is_stale(generated_at: str) -> None:
     try:
@@ -276,10 +253,6 @@ class BaseScanner(ABC):
         self.max_file_read_size = self._resolve_max_file_read_size()
         self.context: UnifiedMLContext | None = None  # Will be initialized when scanning a file
         self.scan_start_time: float | None = None  # Track scan start time for timeout
-
-        # Progress tracking setup
-        self.progress_tracker: Any | None = None
-        self._enable_progress = self.config.get("enable_progress", False) and PROGRESS_AVAILABLE
 
     @staticmethod
     def _resolve_symlink_target(
@@ -922,55 +895,6 @@ class BaseScanner(ABC):
                 self._mark_raw_detector_analysis_incomplete(result, **failure)
             return []
 
-    def summarize_jit_script_findings(
-        self,
-        findings: list[dict],
-        result: ScanResult,
-        context: str = "",
-    ) -> None:
-        """Create a single aggregated check from JIT/script findings.
-
-        Args:
-            findings: List of findings to summarize
-            result: ScanResult to add the summary check to
-            context: Context string for reporting
-        """
-        if findings:
-            max_severity = IssueSeverity.INFO
-            for finding in findings:
-                severity = _DETECTOR_SEVERITIES.get(finding.get("severity", "WARNING"), IssueSeverity.WARNING)
-                if severity == IssueSeverity.CRITICAL or max_severity == IssueSeverity.INFO:
-                    max_severity = severity
-
-            examples = _detector_summary_examples(findings)
-
-            result.add_check(
-                name="JIT/Script Code Execution Summary",
-                passed=False,
-                message=f"Found {len(findings)} JIT/Script code risks across file",
-                severity=max_severity,
-                location=context,
-                details={
-                    "findings_count": len(findings),
-                    "findings": examples,
-                    "total_findings": len(findings),
-                    "aggregated": True,
-                    "aggregation_type": "summary",
-                },
-                why="JIT/Script code patterns can execute arbitrary code during model loading",
-            )
-        elif not self._raw_detector_failed(result, "jit_script"):
-            result.add_check(
-                name="JIT/Script Code Execution Summary",
-                passed=True,
-                message="No JIT/Script code execution risks detected",
-                location=context,
-                details={
-                    "aggregated": True,
-                    "aggregation_type": "summary",
-                },
-            )
-
     def check_for_jit_script_code(
         self,
         data: bytes,
@@ -1130,71 +1054,6 @@ class BaseScanner(ABC):
             if result is not None:
                 self._mark_raw_detector_analysis_incomplete(result, **failure)
             return []
-
-    def summarize_network_communication_findings(
-        self,
-        findings: list[dict],
-        result: ScanResult,
-        context: str = "",
-    ) -> None:
-        """Create a single aggregated check from network communication findings.
-
-        Args:
-            findings: List of findings to summarize
-            result: ScanResult to add the summary check to
-            context: Context string for reporting
-        """
-        if findings:
-            # URL matches stay informational. Read every severity so that malformed
-            # records beyond the example limit still fail here.
-            severity_map = {
-                "CRITICAL": IssueSeverity.INFO,
-                "HIGH": IssueSeverity.INFO,
-                "MEDIUM": IssueSeverity.INFO,
-                "LOW": IssueSeverity.INFO,
-            }
-            max_severity = IssueSeverity.INFO
-            for finding in findings:
-                max_severity = severity_map.get(finding.get("severity", "INFO"), IssueSeverity.INFO)
-
-            unique_patterns: set[str] = set()
-            for finding in findings[:10]:
-                for field in ("pattern", "domain", "url", "message"):
-                    pattern = str(finding.get(field, "") or "").strip()
-                    if pattern and len(pattern) < 50:
-                        unique_patterns.add(pattern)
-
-            examples = _detector_summary_examples(findings)
-
-            patterns = sorted(unique_patterns)[:10]
-            pattern_summary = ", ".join(patterns[:5]) if patterns else "various patterns"
-            result.add_check(
-                name="Network Communication Summary",
-                passed=False,
-                message=f"Found {len(findings)} network communication patterns ({pattern_summary}) across file",
-                severity=max_severity,
-                location=context,
-                details={
-                    "findings_count": len(findings),
-                    "findings": examples,
-                    "total_findings": len(findings),
-                    "patterns": patterns,
-                    "aggregated": True,
-                    "aggregation_type": "summary",
-                },
-                why="Models should not contain network communication capabilities",
-            )
-        elif not self._raw_detector_failed(result, "network_communication"):
-            result.add_check(
-                name="Network Communication Summary",
-                passed=True,
-                message="No network communication patterns detected",
-                location=context,
-                details={
-                    "aggregated": True,
-                    "aggregation_type": "summary",
-                },
-            )
 
     def check_for_network_communication(
         self,
@@ -1530,97 +1389,6 @@ class BaseScanner(ABC):
         Raises KeyboardInterrupt if an interrupt has been requested.
         """
         check_interrupted()
-
-    def _ensure_progress_tracker(self) -> Any | None:
-        """Create a tracker on demand or reuse one supplied by the caller."""
-        if PROGRESS_AVAILABLE and self._enable_progress and not self.progress_tracker and ProgressTracker is not None:
-            self.progress_tracker = ProgressTracker()
-            logger.debug(f"Progress tracker initialized for {self.name} scanner")
-        return self.progress_tracker
-
-    def _update_progress_bytes(self, bytes_processed: int, current_item: str = "") -> None:
-        """Update progress with bytes processed."""
-        if self.progress_tracker:
-            self.progress_tracker.update_bytes(bytes_processed, current_item)
-
-    def _increment_progress_bytes(self, bytes_delta: int, current_item: str = "") -> None:
-        """Increment progress by a number of bytes."""
-        if self.progress_tracker:
-            self.progress_tracker.increment_bytes(bytes_delta, current_item)
-
-    def _update_progress_items(self, items_processed: int, current_item: str = "") -> None:
-        """Update progress with items processed."""
-        if self.progress_tracker:
-            self.progress_tracker.update_items(items_processed, current_item)
-
-    def _increment_progress_items(self, items_delta: int = 1, current_item: str = "") -> None:
-        """Increment progress by a number of items."""
-        if self.progress_tracker:
-            self.progress_tracker.increment_items(items_delta, current_item)
-
-    def _set_progress_phase(self, phase: Any, message: str = "") -> None:
-        """Set current progress phase."""
-        if self.progress_tracker and PROGRESS_AVAILABLE:
-            self.progress_tracker.set_phase(phase, message)
-
-    def _next_progress_phase(self, message: str = "") -> bool:
-        """Move to next progress phase."""
-        if self.progress_tracker and hasattr(self.progress_tracker, "next_phase"):
-            return self.progress_tracker.next_phase(message)
-        return False
-
-    def _set_progress_status(self, message: str) -> None:
-        """Set progress status message."""
-        if self.progress_tracker:
-            self.progress_tracker.set_status(message)
-
-    def _complete_progress(self) -> None:
-        """Mark progress as complete."""
-        if self.progress_tracker:
-            self.progress_tracker.complete()
-
-    def _report_progress_error(self, error: Exception) -> None:
-        """Report an error to progress tracker."""
-        if self.progress_tracker:
-            self.progress_tracker.report_error(error)
-
-    def scan_with_progress(self, path: str) -> ScanResult:
-        """Scan with progress tracking enabled.
-
-        This is a wrapper around the scan method that provides progress tracking.
-        Subclasses should override scan() but can call this method for progress support.
-        """
-        self.current_file_path = path
-        tracker = self._ensure_progress_tracker()
-        if tracker and PROGRESS_AVAILABLE:
-            tracker.stats.total_bytes = self.get_file_size(path)
-            from ..progress import ProgressPhase
-
-            tracker.set_phase(ProgressPhase.INITIALIZING, f"Starting scan: {path}")
-
-        try:
-            result = self.scan(path)
-            self._complete_progress()
-            return result
-        except Exception as e:
-            self._report_progress_error(e)
-            raise
-
-    def get_progress_stats(self) -> dict[str, Any] | None:
-        """Get current progress statistics."""
-        if self.progress_tracker:
-            return self.progress_tracker.get_stats()
-        return None
-
-    def add_progress_reporter(self, reporter: Any) -> None:
-        """Add a progress reporter to this scanner."""
-        if tracker := self._ensure_progress_tracker():
-            tracker.add_reporter(reporter)
-
-    def add_progress_callback(self, callback: Any) -> None:
-        """Add a progress callback to this scanner."""
-        if tracker := self._ensure_progress_tracker():
-            tracker.add_callback(callback)
 
     def extract_metadata(self, file_path: str) -> dict[str, Any]:
         """Extract metadata from model file. Override in subclasses for format-specific extraction."""

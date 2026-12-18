@@ -40,38 +40,29 @@ class RuleRegistry:
 
     _rules: ClassVar[dict[str, Rule]] = {}
     _message_match_cache: ClassVar[dict[str, tuple[str, Rule] | None]] = {}
-    _initialized = False
 
     @classmethod
-    def initialize(cls):
-        """Initialize all rules. Called once at startup."""
-        if cls._initialized:
+    def initialize(cls) -> None:
+        """Compile the complete catalog once, preserving first-match order."""
+        if cls._rules:
             return
 
         cls._message_match_cache.clear()
-        for catalog_entry in RULE_CATALOG:
-            cls._add_rule(
-                catalog_entry.code,
-                catalog_entry.name,
-                Severity(catalog_entry.severity),
-                catalog_entry.description,
-                list(catalog_entry.patterns),
+        cls._rules = {
+            entry.code: Rule(
+                entry.code,
+                entry.name,
+                Severity(entry.severity),
+                entry.description,
+                [re.compile(pattern, re.IGNORECASE) for pattern in entry.patterns],
             )
-
-        cls._initialized = True
+            for entry in RULE_CATALOG
+        }
 
     @classmethod
     def reset_for_testing(cls) -> None:
         """Reset registry state for tests that need deterministic initialization."""
         cls._rules.clear()
-        cls._message_match_cache.clear()
-        cls._initialized = False
-
-    @classmethod
-    def _add_rule(cls, code: str, name: str, severity: Severity, description: str, patterns: list[str]) -> None:
-        """Add a rule to the registry."""
-        compiled_patterns = [re.compile(p, re.IGNORECASE) for p in patterns]
-        cls._rules[code] = Rule(code, name, severity, description, compiled_patterns)
         cls._message_match_cache.clear()
 
     @classmethod

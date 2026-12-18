@@ -13,9 +13,9 @@ import tokenize
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
-from itertools import chain, islice, pairwise
+from itertools import chain, islice
 from pathlib import Path
-from typing import Any, BinaryIO, ClassVar, TextIO, cast
+from typing import Any, BinaryIO, ClassVar, Literal, TextIO, cast
 
 from modelaudit_picklescan import PickleScanner as StandalonePickleScanner
 from modelaudit_picklescan import api as _picklescan_api
@@ -33,6 +33,7 @@ from ..scanner_results import (
     FILE_HASHES_COMPLETE_METADATA_KEY,
     Check,
     Issue,
+    iter_checks_then_issues,
     mark_inconclusive_scan_result,
 )
 from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, CheckStatus, IssueSeverity, ScanResult, logger
@@ -64,7 +65,8 @@ _PYTORCH_CONTAINER_EXTENSIONS = frozenset({".bin", ".pt", ".pth", ".ckpt", ".pkl
 _BASE64_TOKEN_RE = re.compile(rb"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{10,}={0,2}(?![A-Za-z0-9+/=])")
 _HEX_TOKEN_RE = re.compile(rb"(?<![A-Fa-f0-9])[A-Fa-f0-9]{20,}(?![A-Fa-f0-9])")
 _ENCODED_TEXT_PREFIX_RE = re.compile(rb"(?i)\b(encoded|base64|hex)\s{0,32}[:=]\s{0,128}$")
-_IPV4_DOT_DIGIT_RE = re.compile(rb"\d\.\d")
+_HOST_BYTES = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-"
+_IPV4_CANDIDATE = re.compile(rb"[0-9][0-9]{0,2}(?:\.[0-9]{1,3}){3}(?![0-9.])")
 _LOCATION_POSITION_RE = re.compile(r"\(pos (?P<position>\d+)\)\s*$")
 _MAX_RAW_ENCODED_TOKENS = 4096
 _MAX_RAW_ENCODED_BYTES = 1024 * 1024
@@ -114,27 +116,6 @@ def _encoded_text_prefix_encoding(data: bytes, match: re.Match[bytes]) -> str | 
     return prefix_match.group(1).decode("ascii").lower()
 
 
-def _encoded_token_decoded_sample(encoding: str, token: bytes) -> bytes | None:
-    if encoding == "hex":
-        sample_token = token[: _ENCODED_TEXT_SAMPLE_DECODED_BYTES * 2]
-        if len(sample_token) % 2:
-            sample_token = sample_token[:-1]
-        try:
-            return binascii.unhexlify(sample_token)
-        except (binascii.Error, ValueError):
-            return None
-    else:
-        sample_token = token[: ((_ENCODED_TEXT_SAMPLE_DECODED_BYTES + 2) // 3 * 4)]
-        sample_token = sample_token.rstrip(b"=")
-        if len(sample_token) % 4 == 1:
-            sample_token = sample_token[:-1]
-        padding = b"=" * ((4 - len(sample_token) % 4) % 4)
-        try:
-            return base64.b64decode(sample_token + padding, validate=True)
-        except (binascii.Error, ValueError):
-            return None
-
-
 def _encoded_token_decode(encoding: str, token: bytes) -> bytes | None:
     try:
         if encoding == "base64":
@@ -147,12 +128,23 @@ def _encoded_token_decode(encoding: str, token: bytes) -> bytes | None:
     return None
 
 
-def _encoded_token_decoded_sample_has_execution_pattern(encoding: str, token: bytes) -> bool:
-    sample = _encoded_token_decoded_sample(encoding, token)
+def _oversized_seedless_token(encoding: str, token: bytes) -> bool:
+    if len(token) <= _MAX_RAW_ENCODED_TOKEN_WITHOUT_SEED_BYTES:
+        return False
+    if encoding == "hex":
+        return not _hex_token_has_execution_seed(token)
+    return not any(seed in token for seed in _BASE64_CODE_EXECUTION_SEEDS)
+
+
+def _sample_has_execution_pattern(encoding: str, token: bytes) -> bool:
+    # The caller already checked the length and padding. Cut at a complete encoding group.
+    size = _ENCODED_TEXT_SAMPLE_DECODED_BYTES
+    end = size * 2 if encoding == "hex" else (size + 2) // 3 * 4
+    sample = _encoded_token_decode(encoding, token[:end])
     if not sample:
         return False
-    sample_lower = sample.lower()
-    return any(pattern in sample_lower for pattern, _ in _ENCODED_CODE_EXECUTION_PATTERNS)
+    lower = sample.lower()
+    return any(pattern in lower for pattern, _ in _ENCODED_CODE_EXECUTION_PATTERNS)
 
 
 _PYTORCH_LEGACY_INITIAL_LAYOUT_PROBE_BYTES = 512
@@ -384,32 +376,17 @@ _SECRET_SHAPE_KEYWORDS: tuple[bytes, ...] = (
     b"pwd",
 )
 _DOCUMENTATION_LINE_PREFIXES = (b"#", b"//", b"/*", b"*")
-_PICKLE_LITERAL_OPCODE_NAMES = frozenset(
-    {
-        "STRING",
-        "UNICODE",
-        "BINSTRING",
-        "SHORT_BINSTRING",
-        "BINUNICODE",
-        "SHORT_BINUNICODE",
-        "BINUNICODE8",
-        "BINBYTES",
-        "SHORT_BINBYTES",
-        "BINBYTES8",
-        "BYTEARRAY8",
-    }
+_PICKLE_STRING_OPCODE_NAMES = frozenset(
+    {"STRING", "UNICODE", "BINSTRING", "SHORT_BINSTRING", "BINUNICODE", "SHORT_BINUNICODE", "BINUNICODE8"}
 )
+_PICKLE_LITERAL_OPCODE_NAMES = _PICKLE_STRING_OPCODE_NAMES | {"BINBYTES", "SHORT_BINBYTES", "BINBYTES8", "BYTEARRAY8"}
+_PICKLE_INTEGER_OPCODE_NAMES = frozenset({"INT", "BININT", "BININT1", "BININT2", "LONG", "LONG1", "LONG4"})
 _PICKLE_MEMO_READ_OPCODE_NAMES = frozenset({"GET", "BINGET", "LONG_BINGET"})
 _PICKLE_MEMO_WRITE_OPCODE_NAMES = frozenset({"PUT", "BINPUT", "LONG_BINPUT", "MEMOIZE"})
-_PICKLE_INERT_DIRECT_VALUE_OPCODE_NAMES = _PICKLE_LITERAL_OPCODE_NAMES | frozenset(
-    {
-        "INT",
-        "BININT",
-        "BININT1",
-        "BININT2",
-        "LONG",
-        "LONG1",
-        "LONG4",
+_PICKLE_INERT_DIRECT_VALUE_OPCODE_NAMES = (
+    _PICKLE_LITERAL_OPCODE_NAMES
+    | _PICKLE_INTEGER_OPCODE_NAMES
+    | {
         "FLOAT",
         "BINFLOAT",
         "NONE",
@@ -421,64 +398,16 @@ _PICKLE_INERT_DIRECT_VALUE_OPCODE_NAMES = _PICKLE_LITERAL_OPCODE_NAMES | frozens
         "EMPTY_SET",
     }
 )
-_PICKLE_STRING_OPCODE_NAMES = frozenset(
-    {
-        "STRING",
-        "UNICODE",
-        "BINSTRING",
-        "SHORT_BINSTRING",
-        "BINUNICODE",
-        "SHORT_BINUNICODE",
-        "BINUNICODE8",
-    }
-)
-_PYTORCH_LEGACY_SYS_INFO_OPCODES = frozenset(
-    {
-        "PROTO",
-        "FRAME",
-        "MARK",
-        "STOP",
-        "EMPTY_DICT",
-        "DICT",
-        "SETITEM",
-        "SETITEMS",
-        "PUT",
-        "BINPUT",
-        "LONG_BINPUT",
-        "MEMOIZE",
-        "INT",
-        "BININT",
-        "BININT1",
-        "BININT2",
-        "LONG",
-        "LONG1",
-        "LONG4",
-        "NEWTRUE",
-        "NEWFALSE",
-        *_PICKLE_STRING_OPCODE_NAMES,
-    }
+_PYTORCH_LEGACY_SYS_INFO_OPCODES = (
+    _PICKLE_INTEGER_OPCODE_NAMES
+    | _PICKLE_STRING_OPCODE_NAMES
+    | _PICKLE_MEMO_WRITE_OPCODE_NAMES
+    | {"PROTO", "FRAME", "MARK", "STOP", "EMPTY_DICT", "DICT", "SETITEM", "SETITEMS", "NEWTRUE", "NEWFALSE"}
 )
 _PYTORCH_LEGACY_SYS_INFO_PROTOCOLS = frozenset({2, 3, 4, 5})
 _PICKLE_PROTO_OPCODE = 0x80
 _PICKLE_FRAME_OPCODE = 0x95
 _PICKLE_EMPTY_DICT_OPCODE = ord("}")
-_PYTORCH_LEGACY_STORAGE_KEY_OPCODES = frozenset(
-    {
-        "PROTO",
-        "FRAME",
-        "MARK",
-        "STOP",
-        "EMPTY_LIST",
-        "LIST",
-        "APPEND",
-        "APPENDS",
-        "PUT",
-        "BINPUT",
-        "LONG_BINPUT",
-        "MEMOIZE",
-        *_PICKLE_STRING_OPCODE_NAMES,
-    }
-)
 _PICKLE_OPCODE_PREFIX_BYTES = frozenset(ord(opcode.code) for opcode in pickletools.opcodes)
 _JIT_SCAN_SEEDS: tuple[bytes, ...] = (
     b"__import__",
@@ -783,13 +712,12 @@ def _probe_pickle_stream(
 
 def _pickle_scalar_integer(data: bytes) -> int | None:
     value: int | None = None
-    value_opcodes = frozenset({"INT", "BININT", "BININT1", "BININT2", "LONG", "LONG1", "LONG4"})
     try:
         for opcode, arg, _position in pickletools.genops(data):
             if opcode.name in {"PROTO", "FRAME", "STOP"}:
                 continue
             if (
-                opcode.name not in value_opcodes
+                opcode.name not in _PICKLE_INTEGER_OPCODE_NAMES
                 or isinstance(arg, bool)
                 or not isinstance(arg, int)
                 or value is not None
@@ -825,70 +753,50 @@ def _matches_legacy_pytorch_sys_info(data: bytes) -> bool:
 
 
 def _legacy_pytorch_storage_keys(data: bytes) -> tuple[str, ...] | None:
-    marker = object()
-    stack: list[object] = []
+    """Recognize one flat list of sorted, unique decimal strings without unpickling.
+
+    No accepted opcode can remove a list or consume one as an item. A MARK
+    therefore begins either the initial LIST or one APPENDS batch.
+    """
+    keys: list[str] = []
+    built = marked = False
+    pending = 0
     try:
-        for opcode_index, (opcode, arg, _position) in enumerate(pickletools.genops(data), start=1):
-            if opcode_index > _PYTORCH_LEGACY_MAX_CONTROL_OPCODES:
+        for count, (opcode, arg, _) in enumerate(pickletools.genops(data), start=1):
+            if count > _PYTORCH_LEGACY_MAX_CONTROL_OPCODES:
                 return None
-            if opcode.name not in _PYTORCH_LEGACY_STORAGE_KEY_OPCODES:
-                return None
-            if opcode.name in {"PROTO", "FRAME", "PUT", "BINPUT", "LONG_BINPUT", "MEMOIZE"}:
+            name = opcode.name
+            if name in {"PROTO", "FRAME"} or name in _PICKLE_MEMO_WRITE_OPCODE_NAMES:
                 continue
-            if opcode.name == "MARK":
-                stack.append(marker)
-            elif opcode.name == "EMPTY_LIST":
-                stack.append([])
-            elif opcode.name == "LIST":
-                list_items: list[str] = []
-                while stack and stack[-1] is not marker:
-                    item = stack.pop()
-                    if not isinstance(item, str):
-                        return None
-                    list_items.append(item)
-                if not stack:
+            if name == "EMPTY_LIST" and not built and not marked:
+                built = True
+            elif name == "MARK" and not marked and not pending:
+                marked = True
+            elif name in _PICKLE_STRING_OPCODE_NAMES and (marked or built):
+                if (
+                    len(keys) >= _PYTORCH_LEGACY_MAX_STORAGE_KEYS
+                    or not isinstance(arg, str)
+                    or len(arg) > 128
+                    or not arg.isascii()
+                    or not arg.isdecimal()
+                    or (keys and arg <= keys[-1])
+                ):
                     return None
-                stack.pop()
-                stack.append(list(reversed(list_items)))
-            elif opcode.name in _PICKLE_STRING_OPCODE_NAMES:
-                if not isinstance(arg, str):
-                    return None
-                stack.append(arg)
-            elif opcode.name == "APPEND":
-                if len(stack) < 2 or not isinstance(stack[-2], list) or not isinstance(stack[-1], str):
-                    return None
-                appended_value = cast(str, stack.pop())
-                append_target = cast(list[object], stack[-1])
-                append_target.append(appended_value)
-            elif opcode.name == "APPENDS":
-                appended_items: list[str] = []
-                while stack and stack[-1] is not marker:
-                    item = stack.pop()
-                    if not isinstance(item, str):
-                        return None
-                    appended_items.append(item)
-                if len(stack) < 2 or stack[-1] is not marker or not isinstance(stack[-2], list):
-                    return None
-                stack.pop()
-                appends_target = cast(list[object], stack[-1])
-                appends_target.extend(reversed(appended_items))
-            elif opcode.name == "STOP":
-                break
-            if len(stack) > _PYTORCH_LEGACY_MAX_STORAGE_KEYS + 2:
+                keys.append(arg)
+                pending += 1
+            elif name == "APPEND" and built and not marked and pending == 1:
+                pending = 0
+            elif marked and name == ("APPENDS" if built else "LIST"):
+                built = True
+                marked = False
+                pending = 0
+            elif name == "STOP" and built and not marked and not pending:
+                return tuple(keys) if _pickle_stack_is_valid(data) else None
+            else:
                 return None
     except Exception:
         return None
-
-    if len(stack) != 1 or not isinstance(stack[0], list):
-        return None
-    keys = stack[0]
-    if (
-        len(keys) > _PYTORCH_LEGACY_MAX_STORAGE_KEYS
-        or any(not isinstance(key, str) or not key.isascii() or not key.isdecimal() or len(key) > 128 for key in keys)
-        or keys != sorted(set(keys))
-    ):
-        return None
-    return tuple(keys) if _pickle_stack_is_valid(data) else None
+    return None
 
 
 def _legacy_pytorch_storage_record_from_pid(
@@ -953,8 +861,9 @@ def _legacy_pytorch_storage_record_from_pid(
     )
 
 
-def _legacy_pytorch_memo_key(value: object) -> int | None:
-    if isinstance(value, bool):
+def _memo_index(value: object, *, storage: bool = False) -> int | None:
+    """PyTorch storage proof requires a nonnegative, non-boolean memo index."""
+    if storage and isinstance(value, bool):
         return None
     if isinstance(value, int):
         key = value
@@ -965,7 +874,7 @@ def _legacy_pytorch_memo_key(value: object) -> int | None:
             return None
     else:
         return None
-    return key if key >= 0 else None
+    return key if not storage or key >= 0 else None
 
 
 def _pop_legacy_pytorch_marked_tuple(stack: list[object], marker: object) -> tuple[object, ...] | None:
@@ -1028,7 +937,7 @@ def _iter_legacy_pytorch_storage_pids(data: bytes, *, strict: bool) -> Iterator[
             items = stack[-tuple_size:]
             del stack[-tuple_size:]
             stack.append(tuple(items))
-        elif opcode_name in {"BININT", "BININT1", "BININT2", "LONG", "LONG1", "LONG4", "INT"}:
+        elif opcode_name in _PICKLE_INTEGER_OPCODE_NAMES:
             stack.append(arg if isinstance(arg, int) and not isinstance(arg, bool) else unknown)
         elif opcode_name == "NONE":
             stack.append(None)
@@ -1037,7 +946,7 @@ def _iter_legacy_pytorch_storage_pids(data: bytes, *, strict: bool) -> Iterator[
         elif opcode_name == "NEWFALSE":
             stack.append(False)
         elif opcode_name in {"BINPUT", "LONG_BINPUT", "PUT"}:
-            key = _legacy_pytorch_memo_key(arg)
+            key = _memo_index(arg, storage=True)
             if key is not None:
                 if len(memo) >= _PYTORCH_LEGACY_MAX_TRACKED_MEMO_ENTRIES and key not in memo:
                     raise ValueError("Legacy PyTorch memo limit exceeded")
@@ -1046,8 +955,8 @@ def _iter_legacy_pytorch_storage_pids(data: bytes, *, strict: bool) -> Iterator[
             if len(memo) >= _PYTORCH_LEGACY_MAX_TRACKED_MEMO_ENTRIES:
                 raise ValueError("Legacy PyTorch memo limit exceeded")
             memo[len(memo)] = stack[-1] if stack else unknown
-        elif opcode_name in {"BINGET", "LONG_BINGET", "GET"}:
-            key = _legacy_pytorch_memo_key(arg)
+        elif opcode_name in _PICKLE_MEMO_READ_OPCODE_NAMES:
+            key = _memo_index(arg, storage=True)
             stack.append(memo.get(key, unknown) if key is not None else unknown)
         elif opcode_name == "POP":
             if stack:
@@ -1485,62 +1394,6 @@ def _has_downloader_command(value: str) -> bool:
     )
 
 
-def _direct_pickle_dict_key_literal_positions(
-    operations: list[tuple[pickletools.OpcodeInfo, Any | None, int | None]],
-) -> frozenset[int]:
-    if any(opcode.name in _PICKLE_MEMO_READ_OPCODE_NAMES for opcode, _, _ in operations):
-        return frozenset()
-
-    def previous_direct_value(index: int) -> int | None:
-        index -= 1
-        while index >= 0 and operations[index][0].name in _PICKLE_MEMO_WRITE_OPCODE_NAMES:
-            index -= 1
-        if index < 0:
-            return None
-        opcode = operations[index][0]
-        if opcode.name not in _PICKLE_INERT_DIRECT_VALUE_OPCODE_NAMES:
-            return None
-        return index
-
-    key_positions: set[int] = set()
-    for index, (opcode, _, _) in enumerate(operations):
-        if opcode.name == "SETITEM":
-            value_index = previous_direct_value(index)
-            key_index = previous_direct_value(value_index) if value_index is not None else None
-            key_position = operations[key_index][2] if key_index is not None else None
-            if (
-                key_index is not None
-                and operations[key_index][0].name in _PICKLE_LITERAL_OPCODE_NAMES
-                and isinstance(key_position, int)
-            ):
-                key_positions.add(key_position)
-            continue
-        if opcode.name not in {"DICT", "SETITEMS"}:
-            continue
-        mark_index = next(
-            (candidate for candidate in range(index - 1, -1, -1) if operations[candidate][0].name == "MARK"),
-            None,
-        )
-        if mark_index is None:
-            continue
-        item_indexes: list[int] = []
-        for candidate in range(mark_index + 1, index):
-            candidate_opcode = operations[candidate][0]
-            if candidate_opcode.name in _PICKLE_MEMO_WRITE_OPCODE_NAMES:
-                continue
-            if candidate_opcode.name not in _PICKLE_INERT_DIRECT_VALUE_OPCODE_NAMES:
-                item_indexes = []
-                break
-            item_indexes.append(candidate)
-        if len(item_indexes) % 2:
-            continue
-        for candidate in item_indexes[::2]:
-            key_position = operations[candidate][2]
-            if operations[candidate][0].name in _PICKLE_LITERAL_OPCODE_NAMES and isinstance(key_position, int):
-                key_positions.add(key_position)
-    return frozenset(key_positions)
-
-
 def _literal_ast_has_downloader_url_context(tree: ast.Module) -> bool:
     dict_key_ids = {id(key) for node in ast.walk(tree) if isinstance(node, ast.Dict) for key in node.keys if key}
     values = [
@@ -1711,6 +1564,55 @@ def _inert_literal_url_stripped_scan_view(data: bytes) -> bytes:
     return data if remaining is None else bytes(stripped)
 
 
+def _passive_pickle_literals(payload: bytes, budget: int) -> tuple[list[tuple[int, int, str]], int] | None:
+    """Collect literal spans without retaining or rescanning the opcode stream."""
+    source = io.BytesIO(payload)
+    literals: list[tuple[int, int, str]] = []
+    keys: set[int] = set()
+    direct: list[int | None] = []
+    marked = memo_read = False
+    try:
+        for opcode, arg, position in pickletools.genops(source):
+            budget -= 1
+            if budget < 0:
+                return None
+            name = opcode.name
+            if name == "STOP":
+                break
+            if name in _PICKLE_MEMO_WRITE_OPCODE_NAMES:
+                continue
+            if name in _PICKLE_LITERAL_OPCODE_NAMES:
+                value = _literal_arg_text(arg)
+                if value is None or not isinstance(position, int):
+                    return None
+                literals.append((position, source.tell(), value))
+                direct.append(position)
+            elif name in _PICKLE_INERT_DIRECT_VALUE_OPCODE_NAMES:
+                direct.append(None)
+            else:
+                # SETITEM consumes one direct pair. A batch needs an unbroken
+                # run of pairs since MARK. Any memo read voids all key proofs.
+                if name == "SETITEM" and len(direct) >= 2:
+                    key = direct[-2]
+                    if key is not None:
+                        keys.add(key)
+                elif name in {"DICT", "SETITEMS"} and marked and len(direct) % 2 == 0:
+                    keys.update(pos for pos in direct[::2] if pos is not None)
+                elif name in _PICKLE_MEMO_READ_OPCODE_NAMES:
+                    memo_read = True
+                marked = name == "MARK"
+                direct.clear()
+        else:
+            return None
+    except Exception:
+        return None
+    if any(_PICKLE_LITERAL_URL_TEXT_RE.search(value) for _, _, value in literals) and any(
+        (memo_read or pos not in keys) and _has_downloader_command(value) for pos, _, value in literals
+    ):
+        return None
+    return literals, budget
+
+
 def _pickle_literal_url_stripped_scan_view(data: bytes, *, allow_filtering: bool) -> bytes:
     if not allow_filtering or _PICKLE_LITERAL_URL_RE.search(data) is None:
         return data
@@ -1726,41 +1628,15 @@ def _pickle_literal_url_stripped_scan_view(data: bytes, *, allow_filtering: bool
         if stream.offset < covered or data[covered : stream.offset].strip(b"\x00\t\n\x0b\x0c\r "):
             return data
         covered = stream.offset + len(stream.payload)
-        try:
-            operations = list(islice(pickletools.genops(stream.payload), budget + 1))
-        except Exception:
+        parsed = _passive_pickle_literals(stream.payload, budget)
+        if parsed is None:
             return data
-        if not operations or len(operations) > budget or operations[-1][0].name != "STOP":
-            return data
-        budget -= len(operations)
-        literal_records = [
-            (position, _literal_arg_text(arg))
-            for opcode, arg, position in operations
-            if opcode.name in _PICKLE_LITERAL_OPCODE_NAMES
-        ]
-        if any(value is None for _, value in literal_records):
-            return data
-        literal_values = [(position, value) for position, value in literal_records if value is not None]
-        dict_key_positions = _direct_pickle_dict_key_literal_positions(operations)
-        if any(_PICKLE_LITERAL_URL_TEXT_RE.search(value) for _, value in literal_values) and any(
-            position not in dict_key_positions and _has_downloader_command(value) for position, value in literal_values
-        ):
-            return data
-        for (opcode, arg, position), (_, _, next_position) in pairwise(operations):
-            if opcode.name in _PICKLE_LITERAL_OPCODE_NAMES:
-                if not isinstance(position, int) or not isinstance(next_position, int):
-                    return data
-                next_remaining = _strip_urls(
-                    data,
-                    _literal_arg_text(arg),
-                    stream.offset + position,
-                    stream.offset + next_position,
-                    stripped,
-                    remaining,
-                )
-                if next_remaining is None:
-                    return data
-                remaining = next_remaining
+        literals, budget = parsed
+        for start, end, text in literals:
+            next_remaining = _strip_urls(data, text, stream.offset + start, stream.offset + end, stripped, remaining)
+            if next_remaining is None:
+                return data
+            remaining = next_remaining
 
     if data[covered:].strip(b"\x00\t\n\x0b\x0c\r "):
         return data
@@ -1968,83 +1844,32 @@ def _has_alnum_secret_shape(
 def _has_domain_or_ip_shape(data: bytes) -> bool:
     if b"://" in data:
         return True
-    if b"/" in data and _has_domain_with_path_shape(data):
-        return True
-    return _IPV4_DOT_DIGIT_RE.search(data) is not None and _has_ipv4_shape(data)
 
+    if b"." not in data:
+        return False
 
-def _has_domain_with_path_shape(data: bytes) -> bool:
     start = 0
-    while True:
-        slash_index = data.find(b"/", start)
-        if slash_index < 0:
-            return False
-        host_start = slash_index
-        while host_start > 0 and _is_domain_host_byte(data[host_start - 1]):
-            host_start -= 1
-        if _is_plausible_domain_host(data[host_start:slash_index]):
+    while (slash := data.find(b"/", start)) != -1:
+        # Include one extra byte to reject overlong hosts, never match a suffix.
+        tail = data[max(start, slash - 254) : slash]
+        start = slash + 1
+        host = tail[len(tail.rstrip(_HOST_BYTES)) :]
+        if not 3 <= len(host) <= 253 or b"." not in host:
+            continue
+        labels = host.split(b".")
+        if any(not label or len(label) > 63 or label.startswith(b"-") or label.endswith(b"-") for label in labels):
+            continue
+        if len(labels[-1]) >= 2 and re.search(rb"[a-zA-Z]", labels[-1]):
             return True
-        start = slash_index + 1
 
-
-def _has_ipv4_shape(data: bytes) -> bool:
-    start = 0
-    while True:
-        dot_index = data.find(b".", start)
-        if dot_index < 0:
-            return False
-        candidate_start = dot_index
-        while candidate_start > 0 and _is_ipv4_candidate_byte(data[candidate_start - 1]):
-            candidate_start -= 1
-        candidate_end = dot_index + 1
-        while candidate_end < len(data) and _is_ipv4_candidate_byte(data[candidate_end]):
-            candidate_end += 1
-        if _is_plausible_ipv4(data[candidate_start:candidate_end]):
+    # Match whole dotted runs only, including leading zeros. Avoid expanding
+    # every dot in a malformed run back to the same unbounded candidate.
+    for match in _IPV4_CANDIDATE.finditer(data):
+        if match.start() and data[match.start() - 1] in b"0123456789.":
+            continue
+        if all(int(part) <= 255 for part in match.group().split(b".")):
             return True
-        start = dot_index + 1
-
-
-def _is_domain_host_byte(byte: int) -> bool:
-    return byte == 45 or byte == 46 or (48 <= byte <= 57) or (65 <= byte <= 90) or (97 <= byte <= 122)
-
-
-def _is_domain_label_byte(byte: int) -> bool:
-    return byte == 45 or (48 <= byte <= 57) or (65 <= byte <= 90) or (97 <= byte <= 122)
-
-
-def _is_ascii_alpha_byte(byte: int) -> bool:
-    return (65 <= byte <= 90) or (97 <= byte <= 122)
-
-
-def _is_plausible_domain_host(host: bytes) -> bool:
-    if not 3 <= len(host) <= 253 or b"." not in host:
-        return False
-    labels = host.split(b".")
-    if len(labels) < 2:
-        return False
-    for label in labels:
-        if not label or len(label) > 63 or label.startswith(b"-") or label.endswith(b"-"):
-            return False
-        if not all(_is_domain_label_byte(byte) for byte in label):
-            return False
-    tld = labels[-1]
-    return len(tld) >= 2 and any(_is_ascii_alpha_byte(byte) for byte in tld)
-
-
-def _is_ipv4_candidate_byte(byte: int) -> bool:
-    return byte == 46 or (48 <= byte <= 57)
-
-
-def _is_plausible_ipv4(candidate: bytes) -> bool:
-    parts = candidate.split(b".")
-    if len(parts) != 4:
-        return False
-    for part in parts:
-        if not 1 <= len(part) <= 3 or not part.isdigit():
-            return False
-        if int(part) > 255:
-            return False
-    return True
+    return False
 
 
 def _looks_like_portable_executable(data: bytes) -> bool:
@@ -2058,15 +1883,16 @@ def _looks_like_portable_executable(data: bytes) -> bool:
     return pe_offset > 0 and pe_offset + 4 <= len(data) and data[pe_offset : pe_offset + 4] == b"PE\x00\x00"
 
 
-def _pickle_io_error_details(reason: str, message: str, exception_type: str) -> dict[str, Any]:
-    return {
-        "category": reason,
-        "exception": message,
-        "exception_type": exception_type,
-        "operational_error": True,
-        "analysis_incomplete": True,
-        "scan_outcome_reason": reason,
-    }
+_PICKLE_IO_FAILURES = {
+    "stream_position_failed": ("Pickle Stream Position", "Error positioning pickle stream"),
+    "stream_rewind_failed": ("Pickle Stream Position", "Error rewinding pickle stream after native scan"),
+    "pickle_file_open_failed": ("Pickle File Read", "Unable to read pickle file for analysis"),
+    "stream_raw_read_failed": (
+        "Pickle Stream Supplemental Analysis",
+        "Unable to read pickle stream for supplemental analysis",
+    ),
+    "stream_read_failed": ("Pickle Stream Read", "Unable to read pickle stream for analysis"),
+}
 
 
 def _stream_is_seekable(file_obj: BinaryIO) -> bool:
@@ -2074,14 +1900,6 @@ def _stream_is_seekable(file_obj: BinaryIO) -> bool:
         return bool(file_obj.seekable())
     except (AttributeError, OSError, ValueError):
         return False
-
-
-def _has_rule_for_import_reference(result: ScanResult, rule_code: str, import_reference: str) -> bool:
-    return any(
-        issue.rule_code == rule_code
-        and issue.details.get("associated_global", issue.details.get("import_reference")) == import_reference
-        for issue in result.issues
-    )
 
 
 def _result_opcode_counts(result: ScanResult) -> dict[str, int]:
@@ -2405,112 +2223,54 @@ def _global_parts(arg: object) -> tuple[str, str] | None:
 
 
 def _pickle_opcode_summary(data: bytes) -> dict[str, Any]:
-    dangerous_opcodes = {
-        "REDUCE",
-        "INST",
-        "OBJ",
-        "NEWOBJ",
-        "NEWOBJ_EX",
-        "STACK_GLOBAL",
-        "GLOBAL",
-        "BUILD",
-    }
+    """Extract static metadata. Retain partial evidence on malformed input."""
+    dangerous_opcodes = {"REDUCE", "INST", "OBJ", "NEWOBJ", "NEWOBJ_EX", "STACK_GLOBAL", "GLOBAL", "BUILD"}
     opcode_counts: dict[str, int] = {}
     stack: list[str | None] = []
     memo: dict[int, str | None] = {}
-    dangerous_globals: list[str] = []
+    dangerous_globals: set[str] = set()
     protocol: int | None = None
-    total_opcodes = 0
     parse_error: str | None = None
 
-    def _memo_index(value: object) -> int | None:
-        if isinstance(value, int):
-            return value
-        if isinstance(value, str):
-            try:
-                return int(value)
-            except ValueError:
-                return None
-        return None
-
-    def _pop_value() -> str | None:
-        return stack.pop() if stack else None
-
     try:
-        for opcode, arg, _position in pickletools.genops(data):
+        for opcode, arg, _ in pickletools.genops(data):
             name = opcode.name
-            total_opcodes += 1
             opcode_counts[name] = opcode_counts.get(name, 0) + 1
             if name == "PROTO" and isinstance(arg, int):
                 protocol = arg
-            if name in _PICKLE_LITERAL_OPCODE_NAMES:
+            elif name in _PICKLE_LITERAL_OPCODE_NAMES:
                 stack.append(arg if isinstance(arg, str) else None)
-                continue
-            if name == "MEMOIZE":
-                if stack:
-                    memo[len(memo)] = stack[-1]
-                continue
-            if name in {"PUT", "BINPUT", "LONG_BINPUT"}:
-                index = _memo_index(arg)
-                if index is not None and stack:
+            elif name == "MARK" or name in _PICKLE_INERT_DIRECT_VALUE_OPCODE_NAMES:
+                stack.append(None)
+            elif name in _PICKLE_MEMO_WRITE_OPCODE_NAMES and stack:
+                index = len(memo) if name == "MEMOIZE" else _memo_index(arg)
+                if index is not None:
                     memo[index] = stack[-1]
-                continue
-            if name in {"GET", "BINGET", "LONG_BINGET"}:
+            elif name in _PICKLE_MEMO_READ_OPCODE_NAMES:
                 index = _memo_index(arg)
                 stack.append(memo.get(index) if index is not None else None)
-                continue
-            if name == "GLOBAL":
-                parts = _global_parts(arg)
-                if parts is not None:
-                    module, global_name = parts
-                    if is_suspicious_global(module, global_name):
-                        dangerous_globals.append(f"{module}.{global_name}")
-                stack.append(None)
-                continue
-            if name == "STACK_GLOBAL" and len(stack) >= 2:
-                stack_global_name = _pop_value()
-                stack_module = _pop_value()
-                if (
-                    stack_module is not None
-                    and stack_global_name is not None
-                    and is_suspicious_global(stack_module, stack_global_name)
-                ):
-                    dangerous_globals.append(f"{stack_module}.{stack_global_name}")
-                stack.append(None)
-                continue
-            if name == "POP":
-                _pop_value()
-            elif name in {
-                "EMPTY_DICT",
-                "EMPTY_LIST",
-                "EMPTY_SET",
-                "EMPTY_TUPLE",
-                "MARK",
-                "NONE",
-                "NEWFALSE",
-                "NEWTRUE",
-                "INT",
-                "BININT",
-                "BININT1",
-                "BININT2",
-                "LONG",
-                "LONG1",
-                "LONG4",
-                "FLOAT",
-                "BINFLOAT",
-            }:
+            elif name == "POP" and stack:
+                stack.pop()
+            elif name == "GLOBAL" or (name == "STACK_GLOBAL" and len(stack) >= 2):
+                if name == "GLOBAL":
+                    module, symbol = _global_parts(arg) or (None, None)
+                else:
+                    symbol = stack.pop()
+                    module = stack.pop()
+                if module is not None and symbol is not None and is_suspicious_global(module, symbol):
+                    dangerous_globals.add(f"{module}.{symbol}")
                 stack.append(None)
     except Exception as error:
         parse_error = str(error)
 
-    observed_dangerous_opcodes = sorted(opcode for opcode in dangerous_opcodes if opcode_counts.get(opcode, 0) > 0)
+    observed = sorted(dangerous_opcodes.intersection(opcode_counts))
     summary = {
-        "dangerous_opcodes": observed_dangerous_opcodes,
-        "has_dangerous_opcodes": bool(observed_dangerous_opcodes),
+        "dangerous_opcodes": observed,
+        "has_dangerous_opcodes": bool(observed),
         "opcode_counts": opcode_counts,
-        "total_opcodes": total_opcodes,
+        "total_opcodes": sum(opcode_counts.values()),
         "pickle_protocol": protocol,
-        "dangerous_globals": sorted(set(dangerous_globals)),
+        "dangerous_globals": sorted(dangerous_globals),
     }
     if parse_error is not None:
         summary["parse_error"] = parse_error
@@ -2711,102 +2471,76 @@ class PickleScanner(BaseScanner):
         *,
         segment_start: int,
     ) -> None:
-        first_pickle_end_pos = result.metadata.get("first_pickle_end_pos")
-        control_coverage_value = result.metadata.get("pickle_coverage")
-        segment_coverage_value = segment_result.metadata.get("pickle_coverage")
-        control_coverage = dict(control_coverage_value) if isinstance(control_coverage_value, dict) else None
-        segment_coverage = dict(segment_coverage_value) if isinstance(segment_coverage_value, dict) else None
-        control_globals_count = result.metadata.get("globals_count")
-        segment_globals_count = segment_result.metadata.get("globals_count")
-        segment_pickle_end_pos = segment_result.metadata.get("last_pickle_end_pos")
-        if not isinstance(segment_pickle_end_pos, int):
-            segment_pickle_end_pos = segment_result.metadata.get("first_pickle_end_pos")
-        control_status = result.metadata.get("pickle_report_status")
-        segment_status = segment_result.metadata.get("pickle_report_status")
-        if segment_status == "complete" and isinstance(segment_coverage, dict):
-            segment_bytes_scanned = segment_coverage.get("bytes_scanned")
-            if isinstance(segment_bytes_scanned, int) and segment_bytes_scanned >= 0:
-                segment_pickle_end_pos = segment_start + segment_bytes_scanned
-        incomplete_flags = {
-            key: result.metadata.get(key) is True or segment_result.metadata.get(key) is True
-            for key in (
-                "analysis_incomplete",
-                "import_references_truncated",
-                "callable_invocations_truncated",
-                "non_allowlisted_global_imports_truncated",
-            )
-        }
-        combined_lists: dict[str, list[Any]] = {}
+        # ScanResult.merge overlays dictionaries in place. Compute cumulative
+        # values first, then restore them over the ordinary merged metadata.
+        control, suffix = result.metadata, segment_result.metadata
+        combined: dict[str, Any] = {}
         for key in ("import_references", "callable_invocations", "protocols"):
-            control_values = result.metadata.get(key)
-            segment_values = segment_result.metadata.get(key)
-            combined_lists[key] = [
-                *(control_values if isinstance(control_values, list) else []),
-                *(segment_values if isinstance(segment_values, list) else []),
+            combined[key] = [
+                item for values in (control.get(key), suffix.get(key)) if isinstance(values, list) for item in values
             ]
-        combined_lists["protocols"] = list(dict.fromkeys(combined_lists["protocols"]))
-        combined_opcode_count_maps: dict[str, dict[str, int]] = {}
-        for count_key in ("opcode_counts", "nested_opcode_counts", "follow_on_opcode_counts"):
-            combined_counts: dict[str, int] = {}
-            for metadata in (result.metadata, segment_result.metadata):
-                opcode_counts = metadata.get(count_key)
-                if not isinstance(opcode_counts, dict):
-                    continue
-                for opcode, count in opcode_counts.items():
-                    if isinstance(opcode, str) and isinstance(count, int):
-                        combined_counts[opcode] = combined_counts.get(opcode, 0) + count
-            combined_opcode_count_maps[count_key] = combined_counts
-        combined_opcode_counts = combined_opcode_count_maps["opcode_counts"]
-        control_verdict = result.metadata.get("pickle_verdict")
-        segment_verdict = segment_result.metadata.get("pickle_verdict")
+        combined["protocols"] = list(dict.fromkeys(combined["protocols"]))
+        for key in ("opcode_counts", "nested_opcode_counts", "follow_on_opcode_counts"):
+            counts: dict[str, int] = {}
+            for source in (control.get(key), suffix.get(key)):
+                if isinstance(source, dict):
+                    for opcode, count in source.items():
+                        if isinstance(opcode, str) and isinstance(count, int):
+                            counts[opcode] = counts.get(opcode, 0) + count
+            combined[key] = counts
+        combined["opcode_count"] = sum(combined["opcode_counts"].values())
+        combined["globals_count"] = sum(
+            value for value in (control.get("globals_count"), suffix.get("globals_count")) if isinstance(value, int)
+        )
+        for key in (
+            "analysis_incomplete",
+            "import_references_truncated",
+            "callable_invocations_truncated",
+            "non_allowlisted_global_imports_truncated",
+        ):
+            combined[key] = control.get(key) is True or suffix.get(key) is True
+
+        first = control.get("first_pickle_end_pos")
+        if isinstance(first, int):
+            combined["first_pickle_end_pos"] = first
+        last = suffix.get("last_pickle_end_pos")
+        if not isinstance(last, int):
+            last = suffix.get("first_pickle_end_pos")
+        before, after = control.get("pickle_coverage"), suffix.get("pickle_coverage")
+        if isinstance(after, dict):
+            scanned = after.get("bytes_scanned")
+            if suffix.get("pickle_report_status") == "complete" and isinstance(scanned, int) and scanned >= 0:
+                last = segment_start + scanned
+        if isinstance(last, int):
+            combined["last_pickle_end_pos"] = combined["legacy_pytorch_suffix_pickle_end_pos"] = last
+        if isinstance(before, dict) and isinstance(after, dict):
+            coverage = {
+                key: sum(v for v in (before.get(key), after.get(key)) if isinstance(v, int))
+                for key in ("bytes_scanned", "bytes_total")
+            }
+            coverage["opcode_count"] = combined["opcode_count"]
+            for key in ("raw_scan_complete", "opcode_scan_complete"):
+                coverage[key] = before.get(key) is True and after.get(key) is True
+            combined["pickle_coverage"] = coverage
+            combined["legacy_pytorch_suffix_pickle_coverage"] = dict(after)
+
+        statuses = [
+            status
+            for status in (control.get("pickle_report_status"), suffix.get("pickle_report_status"))
+            if isinstance(status, str)
+        ]
+        if statuses:
+            status_rank = {"complete": 0, "inconclusive": 1, "error": 2}
+            combined["pickle_report_status"] = max(statuses, key=lambda value: status_rank.get(value, 2))
+        control_verdict, suffix_verdict = control.get("pickle_verdict"), suffix.get("pickle_verdict")
+        if isinstance(control_verdict, str) and isinstance(suffix_verdict, str):
+            verdict_rank = {"clean": 0, "suspicious": 1, "unknown": 2, "malicious": 3}
+            combined["pickle_verdict"] = max(
+                control_verdict, suffix_verdict, key=lambda value: verdict_rank.get(value, 3)
+            )
 
         result.merge(segment_result)
-        result.metadata.update(combined_lists)
-        result.metadata.update(combined_opcode_count_maps)
-        result.metadata["opcode_count"] = sum(combined_opcode_counts.values())
-        result.metadata["globals_count"] = sum(
-            value
-            for value in (
-                control_globals_count,
-                segment_globals_count,
-            )
-            if isinstance(value, int)
-        )
-        result.metadata.update(incomplete_flags)
-        if isinstance(first_pickle_end_pos, int):
-            result.metadata["first_pickle_end_pos"] = first_pickle_end_pos
-        if isinstance(segment_pickle_end_pos, int):
-            result.metadata["last_pickle_end_pos"] = segment_pickle_end_pos
-            result.metadata["legacy_pytorch_suffix_pickle_end_pos"] = segment_pickle_end_pos
-        if isinstance(control_coverage, dict) and isinstance(segment_coverage, dict):
-            result.metadata["pickle_coverage"] = {
-                "bytes_scanned": sum(
-                    value
-                    for value in (control_coverage.get("bytes_scanned"), segment_coverage.get("bytes_scanned"))
-                    if isinstance(value, int)
-                ),
-                "bytes_total": sum(
-                    value
-                    for value in (control_coverage.get("bytes_total"), segment_coverage.get("bytes_total"))
-                    if isinstance(value, int)
-                ),
-                "opcode_count": sum(combined_opcode_counts.values()),
-                "raw_scan_complete": control_coverage.get("raw_scan_complete") is True
-                and segment_coverage.get("raw_scan_complete") is True,
-                "opcode_scan_complete": control_coverage.get("opcode_scan_complete") is True
-                and segment_coverage.get("opcode_scan_complete") is True,
-            }
-            result.metadata["legacy_pytorch_suffix_pickle_coverage"] = segment_coverage
-        status_rank = {"complete": 0, "inconclusive": 1, "error": 2}
-        statuses = [status for status in (control_status, segment_status) if isinstance(status, str)]
-        if statuses:
-            result.metadata["pickle_report_status"] = max(statuses, key=lambda value: status_rank.get(value, 2))
-        verdict_rank = {"clean": 0, "suspicious": 1, "unknown": 2, "malicious": 3}
-        if isinstance(control_verdict, str) and isinstance(segment_verdict, str):
-            result.metadata["pickle_verdict"] = max(
-                (control_verdict, segment_verdict),
-                key=lambda value: verdict_rank.get(value, 3),
-            )
+        result.metadata.update(combined)
 
     def _legacy_pytorch_layout_for_scan(
         self,
@@ -2840,35 +2574,46 @@ class PickleScanner(BaseScanner):
             and result.metadata.get("non_allowlisted_global_imports_truncated") is not True
         )
 
-    def _record_validated_legacy_pytorch_layout(
+    @staticmethod
+    def _record_legacy_storage_layout(result: ScanResult, layout: _LegacyPyTorchStreamLayout, offset: int) -> None:
+        """Record control-stream evidence even if storage validation was incomplete."""
+        result.metadata["legacy_pytorch_pickle_stream_count"] = len(layout.boundaries)
+        result.metadata["legacy_pytorch_pickle_stream_boundaries"] = [
+            {"start": offset + start, "end": offset + end} for start, end in layout.boundaries
+        ]
+        result.metadata["legacy_pytorch_storage_key_count"] = layout.storage_key_count
+        result.metadata["legacy_pytorch_storage_start"] = offset + layout.pickle_end
+        PickleScanner._annotate_legacy_pytorch_storage_persistent_id_details(
+            result, layout.storage_persistent_ids, position_offset=offset
+        )
+
+    # Call _scan_standalone_bytes directly in each caller to preserve recursion-limited source analysis.
+    def _record_legacy_pytorch_control(
         self,
         result: ScanResult,
+        control: bytes,
         layout: _LegacyPyTorchStreamLayout,
         source: str,
-        *,
-        control: bytes,
         file_size: int | None,
+        *,
         size_limit_deferred: bool,
         position_offset: int = 0,
-    ) -> None:
-        assert layout.storage_end is not None
-        boundaries = [
-            {"start": position_offset + start, "end": position_offset + end} for start, end in layout.boundaries
-        ]
+        stream_read: _RootStreamPayloadRead | None = None,
+    ) -> int | None:
+        """Return a suffix offset only when both storage and control coverage were verified."""
+        if layout.storage_end is None or not self._legacy_pytorch_control_coverage_complete(result):
+            self._mark_legacy_pytorch_layout_incomplete(result, source, layout, position_offset=position_offset)
+            return None
+        if stream_read is not None and stream_read.short_read:
+            self._add_stream_short_read_check(stream_read, result, source, file_size)
+            return None
+
         result.metadata["legacy_pytorch_container"] = True
-        result.metadata["legacy_pytorch_pickle_stream_count"] = len(boundaries)
-        result.metadata["legacy_pytorch_pickle_stream_boundaries"] = boundaries
-        result.metadata["legacy_pytorch_storage_key_count"] = layout.storage_key_count
-        result.metadata["legacy_pytorch_storage_start"] = position_offset + layout.pickle_end
+        self._record_legacy_storage_layout(result, layout, position_offset)
         result.metadata["legacy_pytorch_storage_end"] = position_offset + layout.storage_end
         result.metadata["last_pickle_end_pos"] = position_offset + layout.pickle_end
         if layout.storage_key_count > 0:
             result.metadata["legacy_pytorch_storage_payload_skipped"] = True
-        PickleScanner._annotate_legacy_pytorch_storage_persistent_id_details(
-            result,
-            layout.storage_persistent_ids,
-            position_offset=position_offset,
-        )
 
         self._resolve_legacy_tensor_rebuild(result, layout, control, file_size, position_offset)
         self._downgrade_legacy_pytorch_storage_persistent_ids(result, layout, position_offset=position_offset)
@@ -2877,6 +2622,7 @@ class PickleScanner(BaseScanner):
             self._mark_legacy_pytorch_storage_payload_incomplete(
                 result, layout, source, file_size=file_size, position_offset=position_offset
             )
+        return layout.storage_end
 
     def _resolve_legacy_tensor_rebuild(
         self,
@@ -2938,20 +2684,6 @@ class PickleScanner(BaseScanner):
         result.metadata["legacy_tensor_rebuild_verified"] = True
 
     @staticmethod
-    def _is_legacy_pytorch_storage_persistent_id_record(
-        details: dict[str, Any],
-        trusted_storage_keys: set[str],
-    ) -> bool:
-        if not PickleScanner._is_legacy_pytorch_binpersid_finding(details):
-            return False
-        storage_key = details.get("pytorch_storage_key")
-        return (
-            details.get("pytorch_storage_persistent_id") is True
-            and isinstance(storage_key, str)
-            and storage_key in trusted_storage_keys
-        )
-
-    @staticmethod
     def _is_legacy_pytorch_binpersid_finding(details: dict[str, Any]) -> bool:
         return details.get("pickle_rule_code") == "PERSISTENT_ID" and details.get("opcode") == "BINPERSID"
 
@@ -2964,55 +2696,32 @@ class PickleScanner(BaseScanner):
         )
 
     @staticmethod
-    def _trusted_legacy_pytorch_storage_import_positions(
-        layout: _LegacyPyTorchStreamLayout,
-        *,
-        position_offset: int = 0,
-    ) -> dict[str, set[int]]:
-        storage_records = layout.storage_records or ()
-        trusted_import_positions: dict[str, set[int]] = {}
-        for record in storage_records:
-            if record.storage_type_position is None:
-                continue
-            reference = f"{record.storage_type_module}.{record.storage_type_name}"
-            trusted_import_positions.setdefault(reference, set()).add(position_offset + record.storage_type_position)
-        return trusted_import_positions
-
-    @staticmethod
     def _trusted_legacy_pytorch_storage_import_references(
         result: ScanResult,
         trusted_import_positions: Mapping[str, set[int]],
     ) -> set[str]:
-        if result.metadata.get("import_references_truncated") is True:
-            return set()
-        if not trusted_import_positions:
+        """A graph reference needs at least one observation and no unverified occurrence."""
+        references = result.metadata.get("import_references")
+        if (
+            result.metadata.get("import_references_truncated") is True
+            or not trusted_import_positions
+            or not isinstance(references, list)
+        ):
             return set()
 
-        import_references = result.metadata.get("import_references")
-        if not isinstance(import_references, list):
-            return set()
-
-        observed_import_positions: dict[str, set[int]] = {}
-        observed_imports_without_position: set[str] = set()
-        for raw_reference in import_references:
-            if not isinstance(raw_reference, dict):
+        seen: set[str] = set()
+        rejected: set[str] = set()
+        for entry in references:
+            if not isinstance(entry, dict):
                 continue
-            import_reference = raw_reference.get("import_reference")
-            if not isinstance(import_reference, str) or import_reference not in trusted_import_positions:
+            name = entry.get("import_reference")
+            if not isinstance(name, str) or name not in trusted_import_positions:
                 continue
-            position = raw_reference.get("position")
-            if type(position) is int:
-                observed_import_positions.setdefault(import_reference, set()).add(position)
-            else:
-                observed_imports_without_position.add(import_reference)
-
-        return {
-            import_reference
-            for import_reference, trusted_positions in trusted_import_positions.items()
-            if import_reference not in observed_imports_without_position
-            and (observed_positions := observed_import_positions.get(import_reference, set()))
-            and observed_positions <= trusted_positions
-        }
+            seen.add(name)
+            position = entry.get("position")
+            if type(position) is not int or position not in trusted_import_positions[name]:
+                rejected.add(name)
+        return seen - rejected
 
     @staticmethod
     def _annotate_legacy_pytorch_storage_persistent_id_record(
@@ -3048,21 +2757,12 @@ class PickleScanner(BaseScanner):
         if not records_by_position:
             return
 
-        def annotate_record(finding_record: Check | Issue) -> None:
-            if not cls._is_unstructured_legacy_pytorch_binpersid_finding(finding_record.details):
-                return
-            position = cls._pickle_location_position(finding_record.location)
-            if position is None:
-                return
-            storage_record = records_by_position.get(position)
-            if storage_record is None:
-                return
-            cls._annotate_legacy_pytorch_storage_persistent_id_record(finding_record.details, storage_record)
-
-        for check in result.checks:
-            annotate_record(check)
-        for issue in result.issues:
-            annotate_record(issue)
+        for finding in iter_checks_then_issues(result):
+            if not cls._is_unstructured_legacy_pytorch_binpersid_finding(finding.details):
+                continue
+            position = cls._pickle_location_position(finding.location)
+            if position is not None and (record := records_by_position.get(position)) is not None:
+                cls._annotate_legacy_pytorch_storage_persistent_id_record(finding.details, record)
 
     @classmethod
     def _annotate_legacy_pytorch_storage_persistent_id_details_from_payload(
@@ -3077,13 +2777,8 @@ class PickleScanner(BaseScanner):
             for record in chain[Check | Issue](result.checks, result.issues)
         ):
             return
-        storage_persistent_ids = _legacy_pytorch_storage_persistent_id_records(payload)
-        if not storage_persistent_ids:
-            return
         cls._annotate_legacy_pytorch_storage_persistent_id_details(
-            result,
-            storage_persistent_ids,
-            position_offset=position_offset,
+            result, _legacy_pytorch_storage_persistent_id_records(payload), position_offset=position_offset
         )
 
     @classmethod
@@ -3096,55 +2791,35 @@ class PickleScanner(BaseScanner):
     ) -> None:
         """Treat canonical storage BINPERSID records as informational in validated legacy PyTorch streams."""
         trusted_storage_keys = set(layout.storage_keys)
-        trusted_storage_records = layout.storage_records or ()
-        trusted_structured_keys = {
-            check.details["pytorch_storage_key"]
-            for check in result.checks
-            if cls._is_legacy_pytorch_storage_persistent_id_record(check.details, trusted_storage_keys)
-        }
-        unstructured_checks = [
-            check for check in result.checks if cls._is_unstructured_legacy_pytorch_binpersid_finding(check.details)
-        ]
-        unstructured_issues = [
-            issue for issue in result.issues if cls._is_unstructured_legacy_pytorch_binpersid_finding(issue.details)
-        ]
-        remaining_records = tuple(
-            record for record in trusted_storage_records if record.key not in trusted_structured_keys
-        )
-        if len(unstructured_checks) == len(remaining_records) and len(unstructured_issues) == len(remaining_records):
-            for check, record in zip(unstructured_checks, remaining_records, strict=True):
+
+        def trusted_id(finding: Check | Issue) -> bool:
+            details = finding.details
+            key = details.get("pytorch_storage_key")
+            return (
+                cls._is_legacy_pytorch_binpersid_finding(details)
+                and details.get("pytorch_storage_persistent_id") is True
+                and isinstance(key, str)
+                and key in trusted_storage_keys
+            )
+
+        structured = {check.details["pytorch_storage_key"] for check in result.checks if trusted_id(check)}
+        remaining = [record for record in layout.storage_records or () if record.key not in structured]
+        # Only use positional pairing when both diagnostics lists agree with the layout.
+        checks = [c for c in result.checks if cls._is_unstructured_legacy_pytorch_binpersid_finding(c.details)]
+        issues = [i for i in result.issues if cls._is_unstructured_legacy_pytorch_binpersid_finding(i.details)]
+        if len(checks) == len(issues) == len(remaining):
+            for check, issue, record in zip(checks, issues, remaining, strict=True):
                 cls._annotate_legacy_pytorch_storage_persistent_id_record(check.details, record)
-            for issue, record in zip(unstructured_issues, remaining_records, strict=True):
                 cls._annotate_legacy_pytorch_storage_persistent_id_record(issue.details, record)
 
-        downgraded_count = 0
-        downgraded_private_entries: list[dict[str, str]] = []
-        for check in result.checks:
-            if not cls._is_legacy_pytorch_storage_persistent_id_record(check.details, trusted_storage_keys):
-                continue
-            if check.rule_code is not None:
-                downgraded_private_entries.append({"name": check.name, "rule_code": check.rule_code})
-            check.status = CheckStatus.PASSED
-            check.severity = IssueSeverity.INFO
-            check.message = "PyTorch storage persistent ID found in validated legacy PyTorch stream"
-            check.details["trusted_legacy_pytorch_context"] = True
-            downgraded_count += 1
-
-        result.issues = [
-            issue
-            for issue in result.issues
-            if not cls._is_legacy_pytorch_storage_persistent_id_record(issue.details, trusted_storage_keys)
-        ]
-        trusted_storage_import_positions = cls._trusted_legacy_pytorch_storage_import_positions(
-            layout,
-            position_offset=position_offset,
-        )
-        if result.metadata.get("import_references_truncated") is True:
-            trusted_storage_import_positions = {}
-        trusted_storage_import_references = cls._trusted_legacy_pytorch_storage_import_references(
-            result,
-            trusted_storage_import_positions,
-        )
+        # Truncation invalidates both individual and aggregate import attribution.
+        trusted_positions: dict[str, set[int]] = {}
+        if result.metadata.get("import_references_truncated") is not True:
+            for storage in layout.storage_records or ():
+                if storage.storage_type_position is not None:
+                    reference = f"{storage.storage_type_module}.{storage.storage_type_name}"
+                    trusted_positions.setdefault(reference, set()).add(position_offset + storage.storage_type_position)
+        trusted_references = cls._trusted_legacy_pytorch_storage_import_references(result, trusted_positions)
 
         def is_trusted_storage_import_finding(record: Check | Issue) -> bool:
             details = record.details
@@ -3162,9 +2837,9 @@ class PickleScanner(BaseScanner):
                 or not isinstance(import_reference, str)
             ):
                 return False
-            if rule == "DANGEROUS_CALL_GRAPH" and import_reference in trusted_storage_import_references:
+            if rule == "DANGEROUS_CALL_GRAPH" and import_reference in trusted_references:
                 return True
-            positions = trusted_storage_import_positions.get(import_reference)
+            positions = trusted_positions.get(import_reference)
             if not positions:
                 return False
             detail_position = details.get("position")
@@ -3172,22 +2847,35 @@ class PickleScanner(BaseScanner):
                 return True
             return PickleScanner._pickle_location_position(record.location) in positions
 
-        downgraded_import_count = 0
+        downgraded_count = downgraded_import_count = 0
+        downgraded_private_entries: list[dict[str, str]] = []
         for check in result.checks:
-            if not is_trusted_storage_import_finding(check):
+            is_id = trusted_id(check)
+            if is_id:
+                description = "persistent ID"
+                downgraded_count += 1
+            elif is_trusted_storage_import_finding(check):
+                description = "global import"
+                downgraded_import_count += 1
+            else:
                 continue
             if check.rule_code is not None:
                 downgraded_private_entries.append({"name": check.name, "rule_code": check.rule_code})
             check.status = CheckStatus.PASSED
             check.severity = IssueSeverity.INFO
-            check.message = "PyTorch storage global import found in validated legacy PyTorch stream"
+            check.message = f"PyTorch storage {description} found in validated legacy PyTorch stream"
             check.details["trusted_legacy_pytorch_context"] = True
-            check.details["pytorch_storage_import_reference"] = True
-            downgraded_import_count += 1
+            if not is_id:
+                check.details["pytorch_storage_import_reference"] = True
 
+        # Import issues can only be removed when at least one import check was resolved.
+        result.issues = [
+            issue
+            for issue in result.issues
+            if not trusted_id(issue) and not (downgraded_import_count and is_trusted_storage_import_finding(issue))
+        ]
         if downgraded_import_count:
             result.metadata["legacy_pytorch_trusted_storage_import_count"] = downgraded_import_count
-            result.issues = [issue for issue in result.issues if not is_trusted_storage_import_finding(issue)]
 
         if downgraded_count:
             result.metadata["legacy_pytorch_trusted_storage_persistent_id_count"] = downgraded_count
@@ -3203,36 +2891,38 @@ class PickleScanner(BaseScanner):
                 result.metadata["pickle_verdict"] = "clean"
 
     @staticmethod
-    def _mark_legacy_pytorch_storage_layout_incomplete(
+    def _mark_legacy_pytorch_layout_incomplete(
         result: ScanResult,
-        layout: _LegacyPyTorchStreamLayout,
         source: str,
+        layout: _LegacyPyTorchStreamLayout | None = None,
         *,
         position_offset: int = 0,
     ) -> None:
-        reason = "legacy_pytorch_storage_layout_incomplete"
+        if layout is None:
+            reason = "legacy_pytorch_control_layout_incomplete"
+            name = "Legacy PyTorch Control Layout"
+            message = "Legacy PyTorch control streams could not be validated completely"
+            bounds = {"control_start": position_offset}
+        else:
+            reason = "legacy_pytorch_storage_layout_incomplete"
+            name = "Legacy PyTorch Storage Layout"
+            message = "Legacy PyTorch storage records could not be validated completely"
+            bounds = {
+                "storage_key_count": layout.storage_key_count,
+                "storage_start": position_offset + layout.pickle_end,
+            }
         mark_inconclusive_scan_result(result, reason)
         result.metadata["legacy_pytorch_control_streams"] = True
-        result.metadata["legacy_pytorch_pickle_stream_count"] = len(layout.boundaries)
-        result.metadata["legacy_pytorch_pickle_stream_boundaries"] = [
-            {"start": position_offset + start, "end": position_offset + end} for start, end in layout.boundaries
-        ]
-        result.metadata["legacy_pytorch_storage_key_count"] = layout.storage_key_count
-        result.metadata["legacy_pytorch_storage_start"] = position_offset + layout.pickle_end
-        PickleScanner._annotate_legacy_pytorch_storage_persistent_id_details(
-            result,
-            layout.storage_persistent_ids,
-            position_offset=position_offset,
-        )
+        if layout is not None:
+            PickleScanner._record_legacy_storage_layout(result, layout, position_offset)
         result.add_check(
-            name="Legacy PyTorch Storage Layout",
+            name=name,
             passed=False,
-            message="Legacy PyTorch storage records could not be validated completely",
+            message=message,
             severity=IssueSeverity.WARNING,
             location=source,
             details={
-                "storage_key_count": layout.storage_key_count,
-                "storage_start": position_offset + layout.pickle_end,
+                **bounds,
                 "control_scan_limit_bytes": _PYTORCH_LEGACY_MAX_CONTROL_BYTES,
                 "max_control_opcodes": _PYTORCH_LEGACY_MAX_CONTROL_OPCODES,
                 "max_storage_keys": _PYTORCH_LEGACY_MAX_STORAGE_KEYS,
@@ -3278,34 +2968,6 @@ class PickleScanner(BaseScanner):
         )
         result.finish(success=False)
 
-    @staticmethod
-    def _mark_legacy_pytorch_control_layout_incomplete(
-        result: ScanResult,
-        source: str,
-        *,
-        position_offset: int = 0,
-    ) -> None:
-        reason = "legacy_pytorch_control_layout_incomplete"
-        mark_inconclusive_scan_result(result, reason)
-        result.metadata["legacy_pytorch_control_streams"] = True
-        result.add_check(
-            name="Legacy PyTorch Control Layout",
-            passed=False,
-            message="Legacy PyTorch control streams could not be validated completely",
-            severity=IssueSeverity.WARNING,
-            location=source,
-            details={
-                "control_start": position_offset,
-                "control_scan_limit_bytes": _PYTORCH_LEGACY_MAX_CONTROL_BYTES,
-                "max_control_opcodes": _PYTORCH_LEGACY_MAX_CONTROL_OPCODES,
-                "max_storage_keys": _PYTORCH_LEGACY_MAX_STORAGE_KEYS,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": reason,
-            },
-            rule_code="S902",
-        )
-        result.finish(success=False)
-
     def _scan_legacy_pytorch_suffix_bytes(
         self,
         result: ScanResult,
@@ -3327,38 +2989,6 @@ class PickleScanner(BaseScanner):
             suffix_result,
             segment_start=position_offset + pickle_offset,
         )
-
-    def _scan_legacy_pytorch_file_suffix(
-        self,
-        result: ScanResult,
-        path: str,
-        file_size: int,
-        storage_end: int,
-        *,
-        raw_limit: int,
-    ) -> bytes:
-        suffix_size = max(file_size - storage_end, 0)
-        if suffix_size == 0:
-            return b""
-        probe_size = min(suffix_size, max(raw_limit, _BINARY_TAIL_SCAN_BYTES))
-        with open(path, "rb") as handle:
-            handle.seek(storage_end)
-            probe = self._read_stream_bytes(handle, probe_size)
-        pickle_offset = _legacy_pytorch_suffix_pickle_offset(probe)
-        if pickle_offset is not None:
-            with open(path, "rb") as handle:
-                handle.seek(storage_end + pickle_offset)
-                suffix_result = self._scan_standalone_stream(
-                    handle,
-                    suffix_size - pickle_offset,
-                    source=path,
-                )
-            self._merge_standalone_pickle_segment(
-                result,
-                suffix_result,
-                segment_start=storage_end + pickle_offset,
-            )
-        return probe[:raw_limit]
 
     def _scan_legacy_pytorch_seekable_suffix(
         self,
@@ -3469,62 +3099,24 @@ class PickleScanner(BaseScanner):
         result.metadata["operational_error_reason"] = reason
         mark_inconclusive_scan_result(result, reason)
 
-    def _stream_position_error_result(self, source: str, error: Exception) -> ScanResult:
-        result = self._create_result()
-        reason = "stream_position_failed"
+    def _io_failure(self, result: ScanResult, source: str, error: Exception, reason: str) -> ScanResult:
+        """Keep earlier evidence and report the precise operation that failed."""
+        name, message = _PICKLE_IO_FAILURES[reason]
         self._mark_operational_incomplete(result, reason)
         result.add_check(
-            name="Pickle Stream Position",
+            name=name,
             passed=False,
-            message=f"Error positioning pickle stream: {error!s}",
+            message=f"{message}: {error!s}",
             severity=IssueSeverity.INFO,
             location=source,
-            details=_pickle_io_error_details(reason, str(error), type(error).__name__),
-            rule_code="S902",
-        )
-        result.finish(success=False)
-        return result
-
-    def _record_file_read_failure(self, result: ScanResult, path: str, error: OSError) -> None:
-        # Retain the existing reason identifier because consumers may already key on it.
-        reason = "pickle_file_open_failed"
-        self._mark_operational_incomplete(result, reason)
-        result.add_check(
-            name="Pickle File Read",
-            passed=False,
-            message=f"Unable to read pickle file for analysis: {error!s}",
-            severity=IssueSeverity.INFO,
-            location=path,
-            details=_pickle_io_error_details(reason, str(error), type(error).__name__),
-            rule_code="S902",
-        )
-        result.finish(success=False)
-
-    def _record_stream_coverage_failure(self, result: ScanResult, source: str, error: Exception) -> None:
-        reason = "stream_raw_read_failed"
-        self._mark_operational_incomplete(result, reason)
-        result.add_check(
-            name="Pickle Stream Supplemental Analysis",
-            passed=False,
-            message=f"Unable to read pickle stream for supplemental analysis: {error!s}",
-            severity=IssueSeverity.INFO,
-            location=source,
-            details=_pickle_io_error_details(reason, str(error), type(error).__name__),
-            rule_code="S902",
-        )
-        result.finish(success=False)
-
-    def _stream_read_error_result(self, source: str, error: Exception) -> ScanResult:
-        result = self._create_result()
-        reason = "stream_read_failed"
-        self._mark_operational_incomplete(result, reason)
-        result.add_check(
-            name="Pickle Stream Read",
-            passed=False,
-            message=f"Unable to read pickle stream for analysis: {error!s}",
-            severity=IssueSeverity.INFO,
-            location=source,
-            details=_pickle_io_error_details(reason, str(error), type(error).__name__),
+            details={
+                "category": reason,
+                "exception": str(error),
+                "exception_type": type(error).__name__,
+                "operational_error": True,
+                "analysis_incomplete": True,
+                "scan_outcome_reason": reason,
+            },
             rule_code="S902",
         )
         result.finish(success=False)
@@ -3596,25 +3188,6 @@ class PickleScanner(BaseScanner):
             _EXPENSIVE_RAW_SCAN_SEEDS,
         )
 
-    def _read_root_raw_scan_window(self, path: str, file_size: int) -> bytes:
-        parsed_limit = self._root_raw_scan_limit()
-        if parsed_limit <= 0:
-            return b""
-        read_size = min(file_size, parsed_limit)
-        chunks: list[bytes] = []
-        remaining = read_size
-        with open(path, "rb") as handle:
-            while remaining > 0:
-                self.check_interrupted()
-                if self._check_timeout(allow_partial=True):
-                    break
-                chunk = handle.read(min(_RAW_READ_CHUNK_BYTES, remaining))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                remaining -= len(chunk)
-        return b"".join(chunks)
-
     def _read_root_raw_scan_window_from_stream(self, file_obj: BinaryIO, file_size: int | None) -> bytes:
         parsed_limit = self._root_raw_scan_limit()
         if parsed_limit <= 0:
@@ -3663,35 +3236,19 @@ class PickleScanner(BaseScanner):
         if not ignore_file_read_size and self.max_file_read_size and self.max_file_read_size > 0:
             limit = min(limit, self.max_file_read_size)
 
-        if limit <= 0:
-            read_limit = 0
-            read_target = 0
-        else:
-            read_limit = limit
-            read_target = limit if file_size is None else min(file_size, limit)
-        if read_target <= 0:
-            return _RootStreamPayloadRead(
-                payload=initial_payload,
-                truncated=False,
-                read_limit=read_limit,
-                requested_bytes=0,
-                short_read=False,
-            )
-
-        remaining_target = max(read_target - len(initial_payload), 0)
+        read_limit = max(limit, 0)
+        target = read_limit if file_size is None else max(0, min(file_size, read_limit))
         payload = initial_payload
-        if remaining_target > 0:
-            payload += self._read_stream_bytes(file_obj, remaining_target)
-        short_read = file_size is not None and len(payload) < read_target
-        truncated = file_size is not None and file_size > read_target and len(payload) >= read_target
-        if file_size is None and len(payload) >= read_target:
-            truncated = True
+        if target > len(payload):
+            payload += self._read_stream_bytes(file_obj, target - len(payload))
+        # A zero target is a disabled read. Otherwise the full budget does
+        # not establish EOF when the caller supplied no length.
         return _RootStreamPayloadRead(
             payload=payload,
-            truncated=truncated,
+            truncated=0 < target <= len(payload) and (file_size is None or file_size > target),
             read_limit=read_limit,
-            requested_bytes=read_target,
-            short_read=short_read,
+            requested_bytes=target,
+            short_read=file_size is not None and len(payload) < target,
         )
 
     @staticmethod
@@ -3859,10 +3416,9 @@ class PickleScanner(BaseScanner):
         source: str,
         *,
         position_offset: int = 0,
-        skip_expensive_detectors: bool = False,
-        scan_binary_tail: bool = True,
     ) -> None:
         """Run non-pickle-specific ModelAudit detectors over a bounded raw window."""
+        skip_expensive_detectors = self._should_skip_expensive_raw_detectors(result, data)
         if not data:
             return
 
@@ -3904,8 +3460,6 @@ class PickleScanner(BaseScanner):
             present_bytes=present_bytes,
             position_offset=position_offset,
         )
-        if scan_binary_tail:
-            self._scan_binary_tail_if_needed(data, result, source)
         if skip_expensive_detectors:
             result.metadata["pickle_expensive_raw_detectors_skipped"] = True
             result.metadata["pickle_expensive_raw_detector_skip_reason"] = "rust_complete_clean_no_expensive_raw_seeds"
@@ -3981,7 +3535,9 @@ class PickleScanner(BaseScanner):
         if tail_start is None or tail_start >= file_size:
             return
 
-        tail = self._read_file_binary_tail_window(path, tail_start, file_size)
+        with open(path, "rb") as handle:
+            handle.seek(tail_start)
+            tail = self._read_stream_bytes(handle, min(_BINARY_TAIL_SCAN_BYTES, file_size - tail_start))
         self._scan_binary_tail_window(tail, result, path, tail_start)
         self._mark_binary_tail_window_incomplete_if_needed(
             result,
@@ -4044,7 +3600,7 @@ class PickleScanner(BaseScanner):
         if stream_error is not None or rewind_error is not None:
             coverage_error = stream_error if stream_error is not None else rewind_error
             assert coverage_error is not None
-            self._record_stream_coverage_failure(result, source, coverage_error)
+            self._io_failure(result, source, coverage_error, "stream_raw_read_failed")
             return
         self._scan_binary_tail_window(b"".join(chunks), result, source, absolute_tail_start)
         total_tail_bytes = None if file_size is None else max(file_size - local_tail_start, 0)
@@ -4083,22 +3639,6 @@ class PickleScanner(BaseScanner):
             if isinstance(bytes_scanned, int) and bytes_scanned > 0:
                 return max(bytes_scanned - _BINARY_TAIL_SIGNATURE_BACKTRACK_BYTES, 0)
         return None
-
-    def _read_file_binary_tail_window(self, path: str, tail_start: int, file_size: int) -> bytes:
-        remaining = min(_BINARY_TAIL_SCAN_BYTES, max(file_size - tail_start, 0))
-        chunks: list[bytes] = []
-        with open(path, "rb") as handle:
-            handle.seek(tail_start)
-            while remaining > 0:
-                self.check_interrupted()
-                if self._check_timeout(allow_partial=True):
-                    break
-                chunk = handle.read(min(_RAW_READ_CHUNK_BYTES, remaining))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                remaining -= len(chunk)
-        return b"".join(chunks)
 
     def _mark_binary_tail_window_incomplete_if_needed(
         self,
@@ -4179,63 +3719,51 @@ class PickleScanner(BaseScanner):
         if not isinstance(references, list):
             return
 
+        # S206 deduplicates against its own rule. Any issue for a global supersedes S207.
+        reported: set[str] = set()
+        reported_imports: set[str] = set()
+
+        def index_issue(issue: Issue) -> None:
+            target = issue.details.get("associated_global", issue.details.get("import_reference"))
+            if isinstance(target, str):
+                reported.add(target)
+                if issue.rule_code == "S206":
+                    reported_imports.add(target)
+
+        for issue in result.issues:
+            index_issue(issue)
         for reference in references:
             if not isinstance(reference, dict):
                 continue
-            import_reference = reference.get("import_reference")
-            if not isinstance(import_reference, str):
+            name = reference.get("import_reference")
+            if not isinstance(name, str) or reference.get("is_dangerous"):
                 continue
-
-            location = source
-            position = reference.get("position")
-            if isinstance(position, int):
-                location = f"{source} (pos {position})"
-
-            module = reference.get("module")
-            name = reference.get("name")
-            opcode = reference.get("opcode")
-            if (
-                opcode == "GLOBAL"
-                and name == "__dict__"
-                and not bool(reference.get("is_dangerous"))
-                and not _has_rule_for_import_reference(result, "S206", import_reference)
+            is_dict = reference.get("opcode") == "GLOBAL" and reference.get("name") == "__dict__"
+            for applies, rule, seen in (
+                (is_dict, "S206", reported_imports),
+                (reference.get("module") == "__main__", "S207", reported),
             ):
+                if not applies or name in seen:
+                    continue
+                if rule == "S206":
+                    check = "Pickle Import Reference Safety Check"
+                    message = f"Suspicious import-only reference {name}"
+                else:
+                    check = "Pickle BUILD State Safety Check"
+                    message = f"Detected potential __setstate__ exploitation via BUILD with {name}"
+                position = reference.get("position")
+                before = len(result.issues)
                 result.add_check(
-                    name="Pickle Import Reference Safety Check",
+                    name=check,
                     passed=False,
-                    message=f"Suspicious import-only reference {import_reference}",
+                    message=message,
                     severity=IssueSeverity.WARNING,
-                    location=location,
-                    details={
-                        "source": "root_legacy_pickle_metadata",
-                        "associated_global": import_reference,
-                        **reference,
-                    },
-                    rule_code="S206",
+                    location=f"{source} (pos {position})" if isinstance(position, int) else source,
+                    details={"source": "root_legacy_pickle_metadata", "associated_global": name, **reference},
+                    rule_code=rule,
                 )
-
-            if (
-                module == "__main__"
-                and not bool(reference.get("is_dangerous"))
-                and not _has_rule_for_import_reference(result, "S207", import_reference)
-                and not any(
-                    issue.details.get("associated_global", issue.details.get("import_reference")) == import_reference
-                    for issue in result.issues
-                )
-            ):
-                result.add_check(
-                    name="Pickle BUILD State Safety Check",
-                    passed=False,
-                    message=f"Detected potential __setstate__ exploitation via BUILD with {import_reference}",
-                    severity=IssueSeverity.WARNING,
-                    location=location,
-                    details={
-                        "source": "root_legacy_pickle_metadata",
-                        "associated_global": import_reference,
-                        **reference,
-                    },
-                    rule_code="S207",
-                )
+                if len(result.issues) > before:  # Suppressed checks don't add issues.
+                    index_issue(result.issues[-1])
 
     def _scan_raw_text_indicators(
         self,
@@ -4360,7 +3888,7 @@ class PickleScanner(BaseScanner):
         encoding: str,
         limit_type: str,
         decoded_tokens_analyzed: int,
-        decoded_budget: int,
+        decoded_bytes: int,
         *,
         skipped_decoded_bytes_accounted: int = 0,
         skipped_tokens_accounted: int = 0,
@@ -4373,7 +3901,7 @@ class PickleScanner(BaseScanner):
             "encoding": encoding,
             "limit_type": limit_type,
             "tokens_analyzed": decoded_tokens_analyzed,
-            "decoded_bytes_analyzed": _MAX_RAW_ENCODED_BYTES - decoded_budget,
+            "decoded_bytes_analyzed": decoded_bytes,
             "max_decoded_bytes": _MAX_RAW_ENCODED_BYTES,
             "analysis_incomplete": True,
             "scan_outcome_reason": reason,
@@ -4398,6 +3926,109 @@ class PickleScanner(BaseScanner):
         )
         result.finish(success=False)
 
+    def _decoded_text_tokens(self, data: bytes, result: ScanResult, source: str) -> Iterator[tuple[str, bytes]]:
+        """Yield decoded values and report the first coverage limit for each encoding."""
+        for encoding, token_pattern in (("base64", _BASE64_TOKEN_RE), ("hex", _HEX_TOKEN_RE)):
+            # Retry an unprefixed value only if a later label provides new context.
+            # A failed decode can already have reserved space for this value.
+            seen: dict[bytes, Literal["unprefixed", "reserved", "done"]] = {}
+            remaining = _MAX_RAW_ENCODED_BYTES
+            post_limit = _MAX_RAW_ENCODED_POST_LIMIT_BYTES
+            analyzed = decoded_bytes = skipped = skipped_bytes = 0
+            limit_reported = False
+
+            for match in token_pattern.finditer(data):
+                if limit_reported and post_limit <= 0:
+                    break
+                token = match.group()
+                prefix = _encoded_text_prefix_encoding(data, match)
+                if (
+                    encoding == "base64"
+                    and prefix != "base64"
+                    and len(token) % 2 == 0
+                    and _HEX_TOKEN_RE.fullmatch(token) is not None
+                ):
+                    continue
+                previous = seen.get(token)
+                if previous == "done" or (previous and prefix is None):
+                    continue
+                seen[token] = "unprefixed" if prefix is None else "done"
+                size = _encoded_token_decoded_size(encoding, token)
+                if size is None:
+                    continue
+
+                oversized = _oversized_seedless_token(encoding, token)
+                sample_hit = oversized and _sample_has_execution_pattern(encoding, token)
+                skip = oversized and prefix is None and not sample_hit
+                offered = analyzed + skipped + 1
+                if skip:
+                    skipped += 1
+                    skipped_bytes += size
+                # The smaller mixed limit applies as soon as any value is skipped.
+                if not limit_reported and skipped and offered > _MAX_UNPREFIXED_SEEDLESS_ENCODED_TOKENS:
+                    self._mark_encoded_text_scan_limit(
+                        result,
+                        source,
+                        encoding,
+                        "token",
+                        analyzed,
+                        decoded_bytes,
+                        skipped_tokens_accounted=skipped,
+                        skipped_decoded_bytes_accounted=skipped_bytes,
+                        max_tokens=_MAX_UNPREFIXED_SEEDLESS_ENCODED_TOKENS,
+                    )
+                    limit_reported = True
+                if skip:
+                    continue
+
+                reserved = previous == "reserved"
+                if not limit_reported and (analyzed >= _MAX_RAW_ENCODED_TOKENS or remaining == 0):
+                    limit_type = "token" if analyzed >= _MAX_RAW_ENCODED_TOKENS else "decoded_byte"
+                    self._mark_encoded_text_scan_limit(result, source, encoding, limit_type, analyzed, decoded_bytes)
+                    limit_reported = True
+
+                if limit_reported:
+                    # Reserve the secondary budget for likely threats.
+                    if oversized and (prefix is None or not sample_hit):
+                        continue
+                elif not reserved and size > remaining:
+                    # The prefixed value that crosses the limit gets a full check,
+                    # even if its execution pattern lies beyond the sample.
+                    self._mark_encoded_text_scan_limit(
+                        result,
+                        source,
+                        encoding,
+                        "decoded_byte",
+                        analyzed,
+                        decoded_bytes,
+                        skipped_tokens_accounted=int(oversized),
+                        skipped_decoded_bytes_accounted=size,
+                    )
+                    limit_reported = True
+                    if oversized and prefix is None:
+                        continue
+                if limit_reported and size > post_limit:
+                    continue
+
+                if oversized and not reserved and not limit_reported:
+                    remaining -= size
+                    reserved = True
+                    if prefix is None:
+                        seen[token] = "reserved"
+                decoded = _encoded_token_decode(encoding, token)
+                if not decoded:
+                    continue
+                seen[token] = "done"
+                if limit_reported:
+                    if not reserved:
+                        post_limit -= len(decoded)
+                else:
+                    analyzed += 1
+                    decoded_bytes += len(decoded)
+                    if not reserved:
+                        remaining -= len(decoded)
+                yield encoding, decoded
+
     def _scan_encoded_text_indicators(
         self,
         data: bytes,
@@ -4406,199 +4037,33 @@ class PickleScanner(BaseScanner):
         *,
         allow_url_filtering: bool,
     ) -> None:
-        for encoding, token_pattern in (("base64", _BASE64_TOKEN_RE), ("hex", _HEX_TOKEN_RE)):
-            seen_tokens: set[bytes] = set()
-            analyzed_tokens: set[bytes] = set()
-            accounted_seedless_tokens: set[bytes] = set()
-            over_budget_seedless_tokens: set[bytes] = set()
-            seen_prefixed_tokens: set[bytes] = set()
-            decoded_budget = _MAX_RAW_ENCODED_BYTES
-            accounted_decoded_budget = _MAX_RAW_ENCODED_BYTES
-            skipped_decoded_bytes_accounted = 0
-            post_limit_decoded_budget = _MAX_RAW_ENCODED_POST_LIMIT_BYTES
-            decoded_token_count = 0
-            skipped_limit_reported = False
-            unprefixed_seedless_token_count = 0
-            unprefixed_seedless_decoded_bytes = 0
-            for match in token_pattern.finditer(data):
-                if skipped_limit_reported and post_limit_decoded_budget <= 0:
-                    break
-                token = match.group(0)
-                prefix_encoding = _encoded_text_prefix_encoding(data, match)
-                if (
-                    encoding == "base64"
-                    and prefix_encoding != "base64"
-                    and len(token) % 2 == 0
-                    and _HEX_TOKEN_RE.fullmatch(token) is not None
-                ):
+        for encoding, decoded in self._decoded_text_tokens(data, result, source):
+            decoded_scan_data = _inert_literal_url_stripped_scan_view(decoded) if allow_url_filtering else decoded
+            decoded_lower = decoded_scan_data.lower()
+            for pattern, label in _ENCODED_CODE_EXECUTION_PATTERNS:
+                if pattern not in decoded_lower:
                     continue
-                if prefix_encoding is None:
-                    if token in seen_tokens:
-                        continue
-                    seen_tokens.add(token)
-                else:
-                    if token in seen_prefixed_tokens:
-                        continue
-                    if token in analyzed_tokens:
-                        continue
-                    seen_prefixed_tokens.add(token)
-                    seen_tokens.add(token)
-                has_seed = (
-                    any(seed in token for seed in _BASE64_CODE_EXECUTION_SEEDS)
+                message = (
+                    f"Encoded pickle content decodes to dangerous code pattern: {label}"
                     if encoding == "base64"
-                    else _hex_token_has_execution_seed(token)
+                    else f"Encoded Python code detected in pickle content: {label}"
                 )
-                decoded_size = _encoded_token_decoded_size(encoding, token)
-                if decoded_size is None:
-                    continue
-                seedless_budget_already_accounted = False
-                seedless_sample_has_execution_pattern = (
-                    len(token) > _MAX_RAW_ENCODED_TOKEN_WITHOUT_SEED_BYTES
-                    and not has_seed
-                    and _encoded_token_decoded_sample_has_execution_pattern(encoding, token)
+                result.add_check(
+                    name="Encoded Code Execution Pattern Detection",
+                    passed=False,
+                    message=message,
+                    severity=IssueSeverity.CRITICAL,
+                    location=source,
+                    details={
+                        "encoding": encoding,
+                        "pattern": label,
+                        "source": "bounded_raw_pickle_window",
+                        "decoded_size": len(decoded),
+                        "legacy_rule_aliases": ["S104"],
+                    },
+                    rule_code="S604",
                 )
-                is_oversized_seedless_token = len(token) > _MAX_RAW_ENCODED_TOKEN_WITHOUT_SEED_BYTES and not has_seed
-                skip_unprefixed = False
-                if (
-                    is_oversized_seedless_token
-                    and prefix_encoding is None
-                    and not seedless_sample_has_execution_pattern
-                ):
-                    unprefixed_seedless_token_count += 1
-                    unprefixed_seedless_decoded_bytes += decoded_size
-                    skip_unprefixed = True
-                additional_token_count = 0 if skip_unprefixed else 1
-                if (
-                    not skipped_limit_reported
-                    and unprefixed_seedless_token_count
-                    and unprefixed_seedless_token_count + decoded_token_count + additional_token_count
-                    > _MAX_UNPREFIXED_SEEDLESS_ENCODED_TOKENS
-                ):
-                    self._mark_encoded_text_scan_limit(
-                        result,
-                        source,
-                        encoding,
-                        "token",
-                        decoded_token_count,
-                        decoded_budget,
-                        skipped_tokens_accounted=unprefixed_seedless_token_count,
-                        skipped_decoded_bytes_accounted=unprefixed_seedless_decoded_bytes,
-                        max_tokens=_MAX_UNPREFIXED_SEEDLESS_ENCODED_TOKENS,
-                    )
-                    skipped_limit_reported = True
-                if skip_unprefixed:
-                    continue
-
-                if not skipped_limit_reported:
-                    if decoded_token_count >= _MAX_RAW_ENCODED_TOKENS:
-                        limit_type = "token"
-                    elif accounted_decoded_budget == 0:
-                        limit_type = "decoded_byte"
-                    else:
-                        limit_type = None
-                    if limit_type is not None:
-                        self._mark_encoded_text_scan_limit(
-                            result,
-                            source,
-                            encoding,
-                            limit_type,
-                            decoded_token_count,
-                            decoded_budget,
-                            skipped_tokens_accounted=0,
-                            skipped_decoded_bytes_accounted=skipped_decoded_bytes_accounted,
-                        )
-                        skipped_limit_reported = True
-
-                if is_oversized_seedless_token:
-                    seedless_budget_already_accounted = token in accounted_seedless_tokens
-                    seedless_budget_overflow_reported = token in over_budget_seedless_tokens
-                    if skipped_limit_reported and (prefix_encoding is None or decoded_size > post_limit_decoded_budget):
-                        continue
-                    if (
-                        skipped_limit_reported
-                        and not seedless_budget_already_accounted
-                        and not seedless_budget_overflow_reported
-                        and not seedless_sample_has_execution_pattern
-                    ):
-                        continue
-                    attempted_skipped_decoded_bytes = skipped_decoded_bytes_accounted + decoded_size
-                    if not skipped_limit_reported and not seedless_budget_already_accounted:
-                        if decoded_size > accounted_decoded_budget:
-                            self._mark_encoded_text_scan_limit(
-                                result,
-                                source,
-                                encoding,
-                                "decoded_byte",
-                                decoded_token_count,
-                                decoded_budget,
-                                skipped_tokens_accounted=1,
-                                skipped_decoded_bytes_accounted=attempted_skipped_decoded_bytes,
-                            )
-                            skipped_limit_reported = True
-                            over_budget_seedless_tokens.add(token)
-                            if prefix_encoding is None or decoded_size > post_limit_decoded_budget:
-                                continue
-                        else:
-                            accounted_decoded_budget -= decoded_size
-                            accounted_seedless_tokens.add(token)
-                            seedless_budget_already_accounted = True
-
-                if skipped_limit_reported:
-                    if decoded_size > post_limit_decoded_budget:
-                        continue
-                elif not seedless_budget_already_accounted and decoded_size > accounted_decoded_budget:
-                    self._mark_encoded_text_scan_limit(
-                        result,
-                        source,
-                        encoding,
-                        "decoded_byte",
-                        decoded_token_count,
-                        decoded_budget,
-                        skipped_tokens_accounted=0,
-                        skipped_decoded_bytes_accounted=skipped_decoded_bytes_accounted,
-                    )
-                    skipped_limit_reported = True
-                    if decoded_size > post_limit_decoded_budget:
-                        continue
-
-                decoded = _encoded_token_decode(encoding, token)
-                if not decoded:
-                    continue
-                if skipped_limit_reported:
-                    if not seedless_budget_already_accounted:
-                        post_limit_decoded_budget -= len(decoded)
-                else:
-                    decoded_token_count += 1
-                    decoded_budget -= len(decoded)
-                    if not seedless_budget_already_accounted:
-                        accounted_decoded_budget -= len(decoded)
-                analyzed_tokens.add(token)
-                decoded_scan_data = _inert_literal_url_stripped_scan_view(decoded) if allow_url_filtering else decoded
-                decoded_lower = decoded_scan_data.lower()
-                for pattern, label in _ENCODED_CODE_EXECUTION_PATTERNS:
-                    if pattern not in decoded_lower:
-                        continue
-                    message = (
-                        f"Encoded pickle content decodes to dangerous code pattern: {label}"
-                        if encoding == "base64"
-                        else f"Encoded Python code detected in pickle content: {label}"
-                    )
-                    result.add_check(
-                        name="Encoded Code Execution Pattern Detection",
-                        passed=False,
-                        message=message,
-                        severity=IssueSeverity.CRITICAL,
-                        location=source,
-                        details={
-                            "encoding": encoding,
-                            "pattern": label,
-                            "source": "bounded_raw_pickle_window",
-                            "decoded_size": len(decoded),
-                            "legacy_rule_aliases": ["S104"],
-                        },
-                        rule_code="S604",
-                    )
-                    return
+                return
 
     def _analyze_cve_patterns(
         self,
@@ -4694,12 +4159,15 @@ class PickleScanner(BaseScanner):
         # remains fail-closed for wholly unparseable inputs, but once a complete
         # stream exists its target-sensitive SETITEM evidence is stream-scoped.
         has_complete_stream = any(not stream.parse_incomplete for stream in streams)
-        all_attributions = [
-            attribution
-            for attribution in attributions
-            if attribution.cve_id != "CVE-2026-24747" or not has_complete_stream
-        ]
+        # Keep the first match and first stream context separately. An incomplete
+        # whole-window match may gain its context from a later stream.
+        matches: dict[tuple[str, str], CVEAttribution] = {}
+        for attribution in attributions:
+            if attribution.cve_id != "CVE-2026-24747" or not has_complete_stream:
+                rule_code = self._rule_code_for_cve_attribution(attribution.patterns_matched)
+                matches.setdefault((attribution.cve_id, rule_code), attribution)
         attribution_context: dict[tuple[str, str], tuple[int, int, bool]] = {}
+        setitem_key = ("CVE-2026-24747", "S209")
         dangerous_system_context: tuple[int, int, bool] | None = None
         for stream_index, stream in enumerate(streams):
             if len(streams) == 1 and stream.offset == position_offset and stream.payload == data:
@@ -4718,12 +4186,9 @@ class PickleScanner(BaseScanner):
                     "setitem" in pattern.lower() for pattern in attribution.patterns_matched
                 ):
                     continue
-                all_attributions.append(attribution)
-                rule_code = self._rule_code_for_cve_attribution(attribution.patterns_matched)
-                attribution_context.setdefault(
-                    (attribution.cve_id, rule_code),
-                    (stream_index, stream.offset, stream.parse_incomplete),
-                )
+                key = (attribution.cve_id, self._rule_code_for_cve_attribution(attribution.patterns_matched))
+                matches.setdefault(key, attribution)
+                attribution_context.setdefault(key, (stream_index, stream.offset, stream.parse_incomplete))
 
             setitem = setitem_evidence.get(stream_index)
             if setitem is None:
@@ -4740,17 +4205,13 @@ class PickleScanner(BaseScanner):
                     remediation="Upgrade PyTorch and avoid loading untrusted pickle checkpoints",
                     patterns_matched=["_rebuild_tensor", "SETITEM opcode"],
                 )
-                all_attributions.append(attribution)
-                rule_code = self._rule_code_for_cve_attribution(attribution.patterns_matched)
-                attribution_context.setdefault((attribution.cve_id, rule_code), setitem_context)
+                matches.setdefault(setitem_key, attribution)
+                attribution_context.setdefault(setitem_key, setitem_context)
             if setitem.system and dangerous_system_context is None:
                 dangerous_system_context = setitem_context
 
-        attributions = self._dedupe_cve_attributions(all_attributions)
-        emitted_cve_rule_keys: set[tuple[str, str]] = set()
         if dangerous_system_context is not None:
             stream_index, stream_offset, stream_parse_incomplete = dangerous_system_context
-            emitted_cve_rule_keys.add(("CVE-2026-24747", "S209"))
             result.add_check(
                 name="CVE-2026-24747 SETITEM Abuse Detection",
                 passed=False,
@@ -4774,26 +4235,23 @@ class PickleScanner(BaseScanner):
                 rule_code="S209",
             )
 
-        if not attributions:
+        if not matches:
             return
 
-        result.metadata["cve_attributions"] = [attribution.to_dict() for attribution in attributions]
-        result.metadata["cve_count"] = len(attributions)
-        result.metadata["primary_cve"] = max(attributions, key=lambda item: item.cvss).cve_id
+        result.metadata["cve_attributions"] = [match.to_dict() for match in matches.values()]
+        result.metadata["cve_count"] = len(matches)
+        result.metadata["primary_cve"] = max(matches.values(), key=lambda item: item.cvss).cve_id
 
-        for attribution in attributions:
-            rule_code = self._rule_code_for_cve_attribution(attribution.patterns_matched)
-            cve_rule_key = (attribution.cve_id, rule_code)
-            if cve_rule_key in emitted_cve_rule_keys:
-                continue
-            emitted_cve_rule_keys.add(cve_rule_key)
+        for key, attribution in matches.items():
+            if key == setitem_key and dangerous_system_context is not None:
+                continue  # Already reported the more specific os.system finding.
             severity = (
                 IssueSeverity.CRITICAL
                 if attribution.severity.upper() in {"CRITICAL", "HIGH"}
                 else IssueSeverity.WARNING
             )
             details = {**attribution.to_dict(), "cve_risk_score": attribution.cvss}
-            stream_context = attribution_context.get(cve_rule_key)
+            stream_context = attribution_context.get(key)
             if stream_context is not None:
                 stream_index, stream_offset, stream_parse_incomplete = stream_context
                 details.update(
@@ -4810,45 +4268,29 @@ class PickleScanner(BaseScanner):
                 severity=severity,
                 location=source or self.current_file_path,
                 details=details,
-                rule_code=rule_code,
+                rule_code=key[1],
             )
 
     @staticmethod
     def _rule_code_for_cve_attribution(patterns_matched: list[str]) -> str:
         joined = " ".join(patterns_matched).lower()
-        if "setitem" in joined:
-            return "S209"
-        if "eval" in joined or "exec" in joined:
-            return "S104"
-        if "compile" in joined:
-            return "S105"
-        if "__import__" in joined:
-            return "S106"
-        if "subprocess" in joined:
-            return "S103"
-        if "os.system" in joined or "system" in joined:
-            return "S101"
-        if "newobj_ex" in joined:
-            return "S204"
-        if "stack_global" in joined:
-            return "S205"
-        if "global" in joined:
-            return "S206"
-        if "build" in joined:
-            return "S207"
+        # First match wins, in particular STACK_GLOBAL precedes GLOBAL.
+        for token, rule in (
+            ("setitem", "S209"),
+            ("eval", "S104"),
+            ("exec", "S104"),
+            ("compile", "S105"),
+            ("__import__", "S106"),
+            ("subprocess", "S103"),
+            ("system", "S101"),
+            ("newobj_ex", "S204"),
+            ("stack_global", "S205"),
+            ("global", "S206"),
+            ("build", "S207"),
+        ):
+            if token in joined:
+                return rule
         return "S115"
-
-    def _dedupe_cve_attributions(self, attributions: list[Any]) -> list[Any]:
-        deduped: list[Any] = []
-        seen_rule_keys: set[tuple[str, str]] = set()
-        for attribution in attributions:
-            rule_code = self._rule_code_for_cve_attribution(attribution.patterns_matched)
-            cve_rule_key = (attribution.cve_id, rule_code)
-            if cve_rule_key in seen_rule_keys:
-                continue
-            seen_rule_keys.add(cve_rule_key)
-            deduped.append(attribution)
-        return deduped
 
     def extract_metadata(self, file_path: str) -> dict[str, Any]:
         metadata = super().extract_metadata(file_path)
@@ -4896,15 +4338,14 @@ class PickleScanner(BaseScanner):
         stream_is_seekable = _stream_is_seekable(file_obj)
         start_position: int | None = None
         legacy_layout: _LegacyPyTorchStreamLayout | None = None
-        legacy_storage_valid = False
+        storage_end: int | None = None
         suffix_raw_data = b""
-        suffix_position_offset = 0
         allow_binary_tail_scan = True
         if stream_is_seekable:
             try:
                 start_position = file_obj.tell()
             except (AttributeError, OSError, ValueError) as error:
-                return self._stream_position_error_result(source, error)
+                return self._io_failure(self._create_result(), source, error, "stream_position_failed")
 
             control_probe_size = self._legacy_pytorch_control_probe_size(standalone_size)
             if deferred_size_check is None:
@@ -4923,24 +4364,11 @@ class PickleScanner(BaseScanner):
                 try:
                     file_obj.seek(start_position)
                 except (AttributeError, OSError, ValueError) as error:
-                    reason = "stream_rewind_failed"
-                    self._mark_operational_incomplete(result, reason)
-                    result.add_check(
-                        name="Pickle Stream Position",
-                        passed=False,
-                        message=f"Error rewinding pickle stream after native scan: {error!s}",
-                        severity=IssueSeverity.INFO,
-                        location=source,
-                        details=_pickle_io_error_details(reason, str(error), type(error).__name__),
-                        rule_code="S902",
-                    )
-                    result.finish(success=False)
-                    return result
+                    return self._io_failure(result, source, error, "stream_rewind_failed")
                 try:
                     raw_data = self._read_root_raw_scan_window_from_stream(file_obj, standalone_size)
                 except (AttributeError, OSError, ValueError) as error:
-                    self._record_stream_coverage_failure(result, source, error)
-                    return result
+                    return self._io_failure(result, source, error, "stream_raw_read_failed")
             else:
                 try:
                     file_obj.seek(start_position)
@@ -4949,8 +4377,7 @@ class PickleScanner(BaseScanner):
                         self._legacy_pytorch_preamble_probe_size(standalone_size),
                     )
                 except (AttributeError, OSError, ValueError) as error:
-                    self._record_stream_coverage_failure(deferred_size_check, source, error)
-                    return deferred_size_check
+                    return self._io_failure(deferred_size_check, source, error, "stream_raw_read_failed")
                 if not _matches_legacy_pytorch_preamble(preamble_probe):
                     with suppress(AttributeError, OSError, ValueError):
                         file_obj.seek(start_position)
@@ -4964,12 +4391,12 @@ class PickleScanner(BaseScanner):
                     file_obj.seek(start_position)
                     control_probe = self._read_stream_bytes(file_obj, control_probe_size)
                 except (AttributeError, OSError, ValueError) as error:
-                    self._record_stream_coverage_failure(
+                    return self._io_failure(
                         result if deferred_size_check is None else deferred_size_check,
                         source,
                         error,
+                        "stream_raw_read_failed",
                     )
-                    return result if deferred_size_check is None else deferred_size_check
 
             def read_at(local_offset: int, size: int) -> bytes:
                 file_obj.seek(start_position + local_offset)
@@ -4989,63 +4416,47 @@ class PickleScanner(BaseScanner):
             try:
                 file_obj.seek(start_position)
             except (AttributeError, OSError, ValueError) as error:
-                self._record_stream_coverage_failure(
+                return self._io_failure(
                     result if deferred_size_check is None else deferred_size_check,
                     source,
                     error,
+                    "stream_raw_read_failed",
                 )
-                return result if deferred_size_check is None else deferred_size_check
             if legacy_layout is not None:
                 result = self._scan_standalone_bytes(
-                    control_probe[: legacy_layout.pickle_end],
-                    source=source,
+                    control_probe[: legacy_layout.pickle_end], source=source, position_offset=start_position
+                )
+                storage_end = self._record_legacy_pytorch_control(
+                    result,
+                    control_probe,
+                    legacy_layout,
+                    source,
+                    standalone_size,
+                    size_limit_deferred=deferred_size_check is not None,
                     position_offset=start_position,
                 )
-                legacy_storage_valid = (
-                    legacy_layout.storage_end is not None and self._legacy_pytorch_control_coverage_complete(result)
-                )
                 raw_data = raw_data[: legacy_layout.pickle_end]
-                if legacy_storage_valid:
-                    assert legacy_layout.storage_end is not None
-                    self._record_validated_legacy_pytorch_layout(
-                        result,
-                        legacy_layout,
-                        source,
-                        control=control_probe,
-                        file_size=standalone_size,
-                        size_limit_deferred=deferred_size_check is not None,
-                        position_offset=start_position,
-                    )
-                    suffix_raw_limit = max(self._root_raw_scan_limit() - len(raw_data), 0)
+                allow_binary_tail_scan = storage_end is not None
+                if storage_end is not None:
                     try:
                         suffix_raw_data = self._scan_legacy_pytorch_seekable_suffix(
                             result,
                             file_obj,
                             start_position,
                             standalone_size,
-                            legacy_layout.storage_end,
+                            storage_end,
                             source,
-                            raw_limit=suffix_raw_limit,
+                            raw_limit=max(self._root_raw_scan_limit() - len(raw_data), 0),
                         )
                     except (AttributeError, OSError, ValueError) as error:
-                        self._record_stream_coverage_failure(result, source, error)
-                        return result
-                    suffix_position_offset = start_position + legacy_layout.storage_end
-                else:
-                    self._mark_legacy_pytorch_storage_layout_incomplete(
-                        result,
-                        legacy_layout,
-                        source,
-                        position_offset=start_position,
-                    )
-                    allow_binary_tail_scan = False
+                        return self._io_failure(result, source, error, "stream_raw_read_failed")
             elif _matches_legacy_pytorch_preamble(control_probe):
                 result = self._scan_standalone_bytes(
                     control_probe,
                     source=source,
                     position_offset=start_position,
                 )
-                self._mark_legacy_pytorch_control_layout_incomplete(
+                self._mark_legacy_pytorch_layout_incomplete(
                     result,
                     source,
                     position_offset=start_position,
@@ -5108,7 +4519,7 @@ class PickleScanner(BaseScanner):
                     initial_payload=initial_payload,
                 )
             except (AttributeError, OSError, ValueError) as error:
-                return self._stream_read_error_result(source, error)
+                return self._io_failure(self._create_result(), source, error, "stream_read_failed")
             payload = stream_read.payload
             legacy_layout = self._legacy_pytorch_layout_for_scan(
                 payload,
@@ -5116,33 +4527,23 @@ class PickleScanner(BaseScanner):
             )
             if legacy_layout is not None:
                 result = self._scan_standalone_bytes(payload[: legacy_layout.pickle_end], source=source)
-                legacy_storage_valid = (
-                    legacy_layout.storage_end is not None and self._legacy_pytorch_control_coverage_complete(result)
+                storage_end = self._record_legacy_pytorch_control(
+                    result,
+                    payload,
+                    legacy_layout,
+                    source,
+                    standalone_size,
+                    size_limit_deferred=deferred_size_check is not None,
+                    stream_read=stream_read,
                 )
-                if legacy_storage_valid and stream_read.short_read:
-                    self._add_stream_short_read_check(stream_read, result, source, standalone_size)
-                    legacy_storage_valid = False
-                    allow_binary_tail_scan = False
-                elif legacy_storage_valid:
-                    assert legacy_layout.storage_end is not None
-                    self._record_validated_legacy_pytorch_layout(
-                        result,
-                        legacy_layout,
-                        source,
-                        control=payload,
-                        file_size=standalone_size,
-                        size_limit_deferred=deferred_size_check is not None,
-                    )
-                    suffix = payload[legacy_layout.storage_end :]
+                allow_binary_tail_scan = storage_end is not None
+                if storage_end is not None:
                     self._scan_legacy_pytorch_suffix_bytes(
                         result,
-                        suffix,
+                        payload[storage_end:],
                         source,
-                        position_offset=legacy_layout.storage_end,
+                        position_offset=storage_end,
                     )
-                else:
-                    self._mark_legacy_pytorch_storage_layout_incomplete(result, legacy_layout, source)
-                    allow_binary_tail_scan = False
             else:
                 rust_stream_size = len(payload) if stream_read.truncated else standalone_size
                 result = self._scan_standalone_stream(
@@ -5155,7 +4556,7 @@ class PickleScanner(BaseScanner):
                 if _matches_legacy_pytorch_preamble(payload):
                     if deferred_size_check is not None and not (stream_read.truncated or stream_read.short_read):
                         return deferred_size_check
-                    self._mark_legacy_pytorch_control_layout_incomplete(result, source)
+                    self._mark_legacy_pytorch_layout_incomplete(result, source)
                     allow_binary_tail_scan = False
                 elif deferred_size_check is not None:
                     return deferred_size_check
@@ -5168,20 +4569,19 @@ class PickleScanner(BaseScanner):
             )
             storage_only_omitted = (
                 legacy_layout is not None
-                and legacy_storage_valid
-                and legacy_layout.storage_end is not None
+                and storage_end is not None
                 and stream_read.truncated
                 and not stream_read.short_read
                 and standalone_size is not None
-                and legacy_layout.storage_end == standalone_size
+                and storage_end == standalone_size
             )
             if stream_read.short_read and not result.metadata.get("pickle_stream_short_read"):
                 self._add_stream_short_read_check(stream_read, result, source, standalone_size)
             elif storage_only_omitted:
-                assert legacy_layout is not None and legacy_layout.storage_end is not None
+                assert legacy_layout is not None and storage_end is not None
                 result.metadata["legacy_pytorch_storage_scan_bounded"] = True
                 result.metadata["legacy_pytorch_storage_bytes_buffered"] = max(
-                    min(len(payload), legacy_layout.storage_end) - legacy_layout.pickle_end,
+                    min(len(payload), storage_end) - legacy_layout.pickle_end,
                     0,
                 )
                 self._mark_legacy_pytorch_storage_payload_incomplete(
@@ -5195,31 +4595,19 @@ class PickleScanner(BaseScanner):
             raw_limit = self._root_raw_scan_limit()
             if legacy_layout is not None:
                 raw_data = payload[: min(legacy_layout.pickle_end, raw_limit)]
-                if legacy_storage_valid and legacy_layout.storage_end is not None:
+                if storage_end is not None:
                     suffix_raw_limit = max(raw_limit - len(raw_data), 0)
-                    suffix_raw_data = payload[legacy_layout.storage_end : legacy_layout.storage_end + suffix_raw_limit]
-                    suffix_position_offset = legacy_layout.storage_end
+                    suffix_raw_data = payload[storage_end : storage_end + suffix_raw_limit]
             else:
                 raw_data = self._raw_window_from_payload(payload, raw_limit)
             binary_tail_payload = payload
             raw_position_offset = 0
         base_success = result.success
-        self._run_root_raw_detectors(
-            raw_data,
-            result,
-            source,
-            position_offset=raw_position_offset,
-            skip_expensive_detectors=self._should_skip_expensive_raw_detectors(result, raw_data),
-            scan_binary_tail=False,
-        )
-        if suffix_raw_data:
+        # Keep detector calls at the same depth for recursion-limited embedded Python analysis.
+        self._run_root_raw_detectors(raw_data, result, source, position_offset=raw_position_offset)
+        if suffix_raw_data and storage_end is not None:
             self._run_root_raw_detectors(
-                suffix_raw_data,
-                result,
-                source,
-                position_offset=suffix_position_offset,
-                skip_expensive_detectors=self._should_skip_expensive_raw_detectors(result, suffix_raw_data),
-                scan_binary_tail=False,
+                suffix_raw_data, result, source, position_offset=raw_position_offset + storage_end
             )
         if allow_binary_tail_scan and stream_is_seekable and start_position is not None:
             self._scan_seekable_stream_binary_tail_if_needed(file_obj, start_position, standalone_size, result, source)
@@ -5269,7 +4657,7 @@ class PickleScanner(BaseScanner):
             result = self._create_result()
         result.metadata["file_size"] = file_size
         legacy_layout: _LegacyPyTorchStreamLayout | None = None
-        legacy_storage_valid = False
+        storage_end: int | None = None
         legacy_control_incomplete = False
         suffix_raw_data = b""
 
@@ -5284,8 +4672,9 @@ class PickleScanner(BaseScanner):
                     if not _matches_legacy_pytorch_preamble(preamble_probe):
                         return deferred_size_check
                     layout_handle.seek(0)
-                else:
-                    raw_data = self._read_root_raw_scan_window(path, file_size)
+                elif (raw_limit := self._root_raw_scan_limit()) > 0:
+                    with open(path, "rb") as raw_handle:
+                        raw_data = self._read_stream_bytes(raw_handle, min(file_size, raw_limit))
                 control_probe = self._read_stream_bytes(
                     layout_handle,
                     self._legacy_pytorch_control_probe_size(file_size),
@@ -5314,69 +4703,50 @@ class PickleScanner(BaseScanner):
                 self.add_file_integrity_check(path, result)
             if legacy_layout is not None:
                 scan_result = self._scan_standalone_bytes(control_probe[: legacy_layout.pickle_end], source=path)
-                legacy_storage_valid = (
-                    legacy_layout.storage_end is not None
-                    and self._legacy_pytorch_control_coverage_complete(scan_result)
+                storage_end = self._record_legacy_pytorch_control(
+                    scan_result,
+                    control_probe,
+                    legacy_layout,
+                    path,
+                    file_size,
+                    size_limit_deferred=deferred_size_check is not None,
                 )
                 detector_data = raw_data[: legacy_layout.pickle_end]
-                if legacy_storage_valid:
-                    assert legacy_layout.storage_end is not None
-                    self._record_validated_legacy_pytorch_layout(
-                        scan_result,
-                        legacy_layout,
-                        path,
-                        control=control_probe,
-                        file_size=file_size,
-                        size_limit_deferred=deferred_size_check is not None,
-                    )
-                    suffix_raw_limit = max(self._root_raw_scan_limit() - len(detector_data), 0)
-                    suffix_raw_data = self._scan_legacy_pytorch_file_suffix(
-                        scan_result,
-                        path,
-                        file_size,
-                        legacy_layout.storage_end,
-                        raw_limit=suffix_raw_limit,
-                    )
-                else:
-                    self._mark_legacy_pytorch_storage_layout_incomplete(scan_result, legacy_layout, path)
+                if storage_end is not None and storage_end < file_size:
+                    # Keep the probe and the pickle it selected on the same open file.
+                    with open(path, "rb") as handle:
+                        suffix_raw_data = self._scan_legacy_pytorch_seekable_suffix(
+                            scan_result,
+                            handle,
+                            0,
+                            file_size,
+                            storage_end,
+                            path,
+                            raw_limit=max(self._root_raw_scan_limit() - len(detector_data), 0),
+                        )
             else:
                 with open(path, "rb") as handle:
                     scan_result = self._scan_standalone_stream(handle, file_size, source=path)
                 self._annotate_legacy_pytorch_storage_persistent_id_details_from_payload(scan_result, control_probe)
                 if legacy_framing_matched:
-                    self._mark_legacy_pytorch_control_layout_incomplete(scan_result, path)
+                    self._mark_legacy_pytorch_layout_incomplete(scan_result, path)
                     legacy_control_incomplete = True
                 detector_data = raw_data
             result.merge(scan_result)
-            self._run_root_raw_detectors(
-                detector_data,
-                result,
-                path,
-                skip_expensive_detectors=self._should_skip_expensive_raw_detectors(result, detector_data),
-                scan_binary_tail=False,
-            )
-            if suffix_raw_data and legacy_layout is not None and legacy_layout.storage_end is not None:
-                self._run_root_raw_detectors(
-                    suffix_raw_data,
-                    result,
-                    path,
-                    position_offset=legacy_layout.storage_end,
-                    skip_expensive_detectors=self._should_skip_expensive_raw_detectors(result, suffix_raw_data),
-                    scan_binary_tail=False,
-                )
-            if (legacy_layout is None and not legacy_control_incomplete) or legacy_storage_valid:
+            self._run_root_raw_detectors(detector_data, result, path)
+            if suffix_raw_data and storage_end is not None:
+                self._run_root_raw_detectors(suffix_raw_data, result, path, position_offset=storage_end)
+            if (legacy_layout is None and not legacy_control_incomplete) or storage_end is not None:
                 self._scan_file_binary_tail_if_needed(path, file_size, result)
         except OSError as error:
-            self._record_file_read_failure(result, path, error)
-            return result
+            return self._io_failure(result, path, error, "pickle_file_open_failed")
 
         self._add_root_legacy_metadata_detectors(result, path)
         if legacy_layout is None and not legacy_control_incomplete:
             try:
                 self._scan_jax_checkpoint_patterns_if_needed(path, file_size, raw_data, result)
             except OSError as error:
-                self._record_file_read_failure(result, path, error)
-                return result
+                return self._io_failure(result, path, error, "pickle_file_open_failed")
         self._apply_legitimate_joblib_like_pickle_cleanup(result, path)
         self._finish_after_wrapper_analysis(result, base_success=scan_result.success)
         return result

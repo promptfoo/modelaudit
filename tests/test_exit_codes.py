@@ -685,6 +685,23 @@ def test_failed_informational_coverage_check_counts_as_failure() -> None:
     assert "Scan coverage incomplete" in result.summary()
 
 
+@pytest.mark.parametrize("marker", [1, "true", True])
+def test_consolidation_retains_legacy_coverage_evidence(marker: int | str) -> None:
+    checks = [
+        Check(
+            name="Archive scan",
+            message=f"Member {index}",
+            location=f"model.zip:{index}",
+            status=CheckStatus.PASSED,
+            details={"analysis_incomplete": marker} if index else {},
+        )
+        for index in range(2)
+    ]
+    result = _create_result_model(checks=checks)
+    consolidate_checks(result)
+    assert result.checks == checks
+
+
 def test_mixed_check_summary_preserves_security_evidence_in_either_order() -> None:
     passive = Check(
         name="Network",
@@ -728,3 +745,66 @@ def test_mixed_check_summary_preserves_security_evidence_in_either_order() -> No
     [summary] = result.checks
     assert summary.message == active.message
     assert summary.location == active.location
+
+
+@pytest.mark.parametrize(
+    ("location", "file_gap", "directory_gap"),
+    [
+        (None, True, True),
+        ("models/file.pkl:member", True, True),
+        ("models/file.pkl.bak", False, True),
+        ("models2/file.pkl", False, False),
+    ],
+)
+def test_nested_coverage_gaps_respect_path_boundaries(
+    location: str | None, file_gap: bool, directory_gap: bool
+) -> None:
+    from modelaudit.core_results import (
+        records_have_incomplete_coverage_for_path,
+        results_have_incomplete_coverage_under_directory,
+    )
+
+    check = Check(
+        name="Read",
+        message="Bounded read",
+        status=CheckStatus.FAILED,
+        location=location,
+        details={"findings": [{"details": {"analysis_incomplete": True}}]},
+    )
+    result = _create_result_model(checks=[check])
+    assert records_have_incomplete_coverage_for_path(result.checks, "models/file.pkl") is file_gap
+    assert results_have_incomplete_coverage_under_directory(result, "models") is directory_gap
+    assert determine_exit_code(result) == 2
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"scan_outcome_reason": "bounded_read"},
+        {"scan_outcome_reason": "", "scan_outcome_reasons": ["bounded_read"]},
+        {"findings": [{"details": {"analysis_incomplete": True}}]},
+    ],
+)
+def test_coverage_reason_survives_other_members_passing(tmp_path: Path, details: dict[str, Any]) -> None:
+    path = tmp_path / "model.pkl"
+    path.write_bytes(b"N.")
+    scan = ScanResult(scanner_name="pickle")
+    scan.checks.append(
+        Check(
+            name="Routing",
+            message="Incomplete probe",
+            status=CheckStatus.SKIPPED,
+            location=f"{path}:a",
+            details=details,
+        )
+    )
+    scan.add_check(name="Routing", passed=True, message="Complete probe", location=f"{path}:b")
+    scan.finish(success=True)
+
+    with patch("modelaudit.core.scan_file", return_value=scan):
+        result = scan_model_directory_or_file(str(path), cache_enabled=False)
+
+    assert results_have_inconclusive_outcome(result)
+    assert not result.success
+    assert determine_exit_code(result) == 2
+    assert any(check.details == details for check in result.checks)

@@ -8,6 +8,8 @@ import pytest
 
 from modelaudit.core import determine_exit_code, scan_model_directory_or_file
 from modelaudit.detectors.suspicious_symbols import BINARY_CODE_PATTERNS
+from modelaudit.scanner_results import ScanResult
+from modelaudit.scanners._binary_window import BinaryWindow
 from modelaudit.scanners.base import INCONCLUSIVE_SCAN_OUTCOME, CheckStatus, IssueSeverity
 from modelaudit.scanners.pytorch_binary_scanner import PyTorchBinaryScanner
 from tests.helpers import create_mock_onnx
@@ -589,7 +591,6 @@ def test_pytorch_binary_scanner_caps_executable_findings_across_file(tmp_path: P
 def test_pytorch_binary_scanner_rejects_out_of_bounds_embedded_pe_without_opening_file(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    scanner = PyTorchBinaryScanner()
     pe_payload = b"MZ" + b"\x00" * 0x3A + (2048).to_bytes(4, "little")
 
     def fail_open(*args: Any, **kwargs: Any) -> None:
@@ -597,7 +598,7 @@ def test_pytorch_binary_scanner_rejects_out_of_bounds_embedded_pe_without_openin
 
     monkeypatch.setattr(builtins, "open", fail_open)
 
-    assert scanner._is_valid_embedded_pe(pe_payload, 0, 1024, file_size=2048) is False
+    assert BinaryWindow(pe_payload, file_size=2048, offset=1024, path="weights.bin").has_pe(0) is False
 
 
 def test_pytorch_binary_scanner_ignores_invalid_late_shebang_alias(tmp_path: Path) -> None:
@@ -831,3 +832,73 @@ def _assert_no_signature(scanner: PyTorchBinaryScanner, binary_file: Path, descr
     result = scanner.scan(str(binary_file))
 
     assert not any(issue.rule_code == "S501" and description in issue.message for issue in result.issues)
+
+
+@pytest.mark.parametrize("machine", [0, 62, 243])
+def test_embedded_big_endian_elf_machine_policy(tmp_path: Path, machine: int) -> None:
+    """PyTorch accepts any nonzero machine, TensorRT checks supported architectures."""
+    from modelaudit.scanners.tensorrt_scanner import TensorRTScanner
+
+    header = b"\x7fELF\x01\x02\x01" + bytes(9) + struct.pack(">HHI", 2, machine, 1)
+    payload = bytes(128) + header
+    binary = tmp_path / "weights.bin"
+    binary.write_bytes(payload)
+    engine = tmp_path / "model.engine"
+    engine.write_bytes(payload)
+
+    pytorch = PyTorchBinaryScanner().scan(str(binary))
+    tensorrt = TensorRTScanner().scan(str(engine))
+
+    assert pytorch.success is (machine == 0)
+    assert tensorrt.success is (machine != 62)
+    assert [i.details["offset"] for i in pytorch.issues if i.rule_code == "S501"] == ([128] if machine else [])
+    assert [i.details["offset"] for i in tensorrt.issues if i.rule_code == "S902"] == ([128] if machine == 62 else [])
+
+
+def test_dense_signature_budget_keeps_cross_boundary_offset_and_raw_count() -> None:
+    class Window(bytes):
+        enumerated = 0
+
+        def find(self, *args: Any, **kwargs: Any) -> int:
+            self.enumerated += 1
+            return super().find(*args, **kwargs)
+
+    class SingleFindingScanner(PyTorchBinaryScanner):
+        MAX_EXECUTABLE_SIGNATURE_FINDINGS = 1
+
+    pe = b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0"
+    chunk = Window(pe + pe + b"MZ" * 10_000)
+    window = BinaryWindow(chunk, file_size=len(chunk) + 1024, offset=1024, overlap=len(pe) + 1)
+    scanner = SingleFindingScanner()
+    scanner.current_file_path = "weights.bin"
+    result = ScanResult(scanner.name, scanner)
+    scanner._check_for_executable_signatures(window, result, set())
+
+    (issue,) = result.issues
+    assert issue.rule_code == "S501"
+    assert issue.details["offset"] == 1024 + len(pe)
+    assert issue.details["total_found"] == 10_001
+    assert chunk.enumerated <= 2
+
+
+def test_code_matches_follow_the_overlap_boundary(tmp_path: Path) -> None:
+    path = tmp_path / "weights.bin"
+    chunk_size = 1024 * 1024
+    path.write_bytes(b"eval()".rjust(chunk_size, b"\0") + b"eval (1)")
+    result = PyTorchBinaryScanner().scan(str(path))
+    warnings = [issue for issue in result.issues if issue.severity == IssueSeverity.WARNING]
+    assert [(issue.rule_code, issue.details["offset"]) for issue in warnings] == [
+        ("S902", chunk_size - 6),
+        ("S902", chunk_size),
+    ]
+
+
+@pytest.mark.parametrize("window_size", [60, 62, 63, 64, 66, 68])
+@pytest.mark.parametrize("signature", [b"PE\0\0", b"PE\0X"])
+def test_pe_pointer_and_target_cross_window(tmp_path: Path, window_size: int, signature: bytes) -> None:
+    data = b"MZ" + bytes(58) + struct.pack("<I", 64) + signature
+    path = tmp_path / "weights.bin"
+    path.write_bytes(b"prefix" + data)
+    window = BinaryWindow(data[:window_size], path.stat().st_size, offset=6, path=str(path))
+    assert window.has_pe(0) is (signature == b"PE\0\0")
+    assert not window.has_pe(0, max_pointer=63)

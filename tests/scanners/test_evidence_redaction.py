@@ -3553,3 +3553,18 @@ def test_untrusted_error_message_discards_mixed_secret_shapes() -> None:
 
 def _assert_evidence_unchanged(text: str) -> None:
     assert redact_evidence_string(text, max_chars=None) == text
+
+
+def test_keyed_call_overlapping_edits_preserve_utf8_and_dangerous_call_context() -> None:
+    """putenv matches both generic key/value and named setter rules after non-ASCII source."""
+    text = 'π = "🔥"; os.putenv(key="api_key", value=eval("example")); os.getenv("region", default="ok")'
+
+    assert redact_evidence_string(text, max_chars=None) == (
+        'π = "🔥"; os.putenv(key="api_key", value=eval("<redacted>")); os.getenv("region", default="ok")'
+    )
+
+
+def test_deep_attribute_chain_preserves_call_evidence() -> None:
+    source = 'token=eval("example"' + ".x" * 1_100 + ")"
+    redacted = evidence_redaction._redact_sensitive_literal_pairs(source)
+    assert redacted == 'token=eval("<redacted>"' + ".x" * 1_100 + ")"

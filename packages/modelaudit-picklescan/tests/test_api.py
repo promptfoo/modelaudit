@@ -47,7 +47,7 @@ from importlib.util import cache_from_source
 from pathlib import Path, PurePosixPath
 from types import CodeType, ModuleType, TracebackType
 from typing import Any, Literal, cast
-from unittest.mock import create_autospec, patch
+from unittest.mock import PropertyMock, create_autospec, patch
 
 import pytest
 from framework_fixtures import (
@@ -2985,6 +2985,22 @@ def test_pytorch_storage_trust_records_canonical_tensor_inserted_with_setitem() 
     assert package_api._trusted_pytorch_data_pkl_from_storage_member_sizes(payload, {"0": 24}) is not None
 
 
+@pytest.mark.parametrize("opcode", [b"\x93", b"a", b"R", b"b", b"s"])
+def test_storage_underflow_cannot_be_repaired_by_later_tensor(opcode: bytes) -> None:
+    # STACK_GLOBAL, APPEND, REDUCE, BUILD and SETITEM each need more than one operand.
+    hidden = _pytorch_storage_binpersid_expr(key="hidden")
+    canonical = _pytorch_rebuild_tensor_v2_payload(key="0").removeprefix(b"\x80\x04")
+    payload = b"\x80\x04" + hidden + opcode + canonical
+
+    parsed = package_api._pytorch_storage_keys_from_pickle_bytes(payload)
+
+    assert parsed.parse_complete
+    assert parsed.discarded_tracked_storage_references
+    assert parsed.referenced_keys == {"hidden", "0"}
+    assert not parsed.canonical_tensor_rebuild_invocations
+    assert package_api._trusted_pytorch_data_pkl_from_storage_member_sizes(payload, {"hidden": 24, "0": 24}) is None
+
+
 @pytest.mark.parametrize(
     "malformed_opcode",
     [b"l", b"t", b"d", b"e", b"1", b"odd-setitems"],
@@ -3273,6 +3289,91 @@ def _write_wide_batch_with_two_storages(path: Path, first: bytes, last: bytes) -
     )
 
 
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_scan_file_matches_storage_paths_case_sensitively(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, duplicate: bool
+) -> None:
+    path = tmp_path / "prefix.pt"
+    payload = _short_binunicode(b"os") + _short_binunicode(b"system") + b"\x93)R."
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("A/version", b"3\n")
+        archive.writestr(
+            "A/data.pkl",
+            _pytorch_storage_persistent_id_payload(
+                "0", storage_name="ByteStorage", size_opcode=_pickle_binint(len(payload))
+            ),
+        )
+        archive.writestr("A/data/0", payload)
+        if duplicate:
+            with pytest.warns(UserWarning, match="Duplicate name"):
+                archive.writestr("A/data.pkl", b"N.")
+
+    class FoldedName(str):
+        def __hash__(self) -> int:
+            return hash(self.casefold())
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, str) and self.casefold() == other.casefold()
+
+    class FoldedCheckpoint(zipfile.ZipFile):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.getinfo("A/data.pkl").filename = FoldedName("A/data.pkl")
+
+    monkeypatch.setattr(zipfile, "ZipFile", FoldedCheckpoint)
+    report = scan_file(path, enrich_call_graph=False)
+    _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS)
+    _assert_critical_system_finding(report)
+
+
+def test_scan_file_keeps_indexed_storage_keys(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    path = tmp_path / "renamed.pt"
+    payload = _short_binunicode(b"os") + _short_binunicode(b"system") + b"\x93)R."
+    with zipfile.ZipFile(path, "w") as archive:
+        for root, data in (("a", bytes(4)), ("b", payload)):
+            archive.writestr(f"{root}/version", b"3\n")
+            archive.writestr(
+                f"{root}/data.pkl",
+                _pytorch_storage_persistent_id_payload(
+                    "0", storage_name="ByteStorage", size_opcode=_pickle_binint(len(data))
+                ),
+            )
+            archive.writestr(f"{root}/data/0", data)
+        archive.writestr("b/data/1", bytes(len(payload)))
+
+    original_open = zipfile.ZipFile.open
+
+    def rename_on_open(reader: zipfile.ZipFile, member: zipfile.ZipInfo, *args: Any, **kwargs: Any) -> Any:
+        if member.filename == "a/data.pkl":
+            reader.getinfo("b/data/1").filename = "b/data/0"
+        return original_open(reader, member, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", rename_on_open)
+    report = scan_file(path, enrich_call_graph=False)
+    _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS)
+    _assert_critical_system_finding(report)
+
+
+def test_scan_file_counts_each_explicit_zip_record_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    path = tmp_path / "repeated.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("archive/version", b"3\n")
+        archive.writestr("archive/data.pkl", b"N.")
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            archive.writestr("archive/data.pkl", b"cos\nsystem\n(Vecho inert\ntR.")
+
+    class RepeatedListing(zipfile.ZipFile):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.filelist.insert(1, self.filelist[1])
+
+    monkeypatch.setattr(zipfile, "ZipFile", RepeatedListing)
+    monkeypatch.setattr(package_api, "_MAX_PYTORCH_ZIP_PICKLE_MEMBERS", 2)
+    report = scan_file(path)
+    _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS)
+    _assert_critical_system_finding(report)
+
+
 def test_scan_file_bounds_expanded_probes_for_complete_proto_prefixes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -3339,6 +3440,38 @@ def test_scan_file_preserves_short_probe_budget_before_expanding_trusted_storage
     _assert_critical_system_finding(report)
 
 
+def test_storage_probe_preserves_frame_before_protocol_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "model.pt"
+    payload = b"\x80\x04cos\nsystem\n)R."
+    control = _pytorch_storage_persistent_id_payload(
+        "0", storage_name="ByteStorage", size_opcode=b"K" + bytes([len(payload)])
+    )
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("a/data.pkl", control)
+        archive.writestr("a/version", "3\n")
+        archive.writestr("a/data/0", payload)
+
+    pending = True
+
+    class DeferredHeader(bytes):
+        def startswith(self, prefix: Any, *args: Any, **kwargs: Any) -> bool:
+            nonlocal pending
+            if pending:
+                pending = False
+                return False
+            return super().startswith(prefix, *args, **kwargs)
+
+    read = zipfile.ZipExtFile.read
+
+    def paged_read(member: zipfile.ZipExtFile, *args: Any, **kwargs: Any) -> bytes:
+        data = read(member, *args, **kwargs)
+        return DeferredHeader(data) if member.name == "a/data/0" else data
+
+    monkeypatch.setattr(zipfile.ZipExtFile, "read", paged_read)
+    assert scan_file(path, enrich_call_graph=False).verdict == SafetyVerdict.MALICIOUS
+    assert not pending
+
+
 def test_expanded_trusted_storage_probe_does_not_short_circuit_partial_frame(tmp_path: Path) -> None:
     frame_size = 20
     storage_size = package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES
@@ -3352,7 +3485,7 @@ def test_expanded_trusted_storage_probe_does_not_short_circuit_partial_frame(tmp
     probe_bytes_remaining = [probe_budget]
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             probe_bytes_remaining,
@@ -3377,14 +3510,14 @@ def test_expanded_trusted_storage_probe_preserves_short_frame_probe(tmp_path: Pa
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
         short_probe_budget = [package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES]
-        short_probe_result = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        short_probe_result = package_api._probe_zip_entry(
             archive,
             entry,
             short_probe_budget,
             float("inf"),
         )
         expanded_probe_budget = [2 * package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES]
-        expanded_probe_result = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        expanded_probe_result = package_api._probe_zip_entry(
             archive,
             entry,
             expanded_probe_budget,
@@ -3406,6 +3539,31 @@ def test_expanded_trusted_storage_probe_preserves_short_frame_probe(tmp_path: Pa
     ]
 
 
+@pytest.mark.parametrize("tail", [b"\0", b"cos\nsystem\n(S'inert'\ntR."])
+def test_trusted_storage_probe_charges_nonzero_tail_after_whole_nul_chunk(tmp_path: Path, tail: bytes) -> None:
+    prefix = b"N.".ljust(package_api._PICKLE_DISCOVERY_PADDING_PROBE_BYTES, b"\0")
+    remaining = bytes(package_api._PICKLE_DISCOVERY_NUL_PADDING_VERIFY_CHUNK_BYTES) + tail
+    archive_path = tmp_path / "padded.pt"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("archive/data/0", prefix + remaining)
+
+    probe_budget = [package_api._PICKLE_DISCOVERY_SHORT_PROBE_BYTES + len(prefix) + len(remaining)]
+    verify_budget = [len(remaining)]
+    with zipfile.ZipFile(archive_path) as archive:
+        discovered = package_api._probe_zip_entry(
+            archive,
+            archive.getinfo("archive/data/0"),
+            probe_budget,
+            float("inf"),
+            nul_padding_verify_bytes_remaining=verify_budget,
+            max_probe_bytes=package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES,
+        )
+
+    assert discovered == (tail != b"\0")
+    assert verify_budget == [0]
+    assert probe_budget == ([0] if discovered else [len(remaining)])
+
+
 def test_expanded_trusted_storage_probe_fails_closed_for_unread_headerless_padding(tmp_path: Path) -> None:
     storage = b"C\x01x." + (b" " * (package_api._PICKLE_DISCOVERY_PADDING_PROBE_BYTES + 1))
     archive_path = tmp_path / "headerless-padding-storage.pt"
@@ -3415,7 +3573,7 @@ def test_expanded_trusted_storage_probe_fails_closed_for_unread_headerless_paddi
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
         with pytest.raises(ValueError, match="trusted PyTorch storage padding probe limit reached"):
-            package_api._trusted_storage_zip_entry_looks_like_pickle(
+            package_api._probe_zip_entry(
                 archive,
                 entry,
                 [2 * package_api._PICKLE_DISCOVERY_PADDING_PROBE_BYTES],
@@ -3432,7 +3590,7 @@ def test_trusted_storage_probe_routes_headerless_binary_stream_at_entry_gate(tmp
 
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             [package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES],
@@ -3464,7 +3622,7 @@ def test_trusted_storage_probe_routes_encoded_extension_callable_after_pop(
 
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             [package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES],
@@ -3483,7 +3641,7 @@ def test_trusted_storage_probe_routes_truncated_encoded_extension_removed_by_pop
 
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             [package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES],
@@ -3501,7 +3659,7 @@ def test_trusted_storage_probe_skips_raw_extension_bytes_in_nonpickle_storage(tm
 
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             [package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES],
@@ -3601,7 +3759,7 @@ def test_trusted_storage_probe_bounds_nested_byte_literal_discovery(tmp_path: Pa
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
         started = time.monotonic()
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             [package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES],
@@ -3621,7 +3779,7 @@ def test_trusted_storage_probe_bounds_trailing_literal_discovery(tmp_path: Path)
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
         started = time.monotonic()
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             [package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES],
@@ -3661,7 +3819,7 @@ def test_expanded_trusted_storage_probe_checks_long_window_before_padding_budget
     probe_bytes_remaining = [probe_budget]
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             probe_bytes_remaining,
@@ -3682,7 +3840,7 @@ def test_expanded_trusted_storage_probe_charges_actual_small_member_bytes(tmp_pa
     probe_bytes_remaining = [64]
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             probe_bytes_remaining,
@@ -3718,7 +3876,7 @@ def test_expanded_trusted_storage_probe_does_not_short_circuit_partial_proto0_st
     probe_bytes_remaining = [probe_budget]
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             probe_bytes_remaining,
@@ -4713,6 +4871,34 @@ def test_merge_call_graph_source_fingerprints_preserves_source_independence_only
         package_api._merge_call_graph_source_fingerprint_metadata(critical_source_independent, source_independent)
         == critical_source_independent
     )
+
+
+def test_integer_flag_does_not_prove_critical_source_coverage() -> None:
+    proof = package_api._source_independent_call_graph_fingerprint_metadata()
+    malformed = {**proof, "critical_references_covered": 1}
+    assert package_api._merge_call_graph_source_fingerprint_metadata(malformed, proof) == proof
+
+
+def test_pytorch_zip_fingerprint_merge_isolates_member_bindings_and_retains_conflicts() -> None:
+    key = "call_graph_source_fingerprints"
+
+    def member(snapshot: dict[str, Any]) -> PickleReport:
+        return PickleReport("data.pkl", ScanStatus.COMPLETE, SafetyVerdict.CLEAN, private_metadata={key: snapshot})
+
+    independent = member(package_api._source_independent_call_graph_fingerprint_metadata(critical_references=True))
+    source = member({"reusable": True, "fingerprints": {"helper.py": "first"}})
+    conflict = member({"reusable": True, "fingerprints": {"helper.py": "changed", "extra.py": "new"}})
+    reports = [independent, source, conflict, independent, source]
+
+    merged = package_api._combine_call_graph_source_fingerprint_private_metadata(reports)[key]
+
+    assert merged["fingerprints"] == {"helper.py": "first", "extra.py": "new"}
+    assert merged["reusable"] is False
+    assert "source_independent" not in merged
+    assert "critical_references_covered" not in merged
+    assert source.private_metadata[key]["fingerprints"] == {"helper.py": "first"}
+    assert conflict.private_metadata[key]["fingerprints"]["helper.py"] == "changed"
+    assert package_api._combine_call_graph_source_fingerprint_private_metadata([source])[key]["reusable"] is True
 
 
 def test_combine_pytorch_zip_reports_marks_missing_member_fingerprint_provenance_unreusable() -> None:
@@ -5950,7 +6136,8 @@ def test_trailing_candidate_raw_scan_bounds_invalid_marker_attempts(monkeypatch:
     )
 
     assert (
-        package_api._trailing_candidate_has_raw_nested_security_pickle(b"c" * 100_000, sample_is_prefix=False) is False
+        package_api._literal_value_has_raw_nested_security_pickle(b"c" * 100_000, trailing_sample_is_prefix=False)
+        is False
     )
     assert counted_has_security_relevant_pickle_opcode.call_count <= package_api._MAX_RAW_NESTED_PICKLE_CANDIDATES
 
@@ -5962,13 +6149,29 @@ def test_trailing_candidate_raw_scan_fails_closed_after_candidate_budget() -> No
         + b"cos\nremove\n(S'/tmp/test'\ntR."
     )
 
-    assert package_api._trailing_candidate_has_raw_nested_security_pickle(value, sample_is_prefix=False) is True
+    assert package_api._literal_value_has_raw_nested_security_pickle(value, trailing_sample_is_prefix=False) is True
+
+
+def test_trailing_probe_does_not_recover_literal_extension_context() -> None:
+    sample = b"\x82\x01\xff"
+    assert package_api._literal_value_has_raw_nested_security_pickle(sample)
+    assert not package_api._literal_value_has_raw_nested_security_pickle(sample, trailing_sample_is_prefix=True)
+    assert not package_api._literal_value_has_raw_nested_security_pickle(sample, trailing_sample_is_prefix=False)
+
+
+@pytest.mark.parametrize("sample", [b"cos\nsystem\n", b"\x95" + (40).to_bytes(8, "little") + b"cos\nsystem\n."])
+def test_storage_probe_preserves_security_opcode_before_completion(sample: bytes) -> None:
+    assert package_api._has_security_relevant_pickle_opcode(sample)
+    assert not package_api._has_complete_pickle_stream_without_frame_stop_overrun(sample)
 
 
 def test_trailing_candidate_raw_scan_preserves_outer_prefix_state() -> None:
-    assert package_api._trailing_candidate_has_raw_nested_security_pickle(b"!\x80\x04N", sample_is_prefix=True) is True
     assert (
-        package_api._trailing_candidate_has_raw_nested_security_pickle(b"!\x80\x04N", sample_is_prefix=False) is False
+        package_api._literal_value_has_raw_nested_security_pickle(b"!\x80\x04N", trailing_sample_is_prefix=True) is True
+    )
+    assert (
+        package_api._literal_value_has_raw_nested_security_pickle(b"!\x80\x04N", trailing_sample_is_prefix=False)
+        is False
     )
 
 
@@ -6011,6 +6214,17 @@ def test_storage_literal_text_normalization_bounds_fragment_memory(unit: str) ->
     finally:
         tracemalloc.stop()
     assert peak < 8 * len(text)
+
+
+def test_encoded_nested_pickle_route_bounds_dense_separator_memory() -> None:
+    payload = b"A " * 65536
+    tracemalloc.start()
+    try:
+        assert not package_api._literal_value_has_encoded_nested_security_pickle(payload)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 12 * len(payload)
 
 
 def test_encoded_nested_pickle_route_normalizes_wrapped_tokens() -> None:
@@ -6382,6 +6596,24 @@ def test_raw_nested_literal_routes_extension_before_unknown_opcode() -> None:
 
 def test_raw_nested_literal_preserves_text_marker_after_budget_exhaustion() -> None:
     assert package_api._literal_value_has_raw_nested_security_pickle(_budget_exhausted_truncated_inst_literal())
+
+
+@pytest.mark.parametrize(
+    ("suffix", "raw", "decoded"),
+    [
+        (b"c \x82", False, True),  # Only decoded text skips leading 'c' markers.
+        (b"\x80\x04N.", False, False),
+        (b"\x80\x04ca\nb\n.", True, True),
+        (b"c !ca\nb\n.", True, True),  # No leading candidate. Check the rest of the suffix.
+    ],
+)
+def test_nested_candidate_fallback_preserves_origin(suffix: bytes, raw: bool, decoded: bool) -> None:
+    value = b"c" * package_api._MAX_RAW_NESTED_PICKLE_CANDIDATES + suffix
+    assert package_api._literal_value_has_raw_nested_security_pickle(value) is raw
+    assert (
+        package_api._literal_value_has_raw_nested_security_pickle(value, fail_closed_on_candidate_budget=False)
+        is decoded
+    )
 
 
 def test_raw_nested_structural_fallback_bounds_binary_opcode_candidates(
@@ -7106,6 +7338,25 @@ def test_large_storage_pid_proof_requires_complete_archive_evidence(
     _assert_storage_dangerous_call(report, archive_path)
 
 
+def test_scan_file_keeps_storage_trust_local_to_unique_checkpoint_members(tmp_path: Path) -> None:
+    path = tmp_path / "mixed.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        for prefix in ("", "nested/data/", "duplicate/"):
+            archive.writestr(f"{prefix}data/0", bytes(4))
+            archive.writestr(f"{prefix}version", "3\n")
+            archive.writestr(f"{prefix}data.pkl", _pytorch_storage_persistent_id_payload("0"))
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            archive.writestr("duplicate/data/0", b"cos\nsystem\n(S'x'\ntR.")
+
+    report = scan_file(path)
+
+    assert report.verdict == SafetyVerdict.MALICIOUS
+    _assert_storage_dangerous_call(report, path, "duplicate/data/0")
+    unresolved = [finding.location for finding in report.findings if finding.rule_code == "PERSISTENT_ID"]
+    assert len(unresolved) == 1
+    assert unresolved[0] and unresolved[0].startswith(f"{path}:duplicate/data.pkl ")
+
+
 def test_scan_file_marks_storage_reference_opcode_budget_incomplete(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -7485,6 +7736,28 @@ def test_scan_file_detects_hidden_pytorch_zip_pickle_member_without_data_pickle(
 
     _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS)
     assert list(report.metadata["pickle_files"]) == ["archive/payload"]
+    _assert_storage_dangerous_call(report, archive_path, "archive/payload")
+
+
+def test_scan_file_rechecks_provisional_pytorch_zip_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive_path = tmp_path / "late-member.pt"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("archive/version", "3\n")
+        archive.writestr("archive/clean.pkl", b"N.")
+        archive.writestr("archive/payload", b"cposix\nsystem\n(S'echo hidden'\ntR.")
+
+    is_dir = zipfile.ZipInfo.is_dir
+    # The reader only resolves the hidden member after storage validation.
+    provisional = iter((True, True, True))
+
+    def delayed(info: zipfile.ZipInfo) -> bool:
+        return (info.filename == "archive/payload" and next(provisional, False)) or is_dir(info)
+
+    monkeypatch.setattr(zipfile.ZipInfo, "is_dir", delayed)
+    report = scan_file(archive_path)
+    _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS)
     _assert_storage_dangerous_call(report, archive_path, "archive/payload")
 
 
@@ -7898,27 +8171,21 @@ def test_stream_report_copy_helpers_preserve_private_metadata() -> None:
             bytes_total=None,
             stream_start_offset=0,
         ),
-        package_api._with_truncated_stream_notice(
-            report,
-            source=report.source,
-            bytes_scanned=8,
-            bytes_total=None,
-            max_read_bytes=8,
-            stream_start_offset=0,
-        ),
-        package_api._with_truncated_stream_notice(
-            report,
-            source=report.source,
-            bytes_scanned=8,
-            bytes_total=16,
-            max_read_bytes=8,
-            stream_start_offset=0,
-        ),
-        package_api._with_short_read_error(
-            report,
-            source=report.source,
-            error=package_api._StreamShortReadError(expected_size=16, bytes_read=8, partial_payload=b"partial"),
-            stream_start_offset=0,
+        *(
+            package_api._with_incomplete_stream(
+                report,
+                source=report.source,
+                bytes_read=8,
+                bytes_total=total,
+                limit=8,
+                stream_start_offset=0,
+                status=status,
+            )
+            for total, status in (
+                (None, ScanStatus.INCONCLUSIVE),
+                (16, ScanStatus.INCONCLUSIVE),
+                (16, ScanStatus.ERROR),
+            )
         ),
     )
 
@@ -7940,18 +8207,15 @@ def test_import_report_copies_reset_private_metadata_only_when_changed(monkeypat
         private_metadata={"call_graph_source_fingerprints": {"reusable": True}},
     )
     monkeypatch.setattr(package_api, "_non_allowlisted_import_finding_is_proven_safe", lambda *args, **kwargs: True)
-    proofs: tuple[frozenset[Any], ...] = (frozenset(),) * 7
-    removed = package_api._without_proven_safe_import_findings(report, *proofs, suppress_safe_numpy_reconstruct=False)
+    proofs = package_api._ImportProofs()
+    removed = package_api._without_proven_safe_import_findings(report, proofs)
     appended = package_api._append_untrusted_import_findings(report, [finding])
     assert removed.findings == ()
     assert appended.findings == (finding, finding)
     assert removed.private_metadata == appended.private_metadata == {}
     assert package_api._append_untrusted_import_findings(report, []) is report
     monkeypatch.setattr(package_api, "_non_allowlisted_import_finding_is_proven_safe", lambda *args, **kwargs: False)
-    assert (
-        package_api._without_proven_safe_import_findings(report, *proofs, suppress_safe_numpy_reconstruct=False)
-        is report
-    )
+    assert package_api._without_proven_safe_import_findings(report, proofs) is report
 
 
 def test_scan_stream_scans_partial_bytes_on_short_read() -> None:
@@ -8040,6 +8304,30 @@ def test_scan_stream_does_not_overflow_probe_non_seekable_unknown_size_streams()
     assert any(notice.code == "unbounded_stream_truncated" for notice in report.notices)
 
 
+def test_scan_stream_resolves_deferred_read_policy_before_consuming_unknown_stream() -> None:
+    scanner = PickleScanner()
+    payload = b'cos\nsystem\n(S"inert"\ntR.'
+    policy = PropertyMock(side_effect=[len(payload) + 1, OSError("expired")])
+    with patch.object(ScanOptions, "max_unbounded_stream_read_bytes", policy):
+        report = scanner.scan_stream(io.BytesIO(payload), enrich_call_graph=False)
+
+    _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS)
+    assert any(finding.rule_code == "DANGEROUS_CALL" for finding in report.findings)
+
+
+@pytest.mark.parametrize("size", [None, 2])
+def test_scan_stream_reports_read_policy_failure_before_reading(size: int | None) -> None:
+    scanner = PickleScanner()
+    stream = io.BytesIO(b"N.")
+    policy = PropertyMock(side_effect=OSError("read policy unavailable"))
+    with patch.object(ScanOptions, "max_known_stream_read_bytes", policy):
+        report = scanner.scan_stream(stream, size=size)
+
+    assert stream.tell() == 0
+    _assert_report_state(report, ScanStatus.ERROR, SafetyVerdict.UNKNOWN)
+    assert report.errors[0].category == "io_error"
+
+
 def test_scan_stream_enforces_total_known_stream_read_limit() -> None:
     payload = pickle.dumps(b"a" * 64, protocol=4)
     stream = NoBulkReadStream(payload, max_read_size=8)
@@ -8057,6 +8345,25 @@ def test_scan_stream_enforces_total_known_stream_read_limit() -> None:
     assert notice.details["bytes_scanned"] == 8
     assert report.coverage.bytes_total == len(payload)
     assert stream.max_seen_read_size <= 8
+
+
+def test_scan_stream_resolves_size_before_reading_payload() -> None:
+    payload = b'cos\nsystem\n(S"inert"\ntR.'
+    stream = io.BytesIO(payload)
+
+    class InitialSize(int):
+        def __gt__(self, other: int) -> bool:
+            if stream.tell():
+                raise ValueError("Size only available before streaming starts")
+            return super().__gt__(other)
+
+    scanner = PickleScanner(ScanOptions(max_known_stream_read_bytes=len(payload)))
+    report = scanner.scan_stream(stream, size=InitialSize(len(payload) + 1), enrich_call_graph=False)
+
+    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.MALICIOUS)
+    assert report.coverage.bytes_scanned == len(payload)
+    assert any(finding.rule_code == "DANGEROUS_CALL" for finding in report.findings)
+    assert any(notice.code == "known_stream_truncated" for notice in report.notices)
 
 
 def test_scan_stream_known_size_cap_does_not_report_native_short_read() -> None:
@@ -8230,7 +8537,92 @@ def test_scan_bytes_post_budget_tail_starts_at_budget_boundary() -> None:
     report = scan_bytes(payload, source="budget-tail.pkl", options=ScanOptions(max_opcodes=1))
 
     assert report.status == ScanStatus.INCONCLUSIVE
-    assert any(finding.rule_code == "POST_BUDGET_GLOBAL" for finding in report.findings)
+    hits = [finding for finding in report.findings if finding.rule_code == "POST_BUDGET_GLOBAL"]
+    assert [(hit.details["position"], hit.details["module"], hit.details["name"]) for hit in hits] == [
+        (2, "os", "system")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("prefix", "limit", "slot"),
+    [
+        pytest.param(b"N0N0", 5, 0, id="empty-memo"),
+        pytest.param(b"}200", 5, 0, id="private-dict-alias"),
+        pytest.param(b"Nq\x010\x8c\x01x\x940", 4, 1, id="overwrite-inherited-slot"),
+        pytest.param(b"Nq\x010\x8c\x01x\x940", 1, 1, id="overwrite-tail-slot"),
+    ],
+)
+def test_post_budget_memoize_counts_distinct_public_slots(prefix: bytes, limit: int, slot: int) -> None:
+    payload = b"\x80\x04" + prefix + b"\x8c\x02os\x940h" + bytes([slot]) + b"\x8c\x06system\x93."
+    report = scan_bytes(payload, options=ScanOptions(max_opcodes=limit))
+
+    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.MALICIOUS)
+    hits = [finding for finding in report.findings if finding.rule_code == "POST_BUDGET_GLOBAL"]
+    assert [(hit.details["pattern"], hit.details["position"]) for hit in hits] == [("os\nsystem", len(payload) - 2)]
+    assert not any(notice.code == "post_budget_global_limit" for notice in report.notices)
+
+
+def test_post_budget_overlapping_globals_bound_evidence_and_keep_later_threats() -> None:
+    payload = b"N." + b"c" * 128 + b"\n" + b"A" * 4097 + b"\n" + b"_" * 72 + b"cos\nsystem\n"
+    report = scan_bytes(payload, options=ScanOptions(max_opcodes=1))
+
+    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.MALICIOUS)
+    assert any(notice.code == "opcode_budget" for notice in report.notices)
+    notice = next(notice for notice in report.notices if notice.code == "post_budget_global_limit")
+    assert notice.details["analysis_incomplete"] is True
+    assert "Additional references may be missing" in notice.message
+    hits = [finding for finding in report.findings if finding.rule_code == "POST_BUDGET_GLOBAL"]
+    warnings = [hit for hit in hits if hit.severity == Severity.WARNING]
+    assert warnings
+    assert sum(len(hit.details["module"]) + len(hit.details["name"]) for hit in warnings) <= 256 * 1024
+    assert [hit.details["pattern"] for hit in hits if hit.severity == Severity.CRITICAL] == ["os\nsystem"]
+
+
+@pytest.mark.parametrize("extension_tail", [b".", b")R."])
+def test_post_budget_globals_in_decoded_streams_keep_distinct_symbols(extension_tail: bytes) -> None:
+    prefix = b"\x80\x04N0N0"
+    streams = prefix + b"\x82\x01" + extension_tail + prefix + b"cos\nsystem\n)R."
+    report = scan_bytes(pickle.dumps(streams.hex(), protocol=4), options=ScanOptions(max_opcodes=5))
+
+    hits = [f for f in report.findings if f.rule_code == "POST_BUDGET_GLOBAL"]
+    assert [(f.details["module"], f.details["name"]) for f in hits] == [
+        ("copyreg.extension", "code_1"),
+        ("os", "system"),
+    ]
+    assert hits[1].severity == Severity.CRITICAL
+    assert hits[0].location == hits[1].location
+    assert hits[0].message != hits[1].message
+
+
+def test_post_budget_nested_matches_retain_independent_reduce_evidence() -> None:
+    prefix = b"\x80\x04\x8c\x02os\x8c\x06systemN0"
+    reference = prefix + b"\x93."
+    reduction = prefix + b"cos\nsystem\n)R"
+    report = scan_bytes(pickle.dumps((reference + reduction).hex(), protocol=4), options=ScanOptions(max_opcodes=5))
+
+    hits = [f for f in report.findings if f.rule_code == "POST_BUDGET_GLOBAL"]
+    assert [f.details["nested_details"]["reduce_proximate"] for f in hits] == [False, True]
+    assert hits[0].message != hits[1].message
+
+
+@pytest.mark.parametrize("encoded", [False, True])
+def test_post_budget_references_survive_merging_independent_member_reports(encoded: bool) -> None:
+    def scan_member(tail: bytes) -> Finding:
+        data = b"\x80\x04N0N0" + tail
+        if encoded:
+            data = pickle.dumps(data.hex(), protocol=4)
+        report = scan_bytes(data, source="archive.pt:data.pkl", options=ScanOptions(max_opcodes=5))
+        return next(f for f in report.findings if f.rule_code == "POST_BUDGET_GLOBAL")
+
+    extension = scan_member(b"\x82\x01)R.")
+    system = scan_member(b"cos\nsystem\n)R.")
+    assert extension.location == system.location
+    assert extension.severity == system.severity == Severity.CRITICAL
+    assert extension.message != system.message
+    assert system.message == scan_member(b"cos\nsystem\n)R.").message
+    assert system.message != scan_member(b"cos\nsystem\n.").message
+    assert system.details["name"] == "system"
+    assert "system" not in system.message
 
 
 def test_scan_bytes_post_budget_tail_records_oversized_frame_tamper() -> None:
@@ -14167,6 +14559,40 @@ def test_invalid_position_on_a_duplicate_call_still_reports_incomplete_analysis(
     assert all(error.exception_type == "TypeError" and error.details["analysis_incomplete"] for error in updated.errors)
 
 
+def test_import_origin_warning_survives_invalid_invocation_reference_position(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Origin checks accept a reference with no usable position. Invocation proofs
+    # need a real integer offset and must never treat False as byte offset 0.
+    monkeypatch.setattr(package_api, "import_only_module_requires_origin_review", lambda *_: True)
+    reference = {
+        "module": "missing_module",
+        "name": "Gadget",
+        "import_reference": "missing_module.Gadget",
+        "requires_origin_verification": True,
+        "position": False,
+    }
+    report = PickleReport(
+        source="invalid-import.pkl",
+        status=ScanStatus.COMPLETE,
+        verdict=SafetyVerdict.CLEAN,
+        metadata={
+            "import_references": [reference, reference],
+            "callable_invocations": [{"global_position": 0, "opcode": "REDUCE"}],
+        },
+    )
+
+    updated = package_api._with_call_graph_findings(report)
+
+    _assert_report_state(updated, ScanStatus.INCONCLUSIVE, SafetyVerdict.SUSPICIOUS)
+    assert len(updated.findings) == 1
+    assert updated.findings[0].rule_code == "NON_ALLOWLISTED_GLOBAL"
+    assert updated.findings[0].details["position"] is None
+    assert any(
+        error.details.get("analysis") == "python_import_allowlist_loaded_identity"
+        and error.exception_type == "TypeError"
+        for error in updated.errors
+    )
+
+
 @pytest.mark.parametrize("position", [100, None, False, "0"])
 def test_safe_import_suppression_does_not_cross_invocation_positions(position: int | str | None) -> None:
     reference = ("_xxsubinterpreters", "create")
@@ -14186,12 +14612,13 @@ def test_safe_import_suppression_does_not_cross_invocation_positions(position: i
 
     proven_safe = package_api._non_allowlisted_import_finding_is_proven_safe(
         finding,
-        inert_initialization_modules=frozenset(),
-        trusted_import_references=frozenset({reference}),
-        invoked_global_positions=frozenset({100}),
-        analyzed_invocation_global_positions=frozenset({0}),
-        invocation_load_safe_modules=frozenset({reference[0]}),
-        trusted_reconstruction_global_positions=frozenset({0}),
+        package_api._ImportProofs(
+            trusted_references=frozenset({reference}),
+            invoked_positions=frozenset({100}),
+            analyzed_positions=frozenset({0}),
+            load_safe_modules=frozenset({reference[0]}),
+            reconstruction_positions=frozenset({0}),
+        ),
     )
 
     assert proven_safe is False
@@ -14215,22 +14642,21 @@ def test_source_backed_framework_suppression_requires_contextual_invocation_trus
 
     assert not package_api._non_allowlisted_import_finding_is_proven_safe(
         finding,
-        inert_initialization_modules=frozenset(),
-        trusted_import_references=frozenset({reference}),
-        invoked_global_positions=frozenset({42}),
-        analyzed_invocation_global_positions=frozenset({42}),
-        invocation_load_safe_modules=frozenset({reference[0]}),
-        trusted_reconstruction_global_positions=frozenset(),
+        package_api._ImportProofs(
+            trusted_references=frozenset({reference}),
+            invoked_positions=frozenset({42}),
+            analyzed_positions=frozenset({42}),
+            load_safe_modules=frozenset({reference[0]}),
+        ),
     )
     assert package_api._non_allowlisted_import_finding_is_proven_safe(
         finding,
-        inert_initialization_modules=frozenset(),
-        trusted_import_references=frozenset(),
-        invoked_global_positions=frozenset({42}),
-        analyzed_invocation_global_positions=frozenset({42}),
-        invocation_load_safe_modules=frozenset({reference[0]}),
-        trusted_reconstruction_global_positions=frozenset(),
-        trusted_invocation_global_positions=frozenset({42}),
+        package_api._ImportProofs(
+            invoked_positions=frozenset({42}),
+            analyzed_positions=frozenset({42}),
+            load_safe_modules=frozenset({reference[0]}),
+            trusted_invocation_positions=frozenset({42}),
+        ),
     )
 
 
@@ -15673,6 +16099,40 @@ def test_raw_nested_extension_reduce_candidate_skips_removed_or_shadowed_callabl
     )
 
 
+@pytest.mark.parametrize("operation", [b"e", b"u", b"\x90"])
+def test_extension_batch_uses_receiver_below_innermost_mark(operation: bytes) -> None:
+    prefix = b"N" * 1024 + b"(e" * 512 + b"\x82\x01q\x000"
+    live = prefix + b"h\x00(N" + operation + b"."
+    shadowed = prefix + b"h\x00(N(N" + operation + b"."
+    assert package_api._has_executable_extension_opcode_before_stop(live)
+    assert not package_api._has_executable_extension_opcode_before_stop(shadowed)
+
+
+def test_nested_extension_search_preserves_candidate_order_and_budget() -> None:
+    unknown = b"\x82\x01\xff"
+    live = b"\x84\x01\x00\x00\x00)R."
+    budget = [64]
+    assert package_api._raw_nested_extension_opcode_candidate_has_structural_signal(
+        unknown * 5 + live + unknown, budget
+    )
+    assert budget == [58]
+    budget = [64]
+    assert not package_api._raw_nested_extension_opcode_candidate_has_structural_signal(unknown * 64, budget)
+    assert budget == [0]
+    assert package_api._raw_nested_extension_opcode_candidate_has_structural_signal(unknown * 65, [64])
+
+
+def test_nested_protocol_search_requires_both_bytes_in_probe() -> None:
+    limit = package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES
+    prefix = b"!" * (limit - 2)
+    signal = b"\x80\x02cos\nsystem\n."
+    budget = [1]
+    assert not package_api._raw_nested_binary_protocol_candidate_has_structural_signal(b"!" + prefix + signal, budget)
+    assert budget == [1]
+    assert package_api._raw_nested_binary_protocol_candidate_has_structural_signal(prefix + signal, budget)
+    assert budget == [0]
+
+
 def test_raw_nested_extension_routes_unknown_opcode_when_fail_closed_requested() -> None:
     assert package_api._raw_nested_extension_opcode_candidate_has_structural_signal(
         b"\x82\x01\xff",
@@ -16255,3 +16715,44 @@ def test_scan_file_deferred_probe_budget_retains_exact_skipped_order(
 def _assert_report_state(report: PickleReport, status: ScanStatus, verdict: SafetyVerdict) -> None:
     assert report.status == status, report.errors
     assert report.verdict == verdict
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_pytorch_storage_stream_merge_keeps_charging_after_conflicting_ids(conflict: bool) -> None:
+    first = _pytorch_storage_persistent_id_payload("0")
+    second = _pytorch_storage_persistent_id_payload("0", size_opcode=b"K\x02") if conflict else first
+    budget = [100]
+    payload = first + second + b"N." * 32
+    parsed = package_api._pytorch_storage_keys_from_pickle_bytes(payload, opcode_budget_remaining=budget)
+
+    assert budget == [12]  # Two twelve-opcode storage streams and 32 NONE/STOP pairs.
+    assert parsed.parse_complete is not conflict
+    assert parsed.referenced_keys == (set() if conflict else {"0"})
+    assert len(parsed.storage_global_positions) == (0 if conflict else 2)
+
+
+def test_scan_file_recognizes_data_pickle_before_provider_suffix_filter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "records.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("a/version", b"3\n")
+        archive.writestr("a/safe.pkl", b"N.")
+        archive.writestr("a/data.pkl", b"\x880cos\nsystem\n)R.")
+
+    class MemberName(str):
+        def lower(self) -> str:
+            return MemberName(super().lower())
+
+        def endswith(self, suffix: Any, *args: Any) -> bool:
+            return isinstance(suffix, str) and super().endswith(suffix, *args)
+
+    class Reader(zipfile.ZipFile):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.getinfo("a/data.pkl").filename = MemberName("a/data.pkl")
+
+    monkeypatch.setattr(zipfile, "ZipFile", Reader)
+    report = scan_file(path, enrich_call_graph=False)
+    _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS)
+    _assert_critical_system_finding(report)

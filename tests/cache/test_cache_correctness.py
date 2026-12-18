@@ -44,6 +44,7 @@ from modelaudit_picklescan.call_graph import _source_resolution_context as _pick
 
 from modelaudit.cache import CacheManager, get_cache_manager, reset_cache_manager
 from modelaudit.cache import scan_results_cache as scan_results_cache_module
+from modelaudit.cache.adaptive_cache_keys import AdaptiveCacheKeyGenerator
 from modelaudit.cache.batch_operations import BatchCacheOperations
 from modelaudit.cache.optimized_config import (
     build_cache_version_context,
@@ -2438,6 +2439,12 @@ def test_cache_manager_forwards_stat_to_existing_cache_api(
         return override_expected, override_identity
 
     monkeypatch.setattr(cache_manager, "get_cached_result_with_identity", legacy_manager_lookup)
+    # An adapter may implement get_cached_result by calling get_cached_result_with_stat.
+    monkeypatch.setattr(
+        cache_manager,
+        "get_cached_result",
+        lambda *_args, **_kwargs: pytest.fail("stat fallback re-entered the adapter"),
+    )
     monkeypatch.setattr(
         "modelaudit.cache.cache_manager.cached_scan_result_dependencies_available",
         lambda _result: False,
@@ -4455,6 +4462,24 @@ def test_scan_cache_validates_private_fingerprints_without_public_metadata(tmp_p
     assert cache.get_cached_result(str(file_path), version_context=version_context) is None
 
 
+@pytest.mark.parametrize("with_path", [True, False])
+def test_cache_by_key_rejects_previous_schema(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_path: bool) -> None:
+    path = str(_make_cacheable_file(tmp_path))
+    cache = ScanResultsCache(str(tmp_path / "cache"))
+    context = {"plugin": "custom"}
+    expected = {"checks": [], "issues": [], "metadata": {}, "scanner": "test", "success": True}
+    source = path if with_path else None
+    with monkeypatch.context() as old:
+        old.setattr(scan_results_cache_module, "CACHE_SCHEMA_VERSION", "legacy")
+        assert cache.store_result(path, expected, version_context=context, **_identity_kwargs(cache, path))
+        key = cache.generate_cache_key(path, version_context=context)
+        assert key is not None
+        assert cache.get_cached_result_by_key(key, file_path=source, version_context=context) == expected
+
+    assert cache.get_cached_result(path, version_context=context) is None
+    assert cache.get_cached_result_by_key(key, file_path=source, version_context=context) is None
+
+
 def test_scan_cache_by_key_invalidates_private_call_graph_source_fingerprint_change(tmp_path: Path) -> None:
     source_path = tmp_path / "helper.py"
     source_path.write_text("def entrypoint():\n    return 1\n")
@@ -4826,6 +4851,94 @@ def test_get_cache_manager_reenables_cache_subsystems(tmp_path: Path) -> None:
     assert batch_ops.get_batch_stats()["enabled"] is True
 
 
+@pytest.mark.parametrize("threshold", [1, 10 * 1024 * 1024])
+def test_cache_keys_follow_renames_and_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, threshold: int
+) -> None:
+    cache = ScanResultsCache(str(tmp_path / "cache"))
+    cache.key_generator.CONTENT_HASH_THRESHOLD = threshold
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.chdir(tmp_path)
+    model = _make_cacheable_file(tmp_path, name="weights.bin")
+    original = cache.generate_cache_key(model.name)
+    renamed = model.rename(tmp_path / "weights.pt")
+    updated = cache.generate_cache_key(renamed.name)
+    renamed.rename(other / renamed.name)
+    monkeypatch.chdir(other)
+    moved = cache.generate_cache_key(renamed.name)
+    assert original is not None and updated is not None and moved is not None
+    assert len({original, updated, moved}) == 3
+
+
+def test_repeated_key_generation_sees_changed_content(tmp_path: Path) -> None:
+    generator = AdaptiveCacheKeyGenerator()
+    generator.CONTENT_HASH_THRESHOLD = 1
+    path = tmp_path / "model.bin"
+    path.write_bytes(b"clean")
+    original = path.stat()
+    key = generator.generate_key(str(path))
+    path.write_bytes(b"evil!")
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert generator.generate_key(str(path)) != key
+
+
+def test_batch_lookup_deduplicates_paths_and_isolates_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = CacheManager(str(tmp_path / "cache"))
+    assert manager.cache is not None
+    good = str(_make_cacheable_file(tmp_path, name="good.bin"))
+    bad = str(_make_cacheable_file(tmp_path, name="bad.bin"))
+    no_key = str(_make_cacheable_file(tmp_path, name="no_key.bin"))
+    generate = manager.cache.generate_cache_key
+
+    def key(path: str, **kwargs: Any) -> str | None:
+        if path == no_key:
+            raise OSError("unavailable key")
+        return generate(path, **kwargs)
+
+    monkeypatch.setattr(manager.cache, "generate_cache_key", key)
+    calls: list[str] = []
+
+    def lookup(key: str, *, file_path: str, **kwargs: Any) -> dict[str, bool]:
+        calls.append(file_path)
+        if file_path == bad:
+            raise OSError("unreadable")
+        return {"success": True}
+
+    monkeypatch.setattr(manager.cache, "get_cached_result_by_key", lookup)
+    result = BatchCacheOperations(manager).batch_lookup([bad, no_key, good, good])
+    assert result == {bad: None, no_key: None, good: {"success": True}}
+    assert sorted(calls) == sorted([bad, good])
+
+
+def test_batch_lookup_uses_caller_config(tmp_path: Path) -> None:
+    caller = threading.current_thread()
+
+    class Config(dict[str, bool]):
+        def items(self) -> Any:
+            return {"check_secrets": threading.current_thread() is caller}.items()
+
+    path = str(_make_cacheable_file(tmp_path))
+    manager = CacheManager(str(tmp_path / "cache"))
+    assert manager.cache is not None
+    for enabled in (False, True):
+        identity = _identity_kwargs(manager.cache, path)
+        try:
+            assert manager.store_result(
+                path,
+                {"success": True, "checked": enabled},
+                version_context={"scan_config": {"check_secrets": enabled}},
+                **identity,
+            )
+        finally:
+            manager.cache.release_ancestor_identity(identity["expected_ancestor_identity"])
+
+    context = {"scan_config": Config(check_secrets=False)}
+    expected = {"success": True, "checked": True}
+    assert manager.get_cached_result(path, version_context=context) == expected
+    assert BatchCacheOperations(manager).batch_lookup([path], version_context=context) == {path: expected}
+
+
 def test_batch_lookup_returns_cached_entries(tmp_path: Path) -> None:
     file_path = _make_cacheable_file(tmp_path)
     cache_dir = tmp_path / "cache"
@@ -4846,6 +4959,80 @@ def test_batch_lookup_returns_cached_entries(tmp_path: Path) -> None:
     cached_results = batch_ops.batch_lookup([str(file_path)], version_context=version_context)
 
     assert cached_results[str(file_path)] == expected
+
+
+@pytest.mark.parametrize("malformed", ["null", '{"file_info":null}'])
+def test_path_lookup_discards_malformed_cached_identity(tmp_path: Path, malformed: str) -> None:
+    source = str(_make_cacheable_file(tmp_path))
+    cache = ScanResultsCache(str(tmp_path / "cache"))
+    key = cache.generate_cache_key(source)
+    assert key is not None
+    entry = cache._get_cache_file_path(key)
+    entry.parent.mkdir(parents=True)
+    entry.write_text(malformed, encoding="utf-8")
+
+    assert cache.get_cached_result(source) is None
+    assert not entry.exists()
+
+
+def test_cache_stats_and_cleanup_without_metadata_file(tmp_path: Path) -> None:
+    cache = ScanResultsCache(str(tmp_path / "cache"))
+    cache.metadata_file.unlink()
+    stale = cache.cache_dir / "ab" / "cd" / "stale.json"
+    stale.parent.mkdir(parents=True)
+    stale.write_text(json.dumps({"cache_metadata": {"last_access": 0}}))
+    (stale.parent / "broken.json").write_text("{")
+    fresh = cache.cache_dir / "fresh.json"
+    fresh.write_text(json.dumps({"cache_metadata": {"last_access": time.time()}}))
+    other = cache.cache_dir / "other.tmp"
+    other.write_bytes(b"123")
+
+    assert cache.get_cache_stats()["total_entries"] == 3
+    assert cache.cleanup_old_entries() == 2
+    assert not stale.parent.parent.exists()
+    assert fresh.exists() and other.exists()
+    stats = cache.get_cache_stats()
+    assert stats["total_entries"] == 1
+    assert stats["total_size_mb"] == (fresh.stat().st_size + 3) / (1024 * 1024)
+
+
+def test_batch_lookup_skips_identity_capture_on_small_cold_miss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = str(_make_cacheable_file(tmp_path))
+    manager = CacheManager(str(tmp_path / "cache"))
+    assert manager.cache is not None
+    monkeypatch.setattr(manager.cache, "_capture_lookup_identity", lambda *_: pytest.fail("unnecessary digest"))
+    assert BatchCacheOperations(manager).batch_lookup([path]) == {path: None}
+
+
+def test_batch_metadata_prefetch_does_not_read_contents(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = str(_make_cacheable_file(tmp_path))
+    manager = CacheManager(str(tmp_path / "cache"))
+    assert manager.key_generator is not None
+    manager.key_generator.CONTENT_HASH_THRESHOLD = 1
+    monkeypatch.setattr(manager.key_generator.hasher, "hash_file", lambda *_: pytest.fail("unexpected file read"))
+    BatchCacheOperations(manager).prefetch_cache_metadata([str(tmp_path / "missing"), path])
+
+
+@pytest.mark.parametrize("missing", ["zip", "keras_zip"])
+def test_batch_lookup_rechecks_scanner_dependencies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    from modelaudit.scanners import _registry
+
+    path = str(_make_cacheable_file(tmp_path))
+    manager = CacheManager(str(tmp_path / "cache"))
+    assert manager.cache is not None
+    batch = BatchCacheOperations(manager)
+    cached = {"scanner": "zip", "success": True, "metadata": {"scanner_dependency_ids": ["keras_zip"]}}
+    assert manager.store_result(path, cached, **_identity_kwargs(manager.cache, path))
+    assert batch.batch_lookup([path]) == {path: cached}
+
+    original_load = _registry._load_scanner
+    monkeypatch.setattr(_registry, "_load_scanner", lambda name: None if name == missing else original_load(name))
+    assert manager.get_cached_result(path) is None
+    assert batch.batch_lookup([path]) == {path: None}
 
 
 def test_batch_lookup_rejects_transient_clean_hash_for_malicious_final_bytes(
@@ -4958,22 +5145,79 @@ def test_batch_store_skips_results_without_scanned_identity(tmp_path: Path) -> N
     assert cache_manager.get_stats()["total_entries"] == 0
 
 
-def test_batch_store_persists_bound_result(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", ["plain", "false", "no-truth"])
+def test_batch_store_persists_bound_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    class Identities(dict[str, scan_results_cache_module.ScannedFileIdentity]):
+        def __bool__(self) -> bool:
+            if mode == "no-truth":
+                raise AssertionError("Unexpected truth test")
+            return mode != "false"
+
     file_path = _make_cacheable_file(tmp_path)
     cache_manager = get_cache_manager(str(tmp_path / "cache"), enabled=True)
     assert cache_manager.cache is not None
     file_identity = cache_manager.cache.capture_file_identity(str(file_path))
+    identities = {str(file_path): file_identity}
+    released = _record_identity_releases(monkeypatch, cache_manager.cache)
     batch_ops = BatchCacheOperations(cache_manager)
     expected = {"checks": [], "issues": [], "metadata": {}, "scanner": "test", "success": True}
 
     assert (
         batch_ops.batch_store(
             [(str(file_path), expected, 10)],
-            expected_file_identities={str(file_path): file_identity},
+            expected_file_identities=identities if mode == "plain" else Identities(identities),
         )
         == 1
     )
+    assert any(identity is file_identity[-1] for identity in released)
     assert cache_manager.get_stats()["total_entries"] == 1
+
+
+def test_batch_store_binds_report_on_caller(tmp_path: Path) -> None:
+    caller = threading.current_thread()
+
+    class Row(tuple[str, dict[str, Any], int]):
+        def __iter__(self) -> Iterator[Any]:
+            yield self[0]
+            yield self[1] if threading.current_thread() is caller else {"issues": []}
+            yield self[2]
+
+    path = str(_make_cacheable_file(tmp_path))
+    manager = CacheManager(str(tmp_path / "cache"))
+    assert manager.cache is not None
+    report = {"issues": [{"severity": "critical", "message": "test finding"}]}
+    identities = {path: manager.cache.capture_file_identity(path)}
+    assert (
+        BatchCacheOperations(manager).batch_store([Row((path, report, 10))], expected_file_identities=identities) == 1
+    )
+    stored = manager.get_cached_result(path)
+    assert stored is not None and stored["issues"] == report["issues"]
+
+
+def test_batch_store_binds_identity_before_scheduling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = _make_cacheable_file(tmp_path)
+    manager = CacheManager(str(tmp_path / "cache"))
+    assert manager.cache is not None
+    cache = manager.cache
+    original = cache.capture_file_identity(str(path))
+    identities = {str(path): original}
+    submit = ThreadPoolExecutor.submit
+
+    def replace_before_dispatch(pool: ThreadPoolExecutor, *args: Any, **kwargs: Any) -> Future[Any]:
+        # A new scan can replace both file and binding before the worker gets CPU.
+        path.write_bytes(b"changed" * 512)
+        identities[str(path)] = cache.capture_file_identity(str(path))
+        return submit(pool, *args, **kwargs)
+
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", replace_before_dispatch)
+    try:
+        stored = BatchCacheOperations(manager).batch_store(
+            [(str(path), {"verdict": "clean"}, 10)], expected_file_identities=identities
+        )
+        assert manager.get_cached_result(str(path)) is None
+        assert stored == 0
+    finally:
+        cache.release_ancestor_identity(original[-1])
 
 
 def test_batch_store_rejects_replaced_file_identity(tmp_path: Path) -> None:
@@ -5589,3 +5833,92 @@ def test_darwin_read_attribute_queue_tracks_new_descriptor_after_capture_retry(
     assert injected_changes == 1
     assert len(monitor_descriptors) >= 2
     assert monitor_descriptors[0] != monitor_descriptors[1]
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"shard_family_incomplete": True},
+        {"findings": [{"findings": [], "details": {"analysis_incomplete": True}}]},
+    ],
+)
+def test_cached_scan_rechecks_incomplete_members(tmp_path: Path, details: dict[str, Any]) -> None:
+    record = {"status": "skipped", "details": details, "message": "Incomplete probe"}
+    _assert_dict_result_cacheability(tmp_path, {"success": True, "checks": [record]}, cacheable=False)
+
+
+def test_cache_rejects_incomplete_findings_with_copied_details(tmp_path: Path) -> None:
+    class Finding(dict[str, Any]):
+        def get(self, key: str, default: Any = None, /) -> Any:
+            value = super().get(key, default)
+            return value.copy() if key == "details" else value
+
+    # Earlier temporary copies can release their IDs before the next lookup.
+    findings = [Finding(details={"analysis_incomplete": True}), Finding(details={})]
+    _assert_dict_result_cacheability(tmp_path, {"success": True, "metadata": {"findings": findings}}, cacheable=False)
+
+
+def test_cache_declines_dynamic_metadata_without_reading_it() -> None:
+    from modelaudit.cache.cache_policy import should_cache_scan_result
+
+    class Snapshot(dict[str, Any]):
+        def get(self, key: str, default: Any = None, /) -> Any:
+            raise AssertionError("A plugin could return a new copy on every read")
+
+    class NoComparison(type):
+        def __eq__(cls, other: object) -> bool:
+            raise AssertionError("Collection type checks must not dispatch to plugin equality")
+
+    class Findings(list[dict[str, Any]], metaclass=NoComparison):
+        def __iter__(self) -> Iterator[dict[str, Any]]:
+            raise AssertionError("A plugin iterator may be unbounded")
+
+    assert not should_cache_scan_result({"metadata": Snapshot()})
+    assert not should_cache_scan_result({"metadata": {"details": Snapshot()}})
+    assert not should_cache_scan_result({"metadata": {"findings": Findings()}})
+
+
+def test_cache_checks_shared_plain_collections_once() -> None:
+    from modelaudit.cache.cache_policy import should_cache_scan_result
+
+    records: list[dict[str, Any]] = [{}]
+    records.extend({"findings": records} for _ in range(128))
+    report = {"metadata": {"findings": records}}
+    assert should_cache_scan_result(report)
+    records[0]["analysis_incomplete"] = True
+    assert not should_cache_scan_result(report)
+
+
+def test_cache_accepts_large_plain_findings() -> None:
+    from modelaudit.cache.cache_policy import should_cache_scan_result
+
+    records: list[dict[str, Any]] = [{} for _ in range(4097)]
+    assert should_cache_scan_result({"success": True, "metadata": {"findings": records}})
+
+
+def test_cache_rechecks_findings_with_a_reused_iterator_buffer(tmp_path: Path) -> None:
+    class Findings(list[dict[str, Any]]):
+        def __iter__(self) -> Iterator[dict[str, Any]]:
+            current: dict[str, Any] = {}
+            for row in super().__iter__():
+                current.clear()
+                current.update(row)
+                yield current
+
+    findings = Findings([{"details": {"analysis_incomplete": True}}, {}])
+    _assert_dict_result_cacheability(tmp_path, {"success": True, "metadata": {"findings": findings}}, cacheable=False)
+
+
+def test_cache_rechecks_findings_with_a_reused_details_buffer(tmp_path: Path) -> None:
+    current: dict[str, Any] = {}
+
+    class Finding(dict[str, Any]):
+        def get(self, key: str, default: Any = None, /) -> Any:
+            if key != "details":
+                return super().get(key, default)
+            current.clear()
+            current.update(self[key])
+            return current
+
+    findings = [Finding(details={"analysis_incomplete": True}), Finding(details={})]
+    _assert_dict_result_cacheability(tmp_path, {"success": True, "metadata": {"findings": findings}}, cacheable=False)

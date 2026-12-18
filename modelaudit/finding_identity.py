@@ -1,9 +1,27 @@
 """Retain producer-derived identity inputs separately from displayed evidence."""
 
+from collections.abc import Mapping
 from typing import Any
 
 _FIELDS = frozenset({"message", "location", "type", "rule_code", "name"})
 _DETAIL_FIELDS = frozenset({"evidence_fingerprint", "zip_entry_id", "zip_entry", "check_consolidation_key"})
+
+
+def post_budget_global_key(details: dict[str, Any]) -> tuple[str, str, bool, int] | None:
+    """Use the symbol at a shared opcode offset, independent of its display number."""
+    code = details.get("pickle_rule_code")
+    if type(code) is not str or code != "POST_BUDGET_GLOBAL":
+        return None
+    module, name = details.get("module"), details.get("name")
+    if type(module) is not str or type(name) is not str:
+        return None
+    # PickleScan promotes the symbol, but leaves proximity on the innermost finding.
+    seen: set[int] = set()
+    while isinstance(nested := details.get("nested_details"), dict) and id(nested) not in seen:
+        seen.add(id(nested))
+        details = nested
+    # Archive rewriting can put a direct and a nested reference at the same location.
+    return module, name, details.get("reduce_proximate") is True, len(seen)
 
 
 def readme_adjusted_occurrence(details: dict[str, Any]) -> str | int | None:
@@ -19,7 +37,8 @@ def readme_adjusted_occurrence(details: dict[str, Any]) -> str | int | None:
 
 def finding_identity(record: Any) -> Any:
     """Return an identity copy, accepting only producer-stamped record metadata."""
-    metadata = record.get("finding_identity") if isinstance(record, dict) else getattr(record, "finding_identity", None)
+    mapping = isinstance(record, Mapping)
+    metadata = record.get("finding_identity") if mapping else getattr(record, "finding_identity", None)
     if not isinstance(metadata, dict):
         return record
     producer = metadata.get("producer")
@@ -39,12 +58,12 @@ def finding_identity(record: Any) -> Any:
     }
     details = fields.get("details")
     if isinstance(details, dict):
-        original = record.get("details", {}) if isinstance(record, dict) else record.details
+        original = record.get("details", {}) if mapping else record.details
         updates["details"] = {
             **(original if isinstance(original, dict) else {}),
             **{name: value for name, value in details.items() if name in _DETAIL_FIELDS and isinstance(value, str)},
         }
-    return {**record, **updates} if isinstance(record, dict) else record.model_copy(update=updates)
+    return {**record, **updates} if mapping else record.model_copy(update=updates)
 
 
 def preserve_finding_identity(record: Any, producer: str, **fields: Any) -> None:

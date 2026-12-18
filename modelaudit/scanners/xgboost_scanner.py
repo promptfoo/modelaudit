@@ -20,29 +20,21 @@ Security Focus:
 
 import base64
 import binascii
-import importlib.util
 import json
-import logging
 import os
 import re
 import struct
-import subprocess
-import sys
-import tempfile
 from io import BytesIO
 from typing import Any, ClassVar, cast
 
 from ..scanner_selection import add_scanner_selection_skip_check, policy_from_config
 from ..utils.file.detection import (
     _classify_initial_pickle_security_signal,
-    has_jax_json_checkpoint_structure,
-    huggingface_tokenizer_json_has_jax_route_evidence,
     is_huggingface_tokenizer_json_file,
     is_sentencepiece_model_proto_file,
 )
+from ._json_overlap import scan_json_overlaps
 from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, IssueSeverity, ScanResult
-
-logger = logging.getLogger(__name__)
 
 # Precompiled regex patterns for performance
 SUSPICIOUS_JSON_PATTERNS = [
@@ -90,11 +82,6 @@ def configure_content_routed_json_scan(config: dict[str, Any], *, max_bytes: int
         if isinstance(value, int) and not isinstance(value, bool) and value > 0:
             limits.append(value)
     config["max_file_read_size"] = min(limits)
-
-
-def _check_xgboost_available() -> bool:
-    """Check if XGBoost package is available."""
-    return importlib.util.find_spec("xgboost") is not None
 
 
 def _check_ubjson_available() -> bool:
@@ -326,16 +313,12 @@ class XGBoostScanner(BaseScanner):
         "binary_structure_unrecognized": "xgboost_binary_structure_unrecognized",
         "binary_analysis_failed": "xgboost_binary_analysis_failed",
         "binary_pickle_spoof": "xgboost_binary_pickle_spoof",
-        "binary_load_dependency_missing": "xgboost_binary_load_dependency_missing",
-        "binary_load_failed": "xgboost_binary_load_failed",
-        "binary_load_timeout": "xgboost_binary_load_timeout",
-        "binary_load_exception": "xgboost_binary_load_exception",
+        "binary_load_unsupported": "xgboost_binary_load_unsupported",
         "read_failed": "xgboost_read_failed",
     }
 
     def __init__(self, config: dict[str, Any] | None = None):
         super().__init__(config)
-        self.enable_xgb_loading = self._get_bool_config("enable_xgb_loading", False)
         self.max_num_trees = self.config.get("max_num_trees", 10000)
         self.max_tree_depth = self.config.get("max_tree_depth", 1000)
 
@@ -573,7 +556,7 @@ class XGBoostScanner(BaseScanner):
             )
 
             self.scan_parsed_json_security(path, model_data, result)
-            self._scan_filename_owned_json_overlap(path, result, model_data)
+            scan_json_overlaps(path, result, self.config, model_data, from_xgboost=True)
             self._record_duplicate_mxnet_root_keys(duplicate_mxnet_root_keys, result, path)
             self._record_mxnet_symbol_overlap(
                 model_data,
@@ -594,7 +577,7 @@ class XGBoostScanner(BaseScanner):
                 why="Malformed JSON may indicate file corruption or crafted exploit",
             )
             self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["json_parse_failed"])
-            self._scan_filename_owned_json_overlap(path, result)
+            scan_json_overlaps(path, result, self.config, from_xgboost=True)
         except OSError as e:
             self._record_read_failure(path, result, e)
         except Exception as e:
@@ -607,7 +590,7 @@ class XGBoostScanner(BaseScanner):
                 details={"exception": str(e)},
             )
             self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["json_analysis_failed"])
-            self._scan_filename_owned_json_overlap(path, result)
+            scan_json_overlaps(path, result, self.config, from_xgboost=True)
 
     def _compose_content_routed_mxnet_params_security(self, path: str, result: ScanResult) -> bool:
         """Preserve raw params checks before JSON decoding can fail or shadow content."""
@@ -619,99 +602,14 @@ class XGBoostScanner(BaseScanner):
         from .mxnet_scanner import MXNetScanner
 
         scanner_selection = policy_from_config(self.config)
-        if scanner_selection.allows("mxnet"):
+        if scanner_selection.allows_embedded("mxnet", result, path, context="overlapping JSON analysis"):
             MXNetScanner(config=self.config).scan_params_file_security(path, result)
-        elif scanner_selection.active:
-            add_scanner_selection_skip_check(
-                result,
-                path,
-                "mxnet",
-                scanner_selection,
-                context="overlapping JSON analysis",
-            )
         return True
 
     def scan_parsed_json_security(self, path: str, data: dict[str, Any], result: ScanResult) -> None:
         """Apply XGBoost JSON-specific security checks to an already parsed overlap."""
         self._validate_xgboost_json_schema(data, result, path)
         self._check_json_for_malicious_content(data, result, path)
-
-    def _merge_filename_owned_result(self, result: ScanResult, owner_result: ScanResult) -> None:
-        """Merge an owner scan without dropping existing incomplete-coverage reasons."""
-        existing_reasons = list(result.metadata.get("scan_outcome_reasons", []))
-        result.merge(owner_result)
-        for reason in existing_reasons:
-            self._mark_inconclusive_scan_result(result, reason)
-
-    def _scan_filename_owned_json_overlap(
-        self,
-        path: str,
-        result: ScanResult,
-        parsed_payload: object | None = None,
-    ) -> None:
-        """Preserve additional JSON analyses for XGBoost-shaped content."""
-        from .jax_checkpoint_scanner import (
-            JAX_SKIP_JINJA_JSON_OVERLAP_CONFIG_KEY,
-            JAX_SKIP_XGBOOST_JSON_OVERLAP_CONFIG_KEY,
-            JaxCheckpointScanner,
-        )
-        from .jinja2_template_scanner import JINJA_SKIP_JAX_JSON_OVERLAP_CONFIG_KEY, Jinja2TemplateScanner
-        from .manifest_scanner import ManifestScanner
-
-        scanner_selection = policy_from_config(self.config)
-        jax_overlap_handled = False
-        has_jax_overlap = parsed_payload is not None and has_jax_json_checkpoint_structure(parsed_payload)
-        if parsed_payload is None:
-            has_jax_overlap = huggingface_tokenizer_json_has_jax_route_evidence(path)
-        if self.config.get(XGBOOST_SKIP_JAX_JSON_OVERLAP_CONFIG_KEY) is not True and has_jax_overlap:
-            jax_overlap_handled = True
-            if scanner_selection.allows("jax_checkpoint"):
-                jax_config = dict(self.config)
-                jax_config[JAX_SKIP_JINJA_JSON_OVERLAP_CONFIG_KEY] = True
-                jax_config[JAX_SKIP_XGBOOST_JSON_OVERLAP_CONFIG_KEY] = True
-                self._merge_filename_owned_result(result, JaxCheckpointScanner(config=jax_config).scan(path))
-            elif scanner_selection.active:
-                add_scanner_selection_skip_check(
-                    result,
-                    path,
-                    "jax_checkpoint",
-                    scanner_selection,
-                    context="overlapping JAX JSON analysis",
-                )
-        manifest_covered_templates = False
-        if ManifestScanner.can_handle(path):
-            if scanner_selection.allows("manifest"):
-                manifest_result = ManifestScanner(config=self.config).scan(path)
-                self._merge_filename_owned_result(result, manifest_result)
-                manifest_covered_templates = manifest_result.metadata.get("analysis_incomplete") is not True
-            elif scanner_selection.active:
-                add_scanner_selection_skip_check(
-                    result,
-                    path,
-                    "manifest",
-                    scanner_selection,
-                    context="overlapping manifest JSON analysis",
-                )
-        if (
-            self.config.get(XGBOOST_SKIP_JINJA_JSON_OVERLAP_CONFIG_KEY) is not True
-            and not manifest_covered_templates
-            and Jinja2TemplateScanner.can_handle(path)
-        ):
-            if scanner_selection.allows("jinja2_template"):
-                jinja_config = dict(self.config)
-                if jax_overlap_handled:
-                    jinja_config[JINJA_SKIP_JAX_JSON_OVERLAP_CONFIG_KEY] = True
-                else:
-                    jinja_config[JAX_SKIP_XGBOOST_JSON_OVERLAP_CONFIG_KEY] = True
-                self._merge_filename_owned_result(result, Jinja2TemplateScanner(config=jinja_config).scan(path))
-            elif scanner_selection.active:
-                add_scanner_selection_skip_check(
-                    result,
-                    path,
-                    "jinja2_template",
-                    scanner_selection,
-                    context="overlapping Jinja JSON analysis",
-                )
 
     def _record_duplicate_mxnet_root_keys(self, duplicate_keys: set[str], result: ScanResult, path: str) -> None:
         """Fail closed when JSON key shadowing can discard MXNet graph content."""
@@ -873,20 +771,15 @@ class XGBoostScanner(BaseScanner):
                 return
 
             # Modern XGBoost (2.0+) saves .bst files in UBJSON format by default.
-            # Route to the UBJ scanner when the decoder is available; otherwise
-            # fail closed while still attempting the optional XGBoost load.
             file_ext = os.path.splitext(path)[1].lower()
-            is_ubjson = self._is_ubjson_file(path, require_strong_marker=file_ext not in {".bst", ".model"})
-            if is_ubjson:
-                if _check_ubjson_available():
+            load_requested = self._get_bool_config("enable_xgb_loading", False)
+            if self._is_ubjson_file(path, require_strong_marker=file_ext not in {".bst", ".model"}):
+                if load_requested and not _check_ubjson_available():
+                    # Preserve the resource-limit diagnostics from the former loader fallback.
+                    self._record_missing_ubjson_dependency(path, result)
+                    self._read_ubjson_for_safe_decode(path, result)
+                else:
                     self._scan_ubj_model(path, result)
-                    return
-
-                self._record_missing_ubjson_dependency(path, result)
-                if self.enable_xgb_loading:
-                    if self._read_ubjson_for_safe_decode(path, result) is None:
-                        return
-                    self._safe_xgboost_load(path, result)
                 return
 
             # Basic binary structure validation
@@ -894,9 +787,16 @@ class XGBoostScanner(BaseScanner):
             if self._INCONCLUSIVE_REASONS["read_failed"] in result.metadata.get("scan_outcome_reasons", []):
                 return
 
-            # Attempt safe XGBoost loading if enabled
-            if self.enable_xgb_loading:
-                self._safe_xgboost_load(path, result)
+            # Never report a requested compatibility test as having succeeded.
+            if load_requested:
+                result.add_check(
+                    name="XGBoost Loading",
+                    passed=False,
+                    message="Native loading is no longer supported. Remove enable_xgb_loading for static scans.",
+                    severity=IssueSeverity.INFO,
+                    location=path,
+                )
+                self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["binary_load_unsupported"])
             else:
                 result.add_check(
                     name="XGBoost Loading",
@@ -925,17 +825,17 @@ class XGBoostScanner(BaseScanner):
             name="UBJSON Library Check",
             passed=False,
             message=(
-                "Cannot scan UBJ file: ubjson package is not installed. "
-                "Install with 'pip install ubjson' to enable scanning."
+                "Cannot scan UBJ file: py-ubjson package is not installed. "
+                "Install with 'pip install py-ubjson' to enable scanning."
             ),
             severity=IssueSeverity.INFO,
             location=path,
             details={
-                "required_package": "ubjson",
-                "install_command": "pip install ubjson",
+                "required_package": "py-ubjson",
+                "install_command": "pip install py-ubjson",
                 "detected_format": "ubjson",
             },
-            why="UBJ file scanning requires the ubjson package to decode Universal Binary JSON format",
+            why="UBJ file scanning requires the py-ubjson package to decode Universal Binary JSON format",
         )
         self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["ubj_dependency_missing"])
 
@@ -1019,227 +919,132 @@ class XGBoostScanner(BaseScanner):
             self._mark_inconclusive_scan_result(result, reason)
             return
 
-        # Check learner parameters for sanity
-        self._validate_learner_parameters(learner, result, path)
-
-    def _validate_learner_parameters(self, learner: dict[str, Any], result: ScanResult, path: str) -> None:
-        """Validate XGBoost learner parameters for suspicious values."""
-        # Check for gradient booster
-        gradient_booster = learner.get("gradient_booster")
-        if "gradient_booster" in learner and not isinstance(gradient_booster, dict):
-            self._record_invalid_json_structure(
-                result,
-                path,
-                field="learner.gradient_booster",
-                expected_type="dict",
-                value=gradient_booster,
-            )
-        elif isinstance(gradient_booster, dict):
-            model = gradient_booster.get("model")
-            if "model" in gradient_booster and not isinstance(model, dict):
-                self._record_invalid_json_structure(
-                    result,
-                    path,
-                    field="learner.gradient_booster.model",
-                    expected_type="dict",
-                    value=model,
-                )
-            elif isinstance(model, dict):
-                # Check number of trees
-                trees = model.get("trees", [])
-                if not isinstance(trees, list):
-                    self._record_invalid_json_structure(
-                        result,
-                        path,
-                        field="learner.gradient_booster.model.trees",
-                        expected_type="list",
-                        value=trees,
-                    )
-                else:
-                    num_trees = len(trees)
-                    if num_trees > self.max_num_trees:
-                        result.add_check(
-                            name="Tree Count Validation",
-                            passed=False,
-                            message=f"Large number of trees detected: {num_trees} (threshold: {self.max_num_trees})",
-                            severity=IssueSeverity.INFO,
-                            location=path,
-                            details={"num_trees": num_trees, "max_trees": self.max_num_trees},
-                            why=(
-                                "Large tree counts may impact performance but are often legitimate in production models"
-                            ),
-                        )
-
-                    self._validate_tree_structures(trees, result, path)
-
-        # Check learner model parameters
+        self._validate_booster(learner, result, path)
         params = learner.get("learner_model_param", {})
         if isinstance(params, dict):
             self._validate_model_parameters(params, result, path)
 
-    def _validate_tree_structures(self, trees: list[Any], result: ScanResult, path: str) -> None:
-        """Validate individual tree structures for anomalies."""
-        invalid_tree_count = 0
-        invalid_tree_examples: list[dict[str, str]] = []
-        over_depth_trees: list[tuple[int, int]] = []
-        for i, tree in enumerate(trees):
-            if not isinstance(tree, dict):
-                invalid_tree_count = self._collect_invalid_tree_structure(
-                    invalid_tree_examples,
-                    invalid_tree_count,
-                    field=f"learner.gradient_booster.model.trees[{i}]",
-                    expected_type="dict",
-                    value=tree,
-                )
-                continue
+    def _validate_booster(self, learner: dict[str, Any], result: ScanResult, path: str) -> None:
+        """Validate each optional level before descending to the trees."""
+        parent = learner
+        field = "learner"
+        for key in ("gradient_booster", "model"):
+            # A parsed-data provider may populate an optional field on get().
+            child = parent.get(key)
+            present = key in parent
+            field += f".{key}"
+            if not isinstance(child, dict):
+                if present:
+                    self._record_invalid_structure(result, path, field, "dict", child)
+                return
+            parent = child
 
-            left_children = tree.get("left_children")
-            right_children = tree.get("right_children")
-            if not isinstance(left_children, list) or not isinstance(right_children, list):
-                invalid_tree_count = self._collect_invalid_tree_structure(
-                    invalid_tree_examples,
-                    invalid_tree_count,
-                    field=f"learner.gradient_booster.model.trees[{i}].children",
-                    expected_type="list",
-                    value={"left_children": left_children, "right_children": right_children},
-                )
-                continue
-            if len(left_children) != len(right_children) or len(left_children) == 0:
-                invalid_tree_count = self._collect_invalid_tree_structure(
-                    invalid_tree_examples,
-                    invalid_tree_count,
-                    field=f"learner.gradient_booster.model.trees[{i}].children",
-                    expected_type="same-length non-empty lists",
-                    value={"left_children": left_children, "right_children": right_children},
-                )
-                continue
-
-            if not self._child_indices_are_valid(left_children, right_children):
-                invalid_tree_count = self._collect_invalid_tree_structure(
-                    invalid_tree_examples,
-                    invalid_tree_count,
-                    field=f"learner.gradient_booster.model.trees[{i}].children",
-                    expected_type="in-range integer child indices",
-                    value={"left_children": left_children, "right_children": right_children},
-                )
-                continue
-
-            depth = self._compute_tree_depth(cast(list[int], left_children), cast(list[int], right_children))
-            if depth > self.max_tree_depth:
-                over_depth_trees.append((i, depth))
-
-        if invalid_tree_count:
-            self._record_invalid_tree_structures(result, path, invalid_tree_count, invalid_tree_examples)
-
-        if not over_depth_trees:
+        trees = parent.get("trees", [])
+        if not isinstance(trees, list):
+            self._record_invalid_structure(result, path, f"{field}.trees", "list", trees)
             return
 
-        first_tree_index, first_depth = over_depth_trees[0]
-        max_observed_depth = max(depth for _, depth in over_depth_trees)
-        example_trees = [{"tree_index": tree_index, "depth": depth} for tree_index, depth in over_depth_trees[:10]]
-        result.add_check(
-            name="Tree Depth Validation",
-            passed=False,
-            message=(
-                f"{len(over_depth_trees)} tree(s) have deep structure; "
-                f"first is tree {first_tree_index} at depth {first_depth} "
-                f"(threshold: {self.max_tree_depth})"
-            ),
-            severity=IssueSeverity.INFO,
-            location=path,
-            details={
-                "tree_index": first_tree_index,
-                "depth": first_depth,
-                "max_depth": self.max_tree_depth,
-                "max_observed_depth": max_observed_depth,
-                "tree_count": len(over_depth_trees),
-                "examples": example_trees,
-                "aggregated": True,
-            },
-            why="Deep trees may impact performance but can be legitimate in complex models",
-        )
+        num_trees = len(trees)
+        if num_trees > self.max_num_trees:
+            result.add_check(
+                name="Tree Count Validation",
+                passed=False,
+                message=f"Large number of trees detected: {num_trees} (threshold: {self.max_num_trees})",
+                severity=IssueSeverity.INFO,
+                location=path,
+                details={"num_trees": num_trees, "max_trees": self.max_num_trees},
+                why="Large tree counts may impact performance but are often legitimate in production models",
+            )
+        self._validate_tree_structures(trees, result, path)
 
-    @staticmethod
-    def _child_indices_are_valid(left_children: list[Any], right_children: list[Any]) -> bool:
-        child_count = len(left_children)
-        for children in (left_children, right_children):
+    def _validate_tree_structures(self, trees: list[Any], result: ScanResult, path: str) -> None:
+        """Check every tree but retain only the first ten examples of each problem."""
+        invalid_count = deep_count = max_depth = 0
+        invalid: list[dict[str, str]] = []
+        deep: list[dict[str, int]] = []
+        for index, tree in enumerate(trees):
+            depth_or_error = self._validated_tree_depth(tree)
+            if isinstance(depth_or_error, str):
+                invalid_count += 1
+                if len(invalid) < 10:
+                    field = f"learner.gradient_booster.model.trees[{index}]"
+                    actual = type(tree).__name__
+                    if isinstance(tree, dict):
+                        field += ".children"
+                        actual = "dict"  # The pair of child arrays is reported as a mapping.
+                    invalid.append({"field": field, "expected_type": depth_or_error, "actual_type": actual})
+            elif depth_or_error > self.max_tree_depth:
+                deep_count += 1
+                max_depth = max(max_depth, depth_or_error)
+                if len(deep) < 10:
+                    deep.append({"tree_index": index, "depth": depth_or_error})
+
+        if invalid:
+            self._report_structure_error(
+                result,
+                path,
+                {**invalid[0], "invalid_count": invalid_count, "examples": invalid, "aggregated": invalid_count > 1},
+            )
+        if deep:
+            first = deep[0]
+            result.add_check(
+                name="Tree Depth Validation",
+                passed=False,
+                message=(
+                    f"{deep_count} tree(s) have deep structure; "
+                    f"first is tree {first['tree_index']} at depth {first['depth']} "
+                    f"(threshold: {self.max_tree_depth})"
+                ),
+                severity=IssueSeverity.INFO,
+                location=path,
+                details={
+                    **first,
+                    "max_depth": self.max_tree_depth,
+                    "max_observed_depth": max_depth,
+                    "tree_count": deep_count,
+                    "examples": deep,
+                    "aggregated": True,
+                },
+                why="Deep trees may impact performance but can be legitimate in complex models",
+            )
+
+    @classmethod
+    def _validated_tree_depth(cls, tree: Any) -> int | str:
+        """Return the depth or the expected structure for the first invalid field."""
+        if not isinstance(tree, dict):
+            return "dict"
+        left = tree.get("left_children")
+        right = tree.get("right_children")
+        if not isinstance(left, list) or not isinstance(right, list):
+            return "list"
+        if not left or len(left) != len(right):
+            return "same-length non-empty lists"
+        child_count = len(left)
+        for children in (left, right):
             for child in children:
-                if type(child) is not int:
-                    return False
-                if child < -1 or child >= child_count:
-                    return False
-        return True
+                if type(child) is not int or not -1 <= child < child_count:
+                    return "in-range integer child indices"
+        return cls._compute_tree_depth(left, right)
 
-    @staticmethod
-    def _invalid_json_structure_detail(*, field: str, expected_type: str, value: Any) -> dict[str, str]:
-        return {
-            "field": field,
-            "expected_type": expected_type,
-            "actual_type": type(value).__name__,
-        }
+    def _record_invalid_structure(self, result: ScanResult, path: str, field: str, expected: str, value: Any) -> None:
+        self._report_structure_error(
+            result, path, {"field": field, "expected_type": expected, "actual_type": type(value).__name__}
+        )
 
-    def _collect_invalid_tree_structure(
-        self,
-        examples: list[dict[str, str]],
-        invalid_count: int,
-        *,
-        field: str,
-        expected_type: str,
-        value: Any,
-    ) -> int:
-        if len(examples) < 10:
-            examples.append(self._invalid_json_structure_detail(field=field, expected_type=expected_type, value=value))
-        return invalid_count + 1
-
-    def _record_invalid_tree_structures(
-        self,
-        result: ScanResult,
-        path: str,
-        invalid_count: int,
-        examples: list[dict[str, str]],
-    ) -> None:
-        first_invalid = examples[0]
+    def _report_structure_error(self, result: ScanResult, path: str, details: dict[str, Any]) -> None:
+        count = details.get("invalid_count", 1)
+        field = details["field"]
         result.add_check(
             name="XGBoost JSON Structure Validation",
             passed=False,
             message=(
-                f"Invalid XGBoost JSON structure at {first_invalid['field']}"
-                if invalid_count == 1
-                else (f"{invalid_count} invalid XGBoost tree structure(s); first at {first_invalid['field']}")
+                f"Invalid XGBoost JSON structure at {field}"
+                if count == 1
+                else f"{count} invalid XGBoost tree structure(s); first at {field}"
             ),
             severity=IssueSeverity.INFO,
             location=path,
-            details={
-                **first_invalid,
-                "invalid_count": invalid_count,
-                "examples": examples,
-                "aggregated": invalid_count > 1,
-            },
-            why="Malformed XGBoost JSON structure prevents complete model validation",
-        )
-        self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["json_structure_invalid"])
-
-    def _record_invalid_json_structure(
-        self,
-        result: ScanResult,
-        path: str,
-        *,
-        field: str,
-        expected_type: str,
-        value: Any,
-    ) -> None:
-        detail = self._invalid_json_structure_detail(
-            field=field,
-            expected_type=expected_type,
-            value=value,
-        )
-        result.add_check(
-            name="XGBoost JSON Structure Validation",
-            passed=False,
-            message=f"Invalid XGBoost JSON structure at {field}",
-            severity=IssueSeverity.INFO,
-            location=path,
-            details=detail,
+            details=details,
             why="Malformed XGBoost JSON structure prevents complete model validation",
         )
         self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["json_structure_invalid"])
@@ -1730,10 +1535,9 @@ class XGBoostScanner(BaseScanner):
                                 "or mislabeled model file"
                             ),
                         )
-                    if not self.enable_xgb_loading:
-                        self._mark_inconclusive_scan_result(
-                            result, self._INCONCLUSIVE_REASONS["binary_structure_unrecognized"]
-                        )
+                    self._mark_inconclusive_scan_result(
+                        result, self._INCONCLUSIVE_REASONS["binary_structure_unrecognized"]
+                    )
                 else:
                     binary_format = "binf" if has_binary_signature else "headerless_legacy"
                     result.add_check(
@@ -1768,186 +1572,11 @@ class XGBoostScanner(BaseScanner):
             )
             self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["binary_analysis_failed"])
 
-    def _safe_xgboost_load(self, path: str, result: ScanResult) -> None:
-        """Attempt to safely load XGBoost model with timeout and error handling."""
-        if not _check_xgboost_available():
-            result.add_check(
-                name="XGBoost Library Check",
-                passed=False,
-                message="XGBoost library not available for model validation",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={"required_package": "xgboost"},
-            )
-            self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["binary_load_dependency_missing"])
-            return
-
-        try:
-            # Use subprocess for isolation
-            timeout = min(self.timeout, 30)  # Max 30 seconds for model loading
-            cmd = [
-                sys.executable,
-                "-c",
-                """
-import sys
-import xgboost as xgb
-try:
-    booster = xgb.Booster()
-    booster.load_model(sys.argv[1])
-    sys.stdout.write("SUCCESS: Model loaded successfully\\n")
-except Exception as e:
-    sys.stderr.write(f"ERROR: {e}\\n")
-    sys.exit(1)
-""",
-                path,
-            ]
-
-            cmd.insert(1, "-I")
-            env = os.environ.copy()
-            env.pop("PYTHONPATH", None)
-
-            with tempfile.TemporaryDirectory(prefix="modelaudit-xgb-") as safe_cwd:
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    cwd=safe_cwd,
-                    env=env,
-                )
-
-            if proc.returncode == 0 and "SUCCESS" in proc.stdout:
-                result.add_check(
-                    name="XGBoost Model Loading",
-                    passed=True,
-                    message="XGBoost model loaded successfully in isolated process",
-                    location=path,
-                    details={"load_test": "passed"},
-                )
-            else:
-                error_msg = proc.stderr.strip() or proc.stdout.strip()
-                result.add_check(
-                    name="XGBoost Model Loading",
-                    passed=False,
-                    message=f"Failed to load XGBoost model: {error_msg}",
-                    severity=IssueSeverity.INFO,
-                    location=path,
-                    details={"error": error_msg, "return_code": proc.returncode},
-                    why=(
-                        "Loading failures may indicate file corruption or version incompatibility. "
-                        "This is a compatibility test run in an isolated subprocess for safety."
-                    ),
-                )
-                self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["binary_load_failed"])
-
-        except subprocess.TimeoutExpired:
-            result.add_check(
-                name="XGBoost Model Loading",
-                passed=False,
-                message=f"XGBoost model loading timeout after {timeout} seconds",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={"timeout": timeout},
-                why="Loading timeout may indicate an extremely large model. The subprocess was safely terminated.",
-            )
-            self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["binary_load_timeout"])
-        except Exception as e:
-            result.add_check(
-                name="XGBoost Model Loading",
-                passed=False,
-                message=f"Error during XGBoost model loading test: {e!s}",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={"exception": str(e)},
-            )
-            self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["binary_load_exception"])
-
     def extract_metadata(self, file_path: str) -> dict[str, Any]:
-        """Extract XGBoost model metadata."""
+        """Return file metadata without deserializing a Booster, even for trusted files."""
         metadata = super().extract_metadata(file_path)
-        allow_deserialization = self.config.get("allow_metadata_deserialization", False)
-
-        if not allow_deserialization:
-            metadata["deserialization_skipped"] = True
-            metadata["reason"] = "Deserialization disabled for metadata extraction"
-            return metadata
-
-        try:
-            import xgboost as xgb
-
-            # SECURITY: xgb.Booster().load_model() deserializes the model in-process.
-            # Only reached when allow_metadata_deserialization is explicitly True.
-            model = xgb.Booster()
-            model.load_model(file_path)
-
-            # Basic model info
-            metadata.update(
-                {
-                    "xgboost_version": xgb.__version__,
-                    "model_type": "XGBoost Booster",
-                }
-            )
-
-            # Get model attributes
-            try:
-                # Number of boosting rounds
-                num_boosted_rounds = model.num_boosted_rounds()
-                metadata["num_boosted_rounds"] = num_boosted_rounds
-
-                # Number of features
-                num_features = model.num_features()
-                metadata["num_features"] = num_features
-
-                # Model configuration
-                config = model.save_config()
-                if config:
-                    try:
-                        config_dict = json.loads(config)
-
-                        # Extract key parameters
-                        learner_config = config_dict.get("learner", {})
-                        if learner_config:
-                            gradient_booster = learner_config.get("gradient_booster", {})
-                            objective = learner_config.get("objective", {})
-
-                            metadata.update(
-                                {
-                                    "booster_type": gradient_booster.get("name", "unknown"),
-                                    "objective_type": objective.get("name", "unknown"),
-                                }
-                            )
-
-                            # Tree-specific parameters
-                            if gradient_booster.get("name") == "gbtree":
-                                gbtree_params = gradient_booster.get("gbtree_train_param", {})
-                                metadata.update(
-                                    {
-                                        "max_depth": gbtree_params.get("max_depth", "unknown"),
-                                        "eta": gbtree_params.get("eta", "unknown"),
-                                        "subsample": gbtree_params.get("subsample", "unknown"),
-                                        "colsample_bytree": gbtree_params.get("colsample_bytree", "unknown"),
-                                    }
-                                )
-                    except Exception as exc:
-                        logger.debug("Unable to parse XGBoost model configuration: %s", exc)
-
-                # Feature importance (if available)
-                try:
-                    importance = model.get_score(importance_type="gain")
-                    if importance:
-                        metadata.update(
-                            {
-                                "feature_importance_available": True,
-                                "top_features": dict(sorted(importance.items(), key=lambda x: x[1], reverse=True)[:10]),
-                            }
-                        )
-                except Exception:
-                    metadata["feature_importance_available"] = False
-
-            except Exception as e:
-                metadata["model_info_error"] = str(e)
-
-        except Exception as e:
-            metadata["extraction_error"] = str(e)
-
+        metadata["deserialization_skipped"] = True
+        metadata["reason"] = "Deserialization disabled for metadata extraction"
+        if self.config.get("allow_metadata_deserialization"):
+            metadata["allow_metadata_deserialization_ignored"] = True
         return metadata

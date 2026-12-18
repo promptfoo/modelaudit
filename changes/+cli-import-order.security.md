@@ -1,0 +1,1 @@
+The CLI preserves PickleScan's standard library trust checks when initializing the cache, downloaders and parallel shard handling. This restores warnings for late-loaded references while keeping known standard library controls clean.

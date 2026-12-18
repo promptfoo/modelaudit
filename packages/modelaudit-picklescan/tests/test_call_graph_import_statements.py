@@ -5967,20 +5967,59 @@ def test_call_graph_walkers_preserve_partial_calls_with_coverage_error(
     monkeypatch.setattr(call_graph, "_resolve_function_target", lambda name: name)
     ignored = "entry" if edge == "ignored-import" else None
     with pytest.raises(call_graph._CallGraphAnalysisLimitError, match="incomplete node") as caught:
-        if walker == "main":
-            call_graph._find_matching_call_path(
-                "entry",
-                call_graph._rce_sink,
-                import_execution_fallback_allowed=True,
-                ignored_direct_import_from=ignored,
-            )
-        else:
-            call_graph._find_short_matching_call_path(
-                "entry",
-                call_graph._rce_sink,
-                ignored_direct_import_from=ignored,
-            )
+        call_graph._find_matching_call_path(
+            "entry",
+            call_graph._rce_sink,
+            import_execution_fallback_allowed=walker == "main",
+            ignored_direct_import_from=ignored,
+            short=walker == "short",
+        )
     expected = ("entry", sink) if edge == "rce" or (walker == "main" and edge == "import") else None
+    assert caught.value.partial_path == expected
+
+
+def test_lookahead_misses_are_local_to_one_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    functions = tuple(f"helper_{i}" for i in range(8))
+    graph = dict.fromkeys(functions, functions)
+    visits = 0
+
+    def calls_for(name: str) -> tuple[str, ...]:
+        nonlocal visits
+        visits += 1
+        return graph[name]
+
+    monkeypatch.setattr(call_graph, "_calls_for_function", calls_for)
+    monkeypatch.setattr(call_graph, "_resolve_function_target", lambda name: name)
+    start = functions[0]
+    assert call_graph._find_matching_call_path(start, call_graph._rce_sink) is None
+    # One full walk and at most one short walk per distinct callee.
+    assert visits <= len(functions) * (1 + len(functions))
+
+    graph[functions[-1]] = ("os.system",)
+    assert call_graph._find_matching_call_path(start, call_graph._rce_sink) == (
+        start,
+        start,
+        functions[-1],
+        "os.system",
+    )
+
+
+@pytest.mark.parametrize("sink", ["wrapper.tk.call", "builtins.eval"])
+def test_partial_lookahead_path_obeys_wrapper_filter(monkeypatch: pytest.MonkeyPatch, sink: str) -> None:
+    def calls_for(function_name: str) -> tuple[str, ...]:
+        if function_name == "entry":
+            return ("wrapper",)
+        raise call_graph._CallGraphAnalysisLimitError("incomplete wrapper", partial_calls=(sink,))
+
+    monkeypatch.setattr(call_graph, "_calls_for_function", calls_for)
+    monkeypatch.setattr(
+        call_graph, "_resolve_function_target", lambda name: name if name in {"entry", "wrapper"} else None
+    )
+    with pytest.raises(call_graph._CallGraphAnalysisLimitError, match="incomplete wrapper") as caught:
+        call_graph._find_matching_call_path("entry", call_graph._rce_sink)
+
+    # A Tcl method reached through a wrapper lacks the local argument proof.
+    expected = ("entry", "wrapper", sink) if sink == "builtins.eval" else None
     assert caught.value.partial_path == expected
 
 
@@ -9903,3 +9942,93 @@ finally:
     _assert_isolated_python(
         tmp_path, [sys.executable, "-c", child_code, str(marker), payload.hex(), control.hex(), method_name]
     )
+
+
+def test_parameter_control_propagates_over_cycles_and_distinguishes_tcl_command_words() -> None:
+    bridge = ast.parse(
+        """
+def bridge(source):
+    for item in command:
+        pass
+    command = _flatten([first, 'constant'])
+    arguments = _flatten(['constant', first])
+    first, second = later
+    later = second
+    later = source
+    unrelated = other
+    other = unrelated
+"""
+    ).body[0]
+    assert isinstance(bridge, ast.FunctionDef)
+    expected = {"item", "command", "first", "second", "later", "source"}
+    assert call_graph._propagate_parameter_controlled_names(bridge) == expected | {"arguments"}
+    assert call_graph._propagate_parameter_controlled_names(bridge, tcl_command=True) == expected
+
+
+def test_module_getattr_finally_overrides_and_partial_returns() -> None:
+    getter = ast.parse(
+        """
+def __getattr__(name):
+    try:
+        if name == 'selected':
+            return selected
+    except Exception:
+        return failed
+    else:
+        return other
+    finally:
+        if name == 'override':
+            return replacement
+        if unknown:
+            return possible
+    return unreachable
+"""
+    ).body[0]
+    assert isinstance(getter, ast.FunctionDef)
+
+    def returned(name: str) -> list[str]:
+        nodes = call_graph._module_getattr_return_statements(getter, "name", name)
+        return [node.value.id for node in nodes if isinstance(node.value, ast.Name)]
+
+    assert returned("selected") == ["selected", "failed", "possible"]
+    assert returned("override") == ["replacement"]
+    assert returned("fallback") == ["other", "failed", "possible"]
+
+
+def test_inherited_calls_share_declaring_scope_but_keep_the_receiver() -> None:
+    statements = tuple(
+        ast.parse(
+            """
+class Base:
+    def run(self, value):
+        return self.check(value), helper(value)
+
+    @classmethod
+    def load(cls, value):
+        return cls.run(value)
+
+class First(Base): pass
+class Second(Base): pass
+def helper(value): pass
+"""
+        ).body
+    )
+
+    class CountingDefs(set[str]):
+        passes = 0
+
+        def __iter__(self) -> typing.Iterator[str]:
+            self.passes += 1
+            return super().__iter__()
+
+    definitions = CountingDefs(call_graph._collect_local_defs(statements))
+    classes = {node.name: node for node in statements if isinstance(node, ast.ClassDef)}
+    aliases = {"helper": "other.helper"}
+    scope = call_graph._ClassScope("example", statements, aliases, definitions, classes)
+    calls = call_graph._collect_function_calls(scope, False, set(), {})
+    assert calls["example.Base.run"] == ("example.Base.check", "other.helper")
+    for child in ("First", "Second"):
+        assert calls[f"example.{child}.run"] == (f"example.{child}.check", "example.helper")
+        assert calls[f"example.{child}.load"] == (f"example.{child}.run",)
+    assert aliases == {"helper": "other.helper"}
+    assert definitions.passes == 1

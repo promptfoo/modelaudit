@@ -9,13 +9,36 @@ from modelaudit.cache.optimized_config import (
     CacheConfiguration,
     build_cache_version_context,
 )
+from modelaudit.cache.scan_results_cache import ScanResultsCache
 from modelaudit.utils.helpers.cache_decorator import cached_scan
 
 
-def test_cache_schema_invalidates_pre_whitelist_policy_entries() -> None:
-    """Security-policy changes must not reuse cached pre-fix severities."""
-    assert CACHE_SCHEMA_VERSION == "2.2"
-    assert build_cache_version_context()["cache_schema_version"] == "2.2"
+@pytest.mark.parametrize(
+    "legacy_version",
+    [f"2.{minor}" for minor in range(1, 19)],
+)
+def test_cache_schema_invalidates_legacy_scan_policies(tmp_path: Path, legacy_version: str) -> None:
+    """Invalidate old scan policies, including missed findings from nested files and templates."""
+    cache = ScanResultsCache(str(tmp_path / "cache"))
+    path = tmp_path / "model.bst"
+    path.write_bytes(b"binf" + bytes(4092))
+    current = build_cache_version_context({"enable_xgb_loading": True})
+    assert current["cache_schema_version"] == CACHE_SCHEMA_VERSION
+    legacy = {**current, "cache_schema_version": legacy_version}
+    old_key = cache.generate_cache_key(str(path), version_context=legacy)
+    key = cache.generate_cache_key(str(path), version_context=current)
+    assert key is not None and old_key is not None and old_key != key
+
+
+def test_cache_schema_applies_even_with_custom_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = ScanResultsCache(str(tmp_path / "cache"))
+    path = tmp_path / "model.bst"
+    path.write_bytes(b"binf" + bytes(4092))
+    custom = {"plugin": "custom"}
+    current = cache.generate_cache_key(str(path), version_context=custom)
+    monkeypatch.setattr("modelaudit.cache.scan_results_cache.CACHE_SCHEMA_VERSION", "legacy")
+    old = cache.generate_cache_key(str(path), version_context=custom)
+    assert current is not None and old is not None and current != old
 
 
 class TestCacheConfiguration:

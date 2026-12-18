@@ -30,7 +30,6 @@ classifiers = [
 requires-python = ">=3.11,<3.16"
 dependencies = [
     "click>=8.3.3",
-    "yaspin>=2.5.0",
     # NumPy version depends on Python version for compatibility
     # Python 3.11: NumPy 2.4.x (NumPy 2.5 requires Python >=3.12)
     # Python 3.12+: NumPy 2.5.x
@@ -50,10 +49,9 @@ dependencies = [
     "fsspec>=2025.5.1",
     "s3fs>=2025.5.1",
     "gcsfs>=2025.5.1",
-    "posthog>=7.0.0",
     "protobuf>=5.29.0",
     "msgpack>=1.2.1,<2.0",
-    "modelaudit-picklescan>=0.2.1,<0.3.0",
+    "modelaudit-picklescan>=0.3.0,<0.4.0",
 ]
 
 [project.optional-dependencies]

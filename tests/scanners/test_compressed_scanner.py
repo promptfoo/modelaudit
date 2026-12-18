@@ -3,24 +3,30 @@ import gzip
 import io
 import json
 import lzma
+import os
 import pickle
+import sys
 import tarfile
+import tempfile
 import zlib
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 
 from modelaudit.cache import get_cache_manager, reset_cache_manager
 from modelaudit.core import determine_exit_code, scan_model_directory_or_file
+from modelaudit.scanner_results import Check, Issue, ScanResult
 from modelaudit.scanners import get_scanner_for_file
 from modelaudit.scanners.base import CheckStatus, IssueSeverity
 from modelaudit.scanners.compressed_scanner import (
+    ALLOW_SAFETENSORS_NONMEMBER_TRAILING_CONFIG_KEY,
     ALLOW_ZERO_PADDING_TRAILING_CONFIG_KEY,
     COMPRESSED_PREFIX_OWNERSHIP_CONFIG_KEY,
     COMPRESSED_SOURCE_SIZE_LIMIT_CONFIG_KEY,
+    PRESERVE_LIMITED_PREFIX_PAYLOAD_CONFIG_KEY,
     CompressedScanner,
     _BoundedCompressedSource,
     _CompressedPaddingLimitExceeded,
@@ -418,6 +424,38 @@ def test_compressed_scanner_nested_python_payload_preserves_security_name(tmp_pa
     assert determine_exit_code(aggregate) == 1
 
 
+def test_compressed_scanner_resolves_issue_batch_before_rewriting_checks(tmp_path: Path) -> None:
+    class BatchScanner(CompressedScanner):
+        def _create_result(self) -> ScanResult:
+            result = super()._create_result()
+            pending: list[Check] = []
+
+            class BufferedChecks(list[Check]):
+                def append(self, check: Check) -> None:
+                    if check.name == "Executable Archive Member Detection":
+                        pending.append(check)
+                    else:
+                        super().append(check)
+
+            class Issues(list[Issue]):
+                def __getitem__(self, index: Any) -> Any:
+                    if isinstance(index, slice):
+                        result.checks.extend(pending)
+                        pending.clear()
+                    return super().__getitem__(index)
+
+            result.checks = BufferedChecks()
+            result.issues = Issues()
+            return result
+
+    path = tmp_path / "native.py.gz"
+    path.write_bytes(gzip.compress(b"\x7fELF" + bytes(48)) * 2)
+    result = BatchScanner().scan(str(path))
+    checks = [check for check in result.checks if check.name == "Executable Archive Member Detection"]
+    assert [check.location for check in checks] == [f"{path} -> native.py"]
+    assert checks[0].details["compressed_wrapper"] == checks[0].location
+
+
 def test_compressed_scanner_python_named_executable_bytes_still_report_executable(tmp_path: Path) -> None:
     path = tmp_path / "native.py.gz"
     path.write_bytes(gzip.compress(b"\x7fELF" + b"\x00" * 48))
@@ -672,7 +710,7 @@ def test_read_zlib_stream_uses_bounded_decompression(monkeypatch: pytest.MonkeyP
         lambda: fake_decompressor,
     )
 
-    CompressedScanner._read_zlib_stream_with_limits(
+    CompressedScanner()._stream_reader("zlib")(
         source=io.BytesIO(b"compressed"),
         destination=io.BytesIO(),
         max_decompressed_bytes=1024,
@@ -722,6 +760,37 @@ def test_read_concatenated_stream_uses_chunk_bounded_decompression() -> None:
     assert [length for fake in fake_decompressors for length in fake.max_lengths] == [8]
 
 
+def test_read_concatenated_stream_drains_buffered_output_without_more_input() -> None:
+    class BufferedDecoder:
+        eof = False
+        needs_input = True
+        unused_data = None
+
+        def decompress(self, chunk: bytes, max_length: int) -> bytes:
+            assert max_length == 1
+            if self.needs_input:
+                assert chunk == b"x"
+                self.needs_input = False
+                return b"a"
+            assert chunk == b""
+            self.eof = True
+            return b"b"
+
+    destination = io.BytesIO()
+    CompressedScanner._read_concatenated_stream_with_limits(
+        source=io.BytesIO(b"x"),
+        destination=destination,
+        decompressor_factory=BufferedDecoder,
+        error_types=(ValueError,),
+        codec="fake",
+        max_decompressed_bytes=2,
+        max_ratio=10.0,
+        compressed_size=1,
+        chunk_size=1,
+    )
+    assert destination.getvalue() == b"ab"
+
+
 def test_read_concatenated_stream_splits_member_after_chunk_boundary() -> None:
     class _FakeDecompressor:
         def __init__(self) -> None:
@@ -755,7 +824,7 @@ def test_read_gzip_stream_preserves_buffered_input_when_probe_cap_is_hit() -> No
     payload = b"x" * 64
     destination = io.BytesIO()
 
-    total_out = CompressedScanner._read_gzip_stream_with_limits(
+    total_out = CompressedScanner()._stream_reader("gzip")(
         source=io.BytesIO(gzip.compress(payload)),
         destination=destination,
         max_decompressed_bytes=1024,
@@ -866,7 +935,7 @@ def test_read_zlib_stream_allows_exact_limit_real_stream() -> None:
     compressed = zlib.compress(payload)
     destination = io.BytesIO()
 
-    total_out = CompressedScanner._read_zlib_stream_with_limits(
+    total_out = CompressedScanner()._stream_reader("zlib")(
         source=io.BytesIO(compressed),
         destination=destination,
         max_decompressed_bytes=len(payload),
@@ -877,6 +946,20 @@ def test_read_zlib_stream_allows_exact_limit_real_stream() -> None:
 
     assert total_out == len(payload)
     assert destination.getvalue() == payload
+
+
+def test_zlib_member_boundary_with_both_input_tails(tmp_path: Path) -> None:
+    # A bounded read can expose the next member in both unused_data and
+    # unconsumed_tail. The finished decoder must never receive that input again.
+    path = tmp_path / "split.txt.zlib"
+    path.write_bytes(zlib.compress(bytes(range(64)) * 3) + zlib.compress(pickle.dumps(_MaliciousPayload())))
+    result = CompressedScanner({"compressed_chunk_size": 7}).scan(str(path))
+
+    assert result.metadata["compressed_member_count"] == 2
+    assert any(
+        issue.severity == IssueSeverity.CRITICAL and issue.location == f"{path} -> split.txt#member-2"
+        for issue in result.issues
+    )
 
 
 def test_compressed_scanner_rejects_raw_trailer_after_zlib_member(tmp_path: Path) -> None:
@@ -1203,6 +1286,27 @@ def test_compressed_scanner_corrupt_stream_preserves_exit1_and_is_not_cached(tmp
         assert get_cache_manager(str(tmp_path / "cache"), enabled=True).get_stats()["total_entries"] == 0
 
 
+@pytest.mark.skipif(sys.platform != "linux" or not Path("/proc/self/fd").is_dir(), reason="needs Linux fd paths")
+def test_compressed_retains_member_alert_near_path_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A regular temporary file fits, but a private directory plus a temporary file does not.
+    scratch = tmp_path
+    while len(os.fsencode(scratch)) < 3900:
+        scratch /= "x" * 99
+    scratch /= "x" * (4071 - len(os.fsencode(scratch)))
+    scratch.mkdir(parents=True)
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+
+    path = tmp_path / "weights.pkl.gz"
+    fixture = Path(__file__).parents[1] / "assets/samples/pickles/malicious_system_call.pkl"
+    path.write_bytes(gzip.compress(b"N.") + gzip.compress(fixture.read_bytes()))
+    result = CompressedScanner().scan(str(path))
+
+    assert any(
+        issue.rule_code == "S201" and issue.location == f"{path} -> weights.pkl#member-2" for issue in result.issues
+    )
+    assert not list(scratch.iterdir())
+
+
 def test_compressed_scanner_keeps_split_pickle_members_clean(tmp_path: Path) -> None:
     payload = pickle.dumps({"weights": [1, 2, 3]}, protocol=4)
     split_at = len(payload) // 2
@@ -1273,7 +1377,7 @@ def test_read_lz4_chunk_stream_splits_members_across_chunk_boundary() -> None:
     destination = io.BytesIO()
     member_boundaries: list[None] = []
 
-    total_out = CompressedScanner._read_lz4_chunk_stream_with_limits(
+    total_out = CompressedScanner._read_lz4_stream_with_limits(
         source=io.BytesIO(_LZ4_FRAME_MAGIC + b"A" + _LZ4_FRAME_MAGIC + b"B"),
         destination=destination,
         lz4_frame=fake_lz4_frame,
@@ -1440,3 +1544,175 @@ def test_compressed_scanner_missing_lz4_is_exit2_and_not_cached(
             assert metadata["scan_outcome_reasons"] == ["compressed_optional_dependency_unavailable"]
             assert any("optional dependency" in issue.message.lower() for issue in aggregate.issues)
         assert get_cache_manager(str(tmp_path / "cache"), enabled=True).get_stats()["total_entries"] == 0
+
+
+@pytest.mark.parametrize("limited", [False, True])
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_discard_all_outputs_after_failed_tokenizer_routing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    interrupt: bool,
+    limited: bool,
+) -> None:
+    """A failed second rename must discard the aggregate and all members, even renamed ones."""
+    path = tmp_path / "tokenizer.gz"
+    data = gzip.compress(b"plain data") + gzip.compress(b"more data")
+    path.write_bytes(data[:-1] if limited else data)
+    scanner = CompressedScanner({PRESERVE_LIMITED_PREFIX_PAYLOAD_CONFIG_KEY: limited})
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    replace = os.replace
+    calls = 0
+
+    def fail_second(source: str, destination: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            if interrupt:
+                raise KeyboardInterrupt
+            raise OSError("simulated rename failure")
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", fail_second)
+    if interrupt:
+        with pytest.raises(KeyboardInterrupt):
+            scanner.scan(str(path))
+    else:
+        result = scanner.scan(str(path))
+        assert not result.success
+        if limited:
+            assert result.metadata["scan_outcome"] == "inconclusive"
+    assert calls == 2
+    assert not list(scratch.iterdir())
+
+
+def test_lz4_chunk_reader_retries_partial_headers() -> None:
+    class SplitHeader(_FakeLz4ChunkModule):
+        def decompress_chunk(
+            self, context: _FakeLz4ChunkContext, data: bytes, max_length: int = -1
+        ) -> tuple[bytes, int, bool]:
+            if len(data) <= len(_LZ4_FRAME_MAGIC):
+                return b"", 0, False
+            return super().decompress_chunk(context, data, max_length)
+
+    source = _LZ4_FRAME_MAGIC + b"A" + _LZ4_FRAME_MAGIC + b"B"
+    output = io.BytesIO()
+    count = CompressedScanner._read_lz4_stream_with_limits(
+        source=io.BytesIO(source),
+        destination=output,
+        lz4_frame=SplitHeader({b"A": b"a", b"B": b"b"}),
+        max_decompressed_bytes=2,
+        max_ratio=100.0,
+        compressed_size=len(source),
+        chunk_size=3,
+    )
+    assert count == 2
+    assert output.getvalue() == b"ab"
+
+
+def test_compressed_scanner_uses_custom_lz4_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A supplied decoder must still inspect the member when the default is unavailable."""
+
+    class LateEofModule(_FakeLz4FrameModule):
+        def _create_decompressor(self) -> _FakeLz4FrameDecompressor:
+            decoder = super()._create_decompressor()
+            del decoder.eof  # This provider first publishes eof after decompress().
+            return decoder
+
+    class CustomScanner(CompressedScanner):
+        @staticmethod
+        def _get_lz4_frame_module() -> _FakeLz4FrameModule:
+            return LateEofModule({b"M": b"cos\nsystem\n."})
+
+    def missing() -> None:
+        raise _MissingOptionalDependencyError("No system decoder")
+
+    monkeypatch.setattr(CompressedScanner, "_get_lz4_frame_module", staticmethod(missing))
+    path = tmp_path / "payload.pkl.lz4"
+    path.write_bytes(_LZ4_FRAME_MAGIC + b"M")
+
+    result = CustomScanner().scan(str(path))
+
+    assert any(issue.rule_code == "S201" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Replacing an open file requires POSIX semantics")
+def test_gzip_source_is_open_before_trailing_policy_lookup(tmp_path: Path) -> None:
+    samples = Path(__file__).parents[1] / "assets" / "samples" / "pickles"
+    source, replacement = tmp_path / "model.pkl.gz", tmp_path / "replacement.gz"
+    source.write_bytes(gzip.compress((samples / "malicious_system_call.pkl").read_bytes()))
+    replacement.write_bytes(gzip.compress((samples / "safe_data.pkl").read_bytes()))
+
+    class DeferredPolicy(dict[str, object]):
+        def get(self, key: str, default: object = None) -> object:
+            if key == ALLOW_SAFETENSORS_NONMEMBER_TRAILING_CONFIG_KEY and replacement.exists():
+                replacement.replace(source)
+            return super().get(key, default)
+
+    result = CompressedScanner(DeferredPolicy(compressed_max_depth=3)).scan(str(source))
+    assert not replacement.exists()
+    assert not result.success
+    assert any(issue.rule_code == "S201" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+
+
+@pytest.mark.parametrize("preserve", [False, True])
+def test_compressed_scanner_checks_first_member_budget(tmp_path: Path, preserve: bool) -> None:
+    path = tmp_path / "first.pkl.gz"
+    path.write_bytes(gzip.compress(b"payload"))
+    scanner = CompressedScanner({PRESERVE_LIMITED_PREFIX_PAYLOAD_CONFIG_KEY: preserve})
+    scanner.max_members = 0  # A caller has exhausted its budget before scanning this file.
+
+    result = scanner.scan(str(path))
+
+    assert not result.success
+    assert result.metadata["scan_outcome_reasons"] == ["compressed_member_limit_exceeded"]
+
+
+def test_lz4_retains_prefix_when_decoder_never_reaches_eof(tmp_path: Path) -> None:
+    class PartialDecoder:
+        def decompress(self, data: bytes, max_length: int) -> bytes:
+            # This provider only publishes eof on reaching a complete frame.
+            return data[len(_LZ4_FRAME_MAGIC) :][:max_length]
+
+    class Module:
+        LZ4FrameDecompressor = PartialDecoder
+
+    class CustomScanner(CompressedScanner):
+        @staticmethod
+        def _get_lz4_frame_module() -> type[Module]:
+            return Module
+
+    path = tmp_path / "partial.pkl.lz4"
+    path.write_bytes(_LZ4_FRAME_MAGIC + b"cos\nsystem\n.")
+    result = CustomScanner({PRESERVE_LIMITED_PREFIX_PAYLOAD_CONFIG_KEY: True}).scan(str(path))
+
+    assert "compressed_stream_decode_failed" in result.metadata["scan_outcome_reasons"]
+    assert any(issue.rule_code == "S201" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+
+
+def test_lz4_legacy_context_registers_errors_before_prefix_recovery(tmp_path: Path) -> None:
+    class InvalidTrailer(ValueError):
+        pass
+
+    class ChunkModule:
+        def create_decompression_context(self) -> object:
+            self.LZ4FrameError = InvalidTrailer
+            return object()
+
+        def decompress_chunk(self, context: object, data: bytes, max_length: int) -> tuple[bytes, int, bool]:
+            if data.startswith(_LZ4_FRAME_MAGIC):
+                return b"cos\nsystem\n.", len(data) - 1, False
+            raise InvalidTrailer("invalid trailer")
+
+    class CustomScanner(CompressedScanner):
+        @staticmethod
+        def _get_lz4_frame_module() -> ChunkModule:
+            return ChunkModule()
+
+    path = tmp_path / "trailer.pkl.lz4"
+    path.write_bytes(_LZ4_FRAME_MAGIC + b"payload!")
+    result = CustomScanner({PRESERVE_LIMITED_PREFIX_PAYLOAD_CONFIG_KEY: True}).scan(str(path))
+
+    assert "compressed_stream_decode_failed" in result.metadata["scan_outcome_reasons"]
+    assert any(issue.rule_code == "S201" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)

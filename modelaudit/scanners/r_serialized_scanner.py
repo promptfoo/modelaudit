@@ -7,6 +7,7 @@ import gzip
 import lzma
 import os
 import re
+import zlib
 from bisect import bisect_right
 from dataclasses import dataclass
 from functools import cached_property
@@ -30,6 +31,7 @@ _DECODE_INCONCLUSIVE_REASON = "r_serialized_decode_incomplete"
 _READ_INCONCLUSIVE_REASON = "r_serialized_read_failed"
 _STRING_EXTRACTION_INCONCLUSIVE_REASON = "r_serialized_string_extraction_incomplete"
 _CONTINUATION_ANALYSIS_INCONCLUSIVE_REASON = "r_serialized_continuation_analysis_incomplete"
+_CONTINUATION_PARSE_INCONCLUSIVE_REASON = "r_serialized_continuation_parse_incomplete"
 _EXPRESSION_DEPTH_INCONCLUSIVE_REASON = "r_serialized_expression_depth_incomplete"
 _R_SEPARATED_CREDENTIAL_KEY_PATTERN = (
     r"(?:[a-z0-9]+[._-])*"
@@ -141,6 +143,31 @@ class _RSource:
     def __init__(self, text: str) -> None:
         self.text = text
         self.spans = _r_non_code_spans(text)
+        self.non_callable: dict[int, tuple[dict[int, int] | None, bool]] = {}
+
+    def token_start(self, end: int) -> int:
+        """Start of the alphanumeric, dot or underscore run ending just before end."""
+        start = end
+        while start > 0 and (self.text[start - 1].isalnum() or self.text[start - 1] in "._"):
+            start -= 1
+        return start
+
+    def access_operator_before(self, position: int) -> tuple[int, int] | None:
+        """Return the start and width of a member or namespace operator, including malformed colon runs."""
+        end = position - 1
+        while end >= 0 and self.text[end].isspace():
+            end -= 1
+        if end < 0 or self.text[end] not in "$@:":
+            return None
+        start = end
+        if self.text[end] == ":":
+            while start > 0 and self.text[start - 1] == ":":
+                start -= 1
+        return start, end - start + 1
+
+    @cached_property
+    def unterminated(self) -> set[int]:
+        return _r_unterminated_literal_span_starts(self.text, self.spans)
 
     @cached_property
     def statement_starts(self) -> list[int]:
@@ -148,7 +175,18 @@ class _RSource:
 
     @cached_property
     def continuation_delimiters(self) -> tuple[dict[int, int], list[tuple[str, int]]]:
-        """Pair parentheses for function bodies and retain unmatched openers for continuation checks."""
+        pairs, stack, _ = self.delimiters()
+        return pairs, stack
+
+    def delimiters(
+        self, positions: set[int] | None = None
+    ) -> tuple[dict[int, int], list[tuple[str, int]], dict[int, tuple[int, int]]]:
+        """Track the innermost and outermost delimiters around candidate assignments.
+
+        Continuation checks need pairs only for function parentheses, plus
+        unmatched openers of all kinds for incomplete calls and subscripts.
+        """
+        contexts: dict[int, tuple[int, int]] = {}
         text = self.text
         stack: list[tuple[str, int]] = []
         delimiter_pairs: dict[int, int] = {}
@@ -160,6 +198,9 @@ class _RSource:
                 span_index += 1
                 continue
 
+            if positions is not None and cursor in positions and stack:
+                contexts[cursor] = (stack[-1][1], stack[0][1])
+
             character = text[cursor]
             if character in _R_CLOSING_DELIMITERS:
                 stack.append((character, cursor))
@@ -169,12 +210,12 @@ class _RSource:
                     cursor += 1
                     continue
                 opener, opener_position = stack.pop()
-                if opener == "(":
+                if positions is not None or opener == "(":
                     delimiter_pairs[opener_position] = cursor
                     delimiter_pairs[cursor] = opener_position
             cursor += 1
 
-        return delimiter_pairs, stack
+        return delimiter_pairs, stack, contexts
 
 
 def _r_function_prefix_before_position(
@@ -381,42 +422,17 @@ def _r_named_argument_equals_positions(
     if not positions:
         return set()
 
-    stack: list[tuple[str, int]] = []
-    contexts: dict[int, tuple[tuple[str, int], tuple[str, int]]] = {}
-    delimiter_pairs: dict[int, int] = {}
-    cursor = 0
-    span_index = 0
-    while cursor < len(text):
-        if span_index < len(source.spans) and cursor == source.spans[span_index][0]:
-            cursor = source.spans[span_index][1]
-            span_index += 1
-            continue
-
-        if cursor in positions and stack:
-            contexts[cursor] = (stack[-1], stack[0])
-
-        character = text[cursor]
-        if character in _R_CLOSING_DELIMITERS:
-            stack.append((character, cursor))
-        elif character in ")]}" and stack:
-            if _R_CLOSING_DELIMITERS[stack[-1][0]] != character:
-                stack.clear()
-                cursor += 1
-                continue
-            closed = stack.pop()
-            delimiter_pairs[closed[1]] = cursor
-            delimiter_pairs[cursor] = closed[1]
-        cursor += 1
+    delimiter_pairs, _, contexts = source.delimiters(positions)
 
     valid_positions: set[int] = set()
     target_validity: dict[int, bool] = {}
-    unterminated_literal_starts = _r_unterminated_literal_span_starts(text, source.spans)
     for position in positions:
         context = contexts.get(position)
         if context is None:
             continue
 
-        (opener, target), (_, outermost) = context
+        target, outermost = context
+        opener = text[target]
         target_close = delimiter_pairs.get(target)
         if target_close is None or outermost not in delimiter_pairs or opener not in {"(", "["}:
             continue
@@ -437,23 +453,20 @@ def _r_named_argument_equals_positions(
                     target + 1,
                     target_close,
                     delimiter_pairs,
-                    unterminated_literal_starts,
                     formal_parameters=True,
                 ):
                     target_validity[target] = False
                     continue
                 body_start = target_close + 1
-                body_stop = _r_completed_expression_stop(
-                    source, body_start, delimiter_pairs, unterminated_literal_starts
-                )
+                body_stop = _r_completed_expression_stop(source, body_start, delimiter_pairs)
                 target_validity[target] = (
-                    _r_expression_follows(source, body_start, delimiter_pairs, unterminated_literal_starts)
-                    and not _r_expression_is_obviously_incomplete(source, body_start, unterminated_literal_starts)
+                    _r_expression_follows(source, body_start, delimiter_pairs)
+                    and not _r_expression_is_obviously_incomplete(source, body_start)
                     and not _r_expression_has_obvious_adjacent_values(source, body_start, body_stop, delimiter_pairs)
                 )
             elif opener == "(":
                 target_validity[target] = _r_open_paren_starts_argument_list(
-                    source, target, delimiter_pairs, unterminated_literal_starts
+                    source, target, delimiter_pairs, source.unterminated
                 )
             else:
                 target_validity[target] = _r_open_bracket_starts_subscript(source, target, delimiter_pairs)
@@ -464,7 +477,6 @@ def _r_named_argument_equals_positions(
             position + 1,
             target_close,
             delimiter_pairs,
-            unterminated_literal_starts,
             allow_missing=not target_is_function_formals,
         ):
             continue
@@ -477,7 +489,6 @@ def _r_named_argument_value_is_complete(
     value_start: int,
     target_close: int,
     delimiter_pairs: dict[int, int],
-    unterminated_literal_starts: set[int],
     *,
     allow_missing: bool,
     allow_pipe_placeholder: bool = False,
@@ -487,12 +498,10 @@ def _r_named_argument_value_is_complete(
     if first_code is None or first_code >= target_close or text[first_code] == ",":
         return allow_missing
     if allow_pipe_placeholder and text[first_code] == "_":
-        return _r_pipe_placeholder_value_is_complete(
-            source, first_code, target_close, delimiter_pairs, unterminated_literal_starts
-        )
-    if not _r_expression_follows(
-        source, first_code, delimiter_pairs, unterminated_literal_starts
-    ) or _r_expression_is_obviously_incomplete(source, first_code, unterminated_literal_starts):
+        return _r_pipe_placeholder_value_is_complete(source, first_code, target_close, delimiter_pairs)
+    if not _r_expression_follows(source, first_code, delimiter_pairs) or _r_expression_is_obviously_incomplete(
+        source, first_code
+    ):
         return False
     if _r_expression_has_obvious_adjacent_values(
         source, first_code, target_close, delimiter_pairs, allow_equal_assignment=False
@@ -502,7 +511,7 @@ def _r_named_argument_value_is_complete(
     if span_index < 0 or first_code >= source.spans[span_index][1]:
         return True
     span_start, span_end = source.spans[span_index]
-    if text[span_start] == "#" or span_start in unterminated_literal_starts:
+    if text[span_start] == "#" or span_start in source.unterminated:
         return False
     continuation = _r_next_code_position(source, span_end)
     if continuation is None or continuation >= target_close or text[continuation] in ",)]":
@@ -515,7 +524,6 @@ def _r_pipe_placeholder_value_is_complete(
     position: int,
     stop: int,
     delimiter_pairs: dict[int, int],
-    unterminated_literal_starts: set[int],
 ) -> bool:
     text = source.text
     if position + 1 < stop and (text[position + 1].isalnum() or text[position + 1] in "._"):
@@ -535,7 +543,7 @@ def _r_pipe_placeholder_value_is_complete(
             span_index = bisect_right(source.spans, name_position, key=lambda span: span[0]) - 1
             if span_index >= 0 and name_position < source.spans[span_index][1]:
                 span_start, span_end = source.spans[span_index]
-                if text[span_start] == "#" or span_start in unterminated_literal_starts or span_end > stop:
+                if text[span_start] == "#" or span_start in source.unterminated or span_end > stop:
                     return False
                 cursor = span_end
                 continue
@@ -558,19 +566,7 @@ def _r_pipe_placeholder_value_is_complete(
             closer = delimiter_pairs.get(cursor)
             if closer is None or closer >= stop:
                 return False
-            value_start = cursor + 1
-            value_stop = closer
-            nested_opener = _r_next_code_position(source, value_start)
-            if (
-                nested_opener == cursor + 1
-                and text[nested_opener] == "["
-                and delimiter_pairs.get(nested_opener) == closer - 1
-            ):
-                value_start = nested_opener + 1
-                value_stop = closer - 1
-            if not _r_comma_separated_values_are_complete(
-                source, value_start, value_stop, delimiter_pairs, unterminated_literal_starts
-            ):
+            if not _r_comma_separated_values_are_complete(source, cursor + 1, closer, delimiter_pairs):
                 return False
             cursor = closer + 1
             continue
@@ -626,7 +622,6 @@ def _r_formal_name_is_valid(
     source: _RSource,
     start: int,
     stop: int,
-    unterminated_literal_starts: set[int],
     *,
     allow_ellipsis: bool = True,
 ) -> bool:
@@ -637,7 +632,7 @@ def _r_formal_name_is_valid(
     span_index = bisect_right(source.spans, cursor, key=lambda span: span[0]) - 1
     if span_index >= 0 and cursor < source.spans[span_index][1]:
         span_start, span_end = source.spans[span_index]
-        if text[span_start] != "`" or span_start in unterminated_literal_starts:
+        if text[span_start] != "`" or span_start in source.unterminated:
             return False
         token_end = span_end
     else:
@@ -684,11 +679,14 @@ def _r_comma_separated_values_are_complete(
     start: int,
     stop: int,
     delimiter_pairs: dict[int, int],
-    unterminated_literal_starts: set[int],
     *,
     formal_parameters: bool = False,
     allow_pipe_placeholder: bool = False,
 ) -> bool:
+    # For x[[...]], validate the contents of the paired inner brackets.
+    if source.text.startswith("[[", start - 1) and delimiter_pairs.get(start) == stop - 1:
+        start += 1
+        stop -= 1
     if allow_pipe_placeholder and _r_pipe_placeholder_count(source, start, stop) > 1:
         return False
     segments = _r_top_level_segments(source, start, stop, delimiter_pairs)
@@ -712,7 +710,7 @@ def _r_comma_separated_values_are_complete(
             if target_kind is None:
                 return False
             if formal_parameters and not _r_formal_name_is_valid(
-                source, segment_start, equal_position, unterminated_literal_starts, allow_ellipsis=False
+                source, segment_start, equal_position, allow_ellipsis=False
             ):
                 return False
             if not _r_named_argument_value_is_complete(
@@ -720,25 +718,23 @@ def _r_comma_separated_values_are_complete(
                 equal_position + 1,
                 segment_stop,
                 delimiter_pairs,
-                unterminated_literal_starts,
                 allow_missing=not formal_parameters,
                 allow_pipe_placeholder=allow_pipe_placeholder,
             ):
                 return False
             continue
         if formal_parameters:
-            if not _r_formal_name_is_valid(source, segment_start, segment_stop, unterminated_literal_starts):
+            if not _r_formal_name_is_valid(source, segment_start, segment_stop):
                 return False
             continue
         if (
-            not _r_expression_follows(source, first_code, delimiter_pairs, unterminated_literal_starts)
-            or _r_expression_is_obviously_incomplete(source, first_code, unterminated_literal_starts)
+            not _r_expression_follows(source, first_code, delimiter_pairs)
+            or _r_expression_is_obviously_incomplete(source, first_code)
             or _r_expression_has_obvious_adjacent_values(
                 source,
                 first_code,
                 segment_stop,
                 delimiter_pairs,
-                unterminated_literal_starts=unterminated_literal_starts,
             )
         ):
             return False
@@ -753,11 +749,8 @@ def _r_expression_has_obvious_adjacent_values(
     *,
     allow_equal_assignment: bool = True,
     allow_newline_separator: bool = False,
-    unterminated_literal_starts: set[int] | None = None,
 ) -> bool:
     text = source.text
-    if unterminated_literal_starts is None:
-        unterminated_literal_starts = _r_unterminated_literal_span_starts(text, source.spans)
     cursor = position
     expects_value = True
     namespace_receiver_is_valid = False
@@ -803,7 +796,7 @@ def _r_expression_has_obvious_adjacent_values(
             saw_code = True
             if not expects_value:
                 return True
-            if span_start in unterminated_literal_starts:
+            if span_start in source.unterminated:
                 return True
             was_operator_name_required = operator_name_required
             operator_name_required = False
@@ -838,26 +831,14 @@ def _r_expression_has_obvious_adjacent_values(
                     delimiter_pairs,
                     allow_equal_assignment=character in "({",
                     allow_newline_separator=character == "{",
-                    unterminated_literal_starts=unterminated_literal_starts,
                 )
             else:
                 if character == "{":
                     return True
                 pipe_rhs_call = character == "(" and native_pipe_call_required
-                contents_start = cursor + 1
-                contents_stop = closer
-                nested_opener = _r_next_code_position(source, contents_start)
-                if (
-                    character == "["
-                    and nested_opener == cursor + 1
-                    and text[nested_opener] == "["
-                    and delimiter_pairs.get(nested_opener) == closer - 1
-                ):
-                    contents_start = nested_opener + 1
-                    contents_stop = closer - 1
                 if character == "(":
                     starts_argument_list = _r_open_paren_starts_argument_list(
-                        source, cursor, delimiter_pairs, unterminated_literal_starts
+                        source, cursor, delimiter_pairs, source.unterminated
                     )
                     if not starts_argument_list:
                         return True
@@ -870,10 +851,9 @@ def _r_expression_has_obvious_adjacent_values(
                     return True
                 contents_are_invalid = not _r_comma_separated_values_are_complete(
                     source,
-                    contents_start,
-                    contents_stop,
+                    cursor + 1,
+                    closer,
                     delimiter_pairs,
-                    unterminated_literal_starts,
                     allow_pipe_placeholder=pipe_rhs_call,
                 )
             if contents_are_invalid:
@@ -897,7 +877,7 @@ def _r_expression_has_obvious_adjacent_values(
             if closer is None or closer >= stop:
                 return True
             if not _r_comma_separated_values_are_complete(
-                source, opener + 1, closer, delimiter_pairs, unterminated_literal_starts, formal_parameters=True
+                source, opener + 1, closer, delimiter_pairs, formal_parameters=True
             ):
                 return True
             expects_value = True
@@ -941,9 +921,7 @@ def _r_expression_has_obvious_adjacent_values(
                     not allow_equal_assignment
                     or expects_value
                     or native_pipe_call_required
-                    or not _r_assignment_target_is_valid(
-                        source, assignment_target_start, cursor, delimiter_pairs, unterminated_literal_starts
-                    )
+                    or not _r_assignment_target_is_valid(source, assignment_target_start, cursor, delimiter_pairs)
                 ):
                     return True
                 expects_value = True
@@ -985,11 +963,11 @@ def _r_expression_has_obvious_adjacent_values(
             if operator in {"$", "@"} and not member_receiver_is_valid:
                 return True
             if operator in {"<-", "<<-"} and not _r_assignment_target_is_valid(
-                source, assignment_target_start, cursor, delimiter_pairs, unterminated_literal_starts
+                source, assignment_target_start, cursor, delimiter_pairs
             ):
                 return True
             if operator in {"->", "->>"} and not _r_assignment_target_is_valid(
-                source, cursor + len(operator), stop, delimiter_pairs, unterminated_literal_starts
+                source, cursor + len(operator), stop, delimiter_pairs
             ):
                 return True
             operator_name_required = operator in {"::", ":::", "$", "@"}
@@ -1041,9 +1019,7 @@ def _r_expression_has_obvious_adjacent_values(
                 closer = delimiter_pairs.get(opener)
                 if closer is None or closer >= stop:
                     return False
-                if not _r_control_header_is_complete(
-                    source, token, opener, closer, delimiter_pairs, unterminated_literal_starts
-                ):
+                if not _r_control_header_is_complete(source, token, opener, closer, delimiter_pairs):
                     return True
                 expects_value = True
                 namespace_receiver_is_valid = False
@@ -1109,7 +1085,7 @@ def _r_open_paren_starts_argument_list(
     source: _RSource,
     position: int,
     delimiter_pairs: dict[int, int] | None = None,
-    unterminated_literal_starts: set[int] | None = None,
+    literal_starts: set[int] | None = None,
 ) -> bool:
     text = source.text
     if _r_function_prefix_before_position(source, position, delimiter_pairs):
@@ -1121,81 +1097,48 @@ def _r_open_paren_starts_argument_list(
         crossed_newline = crossed_newline or text[cursor] in "\r\n"
         cursor -= 1
 
-    if cursor < 0:
+    if cursor < 0 or crossed_newline:
         return False
-
     span_index = bisect_right(source.spans, cursor, key=lambda span: span[0]) - 1
-    if span_index >= 0 and cursor < source.spans[span_index][1]:
-        span_start, span_end = source.spans[span_index]
-        if crossed_newline or span_end != cursor + 1 or text[span_start] == "#":
+    is_literal = span_index >= 0 and cursor < source.spans[span_index][1]
+    if is_literal:
+        start, end = source.spans[span_index]
+        if end != cursor + 1 or text[start] == "#":
             return False
-        if unterminated_literal_starts is None:
-            unterminated_literal_starts = _r_unterminated_literal_span_starts(text, source.spans)
-        if span_start in unterminated_literal_starts:
+        # Recursive and partial parses must retain the original parser stack depth.
+        if literal_starts is None:
+            literal_starts = _r_unterminated_literal_span_starts(text, source.spans)
+        if start in literal_starts:
+            return False
+    else:
+        character = text[cursor]
+        if character == "]":
+            opener_position = _r_matching_open_delimiter_position(source, cursor, delimiter_pairs)
+            return opener_position is not None and _r_subscript_result_can_start_call(
+                source, opener_position, delimiter_pairs
+            )
+        if character == ")":
+            return not _r_expression_before_position_is_obviously_non_callable(source, cursor + 1, delimiter_pairs)
+        if character == "}":
+            opener_position = _r_matching_open_delimiter_position(source, cursor, delimiter_pairs)
+            return opener_position is not None and _r_delimited_expression_can_start_call(
+                source, opener_position, cursor, delimiter_pairs
+            )
+        start = source.token_start(cursor + 1)
+        if start > cursor or not _r_token_can_start_call(text[start : cursor + 1]):
             return False
 
-        operator_cursor = span_start - 1
-        while operator_cursor >= 0 and text[operator_cursor].isspace():
-            operator_cursor -= 1
-        if operator_cursor >= 0 and text[operator_cursor] in "$@:":
-            operator_start = operator_cursor
-            if text[operator_cursor] == ":":
-                while operator_start >= 0 and text[operator_start] == ":":
-                    operator_start -= 1
-                operator_start += 1
-                if operator_cursor - operator_start + 1 in {2, 3}:
-                    return _r_namespace_receiver_is_valid(
-                        source, operator_start, delimiter_pairs, unterminated_literal_starts
-                    )
-            else:
-                return not _r_expression_before_position_is_obviously_non_callable(
-                    source, operator_start, delimiter_pairs
-                )
-        return _r_expression_start_has_valid_boundary(source, span_start, delimiter_pairs)
-
-    character = text[cursor]
-    if character == "]":
-        opener_position = _r_matching_open_delimiter_position(source, cursor, delimiter_pairs)
-        return (
-            not crossed_newline
-            and opener_position is not None
-            and _r_subscript_result_can_start_call(source, opener_position, delimiter_pairs)
-        )
-    if character == ")":
-        if crossed_newline:
+    access = source.access_operator_before(start)
+    if access is not None:
+        operator_start, width = access
+        if text[operator_start] in "$@":
+            return not _r_expression_before_position_is_obviously_non_callable(source, operator_start, delimiter_pairs)
+        if width in {2, 3}:
+            return _r_namespace_receiver_is_valid(source, operator_start, delimiter_pairs, literal_starts)
+        # Only a literal can start a call on the right of a range.
+        if not is_literal:
             return False
-        return not _r_expression_before_position_is_obviously_non_callable(source, cursor + 1, delimiter_pairs)
-    if character == "}":
-        opener_position = _r_matching_open_delimiter_position(source, cursor, delimiter_pairs)
-        return (
-            not crossed_newline
-            and opener_position is not None
-            and _r_delimited_expression_can_start_call(source, opener_position, cursor, delimiter_pairs)
-        )
-    if not (character.isalnum() or character in "._"):
-        return False
-
-    token_end = cursor + 1
-    while cursor >= 0 and (text[cursor].isalnum() or text[cursor] in "._"):
-        cursor -= 1
-    token_start = cursor + 1
-    token = text[token_start:token_end]
-    if crossed_newline or not _r_token_can_start_call(token):
-        return False
-
-    while cursor >= 0 and text[cursor].isspace():
-        cursor -= 1
-    if cursor >= 0 and text[cursor] in "$@:":
-        operator_start = cursor
-        if text[cursor] == ":":
-            while operator_start >= 0 and text[operator_start] == ":":
-                operator_start -= 1
-            operator_start += 1
-            if cursor - operator_start + 1 not in {2, 3}:
-                return False
-            return _r_namespace_receiver_is_valid(source, operator_start, delimiter_pairs, unterminated_literal_starts)
-        return not _r_expression_before_position_is_obviously_non_callable(source, operator_start, delimiter_pairs)
-    return _r_expression_start_has_valid_boundary(source, token_start, delimiter_pairs)
+    return _r_expression_start_has_valid_boundary(source, start, delimiter_pairs)
 
 
 def _r_expression_start_has_valid_boundary(
@@ -1269,7 +1212,7 @@ def _r_namespace_receiver_is_valid(
     source: _RSource,
     operator_start: int,
     delimiter_pairs: dict[int, int] | None = None,
-    unterminated_literal_starts: set[int] | None = None,
+    literal_starts: set[int] | None = None,
 ) -> bool:
     text = source.text
     cursor = operator_start - 1
@@ -1281,15 +1224,15 @@ def _r_namespace_receiver_is_valid(
     span_index = bisect_right(source.spans, cursor, key=lambda span: span[0]) - 1
     if span_index >= 0 and cursor < source.spans[span_index][1]:
         span_start, span_end = source.spans[span_index]
-        if unterminated_literal_starts is None:
-            unterminated_literal_starts = _r_unterminated_literal_span_starts(text, source.spans)
+        if literal_starts is None:
+            literal_starts = _r_unterminated_literal_span_starts(text, source.spans)
         receiver_cursor = span_start - 1
         while receiver_cursor >= 0 and text[receiver_cursor].isspace():
             receiver_cursor -= 1
         return (
             span_end == cursor + 1
             and text[span_start] != "#"
-            and span_start not in unterminated_literal_starts
+            and span_start not in literal_starts
             and (receiver_cursor < 0 or text[receiver_cursor] not in "$@:")
             and _r_expression_start_has_valid_boundary(source, span_start, delimiter_pairs)
         )
@@ -1382,7 +1325,6 @@ def _r_completed_expression_stop(
     source: _RSource,
     position: int,
     delimiter_pairs: dict[int, int],
-    unterminated_literal_starts: set[int],
 ) -> int:
     """Stop at the first top-level statement boundary after a complete expression."""
     text = source.text
@@ -1400,9 +1342,7 @@ def _r_completed_expression_stop(
                 token_end += 1
             if text[next_statement_code:token_end] == "else":
                 continue
-        if not _r_expression_has_obvious_adjacent_values(
-            source, first_code, statement_stop, delimiter_pairs, unterminated_literal_starts=unterminated_literal_starts
-        ):
+        if not _r_expression_has_obvious_adjacent_values(source, first_code, statement_stop, delimiter_pairs):
             return statement_stop
     return len(text)
 
@@ -1412,7 +1352,6 @@ def _r_assignment_target_is_valid(
     position: int,
     stop: int,
     delimiter_pairs: dict[int, int],
-    unterminated_literal_starts: set[int],
     remaining_depth: int = _R_EXPRESSION_MAX_DEPTH,
 ) -> bool:
     """Validate a bounded R assignment target expression."""
@@ -1426,7 +1365,7 @@ def _r_assignment_target_is_valid(
     span_index = bisect_right(source.spans, cursor, key=lambda span: span[0]) - 1
     if span_index >= 0 and cursor < source.spans[span_index][1]:
         span_start, span_end = source.spans[span_index]
-        if text[span_start] != "`" or span_start in unterminated_literal_starts:
+        if text[span_start] != "`" or span_start in source.unterminated:
             return False
         cursor = span_end
     else:
@@ -1450,7 +1389,6 @@ def _r_assignment_target_is_valid(
                 next_code + operator_length,
                 stop,
                 delimiter_pairs,
-                unterminated_literal_starts,
                 remaining_depth - 1,
             )
         if text[next_code] in "$@":
@@ -1460,7 +1398,7 @@ def _r_assignment_target_is_valid(
             name_span_index = bisect_right(source.spans, name_start, key=lambda span: span[0]) - 1
             if name_span_index >= 0 and name_start < source.spans[name_span_index][1]:
                 span_start, span_end = source.spans[name_span_index]
-                if text[span_start] not in "`\"'" or span_start in unterminated_literal_starts:
+                if text[span_start] not in "`\"'" or span_start in source.unterminated:
                     return False
                 cursor = span_end
                 continue
@@ -1478,7 +1416,7 @@ def _r_assignment_target_is_valid(
             if closer is None or closer >= stop:
                 return False
             if text[next_code] == "(" and not _r_comma_separated_values_are_complete(
-                source, next_code + 1, closer, delimiter_pairs, unterminated_literal_starts
+                source, next_code + 1, closer, delimiter_pairs
             ):
                 return False
             if text[next_code] == "[" and not _r_open_bracket_starts_subscript(source, next_code, delimiter_pairs):
@@ -1525,7 +1463,6 @@ def _r_next_code_position(
 def _r_expression_is_obviously_incomplete(
     source: _RSource,
     position: int,
-    unterminated_literal_starts: set[int],
 ) -> bool:
     """Reject clear truncation without attempting to parse the full R grammar."""
     text = source.text
@@ -1551,7 +1488,7 @@ def _r_expression_is_obviously_incomplete(
             if text[span_start] == "#":
                 cursor = span_end
                 continue
-            if span_start in unterminated_literal_starts:
+            if span_start in source.unterminated:
                 return True
             last_code_positions[-1] = span_end - 1
             saw_code = True
@@ -1596,7 +1533,6 @@ def _r_function_body_awaits_continuation(
     source: _RSource,
 ) -> bool:
     delimiter_pairs, _ = source.continuation_delimiters
-    unterminated_literal_starts = _r_unterminated_literal_span_starts(source.text, source.spans)
     for opener_position, closer_position in delimiter_pairs.items():
         if opener_position > closer_position:
             continue
@@ -1604,13 +1540,11 @@ def _r_function_body_awaits_continuation(
             continue
         body_start = closer_position + 1
         if _r_next_code_position(source, body_start) is None or _r_expression_is_obviously_incomplete(
-            source, body_start, unterminated_literal_starts
+            source, body_start
         ):
             return True
         try:
-            body_expression_follows = _r_expression_follows(
-                source, body_start, delimiter_pairs, unterminated_literal_starts
-            )
+            body_expression_follows = _r_expression_follows(source, body_start, delimiter_pairs)
         except _RExpressionDepthExceeded:
             body_expression_follows = True
         if not body_expression_follows:
@@ -1622,7 +1556,6 @@ def _r_expression_follows(
     source: _RSource,
     position: int,
     delimiter_pairs: dict[int, int],
-    unterminated_literal_starts: set[int],
     remaining_depth: int = _R_EXPRESSION_MAX_DEPTH,
 ) -> bool:
     text = source.text
@@ -1637,16 +1570,14 @@ def _r_expression_follows(
         span_start, _span_end = source.spans[span_index]
         if text[span_start] == "#":
             return False
-        return span_start not in unterminated_literal_starts
+        return span_start not in source.unterminated
     if text[cursor] in ";,)]}":
         return False
     if text[cursor] in "([{":
         closer_position = delimiter_pairs.get(cursor)
         if closer_position is None:
             return False
-        return text[cursor] == "{" or _r_expression_follows(
-            source, cursor + 1, delimiter_pairs, unterminated_literal_starts, remaining_depth - 1
-        )
+        return text[cursor] == "{" or _r_expression_follows(source, cursor + 1, delimiter_pairs, remaining_depth - 1)
     while text[cursor] in "+-!~?":
         cursor = _r_next_code_position(source, cursor + 1)
         if cursor is None:
@@ -1656,7 +1587,7 @@ def _r_expression_follows(
             span_start, _span_end = source.spans[span_index]
             if text[span_start] == "#":
                 return False
-            return span_start not in unterminated_literal_starts
+            return span_start not in source.unterminated
 
     if text[cursor].isalnum() or text[cursor] in "._":
         token_end = cursor + 1
@@ -1683,9 +1614,7 @@ def _r_expression_follows(
                 if text[cursor:repeat_token_end] != "repeat":
                     break
                 repeat_cursor = repeat_token_end
-            return _r_expression_follows(
-                source, cursor, delimiter_pairs, unterminated_literal_starts, remaining_depth - 1
-            )
+            return _r_expression_follows(source, cursor, delimiter_pairs, remaining_depth - 1)
         if token in {"for", "function", "if", "while"}:
             opener_position = _r_next_code_position(source, token_end)
             if opener_position is None or text[opener_position] != "(":
@@ -1693,16 +1622,12 @@ def _r_expression_follows(
             closer_position = delimiter_pairs.get(opener_position)
             if (
                 closer_position is None
-                or not _r_control_header_is_complete(
-                    source, token, opener_position, closer_position, delimiter_pairs, unterminated_literal_starts
-                )
-                or not _r_expression_follows(
-                    source, closer_position + 1, delimiter_pairs, unterminated_literal_starts, remaining_depth - 1
-                )
+                or not _r_control_header_is_complete(source, token, opener_position, closer_position, delimiter_pairs)
+                or not _r_expression_follows(source, closer_position + 1, delimiter_pairs, remaining_depth - 1)
             ):
                 return False
             return token != "if" or not _r_has_incomplete_top_level_else(
-                source, closer_position + 1, delimiter_pairs, unterminated_literal_starts, remaining_depth - 1
+                source, closer_position + 1, delimiter_pairs, remaining_depth - 1
             )
         return True
     return text[cursor] not in ";,)]}*/^:%<>=&|"
@@ -1714,7 +1639,6 @@ def _r_control_header_is_complete(
     opener_position: int,
     closer_position: int,
     delimiter_pairs: dict[int, int],
-    unterminated_literal_starts: set[int],
 ) -> bool:
     text = source.text
     if token == "function":
@@ -1723,7 +1647,6 @@ def _r_control_header_is_complete(
             opener_position + 1,
             closer_position,
             delimiter_pairs,
-            unterminated_literal_starts,
             formal_parameters=True,
         )
 
@@ -1741,7 +1664,7 @@ def _r_control_header_is_complete(
                 or symbol_end > closer_position
                 or symbol_end <= expression_start + 2
                 or text[symbol_end - 1] != "`"
-                or span_start in unterminated_literal_starts
+                or span_start in source.unterminated
             ):
                 return False
         else:
@@ -1770,15 +1693,14 @@ def _r_control_header_is_complete(
         return False
 
     return (
-        _r_expression_follows(source, expression_start, delimiter_pairs, unterminated_literal_starts)
-        and not _r_expression_is_obviously_incomplete(source, expression_start, unterminated_literal_starts)
+        _r_expression_follows(source, expression_start, delimiter_pairs)
+        and not _r_expression_is_obviously_incomplete(source, expression_start)
         and not _r_expression_has_obvious_adjacent_values(
             source,
             expression_start,
             closer_position,
             delimiter_pairs,
             allow_equal_assignment=False,
-            unterminated_literal_starts=unterminated_literal_starts,
         )
     )
 
@@ -1787,7 +1709,6 @@ def _r_has_incomplete_top_level_else(
     source: _RSource,
     position: int,
     delimiter_pairs: dict[int, int],
-    unterminated_literal_starts: set[int],
     remaining_depth: int = _R_EXPRESSION_MAX_DEPTH,
 ) -> bool:
     text = source.text
@@ -1822,7 +1743,7 @@ def _r_has_incomplete_top_level_else(
             while token_end < len(text) and (text[token_end].isalnum() or text[token_end] in "._"):
                 token_end += 1
             if text[cursor:token_end] == "else" and not _r_expression_follows(
-                source, token_end, delimiter_pairs, unterminated_literal_starts, remaining_depth - 1
+                source, token_end, delimiter_pairs, remaining_depth - 1
             ):
                 return True
             cursor = token_end
@@ -1835,6 +1756,21 @@ def _r_expression_before_position_is_obviously_non_callable(
     source: _RSource,
     position: int,
     delimiter_pairs: dict[int, int] | None = None,
+) -> bool:
+    # Both argument-list and receiver checks walk the same prefixes of f()()...
+    # A partial parse and a complete parse can have different delimiter maps.
+    cached = source.non_callable.get(position)
+    if cached is not None and cached[0] is delimiter_pairs:
+        return cached[1]
+    result = _r_receiver_is_non_callable(source, position, delimiter_pairs)
+    source.non_callable[position] = (delimiter_pairs, result)
+    return result
+
+
+def _r_receiver_is_non_callable(
+    source: _RSource,
+    position: int,
+    delimiter_pairs: dict[int, int] | None,
 ) -> bool:
     text = source.text
     cursor = position - 1
@@ -1867,7 +1803,6 @@ def _r_expression_before_position_is_obviously_non_callable(
                 opener_position + 1,
                 cursor,
                 delimiter_pairs,
-                _r_unterminated_literal_span_starts(text, source.spans),
             ) or _r_expression_before_position_is_obviously_non_callable(source, opener_position, delimiter_pairs)
         if not _r_expression_start_has_valid_boundary(source, opener_position, delimiter_pairs):
             return True
@@ -1943,23 +1878,18 @@ def _r_open_bracket_starts_subscript(
     delimiter_pairs: dict[int, int] | None = None,
 ) -> bool:
     text = source.text
-    unterminated_literal_starts = _r_unterminated_literal_span_starts(text, source.spans)
+    # For incomplete input, preserve the recursion boundary at which the
+    # extractor stops joining runs. Complete parses share the literal index.
+    literal_starts = (
+        _r_unterminated_literal_span_starts(text, source.spans) if delimiter_pairs is None else source.unterminated
+    )
     while True:
-        if delimiter_pairs is not None and (closer_position := delimiter_pairs.get(position)) is not None:
-            contents_start = position + 1
-            contents_stop = closer_position
-            nested_opener = _r_next_code_position(source, contents_start)
-            if (
-                nested_opener == position + 1
-                and text[nested_opener] == "["
-                and delimiter_pairs.get(nested_opener) == closer_position - 1
-            ):
-                contents_start = nested_opener + 1
-                contents_stop = closer_position - 1
-            if not _r_comma_separated_values_are_complete(
-                source, contents_start, contents_stop, delimiter_pairs, unterminated_literal_starts
-            ):
-                return False
+        if (
+            delimiter_pairs is not None
+            and (closer_position := delimiter_pairs.get(position)) is not None
+            and not _r_comma_separated_values_are_complete(source, position + 1, closer_position, delimiter_pairs)
+        ):
+            return False
 
         cursor = position - 1
         crossed_newline = False
@@ -1998,8 +1928,11 @@ def _r_open_bracket_starts_subscript(
                 source, expression_start, cursor, delimiter_pairs, allow_equal_assignment=True
             ):
                 return False
-        opener_prefix = _r_identifier_before_position(source, opener_position)
-        return opener_prefix is None
+        # Don't suppress a credential in a leading grouped subscript when
+        # the fragment also contains a separate statement.
+        if opener_position == 0 and len(source.statement_starts) > 1:
+            return False
+        return _r_identifier_before_position(source, opener_position) is None
     if text[cursor] == "}":
         opener_position = _r_matching_open_delimiter_position(source, cursor, delimiter_pairs)
         if opener_position is None or not _r_expression_start_has_valid_boundary(
@@ -2016,57 +1949,28 @@ def _r_open_bracket_starts_subscript(
         )
 
     span_index = bisect_right(source.spans, cursor, key=lambda span: span[0]) - 1
-    if span_index >= 0 and cursor < source.spans[span_index][1]:
-        span_start, span_end = source.spans[span_index]
-        if span_end != cursor + 1 or text[span_start] == "#":
+    is_literal = span_index >= 0 and cursor < source.spans[span_index][1]
+    if is_literal:
+        start, end = source.spans[span_index]
+        if end != cursor + 1 or text[start] == "#":
             return False
-        operator_cursor = span_start - 1
-        while operator_cursor >= 0 and text[operator_cursor].isspace():
-            operator_cursor -= 1
-        if operator_cursor >= 0 and text[operator_cursor] in "$@:":
-            operator_start = operator_cursor
-            if text[operator_cursor] == ":":
-                while operator_start >= 0 and text[operator_start] == ":":
-                    operator_start -= 1
-                operator_start += 1
-                if operator_cursor - operator_start + 1 not in {2, 3}:
-                    return False
-                return _r_namespace_receiver_is_valid(
-                    source, operator_start, delimiter_pairs, unterminated_literal_starts
-                )
+    else:
+        start = source.token_start(cursor + 1)
+        if not _r_token_can_start_subscript(text[start : cursor + 1]):
+            return False
+
+    access = source.access_operator_before(start)
+    if access is not None:
+        operator_start, width = access
+        if not is_literal and not _r_token_can_start_call(text[start : cursor + 1]):
+            return False
+        if text[operator_start] in "$@":
             return not _r_expression_before_position_is_obviously_non_callable(source, operator_start, delimiter_pairs)
-        return _r_expression_start_has_valid_boundary(source, span_start, delimiter_pairs)
-    if not (text[cursor].isalnum() or text[cursor] in "._"):
-        return False
-
-    token_end = cursor + 1
-    while cursor >= 0 and (text[cursor].isalnum() or text[cursor] in "._"):
-        cursor -= 1
-    token_start = cursor + 1
-    token = text[token_start:token_end]
-    if not _r_token_can_start_subscript(token):
-        return False
-
-    operator_cursor = cursor
-    while operator_cursor >= 0 and text[operator_cursor].isspace():
-        operator_cursor -= 1
-    if operator_cursor >= 0 and text[operator_cursor] in "$@:":
-        if not _r_token_can_start_call(token):
+        if width in {2, 3}:
+            return _r_namespace_receiver_is_valid(source, operator_start, delimiter_pairs, literal_starts)
+        if is_literal or width != 1:
             return False
-        if text[operator_cursor] == ":":
-            operator_start = operator_cursor
-            while operator_start >= 0 and text[operator_start] == ":":
-                operator_start -= 1
-            operator_start += 1
-            if operator_cursor - operator_start + 1 in {2, 3}:
-                return _r_namespace_receiver_is_valid(
-                    source, operator_start, delimiter_pairs, unterminated_literal_starts
-                )
-            if operator_cursor - operator_start + 1 > 1:
-                return False
-        else:
-            return not _r_expression_before_position_is_obviously_non_callable(source, operator_cursor, delimiter_pairs)
-    return _r_expression_start_has_valid_boundary(source, token_start, delimiter_pairs)
+    return _r_expression_start_has_valid_boundary(source, start, delimiter_pairs)
 
 
 def _r_open_call_or_subscript_awaits_continuation(
@@ -2112,7 +2016,7 @@ def _r_identifier_span_before_position(
             return None
         cursor = span_start - 1
 
-    if not (text[cursor].isalnum() or text[cursor] in "._"):
+    if cursor < 0 or not (text[cursor].isalnum() or text[cursor] in "._"):
         return None
     token_end = cursor + 1
     while cursor >= 0 and (text[cursor].isalnum() or text[cursor] in "._"):
@@ -2158,6 +2062,8 @@ def _r_matching_open_delimiter_position(
 def _contains_r_raw_credential_assignment(source: _RSource) -> bool:
     text = source.text
     raw_string_spans = list(_iter_r_raw_string_spans(text))
+    if not raw_string_spans:
+        return False
     left_operator_positions = {
         assignment_match.end(): assignment_match.start("operator")
         for assignment_match in _R_LEFTWARD_CREDENTIAL_TARGET_RE.finditer(text)
@@ -2308,7 +2214,7 @@ class _ExtractedString:
 
 
 @dataclass(frozen=True)
-class _XZAnalysisLimits:
+class _DecompressionLimits:
     compressed_size: int
     max_decompressed_bytes: int
     max_decompression_ratio: float
@@ -2415,7 +2321,7 @@ class RSerializedScanner(BaseScanner):
 
         try:
             prefix = cls._read_decompressed_prefix(path, compression, cls._CAN_HANDLE_DECOMPRESSED_LIMIT)
-        except (EOFError, OSError, gzip.BadGzipFile, lzma.LZMAError):
+        except (EOFError, OSError, lzma.LZMAError, zlib.error):
             # Corrupt compressed wrappers should still route to this scanner.
             return True
 
@@ -2455,11 +2361,9 @@ class RSerializedScanner(BaseScanner):
     @classmethod
     def _read_decompressed_prefix(cls, path: str, compression: str, limit: int) -> bytes:
         read_limit = limit + 1
-        if compression == "gzip":
-            with gzip.open(path, "rb") as stream:
-                return stream.read(read_limit)[:limit]
-        if compression == "bzip2":
-            with bz2.open(path, "rb") as stream:
+        if compression in {"gzip", "bzip2"}:
+            opener = gzip.open if compression == "gzip" else bz2.open
+            with opener(path, "rb") as stream:
                 return stream.read(read_limit)[:limit]
         if compression == "xz":
             prefix, _, _ = cls._read_xz(
@@ -2476,7 +2380,7 @@ class RSerializedScanner(BaseScanner):
         path: str,
         output_limit: int,
         memlimit: int,
-        analysis_limits: _XZAnalysisLimits | None = None,
+        analysis_limits: _DecompressionLimits | None = None,
     ) -> tuple[bytes, bool, int]:
         """Read an exact signature prefix or account for whole chunks under the full scan's limits."""
         if analysis_limits is None and output_limit <= 0:
@@ -2549,27 +2453,22 @@ class RSerializedScanner(BaseScanner):
             truncated = len(payload) > self.max_scan_bytes
             return payload[: self.max_scan_bytes], "none", truncated, min(len(payload), self.max_scan_bytes)
 
-        if compression == "gzip":
-            with gzip.open(path, "rb") as stream:
-                payload, truncated, total_decompressed = self._read_decompressed_stream(stream, file_size)
-        elif compression == "bzip2":
-            with bz2.open(path, "rb") as stream:
-                payload, truncated, total_decompressed = self._read_decompressed_stream(stream, file_size)
+        limits = _DecompressionLimits(file_size, self.max_decompressed_bytes, self.max_decompression_ratio)
+        if compression in {"gzip", "bzip2"}:
+            opener = gzip.open if compression == "gzip" else bz2.open
+            with opener(path, "rb") as stream:
+                payload, truncated, total_decompressed = self._read_decompressed_stream(stream, limits)
         else:
             payload, truncated, total_decompressed = self._read_xz(
                 path=path,
                 output_limit=self.max_scan_bytes,
                 memlimit=self.max_decompressed_bytes,
-                analysis_limits=_XZAnalysisLimits(
-                    compressed_size=file_size,
-                    max_decompressed_bytes=self.max_decompressed_bytes,
-                    max_decompression_ratio=self.max_decompression_ratio,
-                ),
+                analysis_limits=limits,
             )
 
         return payload, compression, truncated, total_decompressed
 
-    def _read_decompressed_stream(self, stream: Any, file_size: int) -> tuple[bytes, bool, int]:
+    def _read_decompressed_stream(self, stream: Any, limits: _DecompressionLimits) -> tuple[bytes, bool, int]:
         decompressed = bytearray()
         total_decompressed = 0
         truncated = False
@@ -2580,15 +2479,7 @@ class RSerializedScanner(BaseScanner):
                 break
 
             total_decompressed += len(chunk)
-            if total_decompressed > self.max_decompressed_bytes:
-                raise ValueError(f"Decompressed stream exceeded limit ({self.max_decompressed_bytes} bytes)")
-
-            if file_size > 0 and total_decompressed / file_size > self.max_decompression_ratio:
-                raise ValueError(
-                    f"Suspicious decompression ratio ({total_decompressed / file_size:.1f}x > "
-                    f"{self.max_decompression_ratio:.1f}x)"
-                )
-
+            limits.check(total_decompressed)
             if len(decompressed) >= self.max_scan_bytes:
                 truncated = True
                 break
@@ -2724,14 +2615,19 @@ class RSerializedScanner(BaseScanner):
                             source = _RSource("".join(current_parts))
                         next_text = match.group().decode("utf-8", errors="ignore")
                         next_starts_else = re.match(r"else(?:\b|(?=[({]))", next_text.lstrip()) is not None
-                        continuation_active = (
-                            _unfinished_r_assignment_literal_closing_sequence(source.text) is not None
-                            or _r_function_prefix_before_position(source, len(source.text), required="function")
-                            or _r_function_body_awaits_continuation(source)
-                            or _r_function_prefix_before_position(source, len(source.text), required="\\")
-                            or _r_open_call_or_subscript_awaits_continuation(source)
-                            or next_starts_else
-                        )
+                        try:
+                            continuation_active = (
+                                _unfinished_r_assignment_literal_closing_sequence(source.text) is not None
+                                or _r_function_prefix_before_position(source, len(source.text), required="function")
+                                or _r_function_body_awaits_continuation(source)
+                                or _r_function_prefix_before_position(source, len(source.text), required="\\")
+                                or _r_open_call_or_subscript_awaits_continuation(source)
+                                or next_starts_else
+                            )
+                        except (RecursionError, IndexError):
+                            # Keep scanning separate runs when an ambiguous prefix cannot be parsed.
+                            incomplete_reason = _CONTINUATION_PARSE_INCONCLUSIVE_REASON
+                            continuation_active = False
                     else:
                         continuation_active = False
                     if continuation_active:
@@ -2977,17 +2873,9 @@ class RSerializedScanner(BaseScanner):
 
         try:
             payload, compression, truncated, decompressed_bytes = self._read_payload_for_analysis(path, file_size)
-        except gzip.BadGzipFile as exc:
-            self._mark_decode_failure(result, path, exc)
-            result.finish(success=False)
-            return result
-        except OSError as exc:
-            if exc.errno is not None:
+        except (EOFError, OSError, ValueError, MemoryError, lzma.LZMAError, zlib.error) as exc:
+            if isinstance(exc, OSError) and exc.errno is not None and not isinstance(exc, gzip.BadGzipFile):
                 return self._finish_read_failure(result, path, exc)
-            self._mark_decode_failure(result, path, exc)
-            result.finish(success=False)
-            return result
-        except (EOFError, ValueError, MemoryError, lzma.LZMAError) as exc:
             self._mark_decode_failure(result, path, exc)
             result.finish(success=False)
             return result
@@ -3066,15 +2954,15 @@ class RSerializedScanner(BaseScanner):
 
         if extraction_incomplete_reason is not None:
             mark_inconclusive_scan_result(result, extraction_incomplete_reason)
-            continuation_analysis_incomplete = (
-                extraction_incomplete_reason == _CONTINUATION_ANALYSIS_INCONCLUSIVE_REASON
-            )
-            message = (
-                f"Analysis reached the R continuation-analysis ceiling "
-                f"({_R_CONTINUATION_ANALYSIS_MAX_CHARS} characters)"
-                if continuation_analysis_incomplete
-                else f"Analysis reached configured extracted-string ceiling ({self.max_extracted_strings} strings)"
-            )
+            if extraction_incomplete_reason == _CONTINUATION_PARSE_INCONCLUSIVE_REASON:
+                message = "R continuation analysis could not resolve an expression boundary"
+            elif extraction_incomplete_reason == _CONTINUATION_ANALYSIS_INCONCLUSIVE_REASON:
+                message = (
+                    "Analysis reached the R continuation-analysis ceiling "
+                    f"({_R_CONTINUATION_ANALYSIS_MAX_CHARS} characters)"
+                )
+            else:
+                message = f"Analysis reached configured extracted-string ceiling ({self.max_extracted_strings} strings)"
             result.add_check(
                 name="String Extraction Ceiling",
                 passed=False,

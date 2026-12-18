@@ -22,7 +22,7 @@ ModelAudit uses optional dependencies to keep the base installation lightweight:
 | `flax`        | no extra package (uses base `msgpack`) | Flax/JAX msgpack checkpoint support                                              |
 | `tflite`      | `tflite`                               | TensorFlow Lite parsing                                                          |
 | `tensorflow`  | `tensorflow`                           | Optional TF runtime-dependent paths on Python 3.11-3.12                          |
-| `xgboost`     | `xgboost` 3.2/3.4, `py-ubjson`         | XGBoost UBJ/full validation paths                                                |
+| `xgboost`     | `xgboost` 3.2/3.4, `py-ubjson`         | Static UBJSON decoding and XGBoost test fixture generation                       |
 | `mlflow`      | `mlflow-skinny` + SQL dependencies     | MLflow registry source support, including SQL-backed registries                  |
 | `sevenzip`    | `py7zr`                                | 7z archive scanner                                                               |
 | `all-ci`      | most portable extras except TensorFlow | CI profile                                                                       |
@@ -99,7 +99,6 @@ pip install -e .           # Basic installation
 
 - `JFROG_API_TOKEN` / `JFROG_ACCESS_TOKEN` - JFrog authentication
 - `NO_COLOR` - Disable color output
-- `PROMPTFOO_DISABLE_TELEMETRY` / `NO_ANALYTICS` - Disable telemetry
 - ModelAudit reads process environment variables directly; it does not implicitly load `.env` files from the working directory during scans.
 
 ## Vendored TensorFlow Protos (Maintainer Guide)
