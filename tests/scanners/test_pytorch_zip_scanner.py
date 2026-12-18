@@ -20851,3 +20851,35 @@ def test_duplicate_data_pkl_keeps_distinct_globals_after_opcode_limit(tmp_path: 
         if item["properties"].get("pickle_rule_code") == "POST_BUDGET_GLOBAL"
     }
     assert len(hashes) == 2
+
+
+@pytest.mark.parametrize("member", ["archive/data/0", "archive/extra"])
+def test_pickle_discovery_uses_reader_installed_after_short_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, member: str
+) -> None:
+    path = tmp_path / "probe.pt"
+    payload = b"N" * 16 + b"\x80\x04csubprocess\nPopen\n)R.\0"
+    if member == "archive/data/0":
+        _write_referenced_float_storage(path, payload)
+    else:
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("archive/version", "3\n")
+            archive.writestr("archive/data.pkl", pickle.dumps({}))
+            archive.writestr(member, payload)
+
+    scanner = PyTorchZipScanner()
+    read = scanner._read_member_prefix
+
+    def short_probe(
+        archive: zipfile.ZipFile, name: str | zipfile.ZipInfo, limit: int, *, phase: str, result: ScanResult
+    ) -> bytes:
+        if phase == "pickle_discovery" and scanner._get_zip_member_name(name) == member:
+            monkeypatch.setattr(scanner, "_read_member_prefix", read)
+            limit = min(limit, 16)
+        return read(archive, name, limit, phase=phase, result=result)
+
+    monkeypatch.setattr(scanner, "_read_member_prefix", short_probe)
+    with _isolated_runtime_import_path():
+        result = scanner.scan(str(path))
+
+    assert any(i.rule_code == "S201" and i.severity == IssueSeverity.CRITICAL for i in result.issues)

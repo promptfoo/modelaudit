@@ -1,0 +1,1 @@
+PyTorch ZIP probes now use the current reader at every step, preserving alerts when a custom scanner switches readers after a short probe. Older cache entries are ignored. Use separate cache directories for scanners with different policies.

@@ -1051,6 +1051,12 @@ class PyTorchZipScanner(BaseScanner):
         """Return the first matching ZipInfo entry for a member name, or None."""
         return find_zip_entry(entries, member_name)
 
+    def _prefix_reader(
+        self, zip_file: zipfile.ZipFile, entry: zipfile.ZipInfo, phase: str, result: ScanResult
+    ) -> Callable[[int], bytes]:
+        # A short probe can install the reader used for longer reads.
+        return lambda limit: self._read_member_prefix(zip_file, entry, limit, phase=phase, result=result)
+
     def _read_member_prefix(
         self,
         zip_file: zipfile.ZipFile,
@@ -2095,7 +2101,7 @@ class PyTorchZipScanner(BaseScanner):
         result: ScanResult,
     ) -> bool:
         """Return True when a bounded ZIP member prefix structurally resembles pickle."""
-        read_prefix = partial(self._read_member_prefix, zip_file, entry, phase="pickle_discovery", result=result)
+        read_prefix = self._prefix_reader(zip_file, entry, "pickle_discovery", result)
         data_start = read_prefix(_PICKLE_DISCOVERY_SHORT_PROBE_BYTES)
         if not data_start:
             return False
@@ -2163,7 +2169,7 @@ class PyTorchZipScanner(BaseScanner):
         """Return True only for parse-confirmed pickle payloads in referenced tensor storage."""
         if work_budget_remaining is None:
             work_budget_remaining = [_PICKLE_DISCOVERY_LONG_PROBE_BYTES]
-        read_prefix = partial(self._read_member_prefix, zip_file, entry, phase="pickle_discovery", result=result)
+        read_prefix = self._prefix_reader(zip_file, entry, "pickle_discovery", result)
         data_start = read_prefix(_PICKLE_DISCOVERY_SHORT_PROBE_BYTES)
         if not data_start:
             return False
@@ -8310,11 +8316,7 @@ class PyTorchZipScanner(BaseScanner):
         if entry.file_size <= 0:
             return None, None
 
-        def read_prefix(limit: int) -> bytes:
-            return self._read_member_prefix(
-                zip_file, entry, limit, phase="executable member content probe", result=result
-            )
-
+        read_prefix = self._prefix_reader(zip_file, entry, "executable member content probe", result)
         prefix = read_prefix(_EXECUTABLE_MEMBER_PROBE_BYTES)
         rule_code = executable_archive_member_content_rule_code_from_bytes(prefix)
         if rule_code or not prefix.startswith(b"MZ"):
