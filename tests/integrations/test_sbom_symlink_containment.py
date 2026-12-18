@@ -17,7 +17,8 @@ from modelaudit.integrations.sbom_generator import (
     generate_sbom,
     generate_sbom_pydantic,
 )
-from modelaudit.models import FileHashesModel, FileMetadataModel, create_initial_audit_result
+from modelaudit.models import AssetModel, FileHashesModel, FileMetadataModel, create_initial_audit_result
+from modelaudit.scanner_results import Issue, IssueSeverity
 
 
 def _generate_empty_sbom(path: Path, use_pydantic: bool) -> str:
@@ -715,6 +716,40 @@ def test_sbom_decides_stream_fallback_before_opening_parent(
     }
     component = _component_named(json.loads(generate_sbom([str(local)], results)), local.name)
     assert _sha256_values(component) == []
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_sbom_keeps_risk_without_a_digest_for_a_stream_beneath_a_parent_loop(
+    tmp_path: Path, requires_symlinks: None, legacy: bool
+) -> None:
+    parent = tmp_path / "stage"
+    parent.symlink_to(parent.name, target_is_directory=True)
+    path = str(parent / "model.bin")
+    report = create_initial_audit_result()
+    report.assets = [AssetModel(path=path, type="streaming", size=123)]
+    report.issues = [Issue(message="unsafe", severity=IssueSeverity.CRITICAL, location=path)]
+    report.file_metadata[path] = FileMetadataModel(file_size=123, file_hashes=FileHashesModel(sha256="a" * 64))
+
+    output = generate_sbom([path], report.model_dump()) if legacy else generate_sbom_pydantic([path], report)
+    component = _component_named(json.loads(output), "model.bin")
+    assert _sha256_values(component) == []
+    assert _property_value(component, "size") == "0"
+    assert _property_value(component, "risk_score") == "5"
+
+
+def test_sbom_rechecks_stream_absence_after_resolving_metadata(tmp_path: Path, requires_symlinks: None) -> None:
+    parent = tmp_path / "stage"
+    path = str(parent / "model.bin")
+
+    class LazyMetadata:
+        def model_dump(self) -> dict[str, Any]:
+            parent.symlink_to(parent.name, target_is_directory=True)
+            return {"file_size": 123, "file_hashes": {"sha256": "a" * 64}}
+
+    results = {"assets": [{"path": path, "is_streamed": True}], "file_metadata": {path: LazyMetadata()}}
+    component = _component_named(json.loads(generate_sbom([path], results)), "model.bin")
+    assert _sha256_values(component) == []
+    assert _property_value(component, "size") == "0"
 
 
 def test_sbom_rejects_stream_materialized_after_parent_loop(tmp_path: Path, requires_symlinks: None) -> None:

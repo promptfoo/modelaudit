@@ -1193,6 +1193,28 @@ def test_legacy_sbom_scores_mapping_issues() -> None:
     assert _component_property_values(components, "risk_score") == {a: "5", b: "3"}
 
 
+@pytest.mark.parametrize("wrap", [dict, MappingProxyType, UserDict, ChainMap])
+def test_legacy_sbom_uses_producer_locations_from_mapping_issues(wrap: Any) -> None:
+    raw, producer = "s3://example/model.pkl?version=1", "s3://example/model.pkl"
+    issue = {
+        "location": raw,
+        "severity": "critical",
+        "finding_identity": {"producer": "stream", "fields": {"location": producer}},
+    }
+    untrusted = {
+        "location": raw,
+        "severity": "warning",
+        "finding_identity": {"producer": "unknown", "fields": {"location": producer}},
+    }
+    report = {
+        "issues": [wrap(issue), wrap(untrusted)],
+        "file_metadata": {raw: {"source_identity": {"producer": "stream", "path": producer}}},
+    }
+    components = json.loads(generate_sbom([raw], report))["components"]
+    assert _component_property_values(components, "risk_score") == {raw: "5"}
+    assert issue["location"] == raw
+
+
 def test_legacy_sbom_renders_recorded_size_before_scoring() -> None:
     path = "s3://example/model.pkl"
     issue = {"location": "pending", "severity": "critical"}
@@ -1325,6 +1347,9 @@ def test_legacy_sbom_respects_location_and_severity_equality() -> None:
 
 def test_legacy_sbom_skips_on_explicit_location_inequality() -> None:
     class Different(str):
+        def __eq__(self, other: object) -> bool:
+            raise AssertionError("The provider defines location matching through inequality")
+
         def __ne__(self, other: object) -> bool:
             return True
 

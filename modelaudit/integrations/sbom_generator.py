@@ -2,7 +2,7 @@ import hashlib
 import json
 import os
 import stat
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from importlib.metadata import version as _pkg_version
 from typing import Any, cast
@@ -321,20 +321,31 @@ def _open_file_beneath_root(root_fd: int, relative_path: str, scan_root: str, *,
     return None
 
 
-def _local_digest(
-    path: str, root: str, root_fd: int | None, relative: str, *, new_stream: bool = False
+_LocalRoot = tuple[str, int | None, str]
+
+
+def _component_digest(
+    path: str, local: _LocalRoot | None, metadata: FileMetadataModel | dict[str, Any] | None, *, allow_recorded: bool
 ) -> tuple[int, str]:
-    """Hash a contained regular file. Never substitute metadata for a failed local read."""
-    if new_stream:
-        # A missing asset can reappear during metadata lookup. Never follow a replacement link.
+    """Use recorded evidence only for opaque identifiers and confirmed missing streams."""
+    if local is None:
+        return _recorded_digest(metadata) if allow_recorded else (0, "")
+
+    root, root_fd, relative = local
+    appeared = None
+    if allow_recorded:
+        # Metadata lookup can materialize an absent file. Only ENOENT confirms it is still absent.
         try:
             appeared = os.lstat(path)
+        except FileNotFoundError:
+            return _recorded_digest(metadata)
         except OSError:
             return 0, ""
         if not stat.S_ISREG(appeared.st_mode):
             return appeared.st_size, ""
 
     # Only a newly materialized stream can also have created its parent.
+    new_stream = appeared is not None
     reopen = new_stream and root_fd is None and _supports_descriptor_walk()
     if reopen:
         root_fd = _open_scan_root_fd(root)
@@ -363,7 +374,7 @@ def _local_digest(
 
     try:
         opened = os.fstat(fd)
-        if not stat.S_ISREG(opened.st_mode) or (new_stream and not os.path.samestat(appeared, opened)):
+        if not stat.S_ISREG(opened.st_mode) or (appeared is not None and not os.path.samestat(appeared, opened)):
             return 0, ""
         if root_fd is None:
             current_path = os.path.realpath(path)
@@ -403,21 +414,22 @@ def _recorded_digest(metadata: FileMetadataModel | dict[str, Any] | None) -> tup
     return 0, ""
 
 
-def _component_files(path: str, streamed: set[str]) -> Iterable[tuple[str, tuple[str, int | None, str] | None, bool]]:
-    """Yield each path, its pinned local root if available, and whether a stream was missing."""
+def _component_files(path: str, streamed: set[str]) -> Iterable[tuple[str, _LocalRoot | None, bool]]:
+    """Yield each path, its local root, and whether recorded evidence is eligible."""
     # A schemeless URL can also name a local file on POSIX.
     double_slash = path.startswith("//") and not path.startswith("///")
-    if "://" in path or (double_slash and os.name == "nt"):
-        yield path, None, False
+    stream = double_slash or path in streamed
+    if "://" in path or (double_slash and os.name == "nt") or (stream and "\x00" in path):
+        yield path, None, True
         return
 
     directory = os.path.isdir(path)
     parent = path if directory else os.path.dirname(path) or "."
-    allow_recorded = not directory and (double_slash or path in streamed)
+    allow_recorded = not directory and stream
     missing_stream = False
     try:
         if allow_recorded:
-            # Only genuine absence allows lazy materialization. Do not resolve opaque labels.
+            # Only genuine absence allows lazy materialization.
             try:
                 os.lstat(path)
             except FileNotFoundError:
@@ -425,9 +437,10 @@ def _component_files(path: str, streamed: set[str]) -> Iterable[tuple[str, tuple
         root = os.path.realpath(parent)
         relative = "" if directory else os.path.relpath(path, parent)
     except (OSError, ValueError, RecursionError):
-        if not allow_recorded or os.path.lexists(path):
+        if not allow_recorded:
             raise
-        yield path, None, True
+        # An inaccessible path cannot establish absence or a safe root for hashing.
+        yield path, None, False
         return
 
     root_fd = _open_scan_root_fd(root, readable=directory)
@@ -492,7 +505,7 @@ def _trusted_metadata_fallback_paths(assets: Iterable[Any] | None) -> set[str]:
     return streamed
 
 
-def _calculate_risk_score(path: str, issues: Iterable[Issue | dict[str, Any]], *, typed: bool) -> int:
+def _calculate_risk_score(path: str, issues: Iterable[Issue | Mapping[str, Any]], *, typed: bool) -> int:
     """Score producer locations using the original severity representation."""
     critical, warning, info = (
         (IssueSeverity.CRITICAL, IssueSeverity.WARNING, IssueSeverity.INFO)
@@ -662,7 +675,7 @@ def _generate_sbom(
     ordered_paths = _source_order(paths, source_score, file_meta.get)
     refs = _BomRefState(reserved={path for path in ordered_paths if serialize_source_identifier(path) == path})
     for source in ordered_paths:
-        for path, local, missing_stream in _component_files(source, trusted_metadata_paths):
+        for path, local, allow_recorded in _component_files(source, trusted_metadata_paths):
             metadata = file_meta.get(path)
             if not typed:
                 # A false metadata record means absent, except when explicitly serialized.
@@ -677,14 +690,7 @@ def _generate_sbom(
             identity_path = classification_paths.get(path) if path is source and classification_paths else None
             reported_path = reported_paths.get(path) if path is source and reported_paths else None
 
-            # Recheck after resolving all providers before using recorded evidence.
-            if (missing_stream and not os.path.lexists(path)) or (not missing_stream and local is None):
-                size, sha256 = _recorded_digest(metadata)
-            elif local is None:
-                # A path with no verifiable parent became accessible. Trust neither source.
-                size, sha256 = 0, ""
-            else:
-                size, sha256 = _local_digest(path, *local, new_stream=missing_stream)
+            size, sha256 = _component_digest(path, local, metadata, allow_recorded=allow_recorded)
             # Rendering size can finish resolving the producer and its findings.
             props = [Property(name="size", value=str(size))]
             if identity_path is None:
