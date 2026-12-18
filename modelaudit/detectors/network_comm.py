@@ -127,7 +127,6 @@ _KNOWN_ARTIFACT_FILENAME_EXTENSIONS = frozenset(
 )
 _TRAILING_PATH_DELIMITERS = ".,;:)]}'\""
 _TRAILING_URL_DELIMITER_PAIRS = {")": "(", "]": "[", "}": "{"}
-_TRAILING_URL_DELIMITERS = frozenset(set(_TRAILING_URL_DELIMITER_PAIRS) | set(_TRAILING_URL_DELIMITER_PAIRS.values()))
 _URL_TEXT_BOUNDARY_BYTES = b" \t\r\n\"'<>`()"
 _METADATA_ACTIVE_CONTEXT_PATTERN = re.compile(
     rb"\b(?:curl|wget|git\s+clone)\b|"
@@ -1050,20 +1049,16 @@ def _trim_source_literal_url(
 
 
 def _trim_unbalanced_trailing_url_delimiters(url: str) -> str:
-    if not url:
+    if not url or url[-1] not in _TRAILING_URL_DELIMITER_PAIRS:
         return url
 
-    delimiter_counts: Counter[str] = Counter()
-    for character in url:
-        if character in _TRAILING_URL_DELIMITERS:
-            delimiter_counts[character] += 1
+    surplus = {end: url.count(end) - url.count(start) for end, start in _TRAILING_URL_DELIMITER_PAIRS.items()}
     trim_end = len(url)
     while trim_end:
         closer = url[trim_end - 1]
-        opener = _TRAILING_URL_DELIMITER_PAIRS.get(closer)
-        if opener is None or delimiter_counts[closer] <= delimiter_counts[opener]:
+        if surplus.get(closer, 0) <= 0:
             break
-        delimiter_counts[closer] -= 1
+        surplus[closer] -= 1
         trim_end -= 1
     return url[:trim_end]
 
