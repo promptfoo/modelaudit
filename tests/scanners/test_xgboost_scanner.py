@@ -1313,7 +1313,9 @@ class TestXGBoostUBJScanning:
         with patch("modelaudit.scanners.xgboost_scanner._check_ubjson_available", return_value=False):
             result = xgboost_scanner.scan(str(ubj_file))
 
-        # Message changed to "Cannot scan UBJ file"
+        check = next(check for check in result.checks if check.name == "UBJSON Library Check")
+        assert check.details["required_package"] == "py-ubjson"
+        assert check.details["install_command"] == "pip install py-ubjson"
         assert any("cannot scan ubj file" in str(issue.message).lower() for issue in result.issues)
         assert result.success is False
         assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME

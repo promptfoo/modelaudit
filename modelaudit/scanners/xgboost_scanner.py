@@ -825,17 +825,17 @@ class XGBoostScanner(BaseScanner):
             name="UBJSON Library Check",
             passed=False,
             message=(
-                "Cannot scan UBJ file: ubjson package is not installed. "
-                "Install with 'pip install ubjson' to enable scanning."
+                "Cannot scan UBJ file: py-ubjson package is not installed. "
+                "Install with 'pip install py-ubjson' to enable scanning."
             ),
             severity=IssueSeverity.INFO,
             location=path,
             details={
-                "required_package": "ubjson",
-                "install_command": "pip install ubjson",
+                "required_package": "py-ubjson",
+                "install_command": "pip install py-ubjson",
                 "detected_format": "ubjson",
             },
-            why="UBJ file scanning requires the ubjson package to decode Universal Binary JSON format",
+            why="UBJ file scanning requires the py-ubjson package to decode Universal Binary JSON format",
         )
         self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["ubj_dependency_missing"])
 
