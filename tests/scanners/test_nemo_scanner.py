@@ -2074,6 +2074,22 @@ class TestNemoArchiveVulnerabilityCoverage:
         assert any(issue.details.get("cve_id") == "CVE-2025-23304" for issue in result.issues)
         assert counters.reference_dispatches == 0
 
+    @pytest.mark.parametrize("name", ["inner.tar", "model_weights.ckpt"])
+    def test_nested_members_share_tar_depth(self, tmp_path: Path, name: str) -> None:
+        path = tmp_path / "depth.nemo"
+        config = b"model:\n  _target_: nemo.Model\n"
+        if name.endswith(".tar"):
+            config += b"tokenizer:\n  model: nemo:inner.tar\n"
+        with _open_nemo_with_root_config(path, config) as tar:
+            _add_tar_bytes(tar, name, _build_nemo_tar_bytes(b"model:\n  _target_: os.system\n", mode="w"))
+
+        limited = NemoScanner(config={"max_tar_depth": 1}).scan(str(path))
+        assert not limited.success
+        assert "tar_depth_limit" in limited.metadata["scan_outcome_reasons"]
+        allowed = NemoScanner(config={"max_tar_depth": 2}).scan(str(path))
+        assert any("os.system" in issue.message for issue in allowed.issues)
+        assert "tar_depth_limit" not in allowed.metadata.get("scan_outcome_reasons", [])
+
     def test_config_referenced_checkpoint_suffix_is_not_scanned_twice(self, tmp_path: Path) -> None:
         nemo_path = tmp_path / "referenced-checkpoint.nemo"
         config = {

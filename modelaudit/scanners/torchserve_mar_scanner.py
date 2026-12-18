@@ -13,6 +13,7 @@ import shlex
 import stat
 import tempfile
 import zipfile
+from collections import deque
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -4114,34 +4115,12 @@ class TorchServeMarScanner(BaseScanner):
             )
             entries_to_process = member_infos
 
+        # Reserve the archive prefix before following any forward requirements
+        # references. An include cannot spend bytes reserved for earlier entries.
         processed_uncompressed = 0
-        analyzable_member_lookup: dict[str, list[zipfile.ZipInfo]] = {}
-        requirements_member_lookup = self._build_member_lookup(member_infos, resolve_relative_paths=True)
         for member_index, member_info in enumerate(entries_to_process):
-            self.check_interrupted()
-
-            member_name = member_info.filename
-            normalized_member = self._normalize_member_name(member_name)
-
-            if not member_name or member_name.endswith("/"):
+            if not member_info.filename or member_info.is_dir():
                 continue
-
-            named_executable_rule_code = (
-                executable_archive_member_name_rule_code(normalized_member)
-                if normalized_member in extra_file_refs
-                else None
-            )
-
-            if PurePosixPath(normalized_member).name == "requirements.txt":
-                self._analyze_requirements_txt(
-                    archive_path=archive_path,
-                    archive=archive,
-                    member_info=member_info,
-                    members_by_normalized=requirements_member_lookup,
-                    normalized_member=normalized_member,
-                    result=result,
-                )
-
             processed_uncompressed += max(member_info.file_size, 0)
             if processed_uncompressed > self.max_uncompressed_bytes:
                 _incomplete_check(
@@ -4152,7 +4131,7 @@ class TorchServeMarScanner(BaseScanner):
                         "Archive uncompressed byte budget exceeded "
                         f"({processed_uncompressed} > {self.max_uncompressed_bytes})"
                     ),
-                    location=f"{archive_path}:{member_name}",
+                    location=f"{archive_path}:{member_info.filename}",
                     details={
                         "processed_uncompressed": processed_uncompressed,
                         "max_uncompressed_bytes": self.max_uncompressed_bytes,
@@ -4164,7 +4143,39 @@ class TorchServeMarScanner(BaseScanner):
                     member_infos=entries_to_process[member_index:],
                     extra_file_refs=extra_file_refs,
                 )
+                entries_to_process = entries_to_process[:member_index]
                 break
+
+        analyzable_member_lookup: dict[str, list[zipfile.ZipInfo]] = {}
+        requirements_member_lookup = {
+            name: deque(matches)
+            for name, matches in self._build_member_lookup(member_infos, resolve_relative_paths=True).items()
+        }
+        admitted = set(entries_to_process)
+        visited_requirements: set[zipfile.ZipInfo] = set()
+        for member_info in entries_to_process:
+            self.check_interrupted()
+            member_name = member_info.filename
+            if not member_name or member_info.is_dir():
+                continue
+            normalized_member = self._normalize_member_name(member_name)
+            named_executable_rule_code = (
+                executable_archive_member_name_rule_code(normalized_member)
+                if normalized_member in extra_file_refs
+                else None
+            )
+
+            if PurePosixPath(normalized_member).name == "requirements.txt" and member_info not in visited_requirements:
+                self._analyze_requirements_txt(
+                    archive_path=archive_path,
+                    archive=archive,
+                    member_info=member_info,
+                    members_by_normalized=requirements_member_lookup,
+                    admitted=admitted,
+                    visited=visited_requirements,
+                    normalized_member=normalized_member,
+                    result=result,
+                )
 
             if member_info.compress_size > 0:
                 compression_ratio = member_info.file_size / member_info.compress_size
@@ -4388,7 +4399,9 @@ class TorchServeMarScanner(BaseScanner):
         archive_path: str,
         archive: zipfile.ZipFile,
         member_info: zipfile.ZipInfo,
-        members_by_normalized: dict[str, list[zipfile.ZipInfo]],
+        members_by_normalized: dict[str, deque[zipfile.ZipInfo]],
+        admitted: set[zipfile.ZipInfo],
+        visited: set[zipfile.ZipInfo],
         normalized_member: str,
         result: ScanResult,
     ) -> None:
@@ -4399,7 +4412,7 @@ class TorchServeMarScanner(BaseScanner):
         )
         requirement_findings: list[dict[str, Any]] = []
         incomplete_members: list[dict[str, str]] = []
-        visited: set[tuple[str, int]] = set()
+        skipped = False
         # Suspend each file at the include, preserving depth-first evidence order
         # without tying the permitted include depth to Python's call stack.
         pending: list[Iterator[zipfile.ZipInfo]] = [iter([member_info])]
@@ -4408,14 +4421,16 @@ class TorchServeMarScanner(BaseScanner):
             if included is None:
                 pending.pop()
                 continue
-            key = (included.filename, included.header_offset)
-            if key in visited:
+            if included not in admitted:
+                skipped = True
                 continue
-            visited.add(key)
+            if included in visited:
+                continue
+            visited.add(included)
             self.check_interrupted()
             pending.append(
                 self._requirements_includes(
-                    archive, members_by_normalized, included, requirement_findings, incomplete_members
+                    archive, members_by_normalized, admitted, included, requirement_findings, incomplete_members
                 )
             )
 
@@ -4447,13 +4462,23 @@ class TorchServeMarScanner(BaseScanner):
                 },
             )
 
-        if requirement_findings or incomplete_members:
+        if skipped:
+            _incomplete_check(
+                result,
+                "torchserve_requirements_archive_limit",
+                name="TorchServe Requirements Supply Chain Coverage",
+                message="A referenced requirements file was outside the archive entry or uncompressed byte limit",
+                location=location,
+                details=member_details,
+            )
+
+        if requirement_findings or incomplete_members or skipped:
             return
 
         result.add_check(
             name="TorchServe Requirements Supply Chain Analysis",
             passed=True,
-            message="requirements.txt does not contain known supply-chain attack patterns",
+            message="No additional supply-chain attack patterns found in requirements.txt",
             location=location,
             details=member_details,
         )
@@ -4559,10 +4584,22 @@ class TorchServeMarScanner(BaseScanner):
             return option.lower(), tokens[1].strip()
         return "", ""
 
+    @staticmethod
+    def _requirements_lines(data: bytes) -> Iterator[str]:
+        # Match str.splitlines() on UTF-8 without allocating a list of lines
+        # for every suspended include. Keep only the bounded input and current line.
+        start = 0
+        for match in re.finditer(rb"\r\n?|[\n\v\f\x1c-\x1e]|\xc2\x85|\xe2\x80[\xa8\xa9]", data):
+            yield data[start : match.start()].decode("utf-8", errors="replace")
+            start = match.end()
+        if start < len(data):
+            yield data[start:].decode("utf-8", errors="replace")
+
     def _requirements_includes(
         self,
         archive: zipfile.ZipFile,
-        members_by_normalized: dict[str, list[zipfile.ZipInfo]],
+        members_by_normalized: dict[str, deque[zipfile.ZipInfo]],
+        admitted: set[zipfile.ZipInfo],
         member_info: zipfile.ZipInfo,
         findings: list[dict[str, Any]],
         incomplete_members: list[dict[str, str]],
@@ -4570,10 +4607,8 @@ class TorchServeMarScanner(BaseScanner):
         """Record supply-chain findings in one file, yielding local references as encountered."""
         normalized_member = self._normalize_member_name(member_info.filename)
         try:
-            lines = (
-                self._read_member_bounded(archive, member_info, self.MAX_REQUIREMENTS_TXT_BYTES)
-                .decode("utf-8", errors="replace")
-                .splitlines()
+            data = self._read_member_bounded(
+                archive, member_info, min(self.MAX_REQUIREMENTS_TXT_BYTES, self.max_member_bytes)
             )
         except ValueError as exc:
             incomplete_members.append({"requirements_file": normalized_member, "message": str(exc)})
@@ -4589,7 +4624,7 @@ class TorchServeMarScanner(BaseScanner):
                 }
             )
 
-        for line_number, raw_line in enumerate(lines, start=1):
+        for line_number, raw_line in enumerate(self._requirements_lines(data), start=1):
             line = self._strip_inline_requirement_comment(raw_line)
             if not line:
                 continue
@@ -4605,7 +4640,14 @@ class TorchServeMarScanner(BaseScanner):
                         "requirements.txt includes a local requirements file outside the archive",
                     )
                 elif include := self._resolve_local_requirements_reference(normalized_member, value):
-                    yield from members_by_normalized.get(include, ())
+                    # Consume aliases in archive order, including when a match
+                    # references its own name. Keep a blocked tail visible to every root.
+                    matches = members_by_normalized.get(include)
+                    while matches:
+                        if matches[0] not in admitted:
+                            yield matches[0]
+                            break
+                        yield matches.popleft()
                 continue
 
             insecure_http = "http://" in line.lower()
