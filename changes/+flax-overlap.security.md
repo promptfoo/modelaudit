@@ -1,0 +1,1 @@
+Flax MessagePack scans withhold evidence samples when the decoded text exceeds the redaction limit, even if the matching window is short. An incomplete UTF-8 character no longer triggers a separate scan of the overlap on the streamed path.
