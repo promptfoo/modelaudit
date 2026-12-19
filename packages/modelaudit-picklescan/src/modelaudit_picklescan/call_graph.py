@@ -207,105 +207,19 @@ _SRE_COMPILE = _sre.compile
 # r"\$(?:(?P<escaped>\$)|(?P<named>(?a:[_a-z][_a-z0-9]*))|"
 # r"{(?P<braced>(?a:[_a-z][_a-z0-9]*))}|(?P<invalid>))", flags=98.
 # Keep the reference independent of mutable Python compiler functions and caches.
+# Both the named and braced alternatives match the same ASCII identifier.
+_TEMPLATE_NAME_START = (31, 7, 16, 95, 22, 97, 122, 0)
+_TEMPLATE_NAME_REST = (24, 16, 0, 4294967295, 31, 11, 9, 0, 67043328, 2147483648, 134217726, 0, 0, 0, 0, 0, 1)
+_TEMPLATE_IDENTIFIER = (*_TEMPLATE_NAME_START, *_TEMPLATE_NAME_REST)
 _TEMPLATE_PATTERN_CODE = (
-    14,
-    8,
-    1,
-    1,
-    4294967295,
-    1,
-    1,
-    36,
-    0,
-    16,
-    36,
-    7,
-    9,
-    17,
-    0,
-    16,
-    36,
-    17,
-    1,
-    15,
-    77,
-    32,
-    17,
-    2,
-    31,
-    7,
-    16,
-    95,
-    22,
-    97,
-    122,
-    0,
-    24,
-    16,
-    0,
-    4294967295,
-    31,
-    11,
-    9,
-    0,
-    67043328,
-    2147483648,
-    134217726,
-    0,
-    0,
-    0,
-    0,
-    0,
-    1,
-    17,
-    3,
-    15,
-    45,
-    36,
-    16,
-    123,
-    17,
-    4,
-    31,
-    7,
-    16,
-    95,
-    22,
-    97,
-    122,
-    0,
-    24,
-    16,
-    0,
-    4294967295,
-    31,
-    11,
-    9,
-    0,
-    67043328,
-    2147483648,
-    134217726,
-    0,
-    0,
-    0,
-    0,
-    0,
-    1,
-    17,
-    5,
-    16,
-    125,
-    15,
-    9,
-    7,
-    17,
-    6,
-    17,
-    7,
-    15,
-    2,
-    0,
-    1,
+    # Prefix and escaped dollar.
+    *(14, 8, 1, 1, 4294967295, 1, 1, 36, 0, 16, 36, 7),
+    *(9, 17, 0, 16, 36, 17, 1, 15, 77),
+    # Named and braced groups.
+    *(32, 17, 2, *_TEMPLATE_IDENTIFIER, 17, 3, 15, 45),
+    *(36, 16, 123, 17, 4, *_TEMPLATE_IDENTIFIER, 17, 5, 16, 125, 15, 9),
+    # Empty invalid group, end of branch and success.
+    *(7, 17, 6, 17, 7, 15, 2, 0, 1),
 )
 _REGEX_SUB_METHOD_TYPE = type(re.compile("").sub)
 _CONTROLLED_GETATTR_DISPATCH_SINK = "builtins.getattr.__call__"
@@ -398,12 +312,13 @@ def _runtime_value_matches_snapshot(value: object, expected: _RuntimeValueSnapsh
     )
 
 
-def _type_member_without_hooks(class_: type[object], name: str) -> tuple[bool, object | None]:
+def _type_member_without_hooks(class_: type[object], name: str) -> tuple[type[object] | None, object]:
+    """Return the defining class and raw member, including members explicitly set to None."""
     for base in type.__getattribute__(class_, "__mro__"):
         namespace = type.__getattribute__(base, "__dict__")
         if name in namespace:
-            return True, namespace[name]
-    return False, None
+            return base, namespace[name]
+    return None, None
 
 
 _TRUSTED_FILE_FINDER_METHODS = tuple(
@@ -469,90 +384,78 @@ _FROZEN_IMPORTLIB_EXTERNAL_NAMESPACE = (
 _IMPORT_RUNTIME_BUILTINS = _FROZEN_IMPORTLIB_NAMESPACE.get("__builtins__")
 
 
+def _iter_code_objects(code: CodeType) -> Iterator[CodeType]:
+    """Visit code constants in definition order without recursing through nested functions."""
+    pending = [code]
+    while pending:
+        current = pending.pop()
+        yield current
+        pending.extend(value for value in reversed(current.co_consts) if isinstance(value, CodeType))
+
+
 def _code_referenced_names(code: CodeType) -> set[str]:
-    names = set(code.co_names)
-    for value in code.co_consts:
-        if isinstance(value, CodeType):
-            names.update(_code_referenced_names(value))
-    return names
+    return {name for nested in _iter_code_objects(code) for name in nested.co_names}
 
 
 def _code_loaded_global_names(code: CodeType) -> set[str]:
-    names = {
+    return {
         instruction.argval
-        for instruction in dis.get_instructions(code)
+        for nested in _iter_code_objects(code)
+        for instruction in dis.get_instructions(nested)
         if instruction.opname in {"LOAD_GLOBAL", "LOAD_NAME"} and type(instruction.argval) is str
     }
-    for value in code.co_consts:
-        if isinstance(value, CodeType):
-            names.update(_code_loaded_global_names(value))
-    return names
 
 
-def _module_missing_loaded_global_names(
-    namespace: dict[str, object],
-) -> frozenset[str]:
-    names: set[str] = set()
+def _namespace_functions(namespace: dict[str, object]) -> Iterator[FunctionType]:
+    """Inspect importlib functions and class members without binding descriptors."""
     for value in namespace.values():
-        functions: tuple[FunctionType, ...] = ()
         if isinstance(value, FunctionType):
-            functions = (value,)
+            yield value
         elif type(value) is type:
-            functions = tuple(
-                function
-                for member in type.__getattribute__(value, "__dict__").values()
-                for function in (member.__func__ if isinstance(member, classmethod | staticmethod) else member,)
-                if isinstance(function, FunctionType)
-            )
-        for function in functions:
-            if function.__globals__ is namespace:
-                names.update(_code_loaded_global_names(function.__code__))
-    return frozenset(name for name in names if name not in namespace)
+            for member in type.__getattribute__(value, "__dict__").values():
+                function = member.__func__ if isinstance(member, classmethod | staticmethod) else member
+                if isinstance(function, FunctionType):
+                    yield function
+
+
+def _module_missing_loaded_global_names(namespace: dict[str, object]) -> frozenset[str]:
+    return frozenset(
+        name
+        for function in _namespace_functions(namespace)
+        if function.__globals__ is namespace
+        for name in _code_loaded_global_names(function.__code__)
+        if name not in namespace
+    )
 
 
 def _code_global_attribute_paths(code: CodeType) -> Mapping[str, tuple[tuple[str, ...], ...]]:
     paths: dict[str, set[tuple[str, ...]]] = {}
-    instructions = tuple(dis.get_instructions(code))
-    for index, instruction in enumerate(instructions):
-        if instruction.opname not in {"LOAD_GLOBAL", "LOAD_NAME"} or type(instruction.argval) is not str:
-            continue
-        attributes: list[str] = []
-        for following in instructions[index + 1 :]:
-            if following.opname not in {"LOAD_ATTR", "LOAD_METHOD"} or type(following.argval) is not str:
-                break
-            attributes.append(following.argval)
-        if attributes:
-            paths.setdefault(instruction.argval, set()).add(tuple(attributes))
-    for value in code.co_consts:
-        if not isinstance(value, CodeType):
-            continue
-        for name, nested_paths in _code_global_attribute_paths(value).items():
-            paths.setdefault(name, set()).update(nested_paths)
+    for nested in _iter_code_objects(code):
+        instructions = tuple(dis.get_instructions(nested))
+        for index, instruction in enumerate(instructions):
+            if instruction.opname not in {"LOAD_GLOBAL", "LOAD_NAME"} or type(instruction.argval) is not str:
+                continue
+            attributes: list[str] = []
+            for next_index in range(index + 1, len(instructions)):
+                following = instructions[next_index]
+                if following.opname not in {"LOAD_ATTR", "LOAD_METHOD"} or type(following.argval) is not str:
+                    break
+                attributes.append(following.argval)
+            if attributes:
+                paths.setdefault(instruction.argval, set()).add(tuple(attributes))
     return MappingProxyType({name: tuple(sorted(name_paths)) for name, name_paths in paths.items()})
 
 
 def _import_runtime_builtin_names() -> tuple[str, ...]:
     if type(_IMPORT_RUNTIME_BUILTINS) is not dict:
         return ()
-    names: set[str] = set()
-    for module_namespace in (_FROZEN_IMPORTLIB_NAMESPACE, _FROZEN_IMPORTLIB_EXTERNAL_NAMESPACE):
-        for value in module_namespace.values():
-            functions: tuple[FunctionType, ...] = ()
-            if isinstance(value, FunctionType):
-                functions = (value,)
-            elif type(value) is type:
-                functions = tuple(
-                    function
-                    for member in type.__getattribute__(value, "__dict__").values()
-                    for function in (member.__func__ if isinstance(member, classmethod | staticmethod) else member,)
-                    if isinstance(function, FunctionType)
-                )
-            for function in functions:
-                names.update(
-                    name
-                    for name in _code_referenced_names(function.__code__)
-                    if name not in module_namespace and name in _IMPORT_RUNTIME_BUILTINS
-                )
+    names = {
+        name
+        for namespace in (_FROZEN_IMPORTLIB_NAMESPACE, _FROZEN_IMPORTLIB_EXTERNAL_NAMESPACE)
+        for function in _namespace_functions(namespace)
+        for name in _code_referenced_names(function.__code__)
+        if name not in namespace and name in _IMPORT_RUNTIME_BUILTINS
+    }
     return tuple(sorted(names))
 
 
@@ -861,25 +764,12 @@ _LoadedInterpreterModuleState = tuple[
     object | None,
 ]
 _LoadedInterpreterReferenceState = tuple[bool, object | None]
+_AttributeDependency = tuple[tuple[str, ...], _RuntimeValueSnapshot, tuple[_RuntimeValueSnapshot, ...]]
+_GlobalSnapshot = tuple[str, _RuntimeValueSnapshot, tuple[_AttributeDependency, ...], bool]
 _FunctionReferencedGlobalsSnapshot = tuple[
     FunctionType,
     object,
-    tuple[
-        tuple[
-            str,
-            _RuntimeValueSnapshot,
-            tuple[
-                tuple[
-                    tuple[str, ...],
-                    _RuntimeValueSnapshot,
-                    tuple[_RuntimeValueSnapshot, ...],
-                ],
-                ...,
-            ],
-            bool,
-        ],
-        ...,
-    ],
+    tuple[_GlobalSnapshot, ...],
     object,
     tuple[tuple[str, _RuntimeValueSnapshot], ...],
 ]
@@ -914,12 +804,8 @@ def _loaded_reference_state_without_hooks(
             value = namespace[component]
             continue
         if type(value) is type:
-            for base in type.__getattribute__(value, "__mro__"):
-                namespace = type.__getattribute__(base, "__dict__")
-                if component in namespace:
-                    value = namespace[component]
-                    break
-            else:
+            owner, value = _type_member_without_hooks(value, component)
+            if owner is None:
                 return False, None
             continue
         return False, None
@@ -952,32 +838,26 @@ def _trusted_reference_executable_snapshot(value: object) -> _TrustedReferenceEx
 def _trusted_class_member_snapshot(name: str, member: object) -> _TrustedExecutableValueSnapshot:
     if name in {"__new__", "__init__", "__getattribute__", "__getattr__", "__setattr__", "__setstate__"}:
         return _trusted_executable_value_snapshot(member)
-    for base in type.__getattribute__(type(member), "__mro__"):
-        namespace = type.__getattribute__(base, "__dict__")
-        if "__set__" in namespace or "__delete__" in namespace:
-            return _trusted_executable_value_snapshot(member)
+    if _value_is_data_descriptor(member):
+        return _trusted_executable_value_snapshot(member)
     return _runtime_value_snapshot(member), (), True
 
 
-def _executable_value_functions(value: object) -> tuple[FunctionType, ...]:
+def _executable_value_functions(value: object, *, include_constructors: bool = True) -> tuple[FunctionType, ...]:
     if isinstance(value, classmethod | staticmethod):
         value = value.__func__
     if isinstance(value, FunctionType):
         return (value,)
     if isinstance(value, property):
-        return tuple(
-            function for function in (value.fget, value.fset, value.fdel) if isinstance(function, FunctionType)
-        )
-    if _runtime_value_is_class(value):
+        return tuple(f for f in (value.fget, value.fset, value.fdel) if isinstance(f, FunctionType))
+    if include_constructors and _runtime_value_is_class(value):
         class_ = cast(type[object], value)
-        functions: list[FunctionType] = []
+        constructors: list[FunctionType] = []
         for name in ("__new__", "__init__"):
-            for base in type.__getattribute__(class_, "__mro__"):
-                namespace = type.__getattribute__(base, "__dict__")
-                if name in namespace:
-                    functions.extend(_executable_value_functions(namespace[name]))
-                    break
-        return tuple(functions)
+            owner, member = _type_member_without_hooks(class_, name)
+            if owner is not None:
+                constructors.extend(_executable_value_functions(member))
+        return tuple(constructors)
     return ()
 
 
@@ -1003,49 +883,37 @@ def _runtime_attribute_path_without_hooks(
             if component == "__dict__":
                 current = type.__getattribute__(current, "__dict__")
                 continue
-            found, member = _type_member_without_hooks(current, component)
-            if not found:
+            owner, current = _type_member_without_hooks(current, component)
+            if owner is None:
                 return False, None, ()
-            current = member
             continue
         class_ = type(current)
-        dispatch_found, dispatch = _type_member_without_hooks(class_, "__getattribute__")
-        if not dispatch_found:
+        owner, dispatch = _type_member_without_hooks(class_, "__getattribute__")
+        if owner is None:
             return False, None, ()
         dispatch_dependencies.append(dispatch)
-        class_member_found, class_member = _type_member_without_hooks(class_, component)
-        if class_member_found and _value_is_data_descriptor(class_member):
-            descriptor_found, descriptor_get = _type_member_without_hooks(type(class_member), "__get__")
-            if descriptor_found:
-                dispatch_dependencies.append(descriptor_get)
-            current = class_member
-            continue
-
-        instance_dict_descriptor: object | None = None
-        for base in type.__getattribute__(class_, "__mro__"):
-            namespace = type.__getattribute__(base, "__dict__")
-            if "__dict__" in namespace:
-                instance_dict_descriptor = namespace["__dict__"]
-                break
-        if type(instance_dict_descriptor) is GetSetDescriptorType:
-            try:
-                instance_namespace = object.__getattribute__(current, "__dict__")
-            except AttributeError:
-                instance_namespace = None
-            if type(instance_namespace) is not dict:
+        owner, class_member = _type_member_without_hooks(class_, component)
+        # Data descriptors take precedence over instance attributes.
+        if owner is None or not _value_is_data_descriptor(class_member):
+            _, instance_dict_descriptor = _type_member_without_hooks(class_, "__dict__")
+            if type(instance_dict_descriptor) is GetSetDescriptorType:
+                try:
+                    instance_namespace = object.__getattribute__(current, "__dict__")
+                except AttributeError:
+                    return False, None, ()
+                if type(instance_namespace) is not dict:
+                    return False, None, ()
+                if component in instance_namespace:
+                    current = instance_namespace[component]
+                    continue
+            elif instance_dict_descriptor is not None:
                 return False, None, ()
-            if component in instance_namespace:
-                current = instance_namespace[component]
-                continue
-        elif instance_dict_descriptor is not None:
-            return False, None, ()
-        if not class_member_found:
-            return False, None, ()
-        descriptor_found, descriptor_get = _type_member_without_hooks(type(class_member), "__get__")
-        if descriptor_found:
+            if owner is None:
+                return False, None, ()
+        descriptor_owner, descriptor_get = _type_member_without_hooks(type(class_member), "__get__")
+        if descriptor_owner is not None:
             dispatch_dependencies.append(descriptor_get)
         current = class_member
-        continue
     return True, current, tuple(dispatch_dependencies)
 
 
@@ -1099,31 +967,11 @@ def _trusted_executable_value_snapshot(value: object) -> _TrustedExecutableValue
         globals_seen += len(global_names) + len(builtin_names)
         if globals_seen > _MAX_TRUSTED_REFERENCE_GLOBALS:
             return _runtime_value_snapshot(value), tuple(referenced_globals), False
-        global_snapshots: list[
-            tuple[
-                str,
-                _RuntimeValueSnapshot,
-                tuple[
-                    tuple[
-                        tuple[str, ...],
-                        _RuntimeValueSnapshot,
-                        tuple[_RuntimeValueSnapshot, ...],
-                    ],
-                    ...,
-                ],
-                bool,
-            ]
-        ] = []
+        global_snapshots: list[_GlobalSnapshot] = []
         for name in global_names:
             global_value = globals_namespace[name]
             mutable_state_safe = _trusted_mutable_global_state_is_safe(function, name, global_value)
-            dependency_snapshots: list[
-                tuple[
-                    tuple[str, ...],
-                    _RuntimeValueSnapshot,
-                    tuple[_RuntimeValueSnapshot, ...],
-                ]
-            ] = []
+            dependency_snapshots: list[_AttributeDependency] = []
             for path in () if mutable_state_safe else attribute_paths.get(name, ()):
                 resolved, dependency, dispatch_dependencies = _runtime_attribute_path_without_hooks(global_value, path)
                 if not resolved:
@@ -2816,78 +2664,43 @@ def _loaded_site_package_reference_owner_matches(
         ) and _trusted_reference_runtime_dependencies_are_source_independent(value)
     if _runtime_value_is_class(value):
         class_ = cast(type[object], value)
-        class_module = type.__getattribute__(class_, "__module__")
-        class_name = type.__getattribute__(class_, "__name__")
-        if (
-            type(class_module) is not str
-            or class_module != module_name
-            or type(class_name) is not str
-            or class_name != _reference_leaf_name(name)
-            or _trusted_python_module_source_path(class_module) is None
-        ):
+    else:
+        functions = _pickle_executable_functions(value)
+        if functions:
+            return all(
+                _function_owner_matches_trusted_source(function, expected_module=module_name) for function in functions
+            ) and _trusted_reference_runtime_dependencies_are_source_independent(value)
+        if callable(value):
             return False
-        return _class_pickle_owner_matches_trusted_source(
-            class_,
-            expected_module=module_name,
-            pickle_entrypoint_methods=pickle_entrypoint_methods,
-            pickle_invokes_metaclass_call=pickle_invokes_metaclass_call,
-        ) and _class_pickle_runtime_dependencies_are_source_independent(
-            class_,
-            pickle_entrypoint_methods=pickle_entrypoint_methods,
-            pickle_invokes_metaclass_call=pickle_invokes_metaclass_call,
-        )
-    functions = _pickle_executable_functions(value)
-    if functions:
-        return all(
-            _function_owner_matches_trusted_source(function, expected_module=module_name) for function in functions
-        ) and _trusted_reference_runtime_dependencies_are_source_independent(value)
-    if callable(value):
+        if pickle_entrypoint_methods is None:
+            return True
+        pickle_entrypoint_methods = _class_pickle_entrypoint_methods(pickle_entrypoint_methods)
+        if not any(method in _PICKLE_BUILD_ENTRYPOINT_METHODS for method in pickle_entrypoint_methods):
+            return True
+        # BUILD can invoke methods of an existing instance without calling its metaclass.
+        class_ = type(value)
+        pickle_invokes_metaclass_call = False
+
+    class_module = type.__getattribute__(class_, "__module__")
+    class_name = type.__getattribute__(class_, "__name__")
+    if (
+        type(class_module) is not str
+        or class_module != module_name
+        or type(class_name) is not str
+        or class_name != _reference_leaf_name(name)
+        or _trusted_python_module_source_path(class_module) is None
+    ):
         return False
-    return _loaded_site_package_instance_owner_matches_trusted_source(
-        value,
+    return _class_pickle_execution_is_trusted(
+        class_,
         expected_module=module_name,
-        expected_name=name,
         pickle_entrypoint_methods=pickle_entrypoint_methods,
+        pickle_invokes_metaclass_call=pickle_invokes_metaclass_call,
     )
 
 
 def _reference_leaf_name(name: str) -> str:
     return name.rpartition(".")[2]
-
-
-def _loaded_site_package_instance_owner_matches_trusted_source(
-    value: object,
-    *,
-    expected_module: str,
-    expected_name: str,
-    pickle_entrypoint_methods: tuple[str, ...] | None,
-) -> bool:
-    if pickle_entrypoint_methods is None:
-        return True
-    entrypoint_methods = _class_pickle_entrypoint_methods(pickle_entrypoint_methods)
-    if not any(method in _PICKLE_BUILD_ENTRYPOINT_METHODS for method in entrypoint_methods):
-        return True
-    class_ = type(value)
-    class_module = type.__getattribute__(class_, "__module__")
-    class_name = type.__getattribute__(class_, "__name__")
-    if (
-        type(class_module) is not str
-        or class_module != expected_module
-        or type(class_name) is not str
-        or class_name != _reference_leaf_name(expected_name)
-        or _trusted_python_module_source_path(class_module) is None
-    ):
-        return False
-    return _class_pickle_owner_matches_trusted_source(
-        class_,
-        expected_module=expected_module,
-        pickle_entrypoint_methods=entrypoint_methods,
-        pickle_invokes_metaclass_call=False,
-    ) and _class_pickle_runtime_dependencies_are_source_independent(
-        class_,
-        pickle_entrypoint_methods=entrypoint_methods,
-        pickle_invokes_metaclass_call=False,
-    )
 
 
 def _pickle_owner_proof_for_reference(
@@ -2908,80 +2721,32 @@ def _pickle_owner_proof_for_reference(
     return None, None
 
 
-def _class_pickle_owner_matches_trusted_source(
+def _class_pickle_execution_is_trusted(
     class_: type[object],
     *,
     expected_module: str,
     pickle_entrypoint_methods: tuple[str, ...] | None,
     pickle_invokes_metaclass_call: bool | None,
 ) -> bool:
-    invokes_metaclass_call = True if pickle_invokes_metaclass_call is None else pickle_invokes_metaclass_call
-    return (
-        (not invokes_metaclass_call or _class_metaclass_call_matches_trusted_source(class_))
-        and _class_pickle_executable_members_match_trusted_source(
-            class_,
-            expected_module=expected_module,
-            pickle_entrypoint_methods=pickle_entrypoint_methods,
-        )
-        and (
-            "__setattr__" not in _class_pickle_entrypoint_methods(pickle_entrypoint_methods)
-            or _class_pickle_data_descriptors_match_trusted_source(class_, expected_module=expected_module)
-        )
-    )
-
-
-def _class_pickle_entrypoint_methods(pickle_entrypoint_methods: tuple[str, ...] | None) -> tuple[str, ...]:
-    return pickle_entrypoint_methods or _PICKLE_ENTERED_IMPORT_EXECUTION_METHODS
-
-
-def _class_pickle_executable_members_match_trusted_source(
-    class_: type[object],
-    *,
-    expected_module: str,
-    pickle_entrypoint_methods: tuple[str, ...] | None = None,
-) -> bool:
+    """Prove source ownership before checking the runtime dependencies of those entrypoints."""
+    invokes_metaclass_call = pickle_invokes_metaclass_call is not False
     entrypoint_methods = _class_pickle_entrypoint_methods(pickle_entrypoint_methods)
-    for base in type.__getattribute__(class_, "__mro__"):
-        namespace = type.__getattribute__(base, "__dict__")
-        for member_name in entrypoint_methods:
-            if member_name in namespace and not _pickle_executable_member_matches_trusted_source(
-                base,
-                member_name,
-                namespace[member_name],
-                expected_module=expected_module,
-            ):
-                return False
-    return True
+    if invokes_metaclass_call and not _class_metaclass_call_matches_trusted_source(class_):
+        return False
+    if not _class_pickle_executable_members_match_trusted_source(
+        class_, expected_module=expected_module, entrypoint_methods=entrypoint_methods
+    ):
+        return False
+    if "__setattr__" in entrypoint_methods and not _class_pickle_data_descriptors_match_trusted_source(
+        class_, expected_module=expected_module
+    ):
+        return False
 
-
-def _class_metaclass_call_matches_trusted_source(class_: type[object]) -> bool:
-    metaclass = type(class_)
-    for base in type.__getattribute__(metaclass, "__mro__"):
-        namespace = type.__getattribute__(base, "__dict__")
-        if "__call__" in namespace:
-            member = namespace["__call__"]
-            return _pickle_executable_member_matches_trusted_stdlib_source(base, "__call__", member)
-    return True
-
-
-def _class_pickle_runtime_dependencies_are_source_independent(
-    class_: type[object],
-    *,
-    pickle_entrypoint_methods: tuple[str, ...] | None,
-    pickle_invokes_metaclass_call: bool | None,
-) -> bool:
-    entrypoint_methods = _class_pickle_entrypoint_methods(pickle_entrypoint_methods)
-    invokes_metaclass_call = True if pickle_invokes_metaclass_call is None else pickle_invokes_metaclass_call
     snapshots: list[_TrustedExecutableValueSnapshot] = []
     if invokes_metaclass_call:
-        metaclass = type(class_)
-        for base in type.__getattribute__(metaclass, "__mro__"):
-            namespace = type.__getattribute__(base, "__dict__")
-            if "__call__" in namespace:
-                member = namespace["__call__"]
-                if not _pickle_executable_member_matches_trusted_stdlib_source(base, "__call__", member):
-                    snapshots.append(_trusted_executable_value_snapshot(member))
-                break
+        owner, member = _type_member_without_hooks(type(class_), "__call__")
+        if owner is not None and not _pickle_executable_member_matches_trusted_stdlib_source(owner, "__call__", member):
+            snapshots.append(_trusted_executable_value_snapshot(member))
     for base in type.__getattribute__(class_, "__mro__"):
         namespace = type.__getattribute__(base, "__dict__")
         snapshots.extend(
@@ -2999,6 +2764,34 @@ def _class_pickle_runtime_dependencies_are_source_independent(
     return all(
         _trusted_executable_value_runtime_dependencies_are_source_independent(snapshot) for snapshot in snapshots
     )
+
+
+def _class_pickle_entrypoint_methods(pickle_entrypoint_methods: tuple[str, ...] | None) -> tuple[str, ...]:
+    return pickle_entrypoint_methods or _PICKLE_ENTERED_IMPORT_EXECUTION_METHODS
+
+
+def _class_pickle_executable_members_match_trusted_source(
+    class_: type[object],
+    *,
+    expected_module: str,
+    entrypoint_methods: tuple[str, ...],
+) -> bool:
+    for base in type.__getattribute__(class_, "__mro__"):
+        namespace = type.__getattribute__(base, "__dict__")
+        for member_name in entrypoint_methods:
+            if member_name in namespace and not _pickle_executable_member_matches_trusted_source(
+                base,
+                member_name,
+                namespace[member_name],
+                expected_module=expected_module,
+            ):
+                return False
+    return True
+
+
+def _class_metaclass_call_matches_trusted_source(class_: type[object]) -> bool:
+    owner, member = _type_member_without_hooks(type(class_), "__call__")
+    return owner is None or _pickle_executable_member_matches_trusted_stdlib_source(owner, "__call__", member)
 
 
 def _class_pickle_data_descriptors_match_trusted_source(class_: type[object], *, expected_module: str) -> bool:
@@ -3026,17 +2819,11 @@ def _data_descriptor_matches_trusted_source(
         return False
     descriptor_type = type(member)
     for method_name in ("__set__", "__delete__"):
-        for base in type.__getattribute__(descriptor_type, "__mro__"):
-            namespace = type.__getattribute__(base, "__dict__")
-            if method_name in namespace:
-                if not _pickle_executable_member_matches_trusted_source(
-                    base,
-                    method_name,
-                    namespace[method_name],
-                    expected_module=expected_module,
-                ):
-                    return False
-                break
+        base, method = _type_member_without_hooks(descriptor_type, method_name)
+        if base is not None and not _pickle_executable_member_matches_trusted_source(
+            base, method_name, method, expected_module=expected_module
+        ):
+            return False
     return True
 
 
@@ -3139,34 +2926,16 @@ def _trusted_runtime_stdlib_class_owner(owner: type[object]) -> bool:
 
 
 def _pickle_executable_functions(value: object) -> tuple[FunctionType, ...]:
-    functions: list[FunctionType] = []
-
-    def add_functions(member: object) -> None:
-        if isinstance(member, classmethod | staticmethod):
-            member = member.__func__
-        if isinstance(member, FunctionType):
-            functions.append(member)
-            return
-        if isinstance(member, property):
-            functions.extend(
-                function for function in (member.fget, member.fset, member.fdel) if isinstance(function, FunctionType)
-            )
-
-    add_functions(value)
+    functions = list(_executable_value_functions(value, include_constructors=False))
+    # Recheck the original value after inspecting wrapped members. Runtime
+    # class identity can be unstable when metaclasses override equality.
     if _runtime_value_is_class(value):
         class_ = cast(type[object], value)
         for base in type.__getattribute__(class_, "__mro__"):
             namespace = type.__getattribute__(base, "__dict__")
-            for member_name in (
-                "__new__",
-                "__init__",
-                "__getattribute__",
-                "__getattr__",
-                "__setstate__",
-                "__setattr__",
-            ):
-                if member_name in namespace:
-                    add_functions(namespace[member_name])
+            for name in _PICKLE_ENTERED_IMPORT_EXECUTION_METHODS:
+                if name in namespace:
+                    functions.extend(_executable_value_functions(namespace[name], include_constructors=False))
     return tuple(dict.fromkeys(functions))
 
 
@@ -3230,13 +2999,6 @@ def _trusted_source_code_objects(source_path: str) -> tuple[CodeType, ...]:
     except Exception:
         return ()
     return tuple(_iter_code_objects(module_code))
-
-
-def _iter_code_objects(code: CodeType) -> Iterator[CodeType]:
-    yield code
-    for constant in code.co_consts:
-        if isinstance(constant, CodeType):
-            yield from _iter_code_objects(constant)
 
 
 def _trusted_python_module_source_path(module_name: str) -> Path | None:
@@ -3879,19 +3641,11 @@ def _mailbox_constructor_reference_is_canonical(module: str, name: str) -> bool:
         return False
     if type.__getattribute__(class_object, "__name__") != name.rpartition(".")[2]:
         return False
-    return (
-        _source_class_context(f"{module}.{name}") is not None
-        and _class_pickle_owner_matches_trusted_source(
-            class_object,
-            expected_module=module,
-            pickle_entrypoint_methods=_PICKLE_CONSTRUCTOR_ENTRYPOINT_METHODS,
-            pickle_invokes_metaclass_call=True,
-        )
-        and _class_pickle_runtime_dependencies_are_source_independent(
-            class_object,
-            pickle_entrypoint_methods=_PICKLE_CONSTRUCTOR_ENTRYPOINT_METHODS,
-            pickle_invokes_metaclass_call=True,
-        )
+    return _source_class_context(f"{module}.{name}") is not None and _class_pickle_execution_is_trusted(
+        class_object,
+        expected_module=module,
+        pickle_entrypoint_methods=_PICKLE_CONSTRUCTOR_ENTRYPOINT_METHODS,
+        pickle_invokes_metaclass_call=True,
     )
 
 
