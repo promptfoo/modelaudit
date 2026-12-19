@@ -1887,6 +1887,26 @@ def test_hf_tokenizer_json_malformed_schema_evidence_fails_closed_for_routing(tm
     _assert_full_magic_and_skip_format(tokenizer_path, MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT)
 
 
+@pytest.mark.parametrize(
+    ("depth", "value", "owned", "template"),
+    [(31, "0", True, False), (32, "", True, False), (32, "0", False, False), (31, '"{{x}}"', False, True)],
+)
+def test_hf_tokenizer_bounded_schema_depth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, depth: int, value: str, owned: bool, template: bool
+) -> None:
+    # Force the bounded fallback, distinct from the streaming EOF proof.
+    monkeypatch.setattr(file_detection, "TOKENIZER_JSON_EOF_PROOF_READ_BYTES", 0)
+    path = tmp_path / "tokenizer.json"
+    nested = "[" * depth + value + "]" * depth
+    path.write_text(
+        '{"version":"1","added_tokens":[],"model":{"type":"BPE","vocab":{"{{":0}},"extra":' + nested + "}",
+        encoding="utf-8-sig",
+    )
+
+    assert is_huggingface_tokenizer_json_file(path) is owned
+    assert file_detection.huggingface_tokenizer_json_has_template_route_evidence(path) is template
+
+
 def test_hf_tokenizer_json_allows_vocab_jinja_markers_when_schema_is_bounded(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
