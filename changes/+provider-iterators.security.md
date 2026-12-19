@@ -1,0 +1,1 @@
+Python providers that return issues or checks through one-shot iterators now retain their findings when a scan fails. Previously, merging a failed scan could discard its only critical issue and return exit code 0.

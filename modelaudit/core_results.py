@@ -6,7 +6,7 @@ import logging
 import os
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -884,7 +884,9 @@ def merge_scan_result(
     """Merge a ScanResult object or dict into the aggregate results model."""
     if isinstance(scan_result, ScanResult):
         file_path = scan_result.file_path if hasattr(scan_result, "file_path") else None
-        for issue in scan_result.issues:
+        issues = scan_result.issues
+        # Leave one-shot iterators intact for the aggregator's evidence snapshot.
+        for issue in () if isinstance(issues, Iterator) else issues:
             issue_details = issue.details if isinstance(issue.details, dict) else {}
             record_issue_found(
                 issue.type or "unknown_issue",
@@ -898,7 +900,9 @@ def merge_scan_result(
         results.aggregate_scan_result_direct(scan_result)
     else:
         file_path = scan_result.get("file_path")
-        for issue in scan_result.get("issues", []):
+        legacy_issues = scan_result.get("issues", [])
+        # Leave one-shot iterators intact for the aggregator's evidence snapshot.
+        for issue in () if isinstance(legacy_issues, Iterator) else legacy_issues:
             raw_issue_details = issue.get("details") if isinstance(issue, dict) else None
             issue_details = raw_issue_details if isinstance(raw_issue_details, dict) else {}
             record_issue_found(
