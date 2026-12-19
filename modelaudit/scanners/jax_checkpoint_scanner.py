@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from ..core_results import mark_operational_scan_error
 from ..scanner_results import INCONCLUSIVE_SCAN_OUTCOME, _add_inconclusive_format_check, mark_inconclusive_scan_result
-from ..scanner_selection import add_scanner_selection_skip_check, policy_from_config
+from ..scanner_selection import policy_from_config
 from ..utils.file.detection import (
     _JAX_JSON_CHECKPOINT_PREFIX_UNAVAILABLE,
     _JAX_JSON_CHECKPOINT_PROBE_AMBIGUOUS,
@@ -1755,11 +1755,7 @@ class JaxCheckpointScanner(BaseScanner):
         if not owner.can_handle(path):
             return
         policy = policy_from_config(self.config)
-        if not policy.allows(owner.name):
-            if policy.active:
-                add_scanner_selection_skip_check(
-                    result, path, owner.name, policy, context=f"overlapping {label} JSON analysis"
-                )
+        if not policy.allows_embedded(owner.name, result, path, context=f"overlapping {label} JSON analysis"):
             return
 
         config = {**self.config, **dict.fromkeys(skip_keys, True)}

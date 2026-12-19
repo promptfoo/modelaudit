@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from ..scanner_selection import add_scanner_selection_skip_check, policy_from_config
+from ..scanner_selection import policy_from_config
 from ..utils.file.detection import has_jax_json_checkpoint_structure, huggingface_tokenizer_json_has_jax_route_evidence
 from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, ScanResult
 
@@ -34,15 +34,6 @@ def scan_json_overlaps(
 
     selection = policy_from_config(config)
 
-    def allowed(name: str, label: str) -> bool:
-        if selection.allows(name):
-            return True
-        if selection.active:
-            add_scanner_selection_skip_check(
-                result, path, name, selection, context=f"overlapping {label} JSON analysis"
-            )
-        return False
-
     has_jax = payload is not None and has_jax_json_checkpoint_structure(payload)
     if from_xgboost:
         from .xgboost_scanner import (
@@ -55,7 +46,7 @@ def scan_json_overlaps(
         if config.get(XGBOOST_SKIP_JAX_JSON_OVERLAP_CONFIG_KEY) is True:
             has_jax = False
 
-    if has_jax and allowed("jax_checkpoint", "JAX"):
+    if has_jax and selection.allows_embedded("jax_checkpoint", result, path, context="overlapping JAX JSON analysis"):
         jax_config = config
         if from_xgboost:
             jax_config = dict(config)
@@ -63,7 +54,9 @@ def scan_json_overlaps(
             jax_config[JAX_SKIP_XGBOOST_JSON_OVERLAP_CONFIG_KEY] = True
         _merge_owner(result, JaxCheckpointScanner(config=jax_config).scan(path))
 
-    if ManifestScanner.can_handle(path) and allowed("manifest", "manifest"):
+    if ManifestScanner.can_handle(path) and selection.allows_embedded(
+        "manifest", result, path, context="overlapping manifest JSON analysis"
+    ):
         manifest = ManifestScanner(config=config).scan(path)
         _merge_owner(result, manifest)
         # A complete manifest scan already covers embedded templates.
@@ -72,7 +65,9 @@ def scan_json_overlaps(
 
     if from_xgboost and config.get(XGBOOST_SKIP_JINJA_JSON_OVERLAP_CONFIG_KEY) is True:
         return
-    if Jinja2TemplateScanner.can_handle(path) and allowed("jinja2_template", "Jinja"):
+    if Jinja2TemplateScanner.can_handle(path) and selection.allows_embedded(
+        "jinja2_template", result, path, context="overlapping Jinja JSON analysis"
+    ):
         jinja_config = config
         if from_xgboost:
             jinja_config = dict(config)
