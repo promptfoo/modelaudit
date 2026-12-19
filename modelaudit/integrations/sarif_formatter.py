@@ -21,7 +21,7 @@ from modelaudit.core_results import (
     results_have_inconclusive_outcome,
     results_have_operational_error,
 )
-from modelaudit.finding_identity import finding_identity, readme_adjusted_occurrence
+from modelaudit.finding_identity import finding_identity, post_budget_global_key, readme_adjusted_occurrence
 from modelaudit.integrations._sarif_baseline import SarifBaseline, result_key
 from modelaudit.integrations._sarif_identity import (
     redact_source_identifier as _identity_location,
@@ -343,11 +343,21 @@ def _create_results(
     return results
 
 
+def _symbol_label(value: str) -> str:
+    """Exclude arbitrary paths and credentials from SARIF identity, retaining raw evidence in the report."""
+    if len(value) <= 256 and all(part.isidentifier() for part in value.split(".")):
+        return value
+    return "<unclassified>"
+
+
 def _fingerprint(issue: Issue, identity: Issue, severity: IssueSeverity) -> str:
     location = _identity_location(identity.location or "")
     evidence = _identity_text(str(identity.details.get("evidence_fingerprint", ""))) if issue.details else ""
     if evidence:
         material = "\x1f".join((evidence, location, str(severity)))
+    elif symbol := post_budget_global_key(identity.details):
+        module, name, proximate, depth = symbol
+        material = json.dumps((_symbol_label(module), _symbol_label(name), proximate, depth, location, str(severity)))
     else:
         material = f"{_identity_text(identity.message)}{location}{severity}"
         occurrence = readme_adjusted_occurrence(identity.details)
