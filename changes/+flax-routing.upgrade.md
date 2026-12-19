@@ -1,0 +1,1 @@
+The separate Flax routing helpers `merge_flax_msgpack_overlap_findings` and `merge_inconclusive_flax_msgpack_outcome` are now one internal `merge_flax_overlaps` call in `modelaudit.scanners.archive_dispatch`. Use the normal scan entry points to include overlapping formats and scanner exclusions.
