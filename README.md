@@ -215,7 +215,6 @@ modelaudit scan --list-scanners                 # List scanner IDs for targeted 
 modelaudit metadata [OPTIONS] PATH              # Extract model metadata safely (no deserialization by default)
 modelaudit doctor [--show-failed]               # Diagnose scanner/dependency availability
 modelaudit rules S206                           # Explain a rule by code
-modelaudit debug [--json] [--verbose]           # Environment and configuration diagnostics
 modelaudit cache [stats|clear|cleanup] [OPTIONS]
 ```
 
@@ -415,7 +414,7 @@ storage blocks is also inconclusive, **Pickle Discovery** lists them and identif
 dangerous loading call. Keep the checkpoint blocked even if all checks finish.
 
 - Run `modelaudit doctor --show-failed` to diagnose scanner imports. Check the optional dependency notices even if every scanner loads. For example, Keras HDF5 inspection requires `h5py`.
-- Run `modelaudit debug --json` to collect environment/config diagnostics for bug reports. Inspect the raw output and remove sensitive values before sharing it.
+- For bug reports, include `modelaudit --version`, `python --version` and the relevant `doctor` output. Remove sensitive values before sharing.
 - Use `modelaudit cache cleanup --max-age 30` to remove stale cache entries safely.
 - If `pip` installs an older release, check `python --version` against the supported range in [Quick Start](#quick-start).
 - For additional troubleshooting and cloud auth guidance, see:
