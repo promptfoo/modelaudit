@@ -16,7 +16,7 @@ from collections.abc import Iterator, Sequence
 from contextvars import ContextVar
 from functools import lru_cache
 from typing import Any, BinaryIO, ClassVar
-from urllib.parse import parse_qsl, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from modelaudit.core_results import mark_operational_scan_error
 from modelaudit.detectors.network_comm import (
@@ -86,6 +86,8 @@ DOCUMENTATION_NETWORK_EVIDENCE_TRAILING_DELIMITERS = ".,;:)]}'\"`>"
 DOCUMENTATION_NETWORK_EVIDENCE_LEADING_DELIMITERS = "<([{'\"`"
 DOCUMENTATION_NETWORK_URL_BOUNDARY_BYTES = b" \t\r\n\"'<>`"
 DOCUMENTATION_NETWORK_URL_MAX_SCHEME_BYTES = 32
+_URL_SCHEME_SUFFIX = re.compile(rb"[A-Za-z0-9+.-]+\Z")
+_URL_BOUNDARY = re.compile(b"[" + re.escape(DOCUMENTATION_NETWORK_URL_BOUNDARY_BYTES) + b"]")
 DOCUMENTATION_NETWORK_DESTINATION_TOKEN_PATTERN = re.compile(rb"[^\s;&|#]+")
 DOCUMENTATION_NETWORK_FINDING_SEVERITY_RANK = {
     "DEBUG": 0,
@@ -496,6 +498,21 @@ SENSITIVE_REQUIREMENTS_QUERY_KEYS = frozenset(
 )
 
 
+def _previous_lines(payload: bytes, line_start: int, context_start: int) -> Iterator[tuple[int, bytes]]:
+    """Walk backward within the caller's window, retaining a partial first line."""
+    while line_start > context_start:
+        end = line_start - 1
+        line_start = max(context_start, payload.rfind(b"\n", context_start, end) + 1)
+        yield line_start, payload[line_start:end]
+
+
+def _previous_code_lines(payload: bytes, line_start: int, context_start: int) -> Iterator[tuple[int, bytes]]:
+    for start, line in _previous_lines(payload, line_start, context_start):
+        content = line.lstrip()
+        if content and not content.startswith(b"#"):
+            yield start, line.removesuffix(b"\r")
+
+
 def _classification_limit_details(sources: set[str]) -> dict[str, Any]:
     details: dict[str, Any] = {"classification_limit_sources": sorted(sources)}
     occurrence_limits = {}
@@ -801,17 +818,15 @@ class TextScanner(BaseScanner):
         """Return whether a bounded Python prefix leaves a function call open at the finding."""
         if b"(" not in prefix:
             return False
-        if len(prefix) <= MAX_DOCUMENTATION_CALL_PARSE_BYTES:
-            return TextScanner._documentation_cached_call_prefix(prefix)
-        return TextScanner._documentation_parse_call_prefix(prefix)
+        parser = TextScanner._documentation_cached_call_prefix
+        if len(prefix) > MAX_DOCUMENTATION_CALL_PARSE_BYTES:
+            # Parse oversized prefixes without retaining them in the LRU.
+            return parser.__wrapped__(prefix)
+        return parser(prefix)
 
     @staticmethod
     @lru_cache(maxsize=8)
     def _documentation_cached_call_prefix(prefix: bytes) -> bool:
-        return TextScanner._documentation_parse_call_prefix(prefix)
-
-    @staticmethod
-    def _documentation_parse_call_prefix(prefix: bytes) -> bool:
         budget = _DOCUMENTATION_CALL_BUDGET.get()
         if budget is not None:
             if budget < len(prefix):
@@ -1756,6 +1771,22 @@ class TextScanner(BaseScanner):
         return commands.ROOT_PROMPT_NON_SHELL_PREFIX_PATTERN.match(root_prompt_command) is None
 
     @classmethod
+    def _documentation_call_or_config_is_actionable(cls, prefix: bytes, *, allow_call: bool) -> bool:
+        return (
+            (
+                allow_call
+                and (
+                    DOCUMENTATION_CODE_CALL_PATTERN.search(prefix) is not None
+                    or cls._documentation_prefix_has_enclosing_call(prefix)
+                )
+            )
+            or DOCUMENTATION_CONFIG_MAPPING_PATTERN.search(prefix) is not None
+            or cls._documentation_nested_config_is_actionable(prefix)
+            or DOCUMENTATION_CONFIG_TAG_PATTERN.search(prefix) is not None
+            or cls._documentation_structured_config_value_prefix_is_actionable(prefix)
+        )
+
+    @classmethod
     def _documentation_line_is_code_shaped(cls, line: bytes, position: int) -> bool:
         from modelaudit.scanners.text_scanner_support import documentation_commands as commands
 
@@ -1791,20 +1822,9 @@ class TextScanner(BaseScanner):
                 and cls._documentation_assignment_is_actionable(prefix)
             )
             or markdown_link_code_context
-            or (
-                not markdown_table_context
-                and not passive_markdown_link
-                and DOCUMENTATION_CODE_CALL_PATTERN.search(prefix) is not None
+            or cls._documentation_call_or_config_is_actionable(
+                prefix, allow_call=not (markdown_table_context or passive_markdown_link)
             )
-            or (
-                not markdown_table_context
-                and not passive_markdown_link
-                and cls._documentation_prefix_has_enclosing_call(prefix)
-            )
-            or DOCUMENTATION_CONFIG_MAPPING_PATTERN.search(prefix) is not None
-            or cls._documentation_nested_config_is_actionable(prefix)
-            or DOCUMENTATION_CONFIG_TAG_PATTERN.search(prefix) is not None
-            or cls._documentation_structured_config_value_prefix_is_actionable(prefix)
         ):
             return True
 
@@ -1830,13 +1850,8 @@ class TextScanner(BaseScanner):
             return False
 
         context_start = max(0, line_start - MAX_TEXT_FINDING_CONTEXT_BYTES)
-        previous_line_end = line_start - 1
-        while previous_line_end >= context_start:
-            previous_line_start = max(
-                payload.rfind(b"\n", context_start, previous_line_end) + 1,
-                context_start,
-            )
-            previous_line = payload[previous_line_start:previous_line_end].rstrip()
+        for previous_line_start, line in _previous_lines(payload, line_start, context_start):
+            previous_line = line.rstrip()
             if not previous_line.endswith(b"\\"):
                 return False
             stripped = previous_line.lstrip()
@@ -1853,67 +1868,40 @@ class TextScanner(BaseScanner):
                 return True
             if previous_line_start == context_start:
                 return context_start > 0
-            previous_line_end = previous_line_start - 1
         return False
 
-    @staticmethod
-    def _documentation_python_definition_contains_finding(payload: bytes, position: int) -> bool:
+    @classmethod
+    def _documentation_python_definition_contains_finding(cls, payload: bytes, position: int) -> bool:
         line_start = payload.rfind(b"\n", 0, position) + 1
-        current_line_prefix = payload[line_start:position]
-        current_indent = len(current_line_prefix) - len(current_line_prefix.lstrip(b" \t"))
-        if (
-            current_indent == 0
-            or DOCUMENTATION_PYTHON_BLOCK_VALUE_PREFIX_PATTERN.fullmatch(current_line_prefix.lstrip()) is None
-        ):
+        prefix = payload[line_start:position]
+        target_indent = cls._documentation_line_indent(prefix)
+        if target_indent == 0 or DOCUMENTATION_PYTHON_BLOCK_VALUE_PREFIX_PATTERN.fullmatch(prefix.lstrip()) is None:
             return False
 
         context_start = max(0, line_start - MAX_TEXT_FINDING_CONTEXT_BYTES)
-        previous_line_end = line_start - 1
-        target_indent = current_indent
-        while previous_line_end >= context_start:
-            previous_line_start = max(
-                payload.rfind(b"\n", context_start, previous_line_end) + 1,
-                context_start,
-            )
-            previous_line = payload[previous_line_start:previous_line_end]
-            stripped = previous_line.strip()
-            if stripped and not stripped.startswith(b"#"):
-                indent = len(previous_line) - len(previous_line.lstrip(b" \t"))
-                if indent < target_indent:
-                    if DOCUMENTATION_PYTHON_DEFINITION_BLOCK_PATTERN.fullmatch(stripped) is not None:
-                        return True
-                    if DOCUMENTATION_PYTHON_NESTED_BLOCK_PATTERN.fullmatch(stripped) is None:
-                        return False
-                    target_indent = indent
-            if previous_line_start == context_start:
-                break
-            previous_line_end = previous_line_start - 1
+        for _, line in _previous_code_lines(payload, line_start, context_start):
+            indent = cls._documentation_line_indent(line)
+            if indent >= target_indent:
+                continue
+            stripped = line.strip()
+            if DOCUMENTATION_PYTHON_DEFINITION_BLOCK_PATTERN.fullmatch(stripped):
+                return True
+            if not DOCUMENTATION_PYTHON_NESTED_BLOCK_PATTERN.fullmatch(stripped):
+                return False
+            target_indent = indent
         return False
 
-    @staticmethod
-    def _documentation_multiline_return_contains_position(payload: bytes, position: int) -> bool:
+    @classmethod
+    def _documentation_multiline_return_contains_position(cls, payload: bytes, position: int) -> bool:
         line_start = payload.rfind(b"\n", 0, position) + 1
-        current_line_prefix = payload[line_start:position]
-        current_indent = len(current_line_prefix) - len(current_line_prefix.lstrip(b" \t"))
-        if current_indent == 0:
+        indent = cls._documentation_line_indent(payload[line_start:position])
+        if not indent:
             return False
 
         context_start = max(0, line_start - MAX_TEXT_FINDING_CONTEXT_BYTES)
-        previous_line_end = line_start - 1
-        while previous_line_end >= context_start:
-            previous_line_start = max(
-                payload.rfind(b"\n", context_start, previous_line_end) + 1,
-                context_start,
-            )
-            previous_line = payload[previous_line_start:previous_line_end]
-            stripped = previous_line.strip()
-            if stripped and not stripped.startswith(b"#"):
-                previous_indent = len(previous_line) - len(previous_line.lstrip(b" \t"))
-                if previous_indent < current_indent:
-                    return DOCUMENTATION_PYTHON_BLOCK_VALUE_PREFIX_PATTERN.fullmatch(stripped) is not None
-            if previous_line_start == context_start:
-                break
-            previous_line_end = previous_line_start - 1
+        for _, line in _previous_code_lines(payload, line_start, context_start):
+            if cls._documentation_line_indent(line) < indent:
+                return DOCUMENTATION_PYTHON_BLOCK_VALUE_PREFIX_PATTERN.fullmatch(line.strip()) is not None
         return False
 
     @staticmethod
@@ -1945,37 +1933,6 @@ class TextScanner(BaseScanner):
             or stripped.endswith((b",", b"{", b"[", b"("))
             or bool(re.match(rb"\d", stripped))
         )
-
-    @classmethod
-    def _documentation_zero_indent_multiline_literal_contains_position(
-        cls,
-        payload: bytes,
-        line_start: int,
-        current_line_prefix: bytes,
-        context_start: int,
-    ) -> bool:
-        if not cls._documentation_literal_continuation_line_is_code_shaped(current_line_prefix):
-            return False
-
-        previous_line_end = line_start - 1
-        while previous_line_end >= context_start:
-            previous_line_start = max(
-                payload.rfind(b"\n", context_start, previous_line_end) + 1,
-                context_start,
-            )
-            previous_line = payload[previous_line_start:previous_line_end].removesuffix(b"\r")
-            stripped = previous_line.strip()
-            if stripped and not stripped.startswith(b"#"):
-                if DOCUMENTATION_CODE_LITERAL_BLOCK_PREFIX_PATTERN.search(previous_line) is not None:
-                    return True
-                if stripped.startswith((b"}", b"]", b")")):
-                    return False
-                if not cls._documentation_literal_continuation_line_is_code_shaped(previous_line):
-                    return False
-            if previous_line_start == context_start:
-                break
-            previous_line_end = previous_line_start - 1
-        return False
 
     @classmethod
     @lru_cache(maxsize=4)
@@ -2053,61 +2010,44 @@ class TextScanner(BaseScanner):
     @lru_cache(maxsize=128)
     def _documentation_open_call_prefix_status(cls, context: bytes) -> bool | None:
         line_start = context.rfind(b"\n") + 1
-        current_line_prefix = context[line_start:]
-        current_indent = len(current_line_prefix) - len(current_line_prefix.lstrip(b" \t"))
+        current_indent = cls._documentation_line_indent(context[line_start:])
         remaining_bytes = MAX_DOCUMENTATION_CALL_PARSE_BYTES
-        previous_line_end = line_start - 1
-        while previous_line_end >= 0:
-            previous_line_start = context.rfind(b"\n", 0, previous_line_end) + 1
-            previous_line = context[previous_line_start:previous_line_end]
-            stripped = previous_line.strip()
-            if stripped and not stripped.startswith(b"#"):
-                previous_indent = len(previous_line) - len(previous_line.lstrip(b" \t"))
-                if previous_indent <= current_indent:
-                    prefix = context[previous_line_start:]
-                    is_call = False
-                    if b"(" in prefix and not cls._documentation_prefix_is_markdown_table_row(prefix):
-                        remaining_bytes -= 2 * len(prefix)
-                        if remaining_bytes < 0:
-                            return None
-                        is_call = cls._documentation_prefix_has_enclosing_call(prefix)
-                    if is_call or previous_indent < current_indent:
-                        return is_call
-            previous_line_end = previous_line_start - 1
+        for start, line in _previous_code_lines(context, line_start, 0):
+            indent = cls._documentation_line_indent(line)
+            if indent > current_indent:
+                continue
+            prefix = context[start:]
+            if b"(" in prefix and not cls._documentation_prefix_is_markdown_table_row(prefix):
+                remaining_bytes -= 2 * len(prefix)
+                if remaining_bytes < 0:
+                    return None
+                if cls._documentation_prefix_has_enclosing_call(prefix):
+                    return True
+            if indent < current_indent:
+                return False
         return False
 
     @classmethod
     def _documentation_multiline_literal_contains_position(cls, payload: bytes, position: int) -> bool:
         line_start = payload.rfind(b"\n", 0, position) + 1
-        current_line_prefix = payload[line_start:position]
-        current_indent = len(current_line_prefix) - len(current_line_prefix.lstrip(b" \t"))
+        prefix = payload[line_start:position]
+        indent = cls._documentation_line_indent(prefix)
+        if not indent and (
+            cls._documentation_position_is_in_passive_markdown_link(payload, position)
+            or not cls._documentation_literal_continuation_line_is_code_shaped(prefix)
+        ):
+            return False
 
         context_start = max(0, line_start - MAX_TEXT_FINDING_CONTEXT_BYTES)
-        if current_indent == 0:
-            if cls._documentation_position_is_in_passive_markdown_link(payload, position):
+        for _, line in _previous_code_lines(payload, line_start, context_start):
+            if indent and cls._documentation_line_indent(line) >= indent:
+                continue
+            if DOCUMENTATION_CODE_LITERAL_BLOCK_PREFIX_PATTERN.search(line):
+                return True
+            if indent or line.lstrip().startswith((b"}", b"]", b")")):
                 return False
-            return cls._documentation_zero_indent_multiline_literal_contains_position(
-                payload,
-                line_start,
-                current_line_prefix,
-                context_start,
-            )
-
-        previous_line_end = line_start - 1
-        while previous_line_end >= context_start:
-            previous_line_start = max(
-                payload.rfind(b"\n", context_start, previous_line_end) + 1,
-                context_start,
-            )
-            previous_line = payload[previous_line_start:previous_line_end].removesuffix(b"\r")
-            stripped = previous_line.strip()
-            if stripped and not stripped.startswith(b"#"):
-                previous_indent = len(previous_line) - len(previous_line.lstrip(b" \t"))
-                if previous_indent < current_indent:
-                    return DOCUMENTATION_CODE_LITERAL_BLOCK_PREFIX_PATTERN.search(previous_line) is not None
-            if previous_line_start == context_start:
-                break
-            previous_line_end = previous_line_start - 1
+            if not cls._documentation_literal_continuation_line_is_code_shaped(line):
+                return False
         return False
 
     @classmethod
@@ -2230,22 +2170,8 @@ class TextScanner(BaseScanner):
         if cls._documentation_python_definition_contains_finding(payload, position):
             return True
         passive_markdown_link = cls._documentation_prefix_is_passive_markdown_link(prefix)
-        return (
-            cls._documentation_assignment_is_actionable(prefix)
-            or (
-                not markdown_table_context
-                and not passive_markdown_link
-                and DOCUMENTATION_CODE_CALL_PATTERN.search(prefix) is not None
-            )
-            or (
-                not markdown_table_context
-                and not passive_markdown_link
-                and cls._documentation_prefix_has_enclosing_call(prefix)
-            )
-            or DOCUMENTATION_CONFIG_MAPPING_PATTERN.search(prefix) is not None
-            or cls._documentation_nested_config_is_actionable(prefix)
-            or DOCUMENTATION_CONFIG_TAG_PATTERN.search(prefix) is not None
-            or cls._documentation_structured_config_value_prefix_is_actionable(prefix)
+        return cls._documentation_assignment_is_actionable(prefix) or cls._documentation_call_or_config_is_actionable(
+            prefix, allow_call=not (markdown_table_context or passive_markdown_link)
         )
 
     @staticmethod
@@ -2389,10 +2315,8 @@ class TextScanner(BaseScanner):
                 candidate["pattern"] = token_bytes.decode()
             if cls._documentation_comment_contains_position(payload, position):
                 actionable = False
-            elif finding_type == "network_function":
-                actionable = not cls._documentation_network_function_is_prose(payload, candidate)
-            elif finding_type == "network_library":
-                actionable = not cls._documentation_network_library_is_prose(payload, candidate)
+            elif finding_type in {"network_function", "network_library"}:
+                actionable = not cls._documentation_network_symbol_is_prose(payload, candidate)
             elif finding_type == "domain_name":
                 # The detector emits only the first occurrence of a hostname.
                 actionable = not cls._routine_span_contains(routine_spans, position) and (
@@ -2418,78 +2342,39 @@ class TextScanner(BaseScanner):
                 return {**finding, "position": None, "severity": "INFO"}, True, 0
 
     @classmethod
-    def _documentation_network_function_is_prose(cls, payload: bytes, finding: dict[str, Any]) -> bool:
+    def _documentation_network_symbol_is_prose(cls, payload: bytes, finding: dict[str, Any]) -> bool:
         line_parts = cls._finding_line_parts(payload, finding)
-        function = finding.get("function")
-        if (
-            line_parts is None
-            or not isinstance(function, str)
-            or cls._finding_line_prefix_is_truncated(payload, finding)
-        ):
+        is_function = finding.get("type") == "network_function"
+        symbol = finding.get("function" if is_function else "pattern")
+        if line_parts is None or not isinstance(symbol, str) or cls._finding_line_prefix_is_truncated(payload, finding):
             return False
         line, position = line_parts
-        if cls._documentation_shell_comment_before_position(line, position):
+        if cls._documentation_shell_comment_before_position(
+            line, position
+        ) or cls._documentation_python_string_contains_position(line, position):
             return True
-        if cls._documentation_python_string_contains_position(line, position):
-            return True
-        cursor = position + len(function.encode())
-        while cursor < len(line) and line[cursor : cursor + 1] in {b" ", b"\t"}:
-            cursor += 1
-        has_call_syntax = line[cursor : cursor + 1] == b"("
-        if not has_call_syntax and line[cursor : cursor + 1] == b"\\" and not line[cursor + 1 :].strip():
-            finding_position = finding.get("position")
-            if isinstance(finding_position, int):
-                line_end = payload.find(b"\n", finding_position)
-                if line_end >= 0:
-                    next_line_end = payload.find(b"\n", line_end + 1)
-                    if next_line_end < 0:
-                        next_line_end = len(payload)
-                    next_line = payload[
-                        line_end + 1 : min(next_line_end, line_end + 1 + MAX_TEXT_FINDING_CONTEXT_BYTES)
-                    ]
-                    has_call_syntax = next_line.lstrip().startswith(b"(")
-        return (
-            not has_call_syntax
-            and not cls._documentation_line_is_code_shaped(
-                line,
-                position,
-            )
-            and not cls._documentation_prefix_has_enclosing_call(line[:position])
-        )
 
-    @classmethod
-    def _documentation_network_library_is_prose(cls, payload: bytes, finding: dict[str, Any]) -> bool:
-        line_parts = cls._finding_line_parts(payload, finding)
-        pattern = finding.get("pattern")
-        if (
-            line_parts is None
-            or not isinstance(pattern, str)
-            or cls._finding_line_prefix_is_truncated(payload, finding)
-        ):
+        suffix = line[position + len(symbol.encode()) :].lstrip(b" \t")
+        if suffix.startswith(b"(") and (is_function or not symbol.casefold().startswith(("import ", "from "))):
             return False
-        line, position = line_parts
-        if cls._documentation_shell_comment_before_position(line, position):
-            return True
-        if cls._documentation_python_string_contains_position(line, position):
-            return True
-        pattern_bytes = pattern.encode()
-        cursor = position + len(pattern_bytes)
-        while cursor < len(line) and line[cursor : cursor + 1] in {b" ", b"\t"}:
-            cursor += 1
-        if not pattern.casefold().startswith(("import ", "from ")) and line[cursor : cursor + 1] == b"(":
-            return False
-
         prefix = line[:position]
-        import_is_executable = (
+        if is_function:
+            if suffix.rstrip() == b"\\":
+                line_end = payload.find(b"\n", finding["position"])
+                if line_end >= 0:
+                    start = line_end + 1
+                    next_line = payload[start : start + MAX_TEXT_FINDING_CONTEXT_BYTES].partition(b"\n")[0]
+                    if next_line.lstrip().startswith(b"("):
+                        return False
+        elif (
             cls._documentation_line_has_import_statement(line)
-            or DOCUMENTATION_SEMICOLON_CODE_PREFIX_PATTERN.search(prefix) is not None
-            or DOCUMENTATION_COMPOUND_IMPORT_PREFIX_PATTERN.fullmatch(prefix) is not None
-        )
-        return (
-            not import_is_executable
-            and not cls._documentation_line_is_code_shaped(line, position)
-            and not cls._documentation_prefix_has_enclosing_call(prefix)
-        )
+            or DOCUMENTATION_SEMICOLON_CODE_PREFIX_PATTERN.search(prefix)
+            or DOCUMENTATION_COMPOUND_IMPORT_PREFIX_PATTERN.fullmatch(prefix)
+        ):
+            return False
+        return not cls._documentation_line_is_code_shaped(
+            line, position
+        ) and not cls._documentation_prefix_has_enclosing_call(prefix)
 
     @staticmethod
     @lru_cache(maxsize=4)
@@ -3007,10 +2892,9 @@ class TextScanner(BaseScanner):
                     and not cls._documentation_finding_is_actionable(payload, finding)
                 )
                 or (
-                    finding_type == "network_function"
-                    and cls._documentation_network_function_is_prose(payload, finding)
+                    finding_type in {"network_function", "network_library"}
+                    and cls._documentation_network_symbol_is_prose(payload, finding)
                 )
-                or (finding_type == "network_library" and cls._documentation_network_library_is_prose(payload, finding))
                 or (finding_type == "cc_pattern" and cls._documentation_cc_finding_is_benign_prose(payload, finding))
                 or (
                     allow_documentation_image_examples
@@ -3038,25 +2922,17 @@ class TextScanner(BaseScanner):
         payload: bytes,
         positions: list[int],
     ) -> dict[int, tuple[int, int, int]]:
-        normalized_positions = sorted({min(max(position, 0), len(payload)) for position in positions})
+        # Count newlines only in gaps between findings, skipping repeated positions on the same line.
         lookup: dict[int, tuple[int, int, int]] = {}
-        if not normalized_positions:
-            return lookup
-
-        line_start = 0
-        line_number = 1
-        position_index = 0
-        while position_index < len(normalized_positions):
-            line_end = payload.find(b"\n", line_start)
-            if line_end < 0:
-                line_end = len(payload)
-            while position_index < len(normalized_positions) and normalized_positions[position_index] <= line_end:
-                lookup[normalized_positions[position_index]] = (line_start, line_end, line_number)
-                position_index += 1
-            if line_end == len(payload):
-                break
-            line_start = line_end + 1
-            line_number += 1
+        start, end, number = 0, -1, 1
+        for position in sorted({min(max(pos, 0), len(payload)) for pos in positions}):
+            if position > end:
+                number += payload.count(b"\n", start, position)
+                start = payload.rfind(b"\n", start, position) + 1
+                end = payload.find(b"\n", position)
+                if end < 0:
+                    end = len(payload)
+            lookup[position] = (start, end, number)
         return lookup
 
     @staticmethod
@@ -3085,15 +2961,7 @@ class TextScanner(BaseScanner):
         except ValueError:
             return normalized.casefold()
         if parsed.scheme and parsed.netloc:
-            return urlunsplit(
-                (
-                    parsed.scheme.casefold(),
-                    parsed.netloc.casefold(),
-                    parsed.path,
-                    parsed.query,
-                    parsed.fragment,
-                )
-            )
+            return parsed._replace(scheme=parsed.scheme.casefold(), netloc=parsed.netloc.casefold()).geturl()
         return normalized.casefold()
 
     @classmethod
@@ -3119,38 +2987,7 @@ class TextScanner(BaseScanner):
         }
 
     @staticmethod
-    def _documentation_url_scheme_byte_is_valid(value: int, *, first: bool = False) -> bool:
-        return (
-            (65 <= value <= 90)
-            or (97 <= value <= 122)
-            or (not first and ((48 <= value <= 57) or value in {ord("+"), ord("."), ord("-")}))
-        )
-
-    @classmethod
-    def _documentation_url_scheme_is_valid(cls, scheme: bytes) -> bool:
-        return (
-            bool(scheme)
-            and cls._documentation_url_scheme_byte_is_valid(scheme[0], first=True)
-            and all(cls._documentation_url_scheme_byte_is_valid(value) for value in scheme[1:])
-        )
-
-    @staticmethod
-    def _documentation_url_candidate_end(payload: bytes, span_start: int, line_end: int) -> int | None:
-        scan_end = min(line_end, span_start + MAX_TEXT_FINDING_CONTEXT_BYTES)
-        span_end = span_start
-        while span_end < scan_end and payload[span_end] not in DOCUMENTATION_NETWORK_URL_BOUNDARY_BYTES:
-            span_end += 1
-        if (
-            span_end == scan_end
-            and span_end < line_end
-            and payload[span_end] not in DOCUMENTATION_NETWORK_URL_BOUNDARY_BYTES
-        ):
-            return None
-        return span_end
-
-    @classmethod
     def _documentation_bare_url_span_at_position(
-        cls,
         payload: bytes,
         position: int,
         line_start: int,
@@ -3159,43 +2996,36 @@ class TextScanner(BaseScanner):
         if line_start >= line_end:
             return None
         position = min(max(position, line_start), line_end - 1)
-        separator_start = max(line_start, position - MAX_TEXT_FINDING_CONTEXT_BYTES)
-        separator_end = min(
-            line_end,
-            position + DOCUMENTATION_NETWORK_URL_MAX_SCHEME_BYTES + len(b"://"),
-        )
-        matching_spans: list[tuple[int, int]] = []
-        seen_starts: set[int] = set()
-        separator = payload.find(b"://", separator_start, separator_end)
-        while separator >= 0:
-            candidate_starts: list[int] = []
-            if position <= separator and cls._documentation_url_scheme_is_valid(payload[position:separator]):
-                candidate_starts.append(position)
-
-            scheme_start = separator - 1
-            minimum_scheme_start = max(line_start, separator - DOCUMENTATION_NETWORK_URL_MAX_SCHEME_BYTES)
-            while scheme_start > minimum_scheme_start and cls._documentation_url_scheme_byte_is_valid(
-                payload[scheme_start - 1]
-            ):
-                scheme_start -= 1
-            if cls._documentation_url_scheme_is_valid(payload[scheme_start:separator]):
-                candidate_starts.append(scheme_start)
-
-            for candidate_start in candidate_starts:
-                if candidate_start in seen_starts:
-                    continue
-                seen_starts.add(candidate_start)
-                candidate_end = cls._documentation_url_candidate_end(payload, candidate_start, line_end)
-                if (
-                    candidate_end is not None
-                    and candidate_start <= position < candidate_end
-                    and BARE_NETWORK_URL_TOKEN_PATTERN.fullmatch(payload[candidate_start:candidate_end]) is not None
-                ):
-                    matching_spans.append((candidate_start, candidate_end))
-            separator = payload.find(b"://", separator + len(b"://"), separator_end)
-        if not matching_spans:
+        # All URLs containing the finding end at the same delimiter. Work
+        # backwards so the shortest (innermost) valid URL wins.
+        limit = position + MAX_TEXT_FINDING_CONTEXT_BYTES
+        boundary = _URL_BOUNDARY.search(payload, position, min(limit + 1, line_end))
+        end = boundary.start() if boundary else line_end
+        if end > limit or end == position:
             return None
-        return min(matching_spans, key=lambda span: (span[1] - span[0], -span[0]))
+
+        scheme_limit = DOCUMENTATION_NETWORK_URL_MAX_SCHEME_BYTES
+        earliest = max(line_start, end - MAX_TEXT_FINDING_CONTEXT_BYTES)
+        # Leave at least one byte after ://.
+        stop = min(end - 1, position + scheme_limit + 3)
+        while (separator := payload.rfind(b"://", earliest, stop)) >= 0:
+            stop = separator
+            scheme = _URL_SCHEME_SUFFIX.search(payload, max(line_start, separator - scheme_limit), separator)
+            if scheme is None or scheme.start() > position:
+                continue
+            start = scheme.start()
+            # A detector may point directly to a scheme inside an adjacent token.
+            if position < separator and payload[position : position + 1].isalpha():
+                start = position
+            if not payload[start : start + 1].isalpha():
+                continue
+            if start < earliest or _URL_BOUNDARY.search(payload, start, position):
+                break
+            if BARE_NETWORK_URL_TOKEN_PATTERN.fullmatch(payload[start:end]):
+                return start, end
+            # Invalid whitespace inside this span also invalidates every enclosing URL.
+            break
+        return None
 
     @classmethod
     def _documentation_url_evidence_at_position(
@@ -3235,17 +3065,14 @@ class TextScanner(BaseScanner):
         if url_evidence is not None:
             return url_evidence
 
-        line_start, line_end, _line_number = cls._documentation_line_bounds(payload, position, line_lookup)
-        line_position = position - line_start
-        destination_match = DOCUMENTATION_NETWORK_DESTINATION_TOKEN_PATTERN.match(
-            payload[line_start:line_end], line_position
-        )
+        _, line_end, _ = cls._documentation_line_bounds(payload, position, line_lookup)
+        destination_match = DOCUMENTATION_NETWORK_DESTINATION_TOKEN_PATTERN.match(payload, position, line_end)
         if destination_match is None:
             return None
         return cls._documentation_network_evidence_from_span(
             payload,
-            line_start + destination_match.start(),
-            line_start + destination_match.end(),
+            destination_match.start(),
+            destination_match.end(),
             kind="destination",
             value=destination,
             line_lookup=line_lookup,
@@ -3274,12 +3101,11 @@ class TextScanner(BaseScanner):
         evidences: list[dict[str, Any]],
         position: int,
     ) -> dict[str, Any] | None:
-        matching_evidences = [
-            evidence for evidence in evidences if int(evidence["span_start"]) <= position < int(evidence["span_end"])
-        ]
-        if not matching_evidences:
-            return None
-        return min(matching_evidences, key=lambda evidence: int(evidence["span_end"]) - int(evidence["span_start"]))
+        return min(
+            (item for item in evidences if item["span_start"] <= position < item["span_end"]),
+            key=lambda item: item["span_end"] - item["span_start"],
+            default=None,
+        )
 
     @classmethod
     def _documentation_network_finding_evidence(
@@ -3344,89 +3170,59 @@ class TextScanner(BaseScanner):
         )
 
     @staticmethod
-    def _documentation_network_finding_sort_key(finding: dict[str, Any], original_index: int) -> tuple[int, int, int]:
-        severity = str(finding.get("severity", "WARNING")).upper()
-        finding_type = str(finding.get("type", ""))
-        return (
-            DOCUMENTATION_NETWORK_FINDING_PRIORITY.get(finding_type, 0),
-            DOCUMENTATION_NETWORK_FINDING_SEVERITY_RANK.get(
-                severity,
-                DOCUMENTATION_NETWORK_FINDING_SEVERITY_RANK["WARNING"],
-            ),
-            -original_index,
-        )
+    def _merge_documentation_network_group(
+        entries: list[tuple[dict[str, Any], dict[str, Any]]],
+    ) -> dict[str, Any]:
+        """Keep the most specific observation and the highest severity, breaking ties in input order."""
 
-    @staticmethod
-    def _highest_documentation_network_severity(findings: list[dict[str, Any]]) -> str:
-        return max(
-            (str(finding.get("severity", "WARNING")).upper() for finding in findings),
-            key=lambda severity: DOCUMENTATION_NETWORK_FINDING_SEVERITY_RANK.get(
-                severity,
-                DOCUMENTATION_NETWORK_FINDING_SEVERITY_RANK["WARNING"],
-            ),
-        )
+        def severity(finding: dict[str, Any]) -> str:
+            return str(finding.get("severity", "WARNING")).upper()
 
-    @staticmethod
-    def _documentation_network_evidence_fingerprint(evidence: dict[str, Any]) -> str:
+        def rank(finding: dict[str, Any]) -> int:
+            ranks = DOCUMENTATION_NETWORK_FINDING_SEVERITY_RANK
+            return ranks.get(severity(finding), ranks["WARNING"])
+
+        def priority(entry: tuple[dict[str, Any], dict[str, Any]]) -> tuple[int, int]:
+            finding, _ = entry
+            return DOCUMENTATION_NETWORK_FINDING_PRIORITY.get(str(finding.get("type", "")), 0), rank(finding)
+
+        primary, evidence = max(entries, key=priority)
+        highest = severity(max((item for item, _ in entries), key=rank))
+        if severity(primary) != highest:
+            primary["severity"] = highest
+        for flag in ("contains_credentials", "url_credential_check_incomplete"):
+            if any(item.get(flag) for item, _ in entries):
+                primary[flag] = True
+                break
+
         material = "|".join(
-            (
-                "text-documentation-network-v1",
-                str(evidence["line"]),
-                str(evidence["column"]),
-                str(evidence["kind"]),
-                str(evidence["value"]),
-            )
+            ["text-documentation-network-v1", *(str(evidence[k]) for k in ("line", "column", "kind", "value"))]
         )
         digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:24]
-        return f"text-doc-network:{digest}"
-
-    @staticmethod
-    def _documentation_network_related_finding(finding: dict[str, Any]) -> dict[str, Any]:
-        return {
-            key: finding[key]
-            for key in (
-                "type",
-                "severity",
-                "message",
-                "position",
-                "url",
-                "domain",
-                "ip",
-                "destination",
-                "command_type",
-                "provider",
-            )
-            if key in finding
-        }
-
-    @classmethod
-    def _annotate_documentation_network_finding(
-        cls,
-        finding: dict[str, Any],
-        evidence: dict[str, Any],
-        related_findings: list[dict[str, Any]],
-    ) -> dict[str, Any]:
-        fingerprint = cls._documentation_network_evidence_fingerprint(evidence)
-        annotated = {
-            **finding,
-            "line": evidence["line"],
-            "column": evidence["column"],
-            "evidence_fingerprint": fingerprint,
-            "evidence_location": {
-                "line": evidence["line"],
-                "column": evidence["column"],
-                "span_start": evidence["span_start"],
-                "span_end": evidence["span_end"],
-            },
-            "normalized_evidence": {
-                "kind": evidence["kind"],
-                "value": evidence["value"],
-            },
-        }
-        if related_findings:
-            annotated["deduplicated_related_findings"] = related_findings
-            annotated["deduplicated_related_count"] = len(related_findings)
-        return annotated
+        primary.update(
+            line=evidence["line"],
+            column=evidence["column"],
+            evidence_fingerprint=f"text-doc-network:{digest}",
+            evidence_location={k: evidence[k] for k in ("line", "column", "span_start", "span_end")},
+            normalized_evidence={k: evidence[k] for k in ("kind", "value")},
+        )
+        fields = (
+            "type",
+            "severity",
+            "message",
+            "position",
+            "url",
+            "domain",
+            "ip",
+            "destination",
+            "command_type",
+            "provider",
+        )
+        related = [{key: item[key] for key in fields if key in item} for item, _ in entries if item is not primary]
+        if related:
+            primary["deduplicated_related_findings"] = related
+            primary["deduplicated_related_count"] = len(related)
+        return primary
 
     @classmethod
     def _deduplicate_documentation_network_findings(
@@ -3441,10 +3237,10 @@ class TextScanner(BaseScanner):
         finding_positions = [position for finding in findings if isinstance((position := finding.get("position")), int)]
         line_lookup = cls._documentation_line_bounds_lookup(payload, finding_positions)
         command_evidences = cls._documentation_network_command_evidences(payload, findings, line_lookup)
-        grouped: dict[tuple[int, int, str, str], list[tuple[int, dict[str, Any], dict[str, Any]]]] = {}
-        ordered_items: list[tuple[str, int | tuple[int, int, str, str]]] = []
-        standalone: dict[int, dict[str, Any]] = {}
-        for index, finding in enumerate(findings):
+        # Record each group once, in first-seen order alongside the standalone findings.
+        groups: dict[tuple[int, int, str, str], list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+        ordered: list[dict[str, Any] | list[tuple[dict[str, Any], dict[str, Any]]]] = []
+        for finding in findings:
             finding = {**finding, "evidence_source": "documentation"}
             if (
                 finding.get("type") == "suspicious_port"
@@ -3462,52 +3258,15 @@ class TextScanner(BaseScanner):
                 finding["message"] = f"Documentation mentions '{pattern}'"
             evidence = cls._documentation_network_finding_evidence(payload, finding, command_evidences, line_lookup)
             if evidence is None:
-                ordered_items.append(("standalone", index))
-                standalone[index] = finding
+                ordered.append(finding)
                 continue
-            key = (
-                int(evidence["line"]),
-                int(evidence["column"]),
-                str(evidence["kind"]),
-                str(evidence["value"]),
-            )
-            if key not in grouped:
-                ordered_items.append(("group", key))
-            grouped.setdefault(key, []).append((index, finding, evidence))
+            key = (evidence["line"], evidence["column"], evidence["kind"], evidence["value"])
+            if key not in groups:
+                groups[key] = []
+                ordered.append(groups[key])
+            groups[key].append((finding, evidence))
 
-        deduplicated: list[dict[str, Any]] = []
-        for item_type, item_value in ordered_items:
-            if item_type == "standalone":
-                assert isinstance(item_value, int)
-                deduplicated.append(standalone[item_value])
-                continue
-            assert not isinstance(item_value, int)
-            key = item_value
-            entries = grouped[key]
-            representative_index, representative, representative_evidence = max(
-                entries,
-                key=lambda entry: cls._documentation_network_finding_sort_key(entry[1], entry[0]),
-            )
-            severity = cls._highest_documentation_network_severity([entry[1] for entry in entries])
-            if str(representative.get("severity", "WARNING")).upper() != severity:
-                representative = {**representative, "severity": severity}
-            if any(entry[1].get("contains_credentials") for entry in entries):
-                representative = {**representative, "contains_credentials": True}
-            elif any(entry[1].get("url_credential_check_incomplete") for entry in entries):
-                representative = {**representative, "url_credential_check_incomplete": True}
-            related_findings = [
-                cls._documentation_network_related_finding(related)
-                for related_index, related, _evidence in entries
-                if related_index != representative_index
-            ]
-            deduplicated.append(
-                cls._annotate_documentation_network_finding(
-                    representative,
-                    representative_evidence,
-                    related_findings,
-                )
-            )
-        return deduplicated
+        return [cls._merge_documentation_network_group(item) if isinstance(item, list) else item for item in ordered]
 
     @classmethod
     def _documentation_policy_reference_actionability(cls, body: bytes, position: int) -> bool | None:
