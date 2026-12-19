@@ -11,6 +11,7 @@ from collections import deque
 from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from typing import Any, ClassVar, TypeVar, cast
 
@@ -1646,89 +1647,63 @@ class KerasZipScanner(BaseKerasScanner):
         enabling arbitrary code execution via pickle deserialization.
         """
         keras_version = result.metadata.get("keras_version")
-        vulnerability_status: bool | None = None
-        if isinstance(keras_version, str):
-            vulnerability_status = self._torchmodule_version_status
-
-        if vulnerability_status is True:
-            result.add_check(
-                name="CVE-2025-49655: TorchModuleWrapper Deserialization RCE",
-                passed=False,
-                message=(
+        vulnerable = self._torchmodule_version_status if isinstance(keras_version, str) else None
+        details: dict[str, Any] = {
+            "layer_name": layer_name,
+            "layer_class": "TorchModuleWrapper",
+            "keras_version": keras_version,
+        }
+        if vulnerable is False:
+            name = "TorchModuleWrapper Version Risk Check"
+            message = (
+                f"TorchModuleWrapper detected in Keras {keras_version}; "
+                "version metadata is outside known CVE-2025-49655 range "
+                "(>= 3.11.0 and < 3.11.3), "
+                "but metadata-only assessment is inconclusive without runtime verification"
+            )
+            details.update(metadata_only_assessment=True, parse_status="metadata_non_vulnerable")
+        else:
+            details.update(
+                cve_id="CVE-2025-49655",
+                cvss=9.8,
+                cwe="CWE-502",
+                affected_versions="Keras >= 3.11.0 and < 3.11.3",
+            )
+            if vulnerable:
+                name = "CVE-2025-49655: TorchModuleWrapper Deserialization RCE"
+                message = (
                     f"CVE-2025-49655: Layer '{layer_name}' is a TorchModuleWrapper in "
                     f"Keras {keras_version} (>= 3.11.0 and < 3.11.3) — "
                     "uses torch.load(weights_only=False) enabling arbitrary code execution"
-                ),
-                severity=IssueSeverity.CRITICAL,
-                location=f"{self.current_file_path} (layer: {layer_name})",
-                details={
-                    "layer_name": layer_name,
-                    "layer_class": "TorchModuleWrapper",
-                    "keras_version": keras_version,
-                    "cve_id": "CVE-2025-49655",
-                    "cvss": 9.8,
-                    "cwe": "CWE-502",
-                    "description": (
-                        "TorchModuleWrapper in vulnerable Keras versions can deserialize attacker-controlled "
-                        "pickles via torch.load(weights_only=False), enabling RCE."
-                    ),
-                    "affected_versions": "Keras >= 3.11.0 and < 3.11.3",
-                    "remediation": "Upgrade Keras to >= 3.11.3",
-                },
-                why=get_cve_2025_49655_explanation("torch_module_wrapper"),
-            )
-        elif vulnerability_status is False and isinstance(keras_version, str):
-            result.add_check(
-                name="TorchModuleWrapper Version Risk Check",
-                passed=False,
-                message=(
-                    f"TorchModuleWrapper detected in Keras {keras_version}; "
-                    "version metadata is outside known CVE-2025-49655 range "
-                    "(>= 3.11.0 and < 3.11.3), "
-                    "but metadata-only assessment is inconclusive without runtime verification"
-                ),
-                severity=IssueSeverity.WARNING,
-                location=f"{self.current_file_path} (layer: {layer_name})",
-                details={
-                    "layer_name": layer_name,
-                    "layer_class": "TorchModuleWrapper",
-                    "keras_version": keras_version,
-                    "metadata_only_assessment": True,
-                    "parse_status": "metadata_non_vulnerable",
-                },
-            )
-        else:
-            version_context = (
-                f"keras_version '{keras_version}' is non-canonical"
-                if isinstance(keras_version, str)
-                else "keras_version is unavailable"
-            )
-            result.add_check(
-                name="TorchModuleWrapper Risk (Version Unknown)",
-                passed=False,
-                message=(
+                )
+                details["description"] = (
+                    "TorchModuleWrapper in vulnerable Keras versions can deserialize attacker-controlled "
+                    "pickles via torch.load(weights_only=False), enabling RCE."
+                )
+                details["remediation"] = "Upgrade Keras to >= 3.11.3"
+            else:
+                version_context = self._format_keras_version_context(keras_version)
+                name = "TorchModuleWrapper Risk (Version Unknown)"
+                message = (
                     f"Layer '{layer_name}' is a TorchModuleWrapper but {version_context}; "
                     "cannot confidently attribute CVE-2025-49655 without reliable version context"
-                ),
-                severity=IssueSeverity.WARNING,
-                location=f"{self.current_file_path} (layer: {layer_name})",
-                details={
-                    "layer_name": layer_name,
-                    "layer_class": "TorchModuleWrapper",
-                    "keras_version": keras_version,
-                    "parse_status": "unknown",
-                    "cve_id": "CVE-2025-49655",
-                    "cvss": 9.8,
-                    "cwe": "CWE-502",
-                    "description": (
-                        "TorchModuleWrapper may deserialize unsafe content, but version data was missing or "
-                        "non-canonical so CVE attribution confidence is reduced."
-                    ),
-                    "affected_versions": "Keras >= 3.11.0 and < 3.11.3",
-                    "remediation": "Ensure model metadata includes keras_version and upgrade to >= 3.11.3",
-                },
-                why=get_cve_2025_49655_explanation("torch_module_wrapper"),
-            )
+                )
+                details["parse_status"] = "unknown"
+                details["description"] = (
+                    "TorchModuleWrapper may deserialize unsafe content, but version data was missing or "
+                    "non-canonical so CVE attribution confidence is reduced."
+                )
+                details["remediation"] = "Ensure model metadata includes keras_version and upgrade to >= 3.11.3"
+
+        result.add_check(
+            name=name,
+            passed=False,
+            message=message,
+            severity=IssueSeverity.CRITICAL if vulnerable else IssueSeverity.WARNING,
+            location=f"{self.current_file_path} (layer: {layer_name})",
+            details=details,
+            why=None if vulnerable is False else get_cve_2025_49655_explanation("torch_module_wrapper"),
+        )
 
     @staticmethod
     def _is_vulnerable_keras_3_11_x(version: str) -> bool | None:
@@ -2283,56 +2258,39 @@ class KerasZipScanner(BaseKerasScanner):
             else None
         )
 
+        if vulnerability_status is not None or isinstance(keras_version, str):
+            details["keras_version"] = keras_version
         if vulnerability_status is True:
-            details["keras_version"] = keras_version
-            result.add_check(
-                name="CVE-2025-12058: StringLookup External Vocabulary Path",
-                passed=False,
-                message=(
-                    f"CVE-2025-12058: StringLookup layer '{layer_name}' in Keras {keras_version} references "
-                    f"external vocabulary path '{redacted_vocabulary}', which can expose local files or trigger SSRF "
-                    "during model loading"
-                ),
-                severity=IssueSeverity.WARNING,
-                location=location,
-                details=details,
-                why=get_cve_2025_12058_explanation("stringlookup_external_vocabulary"),
+            name = "CVE-2025-12058: StringLookup External Vocabulary Path"
+            message = (
+                f"CVE-2025-12058: StringLookup layer '{layer_name}' in Keras {keras_version} references "
+                f"external vocabulary path '{redacted_vocabulary}', which can expose local files or trigger SSRF "
+                "during model loading"
             )
-            return
-
-        if vulnerability_status is False:
-            details["keras_version"] = keras_version
-            details["metadata_only_assessment"] = True
-            details["parse_status"] = "untrusted_artifact_version"
-            details["version_source"] = "keras_archive_metadata"
-            result.add_check(
-                name="StringLookup External Vocabulary Risk (Untrusted Version Metadata)",
-                passed=False,
-                message=(
-                    f"StringLookup layer '{layer_name}' references external vocabulary path '{redacted_vocabulary}', "
-                    f"and archive metadata claims Keras {keras_version} outside the known CVE-2025-12058 "
-                    "vulnerable range (<3.12.0), but artifact-controlled version metadata cannot prove the loader "
-                    "runtime is fixed"
-                ),
-                severity=IssueSeverity.WARNING,
-                location=location,
-                details=details,
-                why=get_cve_2025_12058_explanation("stringlookup_external_vocabulary"),
+        elif vulnerability_status is False:
+            details.update(
+                metadata_only_assessment=True,
+                parse_status="untrusted_artifact_version",
+                version_source="keras_archive_metadata",
             )
-            return
-
-        if isinstance(keras_version, str):
-            details["keras_version"] = keras_version
-            version_context = f"keras_version '{keras_version}' is non-canonical"
+            name = "StringLookup External Vocabulary Risk (Untrusted Version Metadata)"
+            message = (
+                f"StringLookup layer '{layer_name}' references external vocabulary path '{redacted_vocabulary}', "
+                f"and archive metadata claims Keras {keras_version} outside the known CVE-2025-12058 "
+                "vulnerable range (<3.12.0), but artifact-controlled version metadata cannot prove the loader "
+                "runtime is fixed"
+            )
         else:
-            version_context = "keras_version is unavailable"
-        result.add_check(
-            name="StringLookup External Vocabulary Risk (Version Unknown)",
-            passed=False,
-            message=(
+            version_context = self._format_keras_version_context(keras_version)
+            name = "StringLookup External Vocabulary Risk (Version Unknown)"
+            message = (
                 f"StringLookup layer '{layer_name}' references external vocabulary path '{redacted_vocabulary}', but "
                 f"{version_context}; cannot confidently attribute CVE-2025-12058 without version context"
-            ),
+            )
+        result.add_check(
+            name=name,
+            passed=False,
+            message=message,
             severity=IssueSeverity.WARNING,
             location=location,
             details=details,
@@ -2350,21 +2308,18 @@ class KerasZipScanner(BaseKerasScanner):
         if weights_info is None:
             return
 
-        if weights_info.file_size > self.max_embedded_weights_bytes:
-            weights_entry = weights_info.filename
-            display_weights_entry = self._redact_archive_member_name(weights_entry)
+        def report_limit(message: str, **extra: int) -> None:
+            entry = self._redact_archive_member_name(weights_info.filename)
             self._mark_inconclusive_scan_result(result, "keras_zip_embedded_weights_too_large")
             result.add_check(
                 name="Embedded Weights Size Limit",
                 passed=False,
-                message=(
-                    "Skipping embedded model.weights.h5 inspection because the uncompressed weights entry "
-                    f"exceeds the configured size limit ({weights_info.file_size} > {self.max_embedded_weights_bytes})"
-                ),
+                message=message,
                 severity=IssueSeverity.INFO,
-                location=f"{self.current_file_path}:{display_weights_entry}",
+                location=f"{self.current_file_path}:{entry}",
                 details={
-                    "entry": display_weights_entry,
+                    "entry": entry,
+                    **extra,
                     "uncompressed_size": weights_info.file_size,
                     "compressed_size": weights_info.compress_size,
                     "max_embedded_weights_bytes": self.max_embedded_weights_bytes,
@@ -2373,6 +2328,12 @@ class KerasZipScanner(BaseKerasScanner):
                     "Large embedded archive members can consume excessive disk space or processing time when "
                     "extracted for inspection."
                 ),
+            )
+
+        if weights_info.file_size > self.max_embedded_weights_bytes:
+            report_limit(
+                "Skipping embedded model.weights.h5 inspection because the uncompressed weights entry "
+                f"exceeds the configured size limit ({weights_info.file_size} > {self.max_embedded_weights_bytes})"
             )
             return
 
@@ -2443,27 +2404,7 @@ class KerasZipScanner(BaseKerasScanner):
                     analysis=external_reference_analysis,
                 )
         except _EmbeddedWeightsLimitExceeded as exc:
-            weights_entry = weights_info.filename
-            display_weights_entry = self._redact_archive_member_name(weights_entry)
-            self._mark_inconclusive_scan_result(result, "keras_zip_embedded_weights_too_large")
-            result.add_check(
-                name="Embedded Weights Size Limit",
-                passed=False,
-                message=str(exc),
-                severity=IssueSeverity.INFO,
-                location=f"{self.current_file_path}:{display_weights_entry}",
-                details={
-                    "entry": display_weights_entry,
-                    "extracted_bytes": exc.extracted_bytes,
-                    "uncompressed_size": weights_info.file_size,
-                    "compressed_size": weights_info.compress_size,
-                    "max_embedded_weights_bytes": self.max_embedded_weights_bytes,
-                },
-                why=(
-                    "Large embedded archive members can consume excessive disk space or processing time when "
-                    "extracted for inspection."
-                ),
-            )
+            report_limit(str(exc), extracted_bytes=exc.extracted_bytes)
             return
         finally:
             if temp_path and os.path.exists(temp_path):
@@ -2510,90 +2451,57 @@ class KerasZipScanner(BaseKerasScanner):
             "external_references": findings,
             "affected_versions": "Keras >= 3.0.0, < 3.12.1 and >= 3.13.0, < 3.13.2",
         }
-        if (
-            external_reference_analysis.get("external_references_truncated")
-            or external_reference_analysis.get("external_storage_segments_truncated")
-            or external_reference_analysis.get("virtual_sources_truncated")
-        ):
+        truncation_flags = (
+            "external_references_truncated",
+            "external_storage_segments_truncated",
+            "virtual_sources_truncated",
+        )
+        if any(external_reference_analysis.get(flag) for flag in truncation_flags):
             details.update(
-                {
-                    "external_reference_count": external_reference_analysis["external_reference_count"],
-                    "external_references_truncated": external_reference_analysis["external_references_truncated"],
-                    "external_storage_segments_truncated": external_reference_analysis[
-                        "external_storage_segments_truncated"
-                    ],
-                    "virtual_sources_truncated": external_reference_analysis["virtual_sources_truncated"],
-                }
+                {key: external_reference_analysis[key] for key in ("external_reference_count", *truncation_flags)}
             )
 
-        cve_2026_1669_status = (
+        vulnerable = (
             self._is_vulnerable_to_cve_2026_1669(classification_keras_version)
             if isinstance(classification_keras_version, str)
             else None
         )
-        if cve_2026_1669_status is True:
+        if vulnerable is not None or isinstance(keras_version, str):
             details["keras_version"] = keras_version
-            result.add_check(
-                name="CVE-2026-1669: HDF5 External Weight Reference",
-                passed=False,
-                message=(
-                    f"CVE-2026-1669: embedded Keras {keras_version} weights use HDF5 external references that can "
-                    "disclose arbitrary local file contents during model loading"
-                ),
-                severity=IssueSeverity.WARNING,
-                location=location,
-                details=details,
-                why=get_cve_2026_1669_explanation("hdf5_external_reference"),
+        if vulnerable is True:
+            name = "CVE-2026-1669: HDF5 External Weight Reference"
+            message = (
+                f"CVE-2026-1669: embedded Keras {keras_version} weights use HDF5 external references that can "
+                "disclose arbitrary local file contents during model loading"
             )
-            return
-
-        if cve_2026_1669_status is False:
-            details["keras_version"] = keras_version
-            details["metadata_only_assessment"] = True
-            details["parse_status"] = "untrusted_artifact_version"
-            details["version_source"] = "keras_archive_metadata"
-            result.add_check(
-                name="HDF5 External Weight Reference Metadata Check",
-                passed=False,
-                message=(
-                    "Embedded HDF5 external references detected in weights, and archive metadata claims "
-                    f"Keras {keras_version} outside the known CVE-2026-1669 vulnerable ranges; "
-                    "metadata-only assessment is inconclusive without runtime verification"
-                ),
-                severity=IssueSeverity.WARNING,
-                location=location,
-                details=details
-                | {
-                    "keras_version": keras_version,
-                    "affected_versions": "Keras >= 3.0.0, < 3.12.1 and >= 3.13.0, < 3.13.2",
-                    "metadata_only_assessment": True,
-                    "parse_status": "metadata_non_vulnerable",
-                },
-                why=get_cve_2026_1669_explanation("hdf5_external_reference"),
+        elif vulnerable is False:
+            details.update(
+                metadata_only_assessment=True,
+                parse_status="metadata_non_vulnerable",
+                version_source="keras_archive_metadata",
             )
-            return
-
-        version_context = (
-            f"keras_version '{keras_version}' is non-canonical"
-            if isinstance(keras_version, str)
-            else "keras_version is unavailable"
-        )
-        if isinstance(keras_version, str):
-            details["keras_version"] = keras_version
-        result.add_check(
-            name="HDF5 External Weight Reference Risk (Version Unknown)",
-            passed=False,
-            message=(
+            name = "HDF5 External Weight Reference Metadata Check"
+            message = (
+                "Embedded HDF5 external references detected in weights, and archive metadata claims "
+                f"Keras {keras_version} outside the known CVE-2026-1669 vulnerable ranges; "
+                "metadata-only assessment is inconclusive without runtime verification"
+            )
+        else:
+            details["parse_status"] = "unknown"
+            version_context = self._format_keras_version_context(keras_version)
+            name = "HDF5 External Weight Reference Risk (Version Unknown)"
+            message = (
                 f"Embedded HDF5 external references detected in weights, but {version_context}; cannot confidently "
                 "attribute CVE-2026-1669 without reliable version context"
-            ),
+            )
+        result.add_check(
+            name=name,
+            passed=False,
+            message=message,
             severity=IssueSeverity.WARNING,
             location=location,
-            details=details
-            | {
-                "affected_versions": "Keras >= 3.0.0, < 3.12.1 and >= 3.13.0, < 3.13.2",
-                "parse_status": "unknown",
-            },
+            details=details,
+            why=None if vulnerable is None else get_cve_2026_1669_explanation("hdf5_external_reference"),
         )
 
     def _mark_embedded_weights_hdf5_signature_probe_incomplete(
@@ -2788,20 +2696,14 @@ class KerasZipScanner(BaseKerasScanner):
             weights_entry,
             max_chars=KerasZipScanner.MAX_ARCHIVE_MEMBER_TEXT_CHARS,
         )
-        for check in prefix_result.checks:
-            check.details.setdefault("zip_entry", display_weights_entry)
-            check.details["embedded_weights_hdf5_userblock"] = True
+        findings: Iterator[Check | Issue] = chain(prefix_result.checks, prefix_result.issues)
+        for finding in findings:
+            finding.details.setdefault("zip_entry", display_weights_entry)
+            finding.details["embedded_weights_hdf5_userblock"] = True
             if hdf5_signature_offset is None:
-                check.details["hdf5_signature_probe_max_bytes"] = HDF5_SIGNATURE_SCAN_MAX_BYTES
+                finding.details["hdf5_signature_probe_max_bytes"] = HDF5_SIGNATURE_SCAN_MAX_BYTES
             else:
-                check.details["hdf5_signature_offset"] = hdf5_signature_offset
-        for issue in prefix_result.issues:
-            issue.details.setdefault("zip_entry", display_weights_entry)
-            issue.details["embedded_weights_hdf5_userblock"] = True
-            if hdf5_signature_offset is None:
-                issue.details["hdf5_signature_probe_max_bytes"] = HDF5_SIGNATURE_SCAN_MAX_BYTES
-            else:
-                issue.details["hdf5_signature_offset"] = hdf5_signature_offset
+                finding.details["hdf5_signature_offset"] = hdf5_signature_offset
 
     @classmethod
     def _collect_hdf5_external_references(
