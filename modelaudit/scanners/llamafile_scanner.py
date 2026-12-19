@@ -16,12 +16,12 @@ from bisect import bisect_left
 from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from itertools import chain
 from pathlib import Path
 from typing import Any, BinaryIO, ClassVar
 from urllib.parse import urlsplit
 
 from ..core_results import mark_operational_scan_error
+from ..scanner_results import iter_checks_then_issues
 from ..scanner_selection import add_scanner_selection_skip_check, policy_from_config
 from ..utils.file.detection import (
     LLAMAFILE_MARKER,
@@ -40,7 +40,7 @@ from .archive_dispatch import (
     _mark_zip_container_dispatched,
     merge_executable_zip_container_findings,
 )
-from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, Check, CheckStatus, Issue, IssueSeverity, ScanResult
+from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, Check, CheckStatus, IssueSeverity, ScanResult
 
 __all__ = ["LLAMAFILE_MARKER", "LLAMAFILE_ROUTE_SCAN_BYTES", "LLAMAFILE_ROUTE_TAIL_SCAN_BYTES", "LlamafileScanner"]
 
@@ -105,7 +105,9 @@ UTF8_SCALAR_BYTES_PATTERN = (
     rb"\xf4[\x80-\x8f][\x80-\xbf]{2})"
 )
 UTF8_RUNTIME_CANDIDATE_RE = re.compile(rb"[ -~\x80-\xff]{8,}")
-UTF8_RUNTIME_TEXT_SUFFIX_RE = re.compile(rb"(?:" + UTF8_SCALAR_BYTES_PATTERN + rb")+$")
+_UTF8_RUNTIME_BYTES = PRINTABLE_BYTES + bytes(range(0x80, 0x100))
+_UTF8_LAST = re.compile(UTF8_SCALAR_BYTES_PATTERN + rb"\Z")
+_UTF8_RUN = re.compile(rb"(?:" + UTF8_SCALAR_BYTES_PATTERN + rb")++")
 UTF16LE_PRINTABLE_TEXT_RE = re.compile(rb"(?:[ -~]\x00){8,}")
 UTF16BE_PRINTABLE_TEXT_RE = re.compile(rb"(?:\x00[ -~]){8,}")
 COMMAND_HINTS = (
@@ -173,6 +175,14 @@ TRANSFER_SINGLE_LABEL_HOST_RE = re.compile(
 SHELL_CONTROL_PREFIXES = frozenset({"(", "{", "!", "coproc", "if", "then", "elif", "else", "while", "until", "do"})
 SHELL_RESERVED_CONTEXT_TOKENS = SHELL_CONTROL_PREFIXES | {"case", "in", "time"}
 SHELL_STDIN_INTERPRETERS = frozenset({"bash", "dash", "fish", "ksh", "sh", "zsh"})
+# Keep trailing whitespace inside the optional parentheses group. Two
+# adjacent whitespace repetitions backtrack quadratically on long arguments.
+_SHELL_FUNCTION = r"\s*(?:function\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:\(\s*\)\s*)?\{"
+_SHELL_FUNCTION_RE = re.compile(r"(?:^|[;|&]|\$\(|\()" + _SHELL_FUNCTION)
+_SHELL_OVERRIDES = (
+    re.compile(r"(?:^|[;|&])" + _SHELL_FUNCTION),
+    re.compile(r"(?:^|[;|&])\s*alias\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)="),
+)
 LITERAL_HEREDOC_DATA_CONSUMERS = frozenset(
     {"cat", "cut", "grep", "head", "sed", "sort", "tail", "tee", "tr", "uniq", "wc"}
 )
@@ -1597,10 +1607,7 @@ def _invoked_shell_function_end(
     if _shell_offset_is_inert(line, command_offset) and _active_shell_substitution(line[:command_offset]) is None:
         return None
     declaration = None
-    for candidate in re.finditer(
-        r"(?:^|[;|&]|\$\(|\()\s*(?:function\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:\(\s*\))?\s*\{",
-        line,
-    ):
+    for candidate in _SHELL_FUNCTION_RE.finditer(line):
         if candidate.end() <= command_offset:
             declaration = candidate
     if declaration is None:
@@ -1617,8 +1624,6 @@ def _invoked_shell_function_end(
 def _transfer_command_context(
     text: str,
     command_match: re.Match[str],
-    *,
-    shell_stdin_depth: int = 0,
 ) -> tuple[bool, int | None, bool, bool]:
     """Return executable context, quote boundary, limit state, and ambiguity state."""
     line_start = _line_start(command_match)
@@ -1639,11 +1644,8 @@ def _transfer_command_context(
         return True, function_end, False, False
 
     segment_tokens: list[tuple[str, int, int]] = []
-    command_token_index: int | None = None
-    context_token_count = 0
-    for token_match in TRANSFER_TOKEN_RE.finditer(text, line_start, context_end):
-        context_token_count += 1
-        if context_token_count > LLAMAFILE_RUNTIME_MAX_TRANSFER_TOKENS:
+    for token_index, token_match in enumerate(TRANSFER_TOKEN_RE.finditer(text, line_start, context_end)):
+        if token_index >= LLAMAFILE_RUNTIME_MAX_TRANSFER_TOKENS:
             return False, None, True, False
         raw_token = token_match.group()
         if raw_token.startswith("#"):
@@ -1651,24 +1653,22 @@ def _transfer_command_context(
         if raw_token in {";", "|", "||", "&&"}:
             segment_tokens.clear()
             continue
-        segment_tokens.append((raw_token, token_match.start(), token_match.end()))
         if token_match.start() <= command_match.start() < token_match.end():
-            command_token_index = len(segment_tokens) - 1
+            raw_command_token, token_start, token_end = raw_token, token_match.start(), token_match.end()
             break
-
-    if command_token_index is None:
+        segment_tokens.append((raw_token, token_match.start(), token_match.end()))
+    else:
         return False, None, context_end < line_end, context_end >= line_end
 
-    raw_command_token, token_start, token_end = segment_tokens[command_token_index]
     command_token_is_executable = _transfer_token_is_executable(raw_command_token)
-    if command_token_index == 0 and command_token_is_executable:
+    if not segment_tokens and command_token_is_executable:
         return True, None, False, False
 
-    normalized_tokens = [_normalize_static_shell_word(raw) for raw, _, _ in segment_tokens]
+    prefix_tokens = [_normalize_static_shell_word(raw) for raw, _, _ in segment_tokens]
     find_index = next(
         (
             index
-            for index, token in enumerate(normalized_tokens[:command_token_index])
+            for index, token in enumerate(prefix_tokens)
             if re.split(r"[\\/]", token)[-1].lower().removesuffix(".exe") == "find"
         ),
         None,
@@ -1676,8 +1676,8 @@ def _transfer_command_context(
     find_exec_index = next(
         (
             index
-            for index in range(command_token_index - 1, -1, -1)
-            if normalized_tokens[index] in {"-exec", "-execdir", "-ok", "-okdir"}
+            for index in range(len(prefix_tokens) - 1, -1, -1)
+            if prefix_tokens[index] in {"-exec", "-execdir", "-ok", "-okdir"}
         ),
         None,
     )
@@ -1700,10 +1700,8 @@ def _transfer_command_context(
             token == ";" or (token == "+" and index > 0 and find_suffix_tokens[index - 1] == "{}")
             for index, token in enumerate(find_suffix_tokens)
         )
-        find_prefix, find_prefix_ambiguous = _transfer_wrapper_prefix_context(normalized_tokens[:find_index])
-        exec_prefix, exec_prefix_ambiguous = _transfer_wrapper_prefix_context(
-            normalized_tokens[find_exec_index + 1 : command_token_index]
-        )
+        find_prefix, find_prefix_ambiguous = _transfer_wrapper_prefix_context(prefix_tokens[:find_index])
+        exec_prefix, exec_prefix_ambiguous = _transfer_wrapper_prefix_context(prefix_tokens[find_exec_index + 1 :])
         if find_prefix_ambiguous or exec_prefix_ambiguous:
             return False, None, False, True
         if find_has_terminator and find_prefix and exec_prefix and command_token_is_executable:
@@ -1720,21 +1718,20 @@ def _transfer_command_context(
         and raw_command_token[0] in {'"', "'"}
     )
     ansi_c_quoted_command = raw_command_token.startswith(("$'", '$"'))
-    wrapper_executable, wrapper_ambiguous = _transfer_wrapper_prefix_context(normalized_tokens[:command_token_index])
+    wrapper_executable, wrapper_ambiguous = _transfer_wrapper_prefix_context(prefix_tokens)
     if wrapper_executable and command_token_is_executable:
         return True, None, False, False
     if wrapper_ambiguous and not (quoted_command or ansi_c_quoted_command):
         return False, None, False, True
-    if command_token_index == 0 and token_start == command_match.start() and not command_token_is_executable:
+    if not segment_tokens and token_start == command_match.start() and not command_token_is_executable:
         return False, None, False, False
 
     if ansi_c_quoted_command:
         quote = raw_command_token[1]
-        quote_search_end = min(line_end, command_match.start() + LLAMAFILE_RUNTIME_MAX_TRANSFER_CONTEXT_BYTES)
         escaped = False
         quote_end: int | None = token_end - 1 if raw_command_token.endswith(quote) else None
         if quote_end is None:
-            for index in range(max(command_match.end(), token_end), quote_search_end):
+            for index in range(max(command_match.end(), token_end), context_end):
                 character = text[index]
                 if escaped:
                     escaped = False
@@ -1744,7 +1741,7 @@ def _transfer_command_context(
                     quote_end = index
                     break
         if quote_end is None:
-            return False, None, quote_search_end < line_end, quote_search_end >= line_end
+            return False, None, context_end < line_end, context_end >= line_end
         quoted_command = True
         token_end = quote_end + 1
 
@@ -1767,159 +1764,86 @@ def _transfer_command_context(
         path_prefix_length = len(path_prefix)
         command_prefix = command_prefix[:path_prefix_start]
 
-    cmd_command_prefix_tokens, cmd_command_prefix_limited, cmd_command_prefix_blocked = _shell_command_prefix_context(
-        command_prefix, hash_comments=False
-    )
-    if cmd_command_prefix_limited:
+    cmd_tokens, cmd_limited, cmd_blocked = _shell_command_prefix_context(command_prefix, hash_comments=False)
+    if cmd_limited:
         return False, None, True, False
 
-    prefix_tokens = normalized_tokens[:command_token_index]
-    cmd_command_prefix_is_executable, cmd_command_prefix_ambiguous = _transfer_wrapper_prefix_context(
-        cmd_command_prefix_tokens
-    )
-    if cmd_command_prefix_ambiguous:
+    cmd_executable, cmd_ambiguous = _transfer_wrapper_prefix_context(cmd_tokens)
+    if cmd_ambiguous:
         return False, None, False, True
-    if (
-        not cmd_command_prefix_blocked
-        and _cmd_prefix_executes_next_token(prefix_tokens)
-        and cmd_command_prefix_is_executable
-    ):
+    if not cmd_blocked and _cmd_prefix_executes_next_token(prefix_tokens) and cmd_executable:
         return True, token_end - 1 if quoted_command else None, False, False
 
-    if not quoted_command:
-        direct_prefix_end = command_match.start() - path_prefix_length
-        direct_command_prefix = text[line_start:direct_prefix_end]
-        direct_substitution = _active_shell_substitution(direct_command_prefix)
-        if direct_substitution is not None:
-            substitution_start, _, _, _ = direct_substitution
-            direct_command_prefix = direct_command_prefix[substitution_start:]
-        direct_prefix_tokens, direct_prefix_limited, direct_prefix_blocked = _shell_command_prefix_context(
-            direct_command_prefix
-        )
-        if direct_prefix_limited:
-            return False, None, True, False
-        if direct_prefix_blocked:
+    # Unquoted commands use the whole line. A quoted command is executable only
+    # inside a double-quoted substitution or as the command argument to a shell.
+    prefix = command_prefix if quoted_command else text[line_start : command_match.start() - path_prefix_length]
+    single_quoted = quoted_command and raw_command_token.startswith(("'", "$'"))
+    substitution = None if single_quoted else _active_shell_substitution(prefix)
+    command_option = None
+    if quoted_command and substitution is None:
+        if not segment_tokens:
             return False, None, False, False
-        direct_prefix_executable, direct_prefix_ambiguous = _shell_execution_prefix_context(direct_prefix_tokens)
-        if direct_prefix_ambiguous:
+        command_text = text[segment_tokens[0][1] : token_end]
+        interpreter_start = _interpreter_command_analysis(command_text)[0]
+        if interpreter_start is None:
+            return False, None, False, False
+        interpreter_match = INTERPRETER_WORD_RE.search(command_text, interpreter_start)
+        if interpreter_match is None:
+            return False, None, False, False
+        interpreter_name = interpreter_match.group("name").lower().removesuffix(".exe")
+        if interpreter_name not in SHELL_STDIN_INTERPRETERS:
+            return False, None, False, False
+
+        absolute_interpreter_start = segment_tokens[0][1] + interpreter_match.start()
+        interpreter_token_index = next(
+            (
+                index
+                for index, (_, start, end) in enumerate(segment_tokens)
+                if start <= absolute_interpreter_start < end
+            ),
+            None,
+        )
+        if interpreter_token_index is None:
+            return False, None, False, False
+        interpreter_prefix_executable, interpreter_prefix_ambiguous = _transfer_wrapper_prefix_context(
+            prefix_tokens[:interpreter_token_index]
+        )
+        if interpreter_prefix_ambiguous:
             return False, None, False, True
-        if not direct_prefix_executable or direct_substitution is None:
-            return direct_prefix_executable, None, False, False
-        _, substitution_closing, substitution_depth, substitution_legacy = direct_substitution
-        substitution_end = _shell_substitution_end(
-            text,
-            command_match.end(),
-            context_end,
-            substitution_closing,
-            substitution_depth,
-            substitution_legacy,
-        )
-        if substitution_end is None:
-            return False, None, context_end < line_end, False
-        return True, substitution_end, False, False
-
-    direct_quoted_substitution = (
-        _active_shell_substitution(command_prefix) if raw_command_token.startswith(('"', '$"')) else None
-    )
-    if direct_quoted_substitution is not None:
-        substitution_start, substitution_closing, substitution_depth, substitution_legacy = direct_quoted_substitution
-        substitution_prefix_tokens, substitution_prefix_limited, substitution_prefix_blocked = (
-            _shell_command_prefix_context(command_prefix[substitution_start:])
-        )
-        if substitution_prefix_limited:
-            return False, None, True, False
-        if substitution_prefix_blocked:
+        if not interpreter_prefix_executable:
             return False, None, False, False
-        substitution_prefix_executable, substitution_prefix_ambiguous = _shell_execution_prefix_context(
-            substitution_prefix_tokens
-        )
-        if substitution_prefix_ambiguous:
-            return False, None, False, True
-        if not substitution_prefix_executable:
-            return False, None, False, False
-        substitution_end = _shell_substitution_end(
-            text,
-            command_match.end(),
-            token_end - 1,
-            substitution_closing,
-            substitution_depth,
-            substitution_legacy,
-        )
-        if substitution_end is None:
-            return False, None, False, False
-        return True, substitution_end, False, False
+        command_option = prefix_tokens[-1]
+        if single_quoted:
+            # Single quotes suppress substitutions in the outer shell only.
+            substitution = _active_shell_substitution(prefix)
 
-    if command_token_index == 0:
-        return False, None, False, False
-    command_text = text[segment_tokens[0][1] : token_end]
-    # Return the first bounded shell/Python invocation that executes command text.
-    interpreter_start = _interpreter_command_analysis(command_text)[0]
-    if interpreter_start is None:
-        return False, None, False, False
-    interpreter_match = INTERPRETER_WORD_RE.search(command_text, interpreter_start)
-    if interpreter_match is None:
-        return False, None, False, False
-    interpreter_name = interpreter_match.group("name").lower().removesuffix(".exe")
-    if interpreter_name not in {"bash", "sh", "zsh", "dash", "ksh", "fish"}:
-        return False, None, False, False
-
-    absolute_interpreter_start = segment_tokens[0][1] + interpreter_match.start()
-    interpreter_token_index = next(
-        (
-            index
-            for index, (_, start, end) in enumerate(segment_tokens[:command_token_index])
-            if start <= absolute_interpreter_start < end
-        ),
-        None,
-    )
-    if interpreter_token_index is None:
-        return False, None, False, False
-    interpreter_prefix_executable, interpreter_prefix_ambiguous = _transfer_wrapper_prefix_context(
-        normalized_tokens[:interpreter_token_index]
-    )
-    if interpreter_prefix_ambiguous:
-        return False, None, False, True
-    if not interpreter_prefix_executable:
-        return False, None, False, False
-    command_option = normalized_tokens[command_token_index - 1]
-    shell_command_prefix = command_prefix
-    shell_substitution = _active_shell_substitution(shell_command_prefix)
-    if shell_substitution is not None:
-        substitution_start, _, _, _ = shell_substitution
-        shell_command_prefix = shell_command_prefix[substitution_start:]
-    shell_command_prefix_tokens, shell_command_prefix_limited, shell_command_prefix_blocked = (
-        _shell_command_prefix_context(shell_command_prefix)
-    )
-    if shell_command_prefix_limited:
+    if substitution is not None:
+        prefix = prefix[substitution[0] :]
+    tokens, limited, blocked = _shell_command_prefix_context(prefix)
+    if limited:
         return False, None, True, False
-    if shell_command_prefix_blocked:
+    if blocked:
         return False, None, False, False
-    shell_command_prefix_is_executable, shell_command_prefix_ambiguous = _shell_execution_prefix_context(
-        shell_command_prefix_tokens
-    )
-    if shell_command_prefix_ambiguous:
+    executable, ambiguous = _shell_execution_prefix_context(tokens)
+    if ambiguous:
         return False, None, False, True
-    if (
-        not command_option.startswith("-")
-        or command_option.startswith("--")
-        or "c" not in command_option[1:]
-        or not shell_command_prefix_is_executable
+    if not executable:
+        return False, None, False, False
+    if command_option is not None and (
+        not command_option.startswith("-") or command_option.startswith("--") or "c" not in command_option[1:]
     ):
         return False, None, False, False
-    if shell_substitution is not None:
-        _, substitution_closing, substitution_depth, substitution_legacy = shell_substitution
-        substitution_end = _shell_substitution_end(
-            text,
-            command_match.end(),
-            token_end - 1,
-            substitution_closing,
-            substitution_depth,
-            substitution_legacy,
-        )
-        if substitution_end is None:
-            return False, None, False, False
-        return True, substitution_end, False, False
-    return True, token_end - 1, False, False
+
+    if substitution is None:
+        return True, token_end - 1 if quoted_command else None, False, False
+    _, closing, depth, legacy = substitution
+    end = _shell_substitution_end(
+        text, command_match.end(), token_end - 1 if quoted_command else context_end, closing, depth, legacy
+    )
+    if end is None:
+        # Only the unquoted search can run out of context before the line ends.
+        return False, None, not quoted_command and context_end < line_end, False
+    return True, end, False, False
 
 
 def _classify_transfer_target(token: str, *, allow_single_label: bool = False) -> tuple[bool, bool]:
@@ -2062,20 +1986,11 @@ def _passive_heredoc_consumer_is_safe(name: str, arguments: list[str]) -> bool:
 def _shell_command_overrides(line: str) -> set[str]:
     """Return passive-consumer names overridden in executable shell text."""
     overrides: set[str] = set()
-    for match in re.finditer(
-        r"(?:^|[;|&])\s*(?:function\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:\(\s*\))?\s*\{",
-        line,
-    ):
-        name = match.group("name").lower()
-        if name in LITERAL_HEREDOC_DATA_CONSUMERS and not _shell_offset_is_inert(line, match.start("name")):
-            overrides.add(name)
-    for match in re.finditer(
-        r"(?:^|[;|&])\s*alias\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)=",
-        line,
-    ):
-        name = match.group("name").lower()
-        if name in LITERAL_HEREDOC_DATA_CONSUMERS and not _shell_offset_is_inert(line, match.start("name")):
-            overrides.add(name)
+    for pattern in _SHELL_OVERRIDES:
+        for match in pattern.finditer(line):
+            name = match.group("name").lower()
+            if name in LITERAL_HEREDOC_DATA_CONSUMERS and not _shell_offset_is_inert(line, match.start("name")):
+                overrides.add(name)
     return overrides
 
 
@@ -2123,7 +2038,7 @@ def _shell_heredoc_declarations(
     escaped = False
     word_started = False
     index = 0
-    while index < len(line):
+    while index < len(line) and len(declarations) < LLAMAFILE_RUNTIME_MAX_HEREDOC_DECLARATIONS:
         character = line[index]
         if not (character in "\t\r\n" or " " <= character <= "~"):
             quote = None
@@ -2196,21 +2111,13 @@ def _shell_heredoc_declarations(
             delimiter.append(character)
             index += 1
         if delimiter:
-            effective_overrides = overridden_consumers | _shell_command_overrides(line[:operator_start])
-            suppress_body = (
-                not declarations
-                and delimiter_quoted
-                and _heredoc_body_is_passive_data(line, operator_start, effective_overrides)
-            )
-            if len(declarations) >= LLAMAFILE_RUNTIME_MAX_HEREDOC_DECLARATIONS:
-                continue
-            declarations.append(
-                (
-                    "".join(delimiter),
-                    strip_tabs,
-                    suppress_body,
-                )
-            )
+            # Only a quoted first declaration can suppress a body. Avoid
+            # rescanning the growing prefix for every subsequent delimiter.
+            suppress_body = False
+            if not declarations and delimiter_quoted:
+                effective_overrides = overridden_consumers | _shell_command_overrides(line[:operator_start])
+                suppress_body = _heredoc_body_is_passive_data(line, operator_start, effective_overrides)
+            declarations.append(("".join(delimiter), strip_tabs, suppress_body))
         word_started = True
     return declarations
 
@@ -2403,7 +2310,7 @@ def _transfer_invocation_signals(
             command_context_end,
             command_context_limited,
             command_context_ambiguous,
-        ) = _transfer_command_context(text, command_match, shell_stdin_depth=shell_stdin_depth)
+        ) = _transfer_command_context(text, command_match)
         token_scan_limited |= command_context_limited
         option_arity_ambiguous |= command_context_ambiguous
         if not command_executable:
@@ -2771,30 +2678,17 @@ def _incomplete_utf8_suffix_start(blob: bytes) -> int:
 
 def _utf8_printable_suffix_start(blob: bytes) -> int:
     """Return the start of a trailing printable UTF-8 run, including a partial code point."""
-    partial_start = _incomplete_utf8_suffix_start(blob)
-    complete = blob[:partial_start]
+    end = _incomplete_utf8_suffix_start(blob)
+    complete = blob[:end]
     ascii_start = len(complete.rstrip(PRINTABLE_BYTES))
-    if ascii_start == 0:
-        return 0
-
-    codepoint_end = ascii_start if ascii_start < len(complete) else len(complete)
-    has_valid_utf8_prefix = False
-    if codepoint_end and complete[codepoint_end - 1] >= 0x80:
-        for width in range(2, 5):
-            if codepoint_end < width:
-                continue
-            try:
-                decoded = complete[codepoint_end - width : codepoint_end].decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-            if len(decoded) == 1 and not decoded.isascii():
-                has_valid_utf8_prefix = True
-                break
-    if not has_valid_utf8_prefix:
-        return ascii_start if ascii_start < len(complete) else partial_start
-
-    match = UTF8_RUNTIME_TEXT_SUFFIX_RE.search(complete)
-    return match.start() if match is not None else partial_start
+    # Only a complete scalar before the ASCII tail can extend it. Skip
+    # invalid tails without scanning the rest of the buffer.
+    if _UTF8_LAST.search(blob, max(0, ascii_start - 4), ascii_start):
+        start = len(complete.rstrip(_UTF8_RUNTIME_BYTES))
+        for match in _UTF8_RUN.finditer(blob, start, ascii_start):
+            if match.end() == ascii_start:
+                return match.start()
+    return ascii_start
 
 
 def _utf16_printable_suffix_start(blob: bytes, *, little_endian: bool) -> int:
@@ -4364,6 +4258,7 @@ class LlamafileScanner(BaseScanner):
             embedded_result, carve_size = self._scan_embedded_torch7_candidate(path, scanner, result, next_offset)
             if embedded_result is None:
                 continue
+            severity, candidate_keys = self._torch7_actionable_findings(embedded_result)
             if (
                 deferred_incomplete is None
                 and structurally_credible
@@ -4371,7 +4266,6 @@ class LlamafileScanner(BaseScanner):
             ):
                 deferred_incomplete = (embedded_result, next_offset, carve_size)
 
-            severity, candidate_keys = self._torch7_actionable_findings(embedded_result)
             if severity is None:
                 non_actionable_scans += 1
                 continue
@@ -4564,16 +4458,13 @@ class LlamafileScanner(BaseScanner):
     ) -> tuple[IssueSeverity | None, set[tuple[str, str, str, str, str]]]:
         highest = None
         keys = set()
-        for record in chain[Check | Issue](result.checks, result.issues):
+        for record in iter_checks_then_issues(result):
+            if isinstance(record, Check) and record.status != CheckStatus.FAILED:
+                continue
             severity = record.severity
             if severity not in (IssueSeverity.WARNING, IssueSeverity.CRITICAL):
                 continue
-            if isinstance(record, Check):
-                if record.status != CheckStatus.FAILED:
-                    continue
-                kind, name = "check", record.name
-            else:
-                kind, name = "issue", record.message
+            kind, name = ("check", record.name) if isinstance(record, Check) else ("issue", record.message)
 
             if highest is None or severity == IssueSeverity.CRITICAL:
                 highest = severity
@@ -4590,7 +4481,7 @@ class LlamafileScanner(BaseScanner):
 
     def _append_torch7_findings(self, result: ScanResult, embedded: ScanResult, offset: int) -> None:
         embedded_location = f"{self.current_file_path} (llamafile:{offset})"
-        for record in chain[Check | Issue](embedded.checks, embedded.issues):
+        for record in iter_checks_then_issues(embedded):
             record.location = embedded_location
             record.details = {
                 **record.details,
