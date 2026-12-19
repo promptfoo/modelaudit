@@ -1910,17 +1910,22 @@ class TestWeightDistributionScanner:
                 "pickle_members": expected_members,
             }
 
+    @pytest.mark.parametrize("marker", ["version", "byteorder", "data/0"])
     def test_pytorch_zip_marked_root_beats_decoy_pickle(
         self,
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
+        marker: str,
     ) -> None:
         _install_fake_torch(monkeypatch)
         model_path = tmp_path / "marked-root.pt"
         with zipfile.ZipFile(model_path, "w") as archive:
             archive.writestr("decoy/data.pkl", pickle.dumps({"decoy.weight": [[9.0, 9.0], [9.0, 9.0]]}))
             archive.writestr("model/data.pkl", pickle.dumps({"layer.weight": [[1.0, 2.0], [3.0, 4.0]]}))
-            archive.writestr("model/version", "3")
+            archive.writestr(f"model/{marker}", "3")
+            # A nested or nonnumeric entry does not identify a direct storage member.
+            archive.writestr("decoy/data/1/2", "3")
+            archive.writestr("decoy/data/cache", "3")
 
         scanner = WeightDistributionScanner()
         weights = scanner._extract_pytorch_weights(str(model_path))
@@ -2395,6 +2400,36 @@ def _assert_keras_weight_names(path: Path, expected_names: list[str]) -> None:
 
     assert list(weights) == expected_names
     assert scanner.extraction_incomplete is False
+
+
+def test_single_pytorch_pickle_needs_no_storage_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "singleton.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("model/data.pkl", pickle.dumps({}))
+        archive.writestr("unrelated/data/1", b"unused")
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("A unique data.pkl needs no storage lookup")
+
+    scanner = WeightDistributionScanner()
+    monkeypatch.setattr(scanner, "_pytorch_root", unexpected)
+    with zipfile.ZipFile(path) as archive:
+        assert scanner._select_pytorch_data_pickle(archive) == ("model", archive.getinfo("model/data.pkl"))
+
+
+def test_output_blocks_preserve_partial_tail_indices(monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+
+    from modelaudit.scanners import weight_distribution_scanner
+
+    # Three outputs per block, with two left at each prefix boundary.
+    monkeypatch.setattr(weight_distribution_scanner, "_EXTREME_WEIGHT_ANALYSIS_CHUNK_BYTES", 3 * 50 * 8)
+    weights = np.zeros((5, 50, 2), dtype=np.float32)
+    weights[4, 0:5, 0] = 1e6
+    weights[0, 12, 1] = np.inf
+    weights[4, 20:25, 1] = 1e6
+    findings = WeightDistributionScanner()._analyze_tensor_weight_extremes("uneven", weights, output_axes=(2, 0))
+    assert findings[0]["details"]["affected_neurons"] == [4, 5, 9]
 
 
 @pytest.mark.parametrize("reference", [b"\x82\x01", b"\x83\x01\x00", b"\x84\x01\x00\x00\x00"])
