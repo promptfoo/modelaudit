@@ -1,0 +1,1 @@
+The internal module `utils.tensorflow_compat` no longer defines the unused checkpoint wrappers `list_checkpoint_variables` and `load_checkpoint_variable`. Scanners retain their existing checkpoint support and resource limits.
