@@ -15,7 +15,7 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from itertools import chain, islice, pairwise
 from pathlib import Path
-from typing import Any, BinaryIO, ClassVar, TextIO, cast
+from typing import Any, BinaryIO, ClassVar, Literal, TextIO, cast
 
 from modelaudit_picklescan import PickleScanner as StandalonePickleScanner
 from modelaudit_picklescan import api as _picklescan_api
@@ -64,7 +64,8 @@ _PYTORCH_CONTAINER_EXTENSIONS = frozenset({".bin", ".pt", ".pth", ".ckpt", ".pkl
 _BASE64_TOKEN_RE = re.compile(rb"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{10,}={0,2}(?![A-Za-z0-9+/=])")
 _HEX_TOKEN_RE = re.compile(rb"(?<![A-Fa-f0-9])[A-Fa-f0-9]{20,}(?![A-Fa-f0-9])")
 _ENCODED_TEXT_PREFIX_RE = re.compile(rb"(?i)\b(encoded|base64|hex)\s{0,32}[:=]\s{0,128}$")
-_IPV4_DOT_DIGIT_RE = re.compile(rb"\d\.\d")
+_HOST_BYTES = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-"
+_IPV4_CANDIDATE = re.compile(rb"[0-9][0-9]{0,2}(?:\.[0-9]{1,3}){3}(?![0-9.])")
 _LOCATION_POSITION_RE = re.compile(r"\(pos (?P<position>\d+)\)\s*$")
 _MAX_RAW_ENCODED_TOKENS = 4096
 _MAX_RAW_ENCODED_BYTES = 1024 * 1024
@@ -114,27 +115,6 @@ def _encoded_text_prefix_encoding(data: bytes, match: re.Match[bytes]) -> str | 
     return prefix_match.group(1).decode("ascii").lower()
 
 
-def _encoded_token_decoded_sample(encoding: str, token: bytes) -> bytes | None:
-    if encoding == "hex":
-        sample_token = token[: _ENCODED_TEXT_SAMPLE_DECODED_BYTES * 2]
-        if len(sample_token) % 2:
-            sample_token = sample_token[:-1]
-        try:
-            return binascii.unhexlify(sample_token)
-        except (binascii.Error, ValueError):
-            return None
-    else:
-        sample_token = token[: ((_ENCODED_TEXT_SAMPLE_DECODED_BYTES + 2) // 3 * 4)]
-        sample_token = sample_token.rstrip(b"=")
-        if len(sample_token) % 4 == 1:
-            sample_token = sample_token[:-1]
-        padding = b"=" * ((4 - len(sample_token) % 4) % 4)
-        try:
-            return base64.b64decode(sample_token + padding, validate=True)
-        except (binascii.Error, ValueError):
-            return None
-
-
 def _encoded_token_decode(encoding: str, token: bytes) -> bytes | None:
     try:
         if encoding == "base64":
@@ -147,12 +127,23 @@ def _encoded_token_decode(encoding: str, token: bytes) -> bytes | None:
     return None
 
 
-def _encoded_token_decoded_sample_has_execution_pattern(encoding: str, token: bytes) -> bool:
-    sample = _encoded_token_decoded_sample(encoding, token)
+def _oversized_seedless_token(encoding: str, token: bytes) -> bool:
+    if len(token) <= _MAX_RAW_ENCODED_TOKEN_WITHOUT_SEED_BYTES:
+        return False
+    if encoding == "hex":
+        return not _hex_token_has_execution_seed(token)
+    return not any(seed in token for seed in _BASE64_CODE_EXECUTION_SEEDS)
+
+
+def _sample_has_execution_pattern(encoding: str, token: bytes) -> bool:
+    # The caller already checked the length and padding. Cut at a complete encoding group.
+    size = _ENCODED_TEXT_SAMPLE_DECODED_BYTES
+    end = size * 2 if encoding == "hex" else (size + 2) // 3 * 4
+    sample = _encoded_token_decode(encoding, token[:end])
     if not sample:
         return False
-    sample_lower = sample.lower()
-    return any(pattern in sample_lower for pattern, _ in _ENCODED_CODE_EXECUTION_PATTERNS)
+    lower = sample.lower()
+    return any(pattern in lower for pattern, _ in _ENCODED_CODE_EXECUTION_PATTERNS)
 
 
 _PYTORCH_LEGACY_INITIAL_LAYOUT_PROBE_BYTES = 512
@@ -1885,83 +1876,32 @@ def _has_alnum_secret_shape(
 def _has_domain_or_ip_shape(data: bytes) -> bool:
     if b"://" in data:
         return True
-    if b"/" in data and _has_domain_with_path_shape(data):
-        return True
-    return _IPV4_DOT_DIGIT_RE.search(data) is not None and _has_ipv4_shape(data)
 
+    if b"." not in data:
+        return False
 
-def _has_domain_with_path_shape(data: bytes) -> bool:
     start = 0
-    while True:
-        slash_index = data.find(b"/", start)
-        if slash_index < 0:
-            return False
-        host_start = slash_index
-        while host_start > 0 and _is_domain_host_byte(data[host_start - 1]):
-            host_start -= 1
-        if _is_plausible_domain_host(data[host_start:slash_index]):
+    while (slash := data.find(b"/", start)) != -1:
+        # Include one extra byte to reject overlong hosts, never match a suffix.
+        tail = data[max(start, slash - 254) : slash]
+        start = slash + 1
+        host = tail[len(tail.rstrip(_HOST_BYTES)) :]
+        if not 3 <= len(host) <= 253 or b"." not in host:
+            continue
+        labels = host.split(b".")
+        if any(not label or len(label) > 63 or label.startswith(b"-") or label.endswith(b"-") for label in labels):
+            continue
+        if len(labels[-1]) >= 2 and re.search(rb"[a-zA-Z]", labels[-1]):
             return True
-        start = slash_index + 1
 
-
-def _has_ipv4_shape(data: bytes) -> bool:
-    start = 0
-    while True:
-        dot_index = data.find(b".", start)
-        if dot_index < 0:
-            return False
-        candidate_start = dot_index
-        while candidate_start > 0 and _is_ipv4_candidate_byte(data[candidate_start - 1]):
-            candidate_start -= 1
-        candidate_end = dot_index + 1
-        while candidate_end < len(data) and _is_ipv4_candidate_byte(data[candidate_end]):
-            candidate_end += 1
-        if _is_plausible_ipv4(data[candidate_start:candidate_end]):
+    # Match whole dotted runs only, including leading zeros. Avoid expanding
+    # every dot in a malformed run back to the same unbounded candidate.
+    for match in _IPV4_CANDIDATE.finditer(data):
+        if match.start() and data[match.start() - 1] in b"0123456789.":
+            continue
+        if all(int(part) <= 255 for part in match.group().split(b".")):
             return True
-        start = dot_index + 1
-
-
-def _is_domain_host_byte(byte: int) -> bool:
-    return byte == 45 or byte == 46 or (48 <= byte <= 57) or (65 <= byte <= 90) or (97 <= byte <= 122)
-
-
-def _is_domain_label_byte(byte: int) -> bool:
-    return byte == 45 or (48 <= byte <= 57) or (65 <= byte <= 90) or (97 <= byte <= 122)
-
-
-def _is_ascii_alpha_byte(byte: int) -> bool:
-    return (65 <= byte <= 90) or (97 <= byte <= 122)
-
-
-def _is_plausible_domain_host(host: bytes) -> bool:
-    if not 3 <= len(host) <= 253 or b"." not in host:
-        return False
-    labels = host.split(b".")
-    if len(labels) < 2:
-        return False
-    for label in labels:
-        if not label or len(label) > 63 or label.startswith(b"-") or label.endswith(b"-"):
-            return False
-        if not all(_is_domain_label_byte(byte) for byte in label):
-            return False
-    tld = labels[-1]
-    return len(tld) >= 2 and any(_is_ascii_alpha_byte(byte) for byte in tld)
-
-
-def _is_ipv4_candidate_byte(byte: int) -> bool:
-    return byte == 46 or (48 <= byte <= 57)
-
-
-def _is_plausible_ipv4(candidate: bytes) -> bool:
-    parts = candidate.split(b".")
-    if len(parts) != 4:
-        return False
-    for part in parts:
-        if not 1 <= len(part) <= 3 or not part.isdigit():
-            return False
-        if int(part) > 255:
-            return False
-    return True
+    return False
 
 
 def _looks_like_portable_executable(data: bytes) -> bool:
@@ -2679,18 +2619,27 @@ class PickleScanner(BaseScanner):
             result, layout.storage_persistent_ids, position_offset=offset
         )
 
-    def _record_validated_legacy_pytorch_layout(
+    # Call _scan_standalone_bytes directly in each caller to preserve recursion-limited source analysis.
+    def _record_legacy_pytorch_control(
         self,
         result: ScanResult,
+        control: bytes,
         layout: _LegacyPyTorchStreamLayout,
         source: str,
-        *,
-        control: bytes,
         file_size: int | None,
+        *,
         size_limit_deferred: bool,
         position_offset: int = 0,
-    ) -> None:
-        assert layout.storage_end is not None
+        stream_read: _RootStreamPayloadRead | None = None,
+    ) -> int | None:
+        """Return a suffix offset only when both storage and control coverage were verified."""
+        if layout.storage_end is None or not self._legacy_pytorch_control_coverage_complete(result):
+            self._mark_legacy_pytorch_layout_incomplete(result, source, layout, position_offset=position_offset)
+            return None
+        if stream_read is not None and stream_read.short_read:
+            self._add_stream_short_read_check(stream_read, result, source, file_size)
+            return None
+
         result.metadata["legacy_pytorch_container"] = True
         self._record_legacy_storage_layout(result, layout, position_offset)
         result.metadata["legacy_pytorch_storage_end"] = position_offset + layout.storage_end
@@ -2705,6 +2654,7 @@ class PickleScanner(BaseScanner):
             self._mark_legacy_pytorch_storage_payload_incomplete(
                 result, layout, source, file_size=file_size, position_offset=position_offset
             )
+        return layout.storage_end
 
     def _resolve_legacy_tensor_rebuild(
         self,
@@ -3071,38 +3021,6 @@ class PickleScanner(BaseScanner):
             suffix_result,
             segment_start=position_offset + pickle_offset,
         )
-
-    def _scan_legacy_pytorch_file_suffix(
-        self,
-        result: ScanResult,
-        path: str,
-        file_size: int,
-        storage_end: int,
-        *,
-        raw_limit: int,
-    ) -> bytes:
-        suffix_size = max(file_size - storage_end, 0)
-        if suffix_size == 0:
-            return b""
-        probe_size = min(suffix_size, max(raw_limit, _BINARY_TAIL_SCAN_BYTES))
-        with open(path, "rb") as handle:
-            handle.seek(storage_end)
-            probe = self._read_stream_bytes(handle, probe_size)
-        pickle_offset = _legacy_pytorch_suffix_pickle_offset(probe)
-        if pickle_offset is not None:
-            with open(path, "rb") as handle:
-                handle.seek(storage_end + pickle_offset)
-                suffix_result = self._scan_standalone_stream(
-                    handle,
-                    suffix_size - pickle_offset,
-                    source=path,
-                )
-            self._merge_standalone_pickle_segment(
-                result,
-                suffix_result,
-                segment_start=storage_end + pickle_offset,
-            )
-        return probe[:raw_limit]
 
     def _scan_legacy_pytorch_seekable_suffix(
         self,
@@ -3530,10 +3448,9 @@ class PickleScanner(BaseScanner):
         source: str,
         *,
         position_offset: int = 0,
-        skip_expensive_detectors: bool = False,
-        scan_binary_tail: bool = True,
     ) -> None:
         """Run non-pickle-specific ModelAudit detectors over a bounded raw window."""
+        skip_expensive_detectors = self._should_skip_expensive_raw_detectors(result, data)
         if not data:
             return
 
@@ -3575,8 +3492,6 @@ class PickleScanner(BaseScanner):
             present_bytes=present_bytes,
             position_offset=position_offset,
         )
-        if scan_binary_tail:
-            self._scan_binary_tail_if_needed(data, result, source)
         if skip_expensive_detectors:
             result.metadata["pickle_expensive_raw_detectors_skipped"] = True
             result.metadata["pickle_expensive_raw_detector_skip_reason"] = "rust_complete_clean_no_expensive_raw_seeds"
@@ -4005,7 +3920,7 @@ class PickleScanner(BaseScanner):
         encoding: str,
         limit_type: str,
         decoded_tokens_analyzed: int,
-        decoded_budget: int,
+        decoded_bytes: int,
         *,
         skipped_decoded_bytes_accounted: int = 0,
         skipped_tokens_accounted: int = 0,
@@ -4018,7 +3933,7 @@ class PickleScanner(BaseScanner):
             "encoding": encoding,
             "limit_type": limit_type,
             "tokens_analyzed": decoded_tokens_analyzed,
-            "decoded_bytes_analyzed": _MAX_RAW_ENCODED_BYTES - decoded_budget,
+            "decoded_bytes_analyzed": decoded_bytes,
             "max_decoded_bytes": _MAX_RAW_ENCODED_BYTES,
             "analysis_incomplete": True,
             "scan_outcome_reason": reason,
@@ -4043,6 +3958,109 @@ class PickleScanner(BaseScanner):
         )
         result.finish(success=False)
 
+    def _decoded_text_tokens(self, data: bytes, result: ScanResult, source: str) -> Iterator[tuple[str, bytes]]:
+        """Yield decoded values and report the first coverage limit for each encoding."""
+        for encoding, token_pattern in (("base64", _BASE64_TOKEN_RE), ("hex", _HEX_TOKEN_RE)):
+            # Retry an unprefixed value only if a later label provides new context.
+            # A failed decode can already have reserved space for this value.
+            seen: dict[bytes, Literal["unprefixed", "reserved", "done"]] = {}
+            remaining = _MAX_RAW_ENCODED_BYTES
+            post_limit = _MAX_RAW_ENCODED_POST_LIMIT_BYTES
+            analyzed = decoded_bytes = skipped = skipped_bytes = 0
+            limit_reported = False
+
+            for match in token_pattern.finditer(data):
+                if limit_reported and post_limit <= 0:
+                    break
+                token = match.group()
+                prefix = _encoded_text_prefix_encoding(data, match)
+                if (
+                    encoding == "base64"
+                    and prefix != "base64"
+                    and len(token) % 2 == 0
+                    and _HEX_TOKEN_RE.fullmatch(token) is not None
+                ):
+                    continue
+                previous = seen.get(token)
+                if previous == "done" or (previous and prefix is None):
+                    continue
+                seen[token] = "unprefixed" if prefix is None else "done"
+                size = _encoded_token_decoded_size(encoding, token)
+                if size is None:
+                    continue
+
+                oversized = _oversized_seedless_token(encoding, token)
+                sample_hit = oversized and _sample_has_execution_pattern(encoding, token)
+                skip = oversized and prefix is None and not sample_hit
+                offered = analyzed + skipped + 1
+                if skip:
+                    skipped += 1
+                    skipped_bytes += size
+                # The smaller mixed limit applies as soon as any value is skipped.
+                if not limit_reported and skipped and offered > _MAX_UNPREFIXED_SEEDLESS_ENCODED_TOKENS:
+                    self._mark_encoded_text_scan_limit(
+                        result,
+                        source,
+                        encoding,
+                        "token",
+                        analyzed,
+                        decoded_bytes,
+                        skipped_tokens_accounted=skipped,
+                        skipped_decoded_bytes_accounted=skipped_bytes,
+                        max_tokens=_MAX_UNPREFIXED_SEEDLESS_ENCODED_TOKENS,
+                    )
+                    limit_reported = True
+                if skip:
+                    continue
+
+                reserved = previous == "reserved"
+                if not limit_reported and (analyzed >= _MAX_RAW_ENCODED_TOKENS or remaining == 0):
+                    limit_type = "token" if analyzed >= _MAX_RAW_ENCODED_TOKENS else "decoded_byte"
+                    self._mark_encoded_text_scan_limit(result, source, encoding, limit_type, analyzed, decoded_bytes)
+                    limit_reported = True
+
+                if limit_reported:
+                    # Reserve the secondary budget for likely threats.
+                    if oversized and (prefix is None or not sample_hit):
+                        continue
+                elif not reserved and size > remaining:
+                    # The prefixed value that crosses the limit gets a full check,
+                    # even if its execution pattern lies beyond the sample.
+                    self._mark_encoded_text_scan_limit(
+                        result,
+                        source,
+                        encoding,
+                        "decoded_byte",
+                        analyzed,
+                        decoded_bytes,
+                        skipped_tokens_accounted=int(oversized),
+                        skipped_decoded_bytes_accounted=size,
+                    )
+                    limit_reported = True
+                    if oversized and prefix is None:
+                        continue
+                if limit_reported and size > post_limit:
+                    continue
+
+                if oversized and not reserved and not limit_reported:
+                    remaining -= size
+                    reserved = True
+                    if prefix is None:
+                        seen[token] = "reserved"
+                decoded = _encoded_token_decode(encoding, token)
+                if not decoded:
+                    continue
+                seen[token] = "done"
+                if limit_reported:
+                    if not reserved:
+                        post_limit -= len(decoded)
+                else:
+                    analyzed += 1
+                    decoded_bytes += len(decoded)
+                    if not reserved:
+                        remaining -= len(decoded)
+                yield encoding, decoded
+
     def _scan_encoded_text_indicators(
         self,
         data: bytes,
@@ -4051,199 +4069,33 @@ class PickleScanner(BaseScanner):
         *,
         allow_url_filtering: bool,
     ) -> None:
-        for encoding, token_pattern in (("base64", _BASE64_TOKEN_RE), ("hex", _HEX_TOKEN_RE)):
-            seen_tokens: set[bytes] = set()
-            analyzed_tokens: set[bytes] = set()
-            accounted_seedless_tokens: set[bytes] = set()
-            over_budget_seedless_tokens: set[bytes] = set()
-            seen_prefixed_tokens: set[bytes] = set()
-            decoded_budget = _MAX_RAW_ENCODED_BYTES
-            accounted_decoded_budget = _MAX_RAW_ENCODED_BYTES
-            skipped_decoded_bytes_accounted = 0
-            post_limit_decoded_budget = _MAX_RAW_ENCODED_POST_LIMIT_BYTES
-            decoded_token_count = 0
-            skipped_limit_reported = False
-            unprefixed_seedless_token_count = 0
-            unprefixed_seedless_decoded_bytes = 0
-            for match in token_pattern.finditer(data):
-                if skipped_limit_reported and post_limit_decoded_budget <= 0:
-                    break
-                token = match.group(0)
-                prefix_encoding = _encoded_text_prefix_encoding(data, match)
-                if (
-                    encoding == "base64"
-                    and prefix_encoding != "base64"
-                    and len(token) % 2 == 0
-                    and _HEX_TOKEN_RE.fullmatch(token) is not None
-                ):
+        for encoding, decoded in self._decoded_text_tokens(data, result, source):
+            decoded_scan_data = _inert_literal_url_stripped_scan_view(decoded) if allow_url_filtering else decoded
+            decoded_lower = decoded_scan_data.lower()
+            for pattern, label in _ENCODED_CODE_EXECUTION_PATTERNS:
+                if pattern not in decoded_lower:
                     continue
-                if prefix_encoding is None:
-                    if token in seen_tokens:
-                        continue
-                    seen_tokens.add(token)
-                else:
-                    if token in seen_prefixed_tokens:
-                        continue
-                    if token in analyzed_tokens:
-                        continue
-                    seen_prefixed_tokens.add(token)
-                    seen_tokens.add(token)
-                has_seed = (
-                    any(seed in token for seed in _BASE64_CODE_EXECUTION_SEEDS)
+                message = (
+                    f"Encoded pickle content decodes to dangerous code pattern: {label}"
                     if encoding == "base64"
-                    else _hex_token_has_execution_seed(token)
+                    else f"Encoded Python code detected in pickle content: {label}"
                 )
-                decoded_size = _encoded_token_decoded_size(encoding, token)
-                if decoded_size is None:
-                    continue
-                seedless_budget_already_accounted = False
-                seedless_sample_has_execution_pattern = (
-                    len(token) > _MAX_RAW_ENCODED_TOKEN_WITHOUT_SEED_BYTES
-                    and not has_seed
-                    and _encoded_token_decoded_sample_has_execution_pattern(encoding, token)
+                result.add_check(
+                    name="Encoded Code Execution Pattern Detection",
+                    passed=False,
+                    message=message,
+                    severity=IssueSeverity.CRITICAL,
+                    location=source,
+                    details={
+                        "encoding": encoding,
+                        "pattern": label,
+                        "source": "bounded_raw_pickle_window",
+                        "decoded_size": len(decoded),
+                        "legacy_rule_aliases": ["S104"],
+                    },
+                    rule_code="S604",
                 )
-                is_oversized_seedless_token = len(token) > _MAX_RAW_ENCODED_TOKEN_WITHOUT_SEED_BYTES and not has_seed
-                skip_unprefixed = False
-                if (
-                    is_oversized_seedless_token
-                    and prefix_encoding is None
-                    and not seedless_sample_has_execution_pattern
-                ):
-                    unprefixed_seedless_token_count += 1
-                    unprefixed_seedless_decoded_bytes += decoded_size
-                    skip_unprefixed = True
-                additional_token_count = 0 if skip_unprefixed else 1
-                if (
-                    not skipped_limit_reported
-                    and unprefixed_seedless_token_count
-                    and unprefixed_seedless_token_count + decoded_token_count + additional_token_count
-                    > _MAX_UNPREFIXED_SEEDLESS_ENCODED_TOKENS
-                ):
-                    self._mark_encoded_text_scan_limit(
-                        result,
-                        source,
-                        encoding,
-                        "token",
-                        decoded_token_count,
-                        decoded_budget,
-                        skipped_tokens_accounted=unprefixed_seedless_token_count,
-                        skipped_decoded_bytes_accounted=unprefixed_seedless_decoded_bytes,
-                        max_tokens=_MAX_UNPREFIXED_SEEDLESS_ENCODED_TOKENS,
-                    )
-                    skipped_limit_reported = True
-                if skip_unprefixed:
-                    continue
-
-                if not skipped_limit_reported:
-                    if decoded_token_count >= _MAX_RAW_ENCODED_TOKENS:
-                        limit_type = "token"
-                    elif accounted_decoded_budget == 0:
-                        limit_type = "decoded_byte"
-                    else:
-                        limit_type = None
-                    if limit_type is not None:
-                        self._mark_encoded_text_scan_limit(
-                            result,
-                            source,
-                            encoding,
-                            limit_type,
-                            decoded_token_count,
-                            decoded_budget,
-                            skipped_tokens_accounted=0,
-                            skipped_decoded_bytes_accounted=skipped_decoded_bytes_accounted,
-                        )
-                        skipped_limit_reported = True
-
-                if is_oversized_seedless_token:
-                    seedless_budget_already_accounted = token in accounted_seedless_tokens
-                    seedless_budget_overflow_reported = token in over_budget_seedless_tokens
-                    if skipped_limit_reported and (prefix_encoding is None or decoded_size > post_limit_decoded_budget):
-                        continue
-                    if (
-                        skipped_limit_reported
-                        and not seedless_budget_already_accounted
-                        and not seedless_budget_overflow_reported
-                        and not seedless_sample_has_execution_pattern
-                    ):
-                        continue
-                    attempted_skipped_decoded_bytes = skipped_decoded_bytes_accounted + decoded_size
-                    if not skipped_limit_reported and not seedless_budget_already_accounted:
-                        if decoded_size > accounted_decoded_budget:
-                            self._mark_encoded_text_scan_limit(
-                                result,
-                                source,
-                                encoding,
-                                "decoded_byte",
-                                decoded_token_count,
-                                decoded_budget,
-                                skipped_tokens_accounted=1,
-                                skipped_decoded_bytes_accounted=attempted_skipped_decoded_bytes,
-                            )
-                            skipped_limit_reported = True
-                            over_budget_seedless_tokens.add(token)
-                            if prefix_encoding is None or decoded_size > post_limit_decoded_budget:
-                                continue
-                        else:
-                            accounted_decoded_budget -= decoded_size
-                            accounted_seedless_tokens.add(token)
-                            seedless_budget_already_accounted = True
-
-                if skipped_limit_reported:
-                    if decoded_size > post_limit_decoded_budget:
-                        continue
-                elif not seedless_budget_already_accounted and decoded_size > accounted_decoded_budget:
-                    self._mark_encoded_text_scan_limit(
-                        result,
-                        source,
-                        encoding,
-                        "decoded_byte",
-                        decoded_token_count,
-                        decoded_budget,
-                        skipped_tokens_accounted=0,
-                        skipped_decoded_bytes_accounted=skipped_decoded_bytes_accounted,
-                    )
-                    skipped_limit_reported = True
-                    if decoded_size > post_limit_decoded_budget:
-                        continue
-
-                decoded = _encoded_token_decode(encoding, token)
-                if not decoded:
-                    continue
-                if skipped_limit_reported:
-                    if not seedless_budget_already_accounted:
-                        post_limit_decoded_budget -= len(decoded)
-                else:
-                    decoded_token_count += 1
-                    decoded_budget -= len(decoded)
-                    if not seedless_budget_already_accounted:
-                        accounted_decoded_budget -= len(decoded)
-                analyzed_tokens.add(token)
-                decoded_scan_data = _inert_literal_url_stripped_scan_view(decoded) if allow_url_filtering else decoded
-                decoded_lower = decoded_scan_data.lower()
-                for pattern, label in _ENCODED_CODE_EXECUTION_PATTERNS:
-                    if pattern not in decoded_lower:
-                        continue
-                    message = (
-                        f"Encoded pickle content decodes to dangerous code pattern: {label}"
-                        if encoding == "base64"
-                        else f"Encoded Python code detected in pickle content: {label}"
-                    )
-                    result.add_check(
-                        name="Encoded Code Execution Pattern Detection",
-                        passed=False,
-                        message=message,
-                        severity=IssueSeverity.CRITICAL,
-                        location=source,
-                        details={
-                            "encoding": encoding,
-                            "pattern": label,
-                            "source": "bounded_raw_pickle_window",
-                            "decoded_size": len(decoded),
-                            "legacy_rule_aliases": ["S104"],
-                        },
-                        rule_code="S604",
-                    )
-                    return
+                return
 
     def _analyze_cve_patterns(
         self,
@@ -4518,9 +4370,8 @@ class PickleScanner(BaseScanner):
         stream_is_seekable = _stream_is_seekable(file_obj)
         start_position: int | None = None
         legacy_layout: _LegacyPyTorchStreamLayout | None = None
-        legacy_storage_valid = False
+        storage_end: int | None = None
         suffix_raw_data = b""
-        suffix_position_offset = 0
         allow_binary_tail_scan = True
         if stream_is_seekable:
             try:
@@ -4605,47 +4456,32 @@ class PickleScanner(BaseScanner):
                 )
             if legacy_layout is not None:
                 result = self._scan_standalone_bytes(
-                    control_probe[: legacy_layout.pickle_end],
-                    source=source,
+                    control_probe[: legacy_layout.pickle_end], source=source, position_offset=start_position
+                )
+                storage_end = self._record_legacy_pytorch_control(
+                    result,
+                    control_probe,
+                    legacy_layout,
+                    source,
+                    standalone_size,
+                    size_limit_deferred=deferred_size_check is not None,
                     position_offset=start_position,
                 )
-                legacy_storage_valid = (
-                    legacy_layout.storage_end is not None and self._legacy_pytorch_control_coverage_complete(result)
-                )
                 raw_data = raw_data[: legacy_layout.pickle_end]
-                if legacy_storage_valid:
-                    assert legacy_layout.storage_end is not None
-                    self._record_validated_legacy_pytorch_layout(
-                        result,
-                        legacy_layout,
-                        source,
-                        control=control_probe,
-                        file_size=standalone_size,
-                        size_limit_deferred=deferred_size_check is not None,
-                        position_offset=start_position,
-                    )
-                    suffix_raw_limit = max(self._root_raw_scan_limit() - len(raw_data), 0)
+                allow_binary_tail_scan = storage_end is not None
+                if storage_end is not None:
                     try:
                         suffix_raw_data = self._scan_legacy_pytorch_seekable_suffix(
                             result,
                             file_obj,
                             start_position,
                             standalone_size,
-                            legacy_layout.storage_end,
+                            storage_end,
                             source,
-                            raw_limit=suffix_raw_limit,
+                            raw_limit=max(self._root_raw_scan_limit() - len(raw_data), 0),
                         )
                     except (AttributeError, OSError, ValueError) as error:
                         return self._io_failure(result, source, error, "stream_raw_read_failed")
-                    suffix_position_offset = start_position + legacy_layout.storage_end
-                else:
-                    self._mark_legacy_pytorch_layout_incomplete(
-                        result,
-                        source,
-                        legacy_layout,
-                        position_offset=start_position,
-                    )
-                    allow_binary_tail_scan = False
             elif _matches_legacy_pytorch_preamble(control_probe):
                 result = self._scan_standalone_bytes(
                     control_probe,
@@ -4723,33 +4559,23 @@ class PickleScanner(BaseScanner):
             )
             if legacy_layout is not None:
                 result = self._scan_standalone_bytes(payload[: legacy_layout.pickle_end], source=source)
-                legacy_storage_valid = (
-                    legacy_layout.storage_end is not None and self._legacy_pytorch_control_coverage_complete(result)
+                storage_end = self._record_legacy_pytorch_control(
+                    result,
+                    payload,
+                    legacy_layout,
+                    source,
+                    standalone_size,
+                    size_limit_deferred=deferred_size_check is not None,
+                    stream_read=stream_read,
                 )
-                if legacy_storage_valid and stream_read.short_read:
-                    self._add_stream_short_read_check(stream_read, result, source, standalone_size)
-                    legacy_storage_valid = False
-                    allow_binary_tail_scan = False
-                elif legacy_storage_valid:
-                    assert legacy_layout.storage_end is not None
-                    self._record_validated_legacy_pytorch_layout(
-                        result,
-                        legacy_layout,
-                        source,
-                        control=payload,
-                        file_size=standalone_size,
-                        size_limit_deferred=deferred_size_check is not None,
-                    )
-                    suffix = payload[legacy_layout.storage_end :]
+                allow_binary_tail_scan = storage_end is not None
+                if storage_end is not None:
                     self._scan_legacy_pytorch_suffix_bytes(
                         result,
-                        suffix,
+                        payload[storage_end:],
                         source,
-                        position_offset=legacy_layout.storage_end,
+                        position_offset=storage_end,
                     )
-                else:
-                    self._mark_legacy_pytorch_layout_incomplete(result, source, legacy_layout)
-                    allow_binary_tail_scan = False
             else:
                 rust_stream_size = len(payload) if stream_read.truncated else standalone_size
                 result = self._scan_standalone_stream(
@@ -4775,20 +4601,19 @@ class PickleScanner(BaseScanner):
             )
             storage_only_omitted = (
                 legacy_layout is not None
-                and legacy_storage_valid
-                and legacy_layout.storage_end is not None
+                and storage_end is not None
                 and stream_read.truncated
                 and not stream_read.short_read
                 and standalone_size is not None
-                and legacy_layout.storage_end == standalone_size
+                and storage_end == standalone_size
             )
             if stream_read.short_read and not result.metadata.get("pickle_stream_short_read"):
                 self._add_stream_short_read_check(stream_read, result, source, standalone_size)
             elif storage_only_omitted:
-                assert legacy_layout is not None and legacy_layout.storage_end is not None
+                assert legacy_layout is not None and storage_end is not None
                 result.metadata["legacy_pytorch_storage_scan_bounded"] = True
                 result.metadata["legacy_pytorch_storage_bytes_buffered"] = max(
-                    min(len(payload), legacy_layout.storage_end) - legacy_layout.pickle_end,
+                    min(len(payload), storage_end) - legacy_layout.pickle_end,
                     0,
                 )
                 self._mark_legacy_pytorch_storage_payload_incomplete(
@@ -4802,31 +4627,19 @@ class PickleScanner(BaseScanner):
             raw_limit = self._root_raw_scan_limit()
             if legacy_layout is not None:
                 raw_data = payload[: min(legacy_layout.pickle_end, raw_limit)]
-                if legacy_storage_valid and legacy_layout.storage_end is not None:
+                if storage_end is not None:
                     suffix_raw_limit = max(raw_limit - len(raw_data), 0)
-                    suffix_raw_data = payload[legacy_layout.storage_end : legacy_layout.storage_end + suffix_raw_limit]
-                    suffix_position_offset = legacy_layout.storage_end
+                    suffix_raw_data = payload[storage_end : storage_end + suffix_raw_limit]
             else:
                 raw_data = self._raw_window_from_payload(payload, raw_limit)
             binary_tail_payload = payload
             raw_position_offset = 0
         base_success = result.success
-        self._run_root_raw_detectors(
-            raw_data,
-            result,
-            source,
-            position_offset=raw_position_offset,
-            skip_expensive_detectors=self._should_skip_expensive_raw_detectors(result, raw_data),
-            scan_binary_tail=False,
-        )
-        if suffix_raw_data:
+        # Keep detector calls at the same depth for recursion-limited embedded Python analysis.
+        self._run_root_raw_detectors(raw_data, result, source, position_offset=raw_position_offset)
+        if suffix_raw_data and storage_end is not None:
             self._run_root_raw_detectors(
-                suffix_raw_data,
-                result,
-                source,
-                position_offset=suffix_position_offset,
-                skip_expensive_detectors=self._should_skip_expensive_raw_detectors(result, suffix_raw_data),
-                scan_binary_tail=False,
+                suffix_raw_data, result, source, position_offset=raw_position_offset + storage_end
             )
         if allow_binary_tail_scan and stream_is_seekable and start_position is not None:
             self._scan_seekable_stream_binary_tail_if_needed(file_obj, start_position, standalone_size, result, source)
@@ -4876,7 +4689,7 @@ class PickleScanner(BaseScanner):
             result = self._create_result()
         result.metadata["file_size"] = file_size
         legacy_layout: _LegacyPyTorchStreamLayout | None = None
-        legacy_storage_valid = False
+        storage_end: int | None = None
         legacy_control_incomplete = False
         suffix_raw_data = b""
 
@@ -4922,31 +4735,27 @@ class PickleScanner(BaseScanner):
                 self.add_file_integrity_check(path, result)
             if legacy_layout is not None:
                 scan_result = self._scan_standalone_bytes(control_probe[: legacy_layout.pickle_end], source=path)
-                legacy_storage_valid = (
-                    legacy_layout.storage_end is not None
-                    and self._legacy_pytorch_control_coverage_complete(scan_result)
+                storage_end = self._record_legacy_pytorch_control(
+                    scan_result,
+                    control_probe,
+                    legacy_layout,
+                    path,
+                    file_size,
+                    size_limit_deferred=deferred_size_check is not None,
                 )
                 detector_data = raw_data[: legacy_layout.pickle_end]
-                if legacy_storage_valid:
-                    assert legacy_layout.storage_end is not None
-                    self._record_validated_legacy_pytorch_layout(
-                        scan_result,
-                        legacy_layout,
-                        path,
-                        control=control_probe,
-                        file_size=file_size,
-                        size_limit_deferred=deferred_size_check is not None,
-                    )
-                    suffix_raw_limit = max(self._root_raw_scan_limit() - len(detector_data), 0)
-                    suffix_raw_data = self._scan_legacy_pytorch_file_suffix(
-                        scan_result,
-                        path,
-                        file_size,
-                        legacy_layout.storage_end,
-                        raw_limit=suffix_raw_limit,
-                    )
-                else:
-                    self._mark_legacy_pytorch_layout_incomplete(scan_result, path, legacy_layout)
+                if storage_end is not None and storage_end < file_size:
+                    # Keep the probe and the pickle it selected on the same open file.
+                    with open(path, "rb") as handle:
+                        suffix_raw_data = self._scan_legacy_pytorch_seekable_suffix(
+                            scan_result,
+                            handle,
+                            0,
+                            file_size,
+                            storage_end,
+                            path,
+                            raw_limit=max(self._root_raw_scan_limit() - len(detector_data), 0),
+                        )
             else:
                 with open(path, "rb") as handle:
                     scan_result = self._scan_standalone_stream(handle, file_size, source=path)
@@ -4956,23 +4765,10 @@ class PickleScanner(BaseScanner):
                     legacy_control_incomplete = True
                 detector_data = raw_data
             result.merge(scan_result)
-            self._run_root_raw_detectors(
-                detector_data,
-                result,
-                path,
-                skip_expensive_detectors=self._should_skip_expensive_raw_detectors(result, detector_data),
-                scan_binary_tail=False,
-            )
-            if suffix_raw_data and legacy_layout is not None and legacy_layout.storage_end is not None:
-                self._run_root_raw_detectors(
-                    suffix_raw_data,
-                    result,
-                    path,
-                    position_offset=legacy_layout.storage_end,
-                    skip_expensive_detectors=self._should_skip_expensive_raw_detectors(result, suffix_raw_data),
-                    scan_binary_tail=False,
-                )
-            if (legacy_layout is None and not legacy_control_incomplete) or legacy_storage_valid:
+            self._run_root_raw_detectors(detector_data, result, path)
+            if suffix_raw_data and storage_end is not None:
+                self._run_root_raw_detectors(suffix_raw_data, result, path, position_offset=storage_end)
+            if (legacy_layout is None and not legacy_control_incomplete) or storage_end is not None:
                 self._scan_file_binary_tail_if_needed(path, file_size, result)
         except OSError as error:
             return self._io_failure(result, path, error, "pickle_file_open_failed")
