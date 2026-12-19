@@ -6614,17 +6614,25 @@ impl<'a> ScanState<'a> {
             .min(self.payload.len());
         self.scan_post_budget_structural_opcodes(tail_start, tail_end);
         let tail = &self.payload[tail_start..tail_end];
-        self.bytes_scanned = self
-            .bytes_scanned
-            .max(tail_start.saturating_add(tail.len()));
+        self.bytes_scanned = self.bytes_scanned.max(tail_end);
 
-        for global_match in post_budget_global_matches(
-            tail,
-            self.position_offset.saturating_add(tail_start),
-            self.payload,
+        let (matches, incomplete) = post_budget_global_matches(
+            &self.payload[..tail_end],
+            tail_start,
+            self.position_offset,
             &self.stack,
             &self.memo,
-        ) {
+        );
+        if incomplete {
+            self.add_notice(Notice {
+                message: "Post-budget global scan reached its work or evidence limit. Additional references may be missing.".to_owned(),
+                severity: "info",
+                location: Some(self.source.clone()),
+                code: Some("post_budget_global_limit"),
+                details: vec![("analysis_incomplete", DetailValue::Bool(true))],
+            });
+        }
+        for global_match in matches {
             let severity = if global_match.reduce_proximate {
                 "critical"
             } else {
@@ -9807,8 +9815,7 @@ mod tests {
             (b")R.".as_slice(), 2, vec![2]),
             (b"q\x000h\x00)R.", 4, vec![2]),
             // The second GLOBAL starts at tail index 2, the first GLOBAL's absolute position.
-            // The raw sweep also reports the second GLOBAL's module-name bytes.
-            (collision, 4, vec![second_global, 2, second_global + 1]),
+            (collision, 4, vec![second_global, 2]),
         ] {
             let payload = [prefix.as_slice(), suffix].concat();
             let options = ScanOptions {
