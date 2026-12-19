@@ -20838,6 +20838,37 @@ def test_protocol0_storage_reference_override_preserves_executable_alerts(tmp_pa
         assert any(issue.rule_code == "S212" and issue.severity == IssueSeverity.WARNING for issue in result.issues)
 
 
+@pytest.mark.parametrize("encoded", [False, True])
+def test_duplicate_data_pkl_keeps_distinct_globals_after_opcode_limit(tmp_path: Path, encoded: bool) -> None:
+    from modelaudit.integrations.sarif_formatter import format_sarif_output
+
+    def payload(raw: bytes) -> bytes:
+        return pickle.dumps(raw.hex(), protocol=4) if encoded else raw
+
+    model_path = tmp_path / "duplicate.pt"
+    prefix = b"\x80\x04N0N0"
+    _write_zip_with_duplicate_data_pkl(
+        model_path, payload(prefix + b"\x82\x01)R."), payload(prefix + b"cos\nsystem\n)R.")
+    )
+
+    report = scan_model_directory_or_file(str(model_path), max_opcodes=5, cache_enabled=False)
+    hits = {
+        (issue.details["module"], issue.details["name"])
+        for issue in report.issues
+        if issue.details.get("pickle_rule_code") == "POST_BUDGET_GLOBAL" and issue.severity == IssueSeverity.CRITICAL
+    }
+    assert hits == {("copyreg.extension", "code_1"), ("os", "system")}
+    assert determine_exit_code(report) == 1
+
+    results = json.loads(format_sarif_output(report, [str(model_path)]))["runs"][0]["results"]
+    hashes = {
+        item["partialFingerprints"]["primaryLocationLineHash"]
+        for item in results
+        if item["properties"].get("pickle_rule_code") == "POST_BUDGET_GLOBAL"
+    }
+    assert len(hashes) == 2
+
+
 @pytest.mark.parametrize("member", ["archive/data/0", "archive/extra"])
 def test_pickle_discovery_uses_reader_installed_after_short_probe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, member: str

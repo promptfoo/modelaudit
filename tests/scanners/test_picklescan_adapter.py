@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import pickle
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -582,6 +583,23 @@ def test_pickle_report_to_scan_result_derives_legacy_import_explanation() -> Non
     assert len(result.issues) == 1
     assert result.issues[0].why is not None
     assert "system" in result.issues[0].why.lower()
+
+
+def test_nested_budget_findings_survive_report_deduplication() -> None:
+    from modelaudit.models import create_initial_audit_result
+
+    prefix = b"\x80\x04N0N0"
+    streams = prefix + b"\x82\x01)R." + prefix + b"cos\nsystem\n)R."
+    report = scan_bytes(pickle.dumps(streams.hex(), protocol=4), options=ScanOptions(max_opcodes=5))
+    aggregate = create_initial_audit_result()
+    aggregate.aggregate_scan_result_direct(pickle_report_to_scan_result(report))
+    aggregate.deduplicate_issues()
+
+    hits = [issue for issue in aggregate.issues if issue.details.get("pickle_rule_code") == "POST_BUDGET_GLOBAL"]
+    assert [(issue.severity, issue.details["module"]) for issue in hits] == [
+        (IssueSeverity.CRITICAL, "copyreg.extension"),
+        (IssueSeverity.CRITICAL, "os"),
+    ]
 
 
 def test_pickle_report_to_scan_result_maps_post_budget_rule_codes_to_legacy_namespace() -> None:

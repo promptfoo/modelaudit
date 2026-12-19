@@ -1104,3 +1104,24 @@ def test_counts_inconclusive_routing_among_failed_checks() -> None:
     aggregate.finalize_statistics()
     assert not aggregate.success
     assert (aggregate.total_checks, aggregate.passed_checks, aggregate.failed_checks) == (2, 1, 1)
+
+
+def test_deduplicate_keeps_distinct_post_budget_globals_at_the_same_nested_offset() -> None:
+    def hit(module: str, name: str, proximate: bool) -> Issue:
+        return Issue(
+            message="Nested pickle finding: Dangerous global-like byte pattern found after analysis limit",
+            severity=IssueSeverity.CRITICAL,
+            location="x.pkl (nested hex pickle at pos 11) (pos 6)",
+            details={
+                "pickle_rule_code": "POST_BUDGET_GLOBAL",
+                "module": module,
+                "name": name,
+                "nested_details": {"nested_details": {"reduce_proximate": proximate}},
+            },
+        )
+
+    hits = [hit("copyreg.extension", "code_1", True), hit("os", "system", False), hit("os", "system", True)]
+    repeated = hits[2].model_copy(update={"message": hits[2].message + " (match 2)"})
+    report = create_audit_result_model({"issues": [*hits, repeated]})
+    report.deduplicate_issues()
+    assert report.issues == hits

@@ -15,7 +15,7 @@ from modelaudit.utils.helpers.cache_decorator import cached_scan
 
 @pytest.mark.parametrize(
     "legacy_version",
-    [f"2.{minor}" for minor in range(1, 20)],
+    [f"2.{minor}" for minor in range(1, 19)] + ["2.19-split"],
 )
 def test_cache_schema_invalidates_legacy_scan_policies(tmp_path: Path, legacy_version: str) -> None:
     """Invalidate old scan policies, including missed findings from nested files and templates."""

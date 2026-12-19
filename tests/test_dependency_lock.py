@@ -151,15 +151,18 @@ def test_root_requires_hardened_picklescan_release() -> None:
     (dependency,) = [req for req in map(Requirement, project["dependencies"]) if req.name == "modelaudit-picklescan"]
 
     assert dependency.marker is None
-    # Root upgrades must receive these fixes, while later floor increases remain valid.
+    # Older ModelAudit releases can merge distinct critical findings in duplicate archive members.
+    # Keep the new reporting format outside their dependency range.
     bounds = {specifier.operator: specifier.version for specifier in dependency.specifier}
     assert len(dependency.specifier) == 2
     assert set(bounds) == {">=", "<"}
-    assert Version(bounds[">="]) >= Version("0.2.0")
-    assert Version(bounds["<"]) == Version("0.3.0")
+    assert Version(bounds[">="]) >= Version("0.3.0")
+    assert Version(bounds["<"]) == Version("0.4.0")
     (sibling,) = _locked("modelaudit-picklescan")
     assert len(_locked_version(sibling)) == 3
     assert sibling["version"] in dependency.specifier
+    assert sibling["version"] == _toml(PICKLESCAN_PYPROJECT)["project"]["version"]
+    assert sibling["version"] not in SpecifierSet(">=0.2.1,<0.3.0")
 
 
 def test_py7zr_extras_require_patched_release() -> None:

@@ -47,11 +47,43 @@ pub(crate) struct Finding {
     pub(crate) why: Option<&'static str>,
 }
 
-pub(crate) type FindingDedupeKey = (String, Option<String>, Option<&'static str>);
+type BudgetGlobal = (Option<String>, Option<String>, &'static str, Option<bool>);
+pub(crate) type FindingDedupeKey = (
+    String,
+    Option<String>,
+    Option<&'static str>,
+    Option<Box<BudgetGlobal>>,
+);
 
 impl Finding {
+    fn is_nested_budget_global(&self) -> bool {
+        self.rule_code == Some("POST_BUDGET_GLOBAL")
+            && self.details.iter().any(|(key, _)| *key == "nested_details")
+    }
+
     pub(crate) fn dedupe_key(&self) -> FindingDedupeKey {
-        (self.message.clone(), self.location.clone(), self.rule_code)
+        // Decoded streams in one literal can share a source and relative opcode offset.
+        let global = self.is_nested_budget_global().then(|| {
+            let mut details = self.details.as_slice();
+            while let Some(nested) = details.iter().find_map(|(key, value)| match value {
+                DetailValue::Dict(inner) if *key == "nested_details" => Some(inner.as_slice()),
+                _ => None,
+            }) {
+                details = nested;
+            }
+            Box::new((
+                detail_string(details, "module"),
+                detail_string(details, "name"),
+                self.severity,
+                detail_bool(details, "reduce_proximate"),
+            ))
+        });
+        (
+            self.message.clone(),
+            self.location.clone(),
+            self.rule_code,
+            global,
+        )
     }
 }
 
@@ -98,7 +130,6 @@ pub(crate) fn detail_usize(details: &[Detail], key: &str) -> Option<usize> {
     })
 }
 
-#[cfg(test)]
 pub(crate) fn detail_bool(details: &[Detail], key: &str) -> Option<bool> {
     details.iter().find_map(|(name, value)| match value {
         DetailValue::Bool(value) if *name == key => Some(*value),
