@@ -10,29 +10,7 @@ import os
 import re
 from urllib.parse import unquote, urlsplit, urlunsplit
 
-from modelaudit.integrations._sarif_identity_urls import (
-    _normalize_percent_encoded_url_authority_for_display as _normalize_percent_encoded_url_authority_for_display,
-)
-from modelaudit.integrations._sarif_identity_urls import (
-    _normalize_percent_encoded_url_delimiters_for_display as _normalize_percent_encoded_url_delimiters_for_display,
-)
-from modelaudit.integrations._sarif_identity_urls import is_sensitive_credential_key, is_stream_url
-from modelaudit.integrations._sarif_identity_urls import (
-    normalize_escaped_url_delimiters_for_display as _normalize_escaped_url_delimiters_for_display,
-)
-from modelaudit.integrations._sarif_identity_urls import (
-    redact_cloud_error_for_display as _redact_cloud_error_for_display,
-)
-from modelaudit.integrations._sarif_identity_urls import redact_stream_url_for_display as _redact_stream_url_for_display
-from modelaudit.integrations._sarif_identity_urls import redact_url_for_display as _redact_url_for_display
-
-_URL_TEXT_CHARACTER = r'(?:[^\s"\'<>]|<redacted>|<credentials-redacted>)'
-
-_URL_TOKEN_RE = re.compile(
-    rf"(?<![0-9A-Za-z+._%-])"
-    rf"(stream://[a-z][a-z0-9+.-]*://{_URL_TEXT_CHARACTER}+|[a-z][a-z0-9+.-]*://{_URL_TEXT_CHARACTER}+)",
-    re.IGNORECASE,
-)
+from modelaudit.integrations import _sarif_identity_urls as urls
 
 _URL_LIKE_PREFIX_RE = re.compile(r"^[a-z][a-z0-9+.-]*://", re.IGNORECASE)
 
@@ -55,7 +33,7 @@ _USERINFO_TOKEN_RE = re.compile(
 _SCHEMELESS_SUFFIX_TOKEN_RE = re.compile(
     rf"(?<![0-9A-Za-z_%.-])(?P<identifier>"
     rf"(?:(?:[a-z]:[\\/]|/|\.\.?/)?(?:[^\s\"'<>/?#]+/)+)"
-    rf"[^\s\"'<>?#]+[?#;]{_URL_TEXT_CHARACTER}+"
+    rf"[^\s\"'<>?#]+[?#;]{urls._URL_TEXT_CHARACTER}+"
     rf")",
     re.IGNORECASE,
 )
@@ -63,7 +41,7 @@ _SCHEMELESS_SUFFIX_TOKEN_RE = re.compile(
 _SCHEMELESS_ENCODED_SUFFIX_TOKEN_RE = re.compile(
     rf"(?<![0-9A-Za-z_%.-])(?P<identifier>"
     rf"(?:(?:[a-z]:[\\/]|/|\.\.?/)?(?:[^\s\"'<>/?#]+/)+)"
-    rf"[^\s\"'<>?#]+%(?:25)*(?:3f|23|3b){_URL_TEXT_CHARACTER}+"
+    rf"[^\s\"'<>?#]+%(?:25)*(?:3f|23|3b){urls._URL_TEXT_CHARACTER}+"
     rf")",
     re.IGNORECASE,
 )
@@ -71,7 +49,7 @@ _SCHEMELESS_ENCODED_SUFFIX_TOKEN_RE = re.compile(
 _BARE_SUFFIX_TOKEN_RE = re.compile(
     rf"(?<![0-9A-Za-z_%@.-])(?P<identifier>"
     rf"[0-9A-Za-z._~-]+\.[A-Za-z][0-9A-Za-z]{{0,15}}"
-    rf"[?#;]{_URL_TEXT_CHARACTER}+"
+    rf"[?#;]{urls._URL_TEXT_CHARACTER}+"
     rf")",
     re.IGNORECASE,
 )
@@ -79,7 +57,7 @@ _BARE_SUFFIX_TOKEN_RE = re.compile(
 _BARE_ENCODED_SUFFIX_TOKEN_RE = re.compile(
     rf"(?<![0-9A-Za-z_%@.-])(?P<identifier>"
     rf"[0-9A-Za-z._~-]+\.[A-Za-z][0-9A-Za-z]{{0,15}}"
-    rf"%(?:25)*(?:3f|23|3b){_URL_TEXT_CHARACTER}+"
+    rf"%(?:25)*(?:3f|23|3b){urls._URL_TEXT_CHARACTER}+"
     rf")",
     re.IGNORECASE,
 )
@@ -87,14 +65,14 @@ _BARE_ENCODED_SUFFIX_TOKEN_RE = re.compile(
 _EMAIL_SUFFIX_TOKEN_RE = re.compile(
     rf"(?<![0-9A-Za-z_%+.-])(?P<identifier>"
     rf"[0-9A-Za-z._%+-]+@[0-9A-Za-z.-]+\.[A-Za-z]{{2,}}"
-    rf"[?#]{_URL_TEXT_CHARACTER}+"
+    rf"[?#]{urls._URL_TEXT_CHARACTER}+"
     rf")",
     re.IGNORECASE,
 )
 
 _WINDOWS_DRIVE_PATH_RE = re.compile(r"^[a-z]:[\\/]", re.IGNORECASE)
 
-_ENCODED_ASSIGNMENT_SEPARATOR_RE = re.compile(r"%(?:25)*(?:3a|3d)", re.IGNORECASE)
+_ASSIGNMENT_SEPARATOR_RE = re.compile(r"[=:]|%(?:25)*(?:3a|3d)", re.IGNORECASE)
 
 _ENCODED_MAJOR_SUFFIX_RE = re.compile(r"%(?:25)*(?:3f|23|3b)", re.IGNORECASE)
 
@@ -123,21 +101,19 @@ _SAFE_PROVENANCE_QUERY_KEYS = frozenset({"branch", "ref", "revision", "tag", "ve
 
 _SAFE_PROVENANCE_VALUE_RE = re.compile(r"^[0-9A-Za-z._~:+/-]{1,128}$")
 
-_EXPORT_ASSIGNMENT_RE = re.compile(
+_EXPORT_KEY = (
     r"(?<![0-9A-Za-z_%.-])(?:"
     rf"(?P<key_escape>\\?)(?P<quote>[\"'])"
     rf"(?P<quoted_key>{_EXPORT_KEY_TOKEN}(?:{_EXPORT_BRACKET_KEY})*)(?P=key_escape)(?P=quote)"
     rf"|(?P<key>{_EXPORT_KEY_TOKEN}(?:{_EXPORT_BRACKET_KEY})*))"
-    r"(?P<separator>\s*(?::|(?<![!<=>])=(?!=)|<<?-)\s*)",
+)
+_EXPORT_ASSIGNMENT_RE = re.compile(
+    _EXPORT_KEY + r"(?P<separator>\s*(?::|(?<![!<=>])=(?!=)|<<?-)\s*)",
     re.IGNORECASE,
 )
 
 _EXPORT_COMPARISON_RE = re.compile(
-    r"(?<![0-9A-Za-z_%.-])(?:"
-    rf"(?P<key_escape>\\?)(?P<quote>[\"'])"
-    rf"(?P<quoted_key>{_EXPORT_KEY_TOKEN}(?:{_EXPORT_BRACKET_KEY})*)(?P=key_escape)(?P=quote)"
-    rf"|(?P<key>{_EXPORT_KEY_TOKEN}(?:{_EXPORT_BRACKET_KEY})*))"
-    r"(?P<separator>\s*={2,}\s*)",
+    _EXPORT_KEY + r"(?P<separator>\s*={2,}\s*)",
     re.IGNORECASE,
 )
 
@@ -249,20 +225,20 @@ def redact_source_identifier(source: str) -> str:
     """Return an exported source identifier without signed URL material."""
     if len(source) > _MAX_SOURCE_TEXT_CHARS:
         return "<source redacted>"
-    normalized_source = _normalize_escaped_url_delimiters_for_display(source)
-    if is_stream_url(normalized_source):
-        safe_stream_url = _redact_stream_url_for_display(normalized_source[9:])
+    normalized_source = urls.normalize_escaped_url_delimiters_for_display(source)
+    if urls.is_stream_url(normalized_source):
+        safe_stream_url = urls.redact_stream_url_for_display(normalized_source[9:])
         if safe_stream_url == "<cloud URL redacted>":
             return "stream://<cloud URL redacted>"
         return f"stream://{redact_source_text(safe_stream_url)}"
     if _URL_LIKE_PREFIX_RE.match(normalized_source):
         try:
-            authority_normalized_source = _normalize_percent_encoded_url_authority_for_display(normalized_source)
+            authority_normalized_source = urls._normalize_percent_encoded_url_authority_for_display(normalized_source)
             parts = urlsplit(authority_normalized_source)
         except Exception:
             return "<cloud URL redacted>"
         if parts.scheme.casefold() == "file" and not parts.username and not parts.password:
-            comparison_source = _normalize_percent_encoded_url_delimiters_for_display(normalized_source)
+            comparison_source = urls._normalize_percent_encoded_url_delimiters_for_display(normalized_source)
             comparison_parts = urlsplit(comparison_source)
             if _has_sensitive_path_assignment(comparison_parts.path):
                 return _redact_url_identifier(comparison_source)
@@ -293,16 +269,10 @@ def redact_source_identifier(source: str) -> str:
         if nested_userinfo != normalized_source:
             return nested_userinfo
 
-    comparison_source = _normalize_percent_encoded_url_delimiters_for_display(normalized_source)
-    suffix_indexes = [index for delimiter in "?#;" if (index := comparison_source.find(delimiter)) >= 0]
-    if suffix_indexes:
-        suffix_index = min(suffix_indexes)
-        prefix = comparison_source[:suffix_index]
-        suffix = comparison_source[suffix_index + 1 :]
-        if _contains_sensitive_assignment(suffix):
-            return prefix or "<source redacted>"
-        if _contains_opaque_suffix_part(suffix):
-            return prefix or "<source redacted>"
+    comparison_source = urls._normalize_percent_encoded_url_delimiters_for_display(normalized_source)
+    prefix, suffix = _split_suffix(comparison_source)
+    if _unsafe_suffix(suffix):
+        return prefix or "<source redacted>"
     path_prefix = re.split(r"[?#;&]", comparison_source, maxsplit=1)[0]
     if _has_sensitive_path_assignment(path_prefix):
         return "<source redacted>"
@@ -310,15 +280,10 @@ def redact_source_identifier(source: str) -> str:
         if _redact_export_alias_assignments(path_prefix) != path_prefix:
             return "<source redacted>"
         return source
-    redacted_source = _redact_export_alias_assignments(comparison_source)
-    if redacted_source != comparison_source:
-        suffix_indexes = [index for delimiter in "?#;&" if (index := comparison_source.find(delimiter)) >= 0]
-        if not suffix_indexes:
+    if _redact_export_alias_assignments(comparison_source) != comparison_source:
+        if path_prefix == comparison_source or _redact_export_alias_assignments(path_prefix) != path_prefix:
             return "<source redacted>"
-        prefix = comparison_source[: min(suffix_indexes)]
-        if _redact_export_alias_assignments(prefix) != prefix:
-            return "<source redacted>"
-        return prefix or "<source redacted>"
+        return path_prefix or "<source redacted>"
     encoded_safe_source = _strip_encoded_opaque_suffix(comparison_source)
     if encoded_safe_source != comparison_source:
         return encoded_safe_source
@@ -327,15 +292,11 @@ def redact_source_identifier(source: str) -> str:
 
 def redact_source_text(text: str) -> str:
     """Redact signed URL tokens embedded in exported text fields."""
-    return _redact_source_text(text, preserve_redacted_assignments=False)
-
-
-def _redact_source_text(text: str, *, preserve_redacted_assignments: bool) -> str:
     if len(text) > _MAX_SOURCE_TEXT_CHARS:
         return "<redacted oversized value>"
-    normalized_text = _normalize_escaped_url_delimiters_for_display(text)
+    normalized_text = urls.normalize_escaped_url_delimiters_for_display(text)
     normalized_text = _redact_url_adjacent_assignments(normalized_text)
-    redacted_text = _URL_TOKEN_RE.sub(lambda match: _redact_url_token(match.group(0)), normalized_text)
+    redacted_text = urls._URL_TOKEN_RE.sub(lambda match: _redact_url_token(match.group(0)), normalized_text)
     if "@" in redacted_text or _ENCODED_AT_RE.search(redacted_text):
         redacted_text = _USERINFO_TOKEN_RE.sub(
             lambda match: _redact_userinfo_text_token(redacted_text, match), redacted_text
@@ -361,27 +322,19 @@ def _redact_source_text(text: str, *, preserve_redacted_assignments: bool) -> st
         lambda match: _redact_email_suffix_token(match.group("identifier")),
         redacted_text,
     )
-    return _redact_assignments_outside_url_tokens(
-        redacted_text,
-        preserve_redacted_assignments=preserve_redacted_assignments,
-    )
+    return _redact_export_alias_assignments(redacted_text)
 
 
-def _redact_assignments_outside_url_tokens(
-    text: str,
-    *,
-    preserve_redacted_assignments: bool,
-) -> str:
-    """Redact free-text assignments after source tokens have been sanitized."""
-    return _redact_export_alias_assignments(
-        text,
-        preserve_redacted_assignments=preserve_redacted_assignments,
-    )
+def _split_suffix(source: str, *, email: bool = False) -> tuple[str, str]:
+    boundary = re.search(r"[?#]" if email else r"[?#;]", source)
+    if not boundary:
+        return source, ""
+    return source[: boundary.start()], source[boundary.end() :]
 
 
 def _redact_url_adjacent_assignments(text: str) -> str:
     """Redact credential fields swallowed by a permissive URL token match."""
-    url_spans = [(match.start(), match.end()) for match in _URL_TOKEN_RE.finditer(text)]
+    url_spans = [(match.start(), match.end()) for match in urls._URL_TOKEN_RE.finditer(text)]
     if not url_spans:
         return text
 
@@ -403,13 +356,10 @@ def _redact_url_adjacent_assignments(text: str) -> str:
 
 def _has_safe_schemeless_provenance_suffix(source: str) -> bool:
     """Preserve bounded, explicitly non-sensitive assignments in local-looking names."""
-    normalized_source = _normalize_percent_encoded_url_delimiters_for_display(
-        _normalize_escaped_url_delimiters_for_display(source)
+    normalized_source = urls._normalize_percent_encoded_url_delimiters_for_display(
+        urls.normalize_escaped_url_delimiters_for_display(source)
     )
-    suffix_indexes = [index for delimiter in "?#;" if (index := normalized_source.find(delimiter)) >= 0]
-    if not suffix_indexes:
-        return False
-    suffix = normalized_source[min(suffix_indexes) + 1 :]
+    _, suffix = _split_suffix(normalized_source)
     if not suffix or len(suffix) > _MAX_PROVENANCE_QUERY_CHARS:
         return False
 
@@ -487,21 +437,15 @@ def _redact_encoded_suffix_token(source: str) -> str:
 
 
 def _redact_email_suffix_token(source: str) -> str:
-    suffix_indexes = [index for delimiter in "?#" if (index := source.find(delimiter)) >= 0]
-    if not suffix_indexes:
-        return source
-    suffix_index = min(suffix_indexes)
-    suffix = source[suffix_index + 1 :]
-    if _contains_sensitive_assignment(suffix) or _contains_opaque_suffix_part(suffix):
-        return source[:suffix_index]
-    return source
+    prefix, suffix = _split_suffix(source, email=True)
+    return prefix if _unsafe_suffix(suffix) else source
 
 
 def _redact_url_identifier(source: str) -> str:
     source = _strip_encoded_opaque_suffix(source)
     if source == "<source redacted>":
         return source
-    safe_url = _redact_url_for_display(source)
+    safe_url = urls.redact_url_for_display(source)
     if safe_url == "<cloud URL redacted>":
         return safe_url
     return _redact_url_path_assignments(safe_url)
@@ -520,13 +464,10 @@ def _redact_url_path_assignments(source: str) -> str:
 
 
 def _redact_path_segment_assignment(segment: str) -> str:
-    separator_indexes = [index for delimiter in "=:" if (index := segment.find(delimiter)) >= 0]
-    encoded_separator = _ENCODED_ASSIGNMENT_SEPARATOR_RE.search(segment)
-    if encoded_separator is not None:
-        separator_indexes.append(encoded_separator.start())
-    if not separator_indexes:
+    separator = _ASSIGNMENT_SEPARATOR_RE.search(segment)
+    if separator is None:
         return segment
-    key = segment[: min(separator_indexes)]
+    key = segment[: separator.start()]
     if _is_sensitive_export_key(key):
         return f"{key}=<redacted>"
     return segment
@@ -537,7 +478,7 @@ def _has_sensitive_path_assignment(path: str) -> bool:
 
 
 def _strip_encoded_opaque_suffix(source: str) -> str:
-    if _normalize_percent_encoded_url_delimiters_for_display(source) != source:
+    if urls._normalize_percent_encoded_url_delimiters_for_display(source) != source:
         return source
     encoded_suffix = _ENCODED_MAJOR_SUFFIX_RE.search(source)
     if encoded_suffix is None:
@@ -580,23 +521,19 @@ def _local_path_exists(source: str) -> bool:
 
 
 def _redact_local_path_suffix(source: str) -> str:
-    normalized_source = _normalize_percent_encoded_url_delimiters_for_display(
-        _normalize_escaped_url_delimiters_for_display(source)
+    normalized_source = urls._normalize_percent_encoded_url_delimiters_for_display(
+        urls.normalize_escaped_url_delimiters_for_display(source)
     )
-    suffix_indexes = [index for delimiter in "?#;" if (index := normalized_source.find(delimiter)) >= 0]
-    if not suffix_indexes:
-        return source
-    suffix_index = min(suffix_indexes)
-    suffix = normalized_source[suffix_index + 1 :]
-    if _contains_sensitive_assignment(suffix) or _contains_opaque_suffix_part(suffix):
-        return normalized_source[:suffix_index] or "<source redacted>"
+    prefix, suffix = _split_suffix(normalized_source)
+    if _unsafe_suffix(suffix):
+        return prefix or "<source redacted>"
     return source
 
 
 def _redact_local_path_identifier(source: str) -> str:
     safe_source = _redact_local_path_suffix(source)
-    normalized_source = _normalize_percent_encoded_url_delimiters_for_display(
-        _normalize_escaped_url_delimiters_for_display(safe_source)
+    normalized_source = urls._normalize_percent_encoded_url_delimiters_for_display(
+        urls.normalize_escaped_url_delimiters_for_display(safe_source)
     )
     path_prefix = re.split(r"[?#;]", normalized_source, maxsplit=1)[0]
     if _has_sensitive_path_assignment(path_prefix):
@@ -625,11 +562,16 @@ def _has_local_userinfo_credentials(path: str, *, allow_username_only: bool = Fa
     return False
 
 
-def _contains_sensitive_assignment(value: str) -> bool:
+def _unsafe_suffix(value: str) -> bool:
+    """Whether a query or fragment contains opaque or sensitive material."""
+    if not value:
+        return False
     decoded_value, decode_incomplete = _bounded_unquote(value)
     if decode_incomplete:
         return True
     for part in re.split(r"[?&#;]", decoded_value):
+        if part and "=" not in part:
+            return True
         for separator in ("=", ":"):
             if separator not in part:
                 continue
@@ -642,13 +584,6 @@ def _contains_sensitive_assignment(value: str) -> bool:
             }:
                 return True
     return False
-
-
-def _contains_opaque_suffix_part(value: str) -> bool:
-    decoded_value, decode_incomplete = _bounded_unquote(value)
-    if decode_incomplete:
-        return True
-    return any(part and "=" not in part for part in re.split(r"[?&#;]", decoded_value))
 
 
 def _bounded_unquote(value: str) -> tuple[str, bool]:
@@ -686,23 +621,15 @@ def _is_sensitive_export_key(key: object) -> bool:
     if normalized_key.endswith(_EXPORT_SAFE_METADATA_KEY_SUFFIXES):
         return False
     return (
-        is_sensitive_credential_key(decoded_key)
+        urls.is_sensitive_credential_key(decoded_key)
         or normalized_key in _EXPORT_CREDENTIAL_KEY_ALIASES
         or bool(key_tokens & _EXPORT_CREDENTIAL_KEY_TOKENS)
     )
 
 
-def _redact_export_alias_assignments(
-    value: str,
-    *,
-    preserve_redacted_assignments: bool = False,
-) -> str:
+def _redact_export_alias_assignments(value: str) -> str:
     value = _normalize_encoded_sensitive_assignment_separators(value)
-    if not preserve_redacted_assignments:
-        # Prevalidated text already had sensitive comparisons redacted by a
-        # domain sanitizer that preserves command operands; generic exports
-        # need this backstop so `key == value` cannot smuggle a credential.
-        value = _redact_sensitive_comparison_values(value)
+    value = _redact_sensitive_comparison_values(value)
     redacted_parts: list[str] = []
     previous_end = 0
     for match in _EXPORT_ASSIGNMENT_RE.finditer(value):
@@ -712,16 +639,6 @@ def _redact_export_alias_assignments(
         if not _is_sensitive_export_key(key) or _assignment_value_is_already_redacted(value, match.end()):
             continue
         value_end = _assignment_value_end(value, match.end(), key=key)
-        if preserve_redacted_assignments:
-            marker_start = _first_redaction_marker_start(value, match.end(), value_end)
-            if marker_start is not None:
-                next_sensitive_start = _next_sensitive_assignment_start(value, match.end(), value_end)
-                if next_sensitive_start is None or marker_start < next_sensitive_start:
-                    # The upstream sanitizer already redacted within this value.
-                    continue
-                # The marker belongs to a later assignment; stop short of it so
-                # this raw value is redacted without erasing validated context.
-                value_end = next_sensitive_start
         redacted_parts.extend((value[previous_end : match.end()], "<redacted>"))
         previous_end = value_end
     redacted_parts.append(value[previous_end:])
@@ -780,34 +697,14 @@ def _sensitive_reversed_comparison_literal_end(value: str, match: re.Match[str])
     return quote_end + 1
 
 
-def _first_redaction_marker_start(value: str, start: int, end: int) -> int | None:
-    marker_starts = [
-        marker_start
-        for marker_start in (value.find(marker, start, end) for marker in ("<redacted>", "<credentials-redacted>"))
-        if marker_start != -1
-    ]
-    return min(marker_starts) if marker_starts else None
-
-
-def _next_sensitive_assignment_start(value: str, start: int, end: int) -> int | None:
-    for match in _EXPORT_ASSIGNMENT_RE.finditer(value, start, end):
-        key = match.group("key") or match.group("quoted_key")
-        if _is_sensitive_export_key(key):
-            return match.start()
-    return None
-
-
 def _normalize_encoded_sensitive_assignment_separators(value: str) -> str:
-    normalized = value
-    sensitive_separators = [
-        match
-        for match in _EXPORT_ENCODED_SEPARATOR_RE.finditer(normalized)
-        if _is_sensitive_export_key(match.group("key"))
-    ]
-    for match in reversed(sensitive_separators):
-        separator = ":" if match.group("separator_code").casefold() == "3a" else "="
-        normalized = f"{normalized[: match.start('separator')]}{separator}{normalized[match.end('separator') :]}"
-    return normalized
+    def replace(match: re.Match[str]) -> str:
+        key = match.group("key")
+        if not _is_sensitive_export_key(key):
+            return match.group()
+        return key + (":" if match.group("separator_code").casefold() == "3a" else "=")
+
+    return _EXPORT_ENCODED_SEPARATOR_RE.sub(replace, value)
 
 
 def _looks_like_credential_value(value: str) -> bool:
@@ -835,20 +732,9 @@ def _assignment_value_end(value: str, start: int, *, key: str) -> int:
 
 
 def _yaml_block_value_end(value: str, indicator_start: int) -> int:
-    line_end = re.search(r"\r?\n", value[indicator_start:])
-    if line_end is None:
-        return len(value)
-    cursor = indicator_start + line_end.end()
-    while cursor < len(value):
-        next_line_end = re.search(r"\r?\n", value[cursor:])
-        end = len(value) if next_line_end is None else cursor + next_line_end.start()
-        line = value[cursor:end]
-        if line.strip() and not line[0].isspace():
-            return cursor - (2 if value[cursor - 2 : cursor] == "\r\n" else 1)
-        if next_line_end is None:
-            return len(value)
-        cursor += next_line_end.end()
-    return len(value)
+    # Stop before the first newline followed by a non-empty unindented line.
+    boundary = re.search(r"\r?\n(?=\S)", value[indicator_start:])
+    return len(value) if boundary is None else indicator_start + boundary.start()
 
 
 def _find_closing_quote(value: str, quote_start: int, quote: str) -> int:
@@ -884,9 +770,9 @@ def _is_cookie_export_key(key: str) -> bool:
 
 def _redact_url_token(url: str) -> str:
     """Preserve benign query context while removing credentials from evidence URLs."""
-    if is_stream_url(url):
+    if urls.is_stream_url(url):
         return redact_source_identifier(url)
-    url = _normalize_percent_encoded_url_delimiters_for_display(url)
+    url = urls._normalize_percent_encoded_url_delimiters_for_display(url)
     encoded_safe_url = _strip_encoded_opaque_suffix(url)
     if encoded_safe_url != url:
         return _redact_url_path_assignments(encoded_safe_url)
@@ -899,7 +785,7 @@ def _redact_url_token(url: str) -> str:
             return safe_base
         safe_parts = urlsplit(safe_base)
         component_probe = urlunsplit(("https", "redaction.invalid", "/", original_parts.query, original_parts.fragment))
-        redacted_parts = urlsplit(_redact_cloud_error_for_display(component_probe))
+        redacted_parts = urlsplit(urls.redact_cloud_error_for_display(component_probe))
     except Exception:
         return "<cloud URL redacted>"
 
