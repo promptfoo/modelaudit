@@ -10,7 +10,8 @@ import json
 import os
 import sys
 import time
-from collections import ChainMap, UserDict
+from collections import ChainMap, UserDict, UserString
+from collections.abc import Iterator
 from contextlib import nullcontext
 from pathlib import Path
 from types import MappingProxyType, ModuleType, SimpleNamespace
@@ -22,7 +23,14 @@ from click.testing import CliRunner
 
 from modelaudit.cli import cli
 from modelaudit.integrations.sbom_generator import generate_sbom, generate_sbom_pydantic
-from modelaudit.models import AssetModel, FileMetadataModel, ModelAuditResultModel, create_initial_audit_result
+from modelaudit.models import (
+    AssetModel,
+    FileHashesModel,
+    FileMetadataModel,
+    LicenseInfoModel,
+    ModelAuditResultModel,
+    create_initial_audit_result,
+)
 from modelaudit.scanners.base import Issue, IssueSeverity
 from tests.helpers.file_creators import create_malicious_pickle
 from tests.helpers.file_creators import (
@@ -1089,6 +1097,102 @@ def test_sbom_saved_oversized_streams_keep_source_associations(legacy: bool, sca
     assert exports[0] == exports[1] == exports[2]
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_sbom_scores_accumulate_and_cap_independently_by_source(legacy: bool) -> None:
+    a, b = "s3://example/a.pkl", "s3://example/b.pkl"
+    issues = [
+        Issue(message="test", location=path, severity=severity)
+        for path, severity in [
+            (a, IssueSeverity.CRITICAL),
+            (b, IssueSeverity.WARNING),
+            (a, IssueSeverity.WARNING),
+            (b, IssueSeverity.INFO),
+            (a, IssueSeverity.CRITICAL),
+        ]
+    ]
+    result = _scan_result(files_scanned=2, issues=issues)
+    text = generate_sbom([a, b], result.model_dump()) if legacy else generate_sbom_pydantic([a, b], result)
+    assert _component_property_values(json.loads(text)["components"], "risk_score") == {a: "10", b: "3"}
+
+
+def test_legacy_sbom_exports_indexed_license_and_ml_context_values() -> None:
+    class WrappedFields(dict[str, Any]):
+        def __getitem__(self, key: str) -> Any:
+            return super().__getitem__(key)["value"]
+
+    path = "s3://models/model.onnx"
+    metadata = {
+        "license_info": [WrappedFields(spdx_id={"value": "MIT"}), WrappedFields(name={"value": "Apache-2.0"})],
+        "ml_context": WrappedFields(framework={"value": "torch"}, model_type={"value": "LLM"}, confidence={"value": 0}),
+    }
+    components = json.loads(generate_sbom([path], {"file_metadata": {path: metadata}}))["components"]
+    assert components[0]["licenses"] == [{"expression": "MIT OR Apache-2.0"}]
+    assert _component_property_values(components, "ml:framework") == {path: "torch"}
+    assert _component_property_values(components, "ml:model_type") == {path: "LLM"}
+    assert _component_property_values(components, "ml:confidence_score") == {path: "0"}
+
+
+def test_typed_license_lookup_resolves_evidence_before_scoring_the_next_component() -> None:
+    first, second = "s3://example/a.pkl", "s3://example/b.pkl"
+    report = _scan_result(issues=[Issue(message="test", severity=IssueSeverity.CRITICAL, location="pending")])
+
+    class DeferredLicenses(list[LicenseInfoModel]):
+        def __len__(self) -> int:
+            if not super().__len__():
+                self.append(LicenseInfoModel(spdx_id="MIT"))
+                report.issues[0].location = second
+            return super().__len__()
+
+    report.file_metadata[first] = FileMetadataModel().model_copy(update={"license_info": DeferredLicenses()})
+    components = json.loads(generate_sbom_pydantic([first, second], report))["components"]
+    assert next(c for c in components if c["bom-ref"] == first)["licenses"] == [{"expression": "MIT"}]
+    assert _component_property_values(components, "risk_score")[second] == "5"
+
+
+def test_legacy_sbom_resolves_size_proxy_before_reading_hashes() -> None:
+    path = "s3://example/model.pkl"
+    metadata: dict[str, Any] = {}
+
+    class SizeProxy:
+        # A lazy proxy loads the file metadata on the first isinstance check.
+        def __getattribute__(self, name: str) -> Any:
+            if name == "__class__":
+                metadata["file_hashes"] = {"sha256": "a" * 64}
+                return int
+            return super().__getattribute__(name)
+
+        def __str__(self) -> str:
+            return "9"
+
+    metadata["file_size"] = SizeProxy()
+    component = json.loads(generate_sbom([path], {"file_metadata": {path: metadata}}))["components"][0]
+    assert component["hashes"] == [{"alg": "SHA-256", "content": "a" * 64}]
+
+
+def test_legacy_sbom_reads_license_info_before_rendering_license() -> None:
+    class LazyMetadata(dict[str, Any]):
+        def get(self, key: str, default: Any = None) -> Any:
+            if key == "license_info":
+                self["license"].data = "MIT"
+            return super().get(key, default)
+
+    path = "s3://example/model.pkl"
+    metadata = LazyMetadata(license=UserString(""), license_info=[{"spdx_id": "Apache-2.0"}])
+    component = json.loads(generate_sbom([path], {"file_metadata": {path: metadata}}))["components"][0]
+    assert component["licenses"] == [{"expression": "MIT OR Apache-2.0"}]
+
+
+def test_legacy_sbom_scores_mapping_issues() -> None:
+    a, b = "s3://example/a.pkl", "s3://example/b.pkl"
+    issues = [
+        MappingProxyType({"location": a, "severity": "critical"}),
+        UserDict({"location": b, "severity": "warning"}),
+        ChainMap({"location": b}, {"severity": "info"}),
+    ]
+    components = json.loads(generate_sbom([a, b], {"issues": issues}))["components"]
+    assert _component_property_values(components, "risk_score") == {a: "5", b: "3"}
+
+
 @pytest.mark.parametrize("wrap", [dict, MappingProxyType, UserDict, ChainMap])
 def test_legacy_sbom_uses_producer_locations_from_mapping_issues(wrap: Any) -> None:
     raw, producer = "s3://example/model.pkl?version=1", "s3://example/model.pkl"
@@ -1109,3 +1213,463 @@ def test_legacy_sbom_uses_producer_locations_from_mapping_issues(wrap: Any) -> N
     components = json.loads(generate_sbom([raw], report))["components"]
     assert _component_property_values(components, "risk_score") == {raw: "5"}
     assert issue["location"] == raw
+
+
+def test_legacy_sbom_renders_recorded_size_before_scoring() -> None:
+    path = "s3://example/model.pkl"
+    issue = {"location": "pending", "severity": "critical"}
+
+    class DeferredSize(int):
+        def __str__(self) -> str:
+            issue["location"] = path
+            return super().__str__()
+
+    report = {"issues": [MappingProxyType(issue)], "file_metadata": {path: {"file_size": DeferredSize(23)}}}
+    components = json.loads(generate_sbom([path], report))["components"]
+    assert _component_property_values(components, "risk_score") == {path: "5"}
+
+
+def test_legacy_sbom_indexes_locations_after_enumerating_sources() -> None:
+    staged, final = "s3://example/staged.pkl", "s3://example/final.pkl"
+    issue = {"location": staged, "severity": "critical"}
+
+    def sources() -> Iterator[str]:
+        yield staged
+        issue["location"] = final
+        yield final
+
+    report = {"issues": [MappingProxyType(issue)]}
+    components = json.loads(generate_sbom(sources(), report))["components"]
+    assert _component_property_values(components, "risk_score") == {staged: "0", final: "5"}
+
+
+def test_legacy_sbom_skips_lazy_issues_when_no_components_exist(tmp_path: Path) -> None:
+    class UnusedIssue(dict[str, str]):
+        def get(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("Empty directories should not trigger issue scoring")
+
+    report = {"issues": [UnusedIssue()]}
+    assert not json.loads(generate_sbom([str(tmp_path)], report)).get("components")
+
+
+def test_typed_sbom_scores_each_component_after_resolving_its_metadata() -> None:
+    first, second = "s3://example/a.bin", "s3://example/b.bin"
+    report = _scan_result(
+        issues=[
+            Issue(message="first", severity=IssueSeverity.CRITICAL, location=first),
+            Issue(message="second", severity=IssueSeverity.WARNING, location="staged"),
+        ]
+    )
+
+    class LazyMetadata(FileMetadataModel):
+        def get(self, key: str, default: Any = None) -> Any:
+            if key == "source_identity":
+                report.issues[1].location = second
+            return super().get(key, default)
+
+    report.file_metadata[second] = LazyMetadata()
+    components = json.loads(generate_sbom_pydantic([first, second], report))["components"]
+    assert _component_property_values(components, "risk_score") == {first: "5", second: "2"}
+
+
+def test_legacy_sbom_scores_string_wrappers_without_hashing_them() -> None:
+    class Label(str):
+        def __eq__(self, other: object) -> bool:
+            return super().__eq__(other)
+
+        def __str__(self) -> str:
+            return f"label: {super().__str__()}"
+
+    path = "s3://example/model.pkl"
+    issues = [
+        UserDict({"location": UserString(path), "severity": Label("critical")}),
+        MappingProxyType({"location": Label(path), "severity": UserString("warning")}),
+        {"location": path, "severity": Label("info")},
+        {"location": path, "severity": IssueSeverity.CRITICAL},
+    ]
+    components = json.loads(generate_sbom([path], {"issues": issues}))["components"]
+    assert _component_property_values(components, "risk_score") == {path: "8"}
+
+
+@pytest.mark.parametrize("oversized", [False, True])
+def test_sbom_uses_text_of_unhashable_producer_path(oversized: bool) -> None:
+    class ProducerPath(str):
+        def __eq__(self, other: object) -> bool:
+            return super().__eq__(other)
+
+    source = "s3://example/" + ("x" * (256 * 1024) if oversized else "model") + ".pkl"
+    path = "s3://example/original.pkl"
+    if oversized:
+        # Oversized source ordering also looks up the producer's score.
+        result = _scan_result(issues=[Issue(message="test", location=path, severity=IssueSeverity.CRITICAL)])
+        output = generate_sbom_pydantic([source], result, _classification_paths={source: ProducerPath(path)})
+    else:
+        metadata = {"source_identity": {"producer": "stream", "path": ProducerPath(path)}}
+        issues = [MappingProxyType({"location": path, "severity": "critical"})]
+        output = generate_sbom([source], {"issues": issues, "file_metadata": {source: metadata}})
+    (component,) = json.loads(output)["components"]
+    assert next(p["value"] for p in component["properties"] if p["name"] == "risk_score") == "5"
+
+
+def test_legacy_sbom_accepts_iterables_without_truth_values() -> None:
+    class Records(list[dict[str, str]]):
+        def __bool__(self) -> bool:
+            raise ValueError("Ambiguous truth value")
+
+    path = "s3://example/model.pkl"
+    report = {
+        "assets": Records([{"type": "streaming", "path": path}]),
+        "file_metadata": {path: {"license_info": Records([{"spdx_id": "MIT"}, {"spdx_id": "Apache-2.0"}])}},
+        "issues": [MappingProxyType({"location": path, "severity": "critical"})],
+    }
+    components = json.loads(generate_sbom([path], report))["components"]
+    assert _component_property_values(components, "risk_score") == {path: "5"}
+    assert components[0]["licenses"] == [{"expression": "MIT OR Apache-2.0"}]
+
+
+def test_legacy_sbom_respects_location_and_severity_equality() -> None:
+    class Folded(str):
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, str) and self.casefold() == other.casefold()
+
+        def __ne__(self, other: object) -> bool:
+            return not self == other
+
+    path = "s3://example/model.pkl"
+    issues = [
+        UserDict({"location": Folded(path.upper()), "severity": "critical"}),
+        MappingProxyType({"location": path, "severity": Folded("WARNING")}),
+        {"location": path, "severity": "info"},
+    ]
+    components = json.loads(generate_sbom([path], {"issues": issues}))["components"]
+    assert _component_property_values(components, "risk_score") == {path: "8"}
+
+
+def test_legacy_sbom_skips_on_explicit_location_inequality() -> None:
+    class Different(str):
+        def __eq__(self, other: object) -> bool:
+            raise AssertionError("The provider defines location matching through inequality")
+
+        def __ne__(self, other: object) -> bool:
+            return True
+
+    path = "s3://example/model.pkl"
+    issues = [{"location": Different(path), "severity": "critical"}]
+    components = json.loads(generate_sbom([path], {"issues": issues}))["components"]
+    assert _component_property_values(components, "risk_score") == {path: "0"}
+
+
+def test_legacy_sbom_skips_unrelated_severity_comparisons() -> None:
+    class UnrelatedSeverity:
+        def __eq__(self, other: object) -> bool:
+            raise AssertionError("Severity should only be checked for a matching component")
+
+    path = "s3://example/model.pkl"
+    issues = [UserDict({"location": "other", "severity": UnrelatedSeverity()})]
+    components = json.loads(generate_sbom([path], {"issues": issues}))["components"]
+    assert _component_property_values(components, "risk_score") == {path: "0"}
+
+
+def test_legacy_sbom_source_can_match_an_issue_without_a_location() -> None:
+    class DefaultSource(str):
+        def __ne__(self, other: object) -> bool:
+            return other is not None and super().__ne__(other)
+
+    path = "s3://example/model.pkl"
+    metadata = {"source_identity": {"producer": "stream", "path": DefaultSource(path)}}
+    issues = [UserDict({"severity": "critical"}), {"location": None, "severity": "info"}]
+    report = {"file_metadata": {path: metadata}, "issues": issues}
+    components = json.loads(generate_sbom([path], report))["components"]
+    assert _component_property_values(components, "risk_score") == {path: "6"}
+
+
+def test_legacy_sbom_treats_false_metadata_as_absent() -> None:
+    class MissingMetadata(dict[str, Any]):
+        def __bool__(self) -> bool:
+            return False
+
+    path, other = "s3://example/original.pkl", "s3://example/other.pkl"
+    meta = MissingMetadata(source_identity={"producer": "stream", "path": other}, file_size=456)
+    report = {
+        "file_metadata": {path: meta},
+        "issues": [MappingProxyType({"location": path, "severity": "critical"})],
+    }
+    components = json.loads(generate_sbom([path], report))["components"]
+    assert _component_property_values(components, "risk_score") == {path: "5"}
+    assert _component_property_values(components, "size") == {path: "0"}
+
+
+def test_legacy_sbom_reads_locations_after_each_metadata_lookup() -> None:
+    a, b = "s3://example/a.pkl", "s3://example/b.pkl"
+    warning = {"location": "staged", "severity": "warning"}
+
+    class DeferredMetadata:
+        def model_dump(self) -> dict[str, Any]:
+            warning["location"] = b
+            return {}
+
+    report = {
+        "file_metadata": {b: DeferredMetadata()},
+        "issues": [{"location": a, "severity": "critical"}, MappingProxyType(warning)],
+    }
+    components = json.loads(generate_sbom([a, b], report))["components"]
+    assert _component_property_values(components, "risk_score") == {a: "5", b: "2"}
+
+
+def test_legacy_sbom_uses_explicitly_serialized_metadata_even_when_false() -> None:
+    class SerializedMetadata(dict[str, Any]):
+        def __bool__(self) -> bool:
+            return False
+
+    class Metadata:
+        def model_dump(self) -> dict[str, Any]:
+            return SerializedMetadata(license="MIT", file_size=37)
+
+    path = "s3://example/model.pkl"
+    report = {"file_metadata": {path: Metadata()}}
+    components = json.loads(generate_sbom([path], report))["components"]
+    assert _component_property_values(components, "size") == {path: "37"}
+    assert components[0]["licenses"] == [{"expression": "MIT"}]
+
+
+def test_legacy_sbom_keeps_producer_identity_and_digest_from_wrapped_typed_metadata() -> None:
+    source, producer = "s3://example/raw.xyz", "s3://example/original.pkl"
+
+    class Metadata:
+        def model_dump(self) -> FileMetadataModel:
+            return FileMetadataModel(
+                file_size=42,
+                file_hashes=FileHashesModel(sha256=_PICKLED_NONE_SHA256),
+                source_identity={"producer": "stream", "path": producer},
+                license="MIT",
+            )
+
+    issue = MappingProxyType({"location": producer, "severity": "critical"})
+    report = {"file_metadata": {source: Metadata()}, "issues": [issue]}
+    components = json.loads(generate_sbom([source], report))["components"]
+    assert _component_property_values(components, "risk_score") == {source: "5"}
+    assert _component_property_values(components, "size") == {source: "42"}
+    assert components[0]["hashes"] == [{"alg": "SHA-256", "content": _PICKLED_NONE_SHA256}]
+    assert components[0]["type"] == "machine-learning-model"
+    assert "licenses" not in components[0]
+
+
+def test_typed_sbom_false_metadata_only_contributes_identity_and_digest() -> None:
+    class Missing(FileMetadataModel):
+        def __bool__(self) -> bool:
+            return False
+
+    path = "s3://example/model.xyz"
+    result = _scan_result()
+    result.file_metadata[path] = Missing(is_model=True, license="MIT", file_size=78)
+    (component,) = json.loads(generate_sbom_pydantic([path], result))["components"]
+    props = {prop["name"]: prop["value"] for prop in component["properties"]}
+    assert props == {"size": "78", "risk_score": "0"}
+    assert component["type"] == "file"
+    assert "licenses" not in component
+
+
+def test_typed_sbom_rechecks_metadata_after_exporting_license() -> None:
+    from pydantic import field_validator
+
+    class Queue(list[LicenseInfoModel]):
+        def __iter__(self) -> Iterator[LicenseInfoModel]:
+            while self:
+                yield self.pop()
+
+    class Metadata(FileMetadataModel):
+        @field_validator("license_info")
+        @classmethod
+        def defer(cls, values: list[LicenseInfoModel]) -> list[LicenseInfoModel]:
+            return Queue(values)
+
+        def __bool__(self) -> bool:
+            return bool(self.license_info)
+
+    path = "s3://example/a.xyz"
+    report = _scan_result()
+    report.file_metadata[path] = Metadata(is_model=True, license_info=[LicenseInfoModel(spdx_id="MIT")])
+    (component,) = json.loads(generate_sbom_pydantic([path], report))["components"]
+    assert component["licenses"] == [{"expression": "MIT"}]
+    assert "security:scanned" not in {prop["name"] for prop in component["properties"]}
+    assert component["type"] == "file"
+
+
+def test_legacy_sbom_reads_license_before_properties_from_shared_iterator() -> None:
+    path = "s3://example/model.pkl"
+    records = iter([{"spdx_id": "MIT", "holder": "Example"}])
+    report = {"file_metadata": {path: {"license_info": records, "copyright_notices": records}}}
+    component = json.loads(generate_sbom([path], report))["components"][0]
+    assert component["licenses"] == [{"expression": "MIT"}]
+
+
+def test_legacy_sbom_resolves_recorded_metadata_before_scoring() -> None:
+    path, producer = "s3://example/model.pkl", "s3://example/original.pkl"
+
+    class LazyMetadata(dict[str, Any]):
+        def get(self, key: str, default: Any = None) -> Any:
+            if key == "file_size":
+                self["source_identity"] = {"producer": "stream", "path": producer}
+            return super().get(key, default)
+
+    issue = MappingProxyType({"location": producer, "severity": "critical"})
+    report = {"file_metadata": {path: LazyMetadata(file_size=5)}, "issues": [issue]}
+    components = json.loads(generate_sbom([path], report))["components"]
+    assert _component_property_values(components, "risk_score") == {path: "5"}
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_sbom_retains_stream_evidence_for_opaque_parent(legacy: bool) -> None:
+    path = "stage\x00/asset.pkl"
+    report = create_initial_audit_result()
+    report.assets = [AssetModel(path=path, type="pickle", size=15, is_streamed=True)]
+    report.issues = [Issue(message="unsafe", severity=IssueSeverity.CRITICAL, location=path)]
+    report.file_metadata[path] = FileMetadataModel(file_size=15, file_hashes=FileHashesModel(sha256="a" * 64))
+    output = generate_sbom([path], report.model_dump()) if legacy else generate_sbom_pydantic([path], report)
+    components = json.loads(output)["components"]
+    assert _component_property_values(components, "risk_score") == {path: "5"}
+    assert _component_property_values(components, "size") == {path: "15"}
+    assert components[0]["hashes"] == [{"alg": "SHA-256", "content": "a" * 64}]
+
+
+def test_sbom_explicit_overrides_do_not_require_source_equality() -> None:
+    class Label(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other: object) -> bool:
+            return type(other) is str and super().__eq__(other)
+
+    source = Label("s3://example/staged.pkl")
+    path = "s3://example/original.pkl"
+    report = _scan_result(issues=[Issue(message="test", location=path, severity=IssueSeverity.CRITICAL)])
+    output = generate_sbom_pydantic(
+        [source], report, _classification_paths={source: path}, _reported_paths={source: path}
+    )
+    (component,) = json.loads(output)["components"]
+    assert component["name"] == "original.pkl"
+    assert next(p["value"] for p in component["properties"] if p["name"] == "risk_score") == "5"
+
+
+@pytest.mark.parametrize("deferred", ["classification", "reported"])
+def test_sbom_resolves_explicit_paths_before_digest_and_score(deferred: str) -> None:
+    source = "s3://example/staged.pkl"
+    path = "s3://example/original.pkl"
+    report = _scan_result(issues=[Issue(message="test", location=source, severity=IssueSeverity.CRITICAL)])
+    metadata = FileMetadataModel()
+    report.file_metadata[source] = metadata
+
+    class DeferredPaths(dict[str, str]):
+        def get(self, key: str, default: Any = None) -> Any:
+            report.issues[0].location = path
+            metadata.file_size = 15
+            metadata.file_hashes = FileHashesModel(sha256="a" * 64)
+            return super().get(key, default)
+
+    labels = {source: path}
+    output = generate_sbom_pydantic(
+        [source],
+        report,
+        _classification_paths=DeferredPaths(labels) if deferred == "classification" else labels,
+        _reported_paths=DeferredPaths(labels) if deferred == "reported" else labels,
+    )
+    (component,) = json.loads(output)["components"]
+    props = {prop["name"]: prop["value"] for prop in component["properties"]}
+    assert props["risk_score"] == "5"
+    assert props["size"] == "15"
+    assert component["hashes"] == [{"alg": "SHA-256", "content": "a" * 64}]
+
+
+@pytest.mark.parametrize(("attribute", "ready"), [("file_size", 2), ("file_hashes", 3)])
+def test_legacy_sbom_resolves_typed_digest_before_scoring(attribute: str, ready: int) -> None:
+    source, producer = "s3://example/stage.tmp", "s3://example/model.pkl"
+    reads = 0
+
+    class DeferredRecord(FileMetadataModel):
+        def __getattribute__(self, key: str) -> Any:
+            nonlocal reads
+            if key == attribute:
+                reads += 1
+                if reads == ready:
+                    self.source_identity = {"producer": "stream", "path": producer}
+                    self.file_hashes = FileHashesModel(sha256=_PICKLED_NONE_SHA256)
+            return super().__getattribute__(key)
+
+    class Provider:
+        def model_dump(self) -> FileMetadataModel:
+            return DeferredRecord(file_size=42, file_hashes=FileHashesModel(sha256="a" * 64))
+
+    issue = MappingProxyType({"location": producer, "severity": "critical"})
+    report = {"issues": [issue], "file_metadata": {source: Provider()}}
+    components = json.loads(generate_sbom([source], report))["components"]
+    assert _component_property_values(components, "risk_score") == {source: "5"}
+    assert components[0]["hashes"] == [{"alg": "SHA-256", "content": _PICKLED_NONE_SHA256}]
+
+
+def test_typed_sbom_retains_custom_report_license_and_serialized_fields() -> None:
+    from pydantic import BaseModel, ConfigDict, Field, create_model
+
+    class PluginMetadata(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        license: str | None = None
+        license_info: list[LicenseInfoModel]
+        weights: bool = Field(default=True, serialization_alias="is_model")
+
+        def get(self, key: str, default: Any = None) -> Any:
+            return self.model_dump().get(key, default)
+
+    report_type = create_model(
+        "PluginReport", __base__=ModelAuditResultModel, file_metadata=(dict[str, PluginMetadata], ...)
+    )
+    path = "s3://example/weights.aux"
+    report = report_type.model_validate(
+        {**_scan_result().model_dump(), "file_metadata": {path: {"license_info": [{"spdx_id": "BSD-2-Clause"}]}}}
+    )
+    (component,) = json.loads(generate_sbom_pydantic([path], report))["components"]
+    assert component["type"] == "machine-learning-model"
+    assert component["licenses"] == [{"expression": "BSD-2-Clause"}]
+    assert {"name": "ml:is_model", "value": "true"} in component["properties"]
+
+
+def test_typed_sbom_uses_attribute_licenses_for_mapping_metadata() -> None:
+    from pydantic import InstanceOf, create_model
+
+    class Metadata(dict[str, Any]):
+        license = None
+        license_info = (LicenseInfoModel(spdx_id="BSD-2-Clause"),)
+
+        def model_dump(self) -> dict[str, Any]:
+            return {"is_model": self["weights"]}
+
+    report_type = create_model(
+        "PluginReport",
+        __base__=ModelAuditResultModel,
+        file_metadata=(dict[str, InstanceOf[Metadata]], ...),
+    )
+    path = "s3://example/weights.aux"
+    report = report_type.model_validate(
+        {**_scan_result().model_dump(), "file_metadata": {path: Metadata(weights=True)}}
+    )
+    (component,) = json.loads(generate_sbom_pydantic([path], report))["components"]
+    assert component["type"] == "machine-learning-model"
+    assert component["licenses"] == [{"expression": "BSD-2-Clause"}]
+
+
+def test_typed_sbom_reads_context_attributes_on_mapping_backed_plugins() -> None:
+    from pydantic import InstanceOf, create_model
+
+    class Context(dict[str, Any]):
+        @property
+        def framework(self) -> str:
+            return str(self["backend"])
+
+        @property
+        def confidence(self) -> float:
+            return float(self["probability"])
+
+    metadata = create_model("PluginMetadata", __base__=FileMetadataModel, ml_context=(InstanceOf[Context], ...))
+    path = "s3://example/model.pt"
+    report = _scan_result()
+    report.file_metadata[path] = metadata.model_validate({"ml_context": Context(backend="torch", probability=0.0)})
+    components = json.loads(generate_sbom_pydantic([path], report))["components"]
+    assert _component_property_values(components, "ml:framework") == {path: "torch"}
+    assert _component_property_values(components, "ml:confidence_score") == {path: "0.0"}
