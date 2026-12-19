@@ -896,6 +896,23 @@ def test_dynamic_import_handler_analysis_replaces_stale_aliases_on_conditional_b
     assert "os.system" not in _risky_calls(handler_source)
 
 
+@pytest.mark.parametrize(
+    ("statement", "reaches_call"),
+    [("break", True), ("continue", False), ("raise ValueError", False), ("return None", False)],
+)
+def test_loop_exit_distinguishes_skipping_else_from_leaving_handler(statement: str, reaches_call: bool) -> None:
+    handler_source = _handler(
+        "active = True",
+        "for module in [__import__('os')]:",
+        "    if active or context:",
+        f"        {statement}",
+        "else:",
+        "    module = __import__('math')",
+        "return module.system('id')",
+    )
+    assert ("os.system" in _risky_calls(handler_source)) is reaches_call
+
+
 def test_dynamic_import_handler_analysis_applies_finally_before_break_exit() -> None:
     handler_source = _handler(
         "module = __import__('math')",
