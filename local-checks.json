@@ -352,16 +352,16 @@
     "head": "e8c80a3f01a0f91eb21116e947208993e7b67d9a"
   },
   "2349": {
-    "checks": "Focused cases from the listed test files on Python 3.12 with the reduced suite filter disabled. 17 passed, 524 deselected.",
-    "head": "3d6eeb080304801e57ee8e9d44076ee70df5879a"
+    "checks": "Focused cases from the listed test files on Python 3.12 with the reduced suite filter disabled. 19 passed, 524 deselected.",
+    "head": "080288832efa06f2353342f84f2c136be99d7ce9"
   },
   "2350": {
     "checks": "On the same Git tree with Python 3.12 on Linux, Ruff passed on modified files. Focused pytest covered scheduler and CLI progress (8 passed) and callbacks and hook egress (7 passed). Mypy passed on modified files at this commit.",
     "head": "555dc9d68daf1cdcc4231939e430f34bba7ff2f6"
   },
   "2351": {
-    "checks": "Focused cases from the listed test files on Python 3.12 with the reduced suite filter disabled. 39 passed, 519 deselected.",
-    "head": "083d0848537ea5b709f4473667ef333389fe0657"
+    "checks": "Focused cases from the listed test files on Python 3.12 with the reduced suite filter disabled. 37 passed, 521 deselected.",
+    "head": "01e70e05a42b41e214b0c7c5dc786f3d0685a3f5"
   },
   "2352": {
     "checks": "On the same Git tree with Python 3.12 on Linux, Ruff passed on modified files. Focused pytest covered telemetry and fresh-process startup (5 passed). Mypy passed on modified files at this commit.",
