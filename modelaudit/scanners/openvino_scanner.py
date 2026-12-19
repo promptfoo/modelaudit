@@ -14,7 +14,7 @@ from urllib.parse import urlsplit, urlunsplit
 from modelaudit.detectors.suspicious_symbols import SUSPICIOUS_STRING_PATTERNS
 from modelaudit.scanner_results import mark_inconclusive_scan_result
 from modelaudit.scanner_selection import add_scanner_selection_skip_check, embedded_pickle_scanner
-from modelaudit.utils.file.detection import _skip_xml_doctype_declaration as _skip_doctype_declaration
+from modelaudit.utils.file.detection import _xml_root_tag_from_prefix
 
 from .base import BaseScanner, IssueSeverity, ScanResult
 
@@ -75,23 +75,6 @@ def _same_stem_companion(path: Path, suffix: str) -> Path:
     return expected_path
 
 
-def _get_doctype_root_tag(xml_prefix: bytes, start_offset: int) -> str | None:
-    """Return the root element name declared by a DOCTYPE declaration."""
-    index = start_offset + len(b"<!DOCTYPE")
-    prefix_length = len(xml_prefix)
-    while index < prefix_length and chr(xml_prefix[index]).isspace():
-        index += 1
-
-    name_start = index
-    while index < prefix_length and xml_prefix[index : index + 1] not in b" \t\r\n\f[>":
-        index += 1
-
-    if index == name_start:
-        return None
-    # Return an XML tag's namespace-stripped local name.
-    return xml_prefix[name_start:index].decode("utf-8", "ignore").rsplit(":", 1)[-1].lower()
-
-
 def _looks_like_openvino_xml_prefix(xml_prefix: bytes) -> bool:
     """Sniff the first root element without relying on entity-expanding XML parsing."""
     # Keep UTF-16 models routable when the hardened parser rejects their prolog.
@@ -100,50 +83,8 @@ def _looks_like_openvino_xml_prefix(xml_prefix: bytes) -> bool:
     elif xml_prefix.startswith(b"\xff\xfe") or xml_prefix[1:2] == b"\x00":
         xml_prefix = xml_prefix.decode("utf-16-le", "replace").encode("utf-8")
 
-    index = 3 if xml_prefix.startswith(b"\xef\xbb\xbf") else 0
-    prefix_length = len(xml_prefix)
-
-    while index < prefix_length:
-        while index < prefix_length and chr(xml_prefix[index]).isspace():
-            index += 1
-
-        if xml_prefix.startswith(b"<?", index):
-            end_offset = xml_prefix.find(b"?>", index + 2)
-            if end_offset == -1:
-                return False
-            index = end_offset + 2
-            continue
-
-        if xml_prefix.startswith(b"<!--", index):
-            end_offset = xml_prefix.find(b"-->", index + 4)
-            if end_offset == -1:
-                return False
-            index = end_offset + 3
-            continue
-
-        if xml_prefix[index : index + len(b"<!DOCTYPE")].upper() == b"<!DOCTYPE":
-            doctype_root_tag = _get_doctype_root_tag(xml_prefix, index)
-            next_index = _skip_doctype_declaration(xml_prefix, index)
-            if next_index is None:
-                return doctype_root_tag in _OPENVINO_ROOT_TAGS
-            index = next_index
-            continue
-
-        break
-
-    if index >= prefix_length or xml_prefix[index : index + 1] != b"<":
-        return False
-    if xml_prefix[index + 1 : index + 2] in {b"/", b"!", b"?"}:
-        return False
-
-    tag_end = index + 1
-    while tag_end < prefix_length and xml_prefix[tag_end : tag_end + 1] not in b" \t\r\n\f/>":
-        tag_end += 1
-    if tag_end == index + 1:
-        return False
-
-    root_tag = xml_prefix[index + 1 : tag_end].decode("utf-8", "ignore")
-    return root_tag.rsplit(":", 1)[-1].lower() in _OPENVINO_ROOT_TAGS
+    root, _ = _xml_root_tag_from_prefix(xml_prefix)
+    return root in _OPENVINO_ROOT_TAGS
 
 
 def _iter_element_attributes(layer: Any) -> Iterator[tuple[str, str, str]]:
