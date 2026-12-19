@@ -945,7 +945,8 @@ def _json_probe_skip_value_with_template_scan(
     depth: int = 0,
     scan_string_template_indicators: bool = True,
 ) -> int:
-    if depth > 64:
+    # Root values can open 32 containers. The innermost one must be empty.
+    if depth >= 32:
         raise _JSONProbeInvalid
 
     offset = _json_probe_skip_whitespace(probe, offset)
@@ -959,31 +960,11 @@ def _json_probe_skip_value_with_template_scan(
             state.has_template_evidence = True
         return end
 
-    if first in b"[{":
-        return _json_probe_skip_container_with_template_scan(
-            probe,
-            offset,
-            state,
-            depth=depth + 1,
-            scan_string_template_indicators=scan_string_template_indicators,
-        )
-
-    next_offset = _json_probe_skip_value(probe, offset)
-    if next_offset is None:
-        raise _JSONProbeIncomplete
-    return next_offset
-
-
-def _json_probe_skip_container_with_template_scan(
-    probe: bytes,
-    offset: int,
-    state: _HFTokenizerJSONProbeState,
-    *,
-    depth: int,
-    scan_string_template_indicators: bool,
-) -> int:
-    if depth > 64:
-        raise _JSONProbeInvalid
+    if first not in b"[{":
+        next_offset = _json_probe_skip_primitive(probe, offset)
+        if next_offset is None:
+            raise _JSONProbeIncomplete
+        return next_offset
 
     is_object = probe[offset] == ord("{")
     closing = ord("}") if is_object else ord("]")
@@ -1073,33 +1054,19 @@ def _hf_tokenizer_probe_model_object(
             model_type = _json_probe_decode_string(probe, value_offset, value_end)
             model_type_value = model_type in _HF_TOKENIZER_MODEL_TYPES
 
-        if key in _HF_TOKENIZER_MODEL_TOKEN_DATA_KEYS:
+        token_data = key in _HF_TOKENIZER_MODEL_TOKEN_DATA_KEYS
+        if token_data:
             if probe[value_offset] not in {ord("{"), ord("[")}:
                 raise _JSONProbeInvalid
             if key == "vocab":
                 saw_vocab = True
-            try:
-                next_offset = _json_probe_skip_value_with_template_scan(
-                    probe,
-                    value_offset,
-                    state,
-                    depth=1,
-                    scan_string_template_indicators=False,
-                )
-            except _JSONProbeIncomplete:
-                state.incomplete_model_member_key = key
-                return None, saw_model_type and saw_vocab
-        else:
-            try:
-                next_offset = _json_probe_skip_value_with_template_scan(
-                    probe,
-                    value_offset,
-                    state,
-                    depth=1,
-                )
-            except _JSONProbeIncomplete:
-                state.incomplete_model_member_key = key
-                return None, saw_model_type and saw_vocab
+        try:
+            next_offset = _json_probe_skip_value_with_template_scan(
+                probe, value_offset, state, scan_string_template_indicators=not token_data
+            )
+        except _JSONProbeIncomplete:
+            state.incomplete_model_member_key = key
+            return None, saw_model_type and saw_vocab
         if key == "type":
             saw_model_type = model_type_value
 
@@ -1497,6 +1464,24 @@ def _hf_tokenizer_stream_has_structural_route_key(
         return False
 
 
+def _hf_tokenizer_object_prefix(file_path: Path, budget: int) -> tuple[int, bytes, int] | None:
+    """Return the file size, bounded sample and first root member offset."""
+    try:
+        if not file_path.is_file():
+            return None
+        file_size = file_path.stat().st_size
+        if file_size < 4:
+            return None
+        with file_path.open("rb") as stream:
+            probe = stream.read(min(file_size, budget))
+    except OSError:
+        return None
+    offset = _json_probe_skip_whitespace(probe, len(_UTF8_BOM) if probe.startswith(_UTF8_BOM) else 0)
+    if offset >= len(probe) or probe[offset] != ord("{"):
+        return None
+    return file_size, probe, offset + 1
+
+
 def _hf_tokenizer_json_has_decoded_route_evidence(
     path: str | Path,
     keys: frozenset[str],
@@ -1508,43 +1493,33 @@ def _hf_tokenizer_json_has_decoded_route_evidence(
     file_path = Path(path)
     if not _is_hf_tokenizer_json_route_candidate_path(file_path):
         return False
-    try:
-        if not file_path.is_file():
-            return False
-        file_size = file_path.stat().st_size
-        if file_size < 4:
-            return False
-        read_size = min(
-            file_size,
-            max(TOKENIZER_JSON_ROUTING_READ_BYTES, TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES),
-        )
-        probe = read_magic_bytes(str(file_path), read_size)
-    except OSError:
+    prefix = _hf_tokenizer_object_prefix(
+        file_path, max(TOKENIZER_JSON_ROUTING_READ_BYTES, TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES)
+    )
+    if prefix is None:
         return False
-
+    file_size, probe, offset = prefix
     sample_is_prefix = file_size > len(probe)
-    probe = probe[len(_UTF8_BOM) :] if probe.startswith(_UTF8_BOM) else probe
-    offset = _json_probe_skip_whitespace(probe, 0)
-    if offset >= len(probe) or probe[offset] != ord("{"):
-        return False
 
-    offset += 1
+    def suffix_matches(*, any_value: bool = False, vocab_array: bool = False) -> bool:
+        return _hf_tokenizer_suffix_has_structural_route_key(
+            file_path,
+            file_size,
+            keys,
+            allow_after_any_value=any_value,
+            allow_after_vocab_array=vocab_array,
+            require_jax_identity_value=require_jax_identity_value,
+        )
+
     while offset < len(probe):
         offset = _json_probe_skip_whitespace(probe, offset)
-        if offset >= len(probe) or probe[offset] == ord("}"):
-            return False
-        if probe[offset] != ord('"'):
+        if offset >= len(probe) or probe[offset] != ord('"'):
             return False
 
         key_start = offset
         key_end = _json_probe_skip_string(probe, offset)
         if key_end is None:
-            return _hf_tokenizer_suffix_has_structural_route_key(
-                file_path,
-                file_size,
-                keys,
-                require_jax_identity_value=require_jax_identity_value,
-            )
+            return suffix_matches()
         key = _json_probe_decode_string(probe, key_start, key_end)
         if key is None:
             return False
@@ -1555,15 +1530,9 @@ def _hf_tokenizer_json_has_decoded_route_evidence(
         if offset >= len(probe) or probe[offset] != ord(":"):
             return False
         value_offset = _json_probe_skip_whitespace(probe, offset + 1)
+        nested_model = scan_nested_templates and key == "model"
         if value_offset >= len(probe):
-            return _hf_tokenizer_suffix_has_structural_route_key(
-                file_path,
-                file_size,
-                keys,
-                allow_after_any_value=key != "model",
-                allow_after_vocab_array=scan_nested_templates and key == "model",
-                require_jax_identity_value=require_jax_identity_value,
-            )
+            return suffix_matches(any_value=key != "model", vocab_array=nested_model)
         if key in keys and require_jax_identity_value:
             if key in _JAX_JSON_CHECKPOINT_MARKER_KEYS:
                 return True
@@ -1580,60 +1549,30 @@ def _hf_tokenizer_json_has_decoded_route_evidence(
                         probe,
                         value_offset,
                         state,
-                        depth=1,
                         scan_string_template_indicators=key not in _HF_TOKENIZER_ROOT_TOKEN_DATA_KEYS,
                     )
             except (_JSONProbeIncomplete, _JSONProbeInvalid):
-                model_member_key = state.incomplete_model_member_key if key == "model" else None
-                return sample_is_prefix and _hf_tokenizer_suffix_has_structural_route_key(
-                    file_path,
-                    file_size,
-                    keys,
-                    allow_after_any_value=key != "model"
-                    or (scan_nested_templates and key == "model" and model_member_key not in {None, "vocab"}),
-                    allow_after_vocab_array=scan_nested_templates and key == "model" and model_member_key == "vocab",
-                    require_jax_identity_value=require_jax_identity_value,
-                )
-            if state.has_template_evidence:
-                return True
+                next_offset = None
+            else:
+                if state.has_template_evidence:
+                    return True
             if next_offset is None:
-                model_member_key = state.incomplete_model_member_key if key == "model" else None
-                return sample_is_prefix and _hf_tokenizer_suffix_has_structural_route_key(
-                    file_path,
-                    file_size,
-                    keys,
-                    allow_after_any_value=key != "model"
-                    or (scan_nested_templates and key == "model" and model_member_key not in {None, "vocab"}),
-                    allow_after_vocab_array=scan_nested_templates and key == "model" and model_member_key == "vocab",
-                    require_jax_identity_value=require_jax_identity_value,
+                # Only a cut inside the model vocab admits a closing array.
+                member = state.incomplete_model_member_key if nested_model else None
+                return sample_is_prefix and suffix_matches(
+                    any_value=key != "model" or member not in {None, "vocab"}, vocab_array=member == "vocab"
                 )
         else:
             next_offset = _json_probe_skip_value(probe, value_offset)
             if next_offset is None:
-                return sample_is_prefix and _hf_tokenizer_suffix_has_structural_route_key(
-                    file_path,
-                    file_size,
-                    keys,
-                    allow_after_any_value=key != "model",
-                    require_jax_identity_value=require_jax_identity_value,
-                )
+                return sample_is_prefix and suffix_matches(any_value=key != "model")
 
         offset = _json_probe_skip_whitespace(probe, next_offset)
         if offset >= len(probe):
-            return sample_is_prefix and _hf_tokenizer_suffix_has_structural_route_key(
-                file_path,
-                file_size,
-                keys,
-                allow_after_any_value=key != "model",
-                allow_after_vocab_array=scan_nested_templates and key == "model",
-                require_jax_identity_value=require_jax_identity_value,
-            )
-        if probe[offset] == ord(","):
-            offset += 1
-            continue
-        if probe[offset] == ord("}"):
+            return sample_is_prefix and suffix_matches(any_value=key != "model", vocab_array=nested_model)
+        if probe[offset] != ord(","):
             return False
-        return False
+        offset += 1
 
     return False
 
@@ -1646,109 +1585,90 @@ def _is_hf_tokenizer_json_route_candidate_path(file_path: Path) -> bool:
     return file_path.name.lower() in _HF_TOKENIZER_JSON_ROUTE_FILENAMES
 
 
-def _malformed_hf_tokenizer_json_has_schema_evidence(
-    path: str | Path,
-    *,
-    accept_complete_prefix: bool = False,
-    complete_prefix_only: bool = False,
+def _hf_tokenizer_schema_matches(
+    file_path: Path, *, check: Literal["ownership", "malformed", "ambiguous", "complete_prefix"]
 ) -> bool:
-    """Return whether exact tokenizer.json has tokenizer evidence but malformed JSON."""
-    file_path = Path(path)
+    """Walk the root once per probe. Only ownership requires a full, conflict-free schema."""
     if not _is_hf_tokenizer_json_schema_path(file_path):
         return False
-    try:
-        if not file_path.is_file():
-            return False
-        file_size = file_path.stat().st_size
-        if file_size < 4:
-            return False
-        read_size = min(file_size, TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES)
-        probe = read_magic_bytes(str(file_path), read_size)
-    except OSError:
+    prefix = _hf_tokenizer_object_prefix(file_path, TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES)
+    if prefix is None:
         return False
-
+    file_size, probe, offset = prefix
     sample_is_prefix = file_size > len(probe)
-    probe = probe[len(_UTF8_BOM) :] if probe.startswith(_UTF8_BOM) else probe
-    offset = _json_probe_skip_whitespace(probe, 0)
-    if offset >= len(probe) or probe[offset] != ord("{"):
-        return False
-
+    ownership = check == "ownership"
     root_keys: set[str] = set()
     saw_model_key = False
     saw_model_schema = False
     state = _HFTokenizerJSONProbeState()
 
-    def has_tokenizer_root_evidence() -> bool:
-        return saw_model_schema or saw_model_key or root_keys >= _HF_TOKENIZER_ROOT_KEYS
+    def incomplete() -> bool:
+        return check in {"malformed", "ambiguous"} and (saw_model_key or root_keys >= _HF_TOKENIZER_ROOT_KEYS)
 
-    def incomplete_schema_evidence() -> bool:
-        return not complete_prefix_only and has_tokenizer_root_evidence()
-
-    offset += 1
-    while offset < len(probe):
+    while True:
         offset = _json_probe_skip_whitespace(probe, offset)
         if offset >= len(probe):
-            return sample_is_prefix and incomplete_schema_evidence()
+            return sample_is_prefix and incomplete()
         if probe[offset] == ord("}"):
-            return has_tokenizer_root_evidence() and (
+            if ownership:
+                return (
+                    not sample_is_prefix
+                    and saw_model_schema
+                    and root_keys >= _HF_TOKENIZER_ROOT_KEYS
+                    and _json_probe_has_only_trailing_whitespace(probe, offset + 1)
+                )
+            return (saw_model_key or root_keys >= _HF_TOKENIZER_ROOT_KEYS) and (
                 not _json_probe_has_only_trailing_whitespace(probe, offset + 1)
-                or (accept_complete_prefix and sample_is_prefix)
+                or (check != "malformed" and sample_is_prefix)
             )
-        if probe[offset] != ord('"'):
-            return incomplete_schema_evidence()
 
-        key_start = offset
         key_end = _json_probe_skip_string(probe, offset)
         if key_end is None:
-            return incomplete_schema_evidence()
-        key = _json_probe_decode_string(probe, key_start, key_end)
+            return incomplete()
+        key = _json_probe_decode_string(probe, offset, key_end)
         if key is None:
-            return incomplete_schema_evidence()
-
+            return incomplete()
         offset = _json_probe_skip_whitespace(probe, key_end)
         if offset >= len(probe) or probe[offset] != ord(":"):
-            return incomplete_schema_evidence()
+            return incomplete()
         value_offset = _json_probe_skip_whitespace(probe, offset + 1)
         if value_offset >= len(probe):
-            return sample_is_prefix and incomplete_schema_evidence()
+            return sample_is_prefix and incomplete()
 
+        if ownership and (
+            key in _MXNET_SYMBOL_ROOT_KEYS
+            or key == "learner"
+            or key in _HF_TOKENIZER_TEMPLATE_KEYS
+            or key in _JAX_JSON_CHECKPOINT_MARKER_KEYS
+            or _json_probe_root_string_value_has_jax_identity(probe, key, value_offset)
+        ):
+            return False
         if key in _HF_TOKENIZER_ROOT_KEYS:
             root_keys.add(key)
-        if key == "model":
-            saw_model_key = True
-            try:
+        try:
+            if key == "model":
+                saw_model_key = True
                 next_offset, model_schema = _hf_tokenizer_probe_model_object(probe, value_offset, state)
-            except (_JSONProbeIncomplete, _JSONProbeInvalid):
-                return incomplete_schema_evidence()
-            saw_model_schema = saw_model_schema or model_schema
-            if next_offset is None:
-                return sample_is_prefix and incomplete_schema_evidence()
-        else:
-            try:
+                saw_model_schema = saw_model_schema or model_schema
+                if next_offset is None:
+                    return sample_is_prefix and incomplete()
+            else:
                 next_offset = _json_probe_skip_value_with_template_scan(
                     probe,
                     value_offset,
                     state,
-                    depth=1,
                     scan_string_template_indicators=key not in _HF_TOKENIZER_ROOT_TOKEN_DATA_KEYS,
                 )
-            except (_JSONProbeIncomplete, _JSONProbeInvalid):
-                return incomplete_schema_evidence()
+        except (_JSONProbeIncomplete, _JSONProbeInvalid):
+            return incomplete()
+        if ownership and state.has_template_evidence:
+            return False
 
         offset = _json_probe_skip_whitespace(probe, next_offset)
-        if offset >= len(probe):
-            return sample_is_prefix and incomplete_schema_evidence()
-        if probe[offset] == ord(","):
+        if offset < len(probe) and probe[offset] != ord("}"):
+            if probe[offset] != ord(","):
+                return incomplete()
             offset += 1
-            continue
-        if probe[offset] == ord("}"):
-            return has_tokenizer_root_evidence() and (
-                not _json_probe_has_only_trailing_whitespace(probe, offset + 1)
-                or (accept_complete_prefix and sample_is_prefix)
-            )
-        return incomplete_schema_evidence()
-
-    return sample_is_prefix and incomplete_schema_evidence()
 
 
 def _hf_tokenizer_json_ownership_is_inconclusive(path: str | Path) -> bool:
@@ -1764,10 +1684,8 @@ def _hf_tokenizer_json_ownership_is_inconclusive(path: str | Path) -> bool:
             return False
     except OSError:
         return False
-    return _malformed_hf_tokenizer_json_has_schema_evidence(
-        file_path,
-        accept_complete_prefix=True,
-        complete_prefix_only=file_size <= TOKENIZER_JSON_EOF_PROOF_READ_BYTES,
+    return _hf_tokenizer_schema_matches(
+        file_path, check="complete_prefix" if file_size <= TOKENIZER_JSON_EOF_PROOF_READ_BYTES else "ambiguous"
     )
 
 
@@ -2329,118 +2247,9 @@ def is_huggingface_tokenizer_json_file(path: str | Path) -> bool:
         return _hf_tokenizer_json_eof_proves_ownership(file_path)
     if not _is_hf_tokenizer_json_schema_path(file_path):
         return False
-    if _hf_tokenizer_json_eof_proves_ownership(file_path):
-        return True
-    try:
-        if not file_path.is_file():
-            return False
-        file_size = file_path.stat().st_size
-        if file_size < 4:
-            return False
-        read_size = min(file_size, TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES)
-        probe = read_magic_bytes(str(file_path), read_size)
-    except OSError:
-        return False
-
-    sample_is_prefix = file_size > len(probe)
-    probe = probe[len(_UTF8_BOM) :] if probe.startswith(_UTF8_BOM) else probe
-    offset = _json_probe_skip_whitespace(probe, 0)
-    if offset >= len(probe) or probe[offset] != ord("{"):
-        return False
-
-    root_keys: set[str] = set()
-    saw_model_schema = False
-    state = _HFTokenizerJSONProbeState()
-    offset += 1
-    while offset < len(probe):
-        offset = _json_probe_skip_whitespace(probe, offset)
-        if offset >= len(probe):
-            return False
-        if probe[offset] == ord("}"):
-            return (
-                not sample_is_prefix
-                and root_keys >= _HF_TOKENIZER_ROOT_KEYS
-                and saw_model_schema
-                and not state.has_template_evidence
-                and _json_probe_has_only_trailing_whitespace(
-                    probe,
-                    offset + 1,
-                )
-            )
-        if probe[offset] != ord('"'):
-            return False
-
-        key_start = offset
-        key_end = _json_probe_skip_string(probe, offset)
-        if key_end is None:
-            return False
-        key = _json_probe_decode_string(probe, key_start, key_end)
-        if key is None:
-            return False
-
-        offset = _json_probe_skip_whitespace(probe, key_end)
-        if offset >= len(probe) or probe[offset] != ord(":"):
-            return False
-        value_offset = _json_probe_skip_whitespace(probe, offset + 1)
-        if value_offset >= len(probe):
-            return False
-
-        if (
-            key in _MXNET_SYMBOL_ROOT_KEYS
-            or key == "learner"
-            or key in _HF_TOKENIZER_TEMPLATE_KEYS
-            or key in _JAX_JSON_CHECKPOINT_MARKER_KEYS
-            or _json_probe_root_string_value_has_jax_identity(probe, key, value_offset)
-        ):
-            return False
-        if key in _HF_TOKENIZER_ROOT_KEYS:
-            root_keys.add(key)
-        if key == "model":
-            try:
-                next_offset, model_schema = _hf_tokenizer_probe_model_object(probe, value_offset, state)
-            except (_JSONProbeIncomplete, _JSONProbeInvalid):
-                return False
-            saw_model_schema = saw_model_schema or model_schema
-            if state.has_template_evidence:
-                return False
-            if next_offset is None:
-                return False
-        else:
-            try:
-                next_offset = _json_probe_skip_value_with_template_scan(
-                    probe,
-                    value_offset,
-                    state,
-                    depth=1,
-                    scan_string_template_indicators=key not in _HF_TOKENIZER_ROOT_TOKEN_DATA_KEYS,
-                )
-            except _JSONProbeIncomplete:
-                return False
-            except _JSONProbeInvalid:
-                return False
-            if state.has_template_evidence:
-                return False
-
-        offset = _json_probe_skip_whitespace(probe, next_offset)
-        if offset >= len(probe):
-            return False
-        if probe[offset] == ord(","):
-            offset += 1
-            continue
-        if probe[offset] == ord("}"):
-            return (
-                not sample_is_prefix
-                and root_keys >= _HF_TOKENIZER_ROOT_KEYS
-                and saw_model_schema
-                and not state.has_template_evidence
-                and _json_probe_has_only_trailing_whitespace(
-                    probe,
-                    offset + 1,
-                )
-            )
-        return False
-
-    return False
+    return _hf_tokenizer_json_eof_proves_ownership(file_path) or _hf_tokenizer_schema_matches(
+        file_path, check="ownership"
+    )
 
 
 def _detect_mxnet_symbol_prefix_route(
@@ -2786,7 +2595,7 @@ def _detect_content_routed_mxnet_symbol(file_path: Path, prefix: bytes) -> str |
         return None
     if not tokenizer_has_mxnet_or_xgboost and _hf_tokenizer_json_ownership_is_inconclusive(file_path):
         return TOKENIZER_JSON_ROUTING_INCONCLUSIVE_FORMAT
-    if not tokenizer_has_mxnet_or_xgboost and _malformed_hf_tokenizer_json_has_schema_evidence(file_path):
+    if not tokenizer_has_mxnet_or_xgboost and _hf_tokenizer_schema_matches(file_path, check="malformed"):
         return MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT
     if file_path.name.lower().endswith("-symbol.json"):
         # Canonical symbol names already belong to MXNetScanner; do not let a
@@ -7479,8 +7288,8 @@ def _resolve_inconclusive_tensorflow_flax_overlap(file_path: Path, file_size: in
     return "flax_msgpack"
 
 
-def _read_torch7_ascii_header_fields(prefix: bytes, offset: int) -> list[bytes] | None:
-    """Read the first six Torch7 ASCII header fields without splitting the suffix."""
+def _is_torch7_ascii_object_at(prefix: bytes, offset: int = 0) -> bool:
+    """Validate six fields at a candidate already matched by the ASCII Torch7 marker."""
     fields: list[bytes] = []
     position = offset
     while len(fields) < 6 and position < len(prefix):
@@ -7490,7 +7299,7 @@ def _read_torch7_ascii_header_fields(prefix: bytes, offset: int) -> list[bytes] 
         line_end_candidates = [index for index in (newline, carriage_return) if index != -1]
         if not line_end_candidates:
             if line_limit < len(prefix):
-                return None
+                return False
             fields.append(prefix[position:line_limit])
             break
 
@@ -7498,29 +7307,30 @@ def _read_torch7_ascii_header_fields(prefix: bytes, offset: int) -> list[bytes] 
         fields.append(prefix[position:line_end])
         position = line_end + 2 if prefix[line_end : line_end + 2] == b"\r\n" else line_end + 1
 
-    return fields if len(fields) >= 6 else None
+    if len(fields) < 6:
+        return False
+    try:
+        object_index = int(fields[1])
+        version_length = int(fields[2])
+        class_name_length = int(fields[4])
+    except ValueError:
+        return False
+
+    version = fields[3]
+    class_name = fields[5]
+    return (
+        object_index > 0
+        and version_length == len(version)
+        and class_name_length == len(class_name)
+        and re.fullmatch(rb"V [+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", version) is not None
+        and class_name.startswith((b"torch.", b"nn.", b"cunn.", b"cutorch."))
+    )
 
 
 def _find_torch7_ascii_object_signature_offset(prefix: bytes) -> int | None:
     """Return the offset of a Torch7 ASCII serialized Torch object header."""
     for match in re.finditer(rb"4(?:\r\n|[\r\n])", prefix):
-        fields = _read_torch7_ascii_header_fields(prefix, match.start())
-        if fields is None:
-            continue
-        try:
-            object_index = int(fields[1])
-            version_length = int(fields[2])
-            class_name_length = int(fields[4])
-        except ValueError:
-            continue
-
-        version = fields[3]
-        class_name = fields[5]
-        if object_index <= 0 or version_length != len(version) or class_name_length != len(class_name):
-            continue
-        if re.fullmatch(rb"V [+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", version) is None:
-            continue
-        if class_name.startswith((b"torch.", b"nn.", b"cunn.", b"cutorch.")):
+        if _is_torch7_ascii_object_at(prefix, match.start()):
             return match.start()
     return None
 
