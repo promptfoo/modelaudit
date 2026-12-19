@@ -3597,6 +3597,44 @@ def test_format_metadata_table_escapes_untrusted_values() -> None:
     assert "bad\\x1b[2J.gguf (error: decode\\rfailed)" in directory_output
 
 
+def test_format_text_output_groups_failed_checks_by_display_name() -> None:
+    checks = [
+        {"status": "failed", "name": name, "message": f"failure {index}\n"}
+        for index, name in enumerate(("A\n", "B", "C", "D", "E", "F", r"A\n", "G"))
+    ]
+    output = strip_ansi(format_text_output({"checks": checks}))
+    assert r"A\n (2 occurrences)" in output
+    assert r"B: failure 1\n" in output
+    assert r"E: failure 4\n" in output
+    assert "2 more check types" in output
+    for index in (0, 5, 6, 7):
+        assert f"failure {index}" not in output
+
+
+def test_text_report_preserves_severity_order_and_hides_wrapped_debug() -> None:
+    class Folded(str):
+        # str.__ne__ can disagree with a custom equality comparison.
+        __hash__ = str.__hash__
+
+        def __eq__(self, other: object) -> bool:
+            return self.casefold() == other
+
+    results = {
+        "files_scanned": 1,
+        "issues": [
+            {"message": "early warning", "severity": "warning"},
+            {"message": "hidden detail", "severity": Folded("DEBUG")},
+            {"message": "high risk", "severity": Folded("CRITICAL")},
+            {"message": "late warning", "severity": "warning"},
+        ],
+    }
+    text = strip_ansi(format_text_output(results))
+    assert "2 Warnings" in text and "hidden detail" not in text
+    assert text.index("high risk") < text.index("early warning") < text.index("late warning")
+    assert "CRITICAL SECURITY ISSUES FOUND" in text
+    assert "hidden detail" in format_text_output(results, verbose=True)
+
+
 def test_format_text_output_only_debug_issues():
     """Ensure debug-only issues result in a success status."""
     results = {
@@ -3939,6 +3977,18 @@ def test_text_cli_incomplete_coverage_path_status_is_not_clean(tmp_path: Path) -
     assert f"Scanned {test_file}: Clean" not in clean_output
     assert "No security issues detected" not in clean_output
     assert "SCAN COVERAGE INCOMPLETE" in clean_output
+
+
+def test_format_text_output_uses_final_severity_from_issue_iterator() -> None:
+    def findings() -> Iterator[dict[str, str]]:
+        finding = {"message": "deferred finding", "severity": "info"}
+        yield finding
+        finding["severity"] = "critical"
+
+    output = format_text_output({"files_scanned": 1, "issues": findings()})
+    assert "deferred finding" in output
+    assert "Critical Issues" in output
+    assert "CRITICAL SECURITY ISSUES FOUND" in output
 
 
 def test_format_text_output_only_info_issues():

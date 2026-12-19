@@ -28,6 +28,7 @@ import stat
 import sys
 import time
 import unicodedata
+from collections import Counter
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
@@ -1653,24 +1654,6 @@ def _metadata_get_bool(metadata: Any, key: str) -> bool:
         except Exception:
             return False
     return bool(getattr(metadata, key, False))
-
-
-def _results_have_acquisition_error_metadata(results: ModelAuditResultModel | dict[str, Any]) -> bool:
-    if isinstance(results, ModelAuditResultModel):
-        return any(_metadata_get_bool(metadata, "acquisition_error") for metadata in results.file_metadata.values())
-    raw_metadata = results.get("file_metadata", {})
-    if not isinstance(raw_metadata, dict):
-        return False
-    return any(_metadata_get_bool(metadata, "acquisition_error") for metadata in raw_metadata.values())
-
-
-def _results_have_blocked_acquisition_metadata(results: ModelAuditResultModel | dict[str, Any]) -> bool:
-    if isinstance(results, ModelAuditResultModel):
-        return any(_metadata_get_bool(metadata, "blocked") for metadata in results.file_metadata.values())
-    raw_metadata = results.get("file_metadata", {})
-    if not isinstance(raw_metadata, dict):
-        return False
-    return any(_metadata_get_bool(metadata, "blocked") for metadata in raw_metadata.values())
 
 
 def _huggingface_requested_revision(path: str) -> str | None:
@@ -3915,64 +3898,59 @@ def _analysis_status(metadata: Any) -> str | None:
     return status if isinstance(status, str) else None
 
 
-def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
-    """Format scan results as human-readable text with colors"""
-    output_lines = []
-    incomplete_summaries = _incomplete_coverage_summaries(results)
-    has_incomplete_coverage = results.get("incomplete_coverage") is True or bool(incomplete_summaries)
-    coverage: dict[str, list[str]] = {}
-    for path, metadata in (results.get("file_metadata") or {}).items():
-        if status := _analysis_status(metadata):
-            coverage.setdefault(status, []).append(path)
-    unanalyzed = coverage.get("none", [])
+def _scan_size(size: int) -> str:
+    for divisor, unit in ((1024**3, "GB"), (1024**2, "MB"), (1024, "KB")):
+        if size >= divisor:
+            return f"{size / divisor:.2f} {unit}"
+    return f"{size} bytes"
 
-    # Add scan summary header
-    output_lines.append(style_text("\n📊 SCAN SUMMARY", fg="white", bold=True))
-    output_lines.append("" + "─" * 60)
 
-    # Add scan metrics in a grid format
-    metrics = []
-
-    # Scanner info
-    if results.get("scanner_names"):
-        scanner_names = results["scanner_names"]
-        if len(scanner_names) == 1:
-            metrics.append(("Scanner", scanner_names[0], "blue"))
+def _append_model_info(output_lines: list[str], model_info: dict[str, Any]) -> None:
+    output_lines.extend(["", style_text("  Model Information:", fg="bright_black")])
+    for key, label in (
+        ("model_type", "Type"),
+        ("architectures", "Architecture"),
+        ("num_layers", "Layers"),
+        ("hidden_size", "Hidden Size"),
+        ("vocab_size", "Vocab Size"),
+        ("framework_version", "Framework"),
+    ):
+        if key not in model_info:
+            continue
+        value = model_info[key]
+        if key == "architectures" and isinstance(value, list):
+            text = ", ".join(_escape_terminal_text(item) for item in value)
+        elif key == "vocab_size" and isinstance(value, (int, float)) and not isinstance(value, bool):
+            text = f"{value:,}"
         else:
-            metrics.append(("Scanners", ", ".join(scanner_names), "blue"))
+            text = _escape_terminal_text(value)
+        output_lines.append(f"  • {label}: {style_text(text, fg='cyan')}")
 
-    # Duration
+
+def _append_scan_metrics(results: dict[str, Any], output_lines: list[str], coverage: dict[str, list[str]]) -> None:
+    from .scanners import _registry
+
+    def metric(label: str, value: str, color: str = "cyan") -> None:
+        title = style_text(f"  {label}:", fg="bright_black")
+        text = style_text(_escape_terminal_text(value), fg=color, bold=True)
+        output_lines.append(f"{title} {text}")
+
+    if names := results.get("scanner_names"):
+        if len(names) == 1:
+            metric("Scanner", names[0], "blue")
+        else:
+            metric("Scanners", ", ".join(names), "blue")
     if "duration" in results:
         duration = results["duration"]
-        duration_str = f"{duration:.3f}s" if duration < 0.01 else f"{duration:.2f}s"
-        metrics.append(("Duration", duration_str, "cyan"))
-
-    # Files scanned
+        metric("Duration", f"{duration:.3f}s" if duration < 0.01 else f"{duration:.2f}s")
+    unanalyzed = coverage.get("none", [])
     if "files_scanned" in results and not unanalyzed:
-        metrics.append(("Files", str(results["files_scanned"]), "cyan"))
-
-    # Data size
+        metric("Files", str(results["files_scanned"]))
     if "bytes_scanned" in results:
-        bytes_scanned = results["bytes_scanned"]
-        if bytes_scanned >= 1024 * 1024 * 1024:
-            size_str = f"{bytes_scanned / (1024 * 1024 * 1024):.2f} GB"
-        elif bytes_scanned >= 1024 * 1024:
-            size_str = f"{bytes_scanned / (1024 * 1024):.2f} MB"
-        elif bytes_scanned >= 1024:
-            size_str = f"{bytes_scanned / 1024:.2f} KB"
-        else:
-            size_str = f"{bytes_scanned} bytes"
-        metrics.append(("Size", size_str, "cyan"))
-
+        metric("Size", _scan_size(results["bytes_scanned"]))
     for check in results.get("checks", []):
         if check.get("name") == TOKENIZER_AUDIT_CHECK and check.get("status") == "passed":
-            metrics.append((TOKENIZER_AUDIT_CHECK, f"{check.get('location')}: {check.get('message')}", "cyan"))
-
-    # Display metrics in a formatted grid
-    for label, value, color in metrics:
-        label_str = style_text(f"  {label}:", fg="bright_black")
-        value_str = style_text(_escape_terminal_text(value), fg=color, bold=True)
-        output_lines.append(f"{label_str} {value_str}")
+            metric(TOKENIZER_AUDIT_CHECK, f"{check.get('location')}: {check.get('message')}")
 
     if unanalyzed:
         output_lines.append("")
@@ -3993,48 +3971,83 @@ def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
         if len(unanalyzed) > 5:
             output_lines.append(f"    … and {len(unanalyzed) - 5} more")
 
-    from .scanners import _registry
-
     available = len(_registry.get_available_scanners())
     total = len(_registry.get_scanner_classes())
     output_lines.append(f"  Available scanners: {available}/{total}")
+    for _, metadata in results.get("file_metadata", {}).items():
+        if metadata.get("model_info"):
+            _append_model_info(output_lines, metadata["model_info"])
+            break
 
-    # Add model information if available
-    if "file_metadata" in results:
-        for _file_path, metadata in results["file_metadata"].items():
-            if metadata.get("model_info"):
-                model_info = metadata["model_info"]
-                output_lines.append("")
-                output_lines.append(style_text("  Model Information:", fg="bright_black"))
 
-                if "model_type" in model_info:
-                    model_type = _escape_terminal_text(model_info["model_type"])
-                    output_lines.append(f"  • Type: {style_text(model_type, fg='cyan')}")
-                if "architectures" in model_info:
-                    arch_str = (
-                        ", ".join(_escape_terminal_text(architecture) for architecture in model_info["architectures"])
-                        if isinstance(model_info["architectures"], list)
-                        else _escape_terminal_text(model_info["architectures"])
-                    )
-                    output_lines.append(f"  • Architecture: {style_text(arch_str, fg='cyan')}")
-                if "num_layers" in model_info:
-                    num_layers = _escape_terminal_text(model_info["num_layers"])
-                    output_lines.append(f"  • Layers: {style_text(num_layers, fg='cyan')}")
-                if "hidden_size" in model_info:
-                    hidden_size = _escape_terminal_text(model_info["hidden_size"])
-                    output_lines.append(f"  • Hidden Size: {style_text(hidden_size, fg='cyan')}")
-                if "vocab_size" in model_info:
-                    vocab_size = model_info["vocab_size"]
-                    vocab_str = (
-                        f"{vocab_size:,}"
-                        if isinstance(vocab_size, (int, float)) and not isinstance(vocab_size, bool)
-                        else _escape_terminal_text(vocab_size)
-                    )
-                    output_lines.append(f"  • Vocab Size: {style_text(vocab_str, fg='cyan')}")
-                if "framework_version" in model_info:
-                    framework_version = _escape_terminal_text(model_info["framework_version"])
-                    output_lines.append(f"  • Framework: {style_text(framework_version, fg='cyan')}")
-                break  # Only show the first model info found
+def _append_failed_checks(results: dict[str, Any], output_lines: list[str]) -> None:
+    # Count displayed names in order. Only the first five singletons show a message.
+    counts: Counter[str] = Counter()
+    first_messages: dict[str, Any] = {}
+    for check in results.get("checks", []):
+        if check.get("status") == "failed":
+            name = _escape_terminal_text(check.get("name", "Unknown check"))
+            counts[name] += 1
+            if len(counts) <= 5 and counts[name] == 1:
+                first_messages[name] = check.get("message", "")
+    if not counts:
+        return
+    output_lines.extend(["", style_text("  Failed Checks (non-critical):", fg="yellow")])
+    for name, message in first_messages.items():
+        count = counts[name]
+        suffix = f" ({count} occurrences)" if count > 1 else f": {_escape_terminal_text(message)}"
+        output_lines.append(f"    • {name}{suffix}")
+    if len(counts) > 5:
+        output_lines.append(f"    ... and {len(counts) - 5} more check types")
+
+
+# Summary and detail sections share the same order and styling.
+_ISSUE_STYLES = {
+    "critical": ("🚨", "Critical", "Critical Issues", "red"),
+    "warning": ("⚠️ ", "Warning", "Warnings", "yellow"),
+    "info": ("[i]", "Info", "Information", "blue"),
+    "debug": ("🐛", "Debug", "Debug", "cyan"),
+}
+
+
+def _append_findings(output_lines: list[str], visible: list[Any], counts: dict[str, int], *, verbose: bool) -> None:
+    for level, (icon, label, _, color) in _ISSUE_STYLES.items():
+        count = counts[level]
+        if count:
+            if level == "warning" and count > 1:
+                label += "s"
+            bold = {"bold": True} if level == "critical" else {}
+            output_lines.append("  " + style_text(f"{icon} {count} {label}", fg=color, **bold))
+    output_lines.append("")
+    displayed_group = False
+    for level, (icon, _, title, color) in _ISSUE_STYLES.items():
+        if level == "debug" and not verbose:
+            continue
+        group = [issue for issue in visible if _get_issue_attr(issue, "severity") == level]
+        if not group:
+            continue
+        if displayed_group:
+            output_lines.append("")
+        output_lines.append(style_text(f"  {icon} {title}", fg=color, bold=True))
+        output_lines.append("  " + "─" * 40)
+        prefix = f"    └─ {icon} " + (" " if level == "info" else "")
+        for issue in group:
+            _format_issue(issue, output_lines, prefix)
+            output_lines.append("")
+        displayed_group = True
+
+
+def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
+    """Format scan results as human-readable text with colors."""
+    output_lines = [style_text("\n📊 SCAN SUMMARY", fg="white", bold=True), "─" * 60]
+    incomplete_summaries = _incomplete_coverage_summaries(results)
+    has_incomplete_coverage = results.get("incomplete_coverage") is True or bool(incomplete_summaries)
+    coverage: dict[str, list[str]] = {}
+    for path, metadata in (results.get("file_metadata") or {}).items():
+        if status := _analysis_status(metadata):
+            coverage.setdefault(status, []).append(path)
+    unanalyzed = coverage.get("none", [])
+    _append_scan_metrics(results, output_lines, coverage)
 
     if has_incomplete_coverage:
         output_lines.append("")
@@ -4050,178 +4063,79 @@ def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
         output_lines.append("  Review the affected files before loading them. JSON output includes scan details.")
         output_lines.extend(f"    • {hint}" for hint in _coverage_hints(incomplete_summaries))
 
-    # Add security check statistics
     if "total_checks" in results and results["total_checks"] > 0:
         total = results["total_checks"]
         passed = results.get("passed_checks", 0)
         failed = results.get("failed_checks", 0)
-
-        output_lines.append("")
-        output_lines.append(style_text("  Security Checks:", fg="bright_black"))
-
-        # Show check counts with visual indicator
-        check_str = f"  ✅ {passed} passed / "
-        if failed > 0:
-            check_str += style_text(f"❌ {failed} failed", fg="red")
-        else:
-            check_str += style_text(f"✅ {failed} failed", fg="green")
-        check_str += f" (Total: {total})"
-        output_lines.append(check_str)
-
+        output_lines.extend(["", style_text("  Security Checks:", fg="bright_black")])
+        icon, color = ("❌", "red") if failed > 0 else ("✅", "green")
+        failures = style_text(f"{icon} {failed} failed", fg=color)
+        output_lines.append(f"  ✅ {passed} passed / {failures} (Total: {total})")
         if not has_incomplete_coverage and not unanalyzed:
-            success_rate = passed / total * 100
-            if success_rate >= 95:
-                rate_color = "green"
-                rate_icon = "✅"
-            elif success_rate >= 80:
-                rate_color = "yellow"
-                rate_icon = "⚠️"
+            rate = passed / total * 100
+            if rate >= 95:
+                icon, color = "✅", "green"
+            elif rate >= 80:
+                icon, color = "⚠️", "yellow"
             else:
-                rate_color = "red"
-                rate_icon = "🚨"
+                icon, color = "🚨", "red"
+            output_lines.append(style_text(f"  {icon} Success Rate: {rate:.1f}%", fg=color, bold=True))
+    _append_failed_checks(results, output_lines)
 
-            rate_str = style_text(f"  {rate_icon} Success Rate: {success_rate:.1f}%", fg=rate_color, bold=True)
-            output_lines.append(rate_str)
-
-    # Show failed checks if any exist
-    failed_checks_list = [c for c in results.get("checks", []) if c.get("status") == "failed"]
-    if failed_checks_list:
-        output_lines.append("")
-        output_lines.append(style_text("  Failed Checks (non-critical):", fg="yellow"))
-        # Group failed checks by name to avoid repetition
-        check_groups: dict[str, list[str]] = {}
-        for check in failed_checks_list:
-            check_name = _escape_terminal_text(check.get("name", "Unknown check"))
-            if check_name not in check_groups:
-                check_groups[check_name] = []
-            check_groups[check_name].append(_escape_terminal_text(check.get("message", "")))
-
-        # Show unique failed check types
-        for check_name, messages in list(check_groups.items())[:5]:  # Show first 5 types
-            unique_msg = messages[0] if messages else ""
-            if len(messages) > 1:
-                output_lines.append(f"    • {check_name} ({len(messages)} occurrences)")
-            else:
-                output_lines.append(f"    • {check_name}: {unique_msg}")
-        if len(check_groups) > 5:
-            output_lines.append(f"    ... and {len(check_groups) - 5} more check types")
-
-    # Add issue summary
+    output_lines.extend(["", style_text("\n🔍 SECURITY FINDINGS", fg="white", bold=True), "─" * 60])
     issues = results.get("issues", [])
-    # Filter out DEBUG severity issues when not in verbose mode
-    visible_issues = [issue for issue in issues if verbose or _get_issue_attr(issue, "severity") != "debug"]
+    # An iterator can finish updating earlier records as it yields the rest.
+    visible = [issue for issue in issues if verbose or _get_issue_attr(issue, "severity") != "debug"]
 
-    # Count issues by severity
-    severity_counts = {
-        "critical": 0,
-        "warning": 0,
-        "info": 0,
-        "debug": 0,
-    }
-
+    # Legacy summaries count missing severities as warnings, but the footer
+    # and issue details use only the actual severities.
+    counts = dict.fromkeys(_ISSUE_STYLES, 0)
     for issue in issues:
         severity = _get_issue_attr(issue, "severity", "warning")
-        if severity in severity_counts:
-            severity_counts[severity] += 1
+        if severity in counts:
+            counts[severity] += 1
+    if not verbose:
+        counts["debug"] = 0
 
-    # Display issue summary
-    output_lines.append("")
-    output_lines.append(style_text("\n🔍 SECURITY FINDINGS", fg="white", bold=True))
-    output_lines.append("" + "─" * 60)
-
-    if visible_issues:
-        # Show issue counts in severity order, with debug counts only in verbose mode.
-        for severity, icon, label, color in (
-            ("critical", "🚨", "Critical", "red"),
-            ("warning", "⚠️ ", "Warning", "yellow"),
-            ("info", "[i]", "Info", "blue"),
-            ("debug", "🐛", "Debug", "cyan"),
-        ):
-            if severity == "debug" and not verbose:
-                continue
-            count = severity_counts[severity]
-            if count > 0:
-                if severity == "warning" and count > 1:
-                    label += "s"
-                bold = {"bold": True} if severity == "critical" else {}
-                output_lines.append("  " + style_text(f"{icon} {count} {label}", fg=color, **bold))
-
-        # Group issues by severity for better organization
-        output_lines.append("")
-
-        displayed_group = False
-        for severity, title, color in (
-            ("critical", "  🚨 Critical Issues", "red"),
-            ("warning", "  ⚠️  Warnings", "yellow"),
-            ("info", "  [i] Information", "blue"),
-            ("debug", "  🐛 Debug", "cyan"),
-        ):
-            if severity == "debug" and not verbose:
-                continue
-            group = [issue for issue in visible_issues if _get_issue_attr(issue, "severity") == severity]
-            if not group:
-                continue
-            if displayed_group:
-                output_lines.append("")
-            output_lines.append(style_text(title, fg=color, bold=True))
-            output_lines.append("  " + "─" * 40)
-            for issue in group:
-                _format_issue(issue, output_lines, severity)
-                output_lines.append("")
-            displayed_group = True
-    else:
-        # Check if no files were scanned to show appropriate message
-        files_scanned = results.get("files_scanned", 0)
-        if results.get("dry_run"):
-            output_lines.append(
-                "  " + style_text("✅ Dry-run preview complete; no files were scanned", fg="green", bold=True),
-            )
-        elif files_scanned == 0:
-            output_lines.append(
-                "  " + style_text("⚠️  No model files found to scan", fg="yellow", bold=True),
-            )
-        elif has_incomplete_coverage:
-            output_lines.append(
-                "  " + style_text("⚠️  Security coverage incomplete", fg="yellow", bold=True),
-            )
-        elif unanalyzed:
-            output_lines.append(
-                "  No security issues detected in the analyzed files."
-                if len(coverage) > 1
-                else "  No files were analyzed."
-            )
-        else:
-            output_lines.append(
-                "  " + style_text("✅ No security issues detected", fg="green", bold=True),
-            )
-        output_lines.append("")
-
-    # Add a footer with final status
-    output_lines.append("")
-    output_lines.append("═" * 80)
-
-    # Check if scan had operational errors first (highest priority in exit code)
-    has_operational_errors = bool(results.get("has_errors"))
-    has_acquisition_errors = _results_have_acquisition_error_metadata(results)
-    has_blocked_acquisition = _results_have_blocked_acquisition_metadata(results)
     files_scanned = results.get("files_scanned", 0)
     is_dry_run = bool(results.get("dry_run"))
-    has_critical_findings = any(_get_issue_attr(issue, "severity") == "critical" for issue in visible_issues)
-    has_warning_findings = any(_get_issue_attr(issue, "severity") == "warning" for issue in visible_issues)
-    has_security_findings = has_critical_findings or has_warning_findings
+    if visible:
+        _append_findings(output_lines, visible, counts, verbose=verbose)
+    else:
+        if is_dry_run:
+            note, color = "✅ Dry-run preview complete; no files were scanned", "green"
+        elif files_scanned == 0:
+            note, color = "⚠️  No model files found to scan", "yellow"
+        elif has_incomplete_coverage:
+            note, color = "⚠️  Security coverage incomplete", "yellow"
+        elif unanalyzed:
+            note = (
+                "No security issues detected in the analyzed files." if len(coverage) > 1 else "No files were analyzed."
+            )
+            color = "yellow"
+        else:
+            note, color = "✅ No security issues detected", "green"
+        output_lines.extend(["  " + style_text(note, fg=color, bold=True), ""])
+
+    output_lines.extend(["", "═" * 80])
+    critical = any(_get_issue_attr(issue, "severity") == "critical" for issue in visible)
+    warning = any(_get_issue_attr(issue, "severity") == "warning" for issue in visible)
     guidance = None
-    if has_operational_errors:
+    if results.get("has_errors"):
         status_color = "red"
-        if has_acquisition_errors:
-            acquisition_status = "blocked" if has_blocked_acquisition else "failed"
+        metadata = results.get("file_metadata", {})
+        if isinstance(metadata, dict) and any(
+            _metadata_get_bool(item, "acquisition_error") for item in metadata.values()
+        ):
+            blocked = any(_metadata_get_bool(item, "blocked") for item in metadata.values())
+            acquisition_status = "blocked" if blocked else "failed"
             status_msg = f"❌ MODEL ACQUISITION {acquisition_status.upper()}"
             guidance = f"No model artifacts were scanned for {acquisition_status} Hugging Face source(s)."
         else:
             status_msg = "❌ SCAN COMPLETED WITH OPERATIONAL ERRORS"
             guidance = "Review warnings above and use --verbose for troubleshooting details."
-    # Determine overall status
-    elif has_security_findings:
-        if has_critical_findings:
+    elif critical or warning:
+        if critical:
             status_msg = "❌ CRITICAL SECURITY ISSUES FOUND"
             status_color = "red"
         else:
@@ -4232,7 +4146,6 @@ def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
     elif is_dry_run:
         status_msg = "✅ DRY RUN PREVIEW COMPLETE"
         status_color = "green"
-    # Check if no files were scanned
     elif files_scanned == 0:
         status_msg = "❌ NO FILES SCANNED"
         status_color = "red"
@@ -4244,8 +4157,7 @@ def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
     elif unanalyzed:
         status_msg = "⚠️ SOME FILES WERE NOT ANALYZED" if len(coverage) > 1 else "⚠️ NO FILES ANALYZED"
         status_color = "yellow"
-    elif visible_issues:
-        # Only info/debug issues
+    elif visible:
         status_msg = "[i] INFORMATIONAL FINDINGS"
         status_color = "blue"
     else:
@@ -4368,32 +4280,16 @@ def _get_issue_attr(issue: dict[str, Any] | Any, attr: str, default: Any = None)
         return getattr(issue, attr, default)
 
 
-def _format_issue(
-    issue: dict[str, Any] | Any,
-    output_lines: list[str],
-    severity: str,
-) -> None:
-    """Format a single issue with proper indentation and styling"""
+def _format_issue(issue: Any, output_lines: list[str], prefix: str) -> None:
+    """Format a single issue with proper indentation and styling."""
     message = _escape_terminal_text(_get_issue_attr(issue, "message", "Unknown issue"))
     location = _escape_terminal_text(_get_issue_attr(issue, "location", ""))
-
-    # Icon based on severity
-    icons = {
-        "critical": "    └─ 🚨",
-        "warning": "    └─ ⚠️ ",
-        "info": "    └─ [i] ",
-        "debug": "    └─ 🐛",
-    }
-
-    # Build the issue line
-    icon = icons.get(severity, "    └─ ")
-
     if location:
         location_str = style_text(f"[{location}]", fg="cyan", bold=True)
-        output_lines.append(f"{icon} {location_str}")
+        output_lines.append(f"{prefix}{location_str}")
         output_lines.append(f"       {style_text(message, fg='bright_white')}")
     else:
-        output_lines.append(f"{icon} {style_text(message, fg='bright_white')}")
+        output_lines.append(f"{prefix}{style_text(message, fg='bright_white')}")
 
     # Add "Why" explanation if available
     why = _get_issue_attr(issue, "why")
@@ -4403,12 +4299,7 @@ def _format_issue(
         # Wrap long explanations
         import textwrap
 
-        wrapped_why = textwrap.fill(
-            why_text,
-            width=65,
-            initial_indent="",
-            subsequent_indent="           ",
-        )
+        wrapped_why = textwrap.fill(why_text, width=65, subsequent_indent="           ")
         output_lines.append(f"       {why_label} {wrapped_why}")
 
     # Add details if available
