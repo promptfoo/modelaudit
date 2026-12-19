@@ -6,6 +6,7 @@ import io
 import json
 import lzma
 import os
+import pickle
 import stat
 import struct
 import tarfile
@@ -197,6 +198,22 @@ def _build_malicious_tf_metagraph() -> bytes:
 
 def _build_malicious_tf_savedmodel() -> bytes:
     return build_tf_savedmodel(None, "PyFunc", "owner")
+
+
+def test_archive_symlink_policies_are_independent() -> None:
+    """A ZIP policy override must not weaken TAR checks or alter another scanner."""
+    from modelaudit.scanners import oci_layer_scanner, pytorch_zip_scanner, tar_scanner, torchserve_mar_scanner
+
+    policies = [
+        zip_scanner_module.CRITICAL_SYSTEM_PATHS,
+        tar_scanner.CRITICAL_SYSTEM_PATHS,
+        oci_layer_scanner.CRITICAL_SYSTEM_PATHS,
+        torchserve_mar_scanner.CRITICAL_SYSTEM_PATHS,
+    ]
+    assert all(
+        isinstance(policy, list) and tuple(policy) == pytorch_zip_scanner.CRITICAL_SYSTEM_PATHS for policy in policies
+    )
+    assert len({id(policy) for policy in policies}) == len(policies)
 
 
 def test_rewrite_extracted_member_location_preserves_scanner_specific_suffix_policy() -> None:
@@ -6214,6 +6231,26 @@ class TestZipScanner:
             }
         ]
 
+    def test_nested_zip_inherits_deferred_entry_policy_with_file_limit(self, tmp_path: Path) -> None:
+        class DeferredPolicy(dict[str, Any]):
+            def get(self, key: str, default: Any = None) -> Any:
+                if key == "max_entry_size":
+                    self.update(max_entry_size=65536, max_zip_depth=1)
+                return super().get(key, default)
+
+        nested = io.BytesIO()
+        with zipfile.ZipFile(nested, "w") as inner:
+            inner.writestr("payload.txt", b"benign data")
+        path = tmp_path / "outer.zip"
+        with zipfile.ZipFile(path, "w") as outer:
+            outer.writestr("nested.zip", nested.getvalue())
+
+        scanner = ZipScanner(config=DeferredPolicy(max_file_size=1024 * 1024))
+        result = scanner.scan(str(path))
+        assert not result.success
+        assert result.metadata["analysis_incomplete"] is True
+        assert any(issue.rule_code == "S410" for issue in result.issues)
+
     def test_max_depth_limit_on_extensionless_nested_zip_chain(self, tmp_path: Path) -> None:
         """Extensionless nested ZIP chains should still honor max_zip_depth."""
         nested_zip_bytes = io.BytesIO()
@@ -7866,6 +7903,26 @@ class TestZipScanner:
         """An unlimited top-level file-size config should not hide explicit ZIP entry limits."""
         assert ZipScanner(config={"max_file_size": 0, "max_entry_size": 128})._get_max_entry_size() == 128
 
+    def test_zip_preserves_deferred_entry_limit_for_nested_tar(self, tmp_path: Path) -> None:
+        class LazyLimits(dict[str, Any]):
+            def get(self, key: str, default: Any = None) -> Any:
+                if key == "max_entry_size":
+                    self[key] = 64
+                return super().get(key, default)
+
+        inner = io.BytesIO()
+        with tarfile.open(fileobj=inner, mode="w") as tar:
+            member = tarfile.TarInfo("inner.txt")
+            member.size = 128
+            tar.addfile(member, io.BytesIO(b"x" * member.size))
+        path = tmp_path / "outer.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("bundle.tar", inner.getvalue())
+
+        result = ZipScanner(config=LazyLimits(max_file_size=32768)).scan(str(path))
+        assert not result.success
+        assert "tar_entry_extraction_incomplete" in result.metadata["scan_outcome_reasons"]
+
     def test_aggregate_uncompressed_size_limit_fails_before_extraction(self, tmp_path: Path) -> None:
         """Small entries split across a ZIP should still be bounded by an aggregate budget."""
         archive_path = tmp_path / "split_budget.zip"
@@ -8567,7 +8624,6 @@ class TestZipScanner:
 
     def test_scan_zip_with_multiple_model_formats(self, tmp_path: Path) -> None:
         """ZIP containing multiple model-format files should scan all of them."""
-        import pickle
 
         archive_path = tmp_path / "multi_format.zip"
 
@@ -8592,7 +8648,6 @@ class TestZipScanner:
 
     def test_scan_zip_with_very_long_filename(self, tmp_path: Path) -> None:
         """ZIP entries with very long filenames should be handled without crashing."""
-        import pickle
 
         archive_path = tmp_path / "long_name.zip"
         long_name = "a" * 200 + ".pkl"  # 204-character filename
@@ -8950,6 +9005,31 @@ def _assert_nested_mxnet_routing_incomplete(extracted_member: Path) -> None:
     assert result.metadata["operational_error_reason"] == "mxnet_symbol_routing_incomplete"
 
 
+@pytest.mark.parametrize(("payload", "dangerous"), [(b"cos\nsystem\n.", True), (b"\x80\x02N.", False)])
+def test_zip_tar_pickle_preserves_member_context(tmp_path: Path, payload: bytes, dangerous: bool) -> None:
+    inner = io.BytesIO()
+    with tarfile.open(fileobj=inner, mode="w") as tar:
+        member = tarfile.TarInfo("weights.pkl")
+        member.size = len(payload)
+        tar.addfile(member, io.BytesIO(payload))
+    path = tmp_path / "outer.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("inner.tar", inner.getvalue())
+
+    result = ZipScanner({"cache_enabled": False}).scan(str(path))
+
+    if not dangerous:
+        assert result.success
+        assert not result.issues
+        return
+    findings = [issue for issue in result.issues if issue.severity == IssueSeverity.CRITICAL]
+    assert findings
+    for finding in findings:
+        assert finding.location == f"{path}:inner.tar:weights.pkl"
+        assert finding.details["zip_entry"] == "inner.tar"
+        assert finding.details["tar_entry"] == "weights.pkl"
+
+
 @pytest.mark.parametrize(
     ("offset", "signature", "outcome", "reads"),
     [
@@ -8989,3 +9069,16 @@ def test_executable_signature_rejects_nonseekable_member_before_read(monkeypatch
     monkeypatch.setattr(archive_member_security, "open", open_member, raising=False)
     assert archive_member_security.probe_executable_archive_member_content("member") == "absent"
     assert archive_member_security.executable_archive_member_content_rule_code("member") == "S502"
+
+
+def test_renamed_zip_scanner_keeps_format_in_depth_report(tmp_path: Path) -> None:
+    class CustomScanner(ZipScanner):
+        name = "custom"
+
+    path = tmp_path / "model.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("model.txt", b"hello")
+
+    result = CustomScanner({"max_zip_depth": 0}).scan(str(path))
+    assert "zip_depth_limit" in result.metadata["scan_outcome_reasons"]
+    assert any(check.name == "ZIP Depth Bomb Protection" for check in result.checks)
