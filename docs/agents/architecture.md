@@ -52,22 +52,19 @@ class MyScanner(BaseScanner):
 
 ## Scanner Registration
 
-Scanners are registered lazily via `ScannerRegistry` in `modelaudit/scanners/__init__.py`. Add static metadata to `modelaudit/scanner_registry_metadata.py`:
+Scanners are registered lazily via `ScannerRegistry` in `modelaudit/scanners/__init__.py`. Add a typed descriptor to `modelaudit/scanner_registry_metadata.py`. By default, ID `my` loads `modelaudit.scanners.my_scanner`. Use `module=` for exceptions.
 
 ```python
-"my_scanner": {
-    "module": "modelaudit.scanners.my_scanner",
-    "class": "MyScanner",
-    "description": "Scans My format",
-    "extensions": [".my"],
-    "header_formats": ["my_magic"],  # Optional aliases from detect_file_format()
-    "content_routed_extensions": [".zip"],  # Optional suffixes gated by can_handle()
-    "scanner_only_extensions": [".alt"],  # Optional intentional class-vs-routing differences
-    "content_routed_filenames": ["readme"],  # Optional extensionless filename routes
-    "priority": 10,
-    "dependencies": [],
-    "numpy_sensitive": False,
-}
+"my": _scanner(
+    "MyScanner",
+    [".my"],
+    "Scans My format",
+    priority=10,
+    header_formats=["my_magic"],  # Optional aliases from detect_file_format()
+    content_routed_extensions=[".zip"],  # Optional suffixes gated by can_handle()
+    scanner_only_extensions=[".alt"],  # Optional intentional class-vs-routing differences
+    content_routed_filenames=["readme"],  # Optional extensionless filename routes
+),
 ```
 
 ## Issue Reporting
