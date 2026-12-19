@@ -1,1 +1,1 @@
-Embedded Python analysis tracks callbacks through mixed assignments and conditional writes.
+Embedded Python analysis tracks callbacks through mixed assignments, ordered function arguments and exception handlers. When nested calls exceed the tracking limit, analysis reports incomplete coverage and continues inspecting later statements.
