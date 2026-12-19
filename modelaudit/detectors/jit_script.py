@@ -1196,13 +1196,7 @@ def _unsafe_typed_member_aliases(
             _replay_static_update_items(update, record_item, invalidate_unknown)
 
         reference = _simple_reference_name(call.func)
-        evicted_name = _static_sys_modules_eviction_name(
-            call,
-            set(sys_aliases),
-            set(sys_modules_aliases),
-            set(sys_modules_pop_aliases),
-            set(sys_modules_clear_aliases),
-        )
+        evicted_name = module_aliases.eviction(call)
         if evicted_name is not None:
             invalidate_cached_typed_identity(evicted_name)
             return
@@ -8187,37 +8181,6 @@ def _static_getattr_member_name(node: ast.AST) -> str | None:
     return member_name if len(member_name) <= 256 else None
 
 
-def _static_sys_modules_eviction_name(
-    call: ast.Call,
-    sys_aliases: set[str],
-    modules_aliases: set[str],
-    pop_aliases: set[str],
-    clear_aliases: set[str],
-) -> str | None:
-    if isinstance(call.func, ast.Name):
-        if call.func.id in clear_aliases:
-            return "*"
-        if call.func.id in pop_aliases and (module_node := _static_call_argument(call, 0)) is not None:
-            return _static_getattr_member_name(module_node)
-        return None
-    if not isinstance(call.func, ast.Attribute):
-        return None
-    is_modules_mapping = (isinstance(call.func.value, ast.Name) and call.func.value.id in modules_aliases) or (
-        isinstance(call.func.value, ast.Attribute)
-        and call.func.value.attr == "modules"
-        and isinstance(call.func.value.value, ast.Name)
-        and call.func.value.value.id in sys_aliases
-    )
-    if not is_modules_mapping:
-        return None
-    if call.func.attr == "clear":
-        return "*"
-    module_node = _static_call_argument(call, 0)
-    if call.func.attr not in {"pop", "__delitem__"} or module_node is None:
-        return None
-    return _static_getattr_member_name(module_node)
-
-
 def _static_call_argument(call: ast.Call, position: int, keyword: str | None = None) -> ast.AST | None:
     if position < len(call.args):
         argument = call.args[position]
@@ -8255,72 +8218,6 @@ def _deterministic_named_expressions(
         ),
         key=lambda node: (node.lineno, node.col_offset),
     )
-
-
-def _prior_deterministic_named_expressions(
-    expression: ast.AST,
-    call: ast.Call,
-    *,
-    eager_generator_consumers: dict[str, str] | None = None,
-) -> list[ast.NamedExpr]:
-    call_position = (getattr(call, "lineno", 0), getattr(call, "col_offset", 0))
-    return [
-        node
-        for node in _deterministic_named_expressions(
-            expression,
-            eager_generator_consumers=eager_generator_consumers,
-        )
-        if (
-            getattr(node, "end_lineno", getattr(node, "lineno", 0)),
-            getattr(node, "end_col_offset", getattr(node, "col_offset", 0)),
-        )
-        <= call_position
-    ]
-
-
-def _reload_aliases_before_call(
-    expression: ast.AST,
-    call: ast.Call,
-    aliases_before: frozenset[str],
-    importlib_aliases: set[str],
-    *,
-    eager_generator_consumers: dict[str, str] | None = None,
-) -> frozenset[str]:
-    aliases = set(aliases_before)
-    for named_expression in _prior_deterministic_named_expressions(
-        expression,
-        call,
-        eager_generator_consumers=eager_generator_consumers,
-    ):
-        reference = _simple_reference_name(named_expression.value)
-        aliases.discard(named_expression.target.id)
-        if reference in aliases or (
-            reference is not None
-            and reference.endswith(".reload")
-            and reference.removesuffix(".reload") in importlib_aliases
-        ):
-            aliases.add(named_expression.target.id)
-    return frozenset(aliases)
-
-
-def _name_aliases_before_call(
-    expression: ast.AST,
-    call: ast.Call,
-    aliases_before: Mapping[str, _ContainerValue],
-    *,
-    eager_generator_consumers: dict[str, str] | None = None,
-) -> dict[str, _ContainerValue]:
-    aliases = dict(aliases_before)
-    for named_expression in _prior_deterministic_named_expressions(
-        expression,
-        call,
-        eager_generator_consumers=eager_generator_consumers,
-    ):
-        value = aliases.get(named_expression.value.id) if isinstance(named_expression.value, ast.Name) else None
-        aliases.pop(named_expression.target.id, None)
-        if value is not None:
-            aliases[named_expression.target.id] = value
-    return aliases
 
 
 class _ModuleAliases(NamedTuple):
@@ -8368,21 +8265,68 @@ class _ModuleAliases(NamedTuple):
         else:
             _module_alias_clearer(*self)(target)
 
+    def eviction(self, call: ast.Call) -> str | None:
+        if isinstance(call.func, ast.Name):
+            if call.func.id in self.clear:
+                return "*"
+            if call.func.id not in self.pop:
+                return None
+        elif isinstance(call.func, ast.Attribute) and _is_sys_modules_mapping(call.func.value, self.sys, self.modules):
+            if call.func.attr == "clear":
+                return "*"
+            if call.func.attr not in {"pop", "__delitem__"}:
+                return None
+        else:
+            return None
+        argument = _static_call_argument(call, 0)
+        return _static_getattr_member_name(argument) if argument is not None else None
 
-def _module_helper_aliases_before_call(
-    expression: ast.AST,
-    call: ast.Call,
-    before: _ModuleAliases,
-    *,
-    eager_generator_consumers: dict[str, str] | None = None,
-) -> _ModuleAliases:
-    active = before.snapshot()
-    for named_expression in _prior_deterministic_named_expressions(
-        expression, call, eager_generator_consumers=eager_generator_consumers
-    ):
-        # Each walrus resolves against the live aliases after clearing its target.
-        active.bind(named_expression.target, named_expression.value, active)
-    return active
+
+class _CallBindings:
+    """Replay only assignments known to execute before this call, in source order."""
+
+    def __init__(self, assignments: list[ast.NamedExpr], call: ast.Call) -> None:
+        call_position = (getattr(call, "lineno", 0), getattr(call, "col_offset", 0))
+        self.prior = [
+            node
+            for node in assignments
+            if (
+                getattr(node, "end_lineno", getattr(node, "lineno", 0)),
+                getattr(node, "end_col_offset", getattr(node, "col_offset", 0)),
+            )
+            <= call_position
+        ]
+
+    def names(self, before: Mapping[str, _ContainerValue]) -> dict[str, _ContainerValue]:
+        aliases = dict(before)
+        for node in self.prior:
+            value = aliases.get(node.value.id) if isinstance(node.value, ast.Name) else None
+            if value is None:
+                aliases.pop(node.target.id, None)
+            else:
+                aliases[node.target.id] = value
+        return aliases
+
+    def modules(self, before: _ModuleAliases, reload_before: frozenset[str]) -> tuple[_ModuleAliases, set[str]]:
+        active = before.snapshot()
+        for node in self.prior:
+            # Each walrus resolves against the live aliases after clearing its target.
+            active.bind(node.target, node.value, active)
+        # Reload bindings depend on the resulting importlib names.
+        reloads = set(reload_before)
+        for node in self.prior:
+            reference = _simple_reference_name(node.value)
+            reloads.discard(node.target.id)
+            if _is_reload(reference, reloads, active):
+                reloads.add(node.target.id)
+        return active, reloads
+
+
+def _is_reload(reference: str | None, reloads: Collection[str], modules: _ModuleAliases) -> bool:
+    return reference is not None and (
+        reference in reloads
+        or (reference.endswith(".reload") and reference.removesuffix(".reload") in modules.importlib)
+    )
 
 
 def _line_calls_priority_alias(code_line: bytes, aliases: frozenset[bytes]) -> bool:
@@ -11139,29 +11083,15 @@ def _compact_snippet_runpy_print_overwrite_calls(
             expression_mapping_aliases = (
                 mapping_aliases_before if isinstance(statement, ast.Assign) else mapping_aliases
             )
+            assignments = _deterministic_named_expressions(value)
             for node in _deterministically_executed_expression_calls(value):
                 reference = _simple_reference_name(node.func)
-                active_runpy_alias_ids = _name_aliases_before_call(value, node, expression_runpy_alias_ids)
-                active_mapping_aliases = _name_aliases_before_call(value, node, expression_mapping_aliases)
-                (
-                    active_sys_aliases,
-                    active_sys_modules_aliases,
-                    active_sys_modules_pop_aliases,
-                    active_sys_modules_clear_aliases,
-                    active_importlib_aliases,
-                ) = _module_helper_aliases_before_call(
-                    value,
-                    node,
-                    module_aliases_before,
-                )
-                active_reload_aliases = _reload_aliases_before_call(
-                    value,
-                    node,
-                    reload_aliases_before,
-                    set(active_importlib_aliases),
-                )
+                bindings = _CallBindings(assignments, node)
+                active_runpy_alias_ids = bindings.names(expression_runpy_alias_ids)
+                active_mapping_aliases = bindings.names(expression_mapping_aliases)
+                active_modules, active_reload_aliases = bindings.modules(module_aliases_before, reload_aliases_before)
                 if _invalidate_sys_modules_update(
-                    node, active_sys_aliases, active_sys_modules_aliases, invalidate_cached_runpy_name
+                    node, active_modules.sys, active_modules.modules, invalidate_cached_runpy_name
                 ):
                     continue
                 if (
@@ -11182,24 +11112,11 @@ def _compact_snippet_runpy_print_overwrite_calls(
                     (reload_argument := _static_call_argument(node, 0, "module")) is not None
                     and isinstance(reload_argument, ast.Name)
                     and (module_id := active_runpy_alias_ids.get(reload_argument.id)) is not None
-                    and (
-                        reference in active_reload_aliases
-                        or (
-                            reference is not None
-                            and reference.endswith(".reload")
-                            and reference.removesuffix(".reload") in active_importlib_aliases
-                        )
-                    )
+                    and _is_reload(reference, active_reload_aliases, active_modules)
                 ):
                     invalidate_module(module_id)
                     continue
-                evicted_name = _static_sys_modules_eviction_name(
-                    node,
-                    set(active_sys_aliases),
-                    set(active_sys_modules_aliases),
-                    set(active_sys_modules_pop_aliases),
-                    set(active_sys_modules_clear_aliases),
-                )
+                evicted_name = active_modules.eviction(node)
                 if evicted_name in {"runpy", "*"}:
                     cached_runpy_id = None
                     continue
@@ -11253,7 +11170,7 @@ def _compact_snippet_runpy_print_overwrite_calls(
                         suppressed_calls.add((f"runpy.{node.func.attr}", "S108"))
                     elif node.func.attr in _RUNPY_PRIORITY_MEMBER_NAMES:
                         unsafe_called_members.add(node.func.attr)
-            for named_expression in _deterministic_named_expressions(value):
+            for named_expression in assignments:
                 module_aliases.bind(
                     named_expression.target, named_expression.value, module_aliases_before, dotted_importlib=True
                 )
@@ -11908,20 +11825,22 @@ def _compact_snippet_typed_print_overwrite_replay(
             },
         }
 
-    def expression_eager_generator_consumer_aliases(expression: ast.AST) -> dict[str, str]:
+    def expression_bindings(expression: ast.AST) -> tuple[dict[str, str], list[ast.NamedExpr]]:
         consumers = active_eager_generator_consumer_aliases()
+        if not any(isinstance(node, ast.NamedExpr) for node in ast.walk(expression)):
+            return consumers, []
         aliases_before = dict.fromkeys(active_print_builtins_aliases | eager_builtins_aliases, True)
+        assignments = _deterministic_named_expressions(expression, eager_generator_consumers=consumers)
         for node in ast.walk(expression):
             if not isinstance(node, ast.Call):
                 continue
-            active_aliases = _name_aliases_before_call(
-                expression,
-                node,
-                aliases_before,
-                eager_generator_consumers=consumers,
-            )
+            active_aliases = _CallBindings(assignments, node).names(aliases_before)
+            # Only a new consumer can make another generator execute.
+            before = len(consumers)
             consumers.update(active_eager_generator_consumer_aliases(active_aliases))
-        return consumers
+            if len(consumers) != before:
+                assignments = _deterministic_named_expressions(expression, eager_generator_consumers=consumers)
+        return consumers, assignments
 
     def is_conditionally_evaluated_typed_call(node: ast.AST) -> bool:
         def generator_reaches_node_unconditionally(generator_expression: ast.GeneratorExp) -> bool:
@@ -11952,11 +11871,10 @@ def _compact_snippet_typed_print_overwrite_replay(
                 expression: ast.AST = outer_call
                 while expression in parents and not isinstance(parents[expression], ast.stmt):
                     expression = parents[expression]
-                active_builtins_aliases: Collection[str] = _name_aliases_before_call(
-                    expression,
-                    outer_call,
-                    dict.fromkeys(active_print_builtins_aliases, True),
-                    eager_generator_consumers=expression_eager_generator_consumer_aliases(expression),
+                _, assignments = expression_bindings(expression)
+                bindings = _CallBindings(assignments, outer_call)
+                active_builtins_aliases: Collection[str] = bindings.names(
+                    dict.fromkeys(active_print_builtins_aliases, True)
                 ).keys()
             else:
                 active_builtins_aliases = ()
@@ -12374,16 +12292,12 @@ def _compact_snippet_typed_print_overwrite_replay(
     ) -> None:
         payload = ast.Tuple(elts=[*call.args, *(keyword.value for keyword in call.keywords)])
         eager_generator_consumers = active_eager_generator_consumer_aliases()
+        assignments = _deterministic_named_expressions(payload, eager_generator_consumers=eager_generator_consumers)
         for nested_call in _deterministically_executed_expression_calls(
             payload,
             eager_generator_consumers=eager_generator_consumers,
         ):
-            aliases_before_call = _name_aliases_before_call(
-                payload,
-                nested_call,
-                active_aliases,
-                eager_generator_consumers=eager_generator_consumers,
-            )
+            aliases_before_call = _CallBindings(assignments, nested_call).names(active_aliases)
             record_typed_call(nested_call, aliases_before_call)
 
     def record_builtins_helper_assignment(
@@ -13400,49 +13314,17 @@ def _compact_snippet_typed_print_overwrite_replay(
             expression_mapping_aliases = (
                 mapping_aliases_before if isinstance(statement, (ast.Assign, ast.AnnAssign)) else mapping_aliases
             )
-            eager_generator_consumers = expression_eager_generator_consumer_aliases(value)
+            eager_generator_consumers, assignments = expression_bindings(value)
             for node in _deterministically_executed_expression_calls(
                 value,
                 eager_generator_consumers=eager_generator_consumers,
             ):
                 reference = _simple_reference_name(node.func)
-                active_typed_aliases = _name_aliases_before_call(
-                    value,
-                    node,
-                    expression_typed_aliases,
-                    eager_generator_consumers=eager_generator_consumers,
-                )
-                active_typed_member_callable_aliases = _name_aliases_before_call(
-                    value,
-                    node,
-                    expression_typed_member_callable_aliases,
-                    eager_generator_consumers=eager_generator_consumers,
-                )
-                active_mapping_aliases = _name_aliases_before_call(
-                    value,
-                    node,
-                    expression_mapping_aliases,
-                    eager_generator_consumers=eager_generator_consumers,
-                )
-                (
-                    active_sys_aliases,
-                    active_sys_modules_aliases,
-                    active_sys_modules_pop_aliases,
-                    active_sys_modules_clear_aliases,
-                    active_importlib_aliases,
-                ) = _module_helper_aliases_before_call(
-                    value,
-                    node,
-                    module_aliases_before,
-                    eager_generator_consumers=eager_generator_consumers,
-                )
-                active_reload_aliases = _reload_aliases_before_call(
-                    value,
-                    node,
-                    reload_aliases_before,
-                    set(active_importlib_aliases),
-                    eager_generator_consumers=eager_generator_consumers,
-                )
+                bindings = _CallBindings(assignments, node)
+                active_typed_aliases = bindings.names(expression_typed_aliases)
+                active_typed_member_callable_aliases = bindings.names(expression_typed_member_callable_aliases)
+                active_mapping_aliases = bindings.names(expression_mapping_aliases)
+                active_modules, active_reload_aliases = bindings.modules(module_aliases_before, reload_aliases_before)
                 record_typed_call(node, active_typed_aliases)
                 if isinstance(node.func, ast.Name) and node.func.id in active_typed_member_callable_aliases:
                     for owner_name_value, imported_member_name, imported_safe in active_typed_member_callable_aliases[
@@ -13454,8 +13336,8 @@ def _compact_snippet_typed_print_overwrite_replay(
                             unsafe_called_members.add((owner_name_value, imported_member_name))
                 if _invalidate_sys_modules_update(
                     node,
-                    active_sys_aliases,
-                    active_sys_modules_aliases,
+                    active_modules.sys,
+                    active_modules.modules,
                     invalidate_cached_module_name,
                     cached_modules=cached_typed_identities,
                 ):
@@ -13464,24 +13346,11 @@ def _compact_snippet_typed_print_overwrite_replay(
                     (reload_argument := _static_call_argument(node, 0, "module")) is not None
                     and isinstance(reload_argument, ast.Name)
                     and reload_argument.id in active_typed_aliases
-                    and (
-                        reference in active_reload_aliases
-                        or (
-                            reference is not None
-                            and reference.endswith(".reload")
-                            and reference.removesuffix(".reload") in active_importlib_aliases
-                        )
-                    )
+                    and _is_reload(reference, active_reload_aliases, active_modules)
                 ):
                     reload_owner = active_typed_aliases[reload_argument.id]
                     safe_members.difference_update({member for member in safe_members if member[0] == reload_owner})
-                evicted_owner = _static_sys_modules_eviction_name(
-                    node,
-                    set(active_sys_aliases),
-                    set(active_sys_modules_aliases),
-                    set(active_sys_modules_pop_aliases),
-                    set(active_sys_modules_clear_aliases),
-                )
+                evicted_owner = active_modules.eviction(node)
                 if evicted_owner == "*":
                     cached_typed_identities.clear()
                     continue
@@ -13574,43 +13443,27 @@ def _compact_snippet_typed_print_overwrite_replay(
                         conditional=is_conditionally_evaluated_typed_call(node),
                     )
                     continue
-                if (
-                    active_dict_update_reference(reference)
-                    and node.args
-                    and (
-                        update_owner := owner_name(
-                            node.args[0],
-                            active_mapping_aliases,
-                            active_typed_aliases,
+                # Dict descriptors take the mapping as the first argument. Aliases
+                # can be shadowed, so keep their proof separate from bound methods.
+                if active_dict_update_reference(reference) and node.args:
+                    update_owner = owner_name(node.args[0], active_mapping_aliases, active_typed_aliases)
+                    if update_owner is not None:
+                        record_nested_typed_calls(node, active_typed_aliases)
+                        record_update(
+                            update_owner,
+                            node,
+                            conditional=(
+                                is_conditionally_evaluated_typed_call(node)
+                                or uncertain_dict_mutator_reference(reference)
+                            ),
                         )
-                    )
-                    is not None
-                ):
-                    record_nested_typed_calls(node, active_typed_aliases)
-                    record_update(
-                        update_owner,
-                        node,
-                        conditional=(
-                            is_conditionally_evaluated_typed_call(node) or uncertain_dict_mutator_reference(reference)
-                        ),
-                    )
-                    continue
+                        continue
                 if active_dict_setitem_reference(reference) and len(node.args) >= 3:
-                    if (
-                        setitem_owner := owner_name(
-                            node.args[0],
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    ) is not None:
+                    setitem_owner = owner_name(node.args[0], active_mapping_aliases, active_typed_aliases)
+                    if setitem_owner is not None:
                         member_name = _static_getattr_member_name(node.args[1])
                         if member_name is None:
-                            safe_members.difference_update(
-                                {member for member in safe_members if member[0] == setitem_owner}
-                            )
-                            deleted_members.difference_update(
-                                {member for member in deleted_members if member[0] == setitem_owner}
-                            )
+                            invalidate_owner_state(setitem_owner)
                         else:
                             record_member(
                                 setitem_owner,
@@ -13632,108 +13485,35 @@ def _compact_snippet_typed_print_overwrite_replay(
                         ),
                     )
                     continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "clear"
-                    and (
-                        clear_owner := owner_name(
-                            node.func.value,
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    )
-                    is not None
-                ):
-                    invalidate_owner_state(clear_owner)
+
+                if not isinstance(node.func, ast.Attribute):
                     continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr in {"update", "__ior__"}
-                    and (
-                        update_owner := owner_name(
-                            node.func.value,
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    )
-                    is not None
-                ):
+                method = node.func.attr
+                if method not in {"clear", "update", "__ior__", "__setitem__", "setdefault", "pop", "__delitem__"}:
+                    continue
+                mapping_owner = owner_name(node.func.value, active_mapping_aliases, active_typed_aliases)
+                if mapping_owner is None:
+                    continue
+                if method == "clear":
+                    invalidate_owner_state(mapping_owner)
+                elif method in {"update", "__ior__"}:
                     record_nested_typed_calls(node, active_typed_aliases)
-                    record_update(
-                        update_owner,
-                        node,
-                        conditional=is_conditionally_evaluated_typed_call(node),
-                    )
-                    continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "__setitem__"
-                    and (
-                        setitem_owner := owner_name(
-                            node.func.value,
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    )
-                    is not None
-                    and len(node.args) >= 2
-                ):
+                    record_update(mapping_owner, node, conditional=is_conditionally_evaluated_typed_call(node))
+                elif method in {"__setitem__", "setdefault"} and len(node.args) >= 2:
                     member_name = _static_getattr_member_name(node.args[0])
-                    if member_name is None:
-                        safe_members.difference_update(
-                            {member for member in safe_members if member[0] == setitem_owner}
-                        )
-                        deleted_members.difference_update(
-                            {member for member in deleted_members if member[0] == setitem_owner}
-                        )
+                    if method == "__setitem__" and member_name is None:
+                        invalidate_owner_state(mapping_owner)
                     else:
-                        record_member(
-                            setitem_owner,
+                        write_member = record_member if method == "__setitem__" else record_member_setdefault
+                        write_member(
+                            mapping_owner,
                             member_name,
                             node.args[1],
                             conditional=is_conditionally_evaluated_typed_call(node),
                         )
-                    continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "setdefault"
-                    and (
-                        setdefault_owner := owner_name(
-                            node.func.value,
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    )
-                    is not None
-                    and len(node.args) >= 2
-                ):
-                    record_member_setdefault(
-                        setdefault_owner,
-                        _static_getattr_member_name(node.args[0]),
-                        node.args[1],
-                        conditional=is_conditionally_evaluated_typed_call(node),
-                    )
-                    continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr in {"pop", "__delitem__"}
-                    and (
-                        delete_owner := owner_name(
-                            node.func.value,
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    )
-                    is not None
-                    and node.args
-                    and not is_conditionally_evaluated_typed_call(node)
-                ):
-                    record_member_delete(delete_owner, _static_getattr_member_name(node.args[0]))
-                    continue
-            for named_expression in _deterministic_named_expressions(
-                value,
-                eager_generator_consumers=eager_generator_consumers,
-            ):
+                elif method in {"pop", "__delitem__"} and node.args and not is_conditionally_evaluated_typed_call(node):
+                    record_member_delete(mapping_owner, _static_getattr_member_name(node.args[0]))
+            for named_expression in assignments:
                 target_name = named_expression.target.id
                 canonical_module = expression_typed_aliases.get(_simple_reference_name(named_expression.value) or "")
                 if canonical_module is None:
@@ -14386,15 +14166,12 @@ def _compact_snippet_inactive_restore_high_risk_calls(
             _update_compact_runpy_aliases(statement, runpy_aliases)
             _update_compact_runpy_aliases(statement, proven_runpy_aliases, for_suppression=True)
             continue
+        assignments = _deterministic_named_expressions(statement)
         for node in ast.walk(statement):
             if not isinstance(node, ast.Call):
                 continue
             conditionally_evaluated = _is_conditionally_evaluated_expression(node, parents)
-            active_runpy_aliases = _name_aliases_before_call(
-                statement,
-                node,
-                {alias_name: alias_name for alias_name in runpy_aliases},
-            )
+            active_runpy_aliases = _CallBindings(assignments, node).names({name: name for name in runpy_aliases})
             if isinstance(node.func, ast.Name) and node.func.id in dangerous_runpy_value_names:
                 member_name = dangerous_runpy_value_names[node.func.id]
                 high_risk_calls.add((f"runpy.{member_name}", "S108"))

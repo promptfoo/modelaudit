@@ -10571,3 +10571,22 @@ def test_incomplete_framed_snippet_keeps_later_findings(monkeypatch: pytest.Monk
     findings = JITScriptDetector().scan_model(first + second, "onnx")
     assert any(f.details.get("reason") == "jit_sequence_work_limit" for f in findings)
     assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in findings) == (later == b"eval")
+
+
+@pytest.mark.parametrize("prefix", ["", "(x := 1),"])
+def test_many_calls_share_assignment_analysis(monkeypatch: pytest.MonkeyPatch, prefix: str) -> None:
+    source = "import webbrowser as wb\n(" + prefix + "print(1)," * 64 + "wb.open('payload'))"
+    original = jit_script_module._deterministic_named_expressions
+    visits = 0
+
+    def counted(expression: ast.AST, **kwargs: Any) -> list[ast.NamedExpr]:
+        nonlocal visits
+        if isinstance(expression, ast.Tuple):
+            visits += 1
+        return original(expression, **kwargs)
+
+    monkeypatch.setattr(jit_script_module, "_deterministic_named_expressions", counted)
+    _, detected = jit_script_module._compact_snippet_typed_print_overwrite_replay(source)
+
+    assert ("webbrowser.open", "S109") in detected
+    assert visits <= 2  # The number of replays must not grow with the number of calls.
