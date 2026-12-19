@@ -118,3 +118,111 @@ def test_editing_restored_fingerprints_preserves_the_cached_snapshot() -> None:
 
     assert fingerprints["module.py"]["sha256"] == "a" * 64
     assert "_private_metadata" not in scan_result_to_dict(restored)
+
+
+def test_cache_preserves_legacy_details_and_distinct_missing_severities() -> None:
+    class LegacyDetails:
+        def model_dump(self) -> None:
+            raise ValueError("unsupported")
+
+        def dict(self) -> dict[str, str]:
+            return {"global": "os.system"}
+
+    record = {"details": LegacyDetails(), "status": "fail", "rule_code": "S201"}
+    restored = scan_result_from_dict({"checks": [record], "issues": [record]})
+    issue, check = restored.issues[0], restored.checks[0]
+    assert issue.details == check.details == {"global": "os.system"}
+    assert issue.rule_code == check.rule_code == "S201"
+    assert issue.severity == IssueSeverity.INFO
+    assert check.severity is None
+    assert check.status == CheckStatus.FAILED
+
+
+def test_cache_restores_findings_with_unhashable_text_labels() -> None:
+    class Label(str):
+        def __eq__(self, other: object) -> bool:
+            return {"danger": "critical", "stop": "failed"}.get(super().__str__(), super().__str__()) == other
+
+        def __str__(self) -> str:
+            return self
+
+        def lower(self) -> str:
+            return Label(super().lower())
+
+    record = {"severity": Label("CRITICAL"), "status": Label("FAILED"), "rule_code": "S201"}
+    result = scan_result_from_dict({"issues": [record], "checks": [record]})
+    assert result.issues[0].severity is IssueSeverity.CRITICAL
+    assert result.checks[0].status is CheckStatus.FAILED
+    assert result.checks[0].severity is IssueSeverity.CRITICAL
+
+    wrapped = {"severity": Label("DANGER"), "status": Label("STOP")}
+    restored = scan_result_from_dict({"issues": [wrapped], "checks": [wrapped]})
+    assert restored.issues[0].severity is IssueSeverity.CRITICAL
+    assert restored.checks[0].status is CheckStatus.FAILED
+
+
+def test_cache_keeps_text_wrapped_by_a_legacy_label() -> None:
+    from collections import UserString
+    from typing import Any
+
+    class Wrapped(str):
+        def __str__(self) -> str:
+            return self
+
+        def lower(self) -> Any:
+            return UserString(super().lower())
+
+    record = {"severity": Wrapped("CRITICAL"), "status": Wrapped("FAILED"), "rule_code": "S201"}
+    result = scan_result_from_dict({"issues": [record], "checks": [record]})
+    assert result.issues[0].severity is IssueSeverity.CRITICAL
+    assert result.checks[0].status is CheckStatus.FAILED
+
+
+def test_lazy_record_labels_are_resolved_before_reading_severity_and_status() -> None:
+    from typing import Any
+
+    class LazyRecord(dict[str, str]):
+        def get(self, key: str, default: Any = None) -> Any:
+            if key == "message":
+                self["severity"] = "critical"
+            if key == "name":
+                self["status"] = "failed"
+            return super().get(key, default)
+
+    result = scan_result_from_dict(
+        {"issues": [LazyRecord(message="unsafe")], "checks": [LazyRecord(name="unsafe", message="unsafe")]}
+    )
+    assert result.has_errors
+    assert result.checks[0].status is CheckStatus.FAILED
+    assert result.checks[0].severity is IssueSeverity.CRITICAL
+
+
+def test_lazy_issue_type_populates_rule_and_timestamp_before_validation() -> None:
+    from typing import Any
+
+    class LazyIssue(dict[str, Any]):
+        def get(self, key: str, default: Any = None) -> Any:
+            if key == "type":
+                self.update(rule_code="S201", timestamp=1_700_000_000)
+            return super().get(key, default)
+
+    issue = LazyIssue(message="Unsafe global", severity="critical", type="unsafe_global", timestamp=None)
+    result = scan_result_from_dict({"issues": [issue]})
+    assert result.has_errors
+    assert result.issues[0].rule_code == "S201"
+    assert result.issues[0].timestamp == 1_700_000_000
+
+
+def test_lazy_check_can_resolve_severity_during_presence_check() -> None:
+    from typing import Any
+
+    class LazyCheck(dict[str, str]):
+        def get(self, key: str, default: Any = None) -> Any:
+            value = super().get(key, default)
+            if key == "severity":
+                self["severity"] = "critical"
+            return value
+
+    check = LazyCheck(status="failed", message="Unsafe global", severity="pending")
+    result = scan_result_from_dict({"checks": [check]})
+    assert result.checks[0].severity is IssueSeverity.CRITICAL

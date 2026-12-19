@@ -1,40 +1,36 @@
-"""Utilities for converting between ScanResult objects and dictionaries.
-
-This module provides functions to convert ScanResult objects to/from dictionary
-representations for caching and serialization purposes. It helps break circular
-import dependencies between core.py and scanners/base.py.
-"""
+"""Restore cached findings without importing scanner implementations."""
 
 import logging
 import time
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from ...scanner_results import ScanResult
+from ...scanner_results import Check, CheckStatus, Issue, IssueSeverity, ScanResult, _deep_mutable_copy
 
 logger = logging.getLogger(__name__)
 
 
-def scan_result_from_dict(result_dict: dict[str, Any]) -> "ScanResult":
-    """
-    Convert a dictionary representation back to a ScanResult object.
+_SEVERITIES = {level.value: level for level in IssueSeverity}
+_SEVERITIES.update(warn=IssueSeverity.WARNING, error=IssueSeverity.CRITICAL, err=IssueSeverity.CRITICAL)
+_STATUSES = {status.value: status for status in CheckStatus}
+_STATUSES.update(error=CheckStatus.FAILED, fail=CheckStatus.FAILED)
 
-    This is used when retrieving cached scan results that were stored as dictionaries.
 
-    Args:
-        result_dict: Dictionary representation of a ScanResult
+def _label_key(value: object, labels: dict[str, Any]) -> str:
+    """Use legacy equality for string wrappers without relying on their hash."""
+    text = str(value).lower()
+    if type(text) is str:
+        return text
+    for key in labels:
+        if key == text:
+            return key
+    return ""
 
-    Returns:
-        Reconstructed ScanResult object
-    """
-    from ...scanner_results import Check, CheckStatus, Issue, IssueSeverity, ScanResult, _deep_mutable_copy
 
-    # Create new ScanResult with the same scanner name
+def scan_result_from_dict(result_dict: dict[str, Any]) -> ScanResult:
+    """Rebuild current and legacy scan records, preserving explicit null end times."""
     scanner_name = result_dict.get("scanner", "cached")
     result = ScanResult(scanner_name=scanner_name)
 
-    # For end_time: preserve None only if it was explicitly stored as None
-    # If missing entirely (common with current to_dict), set to start_time + duration
     if "end_time" in result_dict:
         result.end_time = result_dict["end_time"]
     elif "duration" in result_dict:
@@ -46,93 +42,64 @@ def scan_result_from_dict(result_dict: dict[str, Any]) -> "ScanResult":
     if isinstance(private_metadata, dict):
         result._private_metadata.update(_deep_mutable_copy(private_metadata))
 
-    # Restore bytes_scanned from cache
     result.bytes_scanned = result_dict.get("bytes_scanned", 0)
     result.success = result_dict.get("success", True)
 
-    # Helpers to normalize incoming cached values
-    def _normalize_issue_severity(val: Any) -> IssueSeverity:
-        if isinstance(val, IssueSeverity):
-            return val
-        s = str(val).lower() if val is not None else "info"
-        # Back-compat synonyms
-        if s in ("warn",):
-            s = "warning"
-        if s in ("error", "err"):  # older caches sometimes used "error"
-            s = "critical"
+    for issue in result_dict.get("issues", []):
         try:
-            return IssueSeverity(s)
-        except Exception:
-            return IssueSeverity.INFO
+            result.issues.append(Issue(**_fields(issue, check=False, scanner_name=scanner_name)))
+        except Exception as exc:
+            logger.debug("Could not reconstruct issue from cache: %s", exc)
 
-    def _coerce_details(val: Any) -> dict[str, Any]:
-        if isinstance(val, dict):
-            return val
-        if hasattr(val, "model_dump"):
-            try:
-                result = val.model_dump()
-                return result if isinstance(result, dict) else {"value": result}
-            except Exception:
-                pass
-        if hasattr(val, "dict"):
-            try:
-                result = val.dict()
-                return result if isinstance(result, dict) else {"value": result}
-            except Exception:
-                pass
-        return {"value": val}
-
-    def _normalize_check_status(val: Any) -> CheckStatus:
-        if isinstance(val, CheckStatus):
-            return val
-        s = str(val).lower() if val is not None else "passed"
-        if s in ("ok", "success"):
-            s = "passed"
-        if s in ("error", "fail", "failed"):
-            s = "failed"
-        if s not in ("passed", "failed", "skipped"):
-            s = "passed"
-        return CheckStatus(s)
-
-    # Restore issues from cached data
-    for issue_dict in result_dict.get("issues", []):
+    for check in result_dict.get("checks", []):
         try:
-            issue = Issue(
-                message=issue_dict.get("message", ""),
-                severity=_normalize_issue_severity(issue_dict.get("severity")),
-                location=issue_dict.get("location"),
-                details=_coerce_details(issue_dict.get("details", {})),
-                why=issue_dict.get("why"),
-                type=issue_dict.get("type", f"{scanner_name}_cached"),
-                rule_code=issue_dict.get("rule_code"),
-                timestamp=issue_dict.get("timestamp", time.time()),
-            )
-            result.issues.append(issue)
-        except Exception as e:
-            logger.debug(f"Could not reconstruct issue from cache: {e}")
-
-    # Restore checks from cached data
-    for check_dict in result_dict.get("checks", []):
-        try:
-            check = Check(
-                name=check_dict.get("name", ""),
-                status=_normalize_check_status(check_dict.get("status", "passed")),
-                message=check_dict.get("message", ""),
-                severity=_normalize_issue_severity(check_dict.get("severity")) if check_dict.get("severity") else None,
-                location=check_dict.get("location"),
-                details=_coerce_details(check_dict.get("details", {})),
-                why=check_dict.get("why"),
-                rule_code=check_dict.get("rule_code"),
-                timestamp=check_dict.get("timestamp", time.time()),
-            )
-            result.checks.append(check)
-        except Exception as e:
-            # If we can't reconstruct a check, log and continue
-            logger.debug(f"Could not reconstruct check from cache (name={check_dict.get('name', '')}): {e}")
-
+            name = check.get("name", "")
+            status = check.get("status", "passed")
+            if not isinstance(status, CheckStatus):
+                # Missing, legacy "ok"/"success" and unknown values default to passed.
+                status = _STATUSES.get(_label_key(status, _STATUSES), CheckStatus.PASSED)
+            result.checks.append(Check(name=name, status=status, **_fields(check, check=True)))
+        except Exception as exc:
+            logger.debug("Could not reconstruct check from cache (name=%s): %s", check.get("name", ""), exc)
     return result
 
 
-def scan_result_to_dict(scan_result: "ScanResult") -> dict[str, Any]:
+def _fields(record: dict[str, Any], *, check: bool, scanner_name: str = "cached") -> dict[str, Any]:
+    # Preserve lazy providers' field order, including the separate check for a missing severity.
+    message = record.get("message", "")
+    severity = None
+    if not check or record.get("severity"):
+        severity = record.get("severity")
+        if not isinstance(severity, IssueSeverity):
+            severity = _SEVERITIES.get(_label_key(severity, _SEVERITIES), IssueSeverity.INFO)
+    fields = {
+        "message": message,
+        "severity": severity,
+        "location": record.get("location"),
+        "details": _coerce_details(record.get("details", {})),
+        "why": record.get("why"),
+    }
+    if not check:
+        fields["type"] = record.get("type", f"{scanner_name}_cached")
+    fields["rule_code"] = record.get("rule_code")
+    fields["timestamp"] = record.get("timestamp", time.time())
+    return fields
+
+
+def _coerce_details(value: Any) -> dict[str, Any]:
+    """Support both Pydantic serializer names and older scalar details."""
+    if isinstance(value, dict):
+        return value
+    for method in ("model_dump", "dict"):
+        if hasattr(value, method):
+            try:
+                value = getattr(value, method)()
+                break
+            except Exception:
+                continue
+    return value if isinstance(value, dict) else {"value": value}
+
+
+def scan_result_to_dict(scan_result: ScanResult) -> dict[str, Any]:
     """Use the ScanResult serializer without including private cache metadata."""
     return scan_result.to_dict()
