@@ -30,6 +30,7 @@ from ._evidence_redaction import (
     redact_untrusted_error_message,
 )
 from ._h5py import HAS_H5PY, h5py
+from ._hdf5_references import HDF5References
 from .base import DEFAULT_MAX_FILE_READ_SIZE, IssueSeverity, ScanResult
 from .keras_utils import (
     BaseKerasScanner,
@@ -1059,13 +1060,6 @@ class KerasH5Scanner(BaseKerasScanner):
         return roots, roots_truncated
 
     @staticmethod
-    def _is_same_file_virtual_source(filename: Any) -> bool:
-        try:
-            return os.fsdecode(filename) in {"", "."}
-        except TypeError:
-            return False
-
-    @staticmethod
     def _has_group_or_external_link(group: Any, name: str) -> bool:
         link = group.get(name, getlink=True)
         if isinstance(link, (h5py.ExternalLink, h5py.SoftLink)):
@@ -1183,11 +1177,14 @@ class KerasH5Scanner(BaseKerasScanner):
         if keras_version is None:
             keras_version = self._current_h5_keras_version
 
-        findings: list[dict[str, Any]] = []
-        external_reference_count = 0
-        external_storage_segments_truncated = False
-        virtual_dataset_sources_truncated = False
-        visited_virtual_source_count = 0
+        refs = HDF5References(
+            embedded=False,
+            bound=self._bounded_hdf5_reference_text,
+            max_reports=self._MAX_HDF5_EXTERNAL_REFERENCE_REPORTS,
+            max_segments=self._MAX_HDF5_EXTERNAL_STORAGE_SEGMENT_REPORTS,
+            max_sources=self._MAX_HDF5_VIRTUAL_SOURCE_REPORTS,
+            max_visits=self._MAX_HDF5_VIRTUAL_SOURCE_INSPECTIONS,
+        )
         soft_link_resolution_incomplete = False
         unsafe_attrs: set[str] = set()
 
@@ -1199,268 +1196,67 @@ class KerasH5Scanner(BaseKerasScanner):
             self._mark_unsafe_hdf5_attribute(result, attr_name)
         visited_link_count = 0
         link_visits_truncated = False
-        pending_soft_group_roots: list[tuple[str, str, Any]] = []
+        pending_groups: deque[tuple[str, str, Any]] = deque()
 
-        def record_external_storage(name: str, obj: Any) -> None:
-            nonlocal external_reference_count, external_storage_segments_truncated
-            storage_properties = obj.id.get_create_plist()
-            external_storage_segment_count = storage_properties.get_external_count()
-            if external_storage_segment_count <= 0:
-                return
-
-            external_reference_count += 1
-            if len(findings) >= self._MAX_HDF5_EXTERNAL_REFERENCE_REPORTS:
-                return
-            segments = [
-                {
-                    **self._hdf5_external_storage_filename_details(filename),
-                    "offset": int(offset),
-                    "size": int(size),
-                }
-                for filename, offset, size in (
-                    storage_properties.get_external(index)
-                    for index in range(
-                        min(
-                            external_storage_segment_count,
-                            self._MAX_HDF5_EXTERNAL_STORAGE_SEGMENT_REPORTS,
-                        )
-                    )
-                )
-            ]
-            hdf5_path, hdf5_path_truncated = self._bounded_hdf5_reference_text(f"/{name}".replace("//", "/"))
-            external_storage_finding: dict[str, Any] = {
-                "kind": "external_storage",
-                "hdf5_path": hdf5_path,
-                "segments": segments,
-            }
-            if hdf5_path_truncated:
-                external_storage_finding["hdf5_path_truncated"] = True
-            if external_storage_segment_count > len(segments):
-                external_storage_segments_truncated = True
-                external_storage_finding["segment_count"] = external_storage_segment_count
-                external_storage_finding["segments_truncated"] = True
-            findings.append(external_storage_finding)
-
-        def record_virtual_dataset_sources(name: str, obj: Any) -> None:
-            nonlocal external_reference_count, virtual_dataset_sources_truncated, visited_virtual_source_count
-            storage_properties = obj.id.get_create_plist()
-            if storage_properties.get_layout() != h5py.h5d.VIRTUAL:
-                return
-            virtual_source_count = storage_properties.get_virtual_count()
-            if virtual_source_count <= 0:
-                return
-
-            sources: list[dict[str, Any]] = []
-            external_source_count = 0
-            remaining_source_inspections = max(
-                self._MAX_HDF5_VIRTUAL_SOURCE_INSPECTIONS - visited_virtual_source_count,
-                0,
-            )
-            inspected_source_count = min(virtual_source_count, remaining_source_inspections)
-            for index in range(inspected_source_count):
-                visited_virtual_source_count += 1
-                raw_filename = storage_properties.get_virtual_filename(index)
-                if self._is_same_file_virtual_source(raw_filename):
-                    continue
-                external_source_count += 1
-                if len(sources) >= self._MAX_HDF5_VIRTUAL_SOURCE_REPORTS:
-                    continue
-                filename, filename_truncated = self._bounded_hdf5_reference_text(raw_filename)
-                dataset_name, dataset_name_truncated = self._bounded_hdf5_reference_text(
-                    storage_properties.get_virtual_dsetname(index)
-                )
-                source_details: dict[str, Any] = {
-                    "filename": filename,
-                    "path": dataset_name,
-                }
-                if filename_truncated:
-                    source_details["filename_truncated"] = True
-                if dataset_name_truncated:
-                    source_details["path_truncated"] = True
-                sources.append(source_details)
-
-            sources_truncated = virtual_source_count > inspected_source_count or external_source_count > len(sources)
-            if sources_truncated:
-                virtual_dataset_sources_truncated = True
-            if not sources:
-                if sources_truncated:
-                    external_reference_count += 1
-                return
-
-            external_reference_count += 1
-            if len(findings) >= self._MAX_HDF5_EXTERNAL_REFERENCE_REPORTS:
-                return
-            hdf5_path, hdf5_path_truncated = self._bounded_hdf5_reference_text(f"/{name}".replace("//", "/"))
-            virtual_dataset_finding: dict[str, Any] = {
-                "kind": "virtual_dataset",
-                "hdf5_path": hdf5_path,
-                "sources": sources,
-            }
-            if hdf5_path_truncated:
-                virtual_dataset_finding["hdf5_path_truncated"] = True
-            if sources_truncated:
-                virtual_dataset_finding["source_count"] = virtual_source_count
-                virtual_dataset_finding["sources_truncated"] = True
-            findings.append(virtual_dataset_finding)
-
-        def visit(name: str, link: Any, *, obj: Any | None = None, source_name: str | None = None) -> None:
-            nonlocal external_reference_count, soft_link_resolution_incomplete
-            resolution_source_name = source_name or name
-            if isinstance(link, h5py.ExternalLink):
-                external_reference_count += 1
-                if len(findings) < self._MAX_HDF5_EXTERNAL_REFERENCE_REPORTS:
-                    hdf5_path, hdf5_path_truncated = self._bounded_hdf5_reference_text(f"/{name}".replace("//", "/"))
-                    filename, filename_truncated = self._bounded_hdf5_reference_text(link.filename)
-                    target_path, target_path_truncated = self._bounded_hdf5_reference_text(link.path)
-                    external_link_finding: dict[str, Any] = {
-                        "kind": "ExternalLink",
-                        "hdf5_path": hdf5_path,
-                        "filename": filename,
-                        "path": target_path,
-                    }
-                    if hdf5_path_truncated:
-                        external_link_finding["hdf5_path_truncated"] = True
-                    if filename_truncated:
-                        external_link_finding["filename_truncated"] = True
-                    if target_path_truncated:
-                        external_link_finding["path_truncated"] = True
-                    findings.append(external_link_finding)
-                return
-
-            if isinstance(link, h5py.SoftLink):
-                soft_target_path, target_link, incomplete = self._lookup_hdf5_link(
-                    h5_file, resolution_source_name, follow_leaf=True
-                )
-                if incomplete or target_link is None:
+        def visit(name: str, source: str, link: Any, *, root: bool = False) -> None:
+            nonlocal soft_link_resolution_incomplete, visited_link_count
+            # Child visits are counted by _visit_hdf5_links. A root costs a visit
+            # only for a link or a dataset, never for a hard-linked group.
+            alias = isinstance(link, h5py.SoftLink)
+            if root and (alias or isinstance(link, h5py.ExternalLink)):
+                visited_link_count += 1
+            if alias:
+                target, link, incomplete = self._lookup_hdf5_link(h5_file, source, follow_leaf=True)
+                if incomplete or link is None:
                     soft_link_resolution_incomplete = True
                     return
-                if isinstance(target_link, h5py.ExternalLink):
-                    visit(name, target_link)
-                    return
-                if not isinstance(target_link, h5py.HardLink):
-                    return
-                target_obj = h5_file.get(soft_target_path, getlink=False)
-                if isinstance(target_obj, h5py.Dataset):
-                    record_external_storage(name, target_obj)
-                    record_virtual_dataset_sources(name, target_obj)
-                elif isinstance(target_obj, h5py.Group):
-                    pending_soft_group_roots.append((name, soft_target_path, target_obj))
-                return
-
-            if not isinstance(link, h5py.HardLink):
-                return
-
-            if obj is None:
-                obj = h5_file.get(resolution_source_name, getlink=False)
-            if isinstance(obj, h5py.Dataset):
-                record_external_storage(name, obj)
-                record_virtual_dataset_sources(name, obj)
-
-        def drain_pending_soft_group_roots() -> None:
-            nonlocal visited_link_count, link_visits_truncated
-            while pending_soft_group_roots and not link_visits_truncated:
-                if visited_link_count >= self._MAX_HDF5_LINK_VISITS:
-                    link_visits_truncated = True
-                    return
-                alias_prefix, source_prefix, soft_group = pending_soft_group_roots.pop(0)
-                remaining_link_visits = self._MAX_HDF5_LINK_VISITS - visited_link_count
-
-                def visit_soft_group(
-                    name: str,
-                    link: Any,
-                    *,
-                    prefix: str = alias_prefix,
-                    resolved_prefix: str = source_prefix,
-                ) -> None:
-                    visit(f"{prefix}/{name}", link, source_name=f"{resolved_prefix}/{name}")
-
-                soft_group_visited, soft_group_truncated = self._visit_hdf5_links(
-                    soft_group,
-                    visit_soft_group,
-                    max_links=remaining_link_visits,
-                    invalid_name=invalid_name,
-                )
-                visited_link_count += soft_group_visited
-                if soft_group_truncated:
-                    link_visits_truncated = True
+                source = target
+            if isinstance(link, h5py.ExternalLink):
+                refs.external_link(name, link)
+            elif isinstance(link, h5py.HardLink):
+                obj = h5_file.get(source, getlink=False)
+                if isinstance(obj, h5py.Dataset):
+                    if root and not alias:
+                        visited_link_count += 1
+                    refs.dataset(name, obj)
+                elif (root or alias) and isinstance(obj, h5py.Group):
+                    # The HDF5 visitor already descends ordinary child groups.
+                    pending_groups.append((name, source, obj))
 
         for root_path in weight_roots:
-            source, root_link, incomplete = self._lookup_hdf5_link(h5_file, root_path)
+            source, link, incomplete = self._lookup_hdf5_link(h5_file, root_path)
             if incomplete:
                 soft_link_resolution_incomplete = True
                 continue
-            if root_link is None:
-                continue
-            resolved_root_link = root_link
-            if isinstance(root_link, h5py.ExternalLink):
-                visited_link_count += 1
-                visit(root_path, root_link)
-                continue
-            if isinstance(root_link, h5py.SoftLink):
-                visited_link_count += 1
-                target_path, target_link, incomplete = self._lookup_hdf5_link(h5_file, source, follow_leaf=True)
-                if incomplete or target_link is None:
-                    soft_link_resolution_incomplete = True
-                    continue
-                if isinstance(target_link, h5py.ExternalLink):
-                    visit(root_path, target_link)
-                    continue
-                if not isinstance(target_link, h5py.HardLink):
-                    continue
-                root_obj = h5_file.get(target_path, getlink=False)
-                if isinstance(root_obj, h5py.Dataset):
-                    visit(root_path, target_link, obj=root_obj)
-                    continue
-                resolved_root_path = target_path
-                resolved_root_link = target_link
-            else:
-                resolved_root_path = source
-            if not isinstance(resolved_root_link, h5py.HardLink):
-                continue
+            visit(root_path, source, link, root=True)
+            # Finish this root and all its aliases before starting the next one.
+            while pending_groups:
+                remaining = self._MAX_HDF5_LINK_VISITS - visited_link_count
+                if remaining <= 0:
+                    link_visits_truncated = True
+                    break
+                prefix, source_prefix, group = pending_groups.popleft()
 
-            root_obj = h5_file.get(resolved_root_path, getlink=False)
-            if isinstance(root_obj, h5py.Dataset):
-                visited_link_count += 1
-                visit(root_path, resolved_root_link, obj=root_obj)
-                continue
-            if not isinstance(root_obj, h5py.Group):
-                continue
+                def child(name: str, link: Any, *, display: str = prefix, source: str = source_prefix) -> None:
+                    visit(f"{display}/{name}", f"{source}/{name}", link)
 
-            remaining_link_visits = max(self._MAX_HDF5_LINK_VISITS - visited_link_count, 0)
-            if remaining_link_visits == 0:
-                link_visits_truncated = True
-                break
-
-            def visit_root(
-                name: str,
-                link: Any,
-                *,
-                prefix: str = root_path,
-                source_prefix: str = resolved_root_path,
-            ) -> None:
-                visit(f"{prefix}/{name}", link, source_name=f"{source_prefix}/{name}")
-
-            root_visited, root_truncated = self._visit_hdf5_links(
-                root_obj,
-                visit_root,
-                max_links=remaining_link_visits,
-                invalid_name=invalid_name,
-            )
-            visited_link_count += root_visited
-            if root_truncated:
-                link_visits_truncated = True
-                break
-            drain_pending_soft_group_roots()
+                visited, link_visits_truncated = self._visit_hdf5_links(
+                    group, child, max_links=remaining, invalid_name=invalid_name
+                )
+                visited_link_count += visited
+                if link_visits_truncated:
+                    break
             if link_visits_truncated:
                 break
 
-        external_references_truncated = external_reference_count > len(findings)
+        findings = refs.findings
+        external_references_truncated = refs.count > len(findings)
         if (
             weight_roots_truncated
             or link_visits_truncated
             or external_references_truncated
-            or external_storage_segments_truncated
-            or virtual_dataset_sources_truncated
+            or refs.segments_truncated
+            or refs.sources_truncated
             or soft_link_resolution_incomplete
         ):
             reason = "keras_h5_external_reference_analysis_limit_exceeded"
@@ -1478,13 +1274,13 @@ class KerasH5Scanner(BaseKerasScanner):
                     "max_link_visits": self._MAX_HDF5_LINK_VISITS,
                     "weight_roots_truncated": weight_roots_truncated,
                     "link_visits_truncated": link_visits_truncated,
-                    "external_reference_count": external_reference_count,
+                    "external_reference_count": refs.count,
                     "reported_external_reference_count": len(findings),
                     "external_references_truncated": external_references_truncated,
-                    "external_storage_segments_truncated": external_storage_segments_truncated,
-                    "visited_virtual_source_count": visited_virtual_source_count,
+                    "external_storage_segments_truncated": refs.segments_truncated,
+                    "visited_virtual_source_count": refs.visits,
                     "max_virtual_source_inspections": self._MAX_HDF5_VIRTUAL_SOURCE_INSPECTIONS,
-                    "virtual_dataset_sources_truncated": virtual_dataset_sources_truncated,
+                    "virtual_dataset_sources_truncated": refs.sources_truncated,
                     "soft_link_resolution_incomplete": soft_link_resolution_incomplete,
                 },
                 rule_code="S902",
@@ -1506,67 +1302,45 @@ class KerasH5Scanner(BaseKerasScanner):
             "external_references": findings,
             "affected_versions": "Keras >= 3.0.0, < 3.12.1 and >= 3.13.0, < 3.13.2",
         }
-        if external_references_truncated or external_storage_segments_truncated or virtual_dataset_sources_truncated:
-            details["external_reference_count"] = external_reference_count
+        if external_references_truncated or refs.segments_truncated or refs.sources_truncated:
+            details["external_reference_count"] = refs.count
             details["external_references_truncated"] = external_references_truncated
-            details["external_storage_segments_truncated"] = external_storage_segments_truncated
-            details["virtual_dataset_sources_truncated"] = virtual_dataset_sources_truncated
+            details["external_storage_segments_truncated"] = refs.segments_truncated
+            details["virtual_dataset_sources_truncated"] = refs.sources_truncated
 
         display_keras_version = redact_evidence_string(keras_version) if isinstance(keras_version, str) else None
         vuln_status = self._is_vulnerable_to_cve_2026_1669(keras_version) if isinstance(keras_version, str) else None
-        if vuln_status is True:
-            details["keras_version"] = display_keras_version
-            result.add_check(
-                name="CVE-2026-1669: HDF5 External Weight Reference",
-                passed=False,
-                message=(
-                    f"CVE-2026-1669: Keras {display_keras_version} weight file uses HDF5 external references that can "
-                    "disclose arbitrary local file contents during model loading"
-                ),
-                severity=IssueSeverity.WARNING,
-                location=location,
-                details=details,
-                why=get_cve_2026_1669_explanation("hdf5_external_reference"),
-            )
-            return
-
         if isinstance(keras_version, str):
             details["keras_version"] = display_keras_version
-            if vuln_status is False:
-                details["parse_status"] = "untrusted_artifact_version"
-                details["version_source"] = "hdf5_file_attribute"
-                result.add_check(
-                    name="HDF5 External Weight Reference Risk (Untrusted Version Metadata)",
-                    passed=False,
-                    message=(
-                        "HDF5 external references detected in standalone Keras H5 weights; "
-                        f"the file claims Keras {display_keras_version}, but artifact-controlled version metadata "
-                        "cannot prove the loader runtime is outside the CVE-2026-1669 vulnerable ranges"
-                    ),
-                    severity=IssueSeverity.WARNING,
-                    location=location,
-                    details=details
-                    | {
-                        "affected_versions": "Keras >= 3.0.0, < 3.12.1 and >= 3.13.0, < 3.13.2",
-                    },
-                    why=get_cve_2026_1669_explanation("hdf5_external_reference"),
-                )
-                return
-
-        result.add_check(
-            name="HDF5 External Weight Reference Risk (Version Unknown)",
-            passed=False,
-            message=(
+        if vuln_status is True:
+            name = "CVE-2026-1669: HDF5 External Weight Reference"
+            message = (
+                f"CVE-2026-1669: Keras {display_keras_version} weight file uses HDF5 external references that can "
+                "disclose arbitrary local file contents during model loading"
+            )
+        elif vuln_status is False:
+            details.update(parse_status="untrusted_artifact_version", version_source="hdf5_file_attribute")
+            name = "HDF5 External Weight Reference Risk (Untrusted Version Metadata)"
+            message = (
+                "HDF5 external references detected in standalone Keras H5 weights; "
+                f"the file claims Keras {display_keras_version}, but artifact-controlled version metadata "
+                "cannot prove the loader runtime is outside the CVE-2026-1669 vulnerable ranges"
+            )
+        else:
+            details["parse_status"] = "unknown"
+            name = "HDF5 External Weight Reference Risk (Version Unknown)"
+            message = (
                 "HDF5 external references detected in weights, but "
                 f"{self._format_keras_version_context(display_keras_version)}; cannot confidently attribute "
                 "CVE-2026-1669 without reliable version context"
-            ),
+            )
+        result.add_check(
+            name=name,
+            passed=False,
+            message=message,
             severity=IssueSeverity.WARNING,
             location=location,
-            details=details
-            | {
-                "parse_status": "unknown",
-            },
+            details=details,
             why=get_cve_2026_1669_explanation("hdf5_external_reference"),
         )
 
@@ -1584,15 +1358,6 @@ class KerasH5Scanner(BaseKerasScanner):
         redacted_text = redact_evidence_string(text, max_chars=cls._MAX_HDF5_REFERENCE_TEXT_CHARS)
         was_truncated = max(len(text), len(redacted_text)) > cls._MAX_HDF5_REFERENCE_TEXT_CHARS
         return redacted_text[: cls._MAX_HDF5_REFERENCE_TEXT_CHARS], was_truncated
-
-    @classmethod
-    def _hdf5_external_storage_filename_details(cls, filename: Any) -> dict[str, Any]:
-        """Return bounded external-storage filename evidence."""
-        bounded_filename, filename_truncated = cls._bounded_hdf5_reference_text(filename)
-        details: dict[str, Any] = {"filename": bounded_filename}
-        if filename_truncated:
-            details["filename_truncated"] = True
-        return details
 
     @staticmethod
     def _visit_hdf5_links(
