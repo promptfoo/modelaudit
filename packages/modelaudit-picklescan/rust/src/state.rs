@@ -153,13 +153,6 @@ const TEMPLATE_PASSIVE_PREFIX_OPCODES: &[&str] = &[
     "REDUCE",
 ];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RegexLiteralInputMatch {
-    Matches,
-    DoesNotMatch,
-    Unknown,
-}
-
 struct RegexPatternSpec {
     pattern: String,
     flags: Option<isize>,
@@ -452,9 +445,15 @@ struct ActiveFrame {
     frame_len: usize,
 }
 
+#[derive(Clone, Copy)]
+enum MappingQuery<'a> {
+    Key(Option<&'a str>),
+    Path(&'a [Option<&'a str>]),
+}
+
 enum MappingLookup<'a> {
     Found(&'a GlobalRef),
-    Shadowed,
+    Missing,
     BudgetExceeded,
 }
 
@@ -520,6 +519,8 @@ impl<'a> ScanState<'a> {
         RUNTIME_PYTHON_MINOR_VERSION.store(minor, Ordering::Relaxed);
     }
 
+    // Keep the large scan state off the worker stack, including during nested scans.
+    #[inline(never)]
     pub(crate) fn new(
         source: String,
         payload: &'a [u8],
@@ -528,9 +529,9 @@ impl<'a> ScanState<'a> {
         position_offset: usize,
         nested_depth: usize,
         deadline: Option<Instant>,
-    ) -> Self {
+    ) -> Box<Self> {
         let deadline = deadline.unwrap_or_else(|| deadline_from_timeout(options.timeout_s));
-        Self {
+        Box::new(Self {
             source,
             payload,
             options,
@@ -583,7 +584,7 @@ impl<'a> ScanState<'a> {
             tracked_state_budget_exhausted: false,
             non_allowlisted_global_import_bytes: 0,
             non_allowlisted_global_imports_truncated: false,
-        }
+        })
     }
 
     pub(crate) fn run(&mut self) {
@@ -1945,9 +1946,9 @@ impl<'a> ScanState<'a> {
             let key = args
                 .get(1)
                 .and_then(|value| stack_value_string(value, self.payload));
-            calls.extend(self.mapping_lookup_invocations(
+            calls.extend(self.mapping_query_invocations(
                 args.first(),
-                key.as_deref(),
+                MappingQuery::Key(key.as_deref()),
                 op,
                 position,
             ));
@@ -2535,7 +2536,7 @@ impl<'a> ScanState<'a> {
         else {
             return false;
         };
-        Self::regex_pattern_matches_literal_input(&pattern.pattern, &input, pattern.flags)
+        Self::regex_pattern_may_match_literal(&pattern.pattern, &input, pattern.flags)
     }
 
     fn regex_scanner_scan_invocation(
@@ -2557,7 +2558,7 @@ impl<'a> ScanState<'a> {
             .and_then(|value| stack_value_string(value, self.payload))?;
         rules
             .iter()
-            .find(|rule| Self::regex_pattern_matches_literal_input(&rule.pattern, &input, *flags))
+            .find(|rule| Self::regex_pattern_may_match_literal(&rule.pattern, &input, *flags))
             .map(|rule| Self::callable_invocation(rule.action.clone(), op_name, position, Some(2)))
     }
 
@@ -2588,248 +2589,69 @@ impl<'a> ScanState<'a> {
         !pattern.chars().any(Self::is_regex_metacharacter)
     }
 
-    fn regex_flags_may_enable(flags: Option<isize>, flag: isize) -> bool {
-        flags.is_none_or(|bits| bits & flag != 0)
-    }
+    // Only a definite mismatch rules out a callback. Unmodeled expressions
+    // remain possible matches, without compiling or running untrusted regexes.
+    fn regex_pattern_may_match_literal(pattern: &str, input: &str, flags: Option<isize>) -> bool {
+        if pattern.contains('|') {
+            return pattern.contains(['\\', '(', ')'])
+                || pattern
+                    .split('|')
+                    .any(|branch| Self::regex_pattern_may_match_literal(branch, input, flags));
+        }
 
-    fn regex_any_line_matches(input: &str, predicate: impl Fn(&str) -> bool) -> bool {
-        input.split('\n').any(predicate)
-    }
-
-    fn plain_regex_literal_matches_literal_input(
-        pattern: &str,
-        input: &str,
-        flags: Option<isize>,
-    ) -> bool {
-        pattern.is_empty()
-            || input.contains(pattern)
-            || (Self::regex_flags_may_enable(flags, REGEX_FLAG_IGNORECASE)
-                && input.to_lowercase().contains(&pattern.to_lowercase()))
-    }
-
-    fn regex_pattern_matches_literal_input(
-        pattern: &str,
-        input: &str,
-        flags: Option<isize>,
-    ) -> bool {
-        !matches!(
-            Self::classify_regex_pattern_literal_input(pattern, input, flags),
-            RegexLiteralInputMatch::DoesNotMatch
-        )
-    }
-
-    fn classify_regex_pattern_literal_input(
-        pattern: &str,
-        input: &str,
-        flags: Option<isize>,
-    ) -> RegexLiteralInputMatch {
-        if let Some(match_result) =
-            Self::simple_regex_alternative_matches_literal_input(pattern, input, flags)
-        {
-            return match_result;
-        }
-        if let Some(match_result) =
-            Self::simple_regex_anchor_matches_literal_input(pattern, input, flags)
-        {
-            return match_result;
-        }
-        if let Some(match_result) =
-            Self::simple_regex_char_class_matches_literal_input(pattern, input, flags)
-        {
-            return match_result;
-        }
-        if let Some(match_result) =
-            Self::simple_regex_dot_matches_literal_input(pattern, input, flags)
-        {
-            return match_result;
-        }
-        if let Some(match_result) =
-            Self::simple_regex_single_char_quantifier_matches_literal_input(pattern, input, flags)
-        {
-            return match_result;
-        }
+        let may_enable = |flag| flags.is_none_or(|bits| bits & flag != 0);
+        let ignore_case = may_enable(REGEX_FLAG_IGNORECASE);
         if Self::is_plain_regex_literal(pattern) {
-            return if Self::plain_regex_literal_matches_literal_input(pattern, input, flags) {
-                RegexLiteralInputMatch::Matches
-            } else {
-                RegexLiteralInputMatch::DoesNotMatch
+            return input.contains(pattern)
+                || (ignore_case && input.to_lowercase().contains(&pattern.to_lowercase()));
+        }
+
+        let anchored_start = pattern.starts_with('^');
+        let anchored_end = pattern.ends_with('$');
+        if anchored_start || anchored_end {
+            let inner = pattern.strip_prefix('^').unwrap_or(pattern);
+            let inner = inner.strip_suffix('$').unwrap_or(inner);
+            if !Self::is_plain_regex_literal(inner) {
+                return true;
+            }
+            let matches = |line: &str| match (anchored_start, anchored_end) {
+                (true, true) => line == inner,
+                (true, false) => line.starts_with(inner),
+                _ => line.ends_with(inner),
             };
+            return matches(input)
+                || (anchored_end && input.strip_suffix('\n').is_some_and(matches))
+                || (may_enable(REGEX_FLAG_MULTILINE) && input.split('\n').any(matches));
         }
-        RegexLiteralInputMatch::Unknown
-    }
 
-    fn simple_regex_alternative_matches_literal_input(
-        pattern: &str,
-        input: &str,
-        flags: Option<isize>,
-    ) -> Option<RegexLiteralInputMatch> {
-        if !pattern.contains('|') {
-            return None;
-        }
-        if pattern.contains('\\') || pattern.contains('(') || pattern.contains(')') {
-            return Some(RegexLiteralInputMatch::Unknown);
-        }
-        let mut saw_unknown = false;
-        for branch in pattern.split('|') {
-            match Self::classify_regex_pattern_literal_input(branch, input, flags) {
-                RegexLiteralInputMatch::Matches => return Some(RegexLiteralInputMatch::Matches),
-                RegexLiteralInputMatch::DoesNotMatch => {}
-                RegexLiteralInputMatch::Unknown => saw_unknown = true,
+        let same_char =
+            |a: char, b: char| a == b || (ignore_case && a.to_lowercase().eq(b.to_lowercase()));
+        if let Some(class) = pattern.strip_prefix('[').and_then(|p| p.strip_suffix(']')) {
+            let negated = class.starts_with('^');
+            let chars = class.strip_prefix('^').unwrap_or(class);
+            if chars.is_empty() || chars.contains(['[', ']', '\\', '-']) {
+                return true;
             }
-        }
-        Some(if saw_unknown {
-            RegexLiteralInputMatch::Unknown
-        } else {
-            RegexLiteralInputMatch::DoesNotMatch
-        })
-    }
-
-    fn simple_regex_anchor_matches_literal_input(
-        pattern: &str,
-        input: &str,
-        flags: Option<isize>,
-    ) -> Option<RegexLiteralInputMatch> {
-        if let Some(inner) = pattern
-            .strip_prefix('^')
-            .and_then(|remaining| remaining.strip_suffix('$'))
-        {
-            if Self::is_plain_regex_literal(inner) {
-                let matches = input == inner
-                    || input
-                        .strip_suffix('\n')
-                        .is_some_and(|without_final_newline| without_final_newline == inner)
-                    || (Self::regex_flags_may_enable(flags, REGEX_FLAG_MULTILINE)
-                        && Self::regex_any_line_matches(input, |line| line == inner));
-                return Some(if matches {
-                    RegexLiteralInputMatch::Matches
-                } else {
-                    RegexLiteralInputMatch::DoesNotMatch
-                });
-            }
-        }
-        if let Some(inner) = pattern.strip_prefix('^') {
-            if Self::is_plain_regex_literal(inner) {
-                let matches = input.starts_with(inner)
-                    || (Self::regex_flags_may_enable(flags, REGEX_FLAG_MULTILINE)
-                        && Self::regex_any_line_matches(input, |line| line.starts_with(inner)));
-                return Some(if matches {
-                    RegexLiteralInputMatch::Matches
-                } else {
-                    RegexLiteralInputMatch::DoesNotMatch
-                });
-            }
-        }
-        if let Some(inner) = pattern.strip_suffix('$') {
-            if Self::is_plain_regex_literal(inner) {
-                let matches = input.ends_with(inner)
-                    || input
-                        .strip_suffix('\n')
-                        .is_some_and(|without_final_newline| {
-                            without_final_newline.ends_with(inner)
-                        })
-                    || (Self::regex_flags_may_enable(flags, REGEX_FLAG_MULTILINE)
-                        && Self::regex_any_line_matches(input, |line| line.ends_with(inner)));
-                return Some(if matches {
-                    RegexLiteralInputMatch::Matches
-                } else {
-                    RegexLiteralInputMatch::DoesNotMatch
-                });
-            }
-        }
-        None
-    }
-
-    fn simple_regex_char_class_matches_literal_input(
-        pattern: &str,
-        input: &str,
-        flags: Option<isize>,
-    ) -> Option<RegexLiteralInputMatch> {
-        let inner = pattern.strip_prefix('[')?.strip_suffix(']')?;
-        let (negated, characters) = inner
-            .strip_prefix('^')
-            .map_or((false, inner), |characters| (true, characters));
-        if characters.is_empty()
-            || characters
+            return input
                 .chars()
-                .any(|character| matches!(character, '[' | ']' | '\\' | '-'))
-        {
-            return Some(RegexLiteralInputMatch::Unknown);
+                .any(|c| chars.chars().any(|candidate| same_char(c, candidate)) != negated);
         }
-        let matches = input.chars().any(|character| {
-            let contains = characters.chars().any(|candidate| {
-                candidate == character
-                    || (Self::regex_flags_may_enable(flags, REGEX_FLAG_IGNORECASE)
-                        && candidate.to_lowercase().to_string()
-                            == character.to_lowercase().to_string())
-            });
-            if negated {
-                !contains
-            } else {
-                contains
-            }
-        });
-        Some(if matches {
-            RegexLiteralInputMatch::Matches
-        } else {
-            RegexLiteralInputMatch::DoesNotMatch
-        })
-    }
 
-    fn simple_regex_dot_matches_literal_input(
-        pattern: &str,
-        input: &str,
-        flags: Option<isize>,
-    ) -> Option<RegexLiteralInputMatch> {
         match pattern {
-            "." | ".+" | ".+?" => Some(Self::dot_regex_atom_matches_literal_input(input, flags)),
-            ".*" | ".*?" | ".?" | ".??" => Some(RegexLiteralInputMatch::Matches),
-            _ => None,
-        }
-    }
-
-    fn dot_regex_atom_matches_literal_input(
-        input: &str,
-        flags: Option<isize>,
-    ) -> RegexLiteralInputMatch {
-        if input.chars().any(|character| {
-            character != '\n' || Self::regex_flags_may_enable(flags, REGEX_FLAG_DOTALL)
-        }) {
-            RegexLiteralInputMatch::Matches
-        } else {
-            RegexLiteralInputMatch::DoesNotMatch
-        }
-    }
-
-    fn simple_regex_single_char_quantifier_matches_literal_input(
-        pattern: &str,
-        input: &str,
-        flags: Option<isize>,
-    ) -> Option<RegexLiteralInputMatch> {
-        let mut characters = pattern.chars();
-        let atom = characters.next()?;
-        let quantifier = characters.next()?;
-        if characters.next().is_some()
-            || Self::is_regex_metacharacter(atom)
-            || !matches!(quantifier, '*' | '+' | '?')
-        {
-            return None;
-        }
-        Some(match quantifier {
-            '*' | '?' => RegexLiteralInputMatch::Matches,
-            '+' => {
-                if input.chars().any(|character| {
-                    character == atom
-                        || (Self::regex_flags_may_enable(flags, REGEX_FLAG_IGNORECASE)
-                            && atom.to_lowercase().to_string()
-                                == character.to_lowercase().to_string())
-                }) {
-                    RegexLiteralInputMatch::Matches
-                } else {
-                    RegexLiteralInputMatch::DoesNotMatch
+            "." | ".+" | ".+?" => input
+                .chars()
+                .any(|c| c != '\n' || may_enable(REGEX_FLAG_DOTALL)),
+            _ => {
+                // Of the simple one-character quantifiers, only '+' can fail.
+                let mut chars = pattern.chars();
+                match (chars.next(), chars.next(), chars.next()) {
+                    (Some(atom), Some('+'), None) if !Self::is_regex_metacharacter(atom) => {
+                        input.chars().any(|c| same_char(atom, c))
+                    }
+                    _ => true,
                 }
             }
-            _ => RegexLiteralInputMatch::Unknown,
-        })
+        }
     }
 
     fn builtins_format_invocations(
@@ -2895,9 +2717,9 @@ impl<'a> ScanState<'a> {
                 return Some(());
             };
             if let Some(path) = Self::format_item_path(suffix) {
-                invocations.extend(self.mapping_lookup_path_invocations(
+                invocations.extend(self.mapping_query_invocations(
                     arguments.get(index + 1),
-                    &path,
+                    MappingQuery::Path(&path),
                     op_name,
                     position,
                 ));
@@ -2925,9 +2747,9 @@ impl<'a> ScanState<'a> {
                 if let Some(items) = Self::format_item_path(suffix) {
                     path.extend(items);
                 }
-                invocations.extend(self.mapping_lookup_path_invocations(
+                invocations.extend(self.mapping_query_invocations(
                     Some(mapping),
-                    &path,
+                    MappingQuery::Path(&path),
                     op_name,
                     position,
                 ));
@@ -3099,240 +2921,120 @@ impl<'a> ScanState<'a> {
         {
             return Vec::new();
         }
-        self.mapping_lookup_invocations(arguments.get(1), None, op_name, position)
+        self.mapping_query_invocations(arguments.get(1), MappingQuery::Key(None), op_name, position)
     }
 
-    fn mapping_lookup_invocations(
+    fn mapping_query_invocations(
         &mut self,
         mapping: Option<&StackValue>,
-        key: Option<&str>,
+        query: MappingQuery<'_>,
         op_name: &'static str,
         position: usize,
     ) -> Vec<CallableInvocation> {
-        match self.mapping_lookup_default_factory(mapping, key) {
-            Some(MappingLookup::Found(default_factory)) => {
+        let Some(mapping) = mapping else {
+            return Vec::new();
+        };
+        match self.mapping_lookup_default_factory(mapping, query) {
+            MappingLookup::Found(default_factory) => {
                 vec![Self::zero_arg_invocation(
                     default_factory,
                     op_name,
                     position,
                 )]
             }
-            Some(MappingLookup::BudgetExceeded) => {
+            MappingLookup::BudgetExceeded => {
                 self.record_tracked_state_budget_exhausted(
                     "mapping_traversal_nodes",
                     MAX_MAPPING_TRAVERSAL_NODES + 1,
                 );
                 Vec::new()
             }
-            Some(MappingLookup::Shadowed) | None => Vec::new(),
-        }
-    }
-
-    fn mapping_lookup_path_invocations(
-        &mut self,
-        mapping: Option<&StackValue>,
-        path: &[Option<&str>],
-        op_name: &'static str,
-        position: usize,
-    ) -> Vec<CallableInvocation> {
-        match self.mapping_lookup_default_factory_path(mapping, path) {
-            Some(MappingLookup::Found(default_factory)) => {
-                vec![Self::zero_arg_invocation(
-                    default_factory,
-                    op_name,
-                    position,
-                )]
-            }
-            Some(MappingLookup::BudgetExceeded) => {
-                self.record_tracked_state_budget_exhausted(
-                    "mapping_traversal_nodes",
-                    MAX_MAPPING_TRAVERSAL_NODES + 1,
-                );
-                Vec::new()
-            }
-            Some(MappingLookup::Shadowed) | None => Vec::new(),
+            MappingLookup::Missing => Vec::new(),
         }
     }
 
     fn mapping_lookup_default_factory<'b>(
         &'b self,
-        mapping: Option<&'b StackValue>,
-        key: Option<&str>,
-    ) -> Option<MappingLookup<'b>> {
-        let mut visited = HashSet::new();
-        let mut visited_nodes = 0;
-        self.mapping_lookup_default_factory_inner(mapping?, key, &mut visited, &mut visited_nodes)
-    }
-
-    fn mapping_lookup_default_factory_path<'b>(
-        &'b self,
-        mapping: Option<&'b StackValue>,
-        path: &[Option<&str>],
-    ) -> Option<MappingLookup<'b>> {
-        let mut visited = HashSet::new();
-        let mut visited_nodes = 0;
-        self.mapping_lookup_default_factory_path_inner(
-            mapping?,
-            path,
-            &mut visited,
-            &mut visited_nodes,
-        )
-    }
-
-    fn mapping_lookup_default_factory_inner<'b>(
-        &'b self,
         mapping: &'b StackValue,
-        key: Option<&str>,
-        visited: &mut HashSet<i64>,
-        visited_nodes: &mut usize,
-    ) -> Option<MappingLookup<'b>> {
-        if *visited_nodes >= MAX_MAPPING_TRAVERSAL_NODES {
-            return Some(MappingLookup::BudgetExceeded);
-        }
-        *visited_nodes += 1;
-        match self.resolve_tracked_dict_alias(mapping) {
-            StackValue::DefaultDict { default_factory } => {
-                Some(MappingLookup::Found(default_factory))
+        query: MappingQuery<'_>,
+    ) -> MappingLookup<'b> {
+        // A single-key lookup skips repeated aliases across the entire ChainMap.
+        // A format path may revisit a memo slot since each descent consumes a key.
+        let (mut path, mut seen) = match &query {
+            MappingQuery::Key(key) => (std::slice::from_ref(key), Some(HashSet::new())),
+            MappingQuery::Path(path) => (*path, None),
+        };
+        let mut remaining = MAX_MAPPING_TRAVERSAL_NODES;
+        let mut pending = vec![std::slice::from_ref(mapping).iter()];
+        while let Some(layer) = pending.last_mut() {
+            let Some(mapping) = layer.next() else {
+                pending.pop();
+                continue;
+            };
+            if remaining == 0 {
+                return MappingLookup::BudgetExceeded;
             }
-            StackValue::TrackedDict {
-                entries,
-                unknown_key_values,
-                unknown_key_values_overflowed,
-                ..
-            } => {
-                if Self::tracked_dict_memo_index(mapping)
-                    .is_some_and(|index| !visited.insert(index))
-                {
-                    return None;
+            remaining -= 1;
+            match self.resolve_tracked_dict_alias(mapping) {
+                StackValue::DefaultDict { default_factory } => {
+                    return MappingLookup::Found(default_factory);
                 }
-                let unknown_key_lookup_is_opaque = key.is_none() && !unknown_key_values.is_empty();
-                if key.is_some_and(|key| entries.iter().any(|(candidate, _)| candidate == key)) {
-                    Some(MappingLookup::Shadowed)
-                } else if unknown_key_lookup_is_opaque || *unknown_key_values_overflowed {
-                    Some(MappingLookup::BudgetExceeded)
-                } else {
-                    None
-                }
-            }
-            StackValue::MappingWrapper {
-                reference,
-                mappings,
-            } if reference.module == "collections" && reference.name == "ChainMap" => {
-                for mapping in mappings {
-                    if let Some(result) = self.mapping_lookup_default_factory_inner(
-                        mapping,
-                        key,
-                        visited,
-                        visited_nodes,
-                    ) {
-                        return Some(result);
-                    }
-                }
-                None
-            }
-            StackValue::MappingWrapper {
-                reference,
-                mappings,
-            } if reference.module == "types" && reference.name == "MappingProxyType" => {
-                mappings.first().and_then(|mapping| {
-                    self.mapping_lookup_default_factory_inner(mapping, key, visited, visited_nodes)
-                })
-            }
-            _ => None,
-        }
-    }
-
-    fn mapping_lookup_default_factory_path_inner<'b>(
-        &'b self,
-        mapping: &'b StackValue,
-        path: &[Option<&str>],
-        visited: &mut HashSet<(i64, usize)>,
-        visited_nodes: &mut usize,
-    ) -> Option<MappingLookup<'b>> {
-        if *visited_nodes >= MAX_MAPPING_TRAVERSAL_NODES {
-            return Some(MappingLookup::BudgetExceeded);
-        }
-        *visited_nodes += 1;
-        match self.resolve_tracked_dict_alias(mapping) {
-            StackValue::DefaultDict { default_factory } => {
-                Some(MappingLookup::Found(default_factory))
-            }
-            StackValue::TrackedDict {
-                entries,
-                unknown_key_values,
-                unknown_key_values_overflowed,
-                ..
-            } => {
-                let visit_key =
-                    Self::tracked_dict_memo_index(mapping).map(|index| (index, path.len()));
-                if visit_key.is_some_and(|key| !visited.insert(key)) {
-                    return Some(MappingLookup::BudgetExceeded);
-                }
-                let result = if let Some((key, remaining_path)) = path.split_first() {
-                    if let Some(key) = *key {
-                        if let Some((_, value)) =
-                            entries.iter().find(|(candidate, _)| candidate == key)
-                        {
-                            if remaining_path.is_empty() {
-                                Some(MappingLookup::Shadowed)
-                            } else {
-                                self.mapping_lookup_default_factory_path_inner(
-                                    value,
-                                    remaining_path,
-                                    visited,
-                                    visited_nodes,
-                                )
-                                .or(Some(MappingLookup::Shadowed))
-                            }
-                        } else if *unknown_key_values_overflowed {
-                            Some(MappingLookup::BudgetExceeded)
-                        } else {
-                            None
+                StackValue::TrackedDict {
+                    entries,
+                    unknown_key_values,
+                    unknown_key_values_overflowed,
+                    ..
+                } => {
+                    if let (Some(seen), Some(index)) =
+                        (&mut seen, Self::tracked_dict_memo_index(mapping))
+                    {
+                        if !seen.insert(index) {
+                            continue;
                         }
-                    } else if unknown_key_values.is_empty() && !*unknown_key_values_overflowed {
-                        None
-                    } else {
-                        Some(MappingLookup::BudgetExceeded)
                     }
-                } else {
-                    Some(MappingLookup::BudgetExceeded)
-                };
-                if let Some(visit_key) = visit_key {
-                    visited.remove(&visit_key);
+                    let Some((key, tail)) = path.split_first() else {
+                        return MappingLookup::BudgetExceeded;
+                    };
+                    let Some(key) = *key else {
+                        if *unknown_key_values_overflowed || !unknown_key_values.is_empty() {
+                            return MappingLookup::BudgetExceeded;
+                        }
+                        continue;
+                    };
+                    let Some((_, value)) = entries.iter().find(|(candidate, _)| candidate == key)
+                    else {
+                        if *unknown_key_values_overflowed {
+                            return MappingLookup::BudgetExceeded;
+                        }
+                        continue;
+                    };
+                    if tail.is_empty() {
+                        return MappingLookup::Missing;
+                    }
+                    // A matching prefix shadows all outer ChainMap alternatives,
+                    // even when the rest of the path has no default factory.
+                    pending.clear();
+                    pending.push(std::slice::from_ref(value).iter());
+                    path = tail;
                 }
-                result
-            }
-            StackValue::MappingWrapper {
-                reference,
-                mappings,
-            } if reference.module == "collections" && reference.name == "ChainMap" => {
-                for mapping in mappings {
-                    if let Some(result) = self.mapping_lookup_default_factory_path_inner(
-                        mapping,
-                        path,
-                        visited,
-                        visited_nodes,
-                    ) {
-                        return Some(result);
+                StackValue::MappingWrapper {
+                    reference,
+                    mappings,
+                } if reference.module == "collections" && reference.name == "ChainMap" => {
+                    pending.push(mappings.iter());
+                }
+                StackValue::MappingWrapper {
+                    reference,
+                    mappings,
+                } if reference.module == "types" && reference.name == "MappingProxyType" => {
+                    if let Some(inner) = mappings.first() {
+                        pending.push(std::slice::from_ref(inner).iter());
                     }
                 }
-                None
+                _ => {}
             }
-            StackValue::MappingWrapper {
-                reference,
-                mappings,
-            } if reference.module == "types" && reference.name == "MappingProxyType" => {
-                mappings.first().and_then(|mapping| {
-                    self.mapping_lookup_default_factory_path_inner(
-                        mapping,
-                        path,
-                        visited,
-                        visited_nodes,
-                    )
-                })
-            }
-            _ => None,
         }
+        MappingLookup::Missing
     }
 
     fn tracked_dict_memo_index(value: &StackValue) -> Option<i64> {
@@ -3362,7 +3064,7 @@ impl<'a> ScanState<'a> {
         if arguments.len() != 2 || !Self::string_template_may_lookup(arguments.first()) {
             return Vec::new();
         }
-        self.mapping_lookup_invocations(arguments.get(1), None, op_name, position)
+        self.mapping_query_invocations(arguments.get(1), MappingQuery::Key(None), op_name, position)
     }
 
     fn template_mapping_callbacks_complete(&self, invocation: &CallableInvocation) -> bool {
@@ -4259,46 +3961,40 @@ impl<'a> ScanState<'a> {
 
     fn mapping_may_contain_default_factory(&self, mapping: &StackValue) -> bool {
         let mut visited = HashSet::new();
-        let mut visited_nodes = 0;
-        self.mapping_may_contain_default_factory_inner(mapping, &mut visited, &mut visited_nodes)
-    }
-
-    fn mapping_may_contain_default_factory_inner(
-        &self,
-        mapping: &StackValue,
-        visited: &mut HashSet<i64>,
-        visited_nodes: &mut usize,
-    ) -> bool {
-        if *visited_nodes >= MAX_MAPPING_TRAVERSAL_NODES {
-            return true;
-        }
-        *visited_nodes += 1;
-        match self.resolve_tracked_dict_alias(mapping) {
-            StackValue::DefaultDict { .. } => true,
-            StackValue::TrackedDict {
-                entries,
-                unknown_key_values_overflowed,
-                ..
-            } => {
-                if Self::tracked_dict_memo_index(mapping)
-                    .is_some_and(|index| !visited.insert(index))
-                {
-                    return false;
+        let mut pending = vec![mapping];
+        // Charge on enqueue. Every child costs one visit, even repeated
+        // aliases. Either a factory or too many visits gives the same answer.
+        let mut remaining = MAX_MAPPING_TRAVERSAL_NODES - 1;
+        while let Some(mapping) = pending.pop() {
+            match self.resolve_tracked_dict_alias(mapping) {
+                StackValue::DefaultDict { .. } => return true,
+                StackValue::TrackedDict {
+                    entries,
+                    unknown_key_values_overflowed,
+                    ..
+                } => {
+                    if Self::tracked_dict_memo_index(mapping)
+                        .is_some_and(|index| !visited.insert(index))
+                    {
+                        continue;
+                    }
+                    if *unknown_key_values_overflowed || entries.len() > remaining {
+                        return true;
+                    }
+                    remaining -= entries.len();
+                    pending.extend(entries.iter().rev().map(|(_, value)| value));
                 }
-                *unknown_key_values_overflowed
-                    || entries.iter().any(|(_, value)| {
-                        self.mapping_may_contain_default_factory_inner(
-                            value,
-                            visited,
-                            visited_nodes,
-                        )
-                    })
+                StackValue::MappingWrapper { mappings, .. } => {
+                    if mappings.len() > remaining {
+                        return true;
+                    }
+                    remaining -= mappings.len();
+                    pending.extend(mappings.iter().rev());
+                }
+                _ => {}
             }
-            StackValue::MappingWrapper { mappings, .. } => mappings.iter().any(|mapping| {
-                self.mapping_may_contain_default_factory_inner(mapping, visited, visited_nodes)
-            }),
-            _ => false,
         }
+        false
     }
 
     fn callable_reference_from_value(value: Option<&StackValue>) -> Option<GlobalRef> {
@@ -6709,6 +6405,33 @@ mod tests {
         assert_eq!(names, ["re.sub", "builtins.help"]);
     }
 
+    #[test]
+    fn regex_callbacks_only_rule_out_definite_mismatches() {
+        let cases = [
+            ("one|two", "three", Some(0), false),
+            ("one|[a-z]", "3", Some(0), true), // unsupported range
+            (r"one\|two", "", Some(0), true),  // escaped alternation
+            ("^abc$", "abc\n", Some(0), true),
+            ("^abc$", "x\nabc", Some(0), false),
+            ("^abc$", "x\nabc", Some(REGEX_FLAG_MULTILINE), true),
+            ("^abc$", "x\nabc", None, true),
+            ("^🦀$", "🦀", Some(0), true),
+            ("[^ab]", "AB", Some(REGEX_FLAG_IGNORECASE), false),
+            ("a+", "b", Some(0), false),
+            ("a+", "A", None, true),
+            (".+?", "\n", Some(0), false),
+            (".+?", "\n", Some(REGEX_FLAG_DOTALL), true),
+            ("a?", "", Some(0), true),
+        ];
+        for (pattern, input, flags, expected) in cases {
+            assert_eq!(
+                ScanState::regex_pattern_may_match_literal(pattern, input, flags),
+                expected,
+                "{pattern:?} {input:?} {flags:?}"
+            );
+        }
+    }
+
     fn factoryless_defaultdict() -> StackValue {
         StackValue::Constructed {
             reference: GlobalRef::new("collections".into(), "defaultdict".into(), 0),
@@ -7127,7 +6850,7 @@ mod tests {
         source: impl Into<String>,
         payload: &'a [u8],
         options: &'a ScanOptions,
-    ) -> ScanState<'a> {
+    ) -> Box<ScanState<'a>> {
         ScanState::new(
             source.into(),
             payload,
@@ -7143,7 +6866,7 @@ mod tests {
         source: impl Into<String>,
         payload: &'a [u8],
         options: &'a ScanOptions,
-    ) -> ScanState<'a> {
+    ) -> Box<ScanState<'a>> {
         let mut scan = new_test_scan(source, payload, options);
         scan.run();
         scan
@@ -7502,6 +7225,46 @@ mod tests {
     }
 
     #[test]
+    fn single_key_lookup_skips_repeated_alias_after_memo_replacement() {
+        let options = default_test_options();
+        // Memoize two dictionaries at the same index. The second has too many
+        // opaque keys. Overwrite the memo slot before the ChainMap lookup.
+        let mut payload = b"coperator\ngetitem\n(ccollections\nChainMap\n(}q\x00}(".to_vec();
+        for _ in 0..=MAX_TRACKED_DICT_UNKNOWN_KEY_VALUES {
+            payload.extend_from_slice(b")N");
+        }
+        payload.extend_from_slice(
+            b"uq\x00Nq\x000ccollections\ndefaultdict\ncos\nsystem\n\x85RtRVx\ntR.",
+        );
+        let scan = run_test_scan("replaced-alias.pkl", &payload, &options);
+        assert_eq!(scan.status, ScanStatus::Complete);
+        assert!(scan.callable_invocations.iter().any(|details| {
+            detail_string(details, "module").as_deref() == Some("os")
+                && detail_string(details, "name").as_deref() == Some("system")
+                && detail_usize(details, "positional_arg_count") == Some(0)
+        }));
+    }
+
+    #[test]
+    fn self_referential_format_path_obeys_node_budget() {
+        let options = default_test_options();
+        for (depth, status) in [
+            (MAX_MAPPING_TRAVERSAL_NODES, ScanStatus::Complete),
+            (MAX_MAPPING_TRAVERSAL_NODES + 1, ScanStatus::Inconclusive),
+        ] {
+            let mut payload = b"\x80\x04}q\x00Vx\nh\x00s0cbuiltins\nstr.format\n(V{0".to_vec();
+            payload.extend_from_slice(&b"[x]".repeat(depth));
+            payload.extend_from_slice(b"}\nh\x00tR.");
+            let scan = run_test_scan("self-format.pkl", &payload, &options);
+            assert_eq!(scan.status, status);
+            assert_eq!(
+                has_notice_code(&scan, "tracked_state_budget"),
+                depth > MAX_MAPPING_TRAVERSAL_NODES
+            );
+        }
+    }
+
+    #[test]
     fn mapping_lookup_budget_exhaustion_fails_closed() {
         let options = default_test_options();
         let payload = b".";
@@ -7522,7 +7285,8 @@ mod tests {
             mappings,
         };
 
-        let invocations = scan.mapping_lookup_invocations(Some(&mapping), None, "REDUCE", 0);
+        let invocations =
+            scan.mapping_query_invocations(Some(&mapping), MappingQuery::Key(None), "REDUCE", 0);
 
         assert!(invocations.is_empty());
         assert_eq!(scan.status, ScanStatus::Inconclusive);
@@ -7567,8 +7331,12 @@ mod tests {
             ],
         };
 
-        let invocations =
-            scan.mapping_lookup_invocations(Some(&mapping), Some("dropped"), "REDUCE", 0);
+        let invocations = scan.mapping_query_invocations(
+            Some(&mapping),
+            MappingQuery::Key(Some("dropped")),
+            "REDUCE",
+            0,
+        );
 
         assert!(invocations.is_empty());
         assert_eq!(scan.status, ScanStatus::Inconclusive);
@@ -7595,7 +7363,8 @@ mod tests {
             ],
         };
 
-        let invocations = scan.mapping_lookup_invocations(Some(&mapping), None, "REDUCE", 0);
+        let invocations =
+            scan.mapping_query_invocations(Some(&mapping), MappingQuery::Key(None), "REDUCE", 0);
 
         assert!(invocations.is_empty());
         assert_eq!(scan.status, ScanStatus::Inconclusive);
@@ -7647,11 +7416,34 @@ mod tests {
         };
         let path = [Some("a"), Some("x")];
 
-        let invocations = scan.mapping_lookup_path_invocations(Some(&mapping), &path, "REDUCE", 0);
+        let invocations =
+            scan.mapping_query_invocations(Some(&mapping), MappingQuery::Path(&path), "REDUCE", 0);
 
         assert!(invocations.is_empty());
         assert_eq!(scan.status, ScanStatus::Complete);
         assert!(!has_notice_code(&scan, "tracked_state_budget"));
+    }
+
+    #[test]
+    fn deep_mapping_aliases_are_charged_once_per_visit() {
+        let options = default_test_options();
+        let mut scan = new_test_scan("wrapper.pkl", b".", &options);
+        let alias = |i| StackValue::TrackedDict {
+            entries: Vec::new(),
+            unknown_key_values: Vec::new(),
+            unknown_key_values_overflowed: false,
+            memo_index: Some(i),
+        };
+        let limit = MAX_MAPPING_TRAVERSAL_NODES as i64;
+        for index in 0..limit {
+            let mut item = alias(index);
+            if let StackValue::TrackedDict { entries, .. } = &mut item {
+                entries.push(("x".into(), alias(index + 1)));
+            }
+            scan.memo.insert(index, item);
+        }
+        assert!(!scan.mapping_may_contain_default_factory(&alias(1)));
+        assert!(scan.mapping_may_contain_default_factory(&alias(0)));
     }
 
     #[test]
