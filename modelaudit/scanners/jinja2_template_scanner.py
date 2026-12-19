@@ -28,12 +28,12 @@ import platform
 import queue
 import re
 import warnings
-from collections.abc import Iterator
+from collections.abc import Container, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar, TypeGuard, cast
 
 try:
     import resource
@@ -205,10 +205,95 @@ class _StaticScope:
         )
 
 
+_Path = tuple[str | int | float, ...]
+
+
 @dataclass
 class _StaticContainerPaths:
-    kinds: list[tuple[tuple[str | int | float, ...], str]] = dataclass_field(default_factory=list)
-    leaves: list[tuple[tuple[str | int | float, ...], Any]] = dataclass_field(default_factory=list)
+    kinds: list[tuple[_Path, str]] = dataclass_field(default_factory=list)
+    leaves: list[tuple[_Path, Any]] = dataclass_field(default_factory=list)
+
+    def markers(self) -> Iterator[str]:
+        """Mark container types and every prefix of a known member path."""
+        for path, kind in self.kinds:
+            yield _kind_key("", kind, path)
+        for path, _ in self.leaves:
+            for length in range(1, len(path) + 1):
+                yield _member_key("", path[:length])
+
+
+def _value_key(name: str, path: _Path) -> str:
+    if not path:
+        return name
+    return f"{name}\0path:" + json.dumps(path, separators=(",", ":"))
+
+
+def _member_key(name: str, path: _Path) -> str:
+    return f"{name}\0member:" + json.dumps(path, separators=(",", ":"))
+
+
+def _kind_key(name: str, kind: str, path: _Path = ()) -> str:
+    return f"{name}\0kind:{kind}:" + json.dumps(path, separators=(",", ":"))
+
+
+@dataclass(frozen=True)
+class _StaticAccess:
+    """A name or a nested lookup. Namespace attributes use keys relative to the root name."""
+
+    name: str
+    path: _Path = ()
+
+    @property
+    def key(self) -> str:
+        return _value_key(self.name, self.path)
+
+    def is_dict_attribute(self, node: Any, bindings: Container[str]) -> bool:
+        # Jinja dot lookup resolves dict methods before keys, unlike item access.
+        return (
+            isinstance(node, jinja2.nodes.Getattr)
+            and _kind_key(self.name, "mapping", self.path[:-1]) in bindings
+            and hasattr({}, node.attr)
+        )
+
+    def uses_get_default(self, node: Any, bindings: Container[str]) -> bool:
+        # The only call resolved by _static_container_access_path is a positional .get().
+        return (
+            isinstance(node, jinja2.nodes.Call)
+            and len(node.args) == 2
+            and _kind_key(self.name, "mapping", self.path[:-1]) in bindings
+            and _member_key(self.name, self.path) not in bindings
+        )
+
+
+def _is_default_filter(node: Any) -> bool:
+    return (
+        isinstance(node, jinja2.nodes.Filter)
+        and node.name in {"d", "default"}
+        and not node.kwargs
+        and node.dyn_args is None
+        and node.dyn_kwargs is None
+        and len(node.args) <= 2
+    )
+
+
+def _is_get_call(node: Any) -> bool:
+    return (
+        isinstance(node, jinja2.nodes.Call)
+        and isinstance(node.node, jinja2.nodes.Getattr)
+        and node.node.attr == "get"
+        and not node.kwargs
+        and node.dyn_args is None
+        and node.dyn_kwargs is None
+        and 1 <= len(node.args) <= 2
+    )
+
+
+def _is_namespace_call(node: Any) -> TypeGuard["jinja2.nodes.Call"]:
+    return (
+        isinstance(node, jinja2.nodes.Call)
+        and isinstance(node.node, jinja2.nodes.Name)
+        and node.node.name == "namespace"
+    )
 
 
 class _SandboxRenderBudgetExceeded(Exception):
@@ -1848,6 +1933,7 @@ class Jinja2TemplateScanner(BaseScanner):
     def _template_has_static_render_budget_risk(self, template_content: str) -> bool:
         return self._template_ast_has_static_render_budget_risk(template_content)
 
+    # An extra parser frame here can hide a budget overrun at the Python recursion limit.
     def _template_has_static_preflight_render_budget_risk(self, template_content: str) -> bool:
         parsed = self._parse_template_ast(template_content)
         if parsed is None:
@@ -2315,21 +2401,21 @@ class Jinja2TemplateScanner(BaseScanner):
                 bindings.pop(key, None)
 
         kind = "sequence" if name == "varargs" else "mapping"
-        attrs = {self._static_container_kind_attr_key(kind)}
+        attrs = {_kind_key("", kind)}
         present = self._constant_int_result(1, _SANDBOX_MAX_RANGE_ITERATIONS)
-        nested.int_bindings[self._static_container_kind_binding_key(name, kind)] = present
+        nested.int_bindings[_kind_key(name, kind)] = present
         if kind == "sequence":
             nested.int_bindings[self._static_container_length_key(name)] = self._constant_int_result(
                 len(values), _SANDBOX_MAX_RANGE_ITERATIONS
             )
         for member, value in values.items():
             path = (member,)
-            attrs.add(self._static_container_member_attr_key(path))
-            nested.int_bindings[self._static_container_member_binding_key(name, path)] = present
+            attrs.add(_member_key("", path))
+            nested.int_bindings[_member_key(name, path)] = present
             if self._is_static_range_callable(value, source):
-                attrs.add(self._static_container_attr_key(path))
+                attrs.add(_value_key("", path))
             binding = self._static_value_binding(value, source.int_bindings)
-            binding_key = self._static_container_binding_key(name, path)
+            binding_key = _value_key(name, path)
             if binding is not None:
                 nested.int_bindings[binding_key] = binding
             macros = self._static_macro_binding_for_node(value, source.macros)
@@ -2381,16 +2467,16 @@ class Jinja2TemplateScanner(BaseScanner):
             path = self._static_container_path_from_binding_key(name, binding)
             if path is not None and len(path) == 1 and isinstance(path[0], str):
                 keys.add(path[0])
-        if not keys and self._static_container_kind_binding_key(name, "mapping") not in scope.int_bindings:
+        if not keys and _kind_key(name, "mapping") not in scope.int_bindings:
             return None
         return [(key, self._static_bound_container_value_node(name, key, scope)) for key in sorted(keys)]
 
     @classmethod
     def _static_bound_container_value_node(cls, name: str, key: str | int, scope: _StaticScope) -> Any:
         path = (key,)
-        if cls._static_container_attr_key(path) in scope.namespaces.get(name, set()):
+        if _value_key("", path) in scope.namespaces.get(name, set()):
             return jinja2.nodes.Name("range", "load")
-        return jinja2.nodes.Name(cls._static_container_binding_key(name, path), "load")
+        return jinja2.nodes.Name(_value_key(name, path), "load")
 
     @staticmethod
     def _static_container_length_key(name: str) -> str:
@@ -2428,31 +2514,17 @@ class Jinja2TemplateScanner(BaseScanner):
             return True
         access = self._static_container_access_path(node)
         if access is not None:
-            name, path = access
-            binding_name = name if not path else self._static_container_binding_key(name, path)
-            if self._static_int_binding_is_definitely_present(scope.int_bindings, binding_name):
+            if self._static_int_binding_is_definitely_present(scope.int_bindings, access.key):
                 return True
-            if path and self._static_int_binding_is_definitely_present(
-                scope.int_bindings,
-                self._static_container_member_binding_key(name, path),
+            if access.path and self._static_int_binding_is_definitely_present(
+                scope.int_bindings, _member_key(access.name, access.path)
             ):
                 return True
         if self._static_value_binding(node, scope.int_bindings) is not None:
             return True
-        if (
-            isinstance(node, jinja2.nodes.Call)
-            and isinstance(node.node, jinja2.nodes.Name)
-            and node.node.name == "namespace"
-        ):
+        if _is_namespace_call(node):
             return True
-        if (
-            isinstance(node, jinja2.nodes.Filter)
-            and node.name in {"d", "default"}
-            and not node.kwargs
-            and node.dyn_args is None
-            and node.dyn_kwargs is None
-            and len(node.args) <= 2
-        ):
+        if _is_default_filter(node):
             if not node.args:
                 return True
             return self._static_value_is_definitely_defined(node.args[0], scope, depth + 1)
@@ -2468,15 +2540,7 @@ class Jinja2TemplateScanner(BaseScanner):
         return False
 
     @staticmethod
-    def _static_container_path_token(path: tuple[str | int | float, ...]) -> str:
-        return "\0path:" + json.dumps(path, separators=(",", ":"), ensure_ascii=True)
-
-    @classmethod
-    def _static_container_attr_key(cls, path: tuple[str | int | float, ...]) -> str:
-        return cls._static_container_path_token(path)
-
-    @staticmethod
-    def _static_container_path_from_attr_key(key: str) -> tuple[str | int | float, ...] | None:
+    def _static_container_path_from_attr_key(key: str) -> _Path | None:
         if not key.startswith(("\0path:", "\0member:")):
             return None if key.startswith("\0") else (key,)
         try:
@@ -2488,57 +2552,23 @@ class Jinja2TemplateScanner(BaseScanner):
         return tuple(values)
 
     @classmethod
-    def _static_container_binding_key(cls, name: str, path: tuple[str | int | float, ...]) -> str:
-        return f"{name}{cls._static_container_attr_key(path)}"
-
-    @staticmethod
-    def _static_container_member_attr_key(path: tuple[str | int | float, ...]) -> str:
-        return "\0member:" + json.dumps(path, separators=(",", ":"), ensure_ascii=True)
-
-    @classmethod
-    def _static_container_member_binding_key(cls, name: str, path: tuple[str | int | float, ...]) -> str:
-        return f"{name}{cls._static_container_member_attr_key(path)}"
-
-    @staticmethod
-    def _static_container_kind_attr_key(kind: str, path: tuple[str | int | float, ...] = ()) -> str:
-        return f"\0kind:{kind}:" + json.dumps(path, separators=(",", ":"), ensure_ascii=True)
-
-    @classmethod
-    def _static_container_kind_binding_key(
-        cls,
-        name: str,
-        kind: str,
-        path: tuple[str | int | float, ...] = (),
-    ) -> str:
-        return f"{name}{cls._static_container_kind_attr_key(kind, path)}"
-
-    @classmethod
-    def _static_container_access_path(cls, node: Any) -> tuple[str, tuple[str | int | float, ...]] | None:
+    def _static_container_access_path(cls, node: Any) -> _StaticAccess | None:
         if isinstance(node, jinja2.nodes.Name):
-            return node.name, ()
+            return _StaticAccess(node.name)
         if isinstance(node, jinja2.nodes.Getitem):
             access = cls._static_container_access_path(node.node)
             key = cls._static_literal_container_key(node.arg)
         elif isinstance(node, jinja2.nodes.Getattr):
             access = cls._static_container_access_path(node.node)
             key = node.attr
-        elif (
-            isinstance(node, jinja2.nodes.Call)
-            and isinstance(node.node, jinja2.nodes.Getattr)
-            and node.node.attr == "get"
-            and not node.kwargs
-            and node.dyn_args is None
-            and node.dyn_kwargs is None
-            and 1 <= len(node.args) <= 2
-        ):
+        elif _is_get_call(node):
             access = cls._static_container_access_path(node.node.node)
             key = cls._static_literal_container_key(node.args[0])
         else:
             return None
         if access is None or key is None:
             return None
-        name, path = access
-        return name, (*path, key)
+        return _StaticAccess(access.name, (*access.path, key))
 
     @classmethod
     def _static_container_binding_prefixes(cls, name: str) -> tuple[str, ...]:
@@ -2549,7 +2579,7 @@ class Jinja2TemplateScanner(BaseScanner):
         cls,
         name: str,
         binding: str,
-    ) -> tuple[str | int | float, ...] | None:
+    ) -> _Path | None:
         if binding.startswith(f"{name}\0path:"):
             return cls._static_container_path_from_attr_key(binding[len(name) :])
         if binding.startswith(f"{name}."):
@@ -2605,14 +2635,6 @@ class Jinja2TemplateScanner(BaseScanner):
                 macro_bindings.pop(name, None)
 
     @classmethod
-    def _static_macro_binding_key(cls, node: Any) -> str | None:
-        access = cls._static_container_access_path(node)
-        if access is None:
-            return None
-        name, path = access
-        return name if not path else cls._static_container_binding_key(name, path)
-
-    @classmethod
     def _static_macro_binding_for_node(
         cls,
         node: Any,
@@ -2623,109 +2645,51 @@ class Jinja2TemplateScanner(BaseScanner):
             if condition is not None:
                 branch = node.expr1 if condition else node.expr2
                 return cls._static_macro_binding_for_node(branch, macro_bindings) if branch is not None else ()
-            candidates: list[Any] = []
-            candidate_ids: set[int] = set()
+            candidates_by_id = {}
             for branch in (node.expr1, node.expr2):
-                if branch is None:
-                    continue
-                for macro in cls._static_macro_binding_for_node(branch, macro_bindings):
-                    if id(macro) in candidate_ids:
-                        continue
-                    candidate_ids.add(id(macro))
-                    candidates.append(macro)
-            return tuple(candidates)
-        if (
-            isinstance(node, jinja2.nodes.Filter)
-            and node.name in {"d", "default"}
-            and not node.kwargs
-            and node.dyn_args is None
-            and node.dyn_kwargs is None
-            and len(node.args) <= 2
-        ):
+                if branch is not None:
+                    for macro in cls._static_macro_binding_for_node(branch, macro_bindings):
+                        candidates_by_id[id(macro)] = macro
+            return tuple(candidates_by_id.values())
+        if _is_default_filter(node):
             source_macros = cls._static_macro_binding_for_node(node.node, macro_bindings)
-            source_is_defined = cls._static_macro_value_is_definitely_defined(
-                node.node,
-                macro_bindings,
-            )
+            source_is_defined = cls._static_callable_is_defined(node.node, macro_bindings)
             if source_macros and source_is_defined:
                 return source_macros
-            fallback_possible = cls._static_default_filter_may_use_fallback(node)
-            if fallback_possible and source_is_defined:
-                boolean_mode = cls._constant_condition_value(node.args[1]) if len(node.args) == 2 else False
-                fallback_possible = boolean_mode is not False
             candidates = list(source_macros)
-            if node.args and fallback_possible:
+            if cls._static_default_filter_may_use_fallback(node, source_is_defined):
                 candidates.extend(cls._static_macro_binding_for_node(node.args[0], macro_bindings))
             return tuple(dict.fromkeys(candidates))
         literal_item = cls._static_literal_container_item(node)
         if literal_item is not None:
             return cls._static_macro_binding_for_node(literal_item, macro_bindings)
-        if (
-            isinstance(node, jinja2.nodes.Call)
-            and isinstance(node.node, jinja2.nodes.Getattr)
-            and node.node.attr == "get"
-            and not node.kwargs
-            and node.dyn_args is None
-            and node.dyn_kwargs is None
-            and 1 <= len(node.args) <= 2
-        ):
-            container_access = cls._static_container_access_path(node.node.node)
-            key_value = cls._static_literal_container_key(node.args[0])
-            if container_access is not None and key_value is not None:
-                name, container_path = container_access
-                path = (*container_path, key_value)
-                binding_key = cls._static_container_binding_key(name, path)
-                known_mapping = (
-                    cls._static_container_kind_binding_key(name, "mapping", container_path) in macro_bindings
-                )
-                member_exists = cls._static_container_member_binding_key(name, path) in macro_bindings
-                candidates = list(macro_bindings.get(binding_key, ()))
-                if known_mapping and not member_exists and len(node.args) == 2:
-                    candidates.extend(cls._static_macro_binding_for_node(node.args[1], macro_bindings))
-                if candidates:
-                    return tuple(dict.fromkeys(candidates))
-                if known_mapping:
-                    return ()
-        if isinstance(node, jinja2.nodes.Getattr):
-            access = cls._static_container_access_path(node)
-            if access is not None:
-                name, path = access
-                if (
-                    path
-                    and cls._static_container_kind_binding_key(name, "mapping", path[:-1]) in macro_bindings
-                    and isinstance(path[-1], str)
-                    and hasattr({}, path[-1])
-                ):
-                    return ()
-        key = cls._static_macro_binding_key(node)
-        if key is not None and key in macro_bindings:
-            return macro_bindings[key]
+        access = cls._static_container_access_path(node)
+        if access is None or access.is_dict_attribute(node, macro_bindings):
+            return ()
+        if isinstance(node, jinja2.nodes.Call):
+            candidates = list(macro_bindings.get(access.key, ()))
+            if access.uses_get_default(node, macro_bindings):
+                candidates.extend(cls._static_macro_binding_for_node(node.args[1], macro_bindings))
+            return tuple(dict.fromkeys(candidates))
+        if access.key in macro_bindings:
+            return macro_bindings[access.key]
         if isinstance(node, jinja2.nodes.Getattr) and isinstance(node.node, jinja2.nodes.Name):
             return macro_bindings.get(f"{node.node.name}.{node.attr}", ())
         return ()
 
     @classmethod
-    def _static_macro_value_is_definitely_defined(
-        cls,
-        node: Any,
-        macro_bindings: dict[str, tuple[Any, ...]],
+    def _static_callable_is_defined(
+        cls, node: Any, bindings: Container[str], namespaces: dict[str, set[str]] | None = None
     ) -> bool:
-        if isinstance(node, jinja2.nodes.Name):
-            return cls._static_defined_binding_key(node.name) in macro_bindings
         access = cls._static_container_access_path(node)
         if access is None:
             return False
-        name, path = access
-        if not path:
-            return cls._static_defined_binding_key(name) in macro_bindings
-        if cls._static_container_member_binding_key(name, path) in macro_bindings:
-            return True
-        return bool(
-            isinstance(node, jinja2.nodes.Getattr)
-            and cls._static_container_kind_binding_key(name, "mapping", path[:-1]) in macro_bindings
-            and isinstance(path[-1], str)
-            and hasattr({}, path[-1])
-        )
+        if not access.path:
+            return cls._static_defined_binding_key(access.name) in bindings
+        if namespaces is not None:
+            bindings = namespaces.get(access.name, set())
+            access = _StaticAccess("", access.path)
+        return _member_key(access.name, access.path) in bindings or access.is_dict_attribute(node, bindings)
 
     @staticmethod
     def _static_macro_uses_special_argument(macro: Any, name: str) -> bool:
@@ -2757,7 +2721,7 @@ class Jinja2TemplateScanner(BaseScanner):
         self._clear_static_macro_binding(target, scope.macros)
         if isinstance(target, jinja2.nodes.NSRef):
             if target.name in scope.namespaces:
-                scope.macros[self._static_container_member_binding_key(target.name, (target.attr,))] = ()
+                scope.macros[_member_key(target.name, (target.attr,))] = ()
                 if source_macros:
                     scope.macros[f"{target.name}.{target.attr}"] = source_macros
             return
@@ -2771,22 +2735,16 @@ class Jinja2TemplateScanner(BaseScanner):
         if self._static_literal_container_entries(value) is not None:
             paths = _StaticContainerPaths()
             self._collect_static_container_paths(value, paths)
-            for kind_path, container_kind in paths.kinds:
-                scope.macros[self._static_container_kind_binding_key(target.name, container_kind, kind_path)] = ()
+            for marker in paths.markers():
+                scope.macros[target.name + marker] = ()
             for path, item in paths.leaves:
-                for prefix_length in range(1, len(path) + 1):
-                    scope.macros[self._static_container_member_binding_key(target.name, path[:prefix_length])] = ()
                 item_macros = self._static_macro_binding_for_node(item, original_bindings)
                 if item_macros:
-                    scope.macros[self._static_container_binding_key(target.name, path)] = item_macros
+                    scope.macros[_value_key(target.name, path)] = item_macros
             return
-        if (
-            isinstance(value, jinja2.nodes.Call)
-            and isinstance(value.node, jinja2.nodes.Name)
-            and value.node.name == "namespace"
-        ):
+        if _is_namespace_call(value):
             for keyword in value.kwargs:
-                scope.macros[self._static_container_member_binding_key(target.name, (keyword.key,))] = ()
+                scope.macros[_member_key(target.name, (keyword.key,))] = ()
                 keyword_macros = self._static_macro_binding_for_node(keyword.value, original_bindings)
                 if keyword_macros:
                     scope.macros[f"{target.name}.{keyword.key}"] = keyword_macros
@@ -2881,34 +2839,56 @@ class Jinja2TemplateScanner(BaseScanner):
         scope: _StaticScope,
         budget: _StaticAnalysisBudget,
     ) -> bool:
+        if node.name not in {"list", "join"}:
+            return self._static_range_iterable_exceeds_budget(node.node, threshold, scope)
+
         range_call = self._static_iterable_range_call(node.node, scope)
         if range_call is None:
             return False
-        if node.name in {"list", "join"}:
-            count = self._constant_range_iteration_count_with_bindings(
-                range_call.args,
-                _SANDBOX_MAX_RANGE_ITERATIONS,
-                scope.int_bindings,
-            )
-            if count is not None:
-                budget.consume_range_items(min(count, _SANDBOX_MAX_RANGE_ITERATIONS))
-        if node.name == "list":
-            projected_size = self._constant_range_rendered_list_size_with_bindings(
-                range_call.args,
-                threshold,
-                scope.int_bindings,
-            )
-            return projected_size is not None and projected_size > threshold
-        if node.name == "join":
-            projected_size = self._constant_range_joined_size_with_bindings(
-                range_call.args,
-                node.args,
-                threshold,
-                scope.int_bindings,
-            )
-            return projected_size is not None and projected_size > threshold
-        count = self._constant_range_iteration_count_with_bindings(range_call.args, threshold, scope.int_bindings)
-        return count is not None and count >= threshold
+        args = range_call.args
+        # Charge the shared work budget before considering any projected outputs.
+        count = self._constant_range_iteration_count_with_bindings(
+            args, _SANDBOX_MAX_RANGE_ITERATIONS, scope.int_bindings
+        )
+        if count is not None:
+            budget.consume_range_items(min(count, _SANDBOX_MAX_RANGE_ITERATIONS))
+        ranges, truncated = self._constant_range_values_for_binding_variants(args, threshold, scope.int_bindings)
+        if truncated:
+            return True
+
+        # A rendered list adds brackets and ", ". A join adds only its separator.
+        brackets = separator = 2 if node.name == "list" else 0
+        if node.name == "join" and node.args:
+            arg = node.args[0]
+            if not isinstance(arg, jinja2.nodes.Const) or not isinstance(arg.value, str | bytes):
+                return False
+            separator = len(arg.value)
+        return any(self._range_output_exceeds_budget(values, threshold, brackets, separator) for values in ranges)
+
+    def _range_output_exceeds_budget(
+        self,
+        values: tuple[int, int, int],
+        cap: int,
+        brackets: int,
+        separator: int,
+    ) -> bool:
+        start, stop, step = values
+        count = self._range_iteration_count(start, stop, step, cap)
+        available = cap - brackets - max(0, count - 1) * separator
+        if count > available:  # Each integer occupies at least one character.
+            return True
+        # Bound the work even if the output limit is unusually high. For the
+        # unexamined tail, use the shortest possible decimal representation.
+        checked = min(count, 100_000)
+        for value in range(start, stop, step)[:checked]:
+            available -= len(str(value))
+            if available < 0:
+                return True
+        if checked == count:
+            return False
+        first, last = start + checked * step, start + (count - 1) * step
+        width = 1 if min(first, last) <= 0 <= max(first, last) else min(len(str(first)), len(str(last)))
+        return (count - checked) * width > available
 
     def _static_iterable_range_call(
         self,
@@ -2940,10 +2920,7 @@ class Jinja2TemplateScanner(BaseScanner):
             length = int_bindings.get(self._static_container_length_key(name))
             if not isinstance(length, tuple) or length[1]:
                 return None
-            arguments.extend(
-                jinja2.nodes.Name(self._static_container_binding_key(name, (index,)), "load")
-                for index in range(length[0])
-            )
+            arguments.extend(jinja2.nodes.Name(_value_key(name, (index,)), "load") for index in range(length[0]))
         else:
             return None
         if not 1 <= len(arguments) <= 3:
@@ -3009,7 +2986,7 @@ class Jinja2TemplateScanner(BaseScanner):
             attrs = scope.namespaces.get(target.name)
             if attrs is None:
                 return
-            attrs.add(self._static_container_member_attr_key((target.attr,)))
+            attrs.add(_member_key("", (target.attr,)))
             if self._is_static_range_callable(value, scope):
                 attrs.add(target.attr)
             else:
@@ -3048,20 +3025,12 @@ class Jinja2TemplateScanner(BaseScanner):
             paths = _StaticContainerPaths()
             self._collect_static_container_paths(value, paths)
             container_attrs: set[str] = set()
-            for kind_path, container_kind in paths.kinds:
-                container_attrs.add(self._static_container_kind_attr_key(container_kind, kind_path))
-                int_bindings[self._static_container_kind_binding_key(target.name, container_kind, kind_path)] = (
-                    self._constant_int_result(1, _SANDBOX_MAX_RANGE_ITERATIONS)
-                )
+            for marker in paths.markers():
+                container_attrs.add(marker)
+                int_bindings[target.name + marker] = self._constant_int_result(1, _SANDBOX_MAX_RANGE_ITERATIONS)
             for path, item in paths.leaves:
-                for prefix_length in range(1, len(path) + 1):
-                    member_path = path[:prefix_length]
-                    container_attrs.add(self._static_container_member_attr_key(member_path))
-                    int_bindings[self._static_container_member_binding_key(target.name, member_path)] = (
-                        self._constant_int_result(1, _SANDBOX_MAX_RANGE_ITERATIONS)
-                    )
                 if self._is_static_range_callable(item, scope):
-                    container_attrs.add(self._static_container_attr_key(path))
+                    container_attrs.add(_value_key("", path))
             scope.namespaces[target.name] = container_attrs
             if is_sequence:
                 int_bindings[self._static_container_length_key(target.name)] = self._constant_int_result(
@@ -3071,15 +3040,11 @@ class Jinja2TemplateScanner(BaseScanner):
             for path, item in paths.leaves:
                 nested_binding = self._static_value_binding(item, original_int_bindings)
                 if nested_binding is not None:
-                    int_bindings[self._static_container_binding_key(target.name, path)] = nested_binding
+                    int_bindings[_value_key(target.name, path)] = nested_binding
             return
 
-        if (
-            isinstance(value, jinja2.nodes.Call)
-            and isinstance(value.node, jinja2.nodes.Name)
-            and value.node.name == "namespace"
-        ):
-            attrs = {self._static_container_member_attr_key((keyword.key,)) for keyword in value.kwargs}
+        if _is_namespace_call(value):
+            attrs = {_member_key("", (keyword.key,)) for keyword in value.kwargs}
             attrs.update(
                 keyword.key for keyword in value.kwargs if self._is_static_range_callable(keyword.value, scope)
             )
@@ -3129,21 +3094,13 @@ class Jinja2TemplateScanner(BaseScanner):
             condition = cls._constant_condition_value(node.test)
             branches = (node.expr1, node.expr2) if condition is None else (node.expr1 if condition else node.expr2,)
             return any(branch is not None and cls._is_static_range_callable(branch, scope) for branch in branches)
-        if (
-            isinstance(node, jinja2.nodes.Filter)
-            and node.name in {"d", "default"}
-            and not node.kwargs
-            and node.dyn_args is None
-            and node.dyn_kwargs is None
-            and len(node.args) <= 2
-        ):
+        if _is_default_filter(node):
             if cls._is_static_range_callable(node.node, scope):
                 return True
-            fallback_possible = cls._static_default_filter_may_use_fallback(node)
-            if fallback_possible and cls._static_range_value_is_definitely_defined(node.node, scope):
-                boolean_mode = cls._constant_condition_value(node.args[1]) if len(node.args) == 2 else False
-                fallback_possible = boolean_mode is not False
-            return bool(node.args and fallback_possible and cls._is_static_range_callable(node.args[0], scope))
+            defined = cls._static_callable_is_defined(node.node, scope.range_aliases, scope.namespaces)
+            return cls._static_default_filter_may_use_fallback(node, defined) and cls._is_static_range_callable(
+                node.args[0], scope
+            )
         if (
             isinstance(node, jinja2.nodes.Filter)
             and node.name == "attr"
@@ -3155,11 +3112,7 @@ class Jinja2TemplateScanner(BaseScanner):
             and isinstance(node.args[0].value, str)
         ):
             attr = node.args[0].value
-            if (
-                isinstance(node.node, jinja2.nodes.Call)
-                and isinstance(node.node.node, jinja2.nodes.Name)
-                and node.node.node.name == "namespace"
-            ):
+            if _is_namespace_call(node.node):
                 return any(
                     keyword.key == attr and cls._is_static_range_callable(keyword.value, scope)
                     for keyword in node.node.kwargs
@@ -3169,85 +3122,30 @@ class Jinja2TemplateScanner(BaseScanner):
         literal_item = cls._static_literal_container_item(node)
         if literal_item is not None:
             return cls._is_static_range_callable(literal_item, scope)
-        if (
-            isinstance(node, jinja2.nodes.Call)
-            and isinstance(node.node, jinja2.nodes.Getattr)
-            and node.node.attr == "get"
-            and not node.kwargs
-            and node.dyn_args is None
-            and node.dyn_kwargs is None
-            and 1 <= len(node.args) <= 2
-        ):
-            container_access = cls._static_container_access_path(node.node.node)
-            key = cls._static_literal_container_key(node.args[0])
-            if container_access is not None and key is not None:
-                name, container_path = container_access
-                path = (*container_path, key)
-                attrs = scope.namespaces.get(name, set())
-                if cls._static_container_attr_key(path) in attrs:
-                    return True
-                known_mapping = cls._static_container_kind_attr_key("mapping", container_path) in attrs
-                member_exists = cls._static_container_member_attr_key(path) in attrs
-                if known_mapping and not member_exists and len(node.args) == 2:
-                    return cls._is_static_range_callable(node.args[1], scope)
-                if known_mapping:
-                    return False
         access = cls._static_container_access_path(node)
-        if access is None:
+        if access is None or not access.path:
             return False
-        name, path = access
-        if not path:
+        attrs = scope.namespaces.get(access.name, set())
+        member = _StaticAccess("", access.path)
+        if member.is_dict_attribute(node, attrs):
             return False
-        attrs = scope.namespaces.get(name, set())
-        if (
-            isinstance(node, jinja2.nodes.Getattr)
-            and cls._static_container_kind_attr_key("mapping", path[:-1]) in attrs
-            and isinstance(path[-1], str)
-            and hasattr({}, path[-1])
-        ):
-            return False
-        if cls._static_container_attr_key(path) in attrs:
+        if member.key in attrs:
             return True
-        return bool(isinstance(node, jinja2.nodes.Getattr) and len(path) == 1 and path[0] in attrs)
+        if member.uses_get_default(node, attrs):
+            return cls._is_static_range_callable(node.args[1], scope)
+        return bool(isinstance(node, jinja2.nodes.Getattr) and len(access.path) == 1 and node.attr in attrs)
 
     @classmethod
-    def _static_range_value_is_definitely_defined(
-        cls,
-        node: Any,
-        scope: _StaticScope,
-    ) -> bool:
-        if isinstance(node, jinja2.nodes.Name):
-            return cls._static_defined_binding_key(node.name) in scope.range_aliases
-        access = cls._static_container_access_path(node)
-        if access is None:
-            return False
-        name, path = access
-        if not path:
-            return cls._static_defined_binding_key(name) in scope.range_aliases
-        attrs = scope.namespaces.get(name, set())
-        if cls._static_container_member_attr_key(path) in attrs:
-            return True
-        return bool(
-            isinstance(node, jinja2.nodes.Getattr)
-            and cls._static_container_kind_attr_key("mapping", path[:-1]) in attrs
-            and isinstance(path[-1], str)
-            and hasattr({}, path[-1])
-        )
-
-    @classmethod
-    def _static_default_filter_may_use_fallback(cls, node: Any) -> bool:
+    def _static_default_filter_may_use_fallback(cls, node: Any, defined: bool) -> bool:
         if not node.args:
             return False
-        boolean_mode = False
-        if len(node.args) == 2:
-            boolean_value = cls._constant_condition_value(node.args[1])
-            if boolean_value is None:
-                return True
-            boolean_mode = boolean_value
-        known, value = cls._constant_condition_scalar(node.node)
-        if not known:
+        boolean_mode = cls._constant_condition_value(node.args[1]) if len(node.args) == 2 else False
+        if boolean_mode is None:
             return True
-        return boolean_mode and not bool(value)
+        if defined and not boolean_mode:
+            return False
+        known, value = cls._constant_condition_scalar(node.node)
+        return not known or (boolean_mode and not bool(value))
 
     @classmethod
     def _static_literal_container_item(cls, node: Any) -> Any | None:
@@ -3263,16 +3161,7 @@ class Jinja2TemplateScanner(BaseScanner):
             if items:
                 return items[0] if node.name == "first" else items[-1]
             return None
-        if (
-            isinstance(node, jinja2.nodes.Call)
-            and isinstance(node.node, jinja2.nodes.Getattr)
-            and node.node.attr == "get"
-            and isinstance(node.node.node, jinja2.nodes.Dict)
-            and not node.kwargs
-            and node.dyn_args is None
-            and node.dyn_kwargs is None
-            and 1 <= len(node.args) <= 2
-        ):
+        if _is_get_call(node) and isinstance(node.node.node, jinja2.nodes.Dict):
             key = cls._static_literal_container_key(node.args[0])
             if key is None:
                 return None
@@ -3364,7 +3253,7 @@ class Jinja2TemplateScanner(BaseScanner):
         cls,
         node: Any,
         paths: _StaticContainerPaths,
-        prefix: tuple[str | int | float, ...] = (),
+        prefix: _Path = (),
     ) -> None:
         # Keep the two per-walk limits independent. An empty child contributes to both.
         container = cls._static_literal_container_entries(node)
@@ -3479,11 +3368,8 @@ class Jinja2TemplateScanner(BaseScanner):
                 *node.find_all(jinja2.nodes.Call),
             ]:
                 access = Jinja2TemplateScanner._static_container_access_path(candidate)
-                if access is None:
-                    continue
-                name, path = access
-                if path:
-                    referenced_names.add(Jinja2TemplateScanner._static_container_binding_key(name, path))
+                if access is not None and access.path:
+                    referenced_names.add(access.key)
 
         variants: list[dict[str, _StaticIntBinding]] = [
             {name: binding for name, binding in int_bindings.items() if not isinstance(binding, _StaticIntCandidates)}
@@ -3545,180 +3431,42 @@ class Jinja2TemplateScanner(BaseScanner):
             return None
 
     def _constant_repeated_sequence_size(self, left: Any, right: Any) -> int | None:
-        left_size = self._constant_sequence_size(left)
-        right_size = self._constant_sequence_size(right)
-        left_count = self._constant_int_expression_value(left, self.sandbox_render_max_output_chars)
-        right_count = self._constant_int_expression_value(right, self.sandbox_render_max_output_chars)
-        if left_count is not None and right_size is not None:
-            return max(left_count, 0) * right_size
-        if right_count is not None and left_size is not None:
-            return max(right_count, 0) * left_size
+        for times, sequence in ((left, right), (right, left)):
+            size = self._constant_sequence_size(sequence)
+            if size is not None:
+                count = self._constant_int_expression_result(times, self.sandbox_render_max_output_chars)
+                if count is not None:
+                    return max(count[0], 0) * size
         return None
 
     def _constant_sequence_size(self, node: Any) -> int | None:
         if isinstance(node, jinja2.nodes.Const) and isinstance(node.value, str | bytes):
             return len(node.value)
-        if isinstance(node, jinja2.nodes.List | jinja2.nodes.Tuple):
-            item_sizes: list[int] = []
-            is_tuple = isinstance(node, jinja2.nodes.Tuple)
-            if is_tuple and not node.items:
-                return 2
-            total = 2
-            for item in node.items:
-                item_size = self._constant_rendered_item_size(item)
-                if item_size is None:
-                    return None
-                item_sizes.append(item_size)
-                total += item_size
-            if len(node.items) > 1:
-                total += (len(node.items) - 1) * 2
-            if is_tuple and len(item_sizes) == 1:
-                total += 1
-            return total
-        if isinstance(node, jinja2.nodes.Dict):
-            total = 2
-            for item in cast(list[Any], node.items):
+        if not isinstance(node, jinja2.nodes.List | jinja2.nodes.Tuple | jinja2.nodes.Dict):
+            return None
+        # Brackets, comma-space separators and the trailing comma for one-element tuples.
+        total = 2 + 2 * max(0, len(node.items) - 1)
+        if isinstance(node, jinja2.nodes.Tuple) and len(node.items) == 1:
+            total += 1
+        for item in node.items:
+            if isinstance(node, jinja2.nodes.Dict):
                 key_size = self._constant_rendered_item_size(item.key)
-                value_size = self._constant_rendered_item_size(item.value)
-                if key_size is None or value_size is None:
+                if key_size is None:
                     return None
-                total += key_size + 2 + value_size
-            if len(node.items) > 1:
-                total += (len(node.items) - 1) * 2
-            return total
-        return None
+                total += key_size + 2  # Include ": ".
+                item = item.value
+            size = self._constant_rendered_item_size(item)
+            if size is None:
+                return None
+            total += size
+        return total
 
     def _constant_rendered_item_size(self, node: Any) -> int | None:
         if isinstance(node, jinja2.nodes.Const):
-            if isinstance(node.value, str | bytes):
+            if node.value is None or isinstance(node.value, str | bytes | int | float):
                 return len(repr(node.value))
-            if isinstance(node.value, int | float | bool):
-                return len(str(node.value))
-            if node.value is None:
-                return len("None")
             return None
         return self._constant_sequence_size(node)
-
-    def _constant_range_rendered_list_size_with_bindings(
-        self,
-        args: list[Any],
-        cap: int,
-        int_bindings: dict[str, _StaticIntBinding],
-    ) -> int | None:
-        range_values_candidates, truncated = self._constant_range_values_for_binding_variants(args, cap, int_bindings)
-        if truncated:
-            return cap + 1
-        sizes = [
-            self._constant_range_rendered_list_size_from_values(range_values, cap)
-            for range_values in range_values_candidates
-        ]
-        return max(sizes) if sizes else None
-
-    def _constant_range_rendered_list_size_from_values(
-        self,
-        range_values: tuple[int, int, int],
-        cap: int,
-    ) -> int:
-        start, stop, step = range_values
-        count = self._range_iteration_count(start, stop, step, cap)
-        if count == 0:
-            return 2
-
-        min_rendered_size = 2 + count + ((count - 1) * 2)
-        if min_rendered_size > cap:
-            return cap + 1
-
-        total = 1
-        checked = 0
-        for checked, value in enumerate(range(start, stop, step), start=1):
-            if checked > 1:
-                total += 2
-            total += len(str(value))
-            if total + 1 > cap:
-                return cap + 1
-            if checked >= min(count, 100_000):
-                break
-        total += self._remaining_range_rendered_size_lower_bound(start, step, checked, count, 2)
-        if total + 1 > cap:
-            return cap + 1
-        return total + 1
-
-    def _constant_range_joined_size_with_bindings(
-        self,
-        args: list[Any],
-        join_args: list[Any],
-        cap: int,
-        int_bindings: dict[str, _StaticIntBinding],
-    ) -> int | None:
-        range_values_candidates, truncated = self._constant_range_values_for_binding_variants(args, cap, int_bindings)
-        if truncated:
-            return cap + 1
-        sizes = [
-            self._constant_range_joined_size_from_values(range_values, join_args, cap)
-            for range_values in range_values_candidates
-        ]
-        known_sizes = [size for size in sizes if size is not None]
-        return max(known_sizes) if known_sizes else None
-
-    def _constant_range_joined_size_from_values(
-        self,
-        range_values: tuple[int, int, int],
-        join_args: list[Any],
-        cap: int,
-    ) -> int | None:
-
-        separator_size = 0
-        if join_args:
-            separator_arg = join_args[0]
-            if not isinstance(separator_arg, jinja2.nodes.Const) or not isinstance(separator_arg.value, str | bytes):
-                return None
-            separator_size = len(separator_arg.value)
-
-        start, stop, step = range_values
-        count = self._range_iteration_count(start, stop, step, cap)
-        total = 0
-        checked = 0
-        for checked, value in enumerate(range(start, stop, step), start=1):
-            if checked > 1:
-                total += separator_size
-            total += len(str(value))
-            if total > cap:
-                return cap + 1
-            if checked >= min(count, 100_000):
-                break
-        total += self._remaining_range_rendered_size_lower_bound(
-            start,
-            step,
-            checked,
-            count,
-            separator_size,
-        )
-        if total > cap:
-            return cap + 1
-        return total
-
-    @staticmethod
-    def _remaining_range_rendered_size_lower_bound(
-        start: int,
-        step: int,
-        checked: int,
-        count: int,
-        separator_size: int,
-    ) -> int:
-        remaining = count - checked
-        if remaining <= 0:
-            return 0
-        next_value = start + checked * step
-        last_value = start + (count - 1) * step
-        if min(next_value, last_value) <= 0 <= max(next_value, last_value):
-            minimum_value_size = 1
-        else:
-            minimum_value_size = min(len(str(next_value)), len(str(last_value)))
-        return remaining * (minimum_value_size + separator_size)
-
-    def _constant_int_expression_value(self, node: Any, cap: int) -> int | None:
-        result = self._constant_int_expression_result(node, cap)
-        return result[0] if result is not None else None
 
     def _constant_scalar_expression_value(
         self,
@@ -3733,22 +3481,12 @@ class Jinja2TemplateScanner(BaseScanner):
             return self._constant_scalar_expression_value(literal_item, int_bindings, depth + 1)
         access = self._static_container_access_path(node)
         if access is not None and int_bindings is not None:
-            name, path = access
-            binding_name = name if not path else self._static_container_binding_key(name, path)
-            binding = int_bindings.get(binding_name)
+            binding = int_bindings.get(access.key)
             if isinstance(binding, _StaticScalarValue):
                 return binding.value
             if isinstance(binding, tuple):
                 return str(binding[0])
-            if (
-                isinstance(node, jinja2.nodes.Call)
-                and isinstance(node.node, jinja2.nodes.Getattr)
-                and node.node.attr == "get"
-                and path
-                and self._static_container_kind_binding_key(name, "mapping", path[:-1]) in int_bindings
-                and self._static_container_member_binding_key(name, path) not in int_bindings
-                and len(node.args) == 2
-            ):
+            if access.uses_get_default(node, int_bindings):
                 default_value = self._constant_scalar_expression_value(node.args[1], int_bindings, depth + 1)
                 if default_value is not None:
                     return default_value
@@ -3764,14 +3502,7 @@ class Jinja2TemplateScanner(BaseScanner):
             if isinstance(node.value, float) and not isinstance(node.value, bool):
                 return node.value
             return None
-        if (
-            isinstance(node, jinja2.nodes.Filter)
-            and node.name in {"d", "default"}
-            and not node.kwargs
-            and node.dyn_args is None
-            and node.dyn_kwargs is None
-            and len(node.args) <= 2
-        ):
+        if _is_default_filter(node):
             source_value = self._constant_scalar_expression_value(node.node, int_bindings, depth + 1)
             boolean_mode = len(node.args) == 2 and self._constant_condition_value(node.args[1]) is True
             if source_value is not None and (not boolean_mode or bool(source_value)):
@@ -3793,14 +3524,7 @@ class Jinja2TemplateScanner(BaseScanner):
         total_length = 0
         for item in node.nodes:
             value = self._constant_scalar_expression_value(item, int_bindings, depth + 1)
-            if (
-                value is None
-                and isinstance(item, jinja2.nodes.Const)
-                and isinstance(
-                    item.value,
-                    bool | int,
-                )
-            ):
+            if value is None and isinstance(item, jinja2.nodes.Const) and isinstance(item.value, bool | int):
                 value = str(item.value)
             if value is None:
                 return None
@@ -3822,30 +3546,12 @@ class Jinja2TemplateScanner(BaseScanner):
             return self._constant_int_expression_result(literal_item, cap, int_bindings)
         access = self._static_container_access_path(node)
         if access is not None:
-            name, path = access
-            if (
-                isinstance(node, jinja2.nodes.Getattr)
-                and int_bindings is not None
-                and path
-                and self._static_container_kind_binding_key(name, "mapping", path[:-1]) in int_bindings
-                and isinstance(path[-1], str)
-                and hasattr({}, path[-1])
-            ):
+            if int_bindings is None or access.is_dict_attribute(node, int_bindings):
                 return None
-            binding_name = name if not path else self._static_container_binding_key(name, path)
-            binding = int_bindings.get(binding_name) if int_bindings is not None else None
+            binding = int_bindings.get(access.key)
             if isinstance(binding, tuple):
                 return binding
-            if (
-                isinstance(node, jinja2.nodes.Call)
-                and isinstance(node.node, jinja2.nodes.Getattr)
-                and node.node.attr == "get"
-                and path
-                and int_bindings is not None
-                and self._static_container_kind_binding_key(name, "mapping", path[:-1]) in int_bindings
-                and self._static_container_member_binding_key(name, path) not in int_bindings
-                and len(node.args) == 2
-            ):
+            if access.uses_get_default(node, int_bindings):
                 return self._constant_int_expression_result(node.args[1], cap, int_bindings)
             return None
         if isinstance(node, jinja2.nodes.Const):
@@ -4378,9 +4084,7 @@ class Jinja2TemplateScanner(BaseScanner):
             return False, None
         access = cls._static_container_access_path(node)
         if access is not None and int_bindings is not None:
-            name, path = access
-            binding_name = name if not path else cls._static_container_binding_key(name, path)
-            binding = int_bindings.get(binding_name)
+            binding = int_bindings.get(access.key)
             if isinstance(binding, tuple) and not binding[1]:
                 return True, binding[0]
             if isinstance(binding, _StaticScalarValue):
@@ -4466,8 +4170,9 @@ class Jinja2TemplateScanner(BaseScanner):
         return True, result
 
     def _constant_int_result(self, value: int, cap: int, *, saturated: bool = False) -> tuple[int, bool]:
-        capped_value = self._cap_constant_int(value, cap)
-        return capped_value, saturated or self._constant_int_is_saturated(capped_value, cap)
+        if abs(value) > self._constant_int_magnitude_cap(cap):
+            return self._saturated_constant_int_result(cap, value)
+        return value, saturated
 
     def _saturated_constant_int_result(self, cap: int, sign: int = 1) -> tuple[int, bool]:
         magnitude = self._constant_int_magnitude_cap(cap) + 1
@@ -4599,26 +4304,15 @@ class Jinja2TemplateScanner(BaseScanner):
         return 1 if right_value < 0 else -1
 
     def _range_iteration_count(self, start: int, stop: int, step: int, cap: int) -> int:
-        if step > 0:
-            if stop <= start:
-                return 0
-            return min(((stop - start - 1) // step) + 1, cap + 1)
-        if stop >= start:
+        # len(range(...)) can overflow for large static arguments.
+        span = stop - start if step > 0 else start - stop
+        if span <= 0:
             return 0
-        return min(((start - stop - 1) // abs(step)) + 1, cap + 1)
+        return min((span - 1) // abs(step) + 1, cap + 1)
 
     @staticmethod
     def _constant_int_magnitude_cap(cap: int) -> int:
         return max(abs(cap), _STATIC_INT_EVAL_MAX_ABS)
-
-    def _constant_int_is_saturated(self, value: int, cap: int) -> bool:
-        return abs(value) > self._constant_int_magnitude_cap(cap)
-
-    def _cap_constant_int(self, value: int, cap: int) -> int:
-        magnitude_cap = self._constant_int_magnitude_cap(cap)
-        if abs(value) <= magnitude_cap:
-            return value
-        return magnitude_cap + 1 if value > 0 else -(magnitude_cap + 1)
 
     def _sandbox_render_budget_failure(
         self,
