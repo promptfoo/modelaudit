@@ -1,0 +1,1 @@
+Git LFS pointer checks now read up to 513 bytes from regular files only. An oversized declared object size still produces a critical pointer finding with an exact byte count when unit conversion would overflow.

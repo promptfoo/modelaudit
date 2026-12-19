@@ -33,3 +33,26 @@ def test_retry_logs_one_line_and_retains_raw_exception(control: str, caplog: pyt
     assert messages[0].startswith("Attempt 1 failed for ") and len(messages[0].splitlines()) == 1
     assert control + "FORGED" not in messages[0]
     assert "synthetic-secret" in messages[0]
+
+
+def test_retry_exclusion_takes_precedence_over_retryable_base() -> None:
+    class UnsafeDestination(OSError):
+        pass
+
+    operation = Mock(side_effect=UnsafeDestination())
+    wrapped = retry_with_backoff(base_delay=0, retry_on=(OSError,), do_not_retry_on=(UnsafeDestination,))(operation)
+    with pytest.raises(UnsafeDestination):
+        wrapped()
+    operation.assert_called_once()
+
+
+def test_cloud_retry_handles_transport_errors_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    import requests
+
+    monkeypatch.setattr("modelaudit.utils.helpers.retry.time.sleep", lambda _: None)
+    operation = Mock(side_effect=[requests.HTTPError(), TimeoutError(), "ok"])
+    assert retry_cloud_operation(operation, max_retries=2) == "ok"
+    invalid = Mock(side_effect=ValueError())
+    with pytest.raises(ValueError):
+        retry_cloud_operation(invalid)
+    invalid.assert_called_once()

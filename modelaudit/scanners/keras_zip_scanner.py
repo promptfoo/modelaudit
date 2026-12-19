@@ -2658,6 +2658,10 @@ class KerasZipScanner(BaseKerasScanner):
             if temp_path and os.path.exists(temp_path):
                 os.unlink(temp_path)
 
+        if external_reference_analysis.get("invalid_link_name"):
+            self._mark_invalid_hdf5_link_name(
+                result, f"{self.current_file_path}:{self._redact_archive_member_name(weights_info.filename)}"
+            )
         if external_reference_analysis.get("link_visits_truncated") or external_reference_analysis.get(
             "virtual_source_visits_truncated"
         ):
@@ -3117,6 +3121,7 @@ class KerasZipScanner(BaseKerasScanner):
             h5_file,
             visit,
             max_links=cls.MAX_HDF5_LINK_VISITS,
+            analysis=analysis,
         )
         if analysis is not None:
             analysis.update(
@@ -3138,7 +3143,9 @@ class KerasZipScanner(BaseKerasScanner):
         return findings
 
     @classmethod
-    def _visit_hdf5_links(cls, h5_file: Any, visit: Any, *, max_links: int) -> tuple[int, bool]:
+    def _visit_hdf5_links(
+        cls, h5_file: Any, visit: Any, *, max_links: int, analysis: dict[str, Any] | None
+    ) -> tuple[int, bool]:
         """Traverse HDF5 links without following ExternalLink or SoftLink targets."""
         visited_link_count = 0
         visited_group_ids: set[Any] = set()
@@ -3156,10 +3163,13 @@ class KerasZipScanner(BaseKerasScanner):
                     return visited_link_count, True
                 visited_link_count += 1
 
-                child_key = str(child_name)
+                if not isinstance(child_name, str):
+                    if analysis is not None:
+                        analysis["invalid_link_name"] = True
+                    continue
                 child_path, child_path_truncated = cls._bounded_hdf5_child_path(
                     prefix,
-                    child_key,
+                    child_name,
                     prefix_truncated=prefix_truncated,
                 )
                 link = group.get(child_name, getlink=True)

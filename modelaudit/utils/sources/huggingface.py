@@ -25,7 +25,7 @@ from functools import cache
 from glob import escape as escape_glob
 from io import BytesIO
 from pathlib import Path, PurePath, PurePosixPath
-from typing import TYPE_CHECKING, Any, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard, cast, overload
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 from modelaudit._size_format import _format_size_scaled as _format_size
@@ -3238,15 +3238,11 @@ def _normalize_download_size_limit(max_size: int | None) -> int | None:
     return max_size or None
 
 
-def _is_huggingface_commit_sha(revision: object) -> bool:
-    """Return whether revision is a full immutable Git commit SHA."""
-    if not isinstance(revision, str) or len(revision) not in {40, 64}:
-        return False
-    try:
-        int(revision, 16)
-    except ValueError:
-        return False
-    return True
+def _is_huggingface_commit_sha(revision: object) -> TypeGuard[str]:
+    """Only full ASCII hex object IDs are suitable for pinning, not general integer literals."""
+    return (
+        isinstance(revision, str) and len(revision) in {40, 64} and re.fullmatch("[0-9a-fA-F]+", revision) is not None
+    )
 
 
 def _is_within_directory(base_dir: Path, target: Path) -> bool:
@@ -3320,7 +3316,6 @@ def _list_repo_files_with_timeout(
         worker_revision = value.get("revision")
         if not _is_huggingface_commit_sha(worker_revision):
             return None, None, "repository listing did not include an immutable commit SHA"
-        assert isinstance(worker_revision, str)
         try:
             worker_files = _normalize_huggingface_repo_files(repo_id, cast(list[str], raw_files))
         except ValueError as exc:
@@ -3631,7 +3626,6 @@ def _list_huggingface_repo_files_at_revision(
     raw_revision = getattr(repo_info, "sha", None)
     if not _is_huggingface_commit_sha(raw_revision):
         raise Exception("repository listing did not include an immutable commit SHA")
-    assert isinstance(raw_revision, str)
 
     files = _list_huggingface_repo_files_paginated(repo_id, raw_revision, timeout_seconds=timeout_seconds)
     return files, raw_revision
@@ -3686,7 +3680,6 @@ def _get_huggingface_path_sizes(
         raw_revision = value.get("revision")
         if not _is_huggingface_commit_sha(raw_revision):
             raise Exception(f"Cannot enforce max-size for {repo_id}: repository revision unavailable")
-        assert isinstance(raw_revision, str)
         raw_sizes = value.get("sizes")
         if not isinstance(raw_sizes, list):
             raise Exception(f"Cannot enforce max-size for {repo_id}: file metadata unavailable")
@@ -3706,7 +3699,6 @@ def _get_huggingface_path_sizes(
         raw_revision = getattr(repo_info, "sha", None)
         if not _is_huggingface_commit_sha(raw_revision):
             raise Exception(f"Cannot enforce max-size for {repo_id}: repository revision unavailable")
-        assert isinstance(raw_revision, str)
         resolved_revision = raw_revision
     for item in _huggingface_path_info(api, repo_id, filenames, resolved_revision):
         path = getattr(item, "path", None)
@@ -4407,7 +4399,6 @@ def get_model_info(
         repo_revision = getattr(model_info, "sha", None)
         if not _is_huggingface_commit_sha(repo_revision):
             raise Exception("repository listing did not include an immutable commit SHA")
-        assert isinstance(repo_revision, str)
 
         return _build_huggingface_model_info(
             repo_id,
