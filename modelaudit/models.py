@@ -203,13 +203,10 @@ def _records_have_incomplete_coverage(
     """Return True when any issue/check details identify incomplete scan coverage."""
     if not isinstance(records, list):
         return False
-    for record in records:
-        if _record_has_incomplete_coverage(
-            record,
-            allow_skipped_check_exemption=allow_skipped_check_exemption,
-        ):
-            return True
-    return False
+    return any(
+        _record_has_incomplete_coverage(record, allow_skipped_check_exemption=allow_skipped_check_exemption)
+        for record in records
+    )
 
 
 def _record_has_incomplete_coverage(
