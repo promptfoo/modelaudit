@@ -27,9 +27,7 @@ use crate::opcode::{
     parse_opcode, ArgValue, ParseError, ParsedOpcode, STACK_GLOBAL_STRING_OPCODES,
 };
 use crate::options::{deadline_from_timeout, ScanOptions};
-use crate::policy::{
-    callable_severity, global_import_is_allowlisted, global_import_requires_review, global_severity,
-};
+use crate::policy::{callable_severity, global_import_is_allowlisted, global_severity};
 use crate::post_budget::post_budget_global_matches;
 use crate::report::{
     detail_bool, detail_dict_to_py, detail_string, detail_usize, notice_to_detail_value,
@@ -5548,7 +5546,9 @@ impl<'a> ScanState<'a> {
         let details = global_ref_details(reference, symbol.clone(), op_name, "position", None);
         let mut import_reference_details = details.clone();
         import_reference_details.push(("is_dangerous", DetailValue::Bool(is_dangerous)));
-        if !is_dangerous && global_import_is_allowlisted(&reference.module, &reference.name) {
+        let allowlisted =
+            !is_dangerous && global_import_is_allowlisted(&reference.module, &reference.name);
+        if allowlisted {
             import_reference_details
                 .push(("requires_origin_verification", DetailValue::Bool(true)));
         }
@@ -5585,7 +5585,7 @@ impl<'a> ScanState<'a> {
             return;
         }
 
-        if global_import_requires_review(&reference.module, &reference.name) {
+        if !allowlisted {
             self.push_non_allowlisted_global_import((symbol, reference.position, details));
         }
     }
@@ -8806,6 +8806,36 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn import_review_only_flags_unclassified_globals() {
+        let options = default_test_options();
+        for (module, name, requires_review) in [
+            ("_xxsubinterpreters", "run_string", false),
+            ("dotenv.main", "set_key", false),
+            ("_xxsubinterpreters", "create", true),
+            ("_xxsubinterpreters", "Gadget", true),
+            ("dotenv.main", "Gadget", true),
+            ("modelaudit_custom_payload", "Gadget", true),
+            ("numpy.evil", "Gadget", true),
+            ("torch.evil", "Gadget", true),
+            ("vendor.package", "Gadget", true),
+            ("copy_reg", "_reconstructor", false),
+            ("copy_reg", "Gadget", true),
+            ("exceptions", "ValueError", false),
+            ("exceptions", "Gadget", true),
+        ] {
+            let payload = format!("c{module}\n{name}\n.");
+            let scan = run_test_scan("review.pkl", payload.as_bytes(), &options);
+            assert_eq!(
+                scan.findings
+                    .iter()
+                    .any(|f| f.rule_code == Some("NON_ALLOWLISTED_GLOBAL")),
+                requires_review,
+                "{module}.{name}"
+            );
+        }
     }
 
     #[test]
