@@ -1,6 +1,9 @@
 """Scanner for model metadata files (README, model cards, documentation)."""
 
 import logging
+import math
+import re
+from collections import Counter
 from pathlib import Path
 from typing import ClassVar
 
@@ -8,13 +11,40 @@ from ..core_results import mark_operational_scan_error
 from ..detectors.network_comm import iter_credential_urls
 from ..scanner_results import mark_inconclusive_scan_result, scan_result_has_inconclusive_outcome
 from ._read_errors import ReadFailure
-from .base import BaseScanner, Issue, IssueSeverity, ScanResult
+from .base import BaseScanner, IssueSeverity, ScanResult
 
 logger = logging.getLogger(__name__)
 
 _METADATA_READ_FAILED_REASON = "metadata_read_failed"
 _METADATA_TIMEOUT_REASON = "scan_timeout"
 _REDACTED_SECRET_PREVIEW = "<redacted>"
+_PLACEHOLDERS = ("example", "placeholder", "your_", "xxx", "****", "token_here", "sample", "test")
+# Provider-specific formats are strong signals even for low-entropy keys.
+_PROVIDER_PATTERNS = (
+    (r"ghp_[A-Za-z0-9]{36}", "GitHub personal access token"),
+    (r"gho_[A-Za-z0-9]{36}", "GitHub OAuth token"),
+    (r"ghu_[A-Za-z0-9]{36}", "GitHub user token"),
+    (r"ghs_[A-Za-z0-9]{36}", "GitHub server token"),
+    (r"ghr_[A-Za-z0-9]{36}", "GitHub refresh token"),
+    (r"sk-[A-Za-z0-9]{48}", "OpenAI API key"),
+    (r"AKIA[0-9A-Z]{16}", "AWS Access Key ID"),
+    (r"xox[baprs]-[0-9a-zA-Z]{10,48}", "Slack token"),
+)
+_GENERIC_PATTERNS = (
+    (r"Bearer\s+[A-Za-z0-9._-]{20,}", "Bearer token"),
+    (
+        r'(?:api[_-]?key|secret[_-]?key|access[_-]?token)\s*[:=]\s*["\']([A-Za-z0-9._-]{16,})["\']',
+        "API key assignment",
+    ),
+)
+
+
+def _entropy(text: str) -> float:
+    entropy = 0.0
+    for count in Counter(text).values():
+        probability = count / len(text)
+        entropy -= probability * math.log2(probability)
+    return entropy
 
 
 class MetadataScanner(BaseScanner):
@@ -29,26 +59,16 @@ class MetadataScanner(BaseScanner):
 
     @classmethod
     def can_handle(cls, path: str) -> bool:
-        """Check if this scanner can handle the file."""
-        p = Path(path)
-
-        # MetadataScanner focuses on documentation files only
-        # JSON config files are handled by ManifestScanner
-
-        # Handle README/model card files (including extensionless README files)
-        filename_lower = p.name.lower()
-        return filename_lower in [
+        name = Path(path).name.lower()
+        return name.startswith("readme.") or name in {
             "readme",
-            "readme.md",
-            "readme.rst",
-            "readme.txt",
             "model_card.md",
             "modelcard.md",
             "model_card",
             "model_card.txt",
             "model-index.yml",
             "model-index.yaml",
-        ] or filename_lower.startswith("readme.")
+        }
 
     def scan(self, path: str) -> ScanResult:
         """Scan metadata file for security issues."""
@@ -101,18 +121,6 @@ class MetadataScanner(BaseScanner):
         result.finish(success=not scan_result_has_inconclusive_outcome(result))
         return result
 
-    def _add_issue_check(self, result: ScanResult, issue: Issue) -> None:
-        """Persist an issue as a failed check on the scan result."""
-        result.add_check(
-            name=issue.type or "Metadata Security Check",
-            passed=False,
-            message=issue.message,
-            severity=issue.severity,
-            location=issue.location,
-            details=issue.details,
-            why=issue.why,
-        )
-
     def _scan_text_metadata(self, file_path: str, result: ScanResult) -> None:
         """Scan text metadata files (README, model cards) for security issues."""
         try:
@@ -139,145 +147,47 @@ class MetadataScanner(BaseScanner):
         except (OSError, UnicodeError) as e:
             self._read_failure.record(result, file_path, e)
         except Exception as e:
-            self._add_issue_check(
-                result,
-                Issue(
-                    message=f"Error reading text metadata file: {e}",
-                    severity=IssueSeverity.WARNING,
-                    location=file_path,
-                    details={"error": str(e)},
-                    why="File access errors may indicate permission issues or tampering",
-                    type="file_error",
-                ),
+            result.add_check(
+                name="file_error",
+                passed=False,
+                message=f"Error reading text metadata file: {e}",
+                severity=IssueSeverity.WARNING,
+                location=file_path,
+                details={"error": str(e)},
+                why="File access errors may indicate permission issues or tampering",
             )
 
-    def _calculate_entropy(self, text: str) -> float:
-        """Calculate the Shannon entropy of a text string."""
-        import math
-        from collections import Counter
-
-        if not text:
-            return 0.0
-
-        # Count character frequencies
-        char_counts = Counter(text)
-        text_len = len(text)
-
-        # Calculate entropy
-        entropy = 0.0
-        for count in char_counts.values():
-            probability = count / text_len
-            if probability > 0:
-                entropy -= probability * math.log2(probability)
-
-        return entropy
-
     def _check_exposed_secrets_in_text(self, content: str, file_path: str, result: ScanResult) -> None:
-        """Check for exposed secrets in text content."""
-        import re
-
-        # Specific secret patterns (removed overly broad generic pattern)
-        # Only include patterns with known prefixes/formats to avoid false positives
-        secret_patterns = [
-            # GitHub tokens have specific prefixes
-            (r"ghp_[A-Za-z0-9]{36}", "GitHub personal access token"),
-            (r"gho_[A-Za-z0-9]{36}", "GitHub OAuth token"),
-            (r"ghu_[A-Za-z0-9]{36}", "GitHub user token"),
-            (r"ghs_[A-Za-z0-9]{36}", "GitHub server token"),
-            (r"ghr_[A-Za-z0-9]{36}", "GitHub refresh token"),
-            # OpenAI API keys have specific prefix
-            (r"sk-[A-Za-z0-9]{48}", "OpenAI API key"),
-            # AWS keys have specific format
-            (r"AKIA[0-9A-Z]{16}", "AWS Access Key ID"),
-            # Slack tokens
-            (r"xox[baprs]-[0-9a-zA-Z]{10,48}", "Slack token"),
-            # Bearer tokens (but with context - needs Bearer keyword)
-            (r"Bearer\s+[A-Za-z0-9._-]{20,}", "Bearer token"),
-            # API key assignments with explicit key/token keywords
-            (
-                r'(?:api[_-]?key|secret[_-]?key|access[_-]?token)\s*[:=]\s*["\']([A-Za-z0-9._-]{16,})["\']',
-                "API key assignment",
-            ),
-        ]
-
-        for pattern, description in secret_patterns:
+        for pattern, description in _PROVIDER_PATTERNS + _GENERIC_PATTERNS:
             self._check_timeout()
-            matches = re.finditer(pattern, content, re.IGNORECASE)
-            for match in matches:
+            check_entropy = (pattern, description) in _GENERIC_PATTERNS
+            for match in re.finditer(pattern, content, re.IGNORECASE):
                 self._check_timeout()
-                # Skip obvious examples or placeholders
-                matched_text = match.group(0)
+                matched_text = match.group()
+                lowered = matched_text.lower()
+                if any(placeholder in lowered for placeholder in _PLACEHOLDERS):
+                    continue
 
-                # Extract the actual secret part for entropy analysis
-                # If pattern has capture group, use that; otherwise use full match
-                secret_part = match.group(1) if match.lastindex and match.lastindex >= 1 else matched_text
-
-                # For Bearer tokens, extract just the token part
+                secret = match.group(1) if match.lastindex else matched_text
                 if "Bearer" in matched_text and " " in matched_text:
-                    secret_part = matched_text.split(" ", 1)[1].strip()
+                    secret = matched_text.split(" ", 1)[1].strip()
 
-                # Check for obvious placeholders
-                is_placeholder = any(
-                    placeholder in matched_text.lower()
-                    for placeholder in [
-                        "example",
-                        "placeholder",
-                        "your_",
-                        "xxx",
-                        "****",
-                        "token_here",
-                        "sample",
-                        "test",
-                    ]
+                details: dict[str, object] = {
+                    "pattern_description": description,
+                    "match_preview": _REDACTED_SECRET_PREVIEW,
+                }
+                if check_entropy:
+                    entropy = _entropy(secret)
+                    if entropy < 4.0 or len(secret) < 16:
+                        continue
+                    details["entropy"] = round(entropy, 2)
+                details["length"] = len(secret)
+                result.add_check(
+                    name="exposed_secret",
+                    passed=False,
+                    message=f"Potential exposed secret in text metadata: {description}",
+                    severity=IssueSeverity.INFO,
+                    location=file_path,
+                    details=details,
+                    why="Exposed secrets in documentation can lead to unauthorized access",
                 )
-
-                # For well-known token formats (GitHub, OpenAI, AWS), we trust the pattern
-                # and don't need entropy checks - these have specific prefixes/formats
-                is_known_format = self._is_known_secret_format(description)
-
-                if is_known_format:
-                    # Known format - report if not a placeholder
-                    if not is_placeholder:
-                        self._add_issue_check(
-                            result,
-                            Issue(
-                                message=f"Potential exposed secret in text metadata: {description}",
-                                severity=IssueSeverity.INFO,
-                                location=file_path,
-                                details={
-                                    "pattern_description": description,
-                                    "match_preview": _REDACTED_SECRET_PREVIEW,
-                                    "length": len(secret_part),
-                                },
-                                why="Exposed secrets in documentation can lead to unauthorized access",
-                                type="exposed_secret",
-                            ),
-                        )
-
-                else:
-                    # Generic pattern - use entropy check to reduce false positives
-                    entropy = self._calculate_entropy(secret_part)
-                    min_entropy = 4.0
-
-                    if not is_placeholder and entropy >= min_entropy and len(secret_part) >= 16:
-                        self._add_issue_check(
-                            result,
-                            Issue(
-                                message=f"Potential exposed secret in text metadata: {description}",
-                                severity=IssueSeverity.INFO,
-                                location=file_path,
-                                details={
-                                    "pattern_description": description,
-                                    "match_preview": _REDACTED_SECRET_PREVIEW,
-                                    "entropy": round(entropy, 2),
-                                    "length": len(secret_part),
-                                },
-                                why="Exposed secrets in documentation can lead to unauthorized access",
-                                type="exposed_secret",
-                            ),
-                        )
-
-    @staticmethod
-    def _is_known_secret_format(description: str) -> bool:
-        lowered_description = description.lower()
-        return any(prefix in lowered_description for prefix in ["github", "openai", "aws", "slack"])
