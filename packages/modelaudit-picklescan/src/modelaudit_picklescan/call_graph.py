@@ -4593,19 +4593,19 @@ def _canonical_file_finder_state(
     return after.st_mtime, frozenset(path_cache), frozenset(relaxed_path_cache)
 
 
-def _file_finder_state(
-    finder: object,
-    cache_key: str,
-) -> (
-    tuple[
-        dict[str, object],
-        str,
-        int | float,
-        set[object] | frozenset[object],
-        set[object] | frozenset[object],
-    ]
-    | None
-):
+_FinderNames = set[object] | frozenset[object]
+_FinderListing = tuple[frozenset[str], frozenset[str]]  # Exact and case-relaxed names, respectively.
+
+
+@dataclass(frozen=True, eq=False)
+class _FileFinderState:
+    path: str
+    mtime: int | float
+    names: _FinderNames
+    relaxed_names: _FinderNames
+
+
+def _file_finder_state(finder: object, cache_key: str) -> _FileFinderState | None:
     if type(finder) is not FileFinder or not all(
         _runtime_value_matches_snapshot(_type_member_without_hooks(FileFinder, name)[1], snapshot)
         for name, snapshot in _TRUSTED_FILE_FINDER_METHODS
@@ -4624,8 +4624,8 @@ def _file_finder_state(
     relaxed_path_cache = dict.get(instance_state, "_relaxed_path_cache")
     if type(path_cache) not in {set, frozenset} or type(relaxed_path_cache) not in {set, frozenset}:
         return None
-    typed_path_cache = cast(set[object] | frozenset[object], path_cache)
-    typed_relaxed_path_cache = cast(set[object] | frozenset[object], relaxed_path_cache)
+    typed_path_cache = cast(_FinderNames, path_cache)
+    typed_relaxed_path_cache = cast(_FinderNames, relaxed_path_cache)
     if not (
         len(instance_state) == 5
         and all(
@@ -4643,38 +4643,31 @@ def _file_finder_state(
         and len(typed_relaxed_path_cache) <= _MAX_SOURCE_FINGERPRINT_CANDIDATES
     ):
         return None
-    return (
-        cast(dict[str, object], instance_state),
-        finder_path,
-        cast(int | float, path_mtime),
-        typed_path_cache,
-        typed_relaxed_path_cache,
-    )
+    return _FileFinderState(finder_path, cast(int | float, path_mtime), typed_path_cache, typed_relaxed_path_cache)
+
+
+@dataclass(frozen=True, eq=False)
+class _FileFinderResolution:
+    finder: object
+    observed: _FileFinderState
+    snapshot: _FinderListing
+    mtime: int | float
+    validated: _FinderListing
+    canonical: _FinderListing
+    identity: str
 
 
 @dataclass
-class _FileFinderResolutionSummary:
-    finder: object | None = None
-    finder_path: str | None = None
-    observed_path_mtime: int | float | None = None
-    observed_path_cache: object | None = None
-    observed_relaxed_path_cache: object | None = None
-    observed_path_cache_snapshot: frozenset[str] | None = None
-    observed_relaxed_path_cache_snapshot: frozenset[str] | None = None
-    path_mtime: int | float | None = None
-    path_cache: frozenset[str] | None = None
-    relaxed_path_cache: frozenset[str] | None = None
-    canonical_path_cache: frozenset[str] | None = None
-    canonical_relaxed_path_cache: frozenset[str] | None = None
-    identity: str | None = None
+class _FileFinderCacheEntry:
+    resolution: _FileFinderResolution | None = None
 
 
 # A later scan must not mistake a pre-scan directory change for an in-scan change.
 @_register_source_sensitive_cache
 @lru_cache(maxsize=_MAX_FILE_FINDER_IDENTITY_CACHE_SIZE)
-def _cached_file_finder_resolution_summary(finder_id: int) -> _FileFinderResolutionSummary:
+def _cached_file_finder_resolution_summary(finder_id: int) -> _FileFinderCacheEntry:
     del finder_id
-    return _FileFinderResolutionSummary()
+    return _FileFinderCacheEntry()
 
 
 def _file_finder_cache_names_are_strings(
@@ -4704,60 +4697,46 @@ def _file_finder_resolution_identity(
     state = _file_finder_state(finder, cache_key)
     if state is None:
         return None
-    _, finder_path, path_mtime, path_cache, relaxed_path_cache = state
     with _FILE_FINDER_IDENTITY_LOCK:
-        summary = _cached_file_finder_resolution_summary(id(finder))
+        entry = _cached_file_finder_resolution_summary(id(finder))
+        prior = entry.resolution
         if (
             not force_refresh
-            and summary.finder is finder
-            and summary.finder_path == finder_path
-            and summary.observed_path_mtime == path_mtime
-            and path_cache is summary.observed_path_cache
-            and relaxed_path_cache is summary.observed_relaxed_path_cache
-            and _file_finder_cache_matches_snapshot(path_cache, summary.observed_path_cache_snapshot)
-            and _file_finder_cache_matches_snapshot(
-                relaxed_path_cache,
-                summary.observed_relaxed_path_cache_snapshot,
-            )
+            and prior is not None
+            and prior.finder is finder
+            and prior.observed.path == state.path
+            and prior.observed.mtime == state.mtime
+            and state.names is prior.observed.names
+            and state.relaxed_names is prior.observed.relaxed_names
+            and _file_finder_cache_matches_snapshot(state.names, prior.snapshot[0])
+            and _file_finder_cache_matches_snapshot(state.relaxed_names, prior.snapshot[1])
         ):
-            return summary.identity
-        if not _file_finder_cache_names_are_strings(path_cache, relaxed_path_cache):
+            return prior.identity
+        if not _file_finder_cache_names_are_strings(state.names, state.relaxed_names):
             return None
-        observed_path_cache_snapshot = frozenset(cast(Iterable[str], path_cache))
-        observed_relaxed_path_cache_snapshot = frozenset(cast(Iterable[str], relaxed_path_cache))
-        canonical_state = _canonical_file_finder_state(finder_path)
-        if canonical_state is None:
+        snapshot = frozenset(cast(Iterable[str], state.names)), frozenset(cast(Iterable[str], state.relaxed_names))
+        directory = _canonical_file_finder_state(state.path)
+        if directory is None:
             return None
-        canonical_mtime, canonical_path_cache, canonical_relaxed_path_cache = canonical_state
-        if path_mtime == -1 or path_mtime != canonical_mtime:
-            path_mtime = canonical_mtime
-            validated_path_cache = canonical_path_cache
-            validated_relaxed_path_cache = canonical_relaxed_path_cache
+        mtime = state.mtime
+        directory_mtime, names, relaxed_names = directory
+        canonical = names, relaxed_names
+        if mtime == -1 or mtime != directory_mtime:
+            mtime = directory_mtime
+            validated = canonical
         else:
-            validated_path_cache = observed_path_cache_snapshot & canonical_path_cache
-            validated_relaxed_path_cache = observed_relaxed_path_cache_snapshot & canonical_relaxed_path_cache
+            validated = snapshot[0] & names, snapshot[1] & relaxed_names
         state_identity = _string_sequence_identity(
             (
-                finder_path,
-                repr(path_mtime),
-                _string_sequence_identity(sorted(validated_path_cache)),
-                _string_sequence_identity(sorted(validated_relaxed_path_cache)),
+                state.path,
+                repr(mtime),
+                _string_sequence_identity(sorted(validated[0])),
+                _string_sequence_identity(sorted(validated[1])),
             )
         )
-        summary.finder = finder
-        summary.finder_path = finder_path
-        summary.observed_path_mtime = state[2]
-        summary.observed_path_cache = path_cache
-        summary.observed_relaxed_path_cache = relaxed_path_cache
-        summary.observed_path_cache_snapshot = observed_path_cache_snapshot
-        summary.observed_relaxed_path_cache_snapshot = observed_relaxed_path_cache_snapshot
-        summary.path_mtime = path_mtime
-        summary.path_cache = validated_path_cache
-        summary.relaxed_path_cache = validated_relaxed_path_cache
-        summary.canonical_path_cache = canonical_path_cache
-        summary.canonical_relaxed_path_cache = canonical_relaxed_path_cache
-        summary.identity = f"trusted:importlib.machinery.FileFinder:{state_identity}"
-        return summary.identity
+        identity = f"trusted:importlib.machinery.FileFinder:{state_identity}"
+        entry.resolution = _FileFinderResolution(finder, state, snapshot, mtime, validated, canonical, identity)
+        return identity
 
 
 def _file_finder_spec_from_summary(
@@ -4767,21 +4746,12 @@ def _file_finder_spec_from_summary(
     canonical: bool = False,
 ) -> ModuleSpec | _UnsafePathResolution | None:
     with _FILE_FINDER_IDENTITY_LOCK:
-        summary = _cached_file_finder_resolution_summary(id(finder))
-        if (
-            summary.finder is not finder
-            or summary.finder_path is None
-            or summary.path_mtime is None
-            or summary.path_cache is None
-            or summary.relaxed_path_cache is None
-            or summary.canonical_path_cache is None
-            or summary.canonical_relaxed_path_cache is None
-        ):
+        summary = _cached_file_finder_resolution_summary(id(finder)).resolution
+        if summary is None or summary.finder is not finder:
             return _UNSAFE_PATH_RESOLUTION
-        finder_path = summary.finder_path
-        path_mtime = summary.path_mtime
-        path_cache = summary.canonical_path_cache if canonical else summary.path_cache
-        relaxed_path_cache = summary.canonical_relaxed_path_cache if canonical else summary.relaxed_path_cache
+        finder_path = summary.observed.path
+        path_mtime = summary.mtime
+        path_cache, relaxed_path_cache = summary.canonical if canonical else summary.validated
 
     try:
         resolution_finder = FileFinder(finder_path, *_STANDARD_FILE_FINDER_LOADER_DETAILS)
@@ -4806,21 +4776,10 @@ def _file_finder_spec_from_summary(
 
 def _file_finder_miss_matches_canonical_state(finder: object, module_name: str) -> bool:
     with _FILE_FINDER_IDENTITY_LOCK:
-        summary = _cached_file_finder_resolution_summary(id(finder))
-        if (
-            summary.finder is not finder
-            or summary.finder_path is None
-            or summary.path_mtime is None
-            or summary.path_cache is None
-            or summary.relaxed_path_cache is None
-            or summary.canonical_path_cache is None
-            or summary.canonical_relaxed_path_cache is None
-        ):
+        summary = _cached_file_finder_resolution_summary(id(finder)).resolution
+        if summary is None or summary.finder is not finder:
             return False
-        if (
-            summary.path_cache == summary.canonical_path_cache
-            and summary.relaxed_path_cache == summary.canonical_relaxed_path_cache
-        ):
+        if summary.validated == summary.canonical:
             return True
     return _file_finder_spec_from_summary(finder, module_name, canonical=True) is None
 
@@ -4857,19 +4816,13 @@ def _path_importer_resolution_context(search_path: Iterable[str]) -> tuple[str, 
         finder = dict.__getitem__(path_importer_cache, cache_key)
         absolute_cache_key = str(Path(cache_key).absolute())
         if finder is None:
-            path_importers.append(f"{absolute_cache_key}=cached-none")
-            continue
-        if type(finder) is FileFinder:
-            file_finder_identity = _file_finder_resolution_identity(finder, cache_key)
-            identity = file_finder_identity or _import_hook_identity(finder)
-            path_importers.append(f"{absolute_cache_key}={identity}")
-            continue
-        if type(finder) is zipimporter:
-            zipimporter_identity = _zipimporter_resolution_identity(finder, cache_key)
-            identity = zipimporter_identity or _import_hook_identity(finder)
-            path_importers.append(f"{absolute_cache_key}={identity}")
-            continue
-        path_importers.append(f"{absolute_cache_key}={_import_hook_identity(finder)}")
+            identity = "cached-none"
+        else:
+            resolve = (
+                _file_finder_resolution_identity if type(finder) is FileFinder else _zipimporter_resolution_identity
+            )
+            identity = resolve(finder, cache_key) or _import_hook_identity(finder)
+        path_importers.append(f"{absolute_cache_key}={identity}")
     return tuple(path_importers)
 
 
@@ -5056,6 +5009,8 @@ def _path_importer_context_allows_trusted_cache_population(
     before: tuple[str, ...],
     after: tuple[str, ...],
 ) -> bool:
+    if before == after:
+        return True
     before_index = 0
     for identity in after:
         if before_index < len(before) and identity == before[before_index]:
@@ -5090,7 +5045,7 @@ def _current_trusted_path_importer_context(
     if _search_path_has_untrusted_importer(search_path):
         return None
     current = _path_importer_resolution_context(search_path)
-    if current == expected or _path_importer_context_allows_trusted_cache_population(expected, current):
+    if _path_importer_context_allows_trusted_cache_population(expected, current):
         return current
     return None
 
@@ -5154,37 +5109,21 @@ def _shared_source_snapshot_staleness_reason(snapshot: _SharedSourceSnapshot) ->
     for module_name, expected_source in snapshot.loaded_module_sources.items():
         if _loaded_module_source_path(module_name) != expected_source:
             return "loaded_module_source_path_changed"
-    for module_name, (
-        expected_search_path,
-        expected_resolution_context,
-    ) in snapshot.loaded_package_resolution_contexts.items():
-        is_loaded, current_search_path = _loaded_package_search_path(module_name)
-        if not is_loaded or current_search_path is None or tuple(current_search_path) != expected_search_path:
-            return "loaded_package_search_path_changed"
-        current_resolution_context = _current_trusted_path_importer_context(
-            current_search_path,
-            expected_resolution_context,
-        )
-        if current_resolution_context is None:
-            return "loaded_package_resolution_context_changed"
-        snapshot.loaded_package_resolution_contexts[module_name] = (expected_search_path, current_resolution_context)
-    for module_name, (
-        expected_search_path,
-        expected_resolution_context,
-    ) in snapshot.namespace_package_resolution_contexts.items():
-        is_loaded, _loaded_search_path = _loaded_package_search_path(module_name)
-        if is_loaded:
-            return "namespace_package_became_loaded"
-        current_resolution_context = _current_trusted_path_importer_context(
-            expected_search_path,
-            expected_resolution_context,
-        )
-        if current_resolution_context is None:
-            return "namespace_package_resolution_context_changed"
-        snapshot.namespace_package_resolution_contexts[module_name] = (
-            expected_search_path,
-            current_resolution_context,
-        )
+    for kind, contexts in (
+        ("loaded", snapshot.loaded_package_resolution_contexts),
+        ("namespace", snapshot.namespace_package_resolution_contexts),
+    ):
+        for module_name, (expected_path, importers) in contexts.items():
+            is_loaded, loaded_path = _loaded_package_search_path(module_name)
+            if kind == "loaded":
+                if not is_loaded or loaded_path is None or tuple(loaded_path) != expected_path:
+                    return "loaded_package_search_path_changed"
+            elif is_loaded:
+                return "namespace_package_became_loaded"
+            current = _current_trusted_path_importer_context(expected_path, importers)
+            if current is None:
+                return f"{kind}_package_resolution_context_changed"
+            contexts[module_name] = (expected_path, current)
     for module_name, expected_module_state in snapshot.loaded_interpreter_modules.items():
         if not _loaded_interpreter_states_match(
             _current_loaded_interpreter_module_state(module_name), expected_module_state
@@ -5358,19 +5297,18 @@ def _track_resolution_candidate_paths(candidates: Iterable[Path]) -> bool:
     return True
 
 
-def _package_context_change(
-    previous: _PackageResolutionContext | None, current: _PackageResolutionContext
+def _update_package_context(
+    contexts: dict[str, _PackageResolutionContext], name: str, current: _PackageResolutionContext
 ) -> str | None:
-    if previous is None:
-        return None
-    previous_path, previous_importers = previous
-    path, importers = current
-    if previous_path != path:
-        return "search_path_changed"
-    if previous_importers != importers and not _path_importer_context_allows_trusted_cache_population(
-        previous_importers, importers
-    ):
-        return "resolution_context_changed"
+    """Record the package lookup only if it agrees with prior lookups in this report."""
+    if name in contexts:
+        previous_path, previous_importers = contexts[name]
+        path, importers = current
+        if previous_path != path:
+            return "search_path_changed"
+        if not _path_importer_context_allows_trusted_cache_population(previous_importers, importers):
+            return "resolution_context_changed"
+    contexts[name] = current
     return None
 
 
@@ -5401,16 +5339,16 @@ def _track_resolution_source_candidates(parts: tuple[str, ...]) -> None:
                 if _search_path_has_untrusted_importer(loaded_search_path):
                     _mark_shared_source_snapshot_unreusable()
                     return
-                loaded_resolution_context = _path_importer_resolution_context(loaded_search_path)
+                importers = _path_importer_resolution_context(loaded_search_path)
                 with snapshot.lock:
-                    loaded_context = tuple(loaded_search_path), loaded_resolution_context
-                    reason = _package_context_change(
-                        snapshot.loaded_package_resolution_contexts.get(qualified_name), loaded_context
+                    reason = _update_package_context(
+                        snapshot.loaded_package_resolution_contexts,
+                        qualified_name,
+                        (tuple(loaded_search_path), importers),
                     )
                     if reason is not None:
                         _mark_shared_source_snapshot_unstable(snapshot, f"loaded_package_{reason}")
                         return
-                    snapshot.loaded_package_resolution_contexts[qualified_name] = loaded_context
                 search_path = loaded_search_path
                 continue
 
@@ -5446,16 +5384,14 @@ def _track_resolution_source_candidates(parts: tuple[str, ...]) -> None:
             ):
                 _mark_shared_source_snapshot_unreusable()
                 return
-            namespace_resolution_context = _path_importer_resolution_context(namespace_search_path)
+            importers = _path_importer_resolution_context(namespace_search_path)
             with snapshot.lock:
-                namespace_context = namespace_search_path, namespace_resolution_context
-                reason = _package_context_change(
-                    snapshot.namespace_package_resolution_contexts.get(qualified_name), namespace_context
+                reason = _update_package_context(
+                    snapshot.namespace_package_resolution_contexts, qualified_name, (namespace_search_path, importers)
                 )
                 if reason is not None:
                     _mark_shared_source_snapshot_unstable(snapshot, f"namespace_package_{reason}")
                     return
-                snapshot.namespace_package_resolution_contexts[qualified_name] = namespace_context
 
         resolution_candidates: set[Path] = set()
         for entry in considered_entries:
