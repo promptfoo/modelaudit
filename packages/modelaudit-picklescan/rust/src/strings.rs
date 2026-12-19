@@ -1,9 +1,9 @@
 use crate::strings_policy::{
     BASE64_CASEFOLD_DANGEROUS_SEEDS, BASE64_DANGEROUS_SEEDS, CALL_LIKE_PATTERNS,
-    COMMANDS_CALL_NEEDLES, COPYREG_EXTENSION_NEEDLES, GETATTR_PROCESS_TARGETS,
-    GETATTR_TARGET_PATTERNS, MAX_BASE64_TEXT_CANDIDATES, MAX_BASE64_TEXT_TOKEN_CHARS,
-    MIN_BASE64_TEXT_TOKEN_CHARS, MIN_LITERAL_PADDING_BOUNDARY_CHARS, MODULE_ATTR_PATTERNS,
-    PICKLE_LOADER_NEEDLES, SUBPROCESS_CALL_NEEDLES,
+    COMMANDS_CALL_NEEDLES, COPYREG_EXTENSION_NEEDLES, GETATTR_TARGET_PATTERNS,
+    MAX_BASE64_TEXT_CANDIDATES, MAX_BASE64_TEXT_TOKEN_CHARS, MIN_BASE64_TEXT_TOKEN_CHARS,
+    MIN_LITERAL_PADDING_BOUNDARY_CHARS, OS_CALL_PATTERNS, PICKLE_LOADER_NEEDLES,
+    SUBPROCESS_CALL_NEEDLES,
 };
 use std::borrow::Cow;
 
@@ -19,10 +19,9 @@ pub(crate) const BASE64_ALIGNMENT_AMBIGUITY_SENTINEL: &str = "__base64_alignment
 pub(crate) const MAX_BASE64_TOTAL_SCAN_CHARS: usize = 8 * MAX_BASE64_TEXT_TOKEN_CHARS;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BoundedParseStep {
-    Consumed,
+enum CallParseEnd {
     NoMatch,
-    LimitReached,
+    OutOfInput,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,31 +33,13 @@ enum StringLexFrame {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct Base64ScanContinuation {
-    alignment_prefix: Vec<u8>,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct StringScanContinuation {
     lex_stack: Vec<StringLexFrame>,
     inside_url: bool,
     reviewed_prefix_bytes: usize,
     lexical_lookbehind: Vec<u8>,
     trailing_backslash_odd: bool,
-    base64: Base64ScanContinuation,
-}
-
-fn getattr_target_bit(target: &str) -> u8 {
-    match target {
-        "system" => 1,
-        "exec" => 2,
-        "eval" => 4,
-        "popen" => 8,
-        "spawn" => 16,
-        "call" => 32,
-        "run" => 64,
-        _ => 0,
-    }
+    base64: Vec<u8>,
 }
 
 pub(crate) fn suspicious_string_matches(value: &str) -> Vec<String> {
@@ -73,9 +54,7 @@ pub(crate) fn suspicious_string_matches_window(
     let base64_alignment_prefix = continuation
         .as_ref()
         .filter(|continuation| !continuation.inside_url && continuation.reviewed_prefix_bytes == 0)
-        .map_or_else(Vec::new, |continuation| {
-            continuation.base64.alignment_prefix.clone()
-        });
+        .map_or_else(Vec::new, |continuation| continuation.base64.clone());
     let (plain_value, url_limit_exceeded, url_context_incomplete, next_continuation) =
         strip_url_spans_with_context(value, continuation, next_window_start);
     let aligned_value = if !base64_alignment_prefix.is_empty()
@@ -153,30 +132,29 @@ fn suspicious_string_matches_impl(value: &str, scan_base64: bool) -> Vec<String>
                 push_unique(&mut matches, label);
             }
         }
-        for pattern in MODULE_ATTR_PATTERNS {
-            if find_module_attr(&lower, pattern.module, pattern.attr, pattern.prefix) {
-                push_unique(&mut matches, pattern.label);
+        for &(attr, prefix, label) in OS_CALL_PATTERNS {
+            if find_os_call(&lower, attr, prefix) {
+                push_unique(&mut matches, label);
             }
         }
-        if any_qualified_call_like(&lower, SUBPROCESS_CALL_NEEDLES) {
-            push_unique(&mut matches, "subprocess call");
+        for (needles, label) in [
+            (SUBPROCESS_CALL_NEEDLES, "subprocess call"),
+            (COMMANDS_CALL_NEEDLES, "commands call"),
+            (PICKLE_LOADER_NEEDLES, "pickle loader call"),
+            (COPYREG_EXTENSION_NEEDLES, "copyreg extension"),
+        ] {
+            if needles.iter().any(|name| contains_call_like(&lower, name)) {
+                push_unique(&mut matches, label);
+            }
         }
-        if any_qualified_call_like(&lower, COMMANDS_CALL_NEEDLES) {
-            push_unique(&mut matches, "commands call");
-        }
-        if any_qualified_call_like(&lower, PICKLE_LOADER_NEEDLES) {
-            push_unique(&mut matches, "pickle loader call");
-        }
-        if any_qualified_call_like(&lower, COPYREG_EXTENSION_NEEDLES) {
-            push_unique(&mut matches, "copyreg extension");
-        }
-        if lower.contains("import") && contains_import_statement(&lower) {
+        let import_statement = lower.contains("import") && contains_import_statement(&lower);
+        if import_statement {
             push_unique(&mut matches, "import statement");
         }
         if lower.contains("importlib")
             && (contains_call_like(&lower, "importlib.import_module")
                 || contains_call_like(&lower, "importlib.reload")
-                || contains_import_statement(&lower))
+                || import_statement)
         {
             push_unique(&mut matches, "importlib");
         }
@@ -190,17 +168,11 @@ fn suspicious_string_matches_impl(value: &str, scan_base64: bool) -> Vec<String>
             push_unique(&mut matches, "hex escape");
         }
         if lower.contains("getattr") {
-            let (getattr_targets, nested_getattr) = find_getattr_matches(plain);
-            for (target, label) in GETATTR_TARGET_PATTERNS {
-                if getattr_targets & getattr_target_bit(target) != 0 {
+            let (targets, nested_getattr) = find_getattr_matches(plain);
+            for (found, (_, label)) in targets.into_iter().zip(GETATTR_TARGET_PATTERNS) {
+                if found {
                     push_unique(&mut matches, label);
                 }
-            }
-            if GETATTR_PROCESS_TARGETS
-                .iter()
-                .any(|target| getattr_targets & getattr_target_bit(target) != 0)
-            {
-                push_unique(&mut matches, "getattr process call");
             }
             if nested_getattr {
                 push_unique(&mut matches, "nested getattr");
@@ -211,42 +183,24 @@ fn suspicious_string_matches_impl(value: &str, scan_base64: bool) -> Vec<String>
 }
 
 fn strip_python_line_continuations(value: &str) -> Option<String> {
-    let bytes = value.as_bytes();
-    let mut output: Option<String> = None;
-    let mut copied_through = 0usize;
-    let mut cursor = 0usize;
-    while cursor < bytes.len() {
-        if bytes[cursor] != b'\\' {
-            cursor += 1;
-            continue;
-        }
-        let newline_end = if bytes.get(cursor + 1) == Some(&b'\n') {
-            Some(cursor + 2)
-        } else if bytes.get(cursor + 1..cursor + 3) == Some(b"\r\n") {
-            Some(cursor + 3)
-        } else if bytes.get(cursor + 1) == Some(&b'\r') {
-            Some(cursor + 2)
-        } else {
-            None
-        };
-        let Some(mut continuation_end) = newline_end else {
-            cursor += 1;
+    let mut output = None;
+    let mut copied_through = 0;
+    for (cursor, _) in value.match_indices('\\') {
+        let rest = &value[cursor + 1..];
+        let Some(suffix) = rest
+            .strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix(['\r', '\n']))
+        else {
             continue;
         };
-        while matches!(bytes.get(continuation_end), Some(b' ' | b'\t' | b'\x0c')) {
-            continuation_end += 1;
-        }
-        let normalized = output.get_or_insert_with(|| String::with_capacity(value.len()));
-        normalized.push_str(&value[copied_through..cursor]);
-        copied_through = continuation_end;
-        cursor = continuation_end;
+        output
+            .get_or_insert_with(|| String::with_capacity(value.len()))
+            .push_str(&value[copied_through..cursor]);
+        copied_through = value.len() - suffix.trim_start_matches([' ', '\t', '\x0c']).len();
     }
-    if let Some(mut normalized) = output {
-        normalized.push_str(&value[copied_through..]);
-        Some(normalized)
-    } else {
-        None
-    }
+    let mut normalized = output?;
+    normalized.push_str(&value[copied_through..]);
+    Some(normalized)
 }
 
 const URL_SCHEMES: &[&[u8]] = &[
@@ -285,7 +239,6 @@ fn strip_url_spans_with_context(
     let mut copied_through = 0usize;
     let mut cursor = 0usize;
     let mut url_count = 0usize;
-    let mut span_limit_exceeded = false;
     let mut context_incomplete = false;
     let StringScanContinuation {
         mut lex_stack,
@@ -317,7 +270,7 @@ fn strip_url_spans_with_context(
         stripped.push('\0');
         copied_through = reviewed_prefix_bytes;
         cursor = reviewed_prefix_bytes;
-        base64 = Base64ScanContinuation::default();
+        base64.clear();
     }
 
     if inside_url {
@@ -328,11 +281,11 @@ fn strip_url_spans_with_context(
             stripped.push('\0');
             copied_through = end;
             cursor = end;
-            base64 = Base64ScanContinuation::default();
+            base64.clear();
             if next_window_start < end {
                 next_continuation = Some(StringScanContinuation {
                     inside_url: true,
-                    ..next_state(lex_stack.clone(), Base64ScanContinuation::default())
+                    ..next_state(lex_stack.clone(), Vec::new())
                 });
             }
         }
@@ -344,7 +297,6 @@ fn strip_url_spans_with_context(
         }
         if url_scheme_starts(bytes, cursor) {
             url_count += 1;
-            span_limit_exceeded |= url_count > MAX_STRIPPED_URL_SPANS;
             let (end, uncertain) = url_end(bytes, cursor, lex_stack.last().copied());
             context_incomplete |= uncertain;
             let stripped = output.get_or_insert_with(|| String::with_capacity(value.len()));
@@ -355,11 +307,11 @@ fn strip_url_spans_with_context(
             if cursor <= next_window_start && next_window_start < end {
                 next_continuation = Some(StringScanContinuation {
                     inside_url: true,
-                    ..next_state(lex_stack.clone(), Base64ScanContinuation::default())
+                    ..next_state(lex_stack.clone(), Vec::new())
                 });
             }
             if cursor < next_window_start {
-                base64 = Base64ScanContinuation::default();
+                base64.clear();
             }
             copied_through = end;
             cursor = end;
@@ -367,7 +319,6 @@ fn strip_url_spans_with_context(
         }
 
         let step_start = cursor;
-        let lex_stack_before_step = (step_start == next_window_start).then(|| lex_stack.clone());
         let byte = bytes[cursor];
         match lex_stack.last().copied() {
             Some(StringLexFrame::Comment(_)) => {
@@ -471,22 +422,19 @@ fn strip_url_spans_with_context(
                 }
             }
         }
-        let step_changed_lexer = lex_stack_before_step
-            .as_ref()
-            .is_some_and(|before| lex_stack != *before);
-        let step_consumed_multiple_bytes = cursor > step_start;
-        let boundary_quote_was_reviewed = step_start == next_window_start
-            && matches!(byte, b'\'' | b'"')
-            && lex_stack_before_step.is_some();
         let base64_feed_end = (cursor + 1).min(next_window_start);
         if step_start < base64_feed_end {
             advance_base64_continuation(&mut base64, &bytes[step_start..base64_feed_end]);
         }
-        if (step_start < next_window_start && next_window_start <= cursor)
-            || (step_start == next_window_start
-                && (step_changed_lexer
-                    || step_consumed_multiple_bytes
-                    || boundary_quote_was_reviewed))
+        // Keep the pre-step state at the overlap unless the boundary lies
+        // inside a lexical unit, changes lexer state, or reviews a quote.
+        if step_start <= next_window_start
+            && next_window_start <= cursor
+            && (cursor != step_start
+                || matches!(byte, b'\'' | b'"')
+                || next_continuation
+                    .as_ref()
+                    .is_some_and(|before| before.lex_stack != lex_stack))
         {
             next_continuation = Some(StringScanContinuation {
                 reviewed_prefix_bytes: cursor + 1 - next_window_start,
@@ -500,23 +448,19 @@ fn strip_url_spans_with_context(
         next_continuation = Some(next_state(lex_stack, base64));
     }
 
-    match output {
+    let plain = match output {
         Some(mut stripped) => {
             stripped.push_str(&value[copied_through..]);
-            (
-                Cow::Owned(stripped),
-                span_limit_exceeded,
-                context_incomplete,
-                next_continuation,
-            )
+            Cow::Owned(stripped)
         }
-        None => (
-            Cow::Borrowed(value),
-            span_limit_exceeded,
-            context_incomplete,
-            next_continuation,
-        ),
-    }
+        None => Cow::Borrowed(value),
+    };
+    (
+        plain,
+        url_count > MAX_STRIPPED_URL_SPANS,
+        context_incomplete,
+        next_continuation,
+    )
 }
 
 fn push_lex_frame(stack: &mut Vec<StringLexFrame>, frame: StringLexFrame) -> bool {
@@ -565,15 +509,15 @@ fn lexical_lookbehind_at(bytes: &[u8], boundary: usize) -> Vec<u8> {
     bytes[boundary.saturating_sub(3)..boundary].to_vec()
 }
 
-fn advance_base64_continuation(continuation: &mut Base64ScanContinuation, bytes: &[u8]) {
+fn advance_base64_continuation(continuation: &mut Vec<u8>, bytes: &[u8]) {
     for byte in bytes {
         if base64_value(*byte).is_some() {
-            continuation.alignment_prefix.push(*byte);
-            if continuation.alignment_prefix.len() == 4 {
-                continuation.alignment_prefix.clear();
+            continuation.push(*byte);
+            if continuation.len() == 4 {
+                continuation.clear();
             }
         } else if !is_base64_ignored_whitespace(*byte) {
-            *continuation = Base64ScanContinuation::default();
+            continuation.clear();
         }
     }
 }
@@ -753,12 +697,6 @@ fn url_quote_closes(bytes: &[u8], start: usize, quote: Option<(u8, usize)>) -> b
 
 fn is_http_url_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&()*+,;=%".contains(&byte)
-}
-
-fn any_qualified_call_like(lower: &str, needles: &[&str]) -> bool {
-    needles
-        .iter()
-        .any(|needle| contains_call_like(lower, needle))
 }
 
 pub(crate) fn is_repeated_single_byte(bytes: &[u8]) -> bool {
@@ -990,64 +928,44 @@ fn push_unique(matches: &mut Vec<String>, label: &str) {
 }
 
 fn has_suspicious_ascii_seed(bytes: &[u8]) -> bool {
-    let mut index = 0usize;
-    while index < bytes.len() {
-        match bytes[index].to_ascii_lowercase() {
-            b'_' if bytes.get(index + 1) == Some(&b'_') => return true,
-            b'\\'
-                if bytes
-                    .get(index + 1)
-                    .is_some_and(|byte| byte.eq_ignore_ascii_case(&b'x')) =>
-            {
-                return true;
+    bytes.iter().enumerate().any(|(index, byte)| {
+        let starts = |needle: &[u8]| {
+            bytes[index..]
+                .get(..needle.len())
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(needle))
+        };
+        match byte.to_ascii_lowercase() {
+            b'_' => starts(b"__"),
+            b'\\' => starts(b"\\x"),
+            b'b' => starts(b"base64"),
+            b'c' => {
+                starts(b"commands")
+                    || starts(b"cloudpickle")
+                    || starts(b"compile")
+                    || starts(b"copyreg")
+                    || starts(b"ctypes")
+                    || starts(b"codecs")
             }
-            b'b' if starts_with_ascii_case_insensitive(bytes, index, b"base64") => return true,
-            b'c' if starts_with_ascii_case_insensitive(bytes, index, b"commands")
-                || starts_with_ascii_case_insensitive(bytes, index, b"cloudpickle")
-                || starts_with_ascii_case_insensitive(bytes, index, b"compile")
-                || starts_with_ascii_case_insensitive(bytes, index, b"copyreg")
-                || starts_with_ascii_case_insensitive(bytes, index, b"ctypes")
-                || starts_with_ascii_case_insensitive(bytes, index, b"codecs") =>
-            {
-                return true;
+            b'e' => starts(b"eval") || starts(b"exec"),
+            b'g' => starts(b"getattr"),
+            b'i' => starts(b"import"),
+            b'j' => starts(b"joblib"),
+            b'o' => {
+                starts(b"os")
+                    && matches!(
+                        bytes.get(index + 2),
+                        Some(b'.' | b' ' | b'\t' | b'\n' | b'\r')
+                    )
             }
-            b'e' if starts_with_ascii_case_insensitive(bytes, index, b"eval")
-                || starts_with_ascii_case_insensitive(bytes, index, b"exec") =>
-            {
-                return true;
-            }
-            b'g' if starts_with_ascii_case_insensitive(bytes, index, b"getattr") => return true,
-            b'i' if starts_with_ascii_case_insensitive(bytes, index, b"import") => return true,
-            b'j' if starts_with_ascii_case_insensitive(bytes, index, b"joblib") => return true,
-            b'o' if starts_with_ascii_case_insensitive(bytes, index, b"os.")
-                || starts_with_ascii_case_insensitive(bytes, index, b"os ")
-                || starts_with_ascii_case_insensitive(bytes, index, b"os\t")
-                || starts_with_ascii_case_insensitive(bytes, index, b"os\n")
-                || starts_with_ascii_case_insensitive(bytes, index, b"os\r") =>
-            {
-                return true;
-            }
-            b's' if starts_with_ascii_case_insensitive(bytes, index, b"subprocess") => return true,
-            b'w' if starts_with_ascii_case_insensitive(bytes, index, b"webbrowser") => return true,
-            b'p' if starts_with_ascii_case_insensitive(bytes, index, b"pickle")
-                || starts_with_ascii_case_insensitive(bytes, index, b"popen") =>
-            {
-                return true;
-            }
-            b'r' if starts_with_ascii_case_insensitive(bytes, index, b"runpy") => return true,
-            b'm' if starts_with_ascii_case_insensitive(bytes, index, b"marshal") => return true,
-            b'd' if starts_with_ascii_case_insensitive(bytes, index, b"dill") => return true,
-            _ => {}
+            b's' => starts(b"subprocess"),
+            b'w' => starts(b"webbrowser"),
+            b'p' => starts(b"pickle") || starts(b"popen"),
+            b'r' => starts(b"runpy"),
+            b'm' => starts(b"marshal"),
+            b'd' => starts(b"dill"),
+            _ => false,
         }
-        index += 1;
-    }
-    false
-}
-
-fn starts_with_ascii_case_insensitive(haystack: &[u8], start: usize, needle: &[u8]) -> bool {
-    haystack
-        .get(start..start.saturating_add(needle.len()))
-        .is_some_and(|candidate| candidate.eq_ignore_ascii_case(needle))
+    })
 }
 
 pub(crate) fn is_suspicious_magic_method(value: &str) -> bool {
@@ -1251,113 +1169,77 @@ fn suffix_starts_with_url_call_expression(value: &str) -> bool {
 }
 
 fn suffix_starts_with_call_expression(value: &str, allow_plain_call_spacing: bool) -> bool {
-    macro_rules! consume {
-        ($step:expr) => {
-            match $step {
-                BoundedParseStep::Consumed => {}
-                BoundedParseStep::NoMatch => return false,
-                BoundedParseStep::LimitReached => return true,
-            }
-        };
+    // Bound every operation, including identifier, comment and subscript scans.
+    // A possible call cut short by the cap is still treated as code.
+    let end = value
+        .char_indices()
+        .nth(MAX_SUFFIX_CALL_LOOKAHEAD_CHARS)
+        .map_or(value.len(), |(index, _)| index);
+    match parse_call(&value[..end], allow_plain_call_spacing) {
+        Ok(matched) => matched,
+        Err(CallParseEnd::NoMatch) => false,
+        Err(CallParseEnd::OutOfInput) => end < value.len(),
     }
+}
 
-    let mut chars = value
-        .chars()
-        .take(MAX_SUFFIX_CALL_LOOKAHEAD_CHARS + 1)
-        .collect::<Vec<_>>();
-    let truncated = chars.len() > MAX_SUFFIX_CALL_LOOKAHEAD_CHARS;
-    chars.truncate(MAX_SUFFIX_CALL_LOOKAHEAD_CHARS);
-    let mut cursor = 0usize;
-    // Python identifiers are unbounded, so exhausting this cap is treated as
-    // code-like instead of scanning attacker-controlled suffixes without limit.
-    consume!(consume_python_identifier(&chars, &mut cursor, truncated));
-    let first_identifier = &chars[..cursor];
-    if starts_expression_statement(first_identifier) {
-        consume!(skip_call_expression_spacing(&chars, &mut cursor, truncated));
-        if first_identifier.iter().copied().eq("yield".chars())
-            && chars
-                .get(cursor..cursor + 4)
-                .is_some_and(|candidate| candidate.iter().copied().eq("from".chars()))
-            && chars
-                .get(cursor + 4)
-                .is_none_or(|ch| !is_suffix_identifier_continue(*ch))
+fn parse_call(mut rest: &str, allow_plain_call_spacing: bool) -> Result<bool, CallParseEnd> {
+    let first = take_identifier(&mut rest)?;
+    if matches!(first, "await" | "return" | "raise" | "yield" | "assert") {
+        rest = skip_call_expression_spacing(rest)?;
+        if first == "yield"
+            && rest
+                .strip_prefix("from")
+                .is_some_and(|tail| !tail.starts_with(is_suffix_identifier_continue))
         {
-            cursor += 4;
-            consume!(skip_call_expression_spacing(&chars, &mut cursor, truncated));
+            rest = skip_call_expression_spacing(&rest[4..])?;
         }
-        if chars.get(cursor) != Some(&'(') {
-            consume!(consume_python_identifier(&chars, &mut cursor, truncated));
+        if !rest.starts_with('(') {
+            take_identifier(&mut rest)?;
         }
     }
     loop {
-        let spacing_start = cursor;
-        consume!(skip_call_expression_spacing(&chars, &mut cursor, truncated));
-        match chars.get(cursor) {
-            Some('(') => {
-                return allow_plain_call_spacing
-                    || cursor == spacing_start
-                    || chars[spacing_start..cursor].contains(&'\\');
+        let before = rest;
+        rest = skip_call_expression_spacing(rest)?;
+        match rest.as_bytes()[0] {
+            b'(' => {
+                let spacing = &before[..before.len() - rest.len()];
+                return Ok(allow_plain_call_spacing
+                    || spacing.is_empty()
+                    || spacing.contains('\\'));
             }
-            Some('.') => {
-                cursor += 1;
-                consume!(skip_call_expression_spacing(&chars, &mut cursor, truncated));
-                consume!(consume_python_identifier(&chars, &mut cursor, truncated));
+            b'.' => {
+                rest = skip_call_expression_spacing(&rest[1..])?;
+                take_identifier(&mut rest)?;
             }
-            Some('[') => {
-                consume!(consume_balanced_expression(&chars, &mut cursor, truncated));
-            }
-            None if truncated => return true,
-            _ => return false,
-        }
-    }
-}
-fn starts_expression_statement(identifier: &[char]) -> bool {
-    ["await", "return", "raise", "yield", "assert"]
-        .iter()
-        .any(|keyword| identifier.iter().copied().eq(keyword.chars()))
-}
-
-fn skip_call_expression_spacing(
-    chars: &[char],
-    cursor: &mut usize,
-    truncated: bool,
-) -> BoundedParseStep {
-    loop {
-        match chars.get(*cursor..) {
-            Some([ch, ..]) if ch.is_whitespace() && !matches!(ch, '\n' | '\r') => *cursor += 1,
-            Some(['\\', '\r', '\n', ..]) => *cursor += 3,
-            Some(['\\', '\n' | '\r', ..]) => *cursor += 2,
-            Some(['\\']) if truncated => return BoundedParseStep::LimitReached,
-            Some(['\\', ..]) => return BoundedParseStep::NoMatch,
-            Some([]) if truncated => return BoundedParseStep::LimitReached,
-            None if truncated => return BoundedParseStep::LimitReached,
-            _ => return BoundedParseStep::Consumed,
+            b'[' => rest = after_subscript(rest)?,
+            _ => return Ok(false),
         }
     }
 }
 
-fn consume_python_identifier(
-    chars: &[char],
-    cursor: &mut usize,
-    truncated: bool,
-) -> BoundedParseStep {
-    match chars.get(*cursor).copied() {
-        Some(first) if first == '_' || first.is_alphabetic() => *cursor += 1,
-        Some(_) => return BoundedParseStep::NoMatch,
-        None if truncated => return BoundedParseStep::LimitReached,
-        None => return BoundedParseStep::NoMatch,
-    };
-    while chars
-        .get(*cursor)
-        .is_some_and(|ch| is_suffix_identifier_continue(*ch))
-    {
-        *cursor += 1;
+fn skip_call_expression_spacing(mut value: &str) -> Result<&str, CallParseEnd> {
+    loop {
+        value =
+            value.trim_start_matches(|ch: char| ch.is_whitespace() && !matches!(ch, '\n' | '\r'));
+        match value.as_bytes() {
+            [] | [b'\\'] => return Err(CallParseEnd::OutOfInput),
+            [b'\\', b'\r', b'\n', ..] => value = &value[3..],
+            [b'\\', b'\n' | b'\r', ..] => value = &value[2..],
+            [b'\\', ..] => return Err(CallParseEnd::NoMatch),
+            _ => return Ok(value),
+        }
     }
-    if *cursor == chars.len() && truncated {
-        BoundedParseStep::LimitReached
-    } else {
-        BoundedParseStep::Consumed
+}
+
+fn take_identifier<'a>(value: &mut &'a str) -> Result<&'a str, CallParseEnd> {
+    let first = value.chars().next().ok_or(CallParseEnd::OutOfInput)?;
+    if first != '_' && !first.is_alphabetic() {
+        return Err(CallParseEnd::NoMatch);
     }
+    let rest = value.trim_start_matches(is_suffix_identifier_continue);
+    let identifier = &value[..value.len() - rest.len()];
+    *value = rest;
+    Ok(identifier)
 }
 
 fn is_suffix_identifier_continue(ch: char) -> bool {
@@ -1372,68 +1254,42 @@ fn is_suffix_identifier_continue(ch: char) -> bool {
         )
 }
 
-fn consume_balanced_expression(
-    chars: &[char],
-    cursor: &mut usize,
-    truncated: bool,
-) -> BoundedParseStep {
-    if chars.get(*cursor) != Some(&'[') {
-        return BoundedParseStep::NoMatch;
-    }
-
-    let mut delimiters = Vec::with_capacity(4);
-    let mut quote = None;
-    let mut escaped = false;
-    while let Some(ch) = chars.get(*cursor).copied() {
-        *cursor += 1;
-        if let Some(active_quote) = quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == active_quote {
-                quote = None;
-            }
-            continue;
-        }
-
+fn after_subscript(value: &str) -> Result<&str, CallParseEnd> {
+    let mut closing = Vec::with_capacity(4);
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
         match ch {
-            '\'' | '"' => quote = Some(ch),
+            '\'' | '"' => loop {
+                match chars.next().ok_or(CallParseEnd::OutOfInput)? {
+                    '\\' => {
+                        chars.next();
+                    }
+                    end if end == ch => break,
+                    _ => {}
+                }
+            },
             '#' => {
-                while chars
-                    .get(*cursor)
-                    .is_some_and(|next| !matches!(next, '\n' | '\r'))
-                {
-                    *cursor += 1;
-                }
+                chars.find(|next| matches!(next, '\n' | '\r'));
             }
-            '[' | '(' | '{' => delimiters.push(ch),
+            '[' => closing.push(']'),
+            '(' => closing.push(')'),
+            '{' => closing.push('}'),
             ']' | ')' | '}' => {
-                let expected = match ch {
-                    ']' => '[',
-                    ')' => '(',
-                    _ => '{',
-                };
-                if delimiters.pop() != Some(expected) {
-                    return BoundedParseStep::NoMatch;
+                if closing.pop() != Some(ch) {
+                    return Err(CallParseEnd::NoMatch);
                 }
-                if delimiters.is_empty() {
-                    return BoundedParseStep::Consumed;
+                if closing.is_empty() {
+                    return Ok(chars.as_str());
                 }
             }
             _ => {}
         }
     }
-
-    if truncated {
-        BoundedParseStep::LimitReached
-    } else {
-        BoundedParseStep::NoMatch
-    }
+    Err(CallParseEnd::OutOfInput)
 }
 
-fn find_module_attr(lower: &str, module: &str, attr: &str, prefix: bool) -> bool {
-    lower.match_indices(module).any(|(start, matched)| {
+fn find_os_call(lower: &str, attr: &str, prefix: bool) -> bool {
+    lower.match_indices("os").any(|(start, matched)| {
         let before = &lower[..start];
         if before.chars().next_back().is_some_and(is_python_word_char)
             && !has_literal_padding_boundary(before.chars().rev())
@@ -1573,11 +1429,11 @@ fn magic_method_looks_like_prose(chars: &[char], start: usize, token_end: usize)
     saw_whitespace && chars.get(cursor).is_some_and(|ch| ch.is_ascii_alphabetic())
 }
 
-fn find_getattr_matches(value: &str) -> (u8, bool) {
+fn find_getattr_matches(value: &str) -> ([bool; GETATTR_TARGET_PATTERNS.len()], bool) {
     const GETATTR_LEN: usize = "getattr".len();
 
     let bytes = value.as_bytes();
-    let mut matches = (0, false);
+    let mut matches = ([false; GETATTR_TARGET_PATTERNS.len()], false);
     for (start, keyword) in bytes.windows(GETATTR_LEN).enumerate() {
         let end = start + GETATTR_LEN;
         if !keyword.eq_ignore_ascii_case(b"getattr")
@@ -1625,7 +1481,9 @@ fn find_getattr_matches(value: &str) -> (u8, bool) {
             continue;
         };
         if quoted[target_end + 1..].trim_start().starts_with(')') {
-            matches.0 |= getattr_target_bit(&quoted[..target_end].to_ascii_lowercase());
+            for (found, (target, _)) in matches.0.iter_mut().zip(GETATTR_TARGET_PATTERNS) {
+                *found |= quoted[..target_end].eq_ignore_ascii_case(target);
+            }
         }
     }
     matches
@@ -1792,6 +1650,16 @@ mod tests {
             "['__slots__', '__module__']",
             "['__version__']",
         ]);
+    }
+
+    #[test]
+    fn getattr_targets_keep_policy_order_and_deduplicate_process_calls() {
+        let literal =
+            r#"getattr(x, "run"); getattr(x, "pOPen"); getattr(x, "evAL"); getattr(x, "spawn")"#;
+        assert_eq!(
+            suspicious_string_matches(literal),
+            ["getattr eval", "getattr popen", "getattr process call"]
+        );
     }
 
     #[test]
@@ -2387,15 +2255,24 @@ mod tests {
     }
 
     #[test]
+    fn suffix_calls_distinguish_unfinished_and_mismatched_subscripts() {
+        assert!(suffix_starts_with_url_call_expression(
+            "yield from m['\\']'][#]\n0].f (x)"
+        ));
+        let unfinished = format!("m[{}", "界".repeat(MAX_SUFFIX_CALL_LOOKAHEAD_CHARS));
+        let mismatched = unfinished.replacen('[', "[}", 1);
+        assert!(suffix_starts_with_url_call_expression(&unfinished));
+        assert!(!suffix_starts_with_url_call_expression(&mismatched));
+    }
+
+    #[test]
     fn url_suffix_call_proof_honors_lookahead_boundaries() {
-        let chars = format!("eval{}", " ".repeat(MAX_SUFFIX_CALL_LOOKAHEAD_CHARS - 4))
-            .chars()
-            .collect::<Vec<_>>();
-        let mut cursor = 4;
-        assert_eq!(
-            skip_call_expression_spacing(&chars, &mut cursor, true),
-            BoundedParseStep::LimitReached
-        );
+        let spaced = format!("eval{}", " ".repeat(MAX_SUFFIX_CALL_LOOKAHEAD_CHARS - 4));
+        assert!(!suffix_starts_with_call_expression(&spaced, true));
+        assert!(suffix_starts_with_call_expression(
+            &format!("{spaced}x"),
+            true
+        ));
 
         let padded_call = format!(
             "https://example.invalid/a;{}eval(x)",
