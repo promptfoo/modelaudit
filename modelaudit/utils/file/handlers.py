@@ -496,6 +496,39 @@ def _mark_inconclusive_scan_outcome(result: "ScanResult", reason: str) -> None:
     result.metadata["scan_outcome_reasons"] = reasons
 
 
+@dataclass(frozen=True)
+class _ShardCoverageGap:
+    reason: str
+    message: str
+    categories: tuple[str, ...]
+
+
+def _excluded_shard_outcomes(info: dict[str, Any]) -> Iterator[_ShardCoverageGap]:
+    """Use the same priority for direct scans and after reconciling missing peers."""
+    # Each reason reports its own paths and the related exclusions listed here.
+    for category, reason, message, related in (
+        (
+            "out_of_scope",
+            "out_of_scope_model_shards",
+            "Skipped {} model shard(s) resolving outside the direct scan directory",
+            ("unreadable", "unvalidated", "duplicate"),
+        ),
+        ("unreadable", "unreadable_model_shards", "Unable to read {} model shard(s)", ("unvalidated", "duplicate")),
+        ("unvalidated", "unvalidated_model_shards", "Skipped {} model shard(s) outside the validated family", ()),
+        (
+            "duplicate",
+            "duplicate_model_shard_targets",
+            "Skipped {} model shard name(s) resolving to duplicate targets",
+            (),
+        ),
+    ):
+        count = info.get(f"{category}_shard_count")
+        if isinstance(count, int) and count > 0:
+            yield _ShardCoverageGap(
+                reason, f"{message.format(count)}; scan coverage is incomplete.", (category, *related)
+            )
+
+
 def _shard_outcome_details(reason: str) -> dict[str, Any]:
     from ...scanner_results import INCONCLUSIVE_SCAN_OUTCOME
 
@@ -1535,17 +1568,33 @@ class AdvancedFileHandler:
         """Record every gap, then report the primary failure and any duplicate targets."""
         from ...scanner_results import IssueSeverity
 
-        def record(category: str, reason: str) -> int:
-            count = info.get(f"{category}_shard_count")
-            if isinstance(count, int) and count > 0:
-                _mark_inconclusive_scan_outcome(result, reason)
-                return count
-            return 0
+        gaps = list(_excluded_shard_outcomes(info))
+        missing = info.get("missing_shard_count")
+        if isinstance(missing, int) and missing > 0:
+            gaps.insert(
+                0,
+                _ShardCoverageGap(
+                    "missing_model_shards",
+                    f"Missing {missing} expected model shard(s); scan coverage is incomplete.",
+                    _SHARD_CATEGORIES,
+                ),
+            )
 
-        def report(reason: str, message: str, *categories: str, details: dict[str, Any] | None = None) -> None:
-            if details is None:
-                details = {"present_total_shards": info.get("total_shards")}
-            for category in categories:
+        for gap in gaps:
+            _mark_inconclusive_scan_outcome(result, gap.reason)
+        for index, gap in enumerate(gaps):
+            if index and gap.reason != "duplicate_model_shard_targets":
+                continue
+            details: dict[str, Any] = {"present_total_shards": info.get("total_shards")}
+            if gap.reason == "missing_model_shards":
+                details = {
+                    "expected_total_shards": info.get("expected_total_shards"),
+                    **details,
+                    "missing_shard_count": missing,
+                    "missing_shard_indices": info.get("missing_shard_indices", []),
+                    "missing_shard_indices_truncated": info.get("missing_shard_indices_truncated", False),
+                }
+            for category in gap.categories:
                 count_key = f"{category}_shard_count"
                 paths_key = f"{category}_shards"
                 details[count_key] = info.get(count_key, 0)
@@ -1553,61 +1602,10 @@ class AdvancedFileHandler:
             result.add_check(
                 name="Sharded Model Coverage Check",
                 passed=False,
-                message=f"{message}; scan coverage is incomplete.",
+                message=gap.message,
                 severity=IssueSeverity.INFO,
                 location=self.file_path,
-                details={**details, **_shard_outcome_details(reason)},
-            )
-
-        missing = record("missing", "missing_model_shards")
-        outside = record("out_of_scope", "out_of_scope_model_shards")
-        unreadable = record("unreadable", "unreadable_model_shards")
-        unvalidated = record("unvalidated", "unvalidated_model_shards")
-        duplicate = record("duplicate", "duplicate_model_shard_targets")
-        if missing:
-            report(
-                "missing_model_shards",
-                f"Missing {missing} expected model shard(s)",
-                "unreadable",
-                "out_of_scope",
-                "unvalidated",
-                "duplicate",
-                details={
-                    "expected_total_shards": info.get("expected_total_shards"),
-                    "present_total_shards": info.get("total_shards"),
-                    "missing_shard_count": missing,
-                    "missing_shard_indices": info.get("missing_shard_indices", []),
-                    "missing_shard_indices_truncated": info.get("missing_shard_indices_truncated", False),
-                },
-            )
-        elif outside:
-            report(
-                "out_of_scope_model_shards",
-                f"Skipped {outside} model shard(s) resolving outside the direct scan directory",
-                "out_of_scope",
-                "unreadable",
-                "unvalidated",
-                "duplicate",
-            )
-        elif unreadable:
-            report(
-                "unreadable_model_shards",
-                f"Unable to read {unreadable} model shard(s)",
-                "unreadable",
-                "unvalidated",
-                "duplicate",
-            )
-        elif unvalidated:
-            report(
-                "unvalidated_model_shards",
-                f"Skipped {unvalidated} model shard(s) outside the validated family",
-                "unvalidated",
-            )
-        if duplicate:
-            report(
-                "duplicate_model_shard_targets",
-                f"Skipped {duplicate} model shard name(s) resolving to duplicate targets",
-                "duplicate",
+                details={**details, **_shard_outcome_details(gap.reason)},
             )
 
     def _scan_bounded_file(self, *, massive: bool) -> "ScanResult":

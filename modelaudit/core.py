@@ -150,6 +150,7 @@ from modelaudit.utils.file.handlers import (
     MAX_RECORDED_MISSING_SHARD_INDICES,
     ShardedModelDetector,
     ValidatedShardTargets,
+    _excluded_shard_outcomes,
     _grouped_shard_boundary_error,
     _pinned_shard_scan_path,
     _preserve_findings_with_shard_boundary_failure,
@@ -1672,40 +1673,6 @@ def _ensure_streamed_shard_coverage_placeholder(scan_result: ScanResult, source_
     scan_result.finish(success=False)
 
 
-def _remaining_shard_coverage_outcome(details: dict[str, Any]) -> tuple[str, str] | None:
-    """Return the next visible incomplete-coverage reason after missing peers are disproven."""
-    out_of_scope_count = details.get("out_of_scope_shard_count")
-    if isinstance(out_of_scope_count, int) and out_of_scope_count > 0:
-        return (
-            "out_of_scope_model_shards",
-            f"Skipped {out_of_scope_count} model shard(s) resolving outside the direct scan directory; "
-            "scan coverage is incomplete.",
-        )
-
-    unreadable_count = details.get("unreadable_shard_count")
-    if isinstance(unreadable_count, int) and unreadable_count > 0:
-        return (
-            "unreadable_model_shards",
-            f"Unable to read {unreadable_count} model shard(s); scan coverage is incomplete.",
-        )
-
-    unvalidated_count = details.get("unvalidated_shard_count")
-    if isinstance(unvalidated_count, int) and unvalidated_count > 0:
-        return (
-            "unvalidated_model_shards",
-            f"Skipped {unvalidated_count} model shard(s) outside the validated family; scan coverage is incomplete.",
-        )
-
-    duplicate_count = details.get("duplicate_shard_count")
-    if isinstance(duplicate_count, int) and duplicate_count > 0:
-        return (
-            "duplicate_model_shard_targets",
-            f"Skipped {duplicate_count} model shard name(s) resolving to duplicate targets; "
-            "scan coverage is incomplete.",
-        )
-    return None
-
-
 def _update_missing_shard_coverage_record(record: Check | Issue, reason: str, message: str) -> None:
     """Replace a disproven missing-shard outcome with a remaining coverage failure."""
     details = dict(record.details) if isinstance(record.details, dict) else {}
@@ -1803,14 +1770,13 @@ def _reconcile_cross_directory_shard_coverage(
                 and (source := completed_source(record.location)) is not None
             ):
                 reconciled = True
-                replacement = _remaining_shard_coverage_outcome(record.details)
+                replacement = next(_excluded_shard_outcomes(record.details), None)
                 if replacement is None:
                     continue
-                reason, message = replacement
-                if (source, reason) in existing:
+                if (source, replacement.reason) in existing:
                     continue
-                _update_missing_shard_coverage_record(record, reason, message)
-                existing.add((source, reason))
+                _update_missing_shard_coverage_record(record, replacement.reason, replacement.message)
+                existing.add((source, replacement.reason))
             retained.append(record)
         return retained
 
