@@ -453,3 +453,29 @@ def test_advanced_large_file_uses_supported_bounded_analysis(tmp_path: Path, mon
     assert result.success is True
     assert result.bytes_scanned == 64
     assert [(issue.severity, issue.location) for issue in result.issues] == [(IssueSeverity.WARNING, str(test_file))]
+
+
+@pytest.mark.parametrize("cache_enabled", [False, True])
+def test_large_handler_resolves_cache_policy_before_header_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache_enabled: bool
+) -> None:
+    class DeferredPolicy(dict[str, Any]):
+        def get(self, key: str, default: Any = None) -> Any:
+            if key == "cache_dir":
+                self["max_safetensors_header_bytes"] = 8
+            return super().get(key, default)
+
+    payload = tmp_path / "weights.safetensors"
+    header = b'{"x":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}'.ljust(64)
+    payload.write_bytes(struct.pack("<Q", len(header)) + header + bytes(4))
+    scanner = SafeTensorsScanner(config=DeferredPolicy(cache_enabled=cache_enabled))
+    monkeypatch.setattr(
+        "modelaudit.cache.get_cache_manager",
+        lambda *_args, **_kwargs: pytest.fail("header limit must be enforced before cache lookup"),
+    )
+
+    result = large_file_handler.scan_large_file(str(payload), scanner)
+
+    assert result.success is False
+    assert result.metadata["scan_outcome"] == "inconclusive"
+    assert any(check.name == "Header Size Limit" for check in result.checks)
