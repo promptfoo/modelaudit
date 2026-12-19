@@ -2740,6 +2740,22 @@ def test_file_finder_identity_does_not_execute_mutated_fill_cache(tmp_path: Path
     assert marker.exists() is False
 
 
+def test_evicted_file_finder_summary_does_not_prove_a_miss(tmp_path: Path) -> None:
+    module = "static_fixture"
+    (tmp_path / f"{module}.py").write_text("raise AssertionError('unexpected import')\n", encoding="utf-8")
+    path = str(tmp_path)
+    finder = FileFinder(path, *_standard_file_finder_loader_details())
+    try:
+        assert call_graph._file_finder_resolution_identity(finder, path) is not None
+        assert type(call_graph._file_finder_spec_from_summary(finder, module)) is ModuleSpec
+        call_graph._cached_file_finder_resolution_summary.cache_clear()
+        assert not call_graph._file_finder_miss_matches_canonical_state(finder, module)
+        assert isinstance(call_graph._file_finder_spec_from_summary(finder, module), call_graph._UnsafePathResolution)
+        assert type(call_graph._trusted_path_importer_spec(finder, module, path)) is ModuleSpec
+    finally:
+        call_graph._cached_file_finder_resolution_summary.cache_clear()
+
+
 def test_file_finder_miss_rejects_incomplete_current_cache(tmp_path: Path) -> None:
     module = "present_but_hidden"
     (tmp_path / f"{module}.py").write_text("value = 1\n", encoding="utf-8")
@@ -3320,6 +3336,39 @@ def test_shared_cache_tracks_unloaded_regular_package_importer_context(
         call_graph._ensure_shared_source_snapshot_stable(second_generation)
 
     assert second_generation != first_generation
+    assert calls == []
+
+
+@pytest.mark.parametrize("loaded", [True, False])
+def test_parent_importer_change_invalidates_active_report_without_running_finder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, loaded: bool
+) -> None:
+    parent = "snapshot_parent"
+    directory = tmp_path / parent
+    directory.mkdir()
+    (directory / "child.py").write_text("value = 1\n", encoding="utf-8")
+    entry = str(directory)
+    if loaded:
+        package = ModuleType(parent)
+        package.__path__ = [entry]
+        monkeypatch.setitem(sys.modules, parent, package)
+
+    calls: list[str] = []
+    cache: dict[Any, Any] = {entry: FileFinder(entry, *_standard_file_finder_loader_details())}
+    with (
+        _standard_import_runtime(
+            monkeypatch, module=f"{parent}.child", importer_cache=cache, search_path=[str(tmp_path)]
+        ),
+        call_graph.shared_source_sensitive_caches(),
+    ):
+        generation = call_graph._begin_shared_source_report()
+        call_graph._track_shared_source_candidates((parent, "child"))
+        cache[entry] = _FailIfExecutedFinder(calls)
+        with pytest.raises(call_graph._CallGraphAnalysisLimitError) as error:
+            call_graph._ensure_shared_source_snapshot_stable(generation)
+
+    kind = "loaded" if loaded else "namespace"
+    assert error.value.stability_reason == f"{kind}_package_resolution_context_changed"
     assert calls == []
 
 
