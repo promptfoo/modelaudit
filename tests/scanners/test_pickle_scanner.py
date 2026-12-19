@@ -9,6 +9,7 @@ import pickle
 import pickletools
 import py_compile
 import sys
+from collections.abc import Iterator
 from dataclasses import replace
 from importlib.metadata import PathDistribution
 from importlib.util import cache_from_source
@@ -26,7 +27,7 @@ from modelaudit.core import determine_exit_code, scan_model_directory_or_file
 from modelaudit.core_results import merge_scan_result
 from modelaudit.models import create_initial_audit_result
 from modelaudit.scanners import pickle_scanner
-from modelaudit.scanners.base import INCONCLUSIVE_SCAN_OUTCOME, CheckStatus, IssueSeverity, ScanResult
+from modelaudit.scanners.base import INCONCLUSIVE_SCAN_OUTCOME, Check, CheckStatus, IssueSeverity, ScanResult
 from modelaudit.scanners.joblib_scanner import JoblibScanner
 from modelaudit.scanners.pickle_scanner import (
     _BINARY_TAIL_SCAN_BYTES,
@@ -428,12 +429,25 @@ def test_legacy_pytorch_storage_records_reject_zip_style_five_field_id() -> None
         (b"]((V1\nle.", None),  # nested list
         (b"](V1\na.", None),  # unmatched MARK
         (b"]cos\nsystem\na.", None),
-        (b"]p0\nV1\np0\na.", None),  # invalid memo overwrite
+        (b"]V1\nap0\n.", ("1",)),  # valid memo write
+        (b"p0\n]V1\na.", None),  # memo write with no value on the stack
     ],
 )
 def test_legacy_pytorch_storage_keys_require_flat_ordered_strings(
     data: bytes, expected: tuple[str, ...] | None
 ) -> None:
+    assert pickle_scanner._legacy_pytorch_storage_keys(data) == expected
+
+
+def test_legacy_pytorch_storage_key_memo_overwrite_follows_pickletools() -> None:
+    # The static stack validator began allowing replacement of a memo entry in Python 3.14.
+    data = b"]p0\nV1\np0\na."
+    try:
+        pickletools.dis(data, out=io.StringIO())
+    except ValueError:
+        expected = None
+    else:
+        expected = ("1",)
     assert pickle_scanner._legacy_pytorch_storage_keys(data) == expected
 
 
@@ -1150,6 +1164,18 @@ def test_pickle_url_filter_fails_closed_when_dict_key_is_reused_as_command() -> 
 
     assert any(opcode.name == "BINGET" for opcode, _, _ in pickletools.genops(payload))
     assert pickle_scanner._pickle_literal_url_stripped_scan_view(payload, allow_filtering=True) == payload
+
+
+@pytest.mark.parametrize("ending", [b"d", b"u"])
+def test_pickle_url_batch_requires_only_direct_pairs(ending: bytes) -> None:
+    prefix = b"(" * 256 + b"d0" * 256 + b"}(Vcurl\np0\nN"
+    url = b"Vhttps://docs.example.invalid/reference/os.system(cmd)\n."
+    for extra in (b"", b"Vname\nI1\n"):
+        payload = prefix + extra + ending + url
+        assert b"https://" not in pickle_scanner._pickle_literal_url_stripped_scan_view(payload, allow_filtering=True)
+    for extra in (b"N", b"NN0", b"g0\nN"):
+        payload = prefix + extra + ending + url
+        assert pickle_scanner._pickle_literal_url_stripped_scan_view(payload, allow_filtering=True) == payload
 
 
 def test_pickle_url_component_classification_is_bounded_for_many_components() -> None:
@@ -3518,6 +3544,27 @@ def _add_legacy_storage_pid_finding(result: ScanResult, *, key: str, location: s
         },
         rule_code="S212",
     )
+
+
+def test_legacy_pytorch_annotation_reads_issues_after_checks() -> None:
+    records = pickle_scanner._legacy_pytorch_storage_persistent_id_records(_legacy_pytorch_object_stream(("0",), 4))
+    result = ScanResult("pickle")
+    result.add_issue(
+        "Persistent ID usage detected",
+        location=f"model.pkl (pos {records[0].position})",
+        details={"opcode": "BINPERSID", "pickle_rule_code": "PERSISTENT_ID"},
+        rule_code="S212",
+    )
+    issues, result.issues = result.issues, []
+
+    class DeferredChecks(list[Check]):
+        def __iter__(self) -> Iterator[Check]:
+            yield from super().__iter__()
+            result.issues = issues
+
+    result.checks = DeferredChecks()
+    PickleScanner._annotate_legacy_pytorch_storage_persistent_id_details(result, records)
+    assert result.issues[0].details["pytorch_storage_key"] == "0"
 
 
 def test_legacy_pytorch_annotation_skips_already_structured_findings(monkeypatch: pytest.MonkeyPatch) -> None:
