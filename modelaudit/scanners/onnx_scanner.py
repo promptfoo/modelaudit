@@ -6,6 +6,7 @@ import ntpath
 import os
 import re
 import stat
+from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from itertools import chain
@@ -716,55 +717,42 @@ def _custom_operator_values_hash(*values: str) -> str:
 @dataclass
 class _CustomOperatorAggregate:
     occurrence_count: int = 0
-    operator_samples: list[str] = field(default_factory=list)
-    operator_identities: list[dict[str, str]] = field(default_factory=list)
+    # Preserve insertion order for display while deduplicating by the appropriate key.
+    operator_samples: dict[str, None] = field(default_factory=dict)
+    operator_identities: dict[tuple[str, str, str], dict[str, str]] = field(default_factory=dict)
     representative_nodes: list[dict[str, str]] = field(default_factory=list)
     operator_samples_truncated: bool = False
     operator_identities_truncated: bool = False
-    _operator_sample_seen: set[str] = field(default_factory=set)
-    _operator_identity_seen: set[tuple[str, str, str]] = field(default_factory=set)
 
     def add_node(self, node: Any) -> None:
         self.occurrence_count += 1
-        raw_op_type = str(getattr(node, "op_type", "") or "")
-        raw_domain = str(getattr(node, "domain", "") or "")
-        raw_overload = str(getattr(node, "overload", "") or "")
-        op_type = _bounded_custom_operator_value(raw_op_type)
-        domain = _bounded_custom_operator_value(raw_domain)
-        overload = _bounded_custom_operator_value(raw_overload)
-        if op_type not in self._operator_sample_seen:
+        # Some protobuf backends expose invalid UTF-8 strings as bytes.
+        identity = (
+            str(getattr(node, "domain", "") or ""),
+            str(getattr(node, "op_type", "") or ""),
+            str(getattr(node, "overload", "") or ""),
+        )
+        domain, op_type, overload = map(_bounded_custom_operator_value, identity)
+        if op_type not in self.operator_samples:
             if len(self.operator_samples) < _ONNX_CUSTOM_OPERATOR_SAMPLE_LIMIT:
-                self.operator_samples.append(op_type)
-                self._operator_sample_seen.add(op_type)
+                self.operator_samples[op_type] = None
             else:
                 self.operator_samples_truncated = True
-
-        operator_identity = (raw_domain, raw_op_type, raw_overload)
-        if operator_identity not in self._operator_identity_seen:
+        if identity not in self.operator_identities:
             if len(self.operator_identities) < _ONNX_CUSTOM_OPERATOR_SAMPLE_LIMIT:
-                self._operator_identity_seen.add(operator_identity)
-                self.operator_identities.append(
-                    {
-                        "domain": domain,
-                        "op_type": op_type,
-                        "overload": overload,
-                        "operator_identity_hash": _custom_operator_values_hash(
-                            raw_domain,
-                            raw_op_type,
-                            raw_overload,
-                        ),
-                    }
-                )
+                self.operator_identities[identity] = {
+                    "domain": domain,
+                    "op_type": op_type,
+                    "overload": overload,
+                    "operator_identity_hash": _custom_operator_values_hash(*identity),
+                }
             else:
                 self.operator_identities_truncated = True
 
         if len(self.representative_nodes) >= _ONNX_CUSTOM_OPERATOR_REPRESENTATIVE_LIMIT:
             return
 
-        node_summary = {
-            "op_type": op_type,
-            "domain": domain,
-        }
+        node_summary = {"op_type": op_type, "domain": domain}
         node_name = _bounded_custom_operator_value(getattr(node, "name", ""))
         if node_name:
             node_summary["name"] = node_name
@@ -772,24 +760,40 @@ class _CustomOperatorAggregate:
             node_summary["overload"] = overload
         self.representative_nodes.append(node_summary)
 
-    def details(self, *, domain: str, security_note: str, check_consolidation_key: str | None = None) -> dict[str, Any]:
+    def details(self, key: tuple[str, ...]) -> dict[str, Any]:
+        domain = key[0]
+        digest = _custom_operator_values_hash(*key)
+        kind = "domain" if len(key) == 1 else "identity"
         details: dict[str, Any] = {
             "domain": domain,
             "occurrence_count": self.occurrence_count,
-            "operator_samples": self.operator_samples,
+            "operator_samples": list(self.operator_samples),
             "operator_samples_truncated": self.operator_samples_truncated,
-            "operator_identities": self.operator_identities,
+            "operator_identities": list(self.operator_identities.values()),
             "operator_identities_truncated": self.operator_identities_truncated,
-            "distinct_operator_identity_count": len(self._operator_identity_seen),
+            "distinct_operator_identity_count": len(self.operator_identities),
             "distinct_operator_identity_count_truncated": self.operator_identities_truncated,
             "representative_nodes": self.representative_nodes,
             "representative_nodes_truncated": self.occurrence_count > len(self.representative_nodes),
-            "security_note": security_note,
+            "security_note": (
+                "Custom operators may depend on external operator implementations. "
+                "ONNX files cannot execute code - risk is in runtime environment if malicious "
+                "operators are installed. Verify operator packages before installation."
+            ),
+            "check_consolidation_key": f"onnx_custom_operator_{kind}:{digest}",
         }
-        if check_consolidation_key:
-            details["check_consolidation_key"] = check_consolidation_key
-        if self.operator_samples:
-            details["op_type"] = self.operator_samples[0]
+        if len(key) == 1:
+            if self.operator_samples:
+                details["op_type"] = next(iter(self.operator_samples))
+            details["domain_hash"] = digest
+        else:
+            _, op_type, overload = key
+            details.update(
+                op_type=op_type,
+                overload=overload,
+                operator_identity_hash=digest,
+                operator_identity={"domain": domain, "op_type": op_type, "overload": overload},
+            )
         return details
 
 
@@ -802,6 +806,12 @@ class _OnnxExternalLocationAggregate:
         self.occurrence_count += 1
         if len(self.tensor_samples) < 5:
             self.tensor_samples.append(tensor_name)
+
+    def counts(self) -> dict[str, Any]:
+        return {"affected_tensor_count": self.occurrence_count, "sample_tensors": self.tensor_samples}
+
+    def reference(self, location: str) -> dict[str, Any]:
+        return {"tensor": self.tensor_samples[0], "file": location, **self.counts()}
 
 
 @dataclass(frozen=True)
@@ -961,18 +971,6 @@ def _iter_model_external_data_tensor_groups(
         for attribute in getattr(function, "attribute_proto", []):
             _check_onnx_traversal_interrupted(interrupt_check)
             yield _iter_attribute_external_data_tensors(attribute, interrupt_check)
-
-
-def _model_has_external_data(
-    model: Any,
-    interrupt_check: Callable[[], None] | None = None,
-) -> bool:
-    """Return True when an ONNX model declares tensors stored in external_data."""
-    for tensors in _iter_model_external_data_tensor_groups(model, interrupt_check):
-        for tensor in tensors:
-            if int(getattr(tensor, "data_location", 0)) == 1:
-                return True
-    return False
 
 
 def _jit_finding_type(finding: Any) -> Any:
@@ -2014,6 +2012,7 @@ def _add_coverage_gap(
     message: str,
     details: dict[str, Any],
     reason: str = ONNX_STRUCTURE_INCONCLUSIVE_REASON,
+    severity: IssueSeverity = IssueSeverity.INFO,
 ) -> None:
     """Pair an incomplete-coverage check with its fail-closed scan outcome."""
     _mark_inconclusive_scan_result(result, reason)
@@ -2021,7 +2020,7 @@ def _add_coverage_gap(
         name=name,
         passed=False,
         message=message,
-        severity=IssueSeverity.INFO,
+        severity=severity,
         location=path,
         rule_code="S902",
         details={"scan_outcome_reason": reason, **details},
@@ -2112,9 +2111,17 @@ class OnnxScanner(BaseScanner):
         result.metadata["file_hashes"] = hashes
         result.metadata["file_size"] = file_size
 
-    def _validate_schema(self, model: Any, path: str, result: ScanResult, *, file_backed: bool, checker: Any) -> None:
+    def _validate_schema(
+        self,
+        model: Any,
+        path: str,
+        result: ScanResult,
+        *,
+        file_backed: bool,
+        check_model: Any,
+        external_data_present: bool,
+    ) -> None:
         """Only invoke the ONNX checker on a complete in-memory model without external data."""
-        check_model = getattr(checker, "check_model", None)
         details: dict[str, Any] = {
             "schema_validation_reason": ONNX_SCHEMA_INCONCLUSIVE_REASON,
             "checker_available": callable(check_model),
@@ -2126,10 +2133,10 @@ class OnnxScanner(BaseScanner):
             details.update(
                 file_backed_structure=True,
                 parse_mode="file_backed_structure",
-                external_data_present=_model_has_external_data(model, self.check_interrupted),
+                external_data_present=external_data_present,
                 reason="file_backed_structure_not_full_model_proto",
             )
-        elif _model_has_external_data(model, self.check_interrupted):
+        elif external_data_present:
             message = "ONNX schema validation skipped for external-data model; analysis incomplete"
             details["external_data_present"] = True
         else:
@@ -2158,8 +2165,7 @@ class OnnxScanner(BaseScanner):
             details=details,
         )
 
-    def _report_parse_failure(self, result: ScanResult, path: str, error: Exception) -> None:
-        details: dict[str, Any] = {"exception": str(error), "exception_type": type(error).__name__}
+    def _report_parse_gap(self, result: ScanResult, path: str, error: Exception, details: dict[str, Any]) -> bool:
         reason = error.reason if isinstance(error, _OnnxStructureParseError) else ""
         if reason:
             details["coverage_gap"] = reason
@@ -2175,7 +2181,7 @@ class OnnxScanner(BaseScanner):
                 message=f"ONNX tentative candidate parsing failed; analysis incomplete: {error}",
                 details={**details, "analysis_incomplete": True},
             )
-            return
+            return True
 
         exhausted = reason.endswith(("_limit_exceeded", "_budget_exceeded"))
         if exhausted or reason in {
@@ -2195,16 +2201,9 @@ class OnnxScanner(BaseScanner):
                     "source_changed": reason.startswith("source_changed_"),
                 },
             )
-            return
+            return True
 
-        result.add_check(
-            name="ONNX Model Parsing",
-            passed=False,
-            message=f"Error parsing ONNX model: {error}",
-            severity=IssueSeverity.CRITICAL,
-            location=path,
-            details=details,
-        )
+        return False
 
     def scan(self, path: str) -> ScanResult:
         result = self._run_preflight_checks(path)
@@ -2344,13 +2343,35 @@ class OnnxScanner(BaseScanner):
             # Check for interrupts after loading completes.
             self.check_interrupted()
             result.bytes_scanned = file_size
-        except Exception as e:
+            has_graph = _onnx_has_singular_field(model, "graph")
+            check_model = getattr(getattr(onnx, "checker", None), "check_model", None)
+            # Traverse tensors within the parsing guard. The bounded parser can
+            # finish even when too little Python stack remains for graph traversal.
+            external_data_present = (
+                has_graph
+                and model.ir_version > 0
+                and callable(check_model)
+                and any(
+                    int(getattr(tensor, "data_location", 0)) == 1
+                    for tensors in _iter_model_external_data_tensor_groups(model, self.check_interrupted)
+                    for tensor in tensors
+                )
+            )
+        except Exception as error:
             result.bytes_scanned = file_size
-            self._report_parse_failure(result, path, e)
+            details: dict[str, Any] = {"exception": str(error), "exception_type": type(error).__name__}
+            if not self._report_parse_gap(result, path, error, details):
+                result.add_check(
+                    name="ONNX Model Parsing",
+                    passed=False,
+                    message=f"Error parsing ONNX model: {error}",
+                    severity=IssueSeverity.CRITICAL,
+                    location=path,
+                    details=details,
+                )
             result.finish(success=False)
             return result
 
-        has_graph = _onnx_has_singular_field(model, "graph")
         if not has_graph and self._is_tentative_protobuf_route():
             result.scanner_name = "unknown"
             result.metadata["tentative_protobuf_candidate_rejected"] = True
@@ -2390,7 +2411,12 @@ class OnnxScanner(BaseScanner):
             )
         else:
             self._validate_schema(
-                model, path, result, file_backed=model_data is None, checker=getattr(onnx, "checker", None)
+                model,
+                path,
+                result,
+                file_backed=model_data is None,
+                check_model=check_model,
+                external_data_present=external_data_present,
             )
 
         result.metadata.update(
@@ -2585,9 +2611,19 @@ class OnnxScanner(BaseScanner):
                     details={"exception": redacted_error, "exception_type": type(e).__name__},
                 )
 
-        self._check_custom_ops(model, path, result)
-        self._check_external_data(model, path, result)
-        self._check_tensor_sizes(model, path, result)
+        try:
+            self._check_custom_ops(model, path, result)
+            self._check_external_data(model, path, result)
+            self._check_tensor_sizes(model, path, result)
+        except RecursionError:
+            _add_coverage_gap(
+                result,
+                path,
+                name="ONNX Graph Traversal",
+                message="ONNX graph inspection reached the recursion limit",
+                severity=IssueSeverity.CRITICAL,
+                details={"analysis_incomplete": True, "exception_type": "RecursionError"},
+            )
         if _onnx_format_integrity_validated(result):
             result.metadata[VALIDATED_FORMAT_METADATA_KEY] = self.name
 
@@ -2690,74 +2726,45 @@ class OnnxScanner(BaseScanner):
 
     def _check_custom_ops(self, model: Any, path: str, result: ScanResult) -> None:
         local_function_identifiers = _model_local_function_identifiers(model)
-        custom_domain_findings: dict[str, _CustomOperatorAggregate] = {}
-        explicit_custom_operator_findings: dict[tuple[str, str, str], _CustomOperatorAggregate] = {}
-        python_operator_finding = _CustomOperatorAggregate()
-        omitted_custom_groups = 0
-        custom_operators_found = 0
-        python_ops_found = False
-        safe_nodes = 0
-        nodes_checked = 0
-        custom_operator_security_note = (
-            "Custom operators may depend on external operator implementations. "
-            "ONNX files cannot execute code - risk is in runtime environment if malicious "
-            "operators are installed. Verify operator packages before installation."
-        )
-
+        # One shared limit. Domain-only keys precede full identities in the report.
+        custom: dict[tuple[str, ...], _CustomOperatorAggregate] = {}
+        python_ops = _CustomOperatorAggregate()
+        omitted = safe_nodes = nodes_checked = 0
         for graph, opset_versions in _iter_model_graphs_with_opsets(model):
             for node in _iter_graph_nodes(graph):
                 nodes_checked += 1
-                # Check for interrupts periodically during node processing.
                 self.check_interrupted()
-                is_python_operator = _is_python_operator(node.op_type or "")
-                is_external_custom_operator = _is_external_custom_operator(
-                    node,
-                    local_function_identifiers,
-                    opset_versions,
-                )
-                # Return whether an actual graph node carries the raw custom-op marker.
-                is_explicit_custom_operator = bool(
+                is_python = _is_python_operator(node.op_type or "")
+                if is_python:
+                    python_ops.add_node(node)
+
+                key: tuple[str, ...]
+                if _is_external_custom_operator(node, local_function_identifiers, opset_versions):
+                    key = (str(node.domain or ""),)
+                elif (
                     "custom_op" in (node.op_type or "").casefold()
                     and _operator_identifier(node) not in local_function_identifiers
-                )
-                if is_external_custom_operator or is_explicit_custom_operator:
-                    custom_operators_found += 1
-                    retained_group_count = len(custom_domain_findings) + len(explicit_custom_operator_findings)
-                    if is_external_custom_operator:
-                        domain = str(node.domain or "")
-                        finding = custom_domain_findings.get(domain)
-                        if finding is None and retained_group_count < _ONNX_RESULT_MAX_DISTINCT_GROUPS:
-                            finding = _CustomOperatorAggregate()
-                            custom_domain_findings[domain] = finding
-                        if finding is None:
-                            omitted_custom_groups += 1
-                        else:
-                            finding.add_node(node)
-                    else:
-                        identifier = _operator_identifier(node)
-                        finding = explicit_custom_operator_findings.get(identifier)
-                        if finding is None and retained_group_count < _ONNX_RESULT_MAX_DISTINCT_GROUPS:
-                            finding = _CustomOperatorAggregate()
-                            explicit_custom_operator_findings[identifier] = finding
-                        if finding is None:
-                            omitted_custom_groups += 1
-                        else:
-                            finding.add_node(node)
+                ):
+                    key = _operator_identifier(node)
+                else:
+                    if not is_python:
+                        safe_nodes += 1
+                    continue
 
-                if is_python_operator:
-                    python_ops_found = True
-                    python_operator_finding.add_node(node)
-                elif not is_external_custom_operator and not is_explicit_custom_operator:
-                    safe_nodes += 1
+                if key not in custom:
+                    if len(custom) >= _ONNX_RESULT_MAX_DISTINCT_GROUPS:
+                        omitted += 1
+                        continue
+                    custom[key] = _CustomOperatorAggregate()
+                custom[key].add_node(node)
 
-        if python_ops_found:
-            representative = python_operator_finding.representative_nodes[0]
+        if python_ops.occurrence_count:
+            representative = python_ops.representative_nodes[0]
             result.add_check(
                 name="Python Operator Detection",
                 passed=False,
                 message=(
-                    f"Model uses Python operator '{representative['op_type']}' "
-                    f"in {python_operator_finding.occurrence_count} node(s)"
+                    f"Model uses Python operator '{representative['op_type']}' in {python_ops.occurrence_count} node(s)"
                 ),
                 severity=IssueSeverity.CRITICAL,
                 location=path,
@@ -2765,74 +2772,39 @@ class OnnxScanner(BaseScanner):
                 details={
                     "op_type": representative["op_type"],
                     "domain": representative["domain"],
-                    "occurrence_count": python_operator_finding.occurrence_count,
-                    "representative_nodes": python_operator_finding.representative_nodes,
-                    "representative_nodes_truncated": (
-                        python_operator_finding.occurrence_count > len(python_operator_finding.representative_nodes)
-                    ),
+                    "occurrence_count": python_ops.occurrence_count,
+                    "representative_nodes": python_ops.representative_nodes,
+                    "representative_nodes_truncated": python_ops.occurrence_count
+                    > len(python_ops.representative_nodes),
                 },
             )
 
-        # All custom operators are INFO - they're metadata, not executable code.
-        # Security risk is in runtime environment (installing malicious operators)
-        # not in the ONNX file itself. Emit one bounded aggregate per domain/file.
-        for domain, finding in sorted(custom_domain_findings.items()):
-            domain_display = _bounded_custom_operator_value(domain)
-            domain_hash = _custom_operator_values_hash(domain)
-            check_consolidation_key = f"onnx_custom_operator_domain:{domain_hash}"
-            details = finding.details(
-                domain=domain,
-                security_note=custom_operator_security_note,
-                check_consolidation_key=check_consolidation_key,
-            )
-            details["domain_hash"] = domain_hash
-            result.add_check(
-                name="Custom Operator Domain Check",
-                passed=False,
-                message=(
-                    f"Model references custom operator domain '{domain_display}' "
-                    f"(domain identity {domain_hash}) in "
+        domains = []
+        for key in sorted(custom, key=lambda parts: (len(parts), parts)):
+            finding = custom[key]
+            details = finding.details(key)
+            if len(key) == 1:
+                domains.append(key[0])
+                message = (
+                    f"Model references custom operator domain '{_bounded_custom_operator_value(key[0])}' "
+                    f"(domain identity {details['domain_hash']}) in "
                     f"{finding.occurrence_count} node(s). This is metadata only - ensure operators are "
                     "from trusted sources before installation."
-                ),
-                severity=IssueSeverity.INFO,
-                location=path,
-                rule_code="S1111",
-                details=details,
-            )
-
-        for (domain, op_type, overload), finding in sorted(explicit_custom_operator_findings.items()):
-            domain_display = _custom_operator_identity_display(domain)
-            op_type_display = _bounded_custom_operator_value(op_type)
-            overload_display = _custom_operator_identity_display(overload)
-            identity_hash = _custom_operator_values_hash(domain, op_type, overload)
-            check_consolidation_key = f"onnx_custom_operator_identity:{identity_hash}"
-            details = finding.details(
-                domain=domain,
-                security_note=custom_operator_security_note,
-                check_consolidation_key=check_consolidation_key,
-            )
-            details.update(
-                {
-                    "op_type": op_type,
-                    "overload": overload,
-                    "operator_identity_hash": identity_hash,
-                    "operator_identity": {
-                        "domain": domain,
-                        "op_type": op_type,
-                        "overload": overload,
-                    },
-                }
-            )
+                )
+            else:
+                domain, op_type, overload = key
+                message = (
+                    f"Model references custom operator '{_bounded_custom_operator_value(op_type)}' "
+                    f"in ONNX domain '{_custom_operator_identity_display(domain)}' "
+                    f"with overload '{_custom_operator_identity_display(overload)}' "
+                    f"(identity {details['operator_identity_hash']}) in "
+                    f"{finding.occurrence_count} node(s). Ensure its implementation is from a trusted source "
+                    "before installation."
+                )
             result.add_check(
                 name="Custom Operator Domain Check",
                 passed=False,
-                message=(
-                    f"Model references custom operator '{op_type_display}' in ONNX domain '{domain_display}' "
-                    f"with overload '{overload_display}' (identity {identity_hash}) in "
-                    f"{finding.occurrence_count} node(s). Ensure its implementation is from a trusted source "
-                    "before installation."
-                ),
+                message=message,
                 severity=IssueSeverity.INFO,
                 location=path,
                 rule_code="S1111",
@@ -2840,7 +2812,7 @@ class OnnxScanner(BaseScanner):
             )
 
         # Record successful checks for safe operators
-        if safe_nodes > 0 and custom_operators_found == 0:
+        if safe_nodes and not custom and not omitted:
             result.add_check(
                 name="Custom Operator Domain Check",
                 passed=True,
@@ -2850,10 +2822,10 @@ class OnnxScanner(BaseScanner):
                 ),
                 location=path,
                 details={"safe_nodes": safe_nodes},
-                rule_code=None,  # Passing check
+                rule_code=None,
             )
 
-        if not python_ops_found:
+        if not python_ops.occurrence_count:
             result.add_check(
                 name="Python Operator Detection",
                 passed=True,
@@ -2862,13 +2834,13 @@ class OnnxScanner(BaseScanner):
                 details={"nodes_checked": nodes_checked},
             )
 
-        if custom_domain_findings:
-            result.metadata["custom_domains"] = sorted(custom_domain_findings)
+        if domains:
+            result.metadata["custom_domains"] = domains
         _mark_onnx_result_reporting_incomplete(
             result,
             path,
             section="custom operator",
-            omitted_count=omitted_custom_groups,
+            omitted_count=omitted,
         )
 
     def _check_external_data(self, model: Any, path: str, result: ScanResult) -> None:
@@ -2882,9 +2854,9 @@ class OnnxScanner(BaseScanner):
 
         # Track per-file status to avoid flooding the result with one check
         # per tensor when many tensors share the same external data file.
-        missing_files: dict[str, _OnnxExternalLocationAggregate] = {}
-        traversal_files: dict[str, _OnnxExternalLocationAggregate] = {}
-        symlink_traversal_files: dict[str, _OnnxExternalLocationAggregate] = {}
+        missing_files: dict[str, _OnnxExternalLocationAggregate] = defaultdict(_OnnxExternalLocationAggregate)
+        traversal_files: dict[str, _OnnxExternalLocationAggregate] = defaultdict(_OnnxExternalLocationAggregate)
+        symlink_traversal_files: dict[str, _OnnxExternalLocationAggregate] = defaultdict(_OnnxExternalLocationAggregate)
         safe_files: set[str] = set()
         tracked_locations: set[str] = set()
         tracked_unsafe_locations: set[str] = set()
@@ -2895,25 +2867,15 @@ class OnnxScanner(BaseScanner):
         ] = {}
         missing_location = _OnnxExternalLocationAggregate()
 
-        def aggregate_location(
-            groups: dict[str, _OnnxExternalLocationAggregate],
-            location: str,
-            tensor_name: str,
-            *,
-            preserve_security_finding: bool = False,
-        ) -> None:
+        def reserve(location: str, *, unsafe: bool = False) -> bool:
+            # Benign references must never consume the traversal finding budget.
             nonlocal omitted_external_results
-            aggregate = groups.get(location)
-            if aggregate is None:
-                tracked_group = tracked_unsafe_locations if preserve_security_finding else tracked_locations
-                if location not in tracked_group:
-                    if len(tracked_group) >= _ONNX_RESULT_MAX_DISTINCT_GROUPS:
-                        omitted_external_results += 1
-                        return
-                    tracked_group.add(location)
-                aggregate = _OnnxExternalLocationAggregate()
-                groups[location] = aggregate
-            aggregate.add(tensor_name)
+            locations = tracked_unsafe_locations if unsafe else tracked_locations
+            if location not in locations and len(locations) >= _ONNX_RESULT_MAX_DISTINCT_GROUPS:
+                omitted_external_results += 1
+                return False
+            locations.add(location)
+            return True
 
         for tensors in _iter_model_external_data_tensor_groups(model, self.check_interrupted):
             for tensor in tensors:
@@ -2924,71 +2886,38 @@ class OnnxScanner(BaseScanner):
                 if not location:
                     missing_location.add(tensor.name)
                     continue
-                has_windows_absolute_path = _is_windows_absolute_path(location)
-                lexical_external_path = _resolve_external_location_lexically(model_dir, location)
+                absolute = _is_windows_absolute_path(location)
+                lexical = _resolve_external_location_lexically(model_dir, location)
                 external_path = _resolve_external_location(model_dir, location)
-                # Return True when child resolves under parent directory.
-                lexical_in_model_dir = not has_windows_absolute_path and lexical_external_path.is_relative_to(
-                    model_dir,
+                symlink = (
+                    not absolute and lexical.is_relative_to(model_dir) and _has_symlink_component(lexical, model_dir)
                 )
-                has_symlink_component = lexical_in_model_dir and _has_symlink_component(
-                    lexical_external_path,
-                    model_dir,
-                )
-                trusted_hf_cache_alias = has_symlink_component and _is_trusted_huggingface_cache_external_alias(
-                    model_path,
-                    lexical_external_path,
-                    external_path,
-                )
-                symlink_escapes_model_dir = (
-                    has_symlink_component
-                    and not trusted_hf_cache_alias
-                    and not external_path.is_relative_to(resolved_model_dir)
-                )
-                escapes_model_dir = has_windows_absolute_path or (
-                    not trusted_hf_cache_alias and not external_path.is_relative_to(resolved_model_dir)
-                )
-                if symlink_escapes_model_dir:
-                    aggregate_location(
-                        symlink_traversal_files,
-                        location,
-                        tensor.name,
-                        preserve_security_finding=True,
+                trusted = symlink and _is_trusted_huggingface_cache_external_alias(model_path, lexical, external_path)
+                if absolute or (not trusted and not external_path.is_relative_to(resolved_model_dir)):
+                    groups = symlink_traversal_files if symlink else traversal_files
+                    if reserve(location, unsafe=True):
+                        groups[location].add(tensor.name)
+                    continue
+                if not external_path.exists():
+                    if reserve(location):
+                        missing_files[location].add(tensor.name)
+                    continue
+                if location not in safe_files and reserve(location):
+                    safe_files.add(location)
+                    result.add_check(
+                        name="External Data Reference Check",
+                        passed=True,
+                        message=f"External data reference resolved successfully: {location}",
+                        severity=IssueSeverity.INFO,
+                        location=str(external_path),
+                        details={"file": location},
                     )
-                elif has_symlink_component and not external_path.exists():
-                    aggregate_location(missing_files, location, tensor.name)
-                elif escapes_model_dir:
-                    # Track for per-file CVE-2025-51480 (write direction) reporting
-                    aggregate_location(
-                        traversal_files,
-                        location,
-                        tensor.name,
-                        preserve_security_finding=True,
-                    )
-                elif not external_path.exists():
-                    aggregate_location(missing_files, location, tensor.name)
-                else:
-                    if location not in safe_files and location not in tracked_locations:
-                        if len(tracked_locations) >= _ONNX_RESULT_MAX_DISTINCT_GROUPS:
-                            omitted_external_results += 1
-                        else:
-                            tracked_locations.add(location)
-                    if location in tracked_locations and location not in safe_files:
-                        safe_files.add(location)
-                        result.add_check(
-                            name="External Data Reference Check",
-                            passed=True,
-                            message=f"External data reference resolved successfully: {location}",
-                            severity=IssueSeverity.INFO,
-                            location=str(external_path),
-                            details={"file": location},
-                        )
-                    validation = self._validate_external_size(tensor, info, external_path, result)
-                    validation_group = external_size_validations.get(validation.category)
-                    if validation_group is None:
-                        validation_group = (validation, _OnnxExternalLocationAggregate())
-                        external_size_validations[validation.category] = validation_group
-                    validation_group[1].add(tensor.name)
+                validation = self._validate_external_size(tensor, info, external_path, result)
+                validation_group = external_size_validations.get(validation.category)
+                if validation_group is None:
+                    validation_group = (validation, _OnnxExternalLocationAggregate())
+                    external_size_validations[validation.category] = validation_group
+                validation_group[1].add(tensor.name)
 
         for validation, aggregate in external_size_validations.values():
             result.add_check(
@@ -3000,8 +2929,7 @@ class OnnxScanner(BaseScanner):
                 rule_code=validation.rule_code,
                 details={
                     **validation.details,
-                    "affected_tensor_count": aggregate.occurrence_count,
-                    "sample_tensors": aggregate.tensor_samples,
+                    **aggregate.counts(),
                 },
             )
 
@@ -3012,10 +2940,7 @@ class OnnxScanner(BaseScanner):
                 message=(f"{missing_location.occurrence_count} tensor(s) use external data without a location"),
                 severity=IssueSeverity.WARNING,
                 location=path,
-                details={
-                    "affected_tensor_count": missing_location.occurrence_count,
-                    "sample_tensors": missing_location.tensor_samples,
-                },
+                details=missing_location.counts(),
                 rule_code="S703",
             )
 
@@ -3032,10 +2957,7 @@ class OnnxScanner(BaseScanner):
                 severity=IssueSeverity.CRITICAL,
                 location=str(lexical_external_path),
                 details={
-                    "tensor": aggregate.tensor_samples[0],
-                    "file": location,
-                    "affected_tensor_count": aggregate.occurrence_count,
-                    "sample_tensors": aggregate.tensor_samples,
+                    **aggregate.reference(location),
                     "symlink_path": str(lexical_external_path),
                     "resolved_path": str(external_path),
                     "cve_id": "CVE-2026-34447",
@@ -3070,21 +2992,14 @@ class OnnxScanner(BaseScanner):
                 ),
                 severity=IssueSeverity.WARNING,
                 location=str(external_path),
-                details={
-                    "tensor": aggregate.tensor_samples[0],
-                    "file": location,
-                    "affected_tensor_count": aggregate.occurrence_count,
-                    "sample_tensors": aggregate.tensor_samples,
-                },
+                details=aggregate.reference(location),
             )
 
         # Path traversal is a genuine security issue -- keep CRITICAL
         for location, aggregate in traversal_files.items():
             external_path = _resolve_external_location(model_dir, location)
             normalized_parts = [part for part in location.replace("\\", "/").split("/") if part]
-            starts_with_parent = bool(normalized_parts and normalized_parts[0] == "..")
-            has_traversal_raw = ".." in normalized_parts
-            if has_traversal_raw and not starts_with_parent:
+            if ".." in normalized_parts and normalized_parts[0] != "..":
                 cve_id = "CVE-2024-27318"
                 cve_desc = (
                     "ONNX external_data path contains nested traversal sequences that bypass naive "
@@ -3103,10 +3018,7 @@ class OnnxScanner(BaseScanner):
                 severity=IssueSeverity.CRITICAL,
                 location=str(external_path),
                 details={
-                    "tensor": aggregate.tensor_samples[0],
-                    "file": location,
-                    "affected_tensor_count": aggregate.occurrence_count,
-                    "sample_tensors": aggregate.tensor_samples,
+                    **aggregate.reference(location),
                     "cve_id": cve_id,
                     "cvss": 7.5,
                     "cwe": "CWE-22",
@@ -3134,8 +3046,7 @@ class OnnxScanner(BaseScanner):
                 location=str(external_path),
                 details={
                     "file": location,
-                    "affected_tensor_count": aggregate.occurrence_count,
-                    "sample_tensors": aggregate.tensor_samples,
+                    **aggregate.counts(),
                     "cve_id": "CVE-2025-51480",
                     "cvss": 8.8,
                     "cwe": "CWE-22",
