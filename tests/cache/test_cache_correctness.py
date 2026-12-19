@@ -5607,3 +5607,92 @@ def test_darwin_read_attribute_queue_tracks_new_descriptor_after_capture_retry(
     assert injected_changes == 1
     assert len(monitor_descriptors) >= 2
     assert monitor_descriptors[0] != monitor_descriptors[1]
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"shard_family_incomplete": True},
+        {"findings": [{"findings": [], "details": {"analysis_incomplete": True}}]},
+    ],
+)
+def test_cached_scan_rechecks_incomplete_members(tmp_path: Path, details: dict[str, Any]) -> None:
+    record = {"status": "skipped", "details": details, "message": "Incomplete probe"}
+    _assert_dict_result_cacheability(tmp_path, {"success": True, "checks": [record]}, cacheable=False)
+
+
+def test_cache_rejects_incomplete_findings_with_copied_details(tmp_path: Path) -> None:
+    class Finding(dict[str, Any]):
+        def get(self, key: str, default: Any = None, /) -> Any:
+            value = super().get(key, default)
+            return value.copy() if key == "details" else value
+
+    # Earlier temporary copies can release their IDs before the next lookup.
+    findings = [Finding(details={"analysis_incomplete": True}), Finding(details={})]
+    _assert_dict_result_cacheability(tmp_path, {"success": True, "metadata": {"findings": findings}}, cacheable=False)
+
+
+def test_cache_declines_dynamic_metadata_without_reading_it() -> None:
+    from modelaudit.cache.cache_policy import should_cache_scan_result
+
+    class Snapshot(dict[str, Any]):
+        def get(self, key: str, default: Any = None, /) -> Any:
+            raise AssertionError("A plugin could return a new copy on every read")
+
+    class NoComparison(type):
+        def __eq__(cls, other: object) -> bool:
+            raise AssertionError("Collection type checks must not dispatch to plugin equality")
+
+    class Findings(list[dict[str, Any]], metaclass=NoComparison):
+        def __iter__(self) -> Iterator[dict[str, Any]]:
+            raise AssertionError("A plugin iterator may be unbounded")
+
+    assert not should_cache_scan_result({"metadata": Snapshot()})
+    assert not should_cache_scan_result({"metadata": {"details": Snapshot()}})
+    assert not should_cache_scan_result({"metadata": {"findings": Findings()}})
+
+
+def test_cache_checks_shared_plain_collections_once() -> None:
+    from modelaudit.cache.cache_policy import should_cache_scan_result
+
+    records: list[dict[str, Any]] = [{}]
+    records.extend({"findings": records} for _ in range(128))
+    report = {"metadata": {"findings": records}}
+    assert should_cache_scan_result(report)
+    records[0]["analysis_incomplete"] = True
+    assert not should_cache_scan_result(report)
+
+
+def test_cache_accepts_large_plain_findings() -> None:
+    from modelaudit.cache.cache_policy import should_cache_scan_result
+
+    records: list[dict[str, Any]] = [{} for _ in range(4097)]
+    assert should_cache_scan_result({"success": True, "metadata": {"findings": records}})
+
+
+def test_cache_rechecks_findings_with_a_reused_iterator_buffer(tmp_path: Path) -> None:
+    class Findings(list[dict[str, Any]]):
+        def __iter__(self) -> Iterator[dict[str, Any]]:
+            current: dict[str, Any] = {}
+            for row in super().__iter__():
+                current.clear()
+                current.update(row)
+                yield current
+
+    findings = Findings([{"details": {"analysis_incomplete": True}}, {}])
+    _assert_dict_result_cacheability(tmp_path, {"success": True, "metadata": {"findings": findings}}, cacheable=False)
+
+
+def test_cache_rechecks_findings_with_a_reused_details_buffer(tmp_path: Path) -> None:
+    current: dict[str, Any] = {}
+
+    class Finding(dict[str, Any]):
+        def get(self, key: str, default: Any = None, /) -> Any:
+            if key != "details":
+                return super().get(key, default)
+            current.clear()
+            current.update(self[key])
+            return current
+
+    findings = [Finding(details={"analysis_incomplete": True}), Finding(details={})]
+    _assert_dict_result_cacheability(tmp_path, {"success": True, "metadata": {"findings": findings}}, cacheable=False)
