@@ -10652,3 +10652,39 @@ def test_dotted_data_keeps_framed_import_without_assignment_scan(
     prefix = b"N.  " * 4096 + suffix + b"\x00"
     starts = jit_script_module._embedded_python_start_offsets(prefix + b"import os\n", 0)
     assert list(starts) == [len(prefix)]
+
+
+@pytest.mark.parametrize("separator", [" and ", " or ", " < "])
+def test_uncertain_writes_scan_each_chain_suffix_once(separator: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    walk = ast.walk
+    visits = 0
+
+    def count_walk(node: ast.AST) -> Iterator[ast.AST]:
+        nonlocal visits
+        visits += 1
+        yield from walk(node)
+
+    monkeypatch.setattr(ast, "walk", count_walk)
+    chain = separator.join(["enabled"] * 80)
+    uncertain = jit_script_module._statement_has_uncertain_expression_execution
+    assert not uncertain(ast.parse(chain + separator + "print(value)"))
+    assert visits <= 81
+    assert uncertain(ast.parse(chain + separator + "setattr(wb, 'open', print)"))
+
+
+@pytest.mark.parametrize(
+    ("expression", "calls", "uncertain"),
+    [
+        ("False and flag and setattr(x, 'f', print)", [], True),
+        ("True or setattr(x, 'f', print)", [], False),
+        ("False or setattr(x, 'f', print)", ["setattr"], False),
+        ("1 > 2 < flag < setattr(x, 'f', print)", [], False),
+        ("1 < 2 < flag < setattr(x, 'f', print)", ["setattr"], True),
+        ("flag and False and setattr(x, 'f', print)", ["setattr"], True),
+    ],
+)
+def test_late_call_reachability_and_uncertain_member_writes(expression: str, calls: list[str], uncertain: bool) -> None:
+    statement = ast.parse(expression)
+    assert jit_script_module._statement_has_uncertain_expression_execution(statement) is uncertain
+    found = jit_script_module._deterministically_executed_expression_calls(ast.parse(expression, mode="eval").body)
+    assert [ast.unparse(call.func) for call in found] == calls
