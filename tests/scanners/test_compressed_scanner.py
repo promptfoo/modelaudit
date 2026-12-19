@@ -879,6 +879,20 @@ def test_read_zlib_stream_allows_exact_limit_real_stream() -> None:
     assert destination.getvalue() == payload
 
 
+def test_zlib_member_boundary_with_both_input_tails(tmp_path: Path) -> None:
+    # A bounded read can expose the next member in both unused_data and
+    # unconsumed_tail. The finished decoder must never receive that input again.
+    path = tmp_path / "split.txt.zlib"
+    path.write_bytes(zlib.compress(bytes(range(64)) * 3) + zlib.compress(pickle.dumps(_MaliciousPayload())))
+    result = CompressedScanner({"compressed_chunk_size": 7}).scan(str(path))
+
+    assert result.metadata["compressed_member_count"] == 2
+    assert any(
+        issue.severity == IssueSeverity.CRITICAL and issue.location == f"{path} -> split.txt#member-2"
+        for issue in result.issues
+    )
+
+
 def test_compressed_scanner_rejects_raw_trailer_after_zlib_member(tmp_path: Path) -> None:
     """A raw trailer after a valid zlib stream must not hide an unscanned pickle payload."""
     safe_pickle = pickle.dumps({"safe": [1, 2, 3]})

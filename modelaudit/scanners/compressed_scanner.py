@@ -602,7 +602,7 @@ class CompressedScanner(BaseScanner):
 
                 _write_decompressed_output(out)
 
-                if decompressor.unconsumed_tail:
+                if decompressor.unconsumed_tail and not decompressor.eof:
                     pending = decompressor.unconsumed_tail
                     continue
 
