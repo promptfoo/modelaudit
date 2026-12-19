@@ -4735,7 +4735,7 @@ class TestRawDetectorCoverage:
 
         detector_input = collector.finish()
         assert detector_input.field_count == 0
-        assert detector_input.data == b""
+        assert detector_input.sections == ()
 
     def test_structured_network_extraction_bounds_empty_repeated_messages(self) -> None:
         iterations: list[int] = []
@@ -4859,9 +4859,8 @@ class TestRawDetectorCoverage:
         assert detector_input.truncated is True
         assert detector_input.omitted_field_count == 1
         assert detector_input.field_count == 2
-        assert b"alpha" in detector_input.data
-        assert b"beta" in detector_input.data
-        assert b"gamma" not in detector_input.data
+        (section,) = detector_input.sections
+        assert section.data == b"model.graph.node[0].input[0]: alpha\nmodel.graph.node[0].input[1]: beta\n"
 
     def test_hasfield_value_error_falls_back_to_attribute_traversal(self) -> None:
         graph = object()
@@ -4969,7 +4968,8 @@ class TestRawDetectorCoverage:
         assert detector_input.truncated is False
         assert detector_input.omitted_field_count == 0
         assert detector_input.field_count == 1
-        assert detector_input.data == b"model.graph.doc_string: documentation text\n"
+        (section,) = detector_input.sections
+        assert section.data == b"model.graph.doc_string: documentation text\n"
 
     def test_structured_network_extraction_skips_repeated_numeric_fields_before_iteration(self) -> None:
         class RepeatedNumericField:
@@ -5029,7 +5029,8 @@ class TestRawDetectorCoverage:
 
         detector_input = collector.finish()
         assert detector_input.field_count == 1
-        assert b"model.graph.node[0].input[0]: https://docs.ultralytics.com/" in detector_input.data
+        (section,) = detector_input.sections
+        assert section.data == b"model.graph.node[0].input[0]: https://docs.ultralytics.com/\n"
 
     def test_network_detector_ignores_onnx_raw_tensor_bytes(self, tmp_path: Path) -> None:
         payload = b"quantized calibration bytes 8.8.8.8 are tensor data"

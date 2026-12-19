@@ -9,6 +9,7 @@ import stat
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from io import BytesIO
 from itertools import chain
 from pathlib import Path
 from typing import Any, BinaryIO, ClassVar
@@ -235,10 +236,21 @@ class _OnnxNetworkDetectorSection:
     field_count: int
     metadata_owned: bool
 
+    def annotate(self, finding: dict[str, Any], path: str) -> dict[str, Any]:
+        annotated = {
+            **finding,
+            "onnx_detector_input": self.name,
+            "onnx_detector_context": path,
+            "onnx_detector_field_count": self.field_count,
+            "onnx_metadata_owned": self.metadata_owned,
+        }
+        if self.metadata_owned:
+            annotated["context"] = f"{path}:metadata_props"
+        return annotated
+
 
 @dataclass(frozen=True)
 class _OnnxNetworkDetectorInput:
-    data: bytes
     sections: tuple[_OnnxNetworkDetectorSection, ...]
     field_count: int
     metadata_field_count: int
@@ -247,79 +259,62 @@ class _OnnxNetworkDetectorInput:
     truncation_reason: str | None
 
 
+@dataclass(kw_only=True)
 class _OnnxNetworkTextCollector:
-    def __init__(
-        self,
-        *,
-        max_bytes: int,
-        max_fields: int,
-        check_interrupted: Callable[[], None],
-    ) -> None:
-        self._chunks: list[bytes] = []
-        self._metadata_chunks: list[bytes] = []
-        self._structural_chunks: list[bytes] = []
-        self._max_bytes = max_bytes
-        self._max_fields = max_fields
-        self._check_interrupted = check_interrupted
-        self._byte_count = 0
-        self._visited_field_count = 0
-        self._field_count = 0
-        self._metadata_field_count = 0
-        self._structural_field_count = 0
-        self._metadata_chunk_entries: list[tuple[str, bytes]] = []
-        self._omitted_field_count = 0
-        self._truncated = False
-        self._truncation_reason: str | None = None
-        self._metadata_props: dict[tuple[str, int], dict[str, str]] = {}
+    max_bytes: int
+    max_fields: int
+    check_interrupted: Callable[[], None]
+    _structural: BytesIO = field(default_factory=BytesIO, init=False)
+    _structural_fields: int = field(default=0, init=False)
+    _metadata_chunk_entries: list[tuple[str, bytes]] = field(default_factory=list, init=False)
+    _metadata_props: dict[tuple[str, int], dict[str, str]] = field(default_factory=dict, init=False)
+    _byte_count: int = field(default=0, init=False)
+    _visited_field_count: int = field(default=0, init=False)
+    _omitted_field_count: int = field(default=0, init=False)
+    _truncation_reason: str | None = field(default=None, init=False)
 
     def is_truncated(self) -> bool:
-        return self._truncated
-
-    def check_interrupted(self) -> None:
-        self._check_interrupted()
+        return self._truncation_reason is not None
 
     def visit_field(self) -> bool:
         self.check_interrupted()
-        if self._visited_field_count >= self._max_fields:
+        if self._visited_field_count >= self.max_fields:
             self.omit()
             return False
         self._visited_field_count += 1
         return True
 
-    def visit_message(self) -> bool:
-        return self.visit_field()
-
     def add(self, label: str, value: Any, *, field_visited: bool = False) -> None:
         self.check_interrupted()
-        if value is None:
-            return
-        if isinstance(value, (str, bytes)) and not value:
+        if value is None or (isinstance(value, (str, bytes)) and not value):
             return
         if not field_visited and not self.visit_field():
             return
-        label_bytes = label.encode("utf-8", errors="surrogatepass")
-        entry_overhead = len(label_bytes) + len(b": \n")
-        remaining_bytes = self._max_bytes - self._byte_count - entry_overhead
-        value_bytes = _onnx_network_text_value_bytes(value, max_bytes=remaining_bytes)
-        if value_bytes is None:
-            self._truncated = True
-            self._truncation_reason = self._truncation_reason or "text_field_budget_exceeded"
-            self._omitted_field_count += 1
+
+        prefix = label.encode("utf-8", errors="surrogatepass") + b": "
+        remaining = self.max_bytes - self._byte_count - len(prefix) - 1  # newline
+        if remaining <= 0 or (isinstance(value, (str, bytes)) and len(value) > remaining):
+            self.omit()
+            return
+        if isinstance(value, str):
+            value_bytes = value.encode("utf-8", errors="surrogatepass")
+        elif isinstance(value, bytes):
+            value_bytes = value
+        else:
+            return
+        if len(value_bytes) > remaining:
+            self.omit()
             return
         if not value_bytes:
             return
-        entry = label_bytes + b": " + value_bytes + b"\n"
-        self._chunks.append(entry)
-        if _is_onnx_metadata_text_label(label):
-            self._metadata_chunks.append(entry)
+        entry = prefix + value_bytes + b"\n"
+        if ".metadata_props[" in label:
             self._metadata_chunk_entries.append((label, entry))
-            self._metadata_field_count += 1
             self._record_metadata_prop(label, value)
         else:
-            self._structural_chunks.append(entry)
-            self._structural_field_count += 1
+            self._structural.write(entry)
+            self._structural_fields += 1
         self._byte_count += len(entry)
-        self._field_count += 1
 
     def _record_metadata_prop(self, label: str, value: Any) -> None:
         if not isinstance(value, str):
@@ -330,18 +325,13 @@ class _OnnxNetworkTextCollector:
         entry_key = (match.group("prefix"), int(match.group("index")))
         self._metadata_props.setdefault(entry_key, {})[match.group("field")] = value
 
-    def metadata_prop_entries(self) -> list[tuple[str, int, str, str]]:
-        entries: list[tuple[str, int, str, str]] = []
+    def metadata_prop_entries(self) -> Iterable[tuple[str, int, str, str]]:
         for prefix, index in sorted(self._metadata_props):
-            fields = self._metadata_props[(prefix, index)]
-            key = fields.get("key")
-            value = fields.get("value")
-            if key is not None and value is not None:
-                entries.append((prefix, index, key, value))
-        return entries
+            fields = self._metadata_props[prefix, index]
+            if "key" in fields and "value" in fields:
+                yield prefix, index, fields["key"], fields["value"]
 
     def omit(self, reason: str = "text_field_budget_exceeded") -> None:
-        self._truncated = True
         self._truncation_reason = self._truncation_reason or reason
         self._omitted_field_count += 1
 
@@ -351,73 +341,29 @@ class _OnnxNetworkTextCollector:
         metadata_data_sections: tuple[tuple[frozenset[str], bytes], ...] = (),
     ) -> _OnnxNetworkDetectorInput:
         sections: list[_OnnxNetworkDetectorSection] = []
-        if self._structural_chunks:
+        if self._structural_fields:
             sections.append(
                 _OnnxNetworkDetectorSection(
-                    name="structured_text_fields",
-                    data=b"".join(self._structural_chunks),
-                    field_count=self._structural_field_count,
-                    metadata_owned=False,
+                    "structured_text_fields", self._structural.getvalue(), self._structural_fields, metadata_owned=False
                 )
             )
-        if self._metadata_chunks:
-            metadata_data_labels: set[str] = set()
-            for labels, metadata_data in metadata_data_sections:
-                metadata_data_labels.update(labels)
-                sections.append(
-                    _OnnxNetworkDetectorSection(
-                        name="metadata_props",
-                        data=metadata_data,
-                        field_count=len(labels),
-                        metadata_owned=True,
-                    )
-                )
-            metadata_text_chunks = [
-                entry for label, entry in self._metadata_chunk_entries if label not in metadata_data_labels
-            ]
-            if metadata_data_sections and not metadata_text_chunks:
-                metadata_text_data = b""
-            else:
-                metadata_text_data = b"".join(metadata_text_chunks or self._metadata_chunks)
-            if metadata_text_data:
-                section_name = "metadata_text_fields" if metadata_data_sections else "metadata_props"
-                field_count = len(metadata_text_chunks) if metadata_data_sections else self._metadata_field_count
-                sections.append(
-                    _OnnxNetworkDetectorSection(
-                        name=section_name,
-                        data=metadata_text_data,
-                        field_count=field_count,
-                        metadata_owned=True,
-                    )
-                )
+        # Complete key/value pairs use protobuf-owned sections. Keep any remaining metadata as text.
+        covered: set[str] = set()
+        for labels, data in metadata_data_sections:
+            covered.update(labels)
+            sections.append(_OnnxNetworkDetectorSection("metadata_props", data, len(labels), metadata_owned=True))
+        remaining = [entry for label, entry in self._metadata_chunk_entries if label not in covered]
+        if remaining:
+            name = "metadata_text_fields" if metadata_data_sections else "metadata_props"
+            sections.append(_OnnxNetworkDetectorSection(name, b"".join(remaining), len(remaining), metadata_owned=True))
         return _OnnxNetworkDetectorInput(
-            data=b"".join(self._chunks),
             sections=tuple(sections),
-            field_count=self._field_count,
-            metadata_field_count=self._metadata_field_count,
+            field_count=self._structural_fields + len(self._metadata_chunk_entries),
+            metadata_field_count=len(self._metadata_chunk_entries),
             omitted_field_count=self._omitted_field_count,
-            truncated=self._truncated,
+            truncated=self.is_truncated(),
             truncation_reason=self._truncation_reason,
         )
-
-
-def _onnx_network_text_value_bytes(value: Any, *, max_bytes: int) -> bytes | None:
-    if max_bytes <= 0:
-        return None
-    if value is None:
-        return b""
-    if isinstance(value, bytes):
-        if len(value) > max_bytes:
-            return None
-        return value
-    if isinstance(value, str):
-        if len(value) > max_bytes:
-            return None
-        value_bytes = value.encode("utf-8", errors="surrogatepass")
-        if len(value_bytes) > max_bytes:
-            return None
-        return value_bytes
-    return b""
 
 
 def _network_communication_max_findings(config: dict[str, Any] | None) -> int | None:
@@ -463,10 +409,6 @@ def _network_finding_limit_payload(
     }
 
 
-def _is_onnx_metadata_text_label(label: str) -> bool:
-    return ".metadata_props[" in label
-
-
 def _onnx_proto_field_is_repeated(proto_field: Any) -> bool:
     is_repeated = getattr(proto_field, "is_repeated", None)
     if is_repeated is not None:
@@ -485,15 +427,10 @@ def _collect_onnx_network_detector_input(
         check_interrupted=check_interrupted,
     )
     _collect_onnx_proto_text_fields(collector, model, "model")
-    metadata_props = collector.metadata_prop_entries()
-    metadata_data_sections = _onnx_metadata_props_detector_sections(
-        model,
-        metadata_props,
-        max_bytes=_ONNX_NETWORK_TEXT_MAX_BYTES,
+    sections = _onnx_metadata_props_detector_sections(
+        model, collector.metadata_prop_entries(), max_bytes=collector.max_bytes
     )
-    return collector.finish(
-        metadata_data_sections=metadata_data_sections,
-    )
+    return collector.finish(metadata_data_sections=sections)
 
 
 def _onnx_metadata_props_detector_sections(
@@ -502,12 +439,9 @@ def _onnx_metadata_props_detector_sections(
     *,
     max_bytes: int,
 ) -> tuple[tuple[frozenset[str], bytes], ...]:
-    metadata_entries = list(metadata_props)
-    if not metadata_entries:
-        return ()
     candidate_entries: list[tuple[str, int, str, str]] = []
     estimated_bytes = 0
-    for prefix, index, key, value in metadata_entries:
+    for prefix, index, key, value in metadata_props:
         value_with_boundary = value + "\n"
         entry_bytes = len(key.encode("utf-8", errors="surrogatepass")) + len(
             value_with_boundary.encode("utf-8", errors="surrogatepass")
@@ -605,13 +539,11 @@ def _collect_onnx_proto_text_fields(
         if repeated_field:
             for index, item in enumerate(value):
                 item_label = f"{field_label}[{index}]"
+                if not collector.visit_field():
+                    return
                 if proto_field.type == proto_field.TYPE_MESSAGE:
-                    if not collector.visit_message():
-                        return
                     _collect_onnx_proto_text_fields(collector, item, item_label, depth=depth + 1)
-                elif proto_field.type in {proto_field.TYPE_BYTES, proto_field.TYPE_STRING}:
-                    if not collector.visit_field():
-                        return
+                else:
                     collector.add(item_label, item, field_visited=True)
                 if collector.is_truncated():
                     return
@@ -619,7 +551,7 @@ def _collect_onnx_proto_text_fields(
         if proto_field.type == proto_field.TYPE_MESSAGE:
             if not _onnx_has_singular_field(message, proto_field.name):
                 continue
-            if not collector.visit_message():
+            if not collector.visit_field():
                 return
             _collect_onnx_proto_text_fields(collector, value, field_label, depth=depth + 1)
         elif proto_field.type in {proto_field.TYPE_BYTES, proto_field.TYPE_STRING}:
@@ -2427,189 +2359,36 @@ class OnnxScanner(BaseScanner):
             },
         )
 
-        if model_data is not None:
-            if check_jit:
-                try:
-                    jit_findings = self.collect_jit_script_findings(
-                        model_data,
-                        model_type="onnx",
-                        context=path,
-                        raise_on_error=True,
-                    )
-                except Exception as e:
-                    redacted_error = redact_untrusted_error_message(e)
-                    logger.warning("ONNX JIT/script detector analysis failed: %s", redacted_error)
-                    self._mark_raw_detection_incomplete(
-                        result,
-                        path,
-                        detector="jit_script",
-                        reason="analysis_failed",
-                        message=f"ONNX JIT/script detector analysis failed: {redacted_error}",
-                        details={"exception": redacted_error, "exception_type": type(e).__name__},
-                    )
-                else:
-                    self.add_jit_script_findings(
-                        _confirmed_onnx_operator_findings(jit_findings, model),
-                        result,
-                        model_type="onnx",
-                        context=path,
-                    )
-
-            if check_net:
-                network_findings: list[dict[str, Any]] = []
-                network_detector_input: _OnnxNetworkDetectorInput | None = None
-                network_detector_failed = False
-                try:
-                    network_detector_input = _collect_onnx_network_detector_input(
-                        model,
-                        check_interrupted=self.check_interrupted,
-                    )
-                    result.metadata["onnx_network_detector_input"] = _onnx_network_detector_input_metadata(
-                        network_detector_input
-                    )
-                    if network_detector_input.truncated:
-                        self._mark_network_text_input_incomplete(result, path, network_detector_input)
-                    max_network_findings = _network_communication_max_findings(self.config)
-                    emitted_network_findings = 0
-                    for section_index, section in enumerate(network_detector_input.sections):
-                        detector_context = path
-                        limit_already_reached = (
-                            max_network_findings is not None and emitted_network_findings >= max_network_findings
-                        )
-                        remaining_findings = None
-                        if max_network_findings is not None:
-                            remaining_findings = (
-                                1 if limit_already_reached else max_network_findings - emitted_network_findings
-                            )
-                        section_findings = self.collect_network_communication_findings(
-                            section.data,
-                            context=detector_context,
-                            raise_on_error=True,
-                            max_findings=remaining_findings,
-                            onnx_metadata_context=section.metadata_owned,
-                        )
-                        if limit_already_reached:
-                            assert max_network_findings is not None
-                            limit_findings = [
-                                finding
-                                for finding in section_findings
-                                if finding.get("type") == "detector_finding_limit"
-                            ]
-                            if limit_findings:
-                                self._mark_network_finding_limit(
-                                    result, path, section, section_index, network_detector_input
-                                )
-                                for finding in limit_findings:
-                                    annotated_finding = dict(finding)
-                                    annotated_finding.update(
-                                        {
-                                            "onnx_detector_input": section.name,
-                                            "onnx_detector_context": detector_context,
-                                            "onnx_detector_field_count": section.field_count,
-                                            "onnx_metadata_owned": section.metadata_owned,
-                                        }
-                                    )
-                                    if section.metadata_owned:
-                                        annotated_finding["context"] = f"{path}:metadata_props"
-                                    network_findings.append(annotated_finding)
-                                break
-                            if section_findings:
-                                self._mark_network_finding_limit(
-                                    result, path, section, section_index, network_detector_input
-                                )
-                                network_findings.append(
-                                    _network_finding_limit_payload(
-                                        section,
-                                        detector_context,
-                                        max_findings=max_network_findings,
-                                    )
-                                )
-                                break
-                            continue
-                        section_truncated = False
-                        section_redaction_work_limited = False
-                        section_finding_limited = False
-                        section_redaction_work_limit: dict[str, Any] | None = None
-                        for finding in section_findings:
-                            annotated_finding = dict(finding)
-                            if annotated_finding.get("type") == "detector_finding_limit":
-                                section_truncated = True
-                                if _is_network_redaction_work_limit(annotated_finding):
-                                    section_redaction_work_limited = True
-                                    section_redaction_work_limit = annotated_finding
-                                else:
-                                    section_finding_limited = True
-                            else:
-                                emitted_network_findings += 1
-                            annotated_finding.update(
-                                {
-                                    "onnx_detector_input": section.name,
-                                    "onnx_detector_context": detector_context,
-                                    "onnx_detector_field_count": section.field_count,
-                                    "onnx_metadata_owned": section.metadata_owned,
-                                }
-                            )
-                            if section.metadata_owned:
-                                annotated_finding["context"] = f"{path}:metadata_props"
-                            network_findings.append(annotated_finding)
-                        if section_truncated:
-                            if section_redaction_work_limited:
-                                self._mark_network_redaction_work_limit(
-                                    result,
-                                    path,
-                                    section,
-                                    section_redaction_work_limit,
-                                )
-                            if section_finding_limited:
-                                self._mark_network_finding_limit(
-                                    result, path, section, section_index, network_detector_input
-                                )
-                                break
-                except Exception as e:
-                    network_detector_failed = True
-                    redacted_error = redact_untrusted_error_message(e)
-                    logger.warning("ONNX network detector analysis failed: %s", redacted_error)
-                    self._mark_raw_detection_incomplete(
-                        result,
-                        path,
-                        detector="network_communication",
-                        reason="analysis_failed",
-                        message=f"ONNX network detector analysis failed: {redacted_error}",
-                        details={"exception": redacted_error, "exception_type": type(e).__name__},
-                    )
-                if network_findings or (
-                    network_detector_input is not None
-                    and not network_detector_input.truncated
-                    and not network_detector_failed
-                ):
-                    self.add_network_communication_findings(
-                        network_findings,
-                        result,
-                        context=path,
-                    )
-
-        if model_data is None and check_net:
+        if model_data is not None and check_jit:
             try:
-                network_detector_input = _collect_onnx_network_detector_input(
-                    model,
-                    check_interrupted=self.check_interrupted,
+                jit_findings = self.collect_jit_script_findings(
+                    model_data, model_type="onnx", context=path, raise_on_error=True
                 )
-                result.metadata["onnx_network_detector_input"] = _onnx_network_detector_input_metadata(
-                    network_detector_input
-                )
-                if network_detector_input.truncated:
-                    self._mark_network_text_input_incomplete(result, path, network_detector_input)
             except Exception as e:
-                redacted_error = redact_untrusted_error_message(e)
-                logger.warning("ONNX network detector analysis failed: %s", redacted_error)
-                self._mark_raw_detection_incomplete(
+                self._mark_detector_failure(result, path, "jit_script", "JIT/script", e)
+            else:
+                self.add_jit_script_findings(
+                    _confirmed_onnx_operator_findings(jit_findings, model),
                     result,
-                    path,
-                    detector="network_communication",
-                    reason="analysis_failed",
-                    message=f"ONNX network detector analysis failed: {redacted_error}",
-                    details={"exception": redacted_error, "exception_type": type(e).__name__},
+                    model_type="onnx",
+                    context=path,
                 )
+        if check_net:
+            # Keep detector dispatch in this frame so deeply nested calls can still report evidence.
+            network_findings: list[dict[str, Any]] = []
+            network_complete = False
+            try:
+                detector_input = _collect_onnx_network_detector_input(model, check_interrupted=self.check_interrupted)
+                result.metadata["onnx_network_detector_input"] = _onnx_network_detector_input_metadata(detector_input)
+                if detector_input.truncated:
+                    self._mark_network_text_input_incomplete(result, path, detector_input)
+                if model_data is not None:
+                    self._scan_network_sections(detector_input, path, result, network_findings)
+                    network_complete = not detector_input.truncated
+            except Exception as e:
+                self._mark_detector_failure(result, path, "network_communication", "network", e)
+            if network_complete or network_findings:
+                self.add_network_communication_findings(network_findings, result, context=path)
 
         try:
             self._check_custom_ops(model, path, result)
@@ -2630,12 +2409,76 @@ class OnnxScanner(BaseScanner):
         _finish_scan_result(result)
         return result
 
+    def _mark_detector_failure(
+        self, result: ScanResult, path: str, detector: str, label: str, error: Exception
+    ) -> None:
+        redacted_error = redact_untrusted_error_message(error)
+        message = f"ONNX {label} detector analysis failed: {redacted_error}"
+        logger.warning("%s", message)
+        self._mark_raw_detection_incomplete(
+            result,
+            path,
+            detector=detector,
+            reason="analysis_failed",
+            message=message,
+            details={"exception": redacted_error, "exception_type": type(error).__name__},
+        )
+
+    def _scan_network_sections(
+        self,
+        detector_input: _OnnxNetworkDetectorInput,
+        path: str,
+        result: ScanResult,
+        findings: list[dict[str, Any]],
+    ) -> None:
+        """Accumulate in place so a later detector failure preserves earlier evidence."""
+        limit = _network_communication_max_findings(self.config)
+        emitted = 0
+        for index, section in enumerate(detector_input.sections):
+            # Probe one finding beyond the cap. Harmless later sections don't imply truncation.
+            remaining = None if limit is None else limit - emitted
+            batch = self.collect_network_communication_findings(
+                section.data,
+                context=path,
+                raise_on_error=True,
+                max_findings=None if remaining is None else max(1, remaining),
+                onnx_metadata_context=section.metadata_owned,
+            )
+            if not batch:
+                continue
+            if limit is not None and emitted >= limit:
+                self._mark_network_finding_limit(result, path, section, index, detector_input)
+                markers = [item for item in batch if item.get("type") == "detector_finding_limit"]
+                if markers:
+                    findings.extend(section.annotate(item, path) for item in markers)
+                else:
+                    findings.append(_network_finding_limit_payload(section, path, max_findings=limit))
+                return
+
+            redaction_limit = None
+            finding_limit = False
+            for item in batch:
+                finding = section.annotate(item, path)
+                findings.append(finding)
+                if finding.get("type") != "detector_finding_limit":
+                    emitted += 1
+                elif _is_network_redaction_work_limit(finding):
+                    redaction_limit = finding
+                else:
+                    finding_limit = True
+            # Redaction work is bounded per section. Only the reporting cap stops the scan.
+            if redaction_limit is not None:
+                self._mark_network_redaction_work_limit(result, path, section, redaction_limit)
+            if finding_limit:
+                self._mark_network_finding_limit(result, path, section, index, detector_input)
+                return
+
     def _mark_network_redaction_work_limit(
         self,
         result: ScanResult,
         path: str,
         section: _OnnxNetworkDetectorSection,
-        finding: dict[str, Any] | None,
+        finding: dict[str, Any],
     ) -> None:
         self._mark_raw_detection_incomplete(
             result,
@@ -2644,7 +2487,7 @@ class OnnxScanner(BaseScanner):
             reason="detector_finding_limit",
             message="ONNX network detector redaction work limit reached; analysis incomplete",
             details={
-                "max_classifications": (finding or {}).get("max_classifications"),
+                "max_classifications": finding.get("max_classifications"),
                 "truncated_section": section.name,
                 "truncated_section_metadata_owned": section.metadata_owned,
             },
