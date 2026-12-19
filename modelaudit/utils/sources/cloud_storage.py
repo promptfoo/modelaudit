@@ -15,22 +15,13 @@ from datetime import datetime, timedelta
 from operator import itemgetter
 from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import unquote, urlparse, urlsplit, urlunsplit
+from urllib.parse import ParseResult, unquote, urlparse, urlsplit, urlunsplit
 
 import click
 from yaspin import yaspin
 
 from modelaudit._size_format import _format_size_scaled
-from modelaudit.utils.helpers.auto_defaults import (
-    _S3_ACCELERATE_VIRTUAL_HOSTED_HTTPS_HOST_RE,
-    _S3_FIPS_PATH_STYLE_HTTPS_HOST_RE,
-    _S3_FIPS_VIRTUAL_HOSTED_HTTPS_HOST_RE,
-    _S3_PATH_STYLE_HTTPS_HOST_RE,
-    _S3_VIRTUAL_HOSTED_HTTPS_HOST_RE,
-    _is_gcs_https_host,
-    _is_r2_https_host,
-    _is_s3_https_host,
-)
+from modelaudit.utils.helpers.auto_defaults import _S3_PATH, _S3_VIRTUAL, _cloud_host_protocol
 from modelaudit.utils.helpers.evidence import format_terminal_text
 from modelaudit.utils.helpers.retry import retry_with_backoff
 
@@ -68,42 +59,25 @@ class _CloudObjectMetadataSizeError(ValueError):
     """Raised when strict directory sizing finds an unmeasurable listed object."""
 
 
-def _http_cloud_protocol(url: str) -> str | None:
-    """Return the provider protocol for a recognized HTTP(S) cloud URL."""
+def _http_cloud_protocol(parsed: ParseResult) -> str | None:
+    """Classify HTTP for cleartext rejection. Require an unambiguous authority for HTTPS."""
     try:
-        parsed = urlparse(url)
-        scheme = parsed.scheme.casefold()
-        if scheme not in {"http", "https"}:
+        if parsed.scheme.casefold() == "https" and (
+            parsed.username is not None or parsed.password is not None or parsed.port not in {None, 443}
+        ):
             return None
-        if scheme == "https":
-            if parsed.username is not None or parsed.password is not None:
-                return None
-            if parsed.port not in {None, 443}:
-                return None
-        hostname = (parsed.hostname or "").casefold().rstrip(".")
+        return _cloud_host_protocol((parsed.hostname or "").casefold().rstrip("."))
     except ValueError:
         return None
-
-    if _is_s3_https_host(hostname):
-        return "s3"
-    if _is_gcs_https_host(hostname):
-        return "gcs"
-    if _is_r2_https_host(hostname):
-        return "s3"
-    return None
 
 
 def is_cleartext_cloud_url(url: str) -> bool:
     """Return True for HTTP URLs targeting a supported cloud provider."""
     try:
         parsed = urlparse(url)
-        if parsed.scheme.casefold() != "http":
-            return False
-        hostname = (parsed.hostname or "").casefold().rstrip(".")
     except ValueError:
         return False
-
-    return _is_s3_https_host(hostname) or _is_gcs_https_host(hostname) or _is_r2_https_host(hostname)
+    return parsed.scheme.casefold() == "http" and _http_cloud_protocol(parsed) is not None
 
 
 def is_cloud_url(url: str) -> bool:
@@ -116,21 +90,17 @@ def is_cloud_url(url: str) -> bool:
     scheme = parsed.scheme.casefold()
     if scheme in {"s3", "gs", "gcs", "r2"}:
         return bool(parsed.netloc or parsed.path)
-    if scheme != "https" or _http_cloud_protocol(url) is None:
+    if scheme != "https" or _http_cloud_protocol(parsed) is None:
         return False
     if parsed.path.lstrip("/"):
         return True
 
     hostname = (parsed.hostname or "").casefold().rstrip(".")
-    if (
-        _S3_VIRTUAL_HOSTED_HTTPS_HOST_RE.fullmatch(hostname)
-        or _S3_FIPS_VIRTUAL_HOSTED_HTTPS_HOST_RE.fullmatch(hostname)
-        or _S3_ACCELERATE_VIRTUAL_HOSTED_HTTPS_HOST_RE.fullmatch(hostname)
-    ):
+    if _S3_VIRTUAL.fullmatch(hostname):
         return True
     if hostname.endswith(".storage.googleapis.com"):
         return bool(hostname[: -len(".storage.googleapis.com")])
-    if _is_r2_https_host(hostname):
+    if hostname.endswith(".r2.cloudflarestorage.com"):
         host_prefix = hostname[: -len(".r2.cloudflarestorage.com")]
         return "." in host_prefix
     return False
@@ -304,11 +274,11 @@ def _cloud_object_relative_path(base_url: str, file_url: str) -> str:
         relative_path = _cloud_url_local_basename(file_url)
     else:
         file_parts = urlsplit(normalized_file_url)
-        file_scheme = file_parts.scheme.casefold()
-        structured_file_url = file_scheme in {"s3", "gs", "gcs", "r2"} or (
-            file_scheme in {"http", "https"} and _http_cloud_protocol(file_url) is not None
-        )
-        if structured_file_url or file_parts.netloc or "://" in normalized_file_url:
+        if (
+            file_parts.scheme.casefold() in {"s3", "gs", "gcs", "r2"}
+            or file_parts.netloc
+            or "://" in normalized_file_url
+        ):
             raise ValueError(f"Cloud object path is outside requested target: {file_url}")
         relative_path = _protocol_less_cloud_relative_path(normalized_base, file_url)
 
@@ -411,7 +381,7 @@ def get_fs_protocol(url: str) -> str:
         raise ValueError(f"Unsupported cloud storage URL: {url}") from exc
     scheme = parsed.scheme.casefold()
     if scheme in {"http", "https"}:
-        protocol = _http_cloud_protocol(url)
+        protocol = _http_cloud_protocol(parsed)
         if protocol is None:
             raise ValueError(f"Unsupported cloud storage URL: {url}")
         if scheme == "http":
@@ -447,26 +417,19 @@ def get_cloud_filesystem_config(url: str) -> tuple[str, str, dict[str, Any]]:
     bucket = ""
     key = ""
     endpoint_host: str | None = None
-    if _is_r2_https_host(hostname):
+    if hostname.endswith(".r2.cloudflarestorage.com"):
         host_prefix = hostname[: -len(".r2.cloudflarestorage.com")]
-        host_parts = host_prefix.split(".")
-        account = host_parts[-1]
-        if len(host_parts) > 1:
-            bucket = ".".join(host_parts[:-1])
-            key = path
-        else:
+        bucket, separator, account = host_prefix.rpartition(".")
+        key = path
+        if not separator:
             bucket, _, key = path.partition("/")
         endpoint_host = f"{account}.r2.cloudflarestorage.com"
         if parsed.port is not None:
             endpoint_host = f"{endpoint_host}:{parsed.port}"
-    elif _S3_PATH_STYLE_HTTPS_HOST_RE.fullmatch(hostname) or _S3_FIPS_PATH_STYLE_HTTPS_HOST_RE.fullmatch(hostname):
+    elif _S3_PATH.fullmatch(hostname):
         bucket, _, key = path.partition("/")
         endpoint_host = hostname
-    elif (
-        _S3_VIRTUAL_HOSTED_HTTPS_HOST_RE.fullmatch(hostname)
-        or _S3_FIPS_VIRTUAL_HOSTED_HTTPS_HOST_RE.fullmatch(hostname)
-        or _S3_ACCELERATE_VIRTUAL_HOSTED_HTTPS_HOST_RE.fullmatch(hostname)
-    ):
+    elif _S3_VIRTUAL.fullmatch(hostname):
         endpoint_boundary = hostname.rfind(".s3")
         bucket = hostname[:endpoint_boundary]
         endpoint_host = hostname[endpoint_boundary + 1 :]
