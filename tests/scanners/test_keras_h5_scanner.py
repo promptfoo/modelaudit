@@ -25,8 +25,8 @@ import modelaudit.core as core_module
 from modelaudit.cache import get_cache_manager, reset_cache_manager
 from modelaudit.cache.optimized_config import build_cache_version_context
 from modelaudit.integrations.sarif_formatter import format_sarif_output
+from modelaudit.scanners import _hdf5_attributes, keras_utils
 from modelaudit.scanners import keras_h5_scanner as keras_h5_scanner_module
-from modelaudit.scanners import keras_utils
 from modelaudit.scanners.base import DEFAULT_MAX_FILE_READ_SIZE, INCONCLUSIVE_SCAN_OUTCOME, CheckStatus, IssueSeverity
 from modelaudit.scanners.keras_h5_scanner import KerasH5Scanner
 from modelaudit.utils.file.hdf5 import HDF5_MAGIC, find_hdf5_signature_offset, hdf5_metadata_checksum
@@ -1279,6 +1279,24 @@ def test_keras_h5_oversized_config_attribute_fails_closed_before_json_parse(
     assert _failed_checks(result, "Keras H5 Config Size Limit")
 
 
+@pytest.mark.parametrize(("worker", "reported_size"), [(False, 6), (True, 9)])
+def test_truncated_string_vector_size_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker: bool, reported_size: int
+) -> None:
+    path = tmp_path / "vector.h5"
+    with h5py.File(path, "w") as f:
+        f.attrs["model_config"] = ["123456789", "x"]
+    if worker:
+        monkeypatch.setattr(KerasH5Scanner, "_HDF5_ATTRIBUTE_WORKER_FILE_SIZE_THRESHOLD", 0)
+    result = KerasH5Scanner({"max_hdf5_json_attribute_bytes": 8}).scan(str(path))
+
+    # The local limit reports five buffered bytes plus "x". The worker uses limit + 1.
+    assert not result.success
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    checks = _failed_checks(result, "Keras H5 Config Size Limit")
+    assert checks[0].details["attribute_bytes"] == reported_size
+
+
 def test_generic_hdf5_dangling_layers_soft_link_stays_clean(tmp_path: Path) -> None:
     model_path = tmp_path / "generic_dangling_layers_soft_link.h5"
     with h5py.File(model_path, "w") as f:
@@ -1419,7 +1437,10 @@ def test_variable_string_vector_custom_objects_does_not_skip_training_config(tmp
     )
 
 
-def test_empty_variable_string_name_attribute_is_not_truncated(tmp_path: Path) -> None:
+@pytest.mark.parametrize("worker", [False, True])
+def test_empty_variable_string_name_attribute_is_not_truncated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker: bool
+) -> None:
     import numpy as np
 
     model_path = tmp_path / "empty_variable_names.h5"
@@ -1431,18 +1452,29 @@ def test_empty_variable_string_name_attribute_is_not_truncated(tmp_path: Path) -
         )
 
     with h5py.File(model_path, "r") as f:
+        if worker:
+            monkeypatch.setattr(KerasH5Scanner, "_HDF5_ATTRIBUTE_WORKER_FILE_SIZE_THRESHOLD", 0)
         names, truncated = KerasH5Scanner._read_bounded_hdf5_name_attribute(f.attrs, "layer_names")
-        attr_id = f.attrs.get_id("layer_names")
-        direct_names, direct_truncated = KerasH5Scanner._read_hdf5_variable_string_name_attribute(
-            attr_id,
-            max_bytes=KerasH5Scanner._MAX_HDF5_NAME_ATTRIBUTE_BYTES,
-            point_count=0,
-        )
 
     assert names == []
     assert truncated is False
-    assert direct_names == []
-    assert direct_truncated is False
+
+
+@pytest.mark.parametrize("worker", [False, True])
+def test_h5_empty_scalar_weight_name_preserves_group_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker: bool
+) -> None:
+    model_path = tmp_path / "empty_scalar.h5"
+    with h5py.File(model_path, "w") as f:
+        f.attrs["weight_names"] = ""
+    if worker:
+        monkeypatch.setattr(KerasH5Scanner, "_HDF5_ATTRIBUTE_WORKER_FILE_SIZE_THRESHOLD", 0)
+    with h5py.File(model_path, "r") as f:
+        names, truncated = KerasH5Scanner._read_bounded_hdf5_name_attribute(f.attrs, "weight_names")
+
+    # The legacy local reader uses "" to refer to the current group.
+    assert names == ([] if worker else [""])
+    assert truncated is False
 
 
 def test_large_h5_empty_weight_names_preserve_later_external_references(tmp_path: Path) -> None:
@@ -2955,23 +2987,10 @@ def test_attribute_worker_rechecks_intermediate_links(tmp_path: Path) -> None:
         f.create_group("weights/dense").attrs["weight_names"] = [b"kernel"]
     with h5py.File(tmp_path / "reopened.h5", "w") as f:
         f["outside"] = h5py.ExternalLink(neighbor.name, "/weights")
-    result = KerasH5Scanner._run_hdf5_attribute_worker(
-        {
-            "file_path": str(tmp_path / "reopened.h5"),
-            "max_text_chars": 256,
-            "memory_limit_bytes": KerasH5Scanner._HDF5_ATTRIBUTE_WORKER_MEMORY_BYTES,
-            "attributes": [
-                {
-                    "object_path": "/outside/dense",
-                    "attr_name": "weight_names",
-                    "mode": "names",
-                    "max_bytes": 512,
-                    "max_items": 8,
-                }
-            ],
-        }
-    )
-    assert result["results"] == [{"status": "error", "reason": "object_missing"}]
+        result = _hdf5_attributes._read_one(
+            f, 256, "/outside/dense", attr_name="weight_names", mode="names", max_bytes=512, max_items=8
+        )
+    assert result == {"status": "error", "reason": "object_missing"}
 
 
 def test_hdf5_path_component_limit_preserves_sibling_findings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
