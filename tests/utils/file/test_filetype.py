@@ -1825,6 +1825,57 @@ def test_tokenizer_stream_recognizes_split_template_escapes(
     assert file_detection._hf_tokenizer_json_eof_proves_ownership(path) is not template
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (rb'prefix \u006a\u0061x"', True),
+        (b"\xc2\xa0orbax\xef\xbb\xbf" + b'"', True),
+        (b"ajax" + b"." * 60 + b'"', False),
+        (b"ajax" + b"." * 61 + b'"', True),
+        (rb'jax \u123"', False),
+        (b'flax \xc2"', False),
+        (b"flax ", False),
+    ],
+)
+def test_tokenizer_jax_window_validates_through_end_of_string(
+    value: bytes, expected: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class OneEOF(io.BytesIO):
+        at_eof = False
+
+        def read(self, size: int | None = -1) -> bytes:
+            assert not self.at_eof
+            data = super().read(size)
+            self.at_eof = not data
+            return data
+
+    for width in (1, 3, 12, 4096):
+        monkeypatch.setattr(file_detection, "_HF_TOKENIZER_STREAM_CHUNK_BYTES", width)
+        stream = OneEOF(b'{"framework":"' + value)
+        assert (
+            file_detection._hf_tokenizer_stream_has_structural_route_key(
+                stream, file_detection._HF_TOKENIZER_JAX_ROUTE_KEYS, require_jax_identity_value=True
+            )
+            is expected
+        )
+
+
+def test_tokenizer_stream_retains_only_the_routing_prefix() -> None:
+    nested = b'{"x":' * 2048 + b'{"template":1}' + b"}" * 2048
+    vocab = b'{"model":{"vocab":' + nested + b"}}"
+    keys = frozenset({"template"})
+
+    tracemalloc.start()
+    try:
+        assert not file_detection._hf_tokenizer_stream_has_structural_route_key(io.BytesIO(vocab), keys)
+        assert file_detection._hf_tokenizer_stream_has_structural_route_key(io.BytesIO(nested), keys)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 1024 * 1024
+
+
 def test_hf_tokenizer_json_decodes_escaped_template_route_evidence(tmp_path: Path) -> None:
     tokenizer_path = tmp_path / "tokenizer.json"
     malicious_template = "{{ ''.__class__.__mro__[1].__subclasses__() }}"
