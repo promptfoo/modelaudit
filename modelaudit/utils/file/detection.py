@@ -21,7 +21,7 @@ from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 from io import BufferedReader, BytesIO, FileIO, StringIO
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, ClassVar, Literal, cast
@@ -98,9 +98,7 @@ _GZIP_TAR_STATUS_UNSET = object()
 _TORCH7_SIGNATURE_READ_BYTES = 4096
 _TORCH7_ASCII_HEADER_MAX_LINE_BYTES = 4096
 _LIGHTGBM_SIGNATURE_READ_BYTES = 8192
-_ONNX_MODEL_MAX_ROUTING_FIELDS = 4096
-_ONNX_GRAPH_MAX_ROUTING_FIELDS = 4096
-_ONNX_NODE_MAX_ROUTING_FIELDS = 512
+_ONNX_FIELD_LIMITS = {"model": 4096, "graph": 4096, "node": 512}
 _ONNX_MAX_ROUTING_TEXT_BYTES = 1024
 _ONNX_MODEL_FIELD_WIRE_TYPES = {
     1: 0,
@@ -3953,180 +3951,94 @@ def _skip_coreml_proto_group(
     return offset, fields_seen
 
 
-def _looks_like_onnx_node_proto_stream(
+def _probe_onnx_message(
     stream: BinaryIO,
     end_offset: int,
-    routing_fields_remaining: list[int],
+    routing_fields_remaining: list[int] | None = None,
+    *,
+    message: Literal["model", "graph", "node"],
 ) -> bool | None:
-    """Return whether a bounded message resembles an ONNX NodeProto, or is unresolved."""
-    fields_seen = 0
-    has_input_or_output = False
-    has_op_type = False
-    while stream.tell() < end_offset and fields_seen < _ONNX_NODE_MAX_ROUTING_FIELDS:
-        if routing_fields_remaining[0] <= 0:
-            return None
-        routing_fields_remaining[0] -= 1
-        tag = _read_proto_varint_stream(stream, end_offset)
-        if tag is None:
-            return False
-        field_number = tag >> 3
-        wire_type = tag & 0x07
-        if field_number == 0:
-            return False
-
-        if wire_type == 2 and field_number in {1, 2, 4}:
-            bounds = _read_proto_length_delimited_bounds_stream(stream, end_offset)
-            if bounds is None:
-                return False
-            length, _value_start, value_end = bounds
-            if field_number in {1, 2} and 0 < length <= _ONNX_MAX_ROUTING_TEXT_BYTES:
-                has_input_or_output = True
-            elif field_number == 4 and 0 < length <= _ONNX_MAX_ROUTING_TEXT_BYTES:
-                op_type = stream.read(length)
-                has_op_type = bool(op_type) and all(32 <= byte < 127 for byte in op_type)
-            stream.seek(value_end)
-        else:
-            skip_status = _skip_proto_stream_value(
-                stream,
-                wire_type,
-                end_offset,
-                field_number=field_number,
-                routing_fields_remaining=routing_fields_remaining,
-            )
-            if skip_status is None:
-                return None
-            if not skip_status:
-                return False
-
-        fields_seen += 1
-        if has_input_or_output and has_op_type:
-            return True
-
-    if stream.tell() < end_offset:
-        return None
-    return False
-
-
-def _looks_like_onnx_graph_proto_stream(
-    stream: BinaryIO,
-    end_offset: int,
-    routing_fields_remaining: list[int],
-) -> bool | None:
-    """Return whether a bounded message resembles an ONNX GraphProto, or is unresolved."""
-    fields_seen = 0
-    has_node = False
-    has_initializer = False
+    """Probe ModelProto → GraphProto → NodeProto with a shared field budget, including skipped groups."""
+    field_limit = _ONNX_FIELD_LIMITS[message]
+    budget = [field_limit] if routing_fields_remaining is None else routing_fields_remaining
+    has_ir_version = has_graph = False
+    has_node = has_initializer = False
     value_info_fields: set[int] = set()
+    has_input_or_output = has_op_type = False
 
-    while stream.tell() < end_offset and fields_seen < _ONNX_GRAPH_MAX_ROUTING_FIELDS:
-        if routing_fields_remaining[0] <= 0:
+    for _ in range(field_limit):
+        if stream.tell() >= end_offset:
+            break
+        if budget[0] <= 0:
             return None
-        routing_fields_remaining[0] -= 1
+        budget[0] -= 1
         tag = _read_proto_varint_stream(stream, end_offset)
-        if tag is None:
+        if tag is None or tag < 8:
             return False
-        field_number = tag >> 3
-        wire_type = tag & 0x07
-        if field_number == 0:
-            return False
-
-        if wire_type == 2:
-            bounds = _read_proto_length_delimited_bounds_stream(stream, end_offset)
-            if bounds is None:
+        number, wire = tag >> 3, tag & 7
+        if message == "model":
+            if _ONNX_MODEL_FIELD_WIRE_TYPES.get(number, wire) != wire:
                 return False
-            length, _value_start, value_end = bounds
-            if field_number == 1 and length > 0:
-                node_status = _looks_like_onnx_node_proto_stream(stream, value_end, routing_fields_remaining)
-                if node_status is None:
-                    return None
-                has_node = has_node or node_status
-            elif field_number == 5:
-                has_initializer = True
-            elif field_number in {11, 12, 13}:
-                value_info_fields.add(field_number)
-            stream.seek(value_end)
-        else:
-            skip_status = _skip_proto_stream_value(
-                stream,
-                wire_type,
-                end_offset,
-                field_number=field_number,
-                routing_fields_remaining=routing_fields_remaining,
+            if number == 1:
+                version = _read_proto_varint_stream(stream, end_offset)
+                if version is None:
+                    return False
+                has_ir_version = 0 < version <= 1000
+                if has_ir_version and has_graph:
+                    return True
+                continue
+
+        if wire != 2 or (message == "model" and number != 7) or (message == "node" and number not in {1, 2, 4}):
+            skipped = _skip_proto_stream_value(
+                stream, wire, end_offset, field_number=number, routing_fields_remaining=budget
             )
-            if skip_status is None:
-                return None
-            if not skip_status:
-                return False
+            if skipped is not True:
+                return skipped
+            continue
 
-        fields_seen += 1
-        if (has_node and value_info_fields) or len(value_info_fields) >= 2:
+        bounds = _read_proto_length_delimited_bounds_stream(stream, end_offset)
+        if bounds is None:
+            return False
+        length, _, value_end = bounds
+        if message == "model":
+            if length:
+                graph = _probe_onnx_message(stream, value_end, budget, message="graph")
+                if graph is None:
+                    return None
+                has_graph |= graph
+            matched = has_graph and has_ir_version
+        elif message == "graph":
+            if number == 1 and length:
+                node = _probe_onnx_message(stream, value_end, budget, message="node")
+                if node is None:
+                    return None
+                has_node |= node
+            elif number == 5:
+                has_initializer = True
+            elif number in {11, 12, 13}:
+                value_info_fields.add(number)
+            matched = (has_node and bool(value_info_fields)) or len(value_info_fields) >= 2
+        else:
+            if 0 < length <= _ONNX_MAX_ROUTING_TEXT_BYTES:
+                if number == 4:
+                    op_type = stream.read(length)
+                    has_op_type = bool(op_type) and all(32 <= byte < 127 for byte in op_type)
+                else:
+                    has_input_or_output = True
+            matched = has_input_or_output and has_op_type
+        stream.seek(value_end)
+        if matched:
             return True
 
+    # Initializers alone corroborate value info only after the graph probe finishes.
     if has_initializer and value_info_fields:
         return True
-    if stream.tell() < end_offset:
-        return None
-    return False
+    return None if stream.tell() < end_offset else False
 
 
-def _looks_like_onnx_model_proto_stream(stream: BinaryIO, end_offset: int) -> bool | None:
-    """Return whether a bounded message resembles an ONNX ModelProto, or is unresolved."""
-    fields_seen = 0
-    has_plausible_ir_version = False
-    has_graph = False
-    routing_fields_remaining = [_ONNX_MODEL_MAX_ROUTING_FIELDS]
-
-    while stream.tell() < end_offset and fields_seen < _ONNX_MODEL_MAX_ROUTING_FIELDS:
-        if routing_fields_remaining[0] <= 0:
-            return None
-        routing_fields_remaining[0] -= 1
-        tag = _read_proto_varint_stream(stream, end_offset)
-        if tag is None:
-            return False
-        field_number = tag >> 3
-        wire_type = tag & 0x07
-        if field_number == 0:
-            return False
-
-        if field_number == 1 and wire_type == 0:
-            ir_version = _read_proto_varint_stream(stream, end_offset)
-            if ir_version is None:
-                return False
-            has_plausible_ir_version = 0 < ir_version <= 1000
-        elif field_number == 7 and wire_type == 2:
-            bounds = _read_proto_length_delimited_bounds_stream(stream, end_offset)
-            if bounds is None:
-                return False
-            length, _value_start, value_end = bounds
-            if length > 0:
-                graph_status = _looks_like_onnx_graph_proto_stream(stream, value_end, routing_fields_remaining)
-                if graph_status is None:
-                    return None
-                has_graph = has_graph or graph_status
-            stream.seek(value_end)
-        else:
-            expected_wire_type = _ONNX_MODEL_FIELD_WIRE_TYPES.get(field_number)
-            if expected_wire_type is not None and wire_type != expected_wire_type:
-                return False
-            skip_status = _skip_proto_stream_value(
-                stream,
-                wire_type,
-                end_offset,
-                field_number=field_number,
-                routing_fields_remaining=routing_fields_remaining,
-            )
-            if skip_status is None:
-                return None
-            if not skip_status:
-                return False
-
-        fields_seen += 1
-        if has_plausible_ir_version and has_graph:
-            return True
-
-    if stream.tell() < end_offset:
-        return None
-    return False
+# Bind the two entry points without adding a stack frame on nested scans.
+_looks_like_onnx_graph_proto_stream = partial(_probe_onnx_message, message="graph")
+_looks_like_onnx_model_proto_stream = partial(_probe_onnx_message, message="model")
 
 
 def _looks_like_onnx_model_file(path: Path, size: int) -> bool | None:
@@ -8580,58 +8492,30 @@ def _has_content_route_text_owner_structure(text: str) -> bool:
     return ordinary_text_lines > suspicious_scalar_lines
 
 
-def _looks_like_onnx_opset_import_proto_prefix(data: bytes) -> bool:
-    """Return whether a value resembles ONNX OperatorSetIdProto."""
+def _looks_like_onnx_entry(data: bytes, *, opset: bool) -> bool:
+    """OperatorSetIdProto and StringStringEntryProto differ only in the second field."""
     offset = 0
-    fields_seen = 0
-    while offset < len(data) and fields_seen < 16:
+    for _ in range(16):
+        if offset >= len(data):
+            break
         tag_result = _read_proto_varint(data, offset)
         if tag_result is None:
             return False
         tag, value_offset = tag_result
-        field_number = tag >> 3
-        wire_type = tag & 0x07
-        if field_number == 1 and wire_type == 2:
+        field_number, wire_type = tag >> 3, tag & 7
+        if wire_type == 2 and (field_number == 1 or (not opset and field_number == 2)):
             bounds = _read_length_delimited_proto_value(data, value_offset)
             if bounds is None:
                 return False
-            length, _value_start, _value_end, actual_value_end = bounds
-            return 0 < length <= _ONNX_MAX_ROUTING_TEXT_BYTES and actual_value_end <= len(data)
-        if field_number == 2 and wire_type == 0:
-            value_result = _read_proto_varint(data, value_offset)
-            return value_result is not None and 0 < value_result[0] <= 10000
-
+            length, _, _, value_end = bounds
+            return 0 < length <= _ONNX_MAX_ROUTING_TEXT_BYTES and value_end <= len(data)
+        if opset and field_number == 2 and wire_type == 0:
+            value = _read_proto_varint(data, value_offset)
+            return value is not None and 0 < value[0] <= 10000
         next_offset = _skip_proto_value(data, value_offset, wire_type)
         if next_offset is None:
             return False
         offset = next_offset
-        fields_seen += 1
-    return False
-
-
-def _looks_like_onnx_string_entry_proto_prefix(data: bytes) -> bool:
-    """Return whether a value resembles ONNX StringStringEntryProto."""
-    offset = 0
-    fields_seen = 0
-    while offset < len(data) and fields_seen < 16:
-        tag_result = _read_proto_varint(data, offset)
-        if tag_result is None:
-            return False
-        tag, value_offset = tag_result
-        field_number = tag >> 3
-        wire_type = tag & 0x07
-        if field_number in {1, 2} and wire_type == 2:
-            bounds = _read_length_delimited_proto_value(data, value_offset)
-            if bounds is None:
-                return False
-            length, _value_start, _value_end, actual_value_end = bounds
-            return 0 < length <= _ONNX_MAX_ROUTING_TEXT_BYTES and actual_value_end <= len(data)
-
-        next_offset = _skip_proto_value(data, value_offset, wire_type)
-        if next_offset is None:
-            return False
-        offset = next_offset
-        fields_seen += 1
     return False
 
 
@@ -8659,16 +8543,9 @@ def _has_bounded_onnx_model_text_candidate_field_signal(
         return False
     value = payload[value_start:value_end]
     if field_number == 7:
-        graph_status = _looks_like_onnx_graph_proto_stream(
-            BytesIO(value),
-            len(value),
-            [_ONNX_GRAPH_MAX_ROUTING_FIELDS],
-        )
-        return graph_status is not False
-    if field_number == 8:
-        return _looks_like_onnx_opset_import_proto_prefix(value)
-    if field_number == 14:
-        return _looks_like_onnx_string_entry_proto_prefix(value)
+        return _looks_like_onnx_graph_proto_stream(BytesIO(value), len(value)) is not False
+    if field_number in {8, 14}:
+        return _looks_like_onnx_entry(value, opset=field_number == 8)
     if field_number in {20, 25, 26}:
         return _looks_like_proto_message_prefix(value) and bool(
             value.translate(None, _CONTENT_ROUTE_PRINTABLE_TEXT_BYTES)

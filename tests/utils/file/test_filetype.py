@@ -1393,6 +1393,24 @@ def test_detect_file_format_retains_oversized_unknown_coreml_prefix_candidate(tm
     _assert_full_magic_and_skip_format(model_path, PROTOBUF_MODEL_CANDIDATE_FORMAT)
 
 
+@pytest.mark.parametrize(("padding", "expected"), [(510, True), (511, None)])
+def test_onnx_nested_node_budget(padding: int, expected: bool | None) -> None:
+    # Unknown varints, then input and op_type. A partial node cannot prove a graph.
+    node = b"\x48\x01" * padding + b'\x0a\x01x"\x03Add'
+    graph = b"\x0a" + _encode_proto_varint(len(node)) + node + b"\x5a\x00"
+    budget = [4096]
+    assert file_detection._looks_like_onnx_graph_proto_stream(io.BytesIO(graph), len(graph), budget) is expected
+    assert budget == [4096 - 512 - (2 if expected else 1)]
+
+
+def test_onnx_graph_initializer_requires_finishing_probe() -> None:
+    graph = b"\x2a\x00\x5a\x00"  # initializer and input
+    probe = file_detection._looks_like_onnx_graph_proto_stream
+    assert probe(io.BytesIO(graph), len(graph), [2]) is True
+    assert probe(io.BytesIO(graph + b"\x00"), len(graph) + 1, [2]) is None
+    assert probe(io.BytesIO(graph + b"\x00"), len(graph) + 1, [3]) is False
+
+
 def test_detect_file_format_onnx_pb_content_hint_preempts_protobuf_extension(tmp_path: Path) -> None:
     """ONNX protobuf payloads renamed to .pb should route to ONNX, not TensorFlow protobuf."""
     pytest.importorskip("onnx")
