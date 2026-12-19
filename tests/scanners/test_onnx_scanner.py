@@ -1026,6 +1026,34 @@ def test_onnx_scanner_repeated_custom_domain_nodes_emit_one_domain_check(tmp_pat
     assert len([issue for issue in result.issues if issue.rule_code == "S1111"]) == 1
 
 
+def test_onnx_mixed_operator_groups_preserve_python_findings_at_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(onnx_scanner_module, "_ONNX_RESULT_MAX_DISTINCT_GROUPS", 2)
+    path = create_onnx_model_with_explicit_custom_operator_identities(
+        tmp_path,
+        [
+            ("", "custom_op", "fast", "first"),
+            ("com.vendor", "Kernel", "", "second"),
+            ("other.vendor", "PythonOp", "", "beyond_limit"),
+            ("", "custom_op", "fast", "repeat"),
+        ],
+    )
+
+    result = OnnxScanner(config={"onnx_raw_detector_max_bytes": 1}).scan(str(path))
+
+    domain, explicit = _failed_checks(result, "Custom Operator Domain Check")
+    assert domain.details["domain"] == "com.vendor"
+    assert explicit.details["operator_identity"] == {"domain": "", "op_type": "custom_op", "overload": "fast"}
+    assert explicit.details["occurrence_count"] == 2
+    assert result.metadata["custom_domains"] == ["com.vendor"]
+    assert _failed_checks(result, "ONNX Result Reporting Coverage")[0].details["omitted_count"] == 1
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    python_check = _failed_checks(result, "Python Operator Detection")[0]
+    assert python_check.severity == IssueSeverity.CRITICAL
+    assert python_check.details["op_type"] == "PythonOp"
+
+
 def test_onnx_scanner_custom_domain_aggregate_reports_distinct_operator_identities(tmp_path: Path) -> None:
     custom_nodes = [
         ("com.vendor", "KernelA", "fast", "kernel_a_fast"),
@@ -5976,3 +6004,31 @@ def test_inline_tensors_require_exact_payload_sizes(tmp_path: Path, location: st
         if count != 1:
             assert ONNX_STRUCTURE_INCONCLUSIVE_REASON in result.metadata["scan_outcome_reasons"]
             assert not should_cache_scan_result(result.to_dict())
+
+
+@pytest.mark.parametrize("valid_version", [True, False])
+def test_file_backed_tensor_traversal_stack_exhaustion_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, valid_version: bool
+) -> None:
+    from tests.helpers.file_creators import create_mock_onnx
+
+    path = create_mock_onnx(tmp_path / "bounded.onnx", op_type="PythonOp", domain="custom")
+    if not valid_version:
+        # An invalid IR version skips schema validation but still runs operator and tensor checks.
+        model = onnx.load_model_from_string(path.read_bytes())
+        model.ir_version = 0
+        path.write_bytes(model.SerializeToString())
+
+    def exhaust_stack(*args: Any) -> None:
+        raise RecursionError("insufficient stack during tensor traversal")
+
+    monkeypatch.setattr(onnx_scanner_module, "_iter_model_external_data_tensor_groups", exhaust_stack)
+    result = OnnxScanner(config={"onnx_raw_detector_max_bytes": 1}).scan(str(path))
+
+    assert not result.success
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    failure = next(issue for issue in result.issues if issue.details.get("exception_type") == "RecursionError")
+    assert failure.severity == IssueSeverity.CRITICAL
+    if not valid_version:
+        assert failure.rule_code == "S902"
+        assert any(issue.details.get("op_type") == "PythonOp" for issue in result.issues)
