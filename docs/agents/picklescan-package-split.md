@@ -36,7 +36,7 @@ modelaudit/
 - `modelaudit-picklescan` owns pickle byte/stream analysis, safety verdicts,
   scan completeness, resource limits, and pickle-only metadata.
 - `modelaudit` owns file routing, archive/container orchestration, CLI, cache,
-  telemetry, SARIF/export integrations, and `PickleReport -> ScanResult`
+  SARIF/export integrations, and `PickleReport -> ScanResult`
   adaptation.
 - `modelaudit.scanners.pickle_scanner.PickleScanner` is a thin ModelAudit
   adapter around the Rust-backed standalone package.

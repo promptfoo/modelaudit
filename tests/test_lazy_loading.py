@@ -17,7 +17,7 @@ from modelaudit.scanners.zip_scanner import ZipScanner
 def test_cold_scanner_discovery_defers_framework_imports() -> None:
     code = """
 import sys
-import modelaudit.telemetry
+import modelaudit
 assert "modelaudit.scanners" not in sys.modules
 
 from modelaudit.scanners import SCANNER_REGISTRY, _registry

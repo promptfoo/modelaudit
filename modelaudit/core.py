@@ -88,7 +88,6 @@ from modelaudit.scanners.safetensors_scanner import MAX_HEADER_BYTES as SAFETENS
 from modelaudit.scanners.xgboost_scanner import (
     XGBOOST_CONTENT_ROUTED_UBJSON_CONFIG_KEY,
 )
-from modelaudit.telemetry import record_file_type_detected, record_scanner_used
 from modelaudit.utils import (
     DVC_ANALYSIS_INCOMPLETE_REASON,
     DvcResolution,
@@ -4492,7 +4491,6 @@ class _ScanRun:
                     else:
                         owner_config = dict(config)
                         owner_config["timeout"] = max(1, timeout - int(time.time() - start_time))
-                        directory_scan_started_at = time.time()
                         owner_scan_started = False
                         owner_scan_returned = False
                         try:
@@ -4524,11 +4522,6 @@ class _ScanRun:
                                     path,
                                 )
 
-                        record_scanner_used(
-                            directory_owner_class.name,
-                            "directory",
-                            time.time() - directory_scan_started_at,
-                        )
                         _, post_snapshot_reason, post_snapshot_details = capture_owner_snapshot(directory_owner_class)
 
                         owner_hashes_after_by_content_source = hash_owner_sources(
@@ -5889,9 +5882,6 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
             if nested_xgboost_route == "xgboost":
                 config[XGBOOST_CONTENT_ROUTED_UBJSON_CONFIG_KEY] = True
     is_xgboost_pickle_spoof = ext in _XGBOOST_BINARY_EXTENSIONS and header_format == "pickle"
-    # Record telemetry for file type detection
-    detected_format = header_format if header_format != "unknown" else ext_format
-    record_file_type_detected(path, detected_format)
 
     # Either content probe can report a routing failure.
     formats = (header_format, magic_format)
@@ -6086,8 +6076,6 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
         scanner = scanner_class(config=scanner_config)
 
         try:
-            scan_start = time.time()
-
             if use_extreme_handler:
                 logger.debug(f"Large file optimization enabled: {path}")
                 result = scan_advanced_large_file(
@@ -6112,9 +6100,6 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
                 result = scanner.scan(path)
             else:
                 result = scanner.scan_with_cache(path)
-
-            scan_duration = time.time() - scan_start
-            record_scanner_used(scanner_class.name, detected_format, scan_duration)
         except TimeoutError as e:
             result = ScanResult(scanner_name=scanner_class.name)
             result.add_check(

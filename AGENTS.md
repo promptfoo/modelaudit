@@ -126,8 +126,8 @@ PROMPTFOO_DISABLE_TELEMETRY=1 uv run pytest -n auto -m "not slow and not integra
 - Keep fixtures deterministic and self-contained under `tmp_path`; never rely on host paths or global temp filenames.
 - If a new regression test must run on reduced CI lanes, add the file to `allowed_test_files` in `tests/conftest.py`.
 - Match local validation to the CI lane that will exercise the change when possible. When CI fails, identify the exact lane and validate against that lane's package boundary, Python/platform, and optional-dependency profile; if local reproduction is blocked, call out why in the PR.
-- Disable telemetry for local validation unless the task explicitly tests telemetry behavior: prefix pytest runs with `PROMPTFOO_DISABLE_TELEMETRY=1` (or `NO_ANALYTICS=1`). Requests to contact `a.promptfoo.app` during normal unit, scanner, or integration-excluded test runs are ok and expected for this project; approve them when the test runner requests access. Telemetry tests should still mock the transport or make network intent explicit before running.
-- For reproductions and external-artifact scans, verify the imported `modelaudit` / `modelaudit_picklescan` path and isolate mutable caches, credentials, telemetry, and module state before attributing behavior to scanner code.
+- Local scans no longer send analytics. The CLI privacy regression in `tests/test_telemetry.py` checks for unexpected connections and tracking files.
+- For reproductions and external-artifact scans, verify the imported `modelaudit` / `modelaudit_picklescan` path and isolate mutable caches, credentials, and module state before attributing behavior to scanner code.
 - For remote/model QA, record the immutable revision plus declared artifacts, sizes, recognized formats, and required companion files before scanning. Classify docs, metadata, cache files, generated sidecars, and resource-blocked files separately from executable model artifacts.
 - Use pinned, bounded real artifacts to corroborate routing or real-format behavior, but keep deterministic malicious-positive and benign near-match fixtures as the regression source of truth.
 - For file routing, prefiltering, or archive-triage changes, add at least one malicious positive regression and one benign near-match negative regression.
@@ -194,8 +194,7 @@ modelaudit/
 │   ├── whitelists/       # HuggingFace/model whitelists
 │   ├── cli.py            # CLI interface
 │   ├── core.py           # Core scanning orchestration
-│   ├── models.py         # Pydantic result models
-│   └── telemetry.py      # Anonymous usage telemetry
+│   └── models.py         # Pydantic result models
 ├── tests/                # Test suite
 ├── docs/agents/          # Agent documentation
 ├── docs/maintainers/     # Release, CVE, dependency docs
