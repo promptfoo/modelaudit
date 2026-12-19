@@ -831,6 +831,25 @@ def test_analyze_cloud_target_directory_fails_on_partial_metadata_error(
 
 
 @patch("fsspec.filesystem")
+def test_glob_path_display_is_redacted_before_retaining_metadata_errors(mock_fs: MagicMock) -> None:
+    class Label(str):
+        def __str__(self) -> str:
+            return "s3://bucket/[redacted]"
+
+    class ListingPath:
+        def __str__(self) -> str:
+            return Label("s3://bucket/private/" + "x" * 600)
+
+    fs = make_fs_mock(mock_fs)
+    fs.info.side_effect = [{"type": "directory"}, PermissionError("denied")]
+    fs.glob.return_value = [ListingPath()]
+    result = asyncio.run(analyze_cloud_target("s3://bucket/"))
+    assert result["analysis_incomplete"]
+    assert result["metadata_errors"][0]["path"] == "s3://bucket/[redacted]"
+    assert "private" not in json.dumps(result)
+
+
+@patch("fsspec.filesystem")
 def test_analyze_cloud_target_directory_fails_on_incomplete_listed_object_metadata(
     mock_fs: MagicMock,
 ) -> None:
@@ -3243,6 +3262,19 @@ class TestCloudObjectSize:
         assert len(error) < 1200
         assert "secret" not in error
 
+    def test_listing_path_is_rendered_before_diagnostic_truncation(self) -> None:
+        class RedactedPath(str):
+            def __str__(self) -> str:
+                return "s3://bucket/[redacted]"
+
+        fs = MagicMock()
+        fs.info.return_value = {"type": "directory"}
+        fs.walk.side_effect = NotImplementedError
+        fs.ls.return_value = [{"name": RedactedPath("s3://bucket/private/" + "x" * 600)}]
+        with pytest.raises(ValueError, match=r"missing size metadata.*\[redacted\]") as error:
+            get_cloud_object_size(fs, "s3://bucket/", strict=True)
+        assert "private" not in str(error.value)
+
     def test_get_cloud_object_size_strict_bounds_top_level_provider_diagnostics(self) -> None:
         """Top-level info failures must not retain unbounded provider text."""
         fs = MagicMock()
@@ -3255,6 +3287,30 @@ class TestCloudObjectSize:
         error = str(excinfo.value)
         assert len(error) < 1200
         assert url in error
+
+    def test_successful_size_fallback_does_not_render_provider_url(self) -> None:
+        class OpaqueURL(str):
+            def __format__(self, spec: str) -> str:
+                raise ValueError("URL cannot appear in diagnostics")
+
+        fs = MagicMock()
+        fs.info.return_value = {"type": "directory"}
+        fs.ls.return_value = [{"name": "s3://bucket/file.pkl", "size": 4}]
+        assert get_cloud_object_size(fs, OpaqueURL("s3://bucket"), strict=True) == 4
+
+    def test_cloud_size_fallback_does_not_render_recovered_errors(self) -> None:
+        class UnprintableError(ValueError):
+            def __str__(self) -> str:
+                raise RuntimeError("provider diagnostics unavailable")
+
+        fs = MagicMock()
+        size = MagicMock()
+        size.__int__.side_effect = UnprintableError()
+        fs.info.return_value = {"type": "file", "size": size}
+        fs.walk.side_effect = UnprintableError()
+        fs.ls.return_value = [{"name": "s3://bucket/file.pkl", "size": 4}]
+
+        assert get_cloud_object_size(fs, "s3://bucket/file.pkl", strict=True) == 4
 
     def test_get_cloud_object_size_strict_bounds_walk_and_listing_diagnostics(self) -> None:
         """Combined traversal failures must retain bounded provider diagnostics."""

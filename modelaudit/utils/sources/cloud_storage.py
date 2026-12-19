@@ -141,18 +141,20 @@ def is_stream_url(url: str) -> bool:
     return url[:9].casefold() == "stream://"
 
 
-def _bound_cloud_metadata_error_display(message: str) -> str:
+def _bound_cloud_metadata_error_display(value: object) -> str:
     """Limit model-controlled cloud metadata diagnostics retained in memory."""
+    # Slicing a provider path can discard its redacted display.
+    message = str(value)
     if len(message) <= _MAX_CLOUD_METADATA_ERROR_DISPLAY_CHARS:
         return message
     return f"{message[: _MAX_CLOUD_METADATA_ERROR_DISPLAY_CHARS - 3]}..."
 
 
-def _cloud_metadata_error_sample(path: object, error: object) -> dict[str, str]:
+def _cloud_metadata_error_sample(path: str, error: object) -> dict[str, str]:
     """Return a bounded metadata failure sample."""
     return {
-        "path": _bound_cloud_metadata_error_display(str(path)),
-        "error": _bound_cloud_metadata_error_display(str(error)),
+        "path": _bound_cloud_metadata_error_display(path),
+        "error": _bound_cloud_metadata_error_display(error),
     }
 
 
@@ -560,20 +562,23 @@ def get_cloud_object_size(fs: Any, url: str, strict: bool = False) -> int | None
         info = fs.info(url)
     except Exception as exc:
         if strict:
-            display_error = _bound_cloud_metadata_error_display(str(exc))
+            display_error = _bound_cloud_metadata_error_display(exc)
             raise ValueError(f"Unable to read cloud object info for {url}: {display_error}") from exc
         return None
 
-    errors: list[str] = []
+    # A provider error may be expensive or unsafe to format. Wait until every fallback failed.
+    errors: list[tuple[str, Exception]] = []
     if info.get("type") != "directory" and "size" in info:
         try:
             return _parse_size_value(info["size"])
         except (TypeError, ValueError) as exc:
             if strict:
-                errors.append(f"invalid size from info(): {exc}")
+                errors.append(("invalid size from info()", exc))
 
     measured_sizes: dict[str, int] = {}
-    problem = f"Unable to determine cloud object size for {url}: "
+
+    def problem() -> str:
+        return f"Unable to determine cloud object size for {url}: "
 
     def _record_size(path: object, raw_size: object) -> None:
         path_key = str(path)
@@ -601,7 +606,7 @@ def get_cloud_object_size(fs: Any, url: str, strict: bool = False) -> int | None
                     if strict:
                         sample = _cloud_metadata_error_sample(resolved_file_path, exc)
                         raise _CloudObjectMetadataSizeError(
-                            f"{problem}metadata lookup failed for listed object {sample['path']}: {sample['error']}"
+                            f"{problem()}metadata lookup failed for listed object {sample['path']}: {sample['error']}"
                         ) from exc
                     continue
         if walk_observed and (info.get("type") == "directory" or measured_sizes):
@@ -610,20 +615,20 @@ def get_cloud_object_size(fs: Any, url: str, strict: bool = False) -> int | None
         raise
     except Exception as exc:
         if strict:
-            errors.append(f"walk() failed: {exc!s}")
+            errors.append(("walk() failed", exc))
         measured_sizes.clear()
 
     # Fall back to recursive ls if walk is unavailable or failed mid-listing.
     visited: set[str] = set()
     ls_observed = False
-    listing_error: str | None = None
+    listing_error: tuple[str, Exception] | None = None
 
     def collect(path: str) -> None:
         nonlocal listing_error, ls_observed
         if path in visited:
             if strict:
                 raise ValueError(
-                    f"{problem}duplicate or cyclic directory listing at {_bound_cloud_metadata_error_display(path)}"
+                    f"{problem()}duplicate or cyclic directory listing at {_bound_cloud_metadata_error_display(path)}"
                 )
             return
         visited.add(path)
@@ -632,17 +637,17 @@ def get_cloud_object_size(fs: Any, url: str, strict: bool = False) -> int | None
             ls_observed = True
         except Exception as exc:
             if strict and listing_error is None:
-                listing_error = f"recursive listing failed for {_bound_cloud_metadata_error_display(path)}: {exc!s}"
+                listing_error = (f"recursive listing failed for {_bound_cloud_metadata_error_display(path)}", exc)
             return
         for entry in entries:
             if not isinstance(entry, dict):
                 if strict:
-                    raise ValueError(f"{problem}cloud provider returned an invalid detailed listing entry")
+                    raise ValueError(f"{problem()}cloud provider returned an invalid detailed listing entry")
                 continue
             name = entry.get("name") or entry.get("path")
             if not isinstance(name, str) or not name:
                 if strict:
-                    raise ValueError(f"{problem}cloud provider returned a listed object without a valid path")
+                    raise ValueError(f"{problem()}cloud provider returned a listed object without a valid path")
                 continue
             if entry.get("type") == "directory" or name.endswith("/"):
                 collect(name)
@@ -653,11 +658,11 @@ def get_cloud_object_size(fs: Any, url: str, strict: bool = False) -> int | None
                     if strict:
                         sample = _cloud_metadata_error_sample(name, exc)
                         raise ValueError(
-                            f"{problem}invalid size metadata for listed object {sample['path']}: {sample['error']}"
+                            f"{problem()}invalid size metadata for listed object {sample['path']}: {sample['error']}"
                         ) from exc
             elif strict:
                 raise ValueError(
-                    f"{problem}missing size metadata for listed object {_bound_cloud_metadata_error_display(name)}"
+                    f"{problem()}missing size metadata for listed object {_bound_cloud_metadata_error_display(name)}"
                 )
 
     collect(url)
@@ -666,8 +671,10 @@ def get_cloud_object_size(fs: Any, url: str, strict: bool = False) -> int | None
     if strict:
         if listing_error:
             errors.append(listing_error)
-        message = "; ".join(errors) or "cloud provider did not return file sizes"
-        raise ValueError(problem + _bound_cloud_metadata_error_display(message))
+        message = "; ".join(f"{source}: {error!s}" for source, error in errors)
+        if not message:
+            message = "cloud provider did not return file sizes"
+        raise ValueError(problem() + _bound_cloud_metadata_error_display(message))
     return None
 
 
@@ -778,7 +785,7 @@ def _analyze_cloud_target(
             except Exception as exc:
                 metadata_error_count += 1
                 if len(metadata_errors) < _MAX_CLOUD_METADATA_ERROR_SAMPLES:
-                    metadata_errors.append(_cloud_metadata_error_sample(item, exc))
+                    metadata_errors.append(_cloud_metadata_error_sample(str(item), exc))
             if max_size is not None and total_size > max_size:
                 raise ValueError(
                     f"Cloud directory size ({format_size(total_size)}) exceeds maximum allowed size "
