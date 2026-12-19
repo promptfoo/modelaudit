@@ -383,10 +383,10 @@ class _PytorchZipDataPickleTrust:
 
 @dataclass(frozen=True)
 class _PytorchZipStorageEntries:
-    trusted_entry_ids: set[int]
-    expanded_trust_entry_ids: set[int]
-    storage_probe_entry_ids: set[int]
-    trusted_data_pkl_by_name: dict[str, _PytorchZipDataPickleTrust]
+    trusted_entry_ids: set[int] = field(default_factory=set)
+    expanded_trust_entry_ids: set[int] = field(default_factory=set)
+    storage_probe_entry_ids: set[int] = field(default_factory=set)
+    trusted_data_pkl_by_name: dict[str, _PytorchZipDataPickleTrust] = field(default_factory=dict)
 
 
 _ABSTRACT_MARK = object()
@@ -584,20 +584,13 @@ class PickleScanner:
                     member_source = f"{source}:{member_name}"
                     if entry.file_size > _MAX_PYTORCH_ZIP_PICKLE_MEMBER_BYTES:
                         skipped_notices.append(
-                            Notice(
-                                message=(
-                                    "PyTorch ZIP pickle member skipped because it exceeds the standalone member "
-                                    "scan limit"
-                                ),
-                                severity=Severity.INFO,
-                                location=member_source,
-                                code="pytorch_zip_member_size_limit",
-                                details={
-                                    "member_name": member_name,
-                                    "member_size": entry.file_size,
-                                    "max_member_size": _MAX_PYTORCH_ZIP_PICKLE_MEMBER_BYTES,
-                                    "analysis_incomplete": True,
-                                },
+                            _zip_coverage_notice(
+                                member_source,
+                                "pytorch_zip_member_size_limit",
+                                "PyTorch ZIP pickle member skipped because it exceeds the standalone member scan limit",
+                                member_name=member_name,
+                                member_size=entry.file_size,
+                                max_member_size=_MAX_PYTORCH_ZIP_PICKLE_MEMBER_BYTES,
                             )
                         )
                         continue
@@ -638,25 +631,19 @@ class PickleScanner:
                     pickle_member_count = len(pickle_entries)
                     total_pickle_member_bytes = sum(entry.file_size for entry in pickle_entries)
                     skipped_notices.append(
-                        Notice(
-                            message=(
-                                "PyTorch ZIP analysis stopped scanning pickle members because the archive "
-                                "exceeds the standalone aggregate pickle-member budget"
-                            ),
-                            severity=Severity.INFO,
-                            location=source,
-                            code="pytorch_zip_pickle_member_budget",
-                            details={
-                                "pickle_member_count": pickle_member_count,
-                                "scanned_pickle_member_count": len(reports),
-                                "skipped_pickle_member_count": len(budget_skipped_entries),
-                                "max_pickle_members": _MAX_PYTORCH_ZIP_PICKLE_MEMBERS,
-                                "total_pickle_member_bytes": total_pickle_member_bytes,
-                                "scanned_pickle_member_bytes": scanned_pickle_member_bytes,
-                                "max_total_pickle_member_bytes": _MAX_PYTORCH_ZIP_PICKLE_TOTAL_MEMBER_BYTES,
-                                "skipped_pickle_members": [entry.filename for entry in budget_skipped_entries[:10]],
-                                "analysis_incomplete": True,
-                            },
+                        _zip_coverage_notice(
+                            source,
+                            "pytorch_zip_pickle_member_budget",
+                            "PyTorch ZIP analysis stopped scanning pickle members because the archive "
+                            "exceeds the standalone aggregate pickle-member budget",
+                            pickle_member_count=pickle_member_count,
+                            scanned_pickle_member_count=len(reports),
+                            skipped_pickle_member_count=len(budget_skipped_entries),
+                            max_pickle_members=_MAX_PYTORCH_ZIP_PICKLE_MEMBERS,
+                            total_pickle_member_bytes=total_pickle_member_bytes,
+                            scanned_pickle_member_bytes=scanned_pickle_member_bytes,
+                            max_total_pickle_member_bytes=_MAX_PYTORCH_ZIP_PICKLE_TOTAL_MEMBER_BYTES,
+                            skipped_pickle_members=[entry.filename for entry in budget_skipped_entries[:10]],
                         )
                     )
 
@@ -674,7 +661,7 @@ class PickleScanner:
                 size=size,
                 message="PyTorch ZIP analysis stopped at the configured timeout",
                 code="pytorch_zip_scan_timeout",
-                details={"timeout_s": self.options.timeout_s, "analysis_incomplete": True},
+                details={"timeout_s": self.options.timeout_s},
             )
 
 
@@ -816,14 +803,14 @@ def _discover_pytorch_zip_pickle_entries(
     def remaining_probe_entries(*entry_groups: list[zipfile.ZipInfo]) -> list[zipfile.ZipInfo]:
         return list({id(entry): entry for group in entry_groups for entry in group}.values())
 
-    explicit_pickle_entries: dict[int, zipfile.ZipInfo] = {}
-    for entry in entries:
-        if entry.is_dir():
-            continue
-        lowered = entry.filename.lower()
-        if _is_data_pickle_member(lowered) or lowered.endswith(_PICKLE_MEMBER_SUFFIXES):
-            explicit_pickle_entries[id(entry)] = entry
+    def is_explicit(name: str) -> bool:
+        # Some ZIP providers implement single suffix checks only. Preserve the
+        # separate data.pkl test before applying the general suffix policy.
+        lowered = name.lower()
+        normalized = lowered.replace("\\", "/").lstrip("/").lower()
+        return normalized == "data.pkl" or normalized.endswith("/data.pkl") or lowered.endswith(_PICKLE_MEMBER_SUFFIXES)
 
+    explicit = [entry for entry in entries if not entry.is_dir() and is_explicit(entry.filename)]
     storage_entries, storage_notices = _validated_pytorch_storage_entry_ids(
         archive,
         entries,
@@ -832,7 +819,10 @@ def _discover_pytorch_zip_pickle_entries(
         deadline=deadline,
     )
     notices = list(storage_notices)
-    candidates = [entry for entry in entries if not entry.is_dir() and id(entry) not in explicit_pickle_entries]
+    # Deduplicate only aliases of the same explicit record. Recheck directory
+    # status after storage validation, when custom providers may have resolved it.
+    explicit_by_id = {id(entry): entry for entry in explicit}
+    candidates = [entry for entry in entries if not entry.is_dir() and id(entry) not in explicit_by_id]
     discovered_entry_ids: set[int] = set()
 
     probe_bytes_remaining = [_MAX_PYTORCH_ZIP_PICKLE_DISCOVERY_PROBE_BYTES]
@@ -907,7 +897,7 @@ def _discover_pytorch_zip_pickle_entries(
             break
 
     pickle_entries = [
-        *explicit_pickle_entries.values(),
+        *explicit_by_id.values(),
         *(entry for entry in candidates if id(entry) in discovered_entry_ids),
     ]
     return pickle_entries, tuple(notices), storage_entries.trusted_data_pkl_by_name
@@ -926,191 +916,132 @@ def _validated_pytorch_storage_entry_ids(
         if not entry.is_dir() and _is_canonical_pytorch_zip_member_name(entry.filename):
             entries_by_name.setdefault(entry.filename, []).append(entry)
 
-    trusted_entry_ids: set[int] = set()
-    expanded_trust_entry_ids: set[int] = set()
-    storage_probe_entry_ids: set[int] = set()
-    trusted_data_pkl_by_name: dict[str, _PytorchZipDataPickleTrust] = {}
-    notices: list[Notice] = []
-    storage_reference_bytes_read = 0
-    storage_reference_opcodes_remaining = [min(_PYTORCH_STORAGE_TRUST_MAX_OPCODES, options.max_opcodes)]
-    pid_validator = _PytorchZipStoragePidValidator(options.max_opcodes)
-    for data_pkl_name, data_pkl_entries in entries_by_name.items():
+    # Preserve every indexed checkpoint in order. Distinct provider keys
+    # can name the same exact path, so share only their storage listing.
+    checkpoints: list[tuple[str, list[str]]] = []
+    storage_by_checkpoint: dict[str, list[str]] = {}
+    for name, members in entries_by_name.items():
+        if len(members) == 1 and name.rsplit("/", 1)[-1] == "data.pkl":
+            path = name if type(name) is str else f"{name[: -len('data.pkl')]}data.pkl"
+            checkpoints.append((name, storage_by_checkpoint.setdefault(path, [])))
+    for name, members in entries_by_name.items():
         _check_pytorch_zip_deadline(deadline)
-        if data_pkl_name.rsplit("/", 1)[-1] != "data.pkl":
-            continue
-        prefix = data_pkl_name[: -len("data.pkl")]
-        if f"{prefix}version" not in entries_by_name or len(data_pkl_entries) != 1:
-            continue
+        prefix, separator, key = name.rpartition("data/")
+        if len(members) == 1 and separator and _is_ascii_decimal_digits(key):
+            group = storage_by_checkpoint.get(f"{prefix}data.pkl")
+            if group is not None:
+                group.append(name)
 
-        storage_entries_by_key: dict[str, zipfile.ZipInfo] = {}
-        data_prefix = f"{prefix}data/"
-        for candidate_name, candidate_entries in entries_by_name.items():
-            if not candidate_name.startswith(data_prefix) or len(candidate_entries) != 1:
-                continue
-            storage_key = candidate_name[len(data_prefix) :]
-            if _is_ascii_decimal_digits(storage_key):
-                storage_entries_by_key[storage_key] = candidate_entries[0]
-        if not storage_entries_by_key:
-            continue
+    result = _PytorchZipStorageEntries()
+    notices: list[Notice] = []
 
-        data_pkl_entry = data_pkl_entries[0]
-        if data_pkl_entry.file_size > _MAX_PYTORCH_ZIP_STORAGE_REFERENCE_DATA_PICKLE_BYTES:
-            notices.append(
-                _pytorch_zip_storage_reference_validation_notice(
-                    source=source,
-                    data_pkl_member=data_pkl_name,
-                    message=(
-                        f"PyTorch ZIP storage reference validation skipped oversized data.pkl member {data_pkl_name}"
-                    ),
-                    code="pytorch_zip_storage_reference_validation_size_limit",
-                    details={
-                        "member_size": data_pkl_entry.file_size,
-                        "max_member_size": _MAX_PYTORCH_ZIP_STORAGE_REFERENCE_DATA_PICKLE_BYTES,
-                    },
-                )
+    def warn(
+        member: str, message: str, *, code: str = "pytorch_zip_storage_reference_validation_failed", **details: Any
+    ) -> None:
+        notices.append(_zip_coverage_notice(f"{source}:{member}", code, message, data_pkl_member=member, **details))
+
+    bytes_read = 0
+    max_member_bytes = _MAX_PYTORCH_ZIP_STORAGE_REFERENCE_DATA_PICKLE_BYTES
+    max_total_bytes = _MAX_PYTORCH_ZIP_STORAGE_REFERENCE_TOTAL_DATA_PICKLE_BYTES
+    opcodes_remaining = [min(_PYTORCH_STORAGE_TRUST_MAX_OPCODES, options.max_opcodes)]
+    pid_validator = _PytorchZipStoragePidValidator(options.max_opcodes)
+    for name, storage_entries in checkpoints:
+        _check_pytorch_zip_deadline(deadline)
+        prefix = name[: -len("data.pkl")]
+        if not storage_entries or f"{prefix}version" not in entries_by_name:
+            continue
+        storage = {item.rsplit("/", 1)[-1]: entries_by_name[item][0] for item in storage_entries}
+        entry = entries_by_name[name][0]
+        if entry.file_size > max_member_bytes:
+            warn(
+                name,
+                f"PyTorch ZIP storage reference validation skipped oversized data.pkl member {name}",
+                code="pytorch_zip_storage_reference_validation_size_limit",
+                member_size=entry.file_size,
+                max_member_size=max_member_bytes,
             )
             continue
-
+        if bytes_read + entry.file_size > max_total_bytes:
+            warn(
+                name,
+                f"PyTorch ZIP storage reference validation skipped data.pkl members after {max_total_bytes} bytes",
+                member_size=entry.file_size,
+                bytes_read=bytes_read,
+                max_total_bytes=max_total_bytes,
+            )
+            continue
         try:
-            if (
-                storage_reference_bytes_read + data_pkl_entry.file_size
-                > _MAX_PYTORCH_ZIP_STORAGE_REFERENCE_TOTAL_DATA_PICKLE_BYTES
-            ):
-                notices.append(
-                    _pytorch_zip_storage_reference_validation_notice(
-                        source=source,
-                        data_pkl_member=data_pkl_name,
-                        message=(
-                            "PyTorch ZIP storage reference validation skipped data.pkl members after "
-                            f"{_MAX_PYTORCH_ZIP_STORAGE_REFERENCE_TOTAL_DATA_PICKLE_BYTES} bytes"
-                        ),
-                        code="pytorch_zip_storage_reference_validation_failed",
-                        details={
-                            "member_size": data_pkl_entry.file_size,
-                            "bytes_read": storage_reference_bytes_read,
-                            "max_total_bytes": _MAX_PYTORCH_ZIP_STORAGE_REFERENCE_TOTAL_DATA_PICKLE_BYTES,
-                        },
-                    )
-                )
-                continue
-            with archive.open(data_pkl_entry, "r") as member:
-                pickle_data = member.read(_MAX_PYTORCH_ZIP_STORAGE_REFERENCE_DATA_PICKLE_BYTES)
-            storage_reference_bytes_read += len(pickle_data)
+            with archive.open(entry, "r") as member:
+                pickle_data = member.read(max_member_bytes)
+            bytes_read += len(pickle_data)
         except Exception as error:
-            notices.append(
-                _pytorch_zip_storage_reference_validation_notice(
-                    source=source,
-                    data_pkl_member=data_pkl_name,
-                    message=f"Could not inspect PyTorch ZIP data.pkl storage references: {error!s}",
-                    code="pytorch_zip_storage_reference_validation_failed",
-                    details={"exception_type": type(error).__name__},
-                )
+            warn(
+                name,
+                f"Could not inspect PyTorch ZIP data.pkl storage references: {error!s}",
+                exception_type=type(error).__name__,
             )
             continue
 
-        reference_parse = _pytorch_storage_keys_from_pickle_bytes(
-            pickle_data,
-            opcode_budget_remaining=storage_reference_opcodes_remaining,
-            deadline=deadline,
+        parsed = _pytorch_storage_keys_from_pickle_bytes(
+            pickle_data, opcode_budget_remaining=opcodes_remaining, deadline=deadline
         )
         pid_trust = pid_validator.validate(
             pickle_data,
             archive,
             entries_by_name,
             prefix,
-            storage_entries_by_key,
-            discovery_complete=reference_parse.parse_complete,
+            storage,
+            discovery_complete=parsed.parse_complete,
             deadline=deadline,
         )
         if pid_trust is not None:
             # Only the PID finding receives this proof. Preserve storage probing and its coverage diagnostics.
-            trusted_data_pkl_by_name[data_pkl_name] = pid_trust
-        if not reference_parse.parse_complete:
-            notices.append(
-                _pytorch_zip_storage_reference_validation_notice(
-                    source=source,
-                    data_pkl_member=data_pkl_name,
-                    message=f"Could not parse PyTorch ZIP data.pkl storage references in {data_pkl_name}",
-                    code="pytorch_zip_storage_reference_validation_failed",
-                    details={},
-                )
-            )
+            result.trusted_data_pkl_by_name[name] = pid_trust
+        if not parsed.parse_complete:
+            warn(name, f"Could not parse PyTorch ZIP data.pkl storage references in {name}")
             continue
 
-        referenced_storage_keys = reference_parse.referenced_keys
-        existing_storage_keys = set(storage_entries_by_key)
-        missing_storage_keys = referenced_storage_keys - existing_storage_keys
-        storage_size_mismatch_keys = {
+        present = parsed.referenced_keys & storage.keys()
+        missing = parsed.referenced_keys - present
+        mismatches = {
             key
-            for key in referenced_storage_keys & existing_storage_keys
-            if _pytorch_storage_size_mismatches(
-                storage_entries_by_key[key].file_size,
-                reference_parse.storage_refs_by_key.get(key),
-            )
+            for key in present
+            if _pytorch_storage_size_mismatches(storage[key].file_size, parsed.storage_refs_by_key.get(key))
         }
-        if missing_storage_keys:
-            notices.append(
-                _pytorch_zip_storage_reference_validation_notice(
-                    source=source,
-                    data_pkl_member=data_pkl_name,
-                    message=f"PyTorch ZIP data.pkl references missing tensor storage members in {data_pkl_name}",
-                    code="pytorch_zip_storage_reference_missing_members",
-                    details={
-                        "missing_storage_keys": sorted(missing_storage_keys)[:10],
-                        "missing_storage_key_count": len(missing_storage_keys),
-                    },
-                )
+        if missing:
+            warn(
+                name,
+                f"PyTorch ZIP data.pkl references missing tensor storage members in {name}",
+                code="pytorch_zip_storage_reference_missing_members",
+                missing_storage_keys=sorted(missing)[:10],
+                missing_storage_key_count=len(missing),
+            )
+        if mismatches and parsed.canonical_tensor_rebuild_invocations:
+            warn(
+                name,
+                f"PyTorch ZIP data.pkl references tensor storage members with unexpected sizes in {name}",
+                code="pytorch_zip_storage_reference_size_mismatch",
+                storage_size_mismatch_keys=sorted(mismatches)[:10],
+                storage_size_mismatch_key_count=len(mismatches),
             )
 
-        trusted_storage_keys = referenced_storage_keys & existing_storage_keys
-        if storage_size_mismatch_keys and reference_parse.canonical_tensor_rebuild_invocations:
-            notices.append(
-                _pytorch_zip_storage_reference_validation_notice(
-                    source=source,
-                    data_pkl_member=data_pkl_name,
-                    message=(
-                        "PyTorch ZIP data.pkl references tensor storage members with unexpected sizes "
-                        f"in {data_pkl_name}"
-                    ),
-                    code="pytorch_zip_storage_reference_size_mismatch",
-                    details={
-                        "storage_size_mismatch_keys": sorted(storage_size_mismatch_keys)[:10],
-                        "storage_size_mismatch_key_count": len(storage_size_mismatch_keys),
-                    },
-                )
-            )
-        validated_storage_keys = trusted_storage_keys - storage_size_mismatch_keys
-        exact_trusted_storage_keys = (
-            validated_storage_keys
-            if reference_parse.all_persistent_ids_are_pytorch_storage
-            and not reference_parse.discarded_tracked_storage_references
-            else set()
-        )
-        storage_probe_keys = trusted_storage_keys - exact_trusted_storage_keys
-        if exact_trusted_storage_keys and not missing_storage_keys:
-            trusted_data_pkl_by_name[data_pkl_name] = _PytorchZipDataPickleTrust(
-                storage_keys=exact_trusted_storage_keys,
-                canonical_tensor_rebuild_invocations=frozenset(
-                    reference_parse.canonical_tensor_rebuild_invocations if not storage_size_mismatch_keys else set()
+        trusted = set[str]()
+        if parsed.all_persistent_ids_are_pytorch_storage and not parsed.discarded_tracked_storage_references:
+            trusted = present - mismatches
+        if trusted and not missing:
+            result.trusted_data_pkl_by_name[name] = _PytorchZipDataPickleTrust(
+                storage_keys=trusted,
+                canonical_tensor_rebuild_invocations=(
+                    frozenset() if mismatches else frozenset(parsed.canonical_tensor_rebuild_invocations)
                 ),
             )
-        for storage_key in exact_trusted_storage_keys:
-            entry_id = id(storage_entries_by_key[storage_key])
-            trusted_entry_ids.add(entry_id)
-            if reference_parse.used_streaming_batch_compaction or reference_parse.accepted_oversized_state_batch:
-                expanded_trust_entry_ids.add(entry_id)
-        for storage_key in storage_probe_keys:
-            storage_probe_entry_ids.add(id(storage_entries_by_key[storage_key]))
+        trusted_ids = {id(storage[key]) for key in trusted}
+        result.trusted_entry_ids.update(trusted_ids)
+        if parsed.used_streaming_batch_compaction or parsed.accepted_oversized_state_batch:
+            result.expanded_trust_entry_ids.update(trusted_ids)
+        result.storage_probe_entry_ids.update(id(storage[key]) for key in present - trusted)
 
-    return (
-        _PytorchZipStorageEntries(
-            trusted_entry_ids=trusted_entry_ids,
-            expanded_trust_entry_ids=expanded_trust_entry_ids,
-            storage_probe_entry_ids=storage_probe_entry_ids,
-            trusted_data_pkl_by_name=trusted_data_pkl_by_name,
-        ),
-        tuple(notices),
-    )
+    return result, tuple(notices)
 
 
 def _pytorch_storage_size_mismatches(
@@ -3091,11 +3022,6 @@ def _looks_like_proto0_or_1_pickle(sample: bytes, *, sample_is_prefix: bool) -> 
     return sample.startswith(b"#") and matches_proto_stream(sample[1:])
 
 
-def _is_data_pickle_member(name: str) -> bool:
-    normalized = name.replace("\\", "/").lstrip("/").lower()
-    return normalized == "data.pkl" or normalized.endswith("/data.pkl")
-
-
 def _is_canonical_pytorch_zip_member_name(name: str) -> bool:
     if not name or "\\" in name or name.startswith("/"):
         return False
@@ -3415,7 +3341,7 @@ def _canonical_pytorch_tensor_rebuild_invocations_match(
     return bool(observed_invocations) and observed_invocations <= canonical_invocations
 
 
-def _complete_pickle_stream_payloads(payload: bytes) -> tuple[tuple[int, bytes], ...] | None:
+def _complete_pickle_stream_payloads(payload: bytes) -> list[tuple[int, bytes]] | None:
     streams: list[tuple[int, bytes]] = []
     opcode_count = 0
     stream = io.BytesIO(payload)
@@ -3432,37 +3358,7 @@ def _complete_pickle_stream_payloads(payload: bytes) -> tuple[tuple[int, bytes],
             streams.append((start, payload[start : stream.tell()]))
     except Exception:
         return None
-    return tuple(streams)
-
-
-def _merge_pytorch_storage_reference_parses(
-    parses: tuple[_PytorchStorageReferenceParse, ...],
-) -> _PytorchStorageReferenceParse:
-    referenced_keys: set[str] = set()
-    storage_refs_by_key: dict[str, _PytorchStorageRef] = {}
-    storage_global_positions: set[int] = set()
-    for parsed in parses:
-        if not parsed.parse_complete:
-            return _PytorchStorageReferenceParse()
-        for key, storage_ref in parsed.storage_refs_by_key.items():
-            existing_storage_ref = storage_refs_by_key.get(key)
-            if existing_storage_ref is not None and existing_storage_ref != storage_ref:
-                return _PytorchStorageReferenceParse()
-            storage_refs_by_key[key] = storage_ref
-        referenced_keys.update(parsed.referenced_keys)
-        storage_global_positions.update(parsed.storage_global_positions)
-    return _PytorchStorageReferenceParse(
-        referenced_keys=referenced_keys,
-        storage_refs_by_key=storage_refs_by_key,
-        storage_global_positions=storage_global_positions,
-        # Rebuild context is stream-local; only storage PID structure composes safely.
-        canonical_tensor_rebuild_invocations=set(),
-        parse_complete=True,
-        all_persistent_ids_are_pytorch_storage=all(parsed.all_persistent_ids_are_pytorch_storage for parsed in parses),
-        discarded_tracked_storage_references=any(parsed.discarded_tracked_storage_references for parsed in parses),
-        used_streaming_batch_compaction=any(parsed.used_streaming_batch_compaction for parsed in parses),
-        accepted_oversized_state_batch=any(parsed.accepted_oversized_state_batch for parsed in parses),
-    )
+    return streams
 
 
 def _pytorch_storage_keys_from_pickle_bytes(
@@ -3475,25 +3371,56 @@ def _pytorch_storage_keys_from_pickle_bytes(
     pickle_streams = _complete_pickle_stream_payloads(pickle_data)
     if pickle_streams is None:
         return _PytorchStorageReferenceParse()
-    if len(pickle_streams) > 1:
-        return _merge_pytorch_storage_reference_parses(
-            tuple(
-                _pytorch_storage_keys_from_pickle_bytes(
-                    stream_payload,
-                    opcode_budget_remaining=opcode_budget_remaining,
-                    deadline=deadline,
-                    position_offset=position_offset + stream_offset,
-                )
-                for stream_offset, stream_payload in pickle_streams
-            )
+    if len(pickle_streams) <= 1:
+        return _parse_single_pytorch_storage_stream(
+            pickle_data,
+            opcode_budget_remaining=opcode_budget_remaining,
+            max_opcodes=_PYTORCH_STORAGE_TRUST_MAX_OPCODES,
+            deadline=deadline,
+            position_offset=position_offset,
         )
 
-    return _parse_single_pytorch_storage_stream(
-        pickle_data,
-        opcode_budget_remaining=opcode_budget_remaining,
-        max_opcodes=_PYTORCH_STORAGE_TRUST_MAX_OPCODES,
-        deadline=deadline,
-        position_offset=position_offset,
+    # Retain only cumulative PID evidence. Rebuild context is local to each stream.
+    parses = (
+        _pytorch_storage_keys_from_pickle_bytes(
+            payload,
+            opcode_budget_remaining=opcode_budget_remaining,
+            deadline=deadline,
+            position_offset=position_offset + offset,
+        )
+        for offset, payload in pickle_streams
+    )
+    references: dict[str, _PytorchStorageRef] = {}
+    keys: set[str] = set()
+    positions: set[int] = set()
+    complete = all_storage = True
+    discarded = compacted = oversized = False
+    for parsed in parses:
+        # Continue charging the shared opcode budget even after a failed proof.
+        if not complete or not parsed.parse_complete:
+            complete = False
+            continue
+        for key, reference in parsed.storage_refs_by_key.items():
+            if references.setdefault(key, reference) != reference:
+                complete = False
+                break
+        keys.update(parsed.referenced_keys)
+        positions.update(parsed.storage_global_positions)
+        all_storage &= parsed.all_persistent_ids_are_pytorch_storage
+        discarded |= parsed.discarded_tracked_storage_references
+        compacted |= parsed.used_streaming_batch_compaction
+        oversized |= parsed.accepted_oversized_state_batch
+    if not complete:
+        return _PytorchStorageReferenceParse()
+    return _PytorchStorageReferenceParse(
+        referenced_keys=keys,
+        storage_refs_by_key=references,
+        storage_global_positions=positions,
+        parse_complete=True,
+        all_persistent_ids_are_pytorch_storage=all_storage,
+        discarded_tracked_storage_references=discarded,
+        used_streaming_batch_compaction=compacted,
+        accepted_oversized_state_batch=oversized,
     )
 
 
@@ -4179,39 +4106,19 @@ def _parse_single_pytorch_storage_stream(
     )
 
 
-def _pytorch_zip_storage_reference_validation_notice(
-    *,
-    source: str,
-    data_pkl_member: str,
-    message: str,
-    code: str,
-    details: dict[str, Any],
-) -> Notice:
-    return Notice(
-        message=message,
-        severity=Severity.INFO,
-        location=f"{source}:{data_pkl_member}",
-        code=code,
-        details={
-            "data_pkl_member": data_pkl_member,
-            "analysis_incomplete": True,
-            **details,
-        },
-    )
+def _zip_coverage_notice(location: str, code: str, message: str, **details: Any) -> Notice:
+    """Record an incomplete ZIP check, including its exact archive or member location."""
+    return Notice(message=message, location=location, code=code, details={**details, "analysis_incomplete": True})
 
 
 def _pytorch_zip_member_probe_notice(*, source: str, entry: zipfile.ZipInfo, error: Exception) -> Notice:
-    return Notice(
-        message=f"Could not inspect PyTorch ZIP member for hidden pickle payloads: {error!s}",
-        severity=Severity.INFO,
-        location=f"{source}:{entry.filename}",
-        code="pytorch_zip_member_probe_failed",
-        details={
-            "member_name": entry.filename,
-            "member_size": entry.file_size,
-            "exception_type": type(error).__name__,
-            "analysis_incomplete": True,
-        },
+    return _zip_coverage_notice(
+        f"{source}:{entry.filename}",
+        "pytorch_zip_member_probe_failed",
+        f"Could not inspect PyTorch ZIP member for hidden pickle payloads: {error!s}",
+        member_name=entry.filename,
+        member_size=entry.file_size,
+        exception_type=type(error).__name__,
     )
 
 
@@ -4227,15 +4134,7 @@ def _pytorch_zip_notice_report(
         source=source,
         status=ScanStatus.INCONCLUSIVE,
         verdict=SafetyVerdict.UNKNOWN,
-        notices=(
-            Notice(
-                message=message,
-                severity=Severity.INFO,
-                location=source,
-                code=code,
-                details={"container_type": "pytorch_zip", **details},
-            ),
-        ),
+        notices=(_zip_coverage_notice(source, code, message, container_type="pytorch_zip", **details),),
         coverage=CoverageSummary(
             bytes_scanned=0,
             bytes_total=size,
@@ -4258,7 +4157,6 @@ def _pytorch_zip_entry_limit_report(*, source: str, size: int, entry_count: int)
         details={
             "entry_count": entry_count,
             "max_entries": _MAX_PYTORCH_ZIP_ENTRIES,
-            "analysis_incomplete": True,
         },
     )
 
@@ -4270,22 +4168,16 @@ def _pytorch_zip_pickle_discovery_probe_budget_notice(
     probed_member_count: int,
     skipped_entries: list[zipfile.ZipInfo],
 ) -> Notice:
-    return Notice(
-        message=(
-            "PyTorch ZIP analysis stopped hidden pickle-member discovery because the archive exceeds the "
-            "standalone aggregate decompressed probe-byte budget"
-        ),
-        severity=Severity.INFO,
-        location=source,
-        code="pytorch_zip_pickle_discovery_probe_budget",
-        details={
-            "probe_bytes_read": probe_bytes_read,
-            "max_probe_bytes": _MAX_PYTORCH_ZIP_PICKLE_DISCOVERY_PROBE_BYTES,
-            "probed_member_count": probed_member_count,
-            "skipped_member_count": len(skipped_entries),
-            "skipped_members": [entry.filename for entry in skipped_entries[:10]],
-            "analysis_incomplete": True,
-        },
+    return _zip_coverage_notice(
+        source,
+        "pytorch_zip_pickle_discovery_probe_budget",
+        "PyTorch ZIP analysis stopped hidden pickle-member discovery because the archive exceeds the "
+        "standalone aggregate decompressed probe-byte budget",
+        probe_bytes_read=probe_bytes_read,
+        max_probe_bytes=_MAX_PYTORCH_ZIP_PICKLE_DISCOVERY_PROBE_BYTES,
+        probed_member_count=probed_member_count,
+        skipped_member_count=len(skipped_entries),
+        skipped_members=[entry.filename for entry in skipped_entries[:10]],
     )
 
 

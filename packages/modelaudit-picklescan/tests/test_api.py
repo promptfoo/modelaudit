@@ -3289,6 +3289,91 @@ def _write_wide_batch_with_two_storages(path: Path, first: bytes, last: bytes) -
     )
 
 
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_scan_file_matches_storage_paths_case_sensitively(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, duplicate: bool
+) -> None:
+    path = tmp_path / "prefix.pt"
+    payload = _short_binunicode(b"os") + _short_binunicode(b"system") + b"\x93)R."
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("A/version", b"3\n")
+        archive.writestr(
+            "A/data.pkl",
+            _pytorch_storage_persistent_id_payload(
+                "0", storage_name="ByteStorage", size_opcode=_pickle_binint(len(payload))
+            ),
+        )
+        archive.writestr("A/data/0", payload)
+        if duplicate:
+            with pytest.warns(UserWarning, match="Duplicate name"):
+                archive.writestr("A/data.pkl", b"N.")
+
+    class FoldedName(str):
+        def __hash__(self) -> int:
+            return hash(self.casefold())
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, str) and self.casefold() == other.casefold()
+
+    class FoldedCheckpoint(zipfile.ZipFile):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.getinfo("A/data.pkl").filename = FoldedName("A/data.pkl")
+
+    monkeypatch.setattr(zipfile, "ZipFile", FoldedCheckpoint)
+    report = scan_file(path, enrich_call_graph=False)
+    _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS)
+    _assert_critical_system_finding(report)
+
+
+def test_scan_file_keeps_indexed_storage_keys(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    path = tmp_path / "renamed.pt"
+    payload = _short_binunicode(b"os") + _short_binunicode(b"system") + b"\x93)R."
+    with zipfile.ZipFile(path, "w") as archive:
+        for root, data in (("a", bytes(4)), ("b", payload)):
+            archive.writestr(f"{root}/version", b"3\n")
+            archive.writestr(
+                f"{root}/data.pkl",
+                _pytorch_storage_persistent_id_payload(
+                    "0", storage_name="ByteStorage", size_opcode=_pickle_binint(len(data))
+                ),
+            )
+            archive.writestr(f"{root}/data/0", data)
+        archive.writestr("b/data/1", bytes(len(payload)))
+
+    original_open = zipfile.ZipFile.open
+
+    def rename_on_open(reader: zipfile.ZipFile, member: zipfile.ZipInfo, *args: Any, **kwargs: Any) -> Any:
+        if member.filename == "a/data.pkl":
+            reader.getinfo("b/data/1").filename = "b/data/0"
+        return original_open(reader, member, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", rename_on_open)
+    report = scan_file(path, enrich_call_graph=False)
+    _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS)
+    _assert_critical_system_finding(report)
+
+
+def test_scan_file_counts_each_explicit_zip_record_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    path = tmp_path / "repeated.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("archive/version", b"3\n")
+        archive.writestr("archive/data.pkl", b"N.")
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            archive.writestr("archive/data.pkl", b"cos\nsystem\n(Vecho inert\ntR.")
+
+    class RepeatedListing(zipfile.ZipFile):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.filelist.insert(1, self.filelist[1])
+
+    monkeypatch.setattr(zipfile, "ZipFile", RepeatedListing)
+    monkeypatch.setattr(package_api, "_MAX_PYTORCH_ZIP_PICKLE_MEMBERS", 2)
+    report = scan_file(path)
+    _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS)
+    _assert_critical_system_finding(report)
+
+
 def test_scan_file_bounds_expanded_probes_for_complete_proto_prefixes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -7150,6 +7235,25 @@ def test_large_storage_pid_proof_requires_complete_archive_evidence(
     _assert_storage_dangerous_call(report, archive_path)
 
 
+def test_scan_file_keeps_storage_trust_local_to_unique_checkpoint_members(tmp_path: Path) -> None:
+    path = tmp_path / "mixed.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        for prefix in ("", "nested/data/", "duplicate/"):
+            archive.writestr(f"{prefix}data/0", bytes(4))
+            archive.writestr(f"{prefix}version", "3\n")
+            archive.writestr(f"{prefix}data.pkl", _pytorch_storage_persistent_id_payload("0"))
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            archive.writestr("duplicate/data/0", b"cos\nsystem\n(S'x'\ntR.")
+
+    report = scan_file(path)
+
+    assert report.verdict == SafetyVerdict.MALICIOUS
+    _assert_storage_dangerous_call(report, path, "duplicate/data/0")
+    unresolved = [finding.location for finding in report.findings if finding.rule_code == "PERSISTENT_ID"]
+    assert len(unresolved) == 1
+    assert unresolved[0] and unresolved[0].startswith(f"{path}:duplicate/data.pkl ")
+
+
 def test_scan_file_marks_storage_reference_opcode_budget_incomplete(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -7529,6 +7633,28 @@ def test_scan_file_detects_hidden_pytorch_zip_pickle_member_without_data_pickle(
 
     _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS)
     assert list(report.metadata["pickle_files"]) == ["archive/payload"]
+    _assert_storage_dangerous_call(report, archive_path, "archive/payload")
+
+
+def test_scan_file_rechecks_provisional_pytorch_zip_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive_path = tmp_path / "late-member.pt"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("archive/version", "3\n")
+        archive.writestr("archive/clean.pkl", b"N.")
+        archive.writestr("archive/payload", b"cposix\nsystem\n(S'echo hidden'\ntR.")
+
+    is_dir = zipfile.ZipInfo.is_dir
+    # The reader only resolves the hidden member after storage validation.
+    provisional = iter((True, True, True))
+
+    def delayed(info: zipfile.ZipInfo) -> bool:
+        return (info.filename == "archive/payload" and next(provisional, False)) or is_dir(info)
+
+    monkeypatch.setattr(zipfile.ZipInfo, "is_dir", delayed)
+    report = scan_file(archive_path)
+    _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS)
     _assert_storage_dangerous_call(report, archive_path, "archive/payload")
 
 
@@ -16405,3 +16531,44 @@ def test_scan_file_deferred_probe_budget_retains_exact_skipped_order(
 def _assert_report_state(report: PickleReport, status: ScanStatus, verdict: SafetyVerdict) -> None:
     assert report.status == status, report.errors
     assert report.verdict == verdict
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_pytorch_storage_stream_merge_keeps_charging_after_conflicting_ids(conflict: bool) -> None:
+    first = _pytorch_storage_persistent_id_payload("0")
+    second = _pytorch_storage_persistent_id_payload("0", size_opcode=b"K\x02") if conflict else first
+    budget = [100]
+    payload = first + second + b"N." * 32
+    parsed = package_api._pytorch_storage_keys_from_pickle_bytes(payload, opcode_budget_remaining=budget)
+
+    assert budget == [12]  # Two twelve-opcode storage streams and 32 NONE/STOP pairs.
+    assert parsed.parse_complete is not conflict
+    assert parsed.referenced_keys == (set() if conflict else {"0"})
+    assert len(parsed.storage_global_positions) == (0 if conflict else 2)
+
+
+def test_scan_file_recognizes_data_pickle_before_provider_suffix_filter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "records.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("a/version", b"3\n")
+        archive.writestr("a/safe.pkl", b"N.")
+        archive.writestr("a/data.pkl", b"\x880cos\nsystem\n)R.")
+
+    class MemberName(str):
+        def lower(self) -> str:
+            return MemberName(super().lower())
+
+        def endswith(self, suffix: Any, *args: Any) -> bool:
+            return isinstance(suffix, str) and super().endswith(suffix, *args)
+
+    class Reader(zipfile.ZipFile):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.getinfo("a/data.pkl").filename = MemberName("a/data.pkl")
+
+    monkeypatch.setattr(zipfile, "ZipFile", Reader)
+    report = scan_file(path, enrich_call_graph=False)
+    _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS)
+    _assert_critical_system_finding(report)
