@@ -607,8 +607,29 @@ def _skip_xml_doctype_declaration(xml_prefix: bytes, start_offset: int) -> int |
     return None
 
 
+def _get_doctype_root_tag(xml_prefix: bytes, start_offset: int) -> str | None:
+    """Return the root element name declared by a DOCTYPE declaration."""
+    index = start_offset + len(b"<!DOCTYPE")
+    prefix_length = len(xml_prefix)
+    while index < prefix_length and chr(xml_prefix[index]).isspace():
+        index += 1
+
+    name_start = index
+    while index < prefix_length and xml_prefix[index : index + 1] not in b" \t\r\n\f[>":
+        index += 1
+
+    if index == name_start:
+        return None
+    # Return an XML tag's namespace-stripped local name.
+    return xml_prefix[name_start:index].decode("utf-8", "ignore").rsplit(":", 1)[-1].lower()
+
+
 def _xml_root_tag_from_prefix(xml_prefix: bytes) -> tuple[str | None, bool]:
-    """Return the normalized first XML element name and whether the probe ran out first."""
+    """Return the candidate root name and whether the probe was truncated.
+
+    A partial tag or incomplete DOCTYPE can identify malformed OpenVINO input
+    for fail-closed scanning, but cannot establish a format for generic routing.
+    """
     index = 3 if xml_prefix.startswith(b"\xef\xbb\xbf") else 0
     prefix_length = len(xml_prefix)
 
@@ -633,7 +654,7 @@ def _xml_root_tag_from_prefix(xml_prefix: bytes) -> tuple[str | None, bool]:
         if xml_prefix[index : index + len(b"<!DOCTYPE")].upper() == b"<!DOCTYPE":
             next_index = _skip_xml_doctype_declaration(xml_prefix, index)
             if next_index is None:
-                return None, True
+                return _get_doctype_root_tag(xml_prefix, index), True
             index = next_index
             continue
 
@@ -651,18 +672,16 @@ def _xml_root_tag_from_prefix(xml_prefix: bytes) -> tuple[str | None, bool]:
         tag_end += 1
     if tag_end == index + 1:
         return None, tag_end >= prefix_length
-    if tag_end >= prefix_length:
-        return None, True
 
     raw_tag = xml_prefix[index + 1 : tag_end].decode("utf-8", "ignore")
-    return raw_tag.rsplit(":", 1)[-1].lower(), False
+    return raw_tag.rsplit(":", 1)[-1].lower(), tag_end >= prefix_length
 
 
 def _detect_xml_model_format(xml_prefix: bytes, *, sample_is_prefix: bool) -> str:
     """Return a model format for recognized XML roots within a bounded prefix."""
     root_tag, prefix_exhausted_before_root = _xml_root_tag_from_prefix(xml_prefix)
-    if prefix_exhausted_before_root and sample_is_prefix:
-        return XML_MODEL_INCONCLUSIVE_FORMAT
+    if prefix_exhausted_before_root:
+        return XML_MODEL_INCONCLUSIVE_FORMAT if sample_is_prefix else "unknown"
     if root_tag is None:
         return "unknown"
     return _XML_MODEL_ROOT_FORMATS.get(root_tag, "unknown")
