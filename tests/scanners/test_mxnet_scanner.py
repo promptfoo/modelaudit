@@ -571,3 +571,79 @@ def test_mxnet_scanner_routing_uses_mxnet_scanner_for_pair_files(tmp_path: Path)
     assert params_scanner is not None
     assert symbol_scanner.name == "mxnet"
     assert params_scanner.name == "mxnet"
+
+
+def test_mxnet_nested_metadata_preserves_first_context_and_decoded_preview(tmp_path: Path) -> None:
+    path = tmp_path / "nested-symbol.json"
+    duplicate = "os.system('never run')"
+    hidden = "subprocess.run('never run')"
+    _write_symbol_file(
+        path,
+        metadata=duplicate,
+        custom_node={
+            "name": "op",
+            "op": "null",
+            "attrs": {
+                "Notes": [
+                    {"raw": base64.b64encode(duplicate.encode()).decode()},
+                    {"nested": [None, base64.b64encode(hidden.encode()).decode()]},
+                ],
+                "doc": hidden,
+            },
+        },
+    )
+    result = MXNetScanner().scan(str(path))
+    assert [c.details for c in result.checks if "Metadata Payload" in c.name] == [
+        {"context": "graph.attrs.metadata"},
+        {"context": "node:op.attrs.Notes[1].nested[1]", "decoded_preview": hidden},
+    ]
+
+
+def test_mxnet_counts_all_pathological_operators_but_samples_first_ten() -> None:
+    nodes = [{"op": "<A" * 600, "name": str(i)} for i in range(13)]
+    result = ScanResult("mxnet")
+    MXNetScanner().scan_parsed_symbol_security("graph.json", {"nodes": nodes}, result)
+    (check,) = result.checks
+    assert check.details["finding_count"] == 13
+    assert [entry["node_name"] for entry in check.details["findings"]] == [str(i) for i in range(10)]
+
+
+def test_mxnet_deep_metadata_keeps_context_without_recursion() -> None:
+    value: object = "os.system('never run')"
+    for _ in range(1200):
+        value = [value]
+    result = ScanResult("mxnet")
+    MXNetScanner().scan_parsed_symbol_security("graph.json", {"attrs": {"payload": value}}, result)
+    (check,) = result.checks
+    assert check.details["context"] == "graph.attrs.payload" + "[0]" * 1200
+
+
+@pytest.mark.parametrize("offset", [4096, 4097])
+def test_mxnet_params_signature_start_boundary(offset: int) -> None:
+    result = ScanResult("mxnet")
+    MXNetScanner().scan_params_content_security("m-0000.params", bytes(offset) + b"\x7fELF", result)
+    assert [check.details["offset"] for check in result.checks] == ([4096] if offset == 4096 else [])
+
+
+def test_mxnet_overlap_leaves_byte_accounting_to_primary_scanner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "m-0000.params"
+    path.write_bytes(b"\x7fELFcontinued")
+    monkeypatch.setattr("modelaudit.scanners.mxnet_scanner.MAX_PARAMS_READ_BYTES", 4)
+    result = ScanResult("owner")
+    result.bytes_scanned = 8
+    MXNetScanner().scan_params_file_security(str(path), result)
+    assert result.bytes_scanned == 8
+    assert [check.name for check in result.checks] == ["MXNet Params Embedded Signature Check"]
+
+
+def test_mxnet_metadata_detects_cycles_but_allows_shared_lists() -> None:
+    shared: list[object] = ["exec('never run')"]
+    result = ScanResult("mxnet")
+    payload = {"attrs": {"payload": [shared, shared]}}
+    MXNetScanner().scan_parsed_symbol_security("graph.json", payload, result)
+    assert len(result.checks) == 1
+    shared.append(shared)
+    with pytest.raises(RecursionError, match="Cycle"):
+        MXNetScanner().scan_parsed_symbol_security("graph.json", payload, result)
