@@ -1,0 +1,1 @@
+Consolidate coverage and finding aggregation. Internal per-record coverage helpers are now part of one location-aware check. Debug logs show the number of checks before and after consolidation in place of the detailed count breakdown.
