@@ -25,31 +25,11 @@ SCANNER_SELECTION_CONFIG_KEY = "scanner_selection"
 _GENERIC_CONTAINER_SCANNER_IDS = frozenset({"compressed", "rar", "sevenzip", "tar", "zip"})
 _PROTOBUF_MODEL_CANDIDATE_SCANNER_ID = "protobuf_model_candidate"
 _PROTOBUF_MODEL_CANDIDATE_ANALYZER_IDS = frozenset({"onnx", "coreml"})
-_ZIP_STRUCTURE_ROUTED_SCANNER_IDS = frozenset(
-    {
-        "executorch",
-        "keras_zip",
-        "numpy",
-        "pytorch_zip",
-        "skops",
-        "torchserve_mar",
-        "weight_distribution",
-        "zip",
-    }
-)
 _ZIP_CONTENT_ROUTED_SCANNER_IDS = frozenset(
-    {
-        "executorch",
-        "keras_zip",
-        "pytorch_zip",
-        "skops",
-        "torchserve_mar",
-        "zip",
-    }
+    {"executorch", "keras_zip", "pytorch_zip", "skops", "torchserve_mar", "zip"}
 )
-_ZIP_EXTENSION_ROUTE_OVERRIDES = {
-    "numpy": frozenset({".npz"}),
-}
+# Only NumPy and weight distribution require an extension match to inspect ZIP structure.
+_ZIP_STRUCTURE_ROUTED_SCANNER_IDS = _ZIP_CONTENT_ROUTED_SCANNER_IDS | {"numpy", "weight_distribution"}
 
 
 def scanner_catalog() -> list[dict[str, Any]]:
@@ -76,41 +56,26 @@ def split_scanner_tokens(values: Iterable[str] | str | None) -> list[str]:
     if isinstance(values, str):
         values = [values]
 
-    tokens: list[str] = []
-    for value in values:
-        for token in str(value).split(","):
-            token = token.strip()
-            if token:
-                tokens.append(token)
-    return tokens
+    return [token for value in values for part in str(value).split(",") if (token := part.strip())]
 
 
-@lru_cache(maxsize=1)
+@cache
 def _scanner_metadata() -> dict[str, dict[str, Any]]:
     """Return the static registry metadata used by hot selection paths."""
     return get_scanner_registry_metadata()
 
 
-@lru_cache(maxsize=1)
+@cache
 def _scanner_aliases() -> dict[str, str]:
     """Return canonical aliases derived from the static registry metadata."""
     aliases: dict[str, str] = {}
 
-    def add(alias: str, scanner_id: str) -> None:
-        key = alias.strip().lower().replace("_", "").replace("-", "")
-        if key:
-            aliases.setdefault(key, scanner_id)
-
     for scanner_id, scanner_info in _scanner_metadata().items():
-        add(scanner_id, scanner_id)
-
-        class_name = str(scanner_info.get("class", ""))
-        add(class_name, scanner_id)
-        if class_name.endswith("Scanner"):
-            add(class_name[: -len("Scanner")], scanner_id)
-
-    # Common user-facing aliases from docs and issue examples.
-    add("H5Scanner", "keras_h5")
+        name = str(scanner_info.get("class", ""))
+        for alias in (scanner_id, name, name.removesuffix("Scanner")):
+            if key := alias.strip().lower().replace("_", "").replace("-", ""):
+                aliases.setdefault(key, scanner_id)
+    aliases.setdefault("h5scanner", "keras_h5")
     return aliases
 
 
@@ -122,15 +87,14 @@ def resolve_scanner_ids(tokens: Iterable[str] | str | None) -> tuple[str, ...]:
     unknown: list[str] = []
 
     for token in split_scanner_tokens(tokens):
-        scanner_id = aliases.get(token.strip().lower().replace("_", "").replace("-", ""))
+        scanner_id = aliases.get(token.lower().replace("_", "").replace("-", ""))
         if scanner_id is None:
             unknown.append(token)
-            continue
-        if scanner_id not in resolved:
+        elif scanner_id not in resolved:
             resolved.append(scanner_id)
 
     if unknown:
-        candidate_ids = sorted(set(metadata.keys()) | set(aliases.values()))
+        candidate_ids = sorted(metadata.keys() | aliases.values())
         suggestions: list[str] = []
         for bad in unknown:
             close = difflib.get_close_matches(bad.lower(), candidate_ids, n=2, cutoff=0.6)
@@ -156,11 +120,14 @@ class ScannerSelectionPolicy:
 
     def allows(self, scanner_id: str | None) -> bool:
         """Return whether a canonical scanner ID may run."""
-        if scanner_id is None:
-            return False
-        if not self.active:
+        return scanner_id is not None and (not self.active or scanner_id in self.enabled_scanner_ids)
+
+    def allows_embedded(self, scanner_id: str, result: ScanResult, path: str, *, context: str) -> bool:
+        """Check a candidate embedded analysis and record the reason if it was excluded."""
+        if self.allows(scanner_id):
             return True
-        return scanner_id in self.enabled_scanner_ids
+        add_scanner_selection_skip_check(result, path, scanner_id, self, context=context)
+        return False
 
     def to_config(self) -> dict[str, Any]:
         """Return a stable, JSON-friendly config payload."""
@@ -193,25 +160,16 @@ def allows_zip_structure_analysis(policy: ScannerSelectionPolicy, path: str | No
     """Return whether a selected route may analyze ZIP structure for this path."""
     if "zip" in policy.exclude_scanner_ids:
         return False
-    selected_zip_scanner_ids = {
-        scanner_id for scanner_id in _ZIP_STRUCTURE_ROUTED_SCANNER_IDS if policy.allows(scanner_id)
-    }
-    if not selected_zip_scanner_ids or path is None or not policy.active:
-        return bool(selected_zip_scanner_ids)
-    if selected_zip_scanner_ids & _ZIP_CONTENT_ROUTED_SCANNER_IDS:
+    selected = {scanner for scanner in _ZIP_STRUCTURE_ROUTED_SCANNER_IDS if policy.allows(scanner)}
+    if not selected or path is None or not policy.active:
+        return bool(selected)
+    if selected & _ZIP_CONTENT_ROUTED_SCANNER_IDS:
         return True
-
     extension = os.path.splitext(path)[1].lower()
-    metadata = _scanner_metadata()
-    for scanner_id in selected_zip_scanner_ids:
-        scanner_info = metadata.get(scanner_id, {})
-        routed_extensions = {
-            str(value).lower()
-            for key in ("extensions", "content_routed_extensions", "scanner_only_extensions")
-            for value in scanner_info.get(key, ())
-        }
-        routed_extensions.update(_ZIP_EXTENSION_ROUTE_OVERRIDES.get(scanner_id, ()))
-        if extension in routed_extensions:
+    if extension == ".npz" and "numpy" in selected:
+        return True
+    for scanner_id in selected:
+        if extension in map(str.lower, declared_extensions(_scanner_metadata().get(scanner_id, {}))):
             return True
     return False
 
@@ -249,20 +207,24 @@ def _resolve_scanner_selection_policy_cached(
     scanners: tuple[str, ...],
     exclude_scanners: tuple[str, ...],
 ) -> ScannerSelectionPolicy:
-    all_scanner_ids = frozenset(_scanner_metadata())
-    exact_ids = frozenset(resolve_scanner_ids(scanners))
-    exclude_ids = frozenset(resolve_scanner_ids(exclude_scanners))
-    enabled = (exact_ids or all_scanner_ids) - exclude_ids
-    active = bool(exact_ids or exclude_ids)
-
-    if active and not enabled:
+    policy = _build_policy(frozenset(resolve_scanner_ids(scanners)), frozenset(resolve_scanner_ids(exclude_scanners)))
+    if policy is None:
         raise ValueError("Scanner selection does not enable any scanners")
+    return policy
 
+
+def _build_policy(exact: frozenset[str], excluded: frozenset[str]) -> ScannerSelectionPolicy | None:
+    """Resolve both fresh and serialized requests from their requested IDs."""
+    known = frozenset(_scanner_metadata())
+    enabled = (exact or known) - excluded
+    active = bool(exact or excluded)
+    if active and not enabled:
+        return None
     return ScannerSelectionPolicy(
         enabled_scanner_ids=enabled,
-        all_scanner_ids=all_scanner_ids,
-        exact_scanner_ids=exact_ids,
-        exclude_scanner_ids=exclude_ids,
+        all_scanner_ids=known,
+        exact_scanner_ids=exact,
+        exclude_scanner_ids=excluded,
         active=active,
     )
 
@@ -298,40 +260,21 @@ def policy_from_config(config: Mapping[str, Any] | None) -> ScannerSelectionPoli
 
 def _policy_from_normalized_selection(selection: Mapping[str, Any]) -> ScannerSelectionPolicy | None:
     """Rehydrate a policy from ``to_config()`` output without re-resolving aliases."""
-    active = selection.get("active")
-    enabled_values = selection.get("enabled_scanner_ids")
-    if not isinstance(active, bool) or not isinstance(enabled_values, list):
+    requested = selection.get("scanners")
+    excluded = selection.get("exclude_scanners")
+    enabled = selection.get("enabled_scanner_ids")
+    if requested is None:
+        requested = []
+    if not isinstance(requested, list) or not isinstance(excluded, list) or not isinstance(enabled, list):
         return None
-
-    all_scanner_ids = frozenset(_scanner_metadata())
-
-    def parse_ids(value: Any, *, allow_none: bool = False) -> frozenset[str] | None:
-        if value is None and allow_none:
-            return frozenset()
-        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+    known = _scanner_metadata()
+    for ids in (requested, excluded, enabled):
+        if not all(isinstance(item, str) and item in known for item in ids):
             return None
-        ids = frozenset(value)
-        return ids if ids <= all_scanner_ids else None
-
-    enabled_ids = parse_ids(enabled_values)
-    exact_ids = parse_ids(selection.get("scanners"), allow_none=True)
-    exclude_ids = parse_ids(selection.get("exclude_scanners"))
-    if enabled_ids is None or exact_ids is None or exclude_ids is None:
-        return None
-
-    expected_enabled = (exact_ids or all_scanner_ids) - exclude_ids
-    if enabled_ids != expected_enabled or active != bool(exact_ids or exclude_ids):
-        return None
-    if active and not enabled_ids:
-        return None
-
-    return ScannerSelectionPolicy(
-        enabled_scanner_ids=enabled_ids,
-        all_scanner_ids=all_scanner_ids,
-        exact_scanner_ids=exact_ids,
-        exclude_scanner_ids=exclude_ids,
-        active=active,
-    )
+    policy = _build_policy(frozenset(requested), frozenset(excluded))
+    if policy and selection.get("active") is policy.active and policy.enabled_scanner_ids == frozenset(enabled):
+        return policy
+    return None
 
 
 def normalize_scanner_selection_config(config: Mapping[str, Any] | None) -> dict[str, Any]:
