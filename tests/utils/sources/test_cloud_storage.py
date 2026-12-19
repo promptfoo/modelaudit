@@ -438,6 +438,12 @@ class TestCloudURLDetection:
                 "s3://bucket/models/model.pkl",
                 {"client_kwargs": {"endpoint_url": "https://account.r2.cloudflarestorage.com"}},
             ),
+            (
+                "https://team.s3.archive.account.r2.cloudflarestorage.com:443/models/model.pkl",
+                "s3",
+                "s3://team.s3.archive/models/model.pkl",
+                {"client_kwargs": {"endpoint_url": "https://account.r2.cloudflarestorage.com:443"}},
+            ),
             ("R2://bucket/models/model.pkl", "s3", "s3://bucket/models/model.pkl", {}),
             ("S3://bucket/models/model.pkl", "s3", "s3://bucket/models/model.pkl", {}),
             ("GS://bucket/models/model.pkl", "gcs", "gcs://bucket/models/model.pkl", {"token": "anon"}),
@@ -558,6 +564,7 @@ class TestCloudURLDetection:
     "url",
     [
         "http://bucket.s3.amazonaws.com/model.bin",
+        "http://bucket.s3-accelerate.dualstack.amazonaws.com:bad/model.bin",
         "HTTP://bucket.s3.amazonaws.com:80/model.bin?X-Amz-Signature=secret",
         "http://storage.googleapis.com/bucket/model.bin",
         "http://account.r2.cloudflarestorage.com/bucket/model.bin",
@@ -616,6 +623,7 @@ def test_routes_secure_cloud_provider_urls_with_ports(url: str, expected_protoco
     "url",
     [
         "https://bucket.s3.amazonaws.com:444/model.bin",
+        "https://bucket.s3-accelerate.dualstack.amazonaws.com:bad/model.bin",
         "https://user@bucket.s3.amazonaws.com/model.bin",
         "https://storage.googleapis.com:not-a-port/bucket/model.bin",
         "https://account.r2.cloudflarestorage.com:8443/bucket/model.bin",
