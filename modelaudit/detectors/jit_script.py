@@ -17,6 +17,7 @@ import re
 import textwrap
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
 
@@ -1685,11 +1686,6 @@ def _priority_alias_usage_lines(
     forwarded_safe_names: set[str] = set()
     runpy_member_state_spans: dict[str, list[tuple[int, int]]] = {}
     fail_closed_runpy_members: set[str] = set()
-    runpy_namespace_update_aliases: dict[str, str] = {}
-    runpy_namespace_setitem_aliases: dict[str, str] = {}
-    runpy_namespace_setdefault_aliases: dict[str, str] = {}
-    runpy_namespace_delete_aliases: dict[str, str] = {}
-    runpy_descriptor_delete_aliases: set[str] = set()
     definitely_deleted_runpy_members: set[str] = set()
     uncertain_runpy_namespace_names: set[str] = set()
     shadowed_descriptor_names: set[str] = set()
@@ -2638,11 +2634,21 @@ def _priority_alias_usage_lines(
             else:
                 shadowed_descriptor_names.add("builtins.dict")
 
+    runpy = _RunpyBindings(
+        shadowed_descriptors=shadowed_descriptor_names,
+        builtins_names=builtins_alias_names,
+        shadowed_helpers=shadowed_builtin_helper_names,
+        helpers=canonical_builtin_helper_aliases,
+        dict_aliases=builtin_dict_descriptor_aliases,
+        descriptor_updates=builtin_dict_update_aliases,
+        descriptor_setitems=builtin_dict_descriptor_setitem_aliases,
+        descriptor_defaults=builtin_dict_descriptor_setdefault_aliases,
+    )
     runpy_namespace_aliases = {
-        "update": runpy_namespace_update_aliases,
-        "setitem": runpy_namespace_setitem_aliases,
-        "setdefault": runpy_namespace_setdefault_aliases,
-        "delete": runpy_namespace_delete_aliases,
+        "update": runpy.updates,
+        "setitem": runpy.setitems,
+        "setdefault": runpy.defaults,
+        "delete": runpy.deletes,
     }
 
     runpy_member_mutators = (
@@ -2664,35 +2670,13 @@ def _priority_alias_usage_lines(
         return any(not identifiers.isdisjoint(group) for group in groups)
 
     def runpy_member_changes(statement: bytes, code_line: bytes) -> tuple[tuple[str, str] | None, str | None]:
-        members = frozenset(name.encode("utf-8") for name in relevant_binding_names)
-        deleted_runpy_member_key = _runpy_priority_deleted_member_key(
-            statement,
-            members,
-            runpy_namespace_update_aliases,
-            runpy_namespace_delete_aliases,
-            runpy_descriptor_delete_aliases,
-            builtin_dict_descriptor_aliases,
-            builtins_alias_names,
-            shadowed_descriptor_names,
-            shadowed_builtin_helper_names,
-            canonical_builtin_helper_aliases,
-        )
-        member_update = _runpy_priority_member_update_key(
-            statement,
-            code_line,
-            members,
-            runpy_namespace_update_aliases,
-            runpy_namespace_setitem_aliases,
-            runpy_namespace_setdefault_aliases,
-            shadowed_descriptor_names,
-            builtin_dict_update_aliases,
-            builtin_dict_descriptor_setitem_aliases,
-            builtin_dict_descriptor_setdefault_aliases,
-            builtins_alias_names,
-            shadowed_builtin_helper_names,
-            canonical_builtin_helper_aliases,
-        )
-        return member_update, deleted_runpy_member_key
+        tree = _parse_dedented_statement(statement.lstrip(b"\x00\xff"))
+        deleted = runpy.deleted_member(tree, relevant_binding_names)
+        update = runpy.member_update(tree, relevant_binding_names)
+        if update is None:
+            members = frozenset(name.encode("utf-8") for name in relevant_binding_names)
+            update = runpy.text_update(statement, code_line, members)
+        return update, deleted
 
     def bind_runpy_namespace_alias(name: str, owner: str, kind: str) -> None:
         # A mapping and its bound update method share the update alias table.
@@ -2712,7 +2696,7 @@ def _priority_alias_usage_lines(
 
     namespace_mutators = (
         *runpy_member_mutators,
-        runpy_descriptor_delete_aliases,
+        runpy.descriptor_deletes,
         *(bindings for _, bindings in typed_mutators),
         typed_member_descriptor_setdefault_aliases,
         typed_member_descriptor_delete_aliases,
@@ -2774,8 +2758,8 @@ def _priority_alias_usage_lines(
             typed_member_mapping_aliases.pop(binding_name, None)
             typed_member_delete_aliases.pop(binding_name, None)
             typed_member_descriptor_delete_aliases.discard(binding_name)
-            runpy_namespace_delete_aliases.pop(binding_name, None)
-            runpy_descriptor_delete_aliases.discard(binding_name)
+            runpy.deletes.pop(binding_name, None)
+            runpy.descriptor_deletes.discard(binding_name)
             builtin_dict_descriptor_aliases.discard(binding_name)
             if (owner := typed_mapping_owner(descriptor_reference)) is not None:
                 typed_member_mapping_aliases[binding_name] = owner
@@ -2789,25 +2773,21 @@ def _priority_alias_usage_lines(
                 and is_active_builtin_dict_delete_descriptor(descriptor_reference)
             ):
                 typed_member_descriptor_delete_aliases.add(binding_name)
-                runpy_descriptor_delete_aliases.add(binding_name)
+                runpy.descriptor_deletes.add(binding_name)
             if descriptor_reference in typed_member_delete_aliases:
                 typed_member_delete_aliases[binding_name] = typed_member_delete_aliases[descriptor_reference]
             if descriptor_reference in typed_member_descriptor_delete_aliases:
                 typed_member_descriptor_delete_aliases.add(binding_name)
-            if descriptor_reference in runpy_namespace_delete_aliases:
-                runpy_namespace_delete_aliases[binding_name] = runpy_namespace_delete_aliases[descriptor_reference]
-            if descriptor_reference in runpy_descriptor_delete_aliases:
-                runpy_descriptor_delete_aliases.add(binding_name)
+            if descriptor_reference in runpy.deletes:
+                runpy.deletes[binding_name] = runpy.deletes[descriptor_reference]
+            if descriptor_reference in runpy.descriptor_deletes:
+                runpy.descriptor_deletes.add(binding_name)
             bind_vars_delete_alias(statement, binding_name)
-            runpy_delete_binding = _runpy_priority_namespace_update_binding(
-                statement,
-                frozenset(name.encode("utf-8") for name in runpy_namespace_owner_names),
-                runpy_namespace_update_aliases,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
+            runpy_delete_binding = runpy.binding(
+                _parse_dedented_statement(statement.lstrip(b"\x00\xff")), runpy_namespace_owner_names
             )
             if runpy_delete_binding is not None and runpy_delete_binding[2] == "delete":
-                runpy_namespace_delete_aliases[runpy_delete_binding[0]] = runpy_delete_binding[1]
+                runpy.deletes[runpy_delete_binding[0]] = runpy_delete_binding[1]
 
         tree = _parse_replay_statement(statement)
         deleted_typed_member_keys = typed_member_delete_keys(tree)
@@ -2934,7 +2914,7 @@ def _priority_alias_usage_lines(
             typed_member_descriptor_delete_aliases,
             runpy_namespace_owner_names,
             *runpy_namespace_aliases.values(),
-            runpy_descriptor_delete_aliases,
+            runpy.descriptor_deletes,
         )
         if (
             replay_only
@@ -3623,21 +3603,15 @@ def _priority_alias_usage_lines(
                     )
                     or (
                         (b".update" in line or b"__ior__" in line)
-                        and not _python_identifier_names(code_line).isdisjoint(runpy_namespace_update_aliases)
+                        and not _python_identifier_names(code_line).isdisjoint(runpy.updates)
                     )
                     or (
                         (b"__setitem__" in line or b"setdefault" in line or b".pop" in line or b"__delitem__" in line)
-                        and not _python_identifier_names(code_line).isdisjoint(runpy_namespace_update_aliases)
+                        and not _python_identifier_names(code_line).isdisjoint(runpy.updates)
                     )
                 )
                 update_alias = (
-                    _runpy_priority_namespace_update_binding(
-                        line,
-                        frozenset(name.encode("utf-8") for name in runpy_namespace_owner_names),
-                        runpy_namespace_update_aliases,
-                        shadowed_builtin_helper_names,
-                        canonical_builtin_helper_aliases,
-                    )
+                    runpy.binding(_parse_dedented_statement(line.lstrip(b"\x00\xff")), runpy_namespace_owner_names)
                     if may_bind_namespace_update
                     else None
                 )
@@ -3759,11 +3733,11 @@ def _priority_alias_usage_lines(
                     if guard_value is True:
                         bind_vars_delete_alias(assignment_expression, binding_name)
                     if binds_delete_descriptor or (
-                        guard_value is True and forwarded_dependency in runpy_descriptor_delete_aliases
+                        guard_value is True and forwarded_dependency in runpy.descriptor_deletes
                     ):
-                        runpy_descriptor_delete_aliases.add(binding_name)
+                        runpy.descriptor_deletes.add(binding_name)
                     else:
-                        runpy_descriptor_delete_aliases.discard(binding_name)
+                        runpy.descriptor_deletes.discard(binding_name)
                     if bind_helper_alias(
                         binding_name, descriptor_reference, guard_value, line_start, line, in_context=False
                     ):
@@ -3879,9 +3853,7 @@ def _priority_alias_usage_lines(
                     alias_dependencies.add(update_alias[1])
                     alias_dependencies.update(
                         referenced_identifiers.intersection(
-                            set(runpy_namespace_update_aliases)
-                            | set(runpy_namespace_setitem_aliases)
-                            | set(runpy_namespace_setdefault_aliases)
+                            set(runpy.updates) | set(runpy.setitems) | set(runpy.defaults)
                         )
                     )
                     alias_dependencies.update(
@@ -4224,7 +4196,7 @@ def _priority_alias_usage_lines(
         member_identifiers = _python_identifier_names(member_statement)
         uses_runpy_setdefault = (
             b"setdefault" in member_statement
-            or not member_identifiers.isdisjoint(runpy_namespace_setdefault_aliases)
+            or not member_identifiers.isdisjoint(runpy.defaults)
             or not member_identifiers.isdisjoint(builtin_dict_descriptor_setdefault_aliases)
         )
         ignored_runpy_setdefault = False
@@ -4272,18 +4244,7 @@ def _priority_alias_usage_lines(
                 member_start,
                 min(member_statement_span[1], member_start + _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES),
             )
-            member_dependencies = _runpy_priority_member_update_dependency_names(
-                candidate[member_span[0] : member_span[1]],
-                member_key,
-                runpy_namespace_update_aliases,
-                runpy_namespace_setitem_aliases,
-                runpy_namespace_setdefault_aliases,
-                builtin_dict_update_aliases,
-                builtin_dict_descriptor_setitem_aliases,
-                builtin_dict_descriptor_setdefault_aliases,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
-            )
+            member_dependencies = runpy.dependencies(candidate[member_span[0] : member_span[1]], member_key)
             member_dependencies.add(owner_name)
             dependent_spans, reaches_retained_alias, overflowed = retained_state_spans(
                 member_dependencies, member_start
@@ -4300,9 +4261,9 @@ def _priority_alias_usage_lines(
                 b"__setitem__" in member_statement
                 or b"|=" in member_statement
                 or not member_identifiers.isdisjoint(
-                    set(runpy_namespace_setitem_aliases)
+                    set(runpy.setitems)
                     | builtin_dict_descriptor_setitem_aliases
-                    | set(runpy_namespace_setdefault_aliases)
+                    | set(runpy.defaults)
                     | builtin_dict_descriptor_setdefault_aliases
                 )
                 or bool(
@@ -7173,95 +7134,9 @@ def _line_is_continued_priority_name_piece(code_line: bytes, names: set[str]) ->
 _RUNPY_PRIORITY_MEMBER_NAMES = frozenset({"_run_module_as_main", "run_module", "run_path"})
 
 
-def _runpy_static_namespace_owner(
-    node: ast.AST,
-    aliases: frozenset[bytes],
-    namespace_aliases: dict[str, str] | None = None,
-    shadowed_builtin_helper_names: set[str] | None = None,
-    canonical_builtin_helper_aliases: dict[str, str] | None = None,
-) -> str | None:
-    alias_names = {alias.decode("utf-8") for alias in aliases}
-    canonical_helpers = canonical_builtin_helper_aliases or _builtin_helper_aliases("vars")
-    if isinstance(node, ast.Name) and node.id in (namespace_aliases or {}):
-        return (namespace_aliases or {})[node.id]
-    if (
-        isinstance(node, ast.Attribute)
-        and node.attr == "__dict__"
-        and isinstance(node.value, ast.Name)
-        and node.value.id in alias_names
-    ):
-        return node.value.id
-    if (
-        isinstance(node, ast.Call)
-        and (helper_reference := _simple_reference_name(node.func)) is not None
-        and _canonical_builtin_helper(helper_reference, canonical_helpers, shadowed_builtin_helper_names or set())
-        == "vars"
-        and len(node.args) == 1
-        and not node.keywords
-        and isinstance(node.args[0], ast.Name)
-        and node.args[0].id in alias_names
-    ):
-        return node.args[0].id
-    return None
-
-
 def _runpy_static_member_key(node: ast.AST) -> str | None:
     member_name = _static_getattr_member_name(node)
     return member_name if member_name in _RUNPY_PRIORITY_MEMBER_NAMES else None
-
-
-def _runpy_priority_namespace_update_binding(
-    line: bytes,
-    aliases: frozenset[bytes],
-    namespace_aliases: dict[str, str] | None = None,
-    shadowed_builtin_helper_names: set[str] | None = None,
-    canonical_builtin_helper_aliases: dict[str, str] | None = None,
-) -> tuple[str, str, str] | None:
-    tree = _parse_dedented_statement(line.lstrip(b"\x00\xff"))
-    if tree is None:
-        return None
-    for statement in _deterministically_executed_statements(tree.body):
-        if (
-            isinstance(statement, ast.Assign)
-            and len(statement.targets) == 1
-            and isinstance(statement.targets[0], ast.Name)
-        ):
-            value = statement.value
-            if isinstance(value, ast.Attribute) and value.attr in {
-                "update",
-                "__ior__",
-                "__setitem__",
-                "setdefault",
-                "pop",
-                "__delitem__",
-            }:
-                owner_name = _runpy_static_namespace_owner(
-                    value.value,
-                    aliases,
-                    namespace_aliases,
-                    shadowed_builtin_helper_names,
-                    canonical_builtin_helper_aliases,
-                )
-                if owner_name is not None:
-                    if value.attr == "__setitem__":
-                        mutator_kind = "setitem"
-                    elif value.attr == "setdefault":
-                        mutator_kind = "setdefault"
-                    elif value.attr in {"pop", "__delitem__"}:
-                        mutator_kind = "delete"
-                    else:
-                        mutator_kind = "update"
-                    return statement.targets[0].id, owner_name, mutator_kind
-            owner_name = _runpy_static_namespace_owner(
-                value,
-                aliases,
-                namespace_aliases,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
-            )
-            if owner_name is not None:
-                return statement.targets[0].id, owner_name, "mapping"
-    return None
 
 
 def _static_builtin_dict_descriptor_name(
@@ -7373,576 +7248,363 @@ def _replay_static_update_call(
             record_item(keyword.arg, keyword.value)
 
 
-def _runpy_priority_ast_member_update(
-    line: bytes,
-    aliases: frozenset[bytes],
-    update_aliases: dict[str, str],
-    setitem_aliases: dict[str, str],
-    setdefault_aliases: dict[str, str],
-    shadowed_descriptor_names: set[str],
-    descriptor_update_aliases: set[str],
-    descriptor_setitem_aliases: set[str],
-    descriptor_setdefault_aliases: set[str],
-    builtins_alias_names: set[str],
-    shadowed_builtin_helper_names: set[str],
-    canonical_builtin_helper_aliases: dict[str, str] | None = None,
-) -> tuple[str, str] | None:
-    tree = _parse_dedented_statement(line.lstrip(b"\x00\xff"))
-    if tree is None:
-        return None
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Assign, ast.Delete)):
-            for target in node.targets:
-                if isinstance(target, ast.Subscript):
-                    subscript_owner = _runpy_static_namespace_owner(
-                        target.value,
-                        aliases,
-                        update_aliases,
-                        shadowed_builtin_helper_names,
-                        canonical_builtin_helper_aliases,
-                    )
-                    member_name = _runpy_static_member_key(target.slice)
-                    if subscript_owner is not None and member_name is not None:
-                        return f"runpy.{member_name}", subscript_owner
-        if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.BitOr):
-            update_owner = _runpy_static_namespace_owner(
-                node.target,
-                aliases,
-                update_aliases,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
-            )
-            if update_owner is not None:
-                for key, _value in _runpy_static_update_items(node.value) or []:
-                    if (member_name := _runpy_static_member_key(key)) is not None:
-                        return f"runpy.{member_name}", update_owner
-        if not isinstance(node, ast.Call):
-            continue
-        helper_reference = _simple_reference_name(node.func)
-        canonical_helpers = canonical_builtin_helper_aliases or _builtin_helper_aliases("getattr", "vars", "setattr")
-        if (
-            _canonical_builtin_helper(helper_reference, canonical_helpers, shadowed_builtin_helper_names) == "setattr"
-            and len(node.args) >= 3
-            and isinstance(node.args[0], ast.Name)
-            and node.args[0].id in {alias.decode("utf-8") for alias in aliases}
-            and (member_name := _runpy_static_member_key(node.args[1])) is not None
-        ):
-            return f"runpy.{member_name}", node.args[0].id
-        descriptor_setitem_name = (
-            _static_builtin_dict_descriptor_name(
-                node.func.value,
-                builtins_alias_names,
-                shadowed_builtin_helper_names=shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases=canonical_builtin_helper_aliases,
-            )
-            if isinstance(node.func, ast.Attribute) and node.func.attr == "__setitem__"
-            else None
-        )
-        is_local_descriptor_setitem = descriptor_setitem_name == "dict" and "dict" not in shadowed_descriptor_names
-        is_builtin_descriptor_setitem = (
-            descriptor_setitem_name == "builtins.dict" and "builtins.dict" not in shadowed_descriptor_names
-        )
-        is_bound_descriptor_setitem = (
-            isinstance(node.func, ast.Name) and node.func.id in descriptor_setitem_aliases and len(node.args) >= 3
-        )
-        if (
-            (is_local_descriptor_setitem or is_builtin_descriptor_setitem) and len(node.args) >= 3
-        ) or is_bound_descriptor_setitem:
-            setitem_owner = _runpy_static_namespace_owner(
-                node.args[0],
-                aliases,
-                update_aliases,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
-            )
-            if setitem_owner is not None and (member_name := _runpy_static_member_key(node.args[1])) is not None:
-                return f"runpy.{member_name}", setitem_owner
-            continue
-        if isinstance(node.func, ast.Name) and node.func.id in setitem_aliases and len(node.args) >= 2:
-            if (member_name := _runpy_static_member_key(node.args[0])) is not None:
-                return f"runpy.{member_name}", setitem_aliases[node.func.id]
-            continue
-        descriptor_setdefault_name = (
-            _static_builtin_dict_descriptor_name(
-                node.func.value,
-                builtins_alias_names,
-                shadowed_builtin_helper_names=shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases=canonical_builtin_helper_aliases,
-            )
-            if isinstance(node.func, ast.Attribute) and node.func.attr == "setdefault"
-            else None
-        )
-        is_bound_descriptor_setdefault = (
-            isinstance(node.func, ast.Name) and node.func.id in descriptor_setdefault_aliases and len(node.args) >= 3
-        )
-        if (
-            descriptor_setdefault_name is not None
-            and descriptor_setdefault_name not in shadowed_descriptor_names
-            and len(node.args) >= 3
-        ) or is_bound_descriptor_setdefault:
-            setdefault_owner = _runpy_static_namespace_owner(
-                node.args[0],
-                aliases,
-                update_aliases,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
-            )
-            if setdefault_owner is not None and (member_name := _runpy_static_member_key(node.args[1])) is not None:
-                return f"runpy.{member_name}", setdefault_owner
-            continue
-        if isinstance(node.func, ast.Name) and node.func.id in setdefault_aliases and len(node.args) >= 2:
-            if (member_name := _runpy_static_member_key(node.args[0])) is not None:
-                return f"runpy.{member_name}", setdefault_aliases[node.func.id]
-            continue
-        call_owner: str | None = None
-        update_arguments = node.args
-        descriptor_name = (
-            _static_builtin_dict_descriptor_name(
-                node.func.value,
-                builtins_alias_names,
-                shadowed_builtin_helper_names=shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases=canonical_builtin_helper_aliases,
-            )
-            if isinstance(node.func, ast.Attribute) and node.func.attr in {"update", "__ior__"}
-            else None
-        )
-        is_local_descriptor = descriptor_name == "dict" and "dict" not in shadowed_descriptor_names
-        is_builtin_descriptor = descriptor_name == "builtins.dict" and "builtins.dict" not in shadowed_descriptor_names
-        is_bound_descriptor = (
-            isinstance(node.func, ast.Name) and node.func.id in descriptor_update_aliases and bool(node.args)
-        )
-        if ((is_local_descriptor or is_builtin_descriptor) and node.args) or is_bound_descriptor:
-            call_owner = _runpy_static_namespace_owner(
-                node.args[0],
-                aliases,
-                update_aliases,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
-            )
-            update_arguments = node.args[1:]
-        elif isinstance(node.func, ast.Attribute) and node.func.attr in {
-            "__setitem__",
-            "update",
-            "__ior__",
-            "setdefault",
-            "pop",
-            "__delitem__",
-        }:
-            call_owner = _runpy_static_namespace_owner(
-                node.func.value,
-                aliases,
-                update_aliases,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
-            )
-        elif isinstance(node.func, ast.Name):
-            call_owner = update_aliases.get(node.func.id)
-        if call_owner is None:
-            continue
-        if (
-            isinstance(node.func, ast.Attribute)
-            and node.func.attr in {"__setitem__", "setdefault", "pop", "__delitem__"}
-            and node.args
-        ):
-            member_name = _runpy_static_member_key(node.args[0])
-            if member_name is not None:
-                return f"runpy.{member_name}", call_owner
-            continue
-        if not (
-            (isinstance(node.func, ast.Attribute) and node.func.attr in {"update", "__ior__"})
-            or isinstance(node.func, ast.Name)
-        ):
-            continue
-        for argument in update_arguments:
-            for static_key_node, _value in _runpy_static_update_items(argument) or []:
-                member_name = _runpy_static_member_key(static_key_node)
-                if member_name is not None:
-                    return f"runpy.{member_name}", call_owner
-        for keyword in node.keywords:
-            if keyword.arg in _RUNPY_PRIORITY_MEMBER_NAMES:
-                return f"runpy.{keyword.arg}", call_owner
-            if keyword.arg is None and isinstance(keyword.value, ast.Dict):
-                for key_node in keyword.value.keys:
-                    if key_node is not None:
-                        member_name = _runpy_static_member_key(key_node)
-                        if member_name is not None:
-                            return f"runpy.{member_name}", call_owner
-    return None
+def _runpy_update_items(arguments: list[ast.expr], keywords: list[ast.keyword]) -> Iterator[tuple[str | None, ast.AST]]:
+    """Keep positional updates in order. Only unpack statically visible keyword keys."""
+    for argument in arguments:
+        for key, value in _runpy_static_update_items(argument) or ():
+            yield _static_getattr_member_name(key), value
+    for keyword in keywords:
+        if keyword.arg is not None:
+            yield keyword.arg, keyword.value
+        elif isinstance(keyword.value, ast.Dict):
+            for unpacked_key, value in zip(keyword.value.keys, keyword.value.values, strict=True):
+                if unpacked_key is not None:
+                    yield _static_getattr_member_name(unpacked_key), value
 
 
-def _runpy_priority_deleted_member_key(
-    line: bytes,
-    aliases: frozenset[bytes],
-    namespace_aliases: dict[str, str] | None = None,
-    delete_aliases: dict[str, str] | None = None,
-    descriptor_delete_aliases: set[str] | None = None,
-    builtin_dict_descriptor_aliases: set[str] | None = None,
-    builtins_alias_names: set[str] | None = None,
-    shadowed_descriptor_names: set[str] | None = None,
-    shadowed_builtin_helper_names: set[str] | None = None,
-    canonical_builtin_helper_aliases: dict[str, str] | None = None,
-) -> str | None:
-    tree = _parse_dedented_statement(line.lstrip(b"\x00\xff"))
-    if tree is None:
-        return None
-    alias_names = {alias.decode("utf-8") for alias in aliases}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Delete):
-            for target in node.targets:
-                if (
-                    isinstance(target, ast.Attribute)
-                    and isinstance(target.value, ast.Name)
-                    and target.value.id in alias_names
-                    and target.attr in _RUNPY_PRIORITY_MEMBER_NAMES
-                ):
-                    return f"runpy.{target.attr}"
-                if isinstance(target, ast.Subscript):
-                    owner = _runpy_static_namespace_owner(
-                        target.value,
-                        aliases,
-                        namespace_aliases,
-                        shadowed_builtin_helper_names,
-                        canonical_builtin_helper_aliases,
-                    )
-                    member_name = _runpy_static_member_key(target.slice)
-                    if owner is not None and member_name is not None:
-                        return f"runpy.{member_name}"
-        if not isinstance(node, ast.Call):
-            continue
-        helper_reference = _simple_reference_name(node.func)
-        canonical_helpers = canonical_builtin_helper_aliases or _builtin_helper_aliases("delattr")
-        shadowed_helpers = shadowed_builtin_helper_names or set()
+_RUNPY_MUTATORS = {
+    "update": "update",
+    "__ior__": "update",
+    "__setitem__": "setitem",
+    "setdefault": "setdefault",
+    "pop": "delete",
+    "__delitem__": "delete",
+}
+
+
+@dataclass
+class _RunpyBindings:
+    """Live namespace and builtin aliases for one pass over a source fragment."""
+
+    updates: dict[str, str] = field(default_factory=dict)
+    setitems: dict[str, str] = field(default_factory=dict)
+    defaults: dict[str, str] = field(default_factory=dict)
+    deletes: dict[str, str] = field(default_factory=dict)
+    descriptor_updates: set[str] = field(default_factory=set)
+    descriptor_setitems: set[str] = field(default_factory=set)
+    descriptor_defaults: set[str] = field(default_factory=set)
+    descriptor_deletes: set[str] = field(default_factory=set)
+    dict_aliases: set[str] = field(default_factory=set)
+    shadowed_descriptors: set[str] = field(default_factory=set)
+    builtins_names: set[str] = field(default_factory=set)
+    shadowed_helpers: set[str] = field(default_factory=set)
+    helpers: dict[str, str] = field(default_factory=dict)
+
+    def owner(self, node: ast.AST, aliases: set[str]) -> str | None:
+        if isinstance(node, ast.Name):
+            return self.updates.get(node.id)
+        if isinstance(node, ast.Attribute) and node.attr == "__dict__" and isinstance(node.value, ast.Name):
+            return node.value.id if node.value.id in aliases else None
         if (
-            canonical_helpers.get(helper_reference or "") == "delattr"
-            and helper_reference not in shadowed_helpers
-            and "builtins.delattr" not in shadowed_helpers
-            and len(node.args) >= 2
+            isinstance(node, ast.Call)
+            and _canonical_builtin_helper(
+                _simple_reference_name(node.func),
+                self.helpers or _builtin_helper_aliases("vars"),
+                self.shadowed_helpers,
+            )
+            == "vars"
+            and len(node.args) == 1
+            and not node.keywords
             and isinstance(node.args[0], ast.Name)
-            and node.args[0].id in alias_names
-            and (member_name := _runpy_static_member_key(node.args[1])) is not None
+            and node.args[0].id in aliases
         ):
-            return f"runpy.{member_name}"
-        if (
-            isinstance(node.func, ast.Name)
-            and node.func.id in (delete_aliases or {})
-            and node.args
-            and (member_name := _runpy_static_member_key(node.args[0])) is not None
-        ):
-            return f"runpy.{member_name}"
-        if (
-            isinstance(node.func, ast.Name)
-            and node.func.id in (descriptor_delete_aliases or set())
-            and len(node.args) >= 2
-        ):
-            owner = _runpy_static_namespace_owner(
-                node.args[0],
-                aliases,
-                namespace_aliases,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
-            )
-            member_name = _runpy_static_member_key(node.args[1])
-            if owner is not None and member_name is not None:
-                return f"runpy.{member_name}"
-        if isinstance(node.func, ast.Attribute) and node.func.attr in {"pop", "__delitem__"} and node.args:
-            owner = _runpy_static_namespace_owner(
-                node.func.value,
-                aliases,
-                namespace_aliases,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
-            )
-            member_name = _runpy_static_member_key(node.args[0])
-            if owner is not None and member_name is not None:
-                return f"runpy.{member_name}"
-            descriptor_name = _static_builtin_dict_descriptor_name(
-                node.func.value,
-                builtins_alias_names or {"builtins"},
-                builtin_dict_descriptor_aliases,
-                shadowed_builtin_helper_names=shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases=canonical_builtin_helper_aliases,
-            )
+            return node.args[0].id
+        return None
+
+    def binding(self, tree: ast.Module | None, aliases: set[str]) -> tuple[str, str, str] | None:
+        if tree is None:
+            return None
+        for statement in _deterministically_executed_statements(tree.body):
             if (
-                descriptor_name is not None
-                and descriptor_name not in (shadowed_descriptor_names or set())
-                and len(node.args) >= 2
+                not isinstance(statement, ast.Assign)
+                or len(statement.targets) != 1
+                or not isinstance(statement.targets[0], ast.Name)
             ):
-                owner = _runpy_static_namespace_owner(
-                    node.args[0],
-                    aliases,
-                    namespace_aliases,
-                    shadowed_builtin_helper_names,
-                    canonical_builtin_helper_aliases,
-                )
-                member_name = _runpy_static_member_key(node.args[1])
-                if owner is not None and member_name is not None:
-                    return f"runpy.{member_name}"
-    return None
-
-
-def _runpy_priority_member_update_key(
-    line: bytes,
-    code_line: bytes,
-    aliases: frozenset[bytes],
-    update_aliases: dict[str, str] | None = None,
-    setitem_aliases: dict[str, str] | None = None,
-    setdefault_aliases: dict[str, str] | None = None,
-    shadowed_descriptor_names: set[str] | None = None,
-    descriptor_update_aliases: set[str] | None = None,
-    descriptor_setitem_aliases: set[str] | None = None,
-    descriptor_setdefault_aliases: set[str] | None = None,
-    builtins_alias_names: set[str] | None = None,
-    shadowed_builtin_helper_names: set[str] | None = None,
-    canonical_builtin_helper_aliases: dict[str, str] | None = None,
-) -> tuple[str, str] | None:
-    ast_update = _runpy_priority_ast_member_update(
-        line,
-        aliases,
-        update_aliases or {},
-        setitem_aliases or {},
-        setdefault_aliases or {},
-        shadowed_descriptor_names or set(),
-        descriptor_update_aliases or set(),
-        descriptor_setitem_aliases or set(),
-        descriptor_setdefault_aliases or set(),
-        builtins_alias_names or {"builtins"},
-        shadowed_builtin_helper_names or set(),
-        canonical_builtin_helper_aliases,
-    )
-    if ast_update is not None:
-        return ast_update
-    if not any(member_name in line for member_name in (b"_run_module_as_main", b"run_module", b"run_path")):
-        return None
-    member_names = rb"(_run_module_as_main|run_module|run_path)"
-    for alias in aliases:
-        match = re.search(
-            rb"(?<![A-Za-z0-9_])" + re.escape(alias) + rb"\s*\.\s*" + member_names + rb"\s*(?::[^=\n]+)?=",
-            code_line,
-        )
-        if match is None:
-            match = re.search(
-                rb"\bdel\s+" + re.escape(alias) + rb"\s*\.\s*" + member_names + rb"\b",
-                code_line,
-            )
-        if match is not None:
-            return f"runpy.{match.group(1).decode('utf-8')}", alias.decode("utf-8")
-        for raw_pattern, structural_pattern in (
-            (
-                re.escape(alias) + rb"\s*\.\s*__dict__\s*\[\s*['\"]" + member_names + rb"['\"]\s*\]\s*=",
-                re.escape(alias) + rb"\s*\.\s*__dict__\s*\[\s*\]\s*=",
-            ),
-            (
-                rb"\bvars\s*\(\s*" + re.escape(alias) + rb"\s*\)\s*\[\s*['\"]" + member_names + rb"['\"]\s*\]\s*=",
-                rb"\bvars\s*\(\s*" + re.escape(alias) + rb"\s*\)\s*\[\s*\]\s*=",
-            ),
-            (
-                re.escape(alias) + rb"\s*\.\s*__dict__\s*\.\s*__setitem__\s*\(\s*['\"]" + member_names + rb"['\"]\s*,",
-                re.escape(alias) + rb"\s*\.\s*__dict__\s*\.\s*__setitem__\s*\(\s*,",
-            ),
-            (
-                rb"\bvars\s*\(\s*"
-                + re.escape(alias)
-                + rb"\s*\)\s*\.\s*__setitem__\s*\(\s*['\"]"
-                + member_names
-                + rb"['\"]\s*,",
-                rb"\bvars\s*\(\s*" + re.escape(alias) + rb"\s*\)\s*\.\s*__setitem__\s*\(\s*,",
-            ),
-            (
-                re.escape(alias)
-                + rb"\s*\.\s*__dict__\s*\.\s*update\s*\(\s*\{[^}\n]*?['\"]"
-                + member_names
-                + rb"['\"]\s*:",
-                re.escape(alias) + rb"\s*\.\s*__dict__\s*\.\s*update\s*\(",
-            ),
-            (
-                rb"\bvars\s*\(\s*"
-                + re.escape(alias)
-                + rb"\s*\)\s*\.\s*update\s*\(\s*\{[^}\n]*?['\"]"
-                + member_names
-                + rb"['\"]\s*:",
-                rb"\bvars\s*\(\s*" + re.escape(alias) + rb"\s*\)\s*\.\s*update\s*\(",
-            ),
-            (
-                re.escape(alias) + rb"\s*\.\s*__dict__\s*\.\s*update\s*\([^)\n]*?\b" + member_names + rb"\s*=",
-                re.escape(alias) + rb"\s*\.\s*__dict__\s*\.\s*update\s*\([^)\n]*?\b" + member_names + rb"\s*=",
-            ),
-            (
-                rb"\bvars\s*\(\s*"
-                + re.escape(alias)
-                + rb"\s*\)\s*\.\s*update\s*\([^)\n]*?\b"
-                + member_names
-                + rb"\s*=",
-                rb"\bvars\s*\(\s*"
-                + re.escape(alias)
-                + rb"\s*\)\s*\.\s*update\s*\([^)\n]*?\b"
-                + member_names
-                + rb"\s*=",
-            ),
-        ):
-            match = re.search(raw_pattern, line)
-            if match is not None and b"vars" in raw_pattern and "vars" in (shadowed_builtin_helper_names or set()):
                 continue
-            if match is not None and re.search(structural_pattern, code_line) is not None:
-                return f"runpy.{match.group(1).decode('utf-8')}", alias.decode("utf-8")
-    return None
+            value = statement.value
+            if isinstance(value, ast.Attribute) and value.attr in _RUNPY_MUTATORS:
+                owner = self.owner(value.value, aliases)
+                if owner is not None:
+                    return statement.targets[0].id, owner, _RUNPY_MUTATORS[value.attr]
+            owner = self.owner(value, aliases)
+            if owner is not None:
+                return statement.targets[0].id, owner, "mapping"
+        return None
 
-
-def _runpy_priority_member_update_dependency_names(
-    statement: bytes,
-    member_key: str,
-    update_aliases: dict[str, str] | None = None,
-    setitem_aliases: dict[str, str] | None = None,
-    setdefault_aliases: dict[str, str] | None = None,
-    descriptor_update_aliases: set[str] | None = None,
-    descriptor_setitem_aliases: set[str] | None = None,
-    descriptor_setdefault_aliases: set[str] | None = None,
-    shadowed_builtin_helper_names: set[str] | None = None,
-    canonical_builtin_helper_aliases: dict[str, str] | None = None,
-) -> set[str]:
-    normalized_statement = statement.lstrip(b"\x00\xff")
-    dependencies = _assignment_value_dependency_names(normalized_statement)
-    member_name = member_key.removeprefix("runpy.")
-    tree = _parse_dedented_statement(normalized_statement)
-    if tree is None:
-        return dependencies
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if (
-                    isinstance(target, ast.Subscript)
-                    and isinstance(target.value, ast.Name)
-                    and target.value.id in (update_aliases or {})
-                    and _static_getattr_member_name(target.slice) == member_name
-                ):
-                    dependencies.add(target.value.id)
-        if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.BitOr):
-            if isinstance(node.target, ast.Name) and node.target.id in (update_aliases or {}):
-                dependencies.add(node.target.id)
-            for key, value in _runpy_static_update_items(node.value) or []:
-                if _static_getattr_member_name(key) == member_name:
-                    dependencies.update(_alias_reference_root_names(value))
-        if not isinstance(node, ast.Call):
-            continue
-        helper_reference = _simple_reference_name(node.func)
-        canonical_helpers = canonical_builtin_helper_aliases or _builtin_helper_aliases("setattr")
-        if (
-            _canonical_builtin_helper(helper_reference, canonical_helpers, shadowed_builtin_helper_names or set())
-            == "setattr"
-            and len(node.args) >= 3
-            and _static_getattr_member_name(node.args[1]) == member_name
-        ):
-            if helper_reference is not None and helper_reference not in {"setattr", "builtins.setattr"}:
-                dependencies.add(helper_reference)
-            dependencies.update(_alias_reference_root_names(node.args[2]))
-        if (
-            isinstance(node.func, ast.Name)
-            and node.func.id in (setitem_aliases or {})
-            and len(node.args) >= 2
-            and _static_getattr_member_name(node.args[0]) == member_name
-        ):
-            dependencies.add(node.func.id)
-            dependencies.update(_alias_reference_root_names(node.args[1]))
-        if (
-            isinstance(node.func, ast.Name)
-            and node.func.id in (setdefault_aliases or {})
-            and len(node.args) >= 2
-            and _static_getattr_member_name(node.args[0]) == member_name
-        ):
-            dependencies.add(node.func.id)
-            dependencies.update(_alias_reference_root_names(node.args[1]))
-        if (
-            isinstance(node.func, ast.Name)
-            and node.func.id in (descriptor_setitem_aliases or set())
-            and len(node.args) >= 3
-            and _static_getattr_member_name(node.args[1]) == member_name
-        ):
-            dependencies.add(node.func.id)
-            dependencies.update(_alias_reference_root_names(node.args[2]))
-        if (
-            isinstance(node.func, ast.Name)
-            and node.func.id in (descriptor_setdefault_aliases or set())
-            and len(node.args) >= 3
-            and _static_getattr_member_name(node.args[1]) == member_name
-        ):
-            dependencies.add(node.func.id)
-            dependencies.update(_alias_reference_root_names(node.args[2]))
-        descriptor_setitem_name = (
-            _static_builtin_dict_descriptor_name(
-                node.func.value,
-                {"builtins"},
-                shadowed_builtin_helper_names=shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases=canonical_builtin_helper_aliases,
-            )
-            if isinstance(node.func, ast.Attribute) and node.func.attr in {"__setitem__", "setdefault"}
-            else None
+    def is_descriptor(self, node: ast.AST, *, deleting: bool = False) -> bool:
+        # Only deletion tracks aliases of the dict type itself.
+        name = _static_builtin_dict_descriptor_name(
+            node,
+            self.builtins_names or {"builtins"},
+            self.dict_aliases if deleting else None,
+            self.shadowed_helpers,
+            self.helpers,
         )
-        if (
-            descriptor_setitem_name is not None
-            and len(node.args) >= 3
-            and _static_getattr_member_name(node.args[1]) == member_name
-        ):
-            dependencies.update(_alias_reference_root_names(node.args[2]))
-        if (
-            isinstance(node.func, ast.Attribute)
-            and node.func.attr in {"__setitem__", "setdefault"}
-            and len(node.args) >= 2
-        ):
-            key = node.args[0]
-            if _static_getattr_member_name(key) == member_name:
-                dependencies.update(_alias_reference_root_names(node.args[1]))
-        elif (isinstance(node.func, ast.Attribute) and node.func.attr in {"update", "__ior__"}) or (
-            isinstance(node.func, ast.Name)
-            and node.func.id in {*((update_aliases or {}).keys()), *(descriptor_update_aliases or set())}
-        ):
-            if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Call):
-                helper_reference = _simple_reference_name(node.func.value.func)
-                if _canonical_builtin_helper(
-                    helper_reference, canonical_helpers, shadowed_builtin_helper_names or set()
-                ) not in {"getattr", "vars"}:
-                    dependencies.update(_alias_reference_root_names(node.func.value.func))
-            if isinstance(node.func, ast.Name) and node.func.id in (update_aliases or {}):
-                dependencies.add(node.func.id)
-            if isinstance(node.func, ast.Name) and node.func.id in (descriptor_update_aliases or set()):
-                dependencies.add(node.func.id)
-            descriptor_name = _simple_reference_name(node.func)
-            if descriptor_name is not None and descriptor_name.endswith(".dict.update"):
-                descriptor_owner = descriptor_name.removesuffix(".dict.update")
-                if descriptor_owner != "builtins":
-                    dependencies.add(descriptor_owner)
+        return name is not None and name not in self.shadowed_descriptors
+
+    def member_update(self, tree: ast.Module | None, aliases: set[str]) -> tuple[str, str] | None:
+        if tree is None:
+            return None
+        helpers = self.helpers or _builtin_helper_aliases("getattr", "vars", "setattr")
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Assign, ast.Delete)):
+                for target in node.targets:
+                    if isinstance(target, ast.Subscript):
+                        owner = self.owner(target.value, aliases)
+                        key = _runpy_static_member_key(target.slice)
+                        if owner is not None and key is not None:
+                            return f"runpy.{key}", owner
+            if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.BitOr):
+                owner = self.owner(node.target, aliases)
+                if owner is not None:
+                    for item, _ in _runpy_static_update_items(node.value) or ():
+                        if (key := _runpy_static_member_key(item)) is not None:
+                            return f"runpy.{key}", owner
+            if not isinstance(node, ast.Call):
+                continue
+            func, args = node.func, node.args
             if (
-                isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id in (update_aliases or {})
+                _canonical_builtin_helper(_simple_reference_name(func), helpers, self.shadowed_helpers) == "setattr"
+                and len(args) >= 3
+                and isinstance(args[0], ast.Name)
+                and args[0].id in aliases
+                and (key := _runpy_static_member_key(args[1])) is not None
             ):
-                dependencies.add(node.func.value.id)
-            update_arguments = (
-                node.args[1:]
+                return f"runpy.{key}", args[0].id
+
+            # Bound setters take (key, value), unbound descriptors take (mapping, key, value).
+            if isinstance(func, ast.Name):
+                if len(args) >= 3 and func.id in self.descriptor_setitems:
+                    owner, key = self.owner(args[0], aliases), _runpy_static_member_key(args[1])
+                elif len(args) >= 2 and func.id in self.setitems:
+                    owner, key = self.setitems[func.id], _runpy_static_member_key(args[0])
+                elif len(args) >= 3 and func.id in self.descriptor_defaults:
+                    owner, key = self.owner(args[0], aliases), _runpy_static_member_key(args[1])
+                elif len(args) >= 2 and func.id in self.defaults:
+                    owner, key = self.defaults[func.id], _runpy_static_member_key(args[0])
+                else:
+                    if args and func.id in self.descriptor_updates:
+                        owner, args = self.owner(args[0], aliases), args[1:]
+                    else:
+                        owner = self.updates.get(func.id)
+                    key = self.update_key(owner, args, node.keywords)
+            elif isinstance(func, ast.Attribute) and func.attr in _RUNPY_MUTATORS:
+                if func.attr in {"update", "__ior__"}:
+                    if args and self.is_descriptor(func.value):
+                        owner, args = self.owner(args[0], aliases), args[1:]
+                    else:
+                        owner = self.owner(func.value, aliases)
+                    key = self.update_key(owner, args, node.keywords)
+                elif func.attr in {"__setitem__", "setdefault"} and len(args) >= 3 and self.is_descriptor(func.value):
+                    owner, key = self.owner(args[0], aliases), _runpy_static_member_key(args[1])
+                elif args:
+                    owner, key = self.owner(func.value, aliases), _runpy_static_member_key(args[0])
+                else:
+                    continue
+            else:
+                continue
+            if owner is not None and key is not None:
+                return f"runpy.{key}", owner
+        return None
+
+    @staticmethod
+    def update_key(owner: str | None, args: list[ast.expr], keywords: list[ast.keyword]) -> str | None:
+        if owner is not None:
+            for key, _ in _runpy_update_items(args, keywords):
+                if key in _RUNPY_PRIORITY_MEMBER_NAMES:
+                    return key
+        return None
+
+    def deleted_member(self, tree: ast.Module | None, aliases: set[str]) -> str | None:
+        if tree is None:
+            return None
+        helpers = self.helpers or _builtin_helper_aliases("delattr")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Delete):
+                for target in node.targets:
+                    if (
+                        isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id in aliases
+                        and target.attr in _RUNPY_PRIORITY_MEMBER_NAMES
+                    ):
+                        return f"runpy.{target.attr}"
+                    if (
+                        isinstance(target, ast.Subscript)
+                        and self.owner(target.value, aliases) is not None
+                        and (key := _runpy_static_member_key(target.slice)) is not None
+                    ):
+                        return f"runpy.{key}"
+            if not isinstance(node, ast.Call):
+                continue
+            func, args = node.func, node.args
+            reference = _simple_reference_name(func)
+            if (
+                helpers.get(reference or "") == "delattr"
+                and reference not in self.shadowed_helpers
+                and "builtins.delattr" not in self.shadowed_helpers
+                and len(args) >= 2
+                and isinstance(args[0], ast.Name)
+                and args[0].id in aliases
+                and (key := _runpy_static_member_key(args[1])) is not None
+            ):
+                return f"runpy.{key}"
+            if isinstance(func, ast.Name):
+                if func.id in self.deletes and args and (key := _runpy_static_member_key(args[0])) is not None:
+                    return f"runpy.{key}"
+                descriptor = func.id in self.descriptor_deletes
+            elif isinstance(func, ast.Attribute) and func.attr in {"pop", "__delitem__"} and args:
                 if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr in {"update", "__ior__"}
-                    and isinstance(node.func.value, ast.Name)
-                    and node.func.value.id in {"dict", "builtins"}
-                    and node.args
+                    self.owner(func.value, aliases) is not None
+                    and (key := _runpy_static_member_key(args[0])) is not None
+                ):
+                    return f"runpy.{key}"
+                descriptor = self.is_descriptor(func.value, deleting=True)
+            else:
+                continue
+            if (
+                descriptor
+                and len(args) >= 2
+                and self.owner(args[0], aliases) is not None
+                and (key := _runpy_static_member_key(args[1])) is not None
+            ):
+                return f"runpy.{key}"
+        return None
+
+    def text_update(self, line: bytes, code_line: bytes, aliases: frozenset[bytes]) -> tuple[str, str] | None:
+        """Recover visible writes in malformed fragments. Require the same structure outside literals."""
+        if not any(name in line for name in (b"_run_module_as_main", b"run_module", b"run_path")):
+            return None
+        member = rb"(_run_module_as_main|run_module|run_path)"
+        quoted = rb"['\"]" + member + rb"['\"]"
+        update = rb"\s*\.\s*update\s*\("
+        keyword = update + rb"[^)\n]*?\b" + member + rb"\s*="
+        for alias in aliases:
+            escaped = re.escape(alias)
+            attribute = escaped + rb"\s*\.\s*" + member
+            match = re.search(rb"(?<![A-Za-z0-9_])" + attribute + rb"\s*(?::[^=\n]+)?=", code_line)
+            if match is None:
+                match = re.search(rb"\bdel\s+" + attribute + rb"\b", code_line)
+            if match is not None:
+                return f"runpy.{match.group(1).decode('utf-8')}", alias.decode("utf-8")
+
+            owners = (escaped + rb"\s*\.\s*__dict__", rb"\bvars\s*\(\s*" + escaped + rb"\s*\)")
+            for raw, structural in (
+                (rb"\s*\[\s*" + quoted + rb"\s*\]\s*=", rb"\s*\[\s*\]\s*="),
+                (rb"\s*\.\s*__setitem__\s*\(\s*" + quoted + rb"\s*,", rb"\s*\.\s*__setitem__\s*\(\s*,"),
+                (update + rb"\s*\{[^}\n]*?" + quoted + rb"\s*:", update),
+                (keyword, keyword),
+            ):
+                for owner in owners:
+                    if b"vars" in owner and "vars" in self.shadowed_helpers:
+                        continue
+                    match = re.search(owner + raw, line)
+                    if match is not None and re.search(owner + structural, code_line) is not None:
+                        return f"runpy.{match.group(1).decode('utf-8')}", alias.decode("utf-8")
+        return None
+
+    def dependencies(self, statement: bytes, member_key: str) -> set[str]:
+        """Collect all potential sources for the selected key, even when ownership is uncertain."""
+        normalized = statement.lstrip(b"\x00\xff")
+        dependencies = _assignment_value_dependency_names(normalized)
+        member_name = member_key.removeprefix("runpy.")
+        tree = _parse_dedented_statement(normalized)
+        if tree is None:
+            return dependencies
+        helpers = self.helpers or _builtin_helper_aliases("setattr")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if (
+                        isinstance(target, ast.Subscript)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id in self.updates
+                        and _static_getattr_member_name(target.slice) == member_name
+                    ):
+                        dependencies.add(target.value.id)
+            if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.BitOr):
+                if isinstance(node.target, ast.Name) and node.target.id in self.updates:
+                    dependencies.add(node.target.id)
+                for key, value in _runpy_static_update_items(node.value) or ():
+                    if _static_getattr_member_name(key) == member_name:
+                        dependencies.update(_alias_reference_root_names(value))
+            if not isinstance(node, ast.Call):
+                continue
+            func, args = node.func, node.args
+            reference = _simple_reference_name(func)
+            if (
+                _canonical_builtin_helper(reference, helpers, self.shadowed_helpers) == "setattr"
+                and len(args) >= 3
+                and _static_getattr_member_name(args[1]) == member_name
+            ):
+                if reference is not None and reference not in {"setattr", "builtins.setattr"}:
+                    dependencies.add(reference)
+                dependencies.update(_alias_reference_root_names(args[2]))
+
+            if isinstance(func, ast.Name):
+                if (
+                    (func.id in self.setitems or func.id in self.defaults)
+                    and len(args) >= 2
+                    and _static_getattr_member_name(args[0]) == member_name
+                ):
+                    dependencies.add(func.id)
+                    dependencies.update(_alias_reference_root_names(args[1]))
+                if (
+                    (func.id in self.descriptor_setitems or func.id in self.descriptor_defaults)
+                    and len(args) >= 3
+                    and _static_getattr_member_name(args[1]) == member_name
+                ):
+                    dependencies.add(func.id)
+                    dependencies.update(_alias_reference_root_names(args[2]))
+                if func.id not in self.updates and func.id not in self.descriptor_updates:
+                    continue
+                dependencies.add(func.id)
+                if func.id in self.descriptor_updates:
+                    args = args[1:]
+            elif isinstance(func, ast.Attribute) and func.attr in {"__setitem__", "setdefault"}:
+                descriptor = _static_builtin_dict_descriptor_name(
+                    func.value,
+                    {"builtins"},
+                    shadowed_builtin_helper_names=self.shadowed_helpers,
+                    canonical_builtin_helper_aliases=self.helpers,
                 )
-                or (
-                    isinstance(node.func, ast.Name)
-                    and node.func.id in (descriptor_update_aliases or set())
-                    and node.args
-                )
-                else node.args
-            )
-            for argument in update_arguments:
-                for static_member_key_node, member_value in _runpy_static_update_items(argument) or []:
-                    if _static_getattr_member_name(static_member_key_node) == member_name:
-                        dependencies.update(_alias_reference_root_names(member_value))
-            for keyword in node.keywords:
-                if keyword.arg == member_name:
-                    dependencies.update(_alias_reference_root_names(keyword.value))
-                elif keyword.arg is None and isinstance(keyword.value, ast.Dict):
-                    for member_key_node, member_value in zip(keyword.value.keys, keyword.value.values, strict=True):
-                        if member_key_node is not None and _static_getattr_member_name(member_key_node) == member_name:
-                            dependencies.update(_alias_reference_root_names(member_value))
-    return dependencies
+                if descriptor is not None and len(args) >= 3 and _static_getattr_member_name(args[1]) == member_name:
+                    dependencies.update(_alias_reference_root_names(args[2]))
+                if len(args) >= 2 and _static_getattr_member_name(args[0]) == member_name:
+                    dependencies.update(_alias_reference_root_names(args[1]))
+                continue
+            elif isinstance(func, ast.Attribute) and func.attr in {"update", "__ior__"}:
+                if isinstance(func.value, ast.Call):
+                    helper = _simple_reference_name(func.value.func)
+                    if _canonical_builtin_helper(helper, helpers, self.shadowed_helpers) not in {"getattr", "vars"}:
+                        dependencies.update(_alias_reference_root_names(func.value.func))
+                if reference is not None and reference.endswith(".dict.update"):
+                    descriptor_owner = reference.removesuffix(".dict.update")
+                    if descriptor_owner != "builtins":
+                        dependencies.add(descriptor_owner)
+                if isinstance(func.value, ast.Name):
+                    if func.value.id in self.updates:
+                        dependencies.add(func.value.id)
+                    if func.value.id in {"dict", "builtins"}:
+                        args = args[1:]
+            else:
+                continue
+            for name, item_value in _runpy_update_items(args, node.keywords):
+                if name == member_name:
+                    dependencies.update(_alias_reference_root_names(item_value))
+        return dependencies
+
+    def touches_namespace(
+        self, line: bytes, code_line: bytes, aliases: frozenset[bytes], *, include_delete: bool
+    ) -> bool:
+        names = {alias.decode("utf-8") for alias in aliases}
+        tree = _parse_dedented_statement(line.lstrip(b"\x00\xff"))
+        return (
+            self.binding(tree, names) is not None
+            or self.member_update(tree, names) is not None
+            or self.text_update(line, code_line, aliases) is not None
+            or (include_delete and self.deleted_member(tree, names) is not None)
+        )
 
 
 def _line_calls_fail_closed_runpy_member(
@@ -9121,14 +8783,9 @@ def _is_priority_prefix_context_statement(
     ):
         return True
     aliases = frozenset(name.encode("utf-8") for name in active_priority_names)
-    if (
-        aliases
-        and _runpy_priority_member_update_key(statement, _python_structural_line_bytes(statement), aliases) is not None
+    if aliases and _RunpyBindings().touches_namespace(
+        statement, _python_structural_line_bytes(statement), aliases, include_delete=True
     ):
-        return True
-    if aliases and _runpy_priority_namespace_update_binding(statement, aliases) is not None:
-        return True
-    if aliases and _runpy_priority_deleted_member_key(statement, aliases) is not None:
         return True
     if aliases:
         if descriptor_reference is not None and (
@@ -9528,6 +9185,7 @@ def _contextual_priority_framed_windows(data: bytes) -> list[tuple[bytes, bool]]
     aliases = _priority_import_aliases(full_context)
     if not aliases:
         return []
+    runpy = _RunpyBindings()
     framed_call_starts = [
         start
         for start, raw_line, structural_line in potential_framed_calls
@@ -9537,8 +9195,7 @@ def _contextual_priority_framed_windows(data: bytes) -> list[tuple[bytes, bool]]
             or _line_is_continued_priority_alias_piece(structural_line, aliases)
             or _line_starts_continued_priority_getattr(structural_line)
             or _line_parenthesis_delta(structural_line) > 0
-            or _runpy_priority_namespace_update_binding(raw_line, aliases) is not None
-            or _runpy_priority_member_update_key(raw_line, structural_line, aliases) is not None
+            or runpy.touches_namespace(raw_line, structural_line, aliases, include_delete=False)
             or (
                 _simple_late_binding_name(structural_line) is not None
                 and not _python_identifier_names(raw_line).isdisjoint({alias.decode("utf-8") for alias in aliases})
