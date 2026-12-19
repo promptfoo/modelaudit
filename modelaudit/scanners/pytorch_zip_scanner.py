@@ -30,6 +30,7 @@ from typing import Any, ClassVar, Literal
 
 from modelaudit_picklescan import api as _picklescan_api
 from modelaudit_picklescan._storage_literals import (
+    _STANDARD_BASE64,
     StorageLiteralMatcher,
     base64_token_segments,
     normalize_continuations,
@@ -123,23 +124,7 @@ _PICKLE_MEMBER_VERDICT_RANK = {
     "suspicious": 2,
     "malicious": 3,
 }
-_PICKLE_SECURITY_RELEVANT_OPCODES = frozenset(
-    {
-        "BINPERSID",
-        "BUILD",
-        "EXT1",
-        "EXT2",
-        "EXT4",
-        "GLOBAL",
-        "INST",
-        "NEWOBJ",
-        "NEWOBJ_EX",
-        "OBJ",
-        "PERSID",
-        "REDUCE",
-        "STACK_GLOBAL",
-    }
-)
+_PICKLE_SECURITY_RELEVANT_OPCODES = _picklescan_api._PICKLE_SECURITY_RELEVANT_OPCODES
 # Only these argument-free operations cannot add strings or invoke user code.
 _RAW_NESTED_INERT_STACK_GAP_RE = re.compile(
     b"[^"
@@ -168,17 +153,7 @@ _RAW_NESTED_INERT_STACK_GAP_RE = re.compile(
 
 _PICKLE_OPCODE_BYTES = frozenset(ord(opcode.code) for opcode in pickletools.opcodes)
 _PICKLE_MARK_OPCODE_BYTE = ord("(")
-_PROTO0_1_LITERAL_OPCODES = frozenset(
-    {
-        "STRING",
-        "BINSTRING",
-        "SHORT_BINSTRING",
-        "UNICODE",
-        "BINUNICODE",
-        "BINUNICODE8",
-        "SHORT_BINUNICODE",
-    }
-)
+_PROTO0_1_LITERAL_OPCODES = _picklescan_api._PROTO0_1_LITERAL_OPCODES
 _PICKLE_STRING_LITERAL_START_BYTES = b"STUVX\x8c\x8d"
 _PICKLE_BINARY_BYTE_LITERAL_OPCODES = frozenset({"BINBYTES", "SHORT_BINBYTES", "BINBYTES8", "BYTEARRAY8"})
 _PICKLE_BINARY_BYTE_LITERAL_START_BYTES = b"BC\x8e\x96"
@@ -189,7 +164,22 @@ _PICKLE_FLOAT_OPERAND_RE = re.compile(
     rb"|\.[0-9_]+(?:[eE][+-]?[0-9_]+)?|inf(?:inity)?|nan)[ \t\r\v\f]*\n",
     re.IGNORECASE,
 )
-_PICKLE_LENGTH_DELIMITED_LITERAL_START_BYTES = b"BCTXU\x8a\x8b\x8c\x8d\x8e\x96"
+# Payload length widths after the opcode. FRAME is a fixed operand when
+# masking literals, but a length when checking storage member bounds.
+_PICKLE_LENGTH_WIDTHS = {
+    ord("B"): 4,  # BINBYTES
+    ord("C"): 1,  # SHORT_BINBYTES
+    ord("T"): 4,  # BINSTRING
+    ord("X"): 4,  # BINUNICODE
+    ord("U"): 1,  # SHORT_BINSTRING
+    0x8A: 1,  # LONG1
+    0x8B: 4,  # LONG4
+    0x8C: 1,  # SHORT_BINUNICODE
+    0x8D: 8,  # BINUNICODE8
+    0x8E: 8,  # BINBYTES8
+    0x96: 8,  # BYTEARRAY8
+}
+_PICKLE_LENGTH_DELIMITED_LITERAL_START_BYTES = bytes(_PICKLE_LENGTH_WIDTHS)
 _PICKLE_FIXED_WIDTH_LITERAL_SIZES = {
     ord("J"): 4,
     ord("K"): 1,
@@ -216,10 +206,9 @@ _PICKLE_OPERAND_OR_GLOBAL_START_RE = re.compile(
     + b"])"
 )
 _PICKLE_LITERAL_OPCODES = _PROTO0_1_LITERAL_OPCODES | _PICKLE_BINARY_BYTE_LITERAL_OPCODES
-_BASE64_NESTED_LITERAL_TOKEN_RE = re.compile(
-    rb"[A-Za-z0-9+/_-][A-Za-z0-9+/_=\-\s\r\n\t!\"#$%&'()*.,:;<>?@\[\]\\^`{|}~]{7,}"
-)
-_BASE64_NESTED_LITERAL_SEPARATOR_RE = re.compile(rb"[^A-Za-z0-9+/_=-]+")
+_BASE64_NESTED_LITERAL_TOKEN_RE = _picklescan_api._BASE64_NESTED_LITERAL_TOKEN_RE
+# Drop separators and normalize URL-safe tokens without allocating a fragment per match.
+_BASE64_SEPARATORS = re.sub(rb"[A-Za-z0-9+/_=-]", b"", bytes(range(256)))
 _HEX_NESTED_LITERAL_TOKEN_RE = re.compile(rb"[0-9A-Fa-f][0-9A-Fa-f\s\r\n\t]{15,}")
 _RAW_NESTED_TEXT_SECURITY_PICKLE_START_BYTES = b"\x80(cioRbP\x82\x83\x84"
 _RAW_NESTED_BINARY_SECURITY_PICKLE_START_BYTES = b"X\x8c\x8d\x95"
@@ -242,27 +231,7 @@ _PROTO0_NAME_OPERAND_START_RE = re.compile(rb"[ci](?=[A-Za-z_\xc2-\xf4])")
 _PROTO0_GLOBAL_NAME_START_BYTES = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
 _PROTO0_GLOBAL_NAME_BYTES = _PROTO0_GLOBAL_NAME_START_BYTES | frozenset(b"0123456789.")
 _PROTO0_UTF8_NAME_START_BYTES = _PROTO0_GLOBAL_NAME_START_BYTES | frozenset(range(0xC2, 0xF5))
-_RAW_NESTED_SECURITY_PICKLE_TEXT_MARKERS = (
-    b"builtins\neval\n",
-    b"builtins\nexec\n",
-    b"__builtin__\neval\n",
-    b"__builtin__\nexec\n",
-    b"os\npopen\n",
-    b"os\nsystem\n",
-    b"nt\npopen\n",
-    b"nt\nsystem\n",
-    b"posix\npopen\n",
-    b"posix\nsystem\n",
-    b"subprocess\nPopen\n",
-    b"subprocess\ncall\n",
-    b"subprocess\ncheck_call\n",
-    b"subprocess\ncheck_output\n",
-    b"subprocess\ngetoutput\n",
-    b"subprocess\ngetstatusoutput\n",
-    b"subprocess\nrun\n",
-    b"commands\ngetoutput\n",
-    b"commands\ngetstatusoutput\n",
-)
+_RAW_NESTED_SECURITY_PICKLE_TEXT_MARKERS = _picklescan_api._RAW_NESTED_SECURITY_PICKLE_TEXT_MARKERS
 
 
 # Match a direct GLOBAL or an encoded module operand. Confirm STACK_GLOBAL's
@@ -400,13 +369,9 @@ _TORCHSCRIPT_UNSAFE_BODY_NODES: tuple[type[ast.AST], ...] = (
     ast.Yield,
     ast.YieldFrom,
 )
-_PICKLE_BINARY_PROTOCOL_PREFIXES: tuple[bytes, ...] = (
-    b"\x80\x01",
-    b"\x80\x02",
-    b"\x80\x03",
-    b"\x80\x04",
-    b"\x80\x05",
-)
+_PICKLE_BINARY_PROTOCOL_PREFIXES = _picklescan_api._PICKLE_BINARY_PROTOCOL_PREFIXES
+# Complete two-byte prefixes cannot overlap. Stop before a partial prefix at the probe boundary.
+_PICKLE_PROTOCOL_RE = re.compile(b"|".join(map(re.escape, _PICKLE_BINARY_PROTOCOL_PREFIXES)))
 _PICKLE_DISCOVERY_SHORT_PROBE_BYTES = 16
 _TRUSTED_STORAGE_PICKLE_PROBE_BYTES = 4 * 1024
 _PICKLE_FRAME_OPCODE = b"\x95"
@@ -502,6 +467,26 @@ _GlobalNameInspection = tuple[bytes, list[int]]
 
 class _StorageProbeLimit(ValueError):
     """A bounded raw-storage probe could not decide whether to route the member."""
+
+
+def _opcode_search(value: bytes, markers: bytes, end: int) -> Callable[[int], int]:
+    """Find the first marker at or after each nondecreasing start, returning end on exhaustion.
+
+    Searches may jump over entire literal spans. Keep one position per marker so an absent
+    marker or one far ahead never forces repeated scans of the same suffix.
+    """
+    positions = {bytes([marker]): -1 for marker in markers}
+
+    def next_offset(start: int) -> int:
+        if start >= end:
+            return end
+        for marker, offset in positions.items():
+            if offset < start:
+                found = value.find(marker, start, end)
+                positions[marker] = end if found < 0 else found
+        return min(positions.values())
+
+    return next_offset
 
 
 class PyTorchZipScanner(BaseScanner):
@@ -2773,56 +2758,20 @@ class PyTorchZipScanner(BaseScanner):
         candidate = sample.lstrip(PROTO0_1_IGNORABLE_TRAILING_BYTES)
         skipped_bytes = len(sample) - len(candidate)
         remaining_entry_bytes = max(0, entry_size - skipped_bytes)
-        if candidate.startswith(b"T"):
-            header_bytes = 5
-            if len(candidate) < header_bytes:
-                return None
-            declared_size = int.from_bytes(candidate[1:header_bytes], "little", signed=True)
-        elif candidate.startswith(b"X"):
-            header_bytes = 5
-            if len(candidate) < header_bytes:
-                return None
-            declared_size = int.from_bytes(candidate[1:header_bytes], "little")
-        elif candidate.startswith((b"U", bytes([0x8A]), bytes([0x8C]))):
-            header_bytes = 2
-            if len(candidate) < header_bytes:
-                return None
-            declared_size = candidate[1]
-        elif candidate.startswith(bytes([0x8B])):
-            header_bytes = 5
-            if len(candidate) < header_bytes:
-                return None
-            declared_size = int.from_bytes(candidate[1:header_bytes], "little", signed=True)
-        elif candidate.startswith(bytes([0x8D])):
-            header_bytes = 9
-            if len(candidate) < header_bytes:
-                return None
-            declared_size = int.from_bytes(candidate[1:header_bytes], "little")
-        elif candidate.startswith(b"C"):
-            header_bytes = 2
-            if len(candidate) < header_bytes:
-                return None
-            declared_size = candidate[1]
-        elif candidate.startswith(b"B"):
-            header_bytes = 5
-            if len(candidate) < header_bytes:
-                return None
-            declared_size = int.from_bytes(candidate[1:header_bytes], "little")
-        elif candidate.startswith((b"\x8e", b"\x96")):
-            header_bytes = 9
-            if len(candidate) < header_bytes:
-                return None
-            declared_size = int.from_bytes(candidate[1:header_bytes], "little")
+        if not candidate:
+            return None
+        marker = candidate[0]
+        if marker in _PICKLE_LENGTH_WIDTHS:
+            header_bytes = 1 + _PICKLE_LENGTH_WIDTHS[marker]
         elif candidate.startswith(_PICKLE_FRAME_OPCODE):
             header_bytes = _PICKLE_FRAME_OPCODE_BYTES
-            if len(candidate) < header_bytes:
-                return None
-            declared_size = int.from_bytes(candidate[1:header_bytes], "little")
         else:
             return None
-        if declared_size < 0:
-            return skipped_bytes + header_bytes
-        if declared_size <= max(0, remaining_entry_bytes - header_bytes):
+        if len(candidate) < header_bytes:
+            return None
+        # BINSTRING and LONG4 have signed lengths for this rejection check.
+        declared_size = int.from_bytes(candidate[1:header_bytes], "little", signed=marker in b"T\x8b")
+        if 0 <= declared_size <= max(0, remaining_entry_bytes - header_bytes):
             return None
         return skipped_bytes + header_bytes
 
@@ -3927,17 +3876,8 @@ class PyTorchZipScanner(BaseScanner):
                 return True
             memo_cursor = 0
             search_start_in_window = 0
-            while search_start_in_window < len(window):
-                offset = min(
-                    (
-                        found
-                        for marker in b"ghj"
-                        if (found := window.find(bytes([marker]), search_start_in_window)) >= 0
-                    ),
-                    default=-1,
-                )
-                if offset < 0:
-                    break
+            find_get = _opcode_search(window, b"ghj", len(window))
+            while (offset := find_get(search_start_in_window)) < len(window):
                 while memo_cursor < len(memo_definitions) and memo_definitions[memo_cursor][0] < offset:
                     memo_keys.add(memo_definitions[memo_cursor][1])
                     memo_cursor += 1
@@ -4003,13 +3943,8 @@ class PyTorchZipScanner(BaseScanner):
             value, search_end=search_end, work_budget_remaining=work_budget_remaining
         )
         offset = search_start
-        while offset < search_end:
-            found = min(
-                (pos for byte in b"\x81\x92\x93" if (pos := value.find(bytes([byte]), offset, search_end)) >= 0),
-                default=-1,
-            )
-            if found < 0:
-                break
+        find_stack_op = _opcode_search(value, _BINARY_SECURITY_OPCODE_REQUIRING_EXISTING_STACK_BYTES, search_end)
+        while (found := find_stack_op(offset)) < search_end:
             span = span_at(found)
             if span is not None:
                 offset = PyTorchZipScanner._raw_nested_offset_after_literal_span(value, found, span[2])
@@ -4646,13 +4581,8 @@ class PyTorchZipScanner(BaseScanner):
         span_at = PyTorchZipScanner._raw_nested_literal_span_lookup(
             value, search_end=search_limit, work_budget_remaining=work_budget_remaining
         )
-        while search_start < search_limit:
-            offset = min(
-                (found for marker in b"PQ" if (found := value.find(bytes([marker]), search_start, search_limit)) >= 0),
-                default=-1,
-            )
-            if offset < 0:
-                return False
+        find_persid = _opcode_search(value, b"PQ", search_limit)
+        while (offset := find_persid(search_start)) < search_limit:
             span = span_at(offset)
             if span is not None:
                 search_start = PyTorchZipScanner._raw_nested_offset_after_literal_span(value, offset, span[2])
@@ -4718,23 +4648,13 @@ class PyTorchZipScanner(BaseScanner):
         search_start = literal_start
         search_budget_end = min(literal_end, literal_start + _PICKLE_DISCOVERY_PADDING_PROBE_BUDGET_BYTES)
         non_persid_security_starts = bytes(set(_RAW_NESTED_SECURITY_PICKLE_START_BYTES) - {ord("P"), ord("Q")})
-        persid_markers = b"PQ"
-        while search_start < search_budget_end:
-            offset = min(
-                (
-                    found
-                    for marker in persid_markers
-                    if (found := value.find(bytes([marker]), search_start, search_budget_end)) >= 0
-                ),
-                default=-1,
-            )
-            if offset < 0:
-                return literal_end > search_budget_end
+        find_persid = _opcode_search(value, b"PQ", search_budget_end)
+        while (offset := find_persid(search_start)) < search_budget_end:
             if value[offset] == ord("P"):
                 newline = value.find(b"\n", offset + 1, literal_end)
                 if newline < 0:
                     # No later P can terminate, but Q can still begin an overlapping stream.
-                    persid_markers = b"Q"
+                    find_persid = _opcode_search(value, b"Q", search_budget_end)
                     search_start = offset + 1
                     continue
                 if (newline + 1 < literal_end and value[newline + 1] == ord(".")) or (
@@ -4742,18 +4662,11 @@ class PyTorchZipScanner(BaseScanner):
                 ):
                     return True
             candidate_end = min(literal_end, offset + _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES)
-            if value[offset] == ord("Q"):
-                signal_offset = min(
-                    (
-                        found
-                        for marker in non_persid_security_starts
-                        if (found := value.find(bytes([marker]), offset + 1, candidate_end)) >= 0
-                    ),
-                    default=-1,
-                )
-                if signal_offset < 0:
-                    search_start = candidate_end
-                    continue
+            if value[offset] == ord("Q") and not any(
+                value.find(bytes([marker]), offset + 1, candidate_end) >= 0 for marker in non_persid_security_starts
+            ):
+                search_start = candidate_end
+                continue
             if not PyTorchZipScanner._consume_raw_nested_structural_parse_budget(parse_budget_remaining):
                 return True
             candidate = value[offset:candidate_end]
@@ -5457,40 +5370,19 @@ class PyTorchZipScanner(BaseScanner):
         if marker in _PICKLE_FIXED_WIDTH_LITERAL_SIZES:
             header_bytes = 1
             literal_size = _PICKLE_FIXED_WIDTH_LITERAL_SIZES[marker]
-        elif marker in {ord("B"), ord("T"), ord("X"), 0x8B}:
-            header_bytes = 5
+        elif marker in _PICKLE_LENGTH_WIDTHS:
+            header_bytes = 1 + _PICKLE_LENGTH_WIDTHS[marker]
             if literal_opcode_start + header_bytes > len(value):
                 return None
             literal_size = int.from_bytes(
-                value[literal_opcode_start + 1 : literal_opcode_start + header_bytes],
-                "little",
+                value[literal_opcode_start + 1 : literal_opcode_start + header_bytes], "little"
             )
-        elif marker in {ord("C"), ord("U"), 0x8A, 0x8C}:
-            header_bytes = 2
-            if literal_opcode_start + header_bytes > len(value):
-                return None
-            literal_size = value[literal_opcode_start + 1]
-        elif marker in {0x8D, 0x8E, 0x96}:
-            header_bytes = 9
-            if literal_opcode_start + header_bytes > len(value):
-                return None
-            literal_size = int.from_bytes(
-                value[literal_opcode_start + 1 : literal_opcode_start + header_bytes],
-                "little",
-            )
-        elif marker == ord("S"):
-            if literal_opcode_start + 2 > len(value) or value[literal_opcode_start + 1] not in {ord("'"), ord('"')}:
-                return None
-            literal_start = literal_opcode_start + 2
-            literal_scan_limit = min(len(value), literal_start + _PICKLE_DISCOVERY_LONG_PROBE_BYTES + 1)
-            literal_end = value.find(b"\n", literal_start, literal_scan_limit)
-            if literal_end < 0:
-                return None
-            if literal_end + 1 < len(value) and value[literal_end + 1] in _PICKLE_OPCODE_BYTES:
-                return literal_opcode_start, literal_start, literal_end
-            return None
-        elif marker == ord("V"):
+        elif marker in b"SV":
             literal_start = literal_opcode_start + 1
+            if marker == ord("S"):
+                if literal_start >= len(value) or value[literal_start] not in {ord("'"), ord('"')}:
+                    return None
+                literal_start += 1
             literal_scan_limit = min(len(value), literal_start + _PICKLE_DISCOVERY_LONG_PROBE_BYTES + 1)
             literal_end = value.find(b"\n", literal_start, literal_scan_limit)
             if literal_end < 0:
@@ -6206,18 +6098,9 @@ class PyTorchZipScanner(BaseScanner):
         search_limit = min(len(value), _PICKLE_DISCOVERY_LONG_PROBE_BYTES)
         if search_end is not None:
             search_limit = min(search_limit, search_end)
+        find_extension = _opcode_search(value, _BINARY_EXTENSION_SECURITY_OPCODE_BYTES, search_limit)
         search_start = 0
-        while search_start < search_limit:
-            offset = min(
-                (
-                    found
-                    for marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES
-                    if (found := value.find(bytes([marker]), search_start, search_limit)) >= 0
-                ),
-                default=-1,
-            )
-            if offset < 0:
-                return False
+        while (offset := find_extension(search_start)) < search_limit:
             candidate_start, exhausted_budget = PyTorchZipScanner._raw_nested_extension_candidate_start(
                 value,
                 offset,
@@ -6408,21 +6291,11 @@ class PyTorchZipScanner(BaseScanner):
             return candidate_is_prefix and len(candidate) >= _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES
         if marker == ord("V"):
             return (len(candidate) == 1 and candidate_is_prefix) or b"\n" in candidate[1:] or candidate_is_prefix
-        if marker in {ord("T"), ord("X")}:
-            if len(candidate) < 5:
-                return candidate_is_prefix
-            declared_size = int.from_bytes(candidate[1:5], "little")
-            return len(candidate) - 5 >= declared_size or candidate_is_prefix
-        if marker in {ord("U"), 0x8C}:
-            if len(candidate) < 2:
-                return candidate_is_prefix
-            declared_size = candidate[1]
-            return len(candidate) - 2 >= declared_size or candidate_is_prefix
-        if marker == 0x8D:
-            if len(candidate) < 9:
-                return candidate_is_prefix
-            declared_size = int.from_bytes(candidate[1:9], "little")
-            return len(candidate) - 9 >= declared_size or candidate_is_prefix
+        if marker in b"TXU\x8c\x8d":
+            header = 1 + _PICKLE_LENGTH_WIDTHS[marker]
+            return candidate_is_prefix or (
+                len(candidate) >= header and len(candidate) - header >= int.from_bytes(candidate[1:header], "little")
+            )
         return True
 
     @staticmethod
@@ -6676,24 +6549,14 @@ class PyTorchZipScanner(BaseScanner):
     def _headerless_binary_byte_literal_has_possible_size(candidate: bytes, *, entry_size: int) -> bool:
         if not candidate or candidate[0] not in _HEADERLESS_BINARY_PICKLE_START_BYTES:
             return True
-        opcode = candidate[0]
-        if opcode in {ord("C"), 0x8C}:
-            header_bytes = 2
-        elif opcode in {ord("B"), ord("T"), ord("X")}:
-            header_bytes = 5
-        else:
-            header_bytes = 9
-        if entry_size < header_bytes + 1:
+        header = (
+            _PICKLE_FRAME_OPCODE_BYTES
+            if candidate.startswith(_PICKLE_FRAME_OPCODE)
+            else 1 + _PICKLE_LENGTH_WIDTHS[candidate[0]]
+        )
+        if entry_size < header + 1:
             return False
-        if len(candidate) < header_bytes:
-            return True
-        if opcode in {ord("C"), 0x8C}:
-            literal_size = candidate[1]
-        elif opcode in {ord("B"), ord("T"), ord("X")}:
-            literal_size = int.from_bytes(candidate[1:5], "little")
-        else:
-            literal_size = int.from_bytes(candidate[1:9], "little")
-        return header_bytes + literal_size <= entry_size
+        return len(candidate) < header or header + int.from_bytes(candidate[1:header], "little") <= entry_size
 
     @staticmethod
     def _headerless_binary_pickle_prefix_needs_more_bytes(candidate: bytes, *, candidate_is_prefix: bool) -> bool:
@@ -6738,19 +6601,14 @@ class PyTorchZipScanner(BaseScanner):
         if nested_literal_depth > _MAX_NESTED_LITERAL_SCAN_DEPTH:
             return True
         for match in _BASE64_NESTED_LITERAL_TOKEN_RE.finditer(value):
-            token = _BASE64_NESTED_LITERAL_SEPARATOR_RE.sub(b"", match.group(0)).translate(
-                bytes.maketrans(b"-_", b"+/")
-            )
+            token = match.group().translate(_STANDARD_BASE64, _BASE64_SEPARATORS)
             token_segments = base64_token_segments(token)
             if token_segments is None:
                 return True
             for token_start, token_end in token_segments:
-                candidate_token = token[token_start:token_end]
+                candidate_token = token[token_start:token_end].rstrip(b"=")
                 for shift in range(min(4, len(candidate_token))):
                     shifted_token = candidate_token[shift:]
-                    shifted_token = shifted_token.rstrip(b"=")
-                    if not shifted_token:
-                        continue
                     shifted_token += b"=" * (-len(shifted_token) % 4)
                     try:
                         decoded = base64.b64decode(shifted_token, validate=True)
@@ -6766,7 +6624,7 @@ class PyTorchZipScanner(BaseScanner):
                     ):
                         return True
         for match in _HEX_NESTED_LITERAL_TOKEN_RE.finditer(value):
-            compact = re.sub(rb"\s+", b"", match.group(0))
+            compact = match.group().translate(None, b" \t\r\n\v\f")
             for shift in range(min(2, len(compact))):
                 shifted_token = compact[shift:]
                 shifted_token = shifted_token[: len(shifted_token) - (len(shifted_token) % 2)]
