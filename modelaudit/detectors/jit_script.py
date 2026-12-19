@@ -1852,14 +1852,15 @@ def _priority_alias_usage_lines(
             return None
         return late_definitions[name][definition_index]
 
-    def mapping_owner(node: ast.AST) -> str | None:
+    def mapping_owner(node: ast.AST, owners: Collection[str] = retained_alias_names) -> str | None:
         if isinstance(node, ast.Name):
-            return typed_member_mapping_aliases.get(node.id)
+            owner = typed_member_mapping_aliases.get(node.id)
+            return owner if owner in owners else None
         if (
             isinstance(node, ast.Attribute)
             and node.attr == "__dict__"
             and isinstance(node.value, ast.Name)
-            and node.value.id in retained_alias_names
+            and node.value.id in owners
         ):
             return node.value.id
         if (
@@ -1867,7 +1868,7 @@ def _priority_alias_usage_lines(
             and is_active_builtin_helper(_simple_reference_name(node.func), "vars")
             and len(node.args) == 1
             and isinstance(node.args[0], ast.Name)
-            and node.args[0].id in retained_alias_names
+            and node.args[0].id in owners
         ):
             return node.args[0].id
         return None
@@ -1930,140 +1931,152 @@ def _priority_alias_usage_lines(
             if tracked is not None:
                 tracked_keys.add(tracked)
 
-        if tree is None:
-            return tracked_keys
+        if tree is not None:
+            tracked_keys.update(typed_member_writes(tree, deleted_members=deleted_members))
+        return tracked_keys
 
-        def static_member_reference(owner: str | None, key: ast.AST | None) -> str | None:
+    def typed_member_writes(
+        tree: ast.Module, *, deleted_members: Collection[str] = (), proof_keys: set[str] | None = None
+    ) -> dict[str, bool]:
+        """Discover possible writes, or prove which members are assigned only print.
+
+        Discovery includes incomplete calls and unpacking. The proof can see a
+        wider statement and checks actual values for all requested keys at once.
+        """
+        proving = proof_keys is not None
+        owners = {key.partition(".")[0] for key in proof_keys} if proof_keys is not None else retained_alias_names
+        writes: dict[str, bool] = {}
+        # One name may have overlapping alias interpretations. For a given call
+        # the first matching alias takes precedence for each member in the proof.
+        handled_by_alias: set[str] = set()
+
+        def record(
+            owner: str | None,
+            key: str | ast.AST | None,
+            value: ast.AST | None,
+            *,
+            default: bool = False,
+            alias: bool = False,
+        ) -> None:
             if owner is None or key is None:
-                return None
-            member_name = _static_getattr_member_name(key)
-            return (
-                f"{owner}.{member_name}"
-                if member_name is not None and member_name in _TYPED_STATE_MEMBER_NAMES
-                else None
-            )
+                return
+            member = key if isinstance(key, str) else _static_getattr_member_name(key)
+            if member not in _TYPED_STATE_MEMBER_NAMES:
+                return
+            reference = f"{owner}.{member}"
+            if proof_keys is None:
+                if not default or reference in deleted_members:
+                    writes[reference] = False
+            elif reference in proof_keys and reference not in handled_by_alias:
+                is_print = isinstance(value, ast.Name) and value.id == "print"
+                writes[reference] = writes.get(reference, True) and is_print
+                if alias:
+                    handled_by_alias.add(reference)
 
-        def record_target(target: ast.AST) -> None:
+        def record_target(target: ast.AST, value: ast.AST | None) -> None:
             if isinstance(target, (ast.Tuple, ast.List)):
-                for element in target.elts:
-                    record_target(element)
-                return
-            if isinstance(target, ast.Starred):
-                record_target(target.value)
-                return
-            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
-                tracked = tracked_reference(target.value.id.encode("utf-8"), target.attr.encode("utf-8"))
-                if tracked is not None:
-                    tracked_keys.add(tracked)
+                if not proving:
+                    for element in target.elts:
+                        record_target(element, None)
+                elif isinstance(value, (ast.Tuple, ast.List)):
+                    for element, item in zip(target.elts, value.elts, strict=False):
+                        record_target(element, item)
+            elif isinstance(target, ast.Starred) and not proving:
+                record_target(target.value, None)
+            elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id in owners:
+                record(target.value.id, target.attr, value)
             elif isinstance(target, ast.Subscript):
-                static_reference = static_member_reference(mapping_owner(target.value), target.slice)
-                if static_reference is not None:
-                    tracked_keys.add(static_reference)
+                record(mapping_owner(target.value, owners), target.slice, value)
 
-        def record_call(node: ast.Call) -> None:
-            if isinstance(node.func, ast.Attribute) and node.func.attr in {"__setitem__", "setdefault"} and node.args:
-                static_reference = static_member_reference(mapping_owner(node.func.value), node.args[0])
-                if static_reference is not None and (
-                    node.func.attr != "setdefault" or static_reference in deleted_members
-                ):
-                    tracked_keys.add(static_reference)
-            helper_reference = _simple_reference_name(node.func)
+        def record_update(owner: str, argument: ast.AST) -> None:
+            for key, value in _runpy_static_update_items(argument) or []:
+                record(owner, key, value)
+
+        def record_call(call: ast.Call) -> None:
+            func, args = call.func, call.args
             if (
-                is_active_builtin_helper(helper_reference, "setattr")
-                and len(node.args) >= 2
-                and isinstance(node.args[0], ast.Name)
+                is_active_builtin_helper(_simple_reference_name(func), "setattr")
+                and len(args) >= 2
+                and isinstance(args[0], ast.Name)
             ):
-                static_reference = static_member_reference(node.args[0].id, node.args[1])
-                if static_reference is not None:
-                    tracked_keys.add(static_reference)
-            if (
-                isinstance(node.func, ast.Name)
-                and node.func.id in typed_member_setdefault_aliases
-                and len(node.args) >= 2
-            ):
-                static_reference = static_member_reference(typed_member_setdefault_aliases[node.func.id], node.args[0])
-                if static_reference is not None and static_reference in deleted_members:
-                    tracked_keys.add(static_reference)
-            if isinstance(node.func, ast.Name) and node.func.id in typed_member_setitem_aliases and len(node.args) >= 2:
-                static_reference = static_member_reference(typed_member_setitem_aliases[node.func.id], node.args[0])
-                if static_reference is not None:
-                    tracked_keys.add(static_reference)
-            if (
-                isinstance(node.func, ast.Name)
-                and node.func.id in typed_member_descriptor_setdefault_aliases
-                and len(node.args) >= 3
-            ):
-                static_reference = static_member_reference(mapping_owner(node.args[0]), node.args[1])
-                if static_reference is not None and static_reference in deleted_members:
-                    tracked_keys.add(static_reference)
-            update_owner: str | None = None
-            update_arguments = node.args
-            if isinstance(node.func, ast.Name) and node.func.id in typed_member_update_aliases:
-                update_owner = typed_member_update_aliases[node.func.id]
-            if isinstance(node.func, ast.Attribute) and node.func.attr in {
-                "update",
-                "__ior__",
-                "__setitem__",
-                "setdefault",
-            }:
-                update_owner = mapping_owner(node.func.value)
-                descriptor_name = _simple_reference_name(node.func.value)
+                if len(args) >= 3:
+                    record(args[0].id, args[1], args[2], alias=True)
+                elif not proving:
+                    record(args[0].id, args[1], None)
+            if isinstance(func, ast.Name):
+                name = func.id
+                if len(args) >= 2:
+                    record(typed_member_setdefault_aliases.get(name), args[0], args[1], default=True, alias=True)
+                    if name in typed_member_setitem_aliases:
+                        record(typed_member_setitem_aliases[name], args[0], args[1])
+                        if proving:
+                            return
+                if name in typed_member_descriptor_setdefault_aliases and len(args) >= 3:
+                    record(mapping_owner(args[0], owners), args[1], args[2], default=True, alias=True)
+                update_owner = typed_member_update_aliases.get(name)
+                if update_owner is not None and update_owner in owners:
+                    record_mapping_call(update_owner, "update", args, call.keywords)
+            elif isinstance(func, ast.Attribute) and func.attr in {"update", "__ior__", "__setitem__", "setdefault"}:
+                owner = mapping_owner(func.value, owners)
+                if owner is not None:
+                    record_mapping_call(owner, func.attr, args, call.keywords)
+                    if not proving or len(owners) == 1:
+                        return
+                descriptor = _simple_reference_name(func.value)
                 if (
-                    update_owner is None
-                    and descriptor_name in builtin_dict_descriptor_aliases
-                    and descriptor_name not in shadowed_descriptor_names | uncertain_descriptor_names
-                    and node.args
+                    args
+                    and descriptor in builtin_dict_descriptor_aliases
+                    and descriptor not in shadowed_descriptor_names | uncertain_descriptor_names
                 ):
-                    update_owner = mapping_owner(node.args[0])
-                    update_arguments = node.args[1:]
-            if update_owner is None:
+                    other = mapping_owner(args[0], owners)
+                    if other is not None and other != owner:
+                        record_mapping_call(other, func.attr, args[1:], call.keywords, descriptor=True)
+
+        def record_mapping_call(
+            owner: str, method: str, args: list[ast.expr], keywords: list[ast.keyword], *, descriptor: bool = False
+        ) -> None:
+            if method in {"__setitem__", "setdefault"}:
+                if len(args) >= 2:
+                    record(owner, args[0], args[1], default=method == "setdefault")
+                elif args and not descriptor and not proving:
+                    record(owner, args[0], None, default=method == "setdefault")
                 return
-            if isinstance(node.func, ast.Attribute) and node.func.attr in {"__setitem__", "setdefault"}:
-                if len(update_arguments) >= 2:
-                    static_reference = static_member_reference(update_owner, update_arguments[0])
-                    if static_reference is not None and (
-                        node.func.attr == "__setitem__" or static_reference in deleted_members
-                    ):
-                        tracked_keys.add(static_reference)
-                return
-            for argument in update_arguments:
-                for static_key_node, _value in _runpy_static_update_items(argument) or []:
-                    static_reference = static_member_reference(update_owner, static_key_node)
-                    if static_reference is not None:
-                        tracked_keys.add(static_reference)
-            for keyword in node.keywords:
+            for argument in args:
+                record_update(owner, argument)
+            for keyword in keywords:
                 if keyword.arg is not None:
-                    static_reference = tracked_reference(update_owner.encode("utf-8"), keyword.arg.encode("utf-8"))
-                    if static_reference is not None:
-                        tracked_keys.add(static_reference)
+                    record(owner, keyword.arg, keyword.value)
                 elif isinstance(keyword.value, ast.Dict):
-                    for static_keyword_key_node in keyword.value.keys:
-                        static_reference = static_member_reference(update_owner, static_keyword_key_node)
-                        if static_reference is not None:
-                            tracked_keys.add(static_reference)
+                    for key, value in zip(keyword.value.keys, keyword.value.values, strict=True):
+                        record(owner, key, value)
 
         for ast_statement in _deterministically_executed_statements(tree.body):
             if isinstance(ast_statement, ast.Assign):
                 for target in ast_statement.targets:
-                    record_target(target)
+                    record_target(target, ast_statement.value)
             elif isinstance(ast_statement, ast.AnnAssign):
-                record_target(ast_statement.target)
-            elif isinstance(ast_statement, ast.AugAssign) and isinstance(ast_statement.op, ast.BitOr):
-                augmented_owner = mapping_owner(ast_statement.target)
-                if augmented_owner is not None:
-                    for key, _value in _runpy_static_update_items(ast_statement.value) or []:
-                        static_reference = static_member_reference(augmented_owner, key)
-                        if static_reference is not None:
-                            tracked_keys.add(static_reference)
+                record_target(ast_statement.target, ast_statement.value)
+            elif (
+                isinstance(ast_statement, ast.AugAssign)
+                and isinstance(ast_statement.op, ast.BitOr)
+                and (owner := mapping_owner(ast_statement.target, owners)) is not None
+            ):
+                record_update(owner, ast_statement.value)
             elif (
                 isinstance(ast_statement, (ast.For, ast.AsyncFor))
                 and _static_late_iter_truth(ast_statement.iter) is not False
             ):
-                record_target(ast_statement.target)
+                loop_value = (
+                    ast_statement.iter.elts[0]
+                    if isinstance(ast_statement.iter, (ast.List, ast.Tuple)) and len(ast_statement.iter.elts) == 1
+                    else None
+                )
+                record_target(ast_statement.target, loop_value)
             elif isinstance(ast_statement, (ast.With, ast.AsyncWith)):
                 for item in ast_statement.items:
-                    if item.optional_vars is not None:
-                        record_target(item.optional_vars)
+                    if item.optional_vars is None:
+                        continue
+                    record_target(item.optional_vars, None)
             for value in _deterministically_evaluated_statement_expressions(
                 ast_statement, evaluate_annotations=not deferred_annotations
             ):
@@ -2071,7 +2084,8 @@ def _priority_alias_usage_lines(
                     value, eager_generator_consumers=canonical_eager_generator_consumer_aliases
                 ):
                     record_call(call)
-        return tracked_keys
+                    handled_by_alias.clear()
+        return writes
 
     def typed_member_delete_keys(tree: ast.Module | None) -> set[str]:
         if tree is None:
@@ -2154,181 +2168,21 @@ def _priority_alias_usage_lines(
         signatures = typed_member_state_signatures.get(reference, [])
         return tuple(signatures[: len(spans)])
 
-    def typed_member_state_is_proven_safe(tree: ast.Module | None, offset: int, reference: str) -> bool:
-        if tree is None or "print" in shadowed_truthy_builtin_names:
-            return False
-        owner, _separator, member = reference.partition(".")
+    print_assignment = re.compile(rb"(?m)(?<![.\w])print\s*(?::[^=\n]+)?=")
 
-        def is_builtin_print(node: ast.AST | None) -> bool:
-            return (
-                isinstance(node, ast.Name)
-                and node.id == "print"
-                and "print" not in late_definitions
-                and "print" not in fail_closed_dangerous_names
-                and "print" not in forwarded_rule_codes
-                and re.search(rb"(?m)(?<![.\w])print\s*(?::[^=\n]+)?=", candidate[:offset]) is None
-            )
-
-        def is_tracked_member_key(node: ast.AST | None) -> bool:
-            return node is not None and _static_getattr_member_name(node) == member
-
-        def mapping_targets_owner(node: ast.AST) -> bool:
-            if isinstance(node, ast.Name):
-                return typed_member_mapping_aliases.get(node.id) == owner
-            return (
-                isinstance(node, ast.Attribute)
-                and node.attr == "__dict__"
-                and isinstance(node.value, ast.Name)
-                and node.value.id == owner
-            ) or (
-                isinstance(node, ast.Call)
-                and is_active_builtin_helper(_simple_reference_name(node.func), "vars")
-                and len(node.args) == 1
-                and isinstance(node.args[0], ast.Name)
-                and node.args[0].id == owner
-            )
-
-        tracked_values: list[ast.AST | None] = []
-
-        def record_target_value(target: ast.AST, value: ast.AST | None) -> None:
-            if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
-                for element, element_value in zip(target.elts, value.elts, strict=False):
-                    record_target_value(element, element_value)
-                return
-            if isinstance(target, ast.Starred):
-                return
-            if (
-                isinstance(target, ast.Attribute)
-                and isinstance(target.value, ast.Name)
-                and target.value.id == owner
-                and target.attr == member
-            ) or (
-                isinstance(target, ast.Subscript)
-                and mapping_targets_owner(target.value)
-                and is_tracked_member_key(target.slice)
-            ):
-                tracked_values.append(value)
-
-        def record_call(call: ast.Call) -> None:
-            if (
-                is_active_builtin_helper(_simple_reference_name(call.func), "setattr")
-                and len(call.args) >= 3
-                and isinstance(call.args[0], ast.Name)
-                and call.args[0].id == owner
-                and is_tracked_member_key(call.args[1])
-            ):
-                tracked_values.append(call.args[2])
-                return
-            if (
-                isinstance(call.func, ast.Name)
-                and call.func.id in typed_member_setdefault_aliases
-                and len(call.args) >= 2
-                and typed_member_setdefault_aliases[call.func.id] == owner
-                and is_tracked_member_key(call.args[0])
-            ):
-                tracked_values.append(call.args[1])
-                return
-            if isinstance(call.func, ast.Name) and call.func.id in typed_member_setitem_aliases and len(call.args) >= 2:
-                if typed_member_setitem_aliases[call.func.id] == owner and is_tracked_member_key(call.args[0]):
-                    tracked_values.append(call.args[1])
-                return
-            if (
-                isinstance(call.func, ast.Name)
-                and call.func.id in typed_member_descriptor_setdefault_aliases
-                and len(call.args) >= 3
-                and mapping_targets_owner(call.args[0])
-                and is_tracked_member_key(call.args[1])
-            ):
-                tracked_values.append(call.args[2])
-                return
-            if (
-                isinstance(call.func, ast.Attribute)
-                and call.func.attr in {"__setitem__", "setdefault"}
-                and len(call.args) >= 2
-                and mapping_targets_owner(call.func.value)
-                and is_tracked_member_key(call.args[0])
-            ):
-                tracked_values.append(call.args[1])
-                return
-            update_owner_matches = False
-            update_arguments = call.args
-            if isinstance(call.func, ast.Name) and call.func.id in typed_member_update_aliases:
-                update_owner_matches = typed_member_update_aliases[call.func.id] == owner
-            if isinstance(call.func, ast.Attribute) and call.func.attr in {
-                "update",
-                "__ior__",
-                "__setitem__",
-                "setdefault",
-            }:
-                update_owner_matches = mapping_targets_owner(call.func.value)
-                descriptor_name = _simple_reference_name(call.func.value)
-                if (
-                    not update_owner_matches
-                    and descriptor_name in builtin_dict_descriptor_aliases
-                    and descriptor_name not in shadowed_descriptor_names | uncertain_descriptor_names
-                    and call.args
-                ):
-                    update_owner_matches = mapping_targets_owner(call.args[0])
-                    update_arguments = call.args[1:]
-            if not update_owner_matches:
-                return
-            if isinstance(call.func, ast.Attribute) and call.func.attr in {"__setitem__", "setdefault"}:
-                if len(update_arguments) >= 2 and is_tracked_member_key(update_arguments[0]):
-                    tracked_values.append(update_arguments[1])
-                return
-            for argument in update_arguments:
-                tracked_values.extend(
-                    value for key, value in _runpy_static_update_items(argument) or [] if is_tracked_member_key(key)
-                )
-            for keyword in call.keywords:
-                if keyword.arg == member:
-                    tracked_values.append(keyword.value)
-                elif keyword.arg is None and isinstance(keyword.value, ast.Dict):
-                    tracked_values.extend(
-                        value
-                        for key, value in zip(keyword.value.keys, keyword.value.values, strict=True)
-                        if is_tracked_member_key(key)
-                    )
-
-        for ast_statement in _deterministically_executed_statements(tree.body):
-            if isinstance(ast_statement, ast.Assign):
-                for target in ast_statement.targets:
-                    record_target_value(target, ast_statement.value)
-            elif isinstance(ast_statement, ast.AnnAssign):
-                record_target_value(ast_statement.target, ast_statement.value)
-            elif (
-                isinstance(ast_statement, ast.AugAssign)
-                and isinstance(ast_statement.op, ast.BitOr)
-                and mapping_targets_owner(ast_statement.target)
-            ):
-                tracked_values.extend(
-                    value
-                    for key, value in _runpy_static_update_items(ast_statement.value) or []
-                    if is_tracked_member_key(key)
-                )
-            elif (
-                isinstance(ast_statement, (ast.For, ast.AsyncFor))
-                and _static_late_iter_truth(ast_statement.iter) is not False
-            ):
-                loop_value = (
-                    ast_statement.iter.elts[0]
-                    if isinstance(ast_statement.iter, (ast.List, ast.Tuple)) and len(ast_statement.iter.elts) == 1
-                    else None
-                )
-                record_target_value(ast_statement.target, loop_value)
-            elif isinstance(ast_statement, (ast.With, ast.AsyncWith)):
-                for item in ast_statement.items:
-                    if item.optional_vars is None:
-                        continue
-                    record_target_value(item.optional_vars, None)
-            for value in _deterministically_evaluated_statement_expressions(
-                ast_statement, evaluate_annotations=not deferred_annotations
-            ):
-                for call in _deterministically_executed_expression_calls(
-                    value, eager_generator_consumers=canonical_eager_generator_consumer_aliases
-                ):
-                    record_call(call)
-        return bool(tracked_values) and all(is_builtin_print(value) for value in tracked_values)
+    def proven_print_writes(tree: ast.Module | None, offset: int, keys: set[str]) -> set[str]:
+        if (
+            tree is None
+            or "print" in shadowed_truthy_builtin_names
+            or "print" in late_definitions
+            or "print" in fail_closed_dangerous_names
+            or "print" in forwarded_rule_codes
+        ):
+            return set()
+        proven = {key for key, only_print in typed_member_writes(tree, proof_keys=keys).items() if only_print}
+        if proven and print_assignment.search(candidate, 0, offset):
+            return set()
+        return proven
 
     def typed_member_write_is_inert_forwarding(statement: bytes, reference: str | None) -> bool:
         if reference is None:
@@ -2761,8 +2615,9 @@ def _priority_alias_usage_lines(
                 eager_generator_consumers=canonical_eager_generator_consumer_aliases,
             )
             normalized_state = re.sub(rb"\s+", b"", statement)
+            proven_members = proven_print_writes(tree, span[0], typed_member_keys)
             for typed_member_key in typed_member_keys:
-                state_is_proven_safe = typed_member_state_is_proven_safe(tree, span[0], typed_member_key)
+                state_is_proven_safe = typed_member_key in proven_members
                 state_is_fail_closed = (
                     state_has_uncertain_execution
                     or restores_deleted_member
@@ -3311,6 +3166,9 @@ def _priority_alias_usage_lines(
                     typed_member_span = (state_start, typed_member_span[1])
                     typed_member_statement = candidate[typed_member_span[0] : typed_member_span[1]]
                     typed_member_tree = _parse_replay_statement(typed_member_statement)
+                # Skip the statement proof entirely for repeated or over-budget writes.
+                proven_members: set[str] | None = None
+                state_has_uncertain_execution = False
                 normalized_state = re.sub(rb"\s+", b"", typed_member_statement)
                 for typed_member_key in typed_member_keys:
                     state_spans = typed_member_state_spans.setdefault(typed_member_key, [])
@@ -3336,14 +3194,18 @@ def _priority_alias_usage_lines(
                             typed_member_write_spans.add(state_span)
                             state_spans.append(state_span)
                             state_signatures.append(normalized_state)
-                            state_has_uncertain_execution = _statement_has_uncertain_expression_execution(
-                                typed_member_tree,
-                                evaluate_annotations=not deferred_annotations,
-                                eager_generator_consumers=canonical_eager_generator_consumer_aliases,
+                            if proven_members is None:
+                                state_has_uncertain_execution = _statement_has_uncertain_expression_execution(
+                                    typed_member_tree,
+                                    evaluate_annotations=not deferred_annotations,
+                                    eager_generator_consumers=canonical_eager_generator_consumer_aliases,
+                                )
+                                proven_members = proven_print_writes(
+                                    typed_member_tree, state_span[0], typed_member_keys
+                                )
+                            state_is_proven_safe = typed_member_key in proven_members or (
+                                inert_forwarding_state and previous_state_is_safe
                             )
-                            state_is_proven_safe = typed_member_state_is_proven_safe(
-                                typed_member_tree, state_span[0], typed_member_key
-                            ) or (inert_forwarding_state and previous_state_is_safe)
                             if state_is_proven_safe and not state_has_uncertain_execution:
                                 typed_safe_member_write_spans.add((typed_member_key, state_span))
                             elif (
