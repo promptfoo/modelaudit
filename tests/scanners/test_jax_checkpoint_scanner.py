@@ -1075,6 +1075,15 @@ def test_stack_global_opcode_is_detected_after_interleaved_unhandled_stack_push(
     _assert_stack_global_system_detected(result)
 
 
+@pytest.mark.parametrize("temporary", [b"(N1", b"(Nt0", b"](Ne0"])
+def test_stack_global_survives_temporary_marked_values(tmp_path: Path, temporary: bytes) -> None:
+    path = tmp_path / "jax_marked_values.pickle"
+    # Pop a MARK slice, a tuple, or an extended list above the two global names.
+    path.write_bytes(b"\x80\x04" + _proto4_short_unicode("os") + _proto4_short_unicode("system") + temporary + b"\x93.")
+
+    _assert_stack_global_system_detected(JaxCheckpointScanner().scan(str(path)))
+
+
 def test_memoized_stack_global_opcode_is_detected(tmp_path: Path) -> None:
     pickle_path = tmp_path / "memoized_stack_global_state.pickle"
     payload = (
