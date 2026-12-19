@@ -65,6 +65,7 @@ DOCUMENTATION_TEXT_FILENAMES = frozenset(
         "readme.txt",
     }
 )
+_LINE_SEPARATOR = re.compile(rb"\r\n?|\n")
 _BINARY_CONTROL_BYTE = re.compile(rb"[\x00-\x08\x0b\x0e-\x1f\x7f]")
 DOCUMENTATION_IMAGE_EXAMPLE_TOKENS: dict[tuple[str, str], bytes] = {
     ("network_function", "urlopen"): b"urlopen",
@@ -495,6 +496,28 @@ SENSITIVE_REQUIREMENTS_QUERY_KEYS = frozenset(
 )
 
 
+def _classification_limit_details(sources: set[str]) -> dict[str, Any]:
+    details: dict[str, Any] = {"classification_limit_sources": sorted(sources)}
+    occurrence_limits = {}
+    if "documentation" in sources:
+        occurrence_limits["max_documentation_classification_occurrences"] = (
+            MAX_DOCUMENTATION_FINDING_RETARGET_OCCURRENCES
+        )
+    if "tokenizer_vocabulary" in sources:
+        occurrence_limits["max_tokenizer_vocabulary_cc_retarget_occurrences"] = (
+            MAX_TOKENIZER_VOCABULARY_CC_RETARGET_OCCURRENCES
+        )
+    if len(occurrence_limits) == 1:
+        details["max_classification_occurrences"] = next(iter(occurrence_limits.values()))
+    details.update(occurrence_limits)
+    if "documentation_call_context" in sources:
+        details["max_documentation_call_parse_bytes"] = MAX_DOCUMENTATION_CALL_PARSE_BYTES
+        details["max_documentation_total_call_parse_bytes"] = MAX_DOCUMENTATION_TOTAL_CALL_PARSE_BYTES
+    if "documentation_quote_context" in sources:
+        details["max_documentation_quote_parse_work"] = MAX_DOCUMENTATION_QUOTE_PARSE_WORK
+    return details
+
+
 class TextScanner(BaseScanner):
     """Scanner for text-based ML-related files."""
 
@@ -504,10 +527,6 @@ class TextScanner(BaseScanner):
         "text_metadata_read_failed", "Text File Metadata Read", "Unable to inspect text file metadata: {error!s}"
     )
     default_max_file_read_size = DEFAULT_TEXT_CONTENT_SECURITY_SCAN_BYTES
-
-    def __init__(self, config: dict[str, Any] | None = None):
-        """Initialize the scanner with optional configuration."""
-        super().__init__(config)
 
     @classmethod
     def _is_readme_documentation_filename(cls, filename: str) -> bool:
@@ -642,19 +661,8 @@ class TextScanner(BaseScanner):
 
     @staticmethod
     def _find_next_line_separator(payload: bytes, start: int) -> tuple[int, int]:
-        payload_length = len(payload)
-        index = start
-        while index < payload_length:
-            value = payload[index]
-            if value == 0x0A:
-                return index, index + 1
-            if value == 0x0D:
-                next_start = index + 1
-                if next_start < payload_length and payload[next_start] == 0x0A:
-                    next_start += 1
-                return index, next_start
-            index += 1
-        return payload_length, payload_length
+        match = _LINE_SEPARATOR.search(payload, start)
+        return match.span() if match else (len(payload), len(payload))
 
     @classmethod
     def _tokenizer_vocabulary_line_evidence(cls, payload: bytes) -> tuple[int, int, int, int]:
@@ -3539,7 +3547,6 @@ class TextScanner(BaseScanner):
         policy_bounds: tuple[int, int] = (0, 0),
     ) -> tuple[list[dict[str, Any]], bool, set[str]]:
         classified_findings: list[dict[str, Any]] = []
-        classification_incomplete = False
         classification_limit_sources: set[str] = set()
         remaining_occurrences = MAX_DOCUMENTATION_FINDING_RETARGET_OCCURRENCES
         documentation_sidecar = cls._is_documentation_sidecar(path)
@@ -3568,7 +3575,6 @@ class TextScanner(BaseScanner):
                     if position is not None:
                         prohibited_terms |= {position}
                 except (_DocumentationCallBudgetExceeded, _DocumentationQuoteBudgetExceeded) as error:
-                    classification_incomplete = True
                     classification_limit_sources.add(error.limit_source)
             routine_network_spans = tuple(sorted(examples))
         documentation_image_example_spans = (
@@ -3619,18 +3625,15 @@ class TextScanner(BaseScanner):
                         classified_findings.append(finding)
                         continue
                 except (_DocumentationCallBudgetExceeded, _DocumentationQuoteBudgetExceeded) as error:
-                    classification_incomplete = True
                     classification_limit_sources.add(error.limit_source)
                     classified_findings.append(finding)
                     continue
-                classification_incomplete = classification_incomplete or retarget_incomplete
                 if retarget_incomplete:
                     classification_limit_sources.add("documentation")
             if tokenizer_vocabulary_sidecar:
                 retargeted_finding, tokenizer_retarget_incomplete = (
                     cls._retarget_or_omit_tokenizer_vocabulary_cc_finding(payload, finding)
                 )
-                classification_incomplete = classification_incomplete or tokenizer_retarget_incomplete
                 retarget_incomplete = retarget_incomplete or tokenizer_retarget_incomplete
                 if tokenizer_retarget_incomplete:
                     classification_limit_sources.add("tokenizer_vocabulary")
@@ -3683,13 +3686,11 @@ class TextScanner(BaseScanner):
                     )
                     and cls._documentation_finding_actionability(payload, finding) is None
                 ):
-                    classification_incomplete = True
                     classification_limit_sources.add("documentation_call_context")
             except (_DocumentationCallBudgetExceeded, _DocumentationQuoteBudgetExceeded) as error:
-                classification_incomplete = True
                 classification_limit_sources.add(error.limit_source)
             classified_findings.append(finding)
-        return classified_findings, classification_incomplete, classification_limit_sources
+        return classified_findings, bool(classification_limit_sources), classification_limit_sources
 
     @classmethod
     def _downgrade_sidecar_secret_findings(
@@ -3718,30 +3719,6 @@ class TextScanner(BaseScanner):
         )
         return findings + passive_findings, finding_limit
 
-    @staticmethod
-    def _mark_content_security_scan_incomplete(
-        result: ScanResult,
-        path: str,
-        *,
-        reason: str,
-        message: str,
-        details: dict[str, Any],
-    ) -> None:
-        mark_inconclusive_scan_result(result, reason)
-        mark_operational_scan_error(result, reason)
-        result.add_check(
-            name="Text Content Security Coverage",
-            passed=False,
-            message=message,
-            severity=IssueSeverity.INFO,
-            location=path,
-            details={
-                **details,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": reason,
-            },
-        )
-
     def _run_content_security_checks(self, path: str, result: ScanResult, file_size: int) -> int:
         budget_token = _DOCUMENTATION_CALL_BUDGET.set(MAX_DOCUMENTATION_TOTAL_CALL_PARSE_BYTES)
         quote_windows_token = _DOCUMENTATION_QUOTE_WINDOWS.set(None)
@@ -3763,6 +3740,22 @@ class TextScanner(BaseScanner):
         if not check_secrets and not check_network:
             return 0
 
+        incomplete = False
+
+        def fail(reason: str, message: str, details: dict[str, Any]) -> None:
+            nonlocal incomplete
+            incomplete = True
+            mark_inconclusive_scan_result(result, reason)
+            mark_operational_scan_error(result, reason)
+            result.add_check(
+                name="Text Content Security Coverage",
+                passed=False,
+                message=message,
+                severity=IssueSeverity.INFO,
+                location=path,
+                details={**details, "analysis_incomplete": True, "scan_outcome_reason": reason},
+            )
+
         read_limit = self._get_content_security_scan_bytes()
         max_findings = self._get_content_security_max_findings()
         try:
@@ -3772,9 +3765,7 @@ class TextScanner(BaseScanner):
                     EXECUTABLE_ARCHIVE_MEMBER_PATH_CONFIG_KEY
                 ) != path and self._is_regular_readme(path, file_obj)
         except OSError as error:
-            self._mark_content_security_scan_incomplete(
-                result,
-                path,
+            fail(
                 reason="text_content_read_failed",
                 message=f"Unable to read text content for security detectors: {error!s}",
                 details={
@@ -3799,7 +3790,6 @@ class TextScanner(BaseScanner):
         )
         _DOCUMENTATION_QUOTE_WINDOWS.set((inspected_payload, {}))
 
-        detector_incomplete = False
         if check_secrets:
             try:
                 secret_findings = self.collect_embedded_secret_findings(
@@ -3826,27 +3816,17 @@ class TextScanner(BaseScanner):
                         readme_advisories=readme_advisories and finding_limit is None,
                     )
                 if finding_limit is not None:
-                    detector_incomplete = True
-                    self._mark_content_security_scan_incomplete(
-                        result,
-                        path,
-                        reason=TEXT_CONTENT_SECURITY_FINDING_LIMIT_REASON,
-                        message="Embedded secret findings exceeded the configured reporting limit",
-                        details=finding_limit,
+                    fail(
+                        TEXT_CONTENT_SECURITY_FINDING_LIMIT_REASON,
+                        "Embedded secret findings exceeded the configured reporting limit",
+                        finding_limit,
                     )
             except Exception as error:
-                detector_incomplete = True
-                redacted_error = redact_untrusted_error_message(error)
-                self._mark_content_security_scan_incomplete(
-                    result,
-                    path,
-                    reason=TEXT_CONTENT_SECURITY_DETECTOR_FAILED_REASON,
-                    message=f"Embedded secret detector failed for text content: {redacted_error}",
-                    details={
-                        "detector": "secrets",
-                        "exception": redacted_error,
-                        "exception_type": type(error).__name__,
-                    },
+                message = redact_untrusted_error_message(error)
+                fail(
+                    TEXT_CONTENT_SECURITY_DETECTOR_FAILED_REASON,
+                    f"Embedded secret detector failed for text content: {message}",
+                    {"detector": "secrets", "exception": message, "exception_type": type(error).__name__},
                 )
 
         if check_network:
@@ -3868,7 +3848,7 @@ class TextScanner(BaseScanner):
                 network_findings, finding_limit = self._split_detector_finding_limit(network_findings)
                 allow_documentation_image_examples = (
                     self._get_bool_config("use_hf_whitelist", default=True)
-                    and not detector_incomplete
+                    and not incomplete
                     and not truncated
                     and finding_limit is None
                 )
@@ -3892,84 +3872,35 @@ class TextScanner(BaseScanner):
                         network_findings,
                         result,
                         context=path,
-                        readme_advisories=readme_advisories and not detector_incomplete and finding_limit is None,
+                        readme_advisories=readme_advisories and not incomplete and finding_limit is None,
                     )
                 if classification_incomplete:
-                    detector_incomplete = True
-                    classification_limits = {
-                        "documentation": MAX_DOCUMENTATION_FINDING_RETARGET_OCCURRENCES,
-                        "tokenizer_vocabulary": MAX_TOKENIZER_VOCABULARY_CC_RETARGET_OCCURRENCES,
-                    }
-                    active_classification_limits = [
-                        classification_limits[source]
-                        for source in classification_limit_sources
-                        if source in classification_limits
-                    ]
-                    classification_details: dict[str, Any] = {
-                        "classification_limit_sources": sorted(classification_limit_sources),
-                    }
-                    if len(active_classification_limits) == 1:
-                        classification_details["max_classification_occurrences"] = active_classification_limits[0]
-                    if "documentation" in classification_limit_sources:
-                        classification_details["max_documentation_classification_occurrences"] = (
-                            MAX_DOCUMENTATION_FINDING_RETARGET_OCCURRENCES
-                        )
-                    if "tokenizer_vocabulary" in classification_limit_sources:
-                        classification_details["max_tokenizer_vocabulary_cc_retarget_occurrences"] = (
-                            MAX_TOKENIZER_VOCABULARY_CC_RETARGET_OCCURRENCES
-                        )
-                    if "documentation_call_context" in classification_limit_sources:
-                        classification_details["max_documentation_call_parse_bytes"] = (
-                            MAX_DOCUMENTATION_CALL_PARSE_BYTES
-                        )
-                        classification_details["max_documentation_total_call_parse_bytes"] = (
-                            MAX_DOCUMENTATION_TOTAL_CALL_PARSE_BYTES
-                        )
-                    if "documentation_quote_context" in classification_limit_sources:
-                        classification_details["max_documentation_quote_parse_work"] = (
-                            MAX_DOCUMENTATION_QUOTE_PARSE_WORK
-                        )
-                    self._mark_content_security_scan_incomplete(
-                        result,
-                        path,
-                        reason=TEXT_CONTENT_SECURITY_CLASSIFICATION_LIMIT_REASON,
-                        message="Text network finding classification exceeded the work limit",
-                        details=classification_details,
+                    fail(
+                        TEXT_CONTENT_SECURITY_CLASSIFICATION_LIMIT_REASON,
+                        "Text network finding classification exceeded the work limit",
+                        _classification_limit_details(classification_limit_sources),
                     )
                 if finding_limit is not None:
-                    detector_incomplete = True
-                    self._mark_content_security_scan_incomplete(
-                        result,
-                        path,
-                        reason=TEXT_CONTENT_SECURITY_FINDING_LIMIT_REASON,
-                        message="Network communication findings exceeded the configured reporting limit",
-                        details=finding_limit,
+                    fail(
+                        TEXT_CONTENT_SECURITY_FINDING_LIMIT_REASON,
+                        "Network communication findings exceeded the configured reporting limit",
+                        finding_limit,
                     )
             except Exception as error:
-                detector_incomplete = True
-                redacted_error = redact_untrusted_error_message(error)
-                self._mark_content_security_scan_incomplete(
-                    result,
-                    path,
-                    reason=TEXT_CONTENT_SECURITY_DETECTOR_FAILED_REASON,
-                    message=f"Network communication detector failed for text content: {redacted_error}",
-                    details={
-                        "detector": "network_communication",
-                        "exception": redacted_error,
-                        "exception_type": type(error).__name__,
-                    },
+                message = redact_untrusted_error_message(error)
+                fail(
+                    TEXT_CONTENT_SECURITY_DETECTOR_FAILED_REASON,
+                    f"Network communication detector failed for text content: {message}",
+                    {"detector": "network_communication", "exception": message, "exception_type": type(error).__name__},
                 )
 
+        inspection = {"file_size": file_size, "read_limit": read_limit, "inspected_bytes": inspected_bytes}
         if truncated:
-            self._mark_content_security_scan_incomplete(
-                result,
-                path,
+            fail(
                 reason=TEXT_CONTENT_SECURITY_SCAN_INCOMPLETE_REASON,
                 message=f"Text content security scan truncated at configured limit ({read_limit} bytes)",
                 details={
-                    "file_size": file_size,
-                    "read_limit": read_limit,
-                    "inspected_bytes": inspected_bytes,
+                    **inspection,
                     "enabled_detectors": [
                         detector
                         for detector, enabled in (("secrets", check_secrets), ("network_communication", check_network))
@@ -3977,17 +3908,13 @@ class TextScanner(BaseScanner):
                     ],
                 },
             )
-        elif not detector_incomplete:
+        elif not incomplete:
             result.add_check(
                 name="Text Content Security Coverage",
                 passed=True,
                 message="Text content security detectors completed",
                 location=path,
-                details={
-                    "file_size": file_size,
-                    "read_limit": read_limit,
-                    "inspected_bytes": inspected_bytes,
-                },
+                details=inspection,
             )
 
         return inspected_bytes
@@ -4001,60 +3928,37 @@ class TextScanner(BaseScanner):
             return result
 
         try:
-            # Get file size
             file_size = self._get_file_size(path)
             result.metadata["file_size"] = file_size
-
-            # Check if file exceeds expected size for text files
-            if file_size > 100 * 1024 * 1024:  # 100MB
-                result.add_check(
-                    name="File Size Check",
-                    passed=False,
-                    message=f"Unusually large text file: {file_size / (1024 * 1024):.1f}MB",
-                    rule_code="S902",
-                    severity=IssueSeverity.WARNING,
-                    location=path,
-                    details={"file_size": file_size},
-                )
-            else:
-                result.add_check(
-                    name="File Size Check",
-                    passed=True,
-                    message="Text file size is reasonable",
-                    location=path,
-                    details={"file_size": file_size},
-                    rule_code=None,  # Passing check
-                )
-
+            large = file_size > 100 * 1024 * 1024
+            result.add_check(
+                name="File Size Check",
+                passed=not large,
+                message=f"Unusually large text file: {file_size / (1024 * 1024):.1f}MB"
+                if large
+                else "Text file size is reasonable",
+                rule_code="S902" if large else None,
+                severity=IssueSeverity.WARNING if large else None,
+                location=path,
+                details={"file_size": file_size},
+            )
             filename = os.path.basename(path).lower()
-
-            # Identify file type - these are informational checks, not security issues
             if filename in DOCUMENTATION_TEXT_FILENAMES:
-                file_type = "documentation"
-                message = "Model documentation file"
-            elif filename in ["vocab.txt", "vocabulary.txt", "tokens.txt", "tokenizer.txt", "merges.txt"]:
-                file_type = "vocabulary"
-                message = "Tokenizer vocabulary file"
-            elif filename in ["labels.txt", "classes.txt"]:
-                file_type = "labels"
-                message = "Classification labels file"
-            elif filename in ["license.txt", "license.md"]:
-                file_type = "license"
-                message = "License file"
+                file_type, message = "documentation", "Model documentation file"
+            elif filename in {"vocab.txt", "vocabulary.txt", "tokens.txt", "tokenizer.txt", "merges.txt"}:
+                file_type, message = "vocabulary", "Tokenizer vocabulary file"
+            elif filename in {"labels.txt", "classes.txt"}:
+                file_type, message = "labels", "Classification labels file"
             elif filename == "requirements.txt":
-                # Could scan for suspicious dependencies in the future
-                file_type = "requirements"
-                message = "Python requirements file"
+                file_type, message = "requirements", "Python requirements file"
             else:
-                file_type = "text"
-                message = "ML-related text file"
+                file_type, message = "text", "ML-related text file"
             result.add_check(
                 name="File Type Identification",
                 passed=True,
                 message=message,
                 location=path,
                 details={"file_type": file_type},
-                rule_code=None,  # Passing check
             )
 
             result.bytes_scanned = self._run_content_security_checks(path, result, file_size)
