@@ -4872,30 +4872,18 @@ def _static_late_truth_value(node: ast.AST, *, _remaining: int = 128) -> bool | 
     except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
         result = None
     if result is None and isinstance(node, ast.Compare):
-        result = True
         prior = node.left
         for operator, comparator in zip(node.ops, node.comparators, strict=True):
-            comparison = _static_late_comparison_value(prior, operator, comparator)
-            if comparison is None:
-                return None
-            if not comparison:
-                result = False
+            result = _static_late_comparison_value(prior, operator, comparator)
+            if result is not True:
                 break
             prior = comparator
     elif result is None and isinstance(node, ast.BoolOp):
-        result = not isinstance(node.op, ast.Or)
-        for index, operand in enumerate(node.values):
-            value = _static_late_truth_value(operand, _remaining=_remaining - 1)
-            if value is None:
-                return None
-            if isinstance(node.op, ast.And) and not value:
-                result = False
+        stop_at = isinstance(node.op, ast.Or)
+        for operand in node.values:
+            result = _static_late_truth_value(operand, _remaining=_remaining - 1)
+            if result is None or result is stop_at:
                 break
-            if isinstance(node.op, ast.Or) and value:
-                result = True
-                break
-            if index == len(node.values) - 1:
-                result = value
     elif result is None and isinstance(node, ast.IfExp):
         condition = _static_late_truth_value(node.test, _remaining=_remaining - 1)
         if condition is not None:
@@ -5118,21 +5106,38 @@ def _preceding_static_scalar_guard_value(candidate: bytes, header_start: int, na
 
 
 def _static_late_iter_truth(node: ast.AST) -> bool | None:
-    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set, ast.Dict)):
         try:
             ast.literal_eval(node)
         except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
             return None
-        return bool(node.elts)
-    if isinstance(node, ast.Dict):
-        try:
-            ast.literal_eval(node)
-        except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
-            return None
-        return bool(node.keys)
+        return bool(node.keys if isinstance(node, ast.Dict) else node.elts)
     if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
         return bool(node.value)
     return None
+
+
+def _short_circuit_operands(node: ast.BoolOp | ast.Compare, *, uncertain_only: bool) -> list[ast.expr]:
+    """Select reachable operands or only the suffix whose writes might be conditional.
+
+    The first unknown condition makes the entire suffix uncertain. Comparisons
+    stop at a proven false link. For write safety, keep the conservative check
+    for a later unknown even after a constant boolean operand.
+    """
+    operands = node.values if isinstance(node, ast.BoolOp) else node.comparators
+    for index in range(len(operands) - 1):
+        if isinstance(node, ast.Compare):
+            left = operands[index - 1] if index else node.left
+            result = _static_late_comparison_value(left, node.ops[index], operands[index])
+            stop = result is False
+        else:
+            result = _static_late_truth_value(operands[index])
+            stop = not uncertain_only and result != isinstance(node.op, ast.And)
+        if result is None:
+            return operands[index + 1 :] if uncertain_only else operands
+        if stop:
+            return [] if uncertain_only else operands[: index + 1]
+    return [] if uncertain_only else operands
 
 
 def _deterministically_executed_expression_nodes(
@@ -5195,33 +5200,10 @@ def _deterministically_executed_expression_nodes(
                 branch_nodes.append(current.body if condition else current.orelse)
             pending.extend(reversed(branch_nodes))
             continue
-        if isinstance(current, ast.Compare):
-            evaluated_nodes = [current.left]
-            prior = current.left
-            for index, (operator, comparator) in enumerate(zip(current.ops, current.comparators, strict=True)):
-                evaluated_nodes.append(comparator)
-                comparison = _static_late_comparison_value(prior, operator, comparator)
-                if comparison is False:
-                    break
-                if comparison is None:
-                    evaluated_nodes.extend(current.comparators[index + 1 :])
-                    break
-                prior = comparator
-            pending.extend(reversed(evaluated_nodes))
-            continue
-        if isinstance(current, ast.BoolOp):
-            evaluated_operands: list[ast.AST] = []
-            for index, operand in enumerate(current.values):
-                evaluated_operands.append(operand)
-                value = _static_late_truth_value(operand)
-                if value is None:
-                    evaluated_operands.extend(current.values[index + 1 :])
-                    break
-                if isinstance(current.op, ast.And) and not value:
-                    break
-                if isinstance(current.op, ast.Or) and value:
-                    break
-            pending.extend(reversed(evaluated_operands))
+        if isinstance(current, (ast.Compare, ast.BoolOp)):
+            pending.extend(reversed(_short_circuit_operands(current, uncertain_only=False)))
+            if isinstance(current, ast.Compare):
+                pending.append(current.left)
             continue
         pending.extend(reversed(list(ast.iter_child_nodes(current))))
     return nodes
@@ -5383,25 +5365,12 @@ def _statement_has_uncertain_expression_execution(
                 contains_conditional_member_write(current.body) or contains_conditional_member_write(current.orelse)
             ):
                 return True
-        elif isinstance(current, ast.BoolOp):
-            for index, operand in enumerate(current.values[:-1]):
-                if _static_late_truth_value(operand) is None and any(
-                    contains_conditional_member_write(candidate) for candidate in current.values[index + 1 :]
-                ):
-                    return True
-        elif isinstance(current, ast.Compare):
-            prior = current.left
-            for index, (operator, comparator) in enumerate(
-                zip(current.ops[:-1], current.comparators[:-1], strict=True)
+        elif isinstance(current, (ast.BoolOp, ast.Compare)):
+            if any(
+                contains_conditional_member_write(item)
+                for item in _short_circuit_operands(current, uncertain_only=True)
             ):
-                comparison = _static_late_comparison_value(prior, operator, comparator)
-                if comparison is None and any(
-                    contains_conditional_member_write(candidate) for candidate in current.comparators[index + 1 :]
-                ):
-                    return True
-                if comparison is False:
-                    break
-                prior = comparator
+                return True
         elif (
             isinstance(current, ast.Call)
             and _eager_generator_consumer_name(current.func, eager_generator_consumers) is not None
