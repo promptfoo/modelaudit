@@ -265,6 +265,20 @@ def _assert_python_call(source: str, rule_code: str, name: str) -> None:
     assert high_risk_python_calls_in_source(source.encode()) == {HighRiskPythonCall(name=name, rule_code=rule_code)}
 
 
+@pytest.mark.parametrize("target", ["loader.LoadLibrary", "c.cdll.LoadLibrary"])
+@pytest.mark.parametrize(("replacement", "should_detect"), [("len", False), ("original", True)])
+def test_loader_rebinding_reaches_both_alias_depths(target: str, replacement: str, should_detect: bool) -> None:
+    source = (
+        "import ctypes as c\nfrom ctypes import cdll as loader\n"
+        f"original = c.cdll.LoadLibrary\nc.cdll.LoadLibrary = {replacement}\n{target}('demo')\n"
+    )
+    calls = high_risk_python_calls_in_source(source.encode())
+    if should_detect:
+        assert HighRiskPythonCall(name="ctypes.cdll.LoadLibrary", rule_code="S110") in calls
+    else:
+        assert not calls
+
+
 @pytest.mark.parametrize(("suffix", "depth"), [("(v)", 8), ('.get("v")', 7), (".__call__(v)", 7), ('["a"]', 12)])
 def test_python_analysis_avoids_repeated_chain_resolution(
     monkeypatch: pytest.MonkeyPatch, suffix: str, depth: int
@@ -390,6 +404,21 @@ def test_python_analysis_flags_namespace_mapping_call(source: str) -> None:
 def test_python_analysis_reports_rebound_namespace_callable_target() -> None:
     source = "import os\nos.__dict__['system'] = vars\nos.__dict__['system'](os)['popen']('echo hidden')\n"
     _assert_python_call(source, "S101", "os.popen")
+
+
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        ("globals().update({**{'run': os.execvpe}})\nrun()", "os.execvpe"),
+        ("d = {}\nd.update({**{None: os.spawnlp}})\nd[None]()", "os.spawnlp"),
+        (
+            "d = {}\nd.update([((None, 'a:b'), os.spawnvpe)])\noperator.itemgetter((None, 'a:b'))(d)()",
+            "os.spawnvpe",
+        ),
+    ],
+)
+def test_python_analysis_resolves_process_launch_via_literal_update(source: str, target: str) -> None:
+    _assert_python_call(f"import operator, os\n{source}\n", "S101", target)
 
 
 def test_python_analysis_flags_namespace_bound_os_process_launch() -> None:
