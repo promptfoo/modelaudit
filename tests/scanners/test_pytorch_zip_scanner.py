@@ -7806,6 +7806,49 @@ def test_pytorch_zip_scanner_with_blacklist(tmp_path):
     assert len(blacklist_issues) > 0
 
 
+@pytest.mark.parametrize(("name", "kind"), [("data.pkl", "pickle"), ("config.txt", "text")])
+def test_streaming_blacklist_matches_split_utf8_once(tmp_path: Path, name: str, kind: str) -> None:
+    path = tmp_path / "archive.pt"
+    scanner = PyTorchZipScanner()
+    result = ScanResult(scanner=scanner)
+    pattern = "évil"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(name, b"x" * (1024 * 1024 - 1) + pattern.encode())
+    with zipfile.ZipFile(path) as archive:
+        scanner._scan_large_file_for_patterns(archive, archive.getinfo(name), [pattern, pattern], result)
+    (finding,) = result.checks
+    assert finding.status == CheckStatus.FAILED
+    assert finding.severity == IssueSeverity.CRITICAL
+    assert finding.details == {"file": name, "file_type": kind, "pattern": pattern, "scan_method": "streaming"}
+
+
+@pytest.mark.parametrize(("name", "match"), [("weights.pkl", "BLOCKED"), ("config.txt", "blocked")])
+def test_streaming_blacklist_matches_before_deduplication(tmp_path: Path, name: str, match: str) -> None:
+    class Folded(str):
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, str) and self.casefold() == other.casefold()
+
+        def __hash__(self) -> int:
+            return hash(self.casefold())
+
+    class Label(str):
+        __hash__ = None  # type: ignore[assignment]
+
+    path = tmp_path / "archive.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(name, match.encode())
+
+    scanner = PyTorchZipScanner()
+    patterns: list[str] = [Folded("BLOCKED"), Folded("blocked")]
+    with zipfile.ZipFile(path) as archive:
+        for labels in (patterns, [match, Label("unused")]):
+            result = ScanResult(scanner=scanner)
+            scanner._scan_large_file_for_patterns(archive, archive.getinfo(name), labels, result)
+            (finding,) = result.checks
+            assert finding.severity == IssueSeverity.CRITICAL
+            assert str(finding.details["pattern"]) == match
+
+
 def _assert_blacklist_inconclusive_not_cached(
     path: Path,
     cache_dir: Path,
@@ -12980,6 +13023,25 @@ def test_pytorch_zip_tensor_metadata_mismatch_detection(tmp_path: Path, monkeypa
     ]
     assert mismatch.details["cve_id"] == "CVE-2026-24747"
     assert mismatch.details["total_mismatches"] == 1
+
+
+@pytest.mark.parametrize(("back", "ahead", "total"), [(9, 27, 12), (10, 27, 0), (9, 28, 0)])
+def test_tensor_metadata_window_and_report_limit(back: int, ahead: int, total: int) -> None:
+    declaration = (
+        _pickle_short_binunicode(b"_rebuild_tensor_v2")
+        + b"N" * back
+        + b"\x93"
+        + _pickle_short_binunicode(b"0")
+        + b"N" * ahead
+        + _pickle_binint(24)
+    )
+    blobs = {"0": [("data/0", 1)]}
+    check = PyTorchZipScanner()._check_tensor_storage_mismatches
+    data = declaration * 12
+    sample, count, complete = check(data + b".", blobs)
+    assert complete and count == total and len(sample) == min(total, 10)
+    # A malformed suffix invalidates even the first few declarations.
+    assert check(data + b"!", blobs) == ([], 0, False)
 
 
 def test_pytorch_zip_tensor_metadata_preserves_blob_and_control_order(
