@@ -45,6 +45,34 @@ import modelaudit_picklescan.call_graph as call_graph
 from modelaudit_picklescan import PickleReport, SafetyVerdict, ScanStatus, Severity
 
 
+def test_inherited_members_resolve_without_binding_or_testing_their_owner() -> None:
+    class Owner(type):
+        def __bool__(cls) -> bool:
+            raise AssertionError("must not truth-test the defining class")
+
+    class Base(metaclass=Owner):
+        empty = None
+
+        @property
+        def guarded(self) -> str:
+            raise AssertionError("must not invoke the descriptor")
+
+    class Derived(Base):
+        pass
+
+    instance = Derived()
+    vars(instance)["guarded"] = "shadow"
+    resolved, member, dispatch = call_graph._runtime_attribute_path_without_hooks(instance, ("guarded",))
+    assert resolved and member is vars(Base)["guarded"]
+    assert dispatch == (object.__getattribute__, property.__get__)
+    assert call_graph._runtime_attribute_path_without_hooks(instance, ("empty",)) == (
+        True,
+        None,
+        (object.__getattribute__,),
+    )
+    assert call_graph._runtime_attribute_path_without_hooks(instance, ("absent",)) == (False, None, ())
+
+
 @pytest.mark.parametrize(
     ("body", "expected"),
     [
@@ -4789,3 +4817,24 @@ def test_source_stability_diagnostics_preserve_public_fail_closed_report() -> No
     assert report.errors[-1].details["analysis_incomplete"] is True
     assert report.errors[-1].details["source_stability_reason"] == "resolution_fingerprint_changed"
     assert report.errors[-1].details["source_stability_details"] == details
+
+
+def test_nested_global_paths_are_distinct_from_referenced_names() -> None:
+    # Compile but never evaluate. A call result is not an attribute of its factory.
+    code = compile(
+        "top = package.factory().result\n"
+        "def outer():\n"
+        "    def inner():\n"
+        "        return package.child.value, other.child\n"
+        "    return package.factory, inner\n",
+        "<test>",
+        "exec",
+    )
+
+    assert [item.co_name for item in call_graph._iter_code_objects(code)] == ["<module>", "outer", "inner"]
+    assert call_graph._code_loaded_global_names(code) == {"package", "other"}
+    assert {"factory", "result", "value"} <= call_graph._code_referenced_names(code)
+    assert call_graph._code_global_attribute_paths(code) == {
+        "package": (("child", "value"), ("factory",)),
+        "other": (("child",),),
+    }
