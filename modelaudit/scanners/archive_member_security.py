@@ -9,7 +9,7 @@ import shlex
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from types import EllipsisType
-from typing import TYPE_CHECKING, BinaryIO, Literal
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from ._archive_outcomes import mark_archive_scan_incomplete
 from .base import IssueSeverity
@@ -23,14 +23,7 @@ _PORTABLE_EXECUTABLE_MIN_HEADER_OFFSET = 0x40
 _PORTABLE_EXECUTABLE_MAX_HEADER_OFFSET = 1024 * 1024
 _PORTABLE_EXECUTABLE_SIGNATURE = b"PE\x00\x00"
 ExecutableArchiveMemberProbeOutcome = Literal["detected", "absent", "incomplete"]
-_EXECUTABLE_ARCHIVE_MEMBER_MAGIC_PREFIXES = (
-    b"\x7fELF",
-    b"\xfe\xed\xfa\xce",
-    b"\xfe\xed\xfa\xcf",
-    b"\xcf\xfa\xed\xfe",
-    b"\xce\xfa\xed\xfe",
-    b"#!",
-)
+_MACHO_MAGICS = (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe")
 _MACHO_FAT_MAGIC_32_BE = b"\xca\xfe\xba\xbe"
 _MACHO_FAT_MAGIC_32_LE = b"\xbe\xba\xfe\xca"
 _MACHO_FAT_MAGIC_64_BE = b"\xca\xfe\xba\xbf"
@@ -615,44 +608,43 @@ def executable_archive_member_name_rule_code(member_name: str) -> str | None:
     return None
 
 
-def _looks_like_portable_executable(
-    prefix: bytes,
-    *,
-    read_prefix: Callable[[int], bytes] | None = None,
-) -> ExecutableArchiveMemberProbeOutcome:
+class _ExecutableMemberProbe(NamedTuple):
+    outcome: ExecutableArchiveMemberProbeOutcome
+    rule_code: str | None = None
+
+
+def _probe_executable_prefix(
+    prefix: bytes, *, read_prefix: Callable[[int], bytes] | None = None
+) -> _ExecutableMemberProbe:
+    """Classify the available bytes. Only a bounded PE pointer can request more."""
     if not prefix.startswith(b"MZ"):
-        return "absent"
+        if prefix.startswith(b"\x7fELF"):
+            return _ExecutableMemberProbe("detected", "S502")
+        if prefix.startswith(b"#!"):
+            return _ExecutableMemberProbe("detected", "S504")
+        if prefix.startswith(_MACHO_MAGICS) or _looks_like_macho_fat_binary(prefix):
+            return _ExecutableMemberProbe("detected", "S503")
+        return _ExecutableMemberProbe("absent")
+
     if b"This program cannot be run in DOS mode" in prefix[:512]:
-        return "detected"
+        return _ExecutableMemberProbe("detected", "S501")
     if len(prefix) < _PORTABLE_EXECUTABLE_MIN_HEADER_OFFSET:
-        return "absent"
+        return _ExecutableMemberProbe("absent")
 
     pe_offset = int.from_bytes(
-        prefix[_PORTABLE_EXECUTABLE_POINTER_OFFSET : _PORTABLE_EXECUTABLE_POINTER_OFFSET + 4],
-        "little",
-        signed=False,
+        prefix[_PORTABLE_EXECUTABLE_POINTER_OFFSET : _PORTABLE_EXECUTABLE_POINTER_OFFSET + 4], "little"
     )
     if pe_offset < _PORTABLE_EXECUTABLE_MIN_HEADER_OFFSET:
-        return "absent"
+        return _ExecutableMemberProbe("absent")
     if pe_offset > _PORTABLE_EXECUTABLE_MAX_HEADER_OFFSET:
-        return "incomplete"
+        return _ExecutableMemberProbe("incomplete")
 
-    if pe_offset + len(_PORTABLE_EXECUTABLE_SIGNATURE) <= len(prefix):
-        if prefix[pe_offset : pe_offset + len(_PORTABLE_EXECUTABLE_SIGNATURE)] == _PORTABLE_EXECUTABLE_SIGNATURE:
-            return "detected"
-        return "absent"
-
-    if read_prefix is None:
-        return "absent"
-
-    expanded_prefix = read_prefix(pe_offset + len(_PORTABLE_EXECUTABLE_SIGNATURE))
-    if (
-        len(expanded_prefix) >= pe_offset + len(_PORTABLE_EXECUTABLE_SIGNATURE)
-        and expanded_prefix[pe_offset : pe_offset + len(_PORTABLE_EXECUTABLE_SIGNATURE)]
-        == _PORTABLE_EXECUTABLE_SIGNATURE
-    ):
-        return "detected"
-    return "absent"
+    required = pe_offset + len(_PORTABLE_EXECUTABLE_SIGNATURE)
+    if required > len(prefix) and read_prefix is not None:
+        prefix = read_prefix(required)
+    if len(prefix) >= required and prefix[pe_offset:required] == _PORTABLE_EXECUTABLE_SIGNATURE:
+        return _ExecutableMemberProbe("detected", "S501")
+    return _ExecutableMemberProbe("absent")
 
 
 def _looks_like_macho_fat_binary(prefix: bytes) -> bool:
@@ -671,16 +663,36 @@ def _looks_like_macho_fat_binary(prefix: bytes) -> bool:
     return len(prefix) >= 8 + (arch_count * arch_entry_size)
 
 
+def _probe_cached_prefix(
+    prefix: bytes, read_prefix: Callable[[int], bytes], file_size: int | Callable[[], int] | None = None
+) -> _ExecutableMemberProbe:
+    """Retry a short MZ probe unless it already covers the whole member."""
+
+    def expand(required: int) -> bytes:
+        if required <= len(prefix):
+            return prefix
+        # A short read can update the size. An invalid provider result must fail closed.
+        if file_size is not None and len(prefix) >= (file_size() if callable(file_size) else file_size):
+            return prefix
+        return read_prefix(required)
+
+    limit = _EXECUTABLE_ARCHIVE_MEMBER_MAGIC_READ_BYTES
+    if len(prefix) < limit and prefix[:2] == b"MZ":
+        prefix = max(prefix, expand(limit), key=len)
+    return _probe_executable_prefix(prefix[:limit], read_prefix=expand)
+
+
 def probe_executable_archive_member_signature(
     read_prefix: Callable[[int], bytes],
+    *,
+    prefix: bytes | None = None,
+    file_size: int | Callable[[], int] | None = None,
 ) -> ExecutableArchiveMemberProbeOutcome:
     """Classify strong executable signatures without reading beyond the bounded PE budget."""
+    if prefix is not None:
+        return _probe_cached_prefix(prefix, read_prefix, file_size).outcome
     prefix = read_prefix(_EXECUTABLE_ARCHIVE_MEMBER_MAGIC_READ_BYTES)
-    if prefix.startswith(_EXECUTABLE_ARCHIVE_MEMBER_MAGIC_PREFIXES):
-        return "detected"
-    if _looks_like_macho_fat_binary(prefix):
-        return "detected"
-    return _looks_like_portable_executable(prefix, read_prefix=read_prefix)
+    return _probe_executable_prefix(prefix, read_prefix=read_prefix).outcome
 
 
 def has_executable_archive_member_signature(read_prefix: Callable[[int], bytes]) -> bool:
@@ -688,8 +700,7 @@ def has_executable_archive_member_signature(read_prefix: Callable[[int], bytes])
     return probe_executable_archive_member_signature(read_prefix) == "detected"
 
 
-def probe_executable_archive_member_content(path: str) -> ExecutableArchiveMemberProbeOutcome:
-    """Classify executable bytes in an extracted archive member."""
+def _probe_extracted_member(path: str, purpose: Literal["signature", "python", "rule"]) -> _ExecutableMemberProbe:
     try:
         with open(path, "rb") as member_file:
 
@@ -697,9 +708,22 @@ def probe_executable_archive_member_content(path: str) -> ExecutableArchiveMembe
                 member_file.seek(0)
                 return member_file.read(limit)
 
-            return probe_executable_archive_member_signature(read_prefix)
+            # The generic signature probe requires a seekable member even for its first read.
+            if purpose == "signature":
+                member_file.seek(0)
+            prefix = member_file.read(_EXECUTABLE_ARCHIVE_MEMBER_MAGIC_READ_BYTES)
+            if purpose == "python":
+                if prefix.startswith(b"#!") and not _python_member_has_non_python_shebang(prefix):
+                    return _ExecutableMemberProbe("absent")
+                return _probe_cached_prefix(prefix, read_prefix)
+            return _probe_executable_prefix(prefix, read_prefix=read_prefix)
     except OSError:
-        return "absent"
+        return _ExecutableMemberProbe("absent")
+
+
+def probe_executable_archive_member_content(path: str) -> ExecutableArchiveMemberProbeOutcome:
+    """Classify executable bytes in an extracted archive member."""
+    return _probe_extracted_member(path, "signature").outcome
 
 
 def is_executable_archive_member_content(path: str) -> bool:
@@ -755,68 +779,14 @@ def _python_member_has_non_python_shebang(source_bytes: bytes) -> bool:
     return command is None or _PYTHON_SHEBANG_COMMAND_RE.fullmatch(command) is None
 
 
-def _cached_executable_prefix_reader(member_file: BinaryIO, prefix_cache: bytes) -> Callable[[int], bytes]:
-    def read_prefix(limit: int) -> bytes:
-        nonlocal prefix_cache
-        if limit <= len(prefix_cache) or not prefix_cache.startswith(b"MZ"):
-            return prefix_cache[:limit]
-        member_file.seek(0)
-        expanded_prefix = member_file.read(limit)
-        if len(expanded_prefix) > len(prefix_cache):
-            prefix_cache = expanded_prefix
-        return prefix_cache[:limit]
-
-    return read_prefix
-
-
-def _probe_python_archive_member_executable_content(path: str) -> ExecutableArchiveMemberProbeOutcome:
-    try:
-        with open(path, "rb") as member_file:
-            prefix_cache = member_file.read(_EXECUTABLE_ARCHIVE_MEMBER_MAGIC_READ_BYTES)
-            if prefix_cache.startswith(b"#!"):
-                return "detected" if _python_member_has_non_python_shebang(prefix_cache) else "absent"
-
-            read_prefix = _cached_executable_prefix_reader(member_file, prefix_cache)
-
-            return probe_executable_archive_member_signature(read_prefix)
-    except OSError:
-        return "absent"
-
-
 def executable_archive_member_content_rule_code(path: str) -> str | None:
     """Return the executable rule code implied by an archive member's content."""
-    try:
-        with open(path, "rb") as member_file:
-            prefix_cache = member_file.read(_EXECUTABLE_ARCHIVE_MEMBER_MAGIC_READ_BYTES)
-
-            read_prefix = _cached_executable_prefix_reader(member_file, prefix_cache)
-
-            return _executable_archive_member_content_rule_code(prefix_cache, read_prefix=read_prefix)
-    except OSError:
-        return None
+    return _probe_extracted_member(path, "rule").rule_code
 
 
 def executable_archive_member_content_rule_code_from_bytes(content: bytes) -> str | None:
     """Return the executable rule code implied by bounded member bytes."""
-    return _executable_archive_member_content_rule_code(content)
-
-
-def _executable_archive_member_content_rule_code(
-    prefix: bytes,
-    *,
-    read_prefix: Callable[[int], bytes] | None = None,
-) -> str | None:
-    if _looks_like_portable_executable(prefix, read_prefix=read_prefix) == "detected":
-        return "S501"
-    if prefix.startswith(b"\x7fELF"):
-        return "S502"
-    if prefix.startswith((b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe")):
-        return "S503"
-    if _looks_like_macho_fat_binary(prefix):
-        return "S503"
-    if prefix.startswith(b"#!"):
-        return "S504"
-    return None
+    return _probe_executable_prefix(content).rule_code
 
 
 def executable_archive_member_rule_code(member_name: str, path: str) -> str | None:
@@ -6472,74 +6442,67 @@ _PYTHON_MEMBER_CHECK_NAME = "Python Archive Member Security"
 _EXECUTABLE_MEMBER_CHECK_NAME = "Executable Archive Member Detection"
 
 
-def _add_python_archive_member_call_checks(
-    *,
-    archive_kind: str,
-    archive_path: str,
-    member_name: str,
-    result: ScanResult,
-    calls: set[HighRiskPythonCall],
-) -> bool:
-    if not calls:
-        return False
+@dataclass(frozen=True)
+class _MemberChecks:
+    result: ScanResult
+    kind: str
+    name: str
+    location: str
+    python_incomplete_reason: str
+    executable_incomplete_reason: str
 
-    # Emit one finding per rule code so SARIF consumers, dashboards, and
-    # per-rule severity overrides see accurate attribution (``os.system``
-    # as S101, ``subprocess.run`` as S103, etc.) instead of one S104
-    # catch-all that aggregates unrelated risk categories.
-    calls_by_rule: dict[str, list[str]] = {}
-    for call in calls:
-        calls_by_rule.setdefault(call.rule_code, []).append(call.name)
-    for rule_code in sorted(calls_by_rule):
-        names = sorted(calls_by_rule[rule_code])
-        reason = f"high-risk calls: {', '.join(names)}"
-        severity = IssueSeverity.CRITICAL if rule_code in {"S109", "S110"} else IssueSeverity.WARNING
-        result.add_check(
+    def python_calls(self, calls: set[HighRiskPythonCall]) -> None:
+        # Emit one finding per rule code so SARIF consumers, dashboards, and
+        # per-rule severity overrides see accurate attribution (``os.system``
+        # as S101, ``subprocess.run`` as S103, etc.) instead of one S104
+        # catch-all that aggregates unrelated risk categories.
+        calls_by_rule: dict[str, list[str]] = {}
+        for call in calls:
+            calls_by_rule.setdefault(call.rule_code, []).append(call.name)
+        for rule_code in sorted(calls_by_rule):
+            names = sorted(calls_by_rule[rule_code])
+            reason = f"high-risk calls: {', '.join(names)}"
+            severity = IssueSeverity.CRITICAL if rule_code in {"S109", "S110"} else IssueSeverity.WARNING
+            self.result.add_check(
+                name=_PYTHON_MEMBER_CHECK_NAME,
+                passed=False,
+                message=f"High-risk Python code found in {self.kind} member {self.name}: {reason}",
+                severity=severity,
+                location=self.location,
+                details={"entry": self.name, "reason": reason},
+                rule_code=rule_code,
+            )
+
+    def incomplete_python(self, problem: str, **details: object) -> None:
+        mark_archive_scan_incomplete(self.result, self.python_incomplete_reason)
+        self.result.add_check(
             name=_PYTHON_MEMBER_CHECK_NAME,
             passed=False,
-            message=f"High-risk Python code found in {archive_kind} member {member_name}: {reason}",
-            severity=severity,
-            location=f"{archive_path}:{member_name}",
-            details={"entry": member_name, "reason": reason},
-            rule_code=rule_code,
+            message=f"Python archive member {problem} for bounded security analysis: {self.name}",
+            severity=IssueSeverity.INFO,
+            location=self.location,
+            details={"entry": self.name, **details, "analysis_incomplete": True},
         )
-    return True
 
-
-def _add_executable_archive_member_check(
-    *,
-    archive_kind: str,
-    archive_path: str,
-    member_name: str,
-    result: ScanResult,
-) -> None:
-    result.add_check(
-        name=_EXECUTABLE_MEMBER_CHECK_NAME,
-        passed=False,
-        message=f"Executable file found in {archive_kind} archive: {member_name}",
-        severity=IssueSeverity.WARNING,
-        location=f"{archive_path}:{member_name}",
-        details={"entry": member_name},
-    )
-
-
-def _add_incomplete_executable_archive_member_check(
-    *,
-    archive_kind: str,
-    archive_path: str,
-    member_name: str,
-    result: ScanResult,
-    incomplete_reason: str,
-) -> None:
-    mark_archive_scan_incomplete(result, incomplete_reason)
-    result.add_check(
-        name=_EXECUTABLE_MEMBER_CHECK_NAME,
-        passed=False,
-        message=f"Executable content probe was inconclusive for {archive_kind} archive member: {member_name}",
-        severity=IssueSeverity.INFO,
-        location=f"{archive_path}:{member_name}",
-        details={"entry": member_name, "analysis_incomplete": True},
-    )
+    def executable(self, outcome: ExecutableArchiveMemberProbeOutcome) -> None:
+        if outcome == "absent":
+            return
+        incomplete = outcome == "incomplete"
+        details: dict[str, object] = {"entry": self.name}
+        if incomplete:
+            mark_archive_scan_incomplete(self.result, self.executable_incomplete_reason)
+            details["analysis_incomplete"] = True
+            message = f"Executable content probe was inconclusive for {self.kind} archive member: {self.name}"
+        else:
+            message = f"Executable file found in {self.kind} archive: {self.name}"
+        self.result.add_check(
+            name=_EXECUTABLE_MEMBER_CHECK_NAME,
+            passed=False,
+            message=message,
+            severity=IssueSeverity.INFO if incomplete else IssueSeverity.WARNING,
+            location=self.location,
+            details=details,
+        )
 
 
 def scan_archive_member_for_known_risks(
@@ -6565,113 +6528,50 @@ def scan_archive_member_for_known_risks(
     the member, (2) flags native/script executable-suffix members, and (3)
     leaves everything else to the caller's normal nested routing.
     """
-    normalized_name = member_name.replace("\\", "/").lstrip("/")
-    normalized_lower = normalized_name.lower()
-    location = f"{archive_path}:{member_name}"
+    normalized_lower = member_name.replace("\\", "/").lstrip("/").lower()
+    checks = _MemberChecks(
+        result=result,
+        kind=archive_kind,
+        name=member_name,
+        location=f"{archive_path}:{member_name}",
+        python_incomplete_reason=python_analysis_incomplete_reason,
+        executable_incomplete_reason=executable_analysis_incomplete_reason,
+    )
 
     if is_python_archive_member_name(normalized_lower) and analyze_python_source:
         if total_size > max_python_analysis_bytes:
-            mark_archive_scan_incomplete(result, python_analysis_incomplete_reason)
-            result.add_check(
-                name=_PYTHON_MEMBER_CHECK_NAME,
-                passed=False,
-                message=f"Python archive member too large for bounded security analysis: {member_name}",
-                severity=IssueSeverity.INFO,
-                location=location,
-                details={
-                    "entry": member_name,
-                    "file_size": total_size,
-                    "max_scan_bytes": max_python_analysis_bytes,
-                    "analysis_incomplete": True,
-                },
+            checks.incomplete_python(
+                "too large",
+                file_size=total_size,
+                max_scan_bytes=max_python_analysis_bytes,
             )
             if analyze_executable_content and tmp_path is not None:
-                executable_probe_outcome = _probe_python_archive_member_executable_content(tmp_path)
-                if executable_probe_outcome == "detected":
-                    _add_executable_archive_member_check(
-                        archive_kind=archive_kind,
-                        archive_path=archive_path,
-                        member_name=member_name,
-                        result=result,
-                    )
-                elif executable_probe_outcome == "incomplete":
-                    _add_incomplete_executable_archive_member_check(
-                        archive_kind=archive_kind,
-                        archive_path=archive_path,
-                        member_name=member_name,
-                        result=result,
-                        incomplete_reason=executable_analysis_incomplete_reason,
-                    )
+                checks.executable(_probe_extracted_member(tmp_path, "python").outcome)
             return
-
         if tmp_path is None:
-            mark_archive_scan_incomplete(result, python_analysis_incomplete_reason)
-            result.add_check(
-                name=_PYTHON_MEMBER_CHECK_NAME,
-                passed=False,
-                message=f"Python archive member could not be extracted for bounded security analysis: {member_name}",
-                severity=IssueSeverity.INFO,
-                location=location,
-                details={"entry": member_name, "analysis_incomplete": True},
-            )
+            checks.incomplete_python("could not be extracted")
             return
 
         try:
             with open(tmp_path, "rb") as member_file:
                 source_bytes = member_file.read()
             if analyze_executable_content and _python_member_has_non_python_shebang(source_bytes):
-                _add_executable_archive_member_check(
-                    archive_kind=archive_kind,
-                    archive_path=archive_path,
-                    member_name=member_name,
-                    result=result,
-                )
+                checks.executable("detected")
                 return
             calls = high_risk_python_calls_in_source(source_bytes)
         except PythonArchiveMemberParseError as exc:
             if analyze_executable_content:
-                executable_probe_outcome = _probe_python_archive_member_executable_content(tmp_path)
-                if executable_probe_outcome == "detected":
-                    _add_executable_archive_member_check(
-                        archive_kind=archive_kind,
-                        archive_path=archive_path,
-                        member_name=member_name,
-                        result=result,
-                    )
+                outcome = _probe_extracted_member(tmp_path, "python").outcome
+                if outcome != "absent":
+                    checks.executable(outcome)
                     return
-                if executable_probe_outcome == "incomplete":
-                    _add_incomplete_executable_archive_member_check(
-                        archive_kind=archive_kind,
-                        archive_path=archive_path,
-                        member_name=member_name,
-                        result=result,
-                        incomplete_reason=executable_analysis_incomplete_reason,
-                    )
-                    return
-
-            mark_archive_scan_incomplete(result, python_analysis_incomplete_reason)
-            result.add_check(
-                name=_PYTHON_MEMBER_CHECK_NAME,
-                passed=False,
-                message=f"Python archive member could not be parsed for bounded security analysis: {member_name}",
-                severity=IssueSeverity.INFO,
-                location=location,
-                details={
-                    "entry": member_name,
-                    "exception": str(exc),
-                    "exception_type": type(exc).__name__,
-                    "analysis_incomplete": True,
-                },
+            checks.incomplete_python(
+                "could not be parsed",
+                exception=str(exc),
+                exception_type=type(exc).__name__,
             )
             return
-
-        _add_python_archive_member_call_checks(
-            archive_kind=archive_kind,
-            archive_path=archive_path,
-            member_name=member_name,
-            result=result,
-            calls=calls,
-        )
+        checks.python_calls(calls)
         return
 
     if (
@@ -6685,40 +6585,11 @@ def scan_archive_member_for_known_risks(
                 calls = high_risk_python_calls_in_source(member_file.read())
         except (OSError, PythonArchiveMemberParseError):
             calls = set()
-        if _add_python_archive_member_call_checks(
-            archive_kind=archive_kind,
-            archive_path=archive_path,
-            member_name=member_name,
-            result=result,
-            calls=calls,
-        ):
+        if calls:
+            checks.python_calls(calls)
             return
 
     if is_executable_archive_member_name(normalized_lower):
-        _add_executable_archive_member_check(
-            archive_kind=archive_kind,
-            archive_path=archive_path,
-            member_name=member_name,
-            result=result,
-        )
-        return
-
-    if tmp_path is None or not analyze_executable_content:
-        return
-
-    executable_probe_outcome = probe_executable_archive_member_content(tmp_path)
-    if executable_probe_outcome == "detected":
-        _add_executable_archive_member_check(
-            archive_kind=archive_kind,
-            archive_path=archive_path,
-            member_name=member_name,
-            result=result,
-        )
-    elif executable_probe_outcome == "incomplete":
-        _add_incomplete_executable_archive_member_check(
-            archive_kind=archive_kind,
-            archive_path=archive_path,
-            member_name=member_name,
-            result=result,
-            incomplete_reason=executable_analysis_incomplete_reason,
-        )
+        checks.executable("detected")
+    elif analyze_executable_content and tmp_path is not None:
+        checks.executable(probe_executable_archive_member_content(tmp_path))

@@ -8948,3 +8948,44 @@ def _assert_nested_mxnet_routing_incomplete(extracted_member: Path) -> None:
     result = scan_nested_file(str(extracted_member), {"cache_enabled": False})
     assert result.success is False
     assert result.metadata["operational_error_reason"] == "mxnet_symbol_routing_incomplete"
+
+
+@pytest.mark.parametrize(
+    ("offset", "signature", "outcome", "reads"),
+    [
+        (1020, b"PE\0\0", "detected", [1024]),
+        (1021, b"PE\0\0", "detected", [1024, 1025]),
+        (1021, b"PE\0", "absent", [1024, 1025]),
+        (1024 * 1024, b"PE\0\0", "detected", [1024, 1024 * 1024 + 4]),
+        (1024 * 1024 + 1, b"PE\0\0", "incomplete", [1024]),
+    ],
+)
+def test_short_executable_probe_keeps_read_bounds(
+    offset: int, signature: bytes, outcome: str, reads: list[int]
+) -> None:
+    member = b"MZ" + bytes(58) + struct.pack("<I", offset) + bytes(offset - 64) + signature
+    requested: list[int] = []
+
+    def read_prefix(limit: int) -> bytes:
+        requested.append(limit)
+        return member[:limit]
+
+    probe = archive_member_security.probe_executable_archive_member_signature
+    assert probe(read_prefix, prefix=member[:2]) == outcome
+    assert requested == reads
+    requested.clear()
+    assert probe(read_prefix, prefix=member[:2], file_size=2) == "absent"
+    assert not requested
+
+
+def test_executable_signature_rejects_nonseekable_member_before_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    class NonSeekable(io.BytesIO):
+        def seek(self, offset: int, whence: int = 0) -> int:
+            raise io.UnsupportedOperation("not seekable")
+
+    def open_member(path: str, mode: str) -> NonSeekable:
+        return NonSeekable(b"\x7fELF")
+
+    monkeypatch.setattr(archive_member_security, "open", open_member, raising=False)
+    assert archive_member_security.probe_executable_archive_member_content("member") == "absent"
+    assert archive_member_security.executable_archive_member_content_rule_code("member") == "S502"
