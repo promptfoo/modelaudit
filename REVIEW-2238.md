@@ -28,6 +28,15 @@
 - [#2247](https://github.com/promptfoo/modelaudit/pull/2247) conflicts with the registry refactor, so preserve its Tekken filenames and rerun its tokenizer tests if it lands. [#2248](https://github.com/promptfoo/modelaudit/pull/2248) also edits inventory paths and CLI tests. Recheck relative paths and streamed shards even after a clean merge.
 - Keep the original review threads on [#2238](https://github.com/promptfoo/modelaudit/pull/2238) for human sign-off. Check generated staging paths versus real member names in [#2297](https://github.com/promptfoo/modelaudit/pull/2297) and [#2331](https://github.com/promptfoo/modelaudit/pull/2331), and one alert per post-budget opcode in [#2302](https://github.com/promptfoo/modelaudit/pull/2302). The other three threads concern provider test doubles.
 
+## Automated review of test doubles
+
+Seven GitHub Code Quality comments flag special methods in local test classes. I recommend keeping these cases and leaving the threads open for human review. None of these classes ships with the packages.
+
+- [#2281](https://github.com/promptfoo/modelaudit/pull/2281) — The SBOM tests model records whose truth value is ambiguous and a provider whose `!=` matches missing locations. Defining a complementary `==` would hide code that uses the wrong operation. [Thread 1](https://github.com/promptfoo/modelaudit/pull/2281#discussion_r4989969482) · [Thread 2](https://github.com/promptfoo/modelaudit/pull/2281#discussion_r4989969487)
+- [#2282](https://github.com/promptfoo/modelaudit/pull/2282) — The size object raises if the scanner checks `>` after reading. The test requires the scanner to record the malicious call and the truncation notice without consulting that object again. [Thread 1](https://github.com/promptfoo/modelaudit/pull/2282#discussion_r4989969107) · [Thread 2](https://github.com/promptfoo/modelaudit/pull/2282#discussion_r4989969115)
+- [#2290](https://github.com/promptfoo/modelaudit/pull/2290) — The cap simulates overflow on the reflected `>` comparison. The EOF probe raises on a second truth test. Both tests detect accidental reliance on a provider’s comparison or truth methods. [Thread 1](https://github.com/promptfoo/modelaudit/pull/2290#discussion_r4989973826) · [Thread 2](https://github.com/promptfoo/modelaudit/pull/2290#discussion_r4989973835)
+- [#2338](https://github.com/promptfoo/modelaudit/pull/2338) — The metaclass raises `AssertionError` if the resolver truth-tests the owner. The descriptor has a matching guard against binding. Neither hook should run. [Thread 1](https://github.com/promptfoo/modelaudit/pull/2338#discussion_r4989993132)
+
 ## Every PR, grouped by responsibility
 
 The numbers under **Steps** refer to the [original commit-by-commit audit](STEPS-2238.md). Each PR links to its own commits and includes a suggested check. Line counts include tests, notes and deletions.
@@ -225,6 +234,7 @@ The numbers under **Steps** refer to the [original commit-by-commit audit](STEPS
 
 ## Reconstruction and checks
 
+- GitHub reported successful checks and no merge conflicts for all 111 drafts on their listed bases at the end of this audit. The Docker layer export retries passed on #2320 and #2328. Rerun CI after moving a child onto main. Checks can differ by base.
 - Starting from main `e0d68521`, merging the PR heads in prerequisite order and replaying just their individual diffs produced the same tree as [`a46ce683`](https://github.com/promptfoo/modelaudit/commit/a46ce683f747ff21b178056e5bff10e1591ea87b). All 174 steps occur exactly once. Two alternative orders that respected the same prerequisites produced the same tree. The Python-version-aware memo regression from step 62 travels with step 61 in #2349. The complete integration at `f2e94f43` was based on `4bfa7eca`. The reconstruction preserves main’s weight inventory, terminal coverage warnings and release from [#2239](https://github.com/promptfoo/modelaudit/pull/2239) and [#2246](https://github.com/promptfoo/modelaudit/pull/2246).
 - The production code, scripts, package manifests, locks and documentation match the resolved integration on current main. The only differences are nine release-fragment paths and two test files. Migration notes were split by feature and the tests add framed-snippet and interim cache controls.
 - The 38-case corpus matched on main, the earlier 16 drafts together and the final tree with the rebuilt extension. All three had 36 complete and two expected inconclusive scans, no misses, false alarms or operational errors. Eight newer weight-coverage controls and a separate selection of 174 tests passed at the tip.
