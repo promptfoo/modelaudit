@@ -609,6 +609,32 @@ class TestDvcIntegration:
         assert result.content_hash is None
         assert str(linked_file) in incomplete_issue.details["unresolved_outputs"]
 
+    def test_overlapping_pointers_report_link_gaps_per_owner(self, tmp_path: Path, requires_symlinks: None) -> None:
+        """Only the pointer declaring both directories covers the links between them."""
+        shared = tmp_path / "shared"
+        other = tmp_path / "other"
+        shared.mkdir()
+        other.mkdir()
+        payload = other / "model.pkl"
+        payload.write_bytes(pickle.dumps({"safe": True}))
+        directory_link = shared / "directory"
+        file_link = shared / "file.pkl"
+        directory_link.symlink_to(other, target_is_directory=True)
+        file_link.symlink_to(payload)
+        narrow = tmp_path / "narrow.dvc"
+        narrow.write_text("outs:\n- path: shared\n")
+        (tmp_path / "wide.dvc").write_text("outs:\n- path: shared\n- path: other\n")
+
+        result = scan_model_directory_or_file(str(tmp_path), cache_scan_results=False)
+
+        gaps = [i for i in result.issues if i.details.get("incomplete_reason") == "dvc_directory_symlink_unscanned"]
+        assert [(i.location, i.details["unresolved_outputs"]) for i in gaps] == [
+            (str(narrow), [str(directory_link), str(file_link)])
+        ]
+        assert result.files_scanned == 1
+        assert result.content_hash is None
+        assert determine_exit_code(result) == 2
+
     @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO creation is unavailable")
     def test_dvc_directory_special_file_marks_scan_incomplete(self, tmp_path: Path) -> None:
         """A model-suffixed FIFO must not reach hashing or scanner dispatch."""

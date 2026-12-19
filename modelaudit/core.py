@@ -3531,7 +3531,11 @@ class _ScanRun:
             shard_family_paths: dict[_ShardFamilyKey, set[str]] = {}
             shard_family_targets: dict[_ShardFamilyKey, ValidatedShardTargets] = {}
             complete_hf_shard_families: set[_ShardFamilyKey] = set()
-            dvc_directory_output_owners: list[tuple[Path, str]] = []
+            # Index roots as we discover them. Coverage is per pointer, including
+            # when one directory is declared by several overlapping pointers.
+            dvc_roots: dict[str, set[Path]] = {}
+            if isinstance(dvc.parent_file, str):
+                dvc_roots[dvc.parent_file] = dvc.roots or {base_dir}
             pending_dvc_output_limit_checks: list[tuple[str, DvcResolution]] = []
             directory_coverage_gaps: dict[tuple[str, str], set[str]] = {}
 
@@ -3583,77 +3587,55 @@ class _ScanRun:
                     return None
                 return resolved_target
 
-            def get_dvc_directory_roots_by_file() -> dict[str, set[Path]]:
-                roots_by_file: dict[str, set[Path]] = {}
-                if isinstance(dvc.parent_file, str):
-                    roots_by_file[dvc.parent_file] = dvc.roots or {base_dir}
-                for output_dir, owner_dvc_file in dvc_directory_output_owners:
-                    roots_by_file.setdefault(owner_dvc_file, set()).add(output_dir)
-                return roots_by_file
-
-            def record_dvc_directory_coverage_gap(dvc_file: str, reason: str, failed_path: str) -> None:
-                failed_paths = directory_coverage_gaps.setdefault((dvc_file, reason), set())
+            def record_dvc_gap(pointer: str, reason: str, failed_path: str) -> None:
+                failed_paths = directory_coverage_gaps.setdefault((pointer, reason), set())
                 if len(failed_paths) < _MAX_DVC_DIRECTORY_COVERAGE_GAPS:
                     failed_paths.add(failed_path)
 
             def collect_dvc_directory_walk_error(error: OSError) -> None:
                 failed_path = error.filename if isinstance(error.filename, str) else path
-                for affected_dvc_file, output_roots in get_dvc_directory_roots_by_file().items():
-                    if any(is_within_directory(str(output_root), failed_path) for output_root in output_roots):
-                        record_dvc_directory_coverage_gap(
-                            affected_dvc_file,
-                            _DVC_DIRECTORY_WALK_FAILED_REASON,
-                            failed_path,
-                        )
+                for pointer, roots in dvc_roots.items():
+                    if any(is_within_directory(str(root), failed_path) for root in roots):
+                        record_dvc_gap(pointer, _DVC_DIRECTORY_WALK_FAILED_REASON, failed_path)
 
-            def resolve_covered_dvc_file_symlink(file_path: Path) -> Path | None:
-                roots_by_file = get_dvc_directory_roots_by_file()
-                if not roots_by_file or not file_path.is_symlink():
-                    return None
-                try:
-                    resolved_target = file_path.resolve(strict=True)
-                except (OSError, RuntimeError):
-                    return None
-                absolute_symlink_path = Path(os.path.abspath(file_path))
-                for output_roots in roots_by_file.values():
-                    link_is_declared = any(absolute_symlink_path.is_relative_to(root) for root in output_roots)
-                    target_is_declared = any(
-                        is_within_directory(str(root), str(resolved_target)) for root in output_roots
-                    )
-                    if link_is_declared and target_is_declared:
-                        return resolved_target
-                return None
+            def dvc_owners(entry: Path) -> Iterator[tuple[str, set[Path]]]:
+                # Ownership follows the entry path, even when the link points elsewhere.
+                absolute = Path(os.path.abspath(entry))
+                for pointer, roots in dvc_roots.items():
+                    if any(absolute.is_relative_to(root) for root in roots):
+                        yield pointer, roots
 
-            def record_uncovered_dvc_file_symlink(file_path: Path, resolved_target: Path | None) -> None:
-                if not file_path.is_symlink():
-                    return
-                absolute_symlink_path = Path(os.path.abspath(file_path))
-                for affected_dvc_file, output_roots in get_dvc_directory_roots_by_file().items():
-                    if not any(absolute_symlink_path.is_relative_to(root) for root in output_roots):
-                        continue
-                    if resolved_target is not None and any(
-                        is_within_directory(str(root), str(resolved_target)) for root in output_roots
-                    ):
-                        continue
-                    record_dvc_directory_coverage_gap(
-                        affected_dvc_file,
-                        _DVC_DIRECTORY_SYMLINK_UNSCANNED_REASON,
-                        str(file_path),
-                    )
-
-            def record_dvc_directory_special_file(file_path: Path) -> bool:
-                absolute_path = Path(os.path.abspath(file_path))
+            def record_dvc_directory_special_file(entry: Path) -> bool:
                 recorded = False
-                for affected_dvc_file, output_roots in get_dvc_directory_roots_by_file().items():
-                    if not any(absolute_path.is_relative_to(root) for root in output_roots):
-                        continue
-                    record_dvc_directory_coverage_gap(
-                        affected_dvc_file,
-                        _DVC_DIRECTORY_SPECIAL_FILE_UNSCANNED_REASON,
-                        str(file_path),
-                    )
+                for pointer, _ in dvc_owners(entry):
+                    record_dvc_gap(pointer, _DVC_DIRECTORY_SPECIAL_FILE_UNSCANNED_REASON, str(entry))
                     recorded = True
                 return recorded
+
+            def dvc_link_target(entry: Path) -> Path | None:
+                try:
+                    return entry.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    return None
+
+            def dvc_covers(roots: set[Path], target: Path | None) -> bool:
+                return target is not None and any(is_within_directory(str(root), str(target)) for root in roots)
+
+            def resolve_covered_dvc_file_symlink(entry: Path) -> Path | None:
+                if not dvc_roots or not entry.is_symlink():
+                    return None
+                target = dvc_link_target(entry)
+                if target is not None:
+                    absolute = Path(os.path.abspath(entry))
+                    for roots in dvc_roots.values():
+                        declared = any(absolute.is_relative_to(root) for root in roots)
+                        if dvc_covers(roots, target) and declared:
+                            return target
+                return None
+
+            def check_dvc_link(pointer: str, roots: set[Path], entry: Path, target: Path | None) -> None:
+                if not dvc_covers(roots, target):
+                    record_dvc_gap(pointer, _DVC_DIRECTORY_SYMLINK_UNSCANNED_REASON, str(entry))
 
             def record_non_regular_directory_entry(file_path: Path) -> None:
                 self.aggregate_hash_complete = False
@@ -3807,7 +3789,9 @@ class _ScanRun:
                         )
                         if entry_unavailable:
                             scan_metadata["has_operational_errors"] = True
-                    record_uncovered_dvc_file_symlink(file_path_obj, resolved_file)
+                    if file_path_obj.is_symlink():
+                        for pointer, roots in dvc_owners(file_path_obj):
+                            check_dvc_link(pointer, roots, file_path_obj, resolved_file)
                     if resolved_file is None:
                         if is_directory_owner_source:
                             if entry_unavailable:
@@ -3912,7 +3896,7 @@ class _ScanRun:
                         # directory outputs. Do not queue the directory as a file.
                         if not route_hf_compressed_alias and target_path.is_dir():
                             if dvc_pointer_file is not None:
-                                dvc_directory_output_owners.append((target_path, dvc_pointer_file))
+                                dvc_roots.setdefault(dvc_pointer_file, set()).add(target_path)
                             continue
 
                         target_str = str(target_path)
@@ -4069,31 +4053,13 @@ class _ScanRun:
 
                         files_to_scan.append(target_str)
 
-                if isinstance(dvc.parent_file, str) or dvc_directory_output_owners:
-                    dvc_directory_roots_by_file = get_dvc_directory_roots_by_file()
+                if dvc_roots:
                     for directory_name in tuple(dirs):
                         symlink_dir = Path(root) / directory_name
-                        if not _is_directory_link(symlink_dir):
-                            continue
-                        dirs.remove(directory_name)
-                        symlink_path = Path(os.path.abspath(symlink_dir))
-                        for affected_dvc_file, output_roots in dvc_directory_roots_by_file.items():
-                            if not any(symlink_path.is_relative_to(output_root) for output_root in output_roots):
-                                continue
-                            try:
-                                resolved_symlink = symlink_dir.resolve(strict=True)
-                            except (OSError, RuntimeError):
-                                resolved_symlink = None
-                            if resolved_symlink is not None and any(
-                                is_within_directory(str(output_root), str(resolved_symlink))
-                                for output_root in output_roots
-                            ):
-                                continue
-                            record_dvc_directory_coverage_gap(
-                                affected_dvc_file,
-                                _DVC_DIRECTORY_SYMLINK_UNSCANNED_REASON,
-                                str(symlink_dir),
-                            )
+                        if _is_directory_link(symlink_dir):
+                            dirs.remove(directory_name)
+                            for pointer, roots in dvc_owners(symlink_dir):
+                                check_dvc_link(pointer, roots, symlink_dir, dvc_link_target(symlink_dir))
 
             for (affected_dvc_file, incomplete_reason), failed_paths in directory_coverage_gaps.items():
                 self.aggregate_hash_complete = False
