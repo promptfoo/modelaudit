@@ -34,7 +34,6 @@ from .call_graph import (
     UnanalyzedCallGraphReference,
     _begin_shared_source_report,
     _CallGraphAnalysisLimitError,
-    _class_base_targets,
     _ensure_shared_source_snapshot_stable,
     _find_module_spec_without_imports,
     _interpreter_reference_is_trusted,
@@ -5176,10 +5175,9 @@ def _checkpoint_is_enum(target: str, depth: int = 0) -> bool:
         return _runtime_module_attribute_without_hooks("enum", "Enum") is Enum
     if depth >= 4 or (context := _source_class_context(target)) is None:
         return False
-    bases = _class_base_targets(context.class_node, context.module_name, context.aliases, context.local_defs)
     return any(
         resolved is not None and _checkpoint_is_enum(resolved, depth + 1)
-        for base in bases
+        for base in context.scope.base_targets(context.class_node)
         if (resolved := _resolve_class_target(base)) not in {"str", "builtins.str"}
     )
 

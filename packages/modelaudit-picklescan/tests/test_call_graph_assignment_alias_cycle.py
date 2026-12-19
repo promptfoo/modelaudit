@@ -561,6 +561,16 @@ def test_collect_assignment_aliases_allows_matching_terminal_branch_overwrites(s
     assert aliases["exposed"] == "testmod.Final"
 
 
+def test_sparse_handlers_use_last_incoming_alias_for_missing_writes() -> None:
+    # Each handler rebinds one name. On all other paths its last value survives.
+    handlers = "try: operation()\nexcept E: m = Final()\n"
+    handlers += "".join(f"except E{i}: other{i} = None\n" for i in range(256))
+    prefix = _CLASS_A_FINAL_SOURCE + "m = A()\n"
+    assert _collect_source_aliases(prefix + "m = Final()\n" + handlers)["m"] == "testmod.Final"
+    with pytest.raises(_CallGraphAnalysisLimitError, match="ambiguous conditional rebinding"):
+        _collect_source_aliases(prefix + "m = None\n" + handlers)
+
+
 def test_collect_assignment_aliases_fails_closed_on_cyclic_dependency_propagation() -> None:
     tree = ast.parse(_DEPENDENT_CYCLE_SOURCE)
     statements = _definition_scope_statements(_runtime_selected_module_statements(tree.body, None))
