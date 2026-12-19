@@ -100,6 +100,7 @@ from .utils.helpers.auto_defaults import (
     parse_size_string,
 )
 from .utils.helpers.interrupt_handler import interruptible_scan
+from .utils.helpers.types import ProgressCallback
 from .utils.repository_context import (
     REPOSITORY_CURRENT_FILE_CONFIG_KEY,
     REPOSITORY_FILE_INVENTORY_CONFIG_KEY,
@@ -2035,23 +2036,6 @@ def get_severity_color(severity: str) -> str:
     return mapping.get(severity.upper(), "white")
 
 
-def create_progress_callback_wrapper(progress_callback: Any | None, spinner: Any | None) -> Any | None:
-    """Create a type-safe progress callback wrapper."""
-    if not progress_callback:
-        return None
-
-    def wrapped_callback(message: str, percentage: float) -> None:
-        """Wrapped progress callback with type safety."""
-        try:
-            progress_callback(message, percentage)
-            if spinner and hasattr(spinner, "text"):
-                spinner.text = _escape_terminal_text(message)
-        except Exception as e:
-            logger.warning(f"Progress callback error: {_escape_terminal_text(e)}")
-
-    return wrapped_callback
-
-
 def is_mlflow_uri(path: str) -> bool:
     """Check if a path is an MLflow model URI."""
     return path.startswith("models:/")
@@ -2356,58 +2340,6 @@ def _configure_scan_logging(verbose: bool) -> None:
     logging.getLogger("huggingface_hub.utils._http").setLevel(logging.WARNING)
 
 
-def _initialize_progress_tracking(
-    runtime: _ScanRuntimeConfig,
-    expanded_paths: list[str],
-    *,
-    output: str | None,
-    verbose: bool,
-) -> Any | None:
-    """Track progress when requested, displaying it only for text on stdout."""
-    if not runtime.show_progress or not expanded_paths:
-        return None
-
-    progress_tracker = None
-    try:
-        from .progress import ConsoleProgressReporter, ProgressTracker
-
-        progress_tracker = ProgressTracker(update_interval=2.0)
-        if runtime.output_format == "text" and not output:
-            progress_tracker.add_reporter(ConsoleProgressReporter(update_interval=2.0))
-    except (ImportError, RecursionError) as exc:
-        if verbose:
-            if isinstance(exc, RecursionError):
-                click.echo("Progress tracking disabled due to import cycle", err=True)
-            else:
-                click.echo("Progress tracking not available (missing dependencies)", err=True)
-        runtime.show_progress = False
-
-    return progress_tracker
-
-
-def _complete_progress_tracking(progress_tracker: Any | None, *, verbose: bool) -> None:
-    """Finalize progress tracker state after all paths have been processed."""
-    if not progress_tracker:
-        return
-
-    try:
-        from .progress import ProgressPhase
-
-        progress_tracker.set_phase(ProgressPhase.FINALIZING, "Completing scan and generating report")
-        progress_tracker.complete()
-    except (ImportError, RecursionError):
-        if verbose:
-            click.echo("Progress tracking completion skipped due to import issues", err=True)
-    except Exception as exc:
-        logger.warning(f"Error completing progress tracking: {exc}")
-
-    for reporter in progress_tracker.reporters:
-        try:
-            reporter.cleanup()
-        except Exception as exc:
-            logger.warning(f"Error cleaning up progress reporter: {exc}")
-
-
 def _cleanup_temp_artifacts(temp_cleanup_entries: list[tuple[str, bool]], *, verbose: bool) -> None:
     """Delete deferred temporary files/directories after SBOM generation."""
     for temp_path, is_dir in temp_cleanup_entries:
@@ -2678,63 +2610,26 @@ def _should_skip_non_model_file(scan_path: str, runtime: _ScanRuntimeConfig, *, 
     return True
 
 
-def _create_path_progress_callback(
-    *,
-    spinner: Any | None,
-    progress_tracker: Any | None,
-    actual_path: str,
-) -> Any | None:
-    """Create one path-local callback for the tracker, the spinner, or both."""
-    if progress_tracker:
-        try:
-            from .progress import ProgressPhase
-
-            if os.path.isfile(actual_path):
-                total_bytes = os.path.getsize(actual_path)
-                total_items = 1
-            elif os.path.isdir(actual_path):
-                total_bytes, total_items = _summarize_progress_tree(actual_path)
-            else:
-                total_bytes = 0
-                total_items = 1
-
-            progress_tracker.stats.total_bytes = total_bytes
-            progress_tracker.stats.total_items = total_items
-            progress_tracker.set_phase(ProgressPhase.INITIALIZING, f"Starting scan: {_display_path(actual_path)}")
-        except (ImportError, RecursionError):
-            return None
-    elif not spinner:
+def _create_path_progress_callback(*, spinner: Any | None, show_progress: bool) -> ProgressCallback | None:
+    """Display the scanner's progress without another directory traversal."""
+    if spinner is None and not show_progress:
         return None
 
+    last_update: float | None = None
+
     def update_progress(message: str, percentage: float) -> None:
-        display_message = _escape_terminal_text(message)
-        if progress_tracker:
-            bytes_processed = int((percentage / 100.0) * total_bytes) if total_bytes > 0 else 0
-            progress_tracker.update_bytes(bytes_processed, display_message)
-
-            message_lower = message.lower()
-            if "loading" in message_lower:
-                progress_tracker.set_phase(ProgressPhase.LOADING, display_message)
-            elif "analyzing" in message_lower or "scanning" in message_lower:
-                progress_tracker.set_phase(ProgressPhase.ANALYZING, display_message)
-            elif "checking" in message_lower:
-                progress_tracker.set_phase(ProgressPhase.CHECKING, display_message)
-
-        if spinner:
-            spinner.text = f"{display_message} ({percentage:.1f}%)"
+        nonlocal last_update
+        now = time.monotonic()
+        if spinner is None and last_update is not None and now - last_update < 2 and percentage < 100:
+            return
+        last_update = now
+        status = f"{_escape_terminal_text(message)} ({percentage:.1f}%)"
+        if spinner is not None:
+            spinner.text = status
+        else:
+            click.echo(status)
 
     return update_progress
-
-
-def _summarize_progress_tree(path: str) -> tuple[int, int]:
-    """Return total file bytes and total descendant items with one tree walk."""
-    total_bytes = 0
-    total_items = 0
-    for item in Path(path).rglob("*"):
-        total_items += 1
-        if item.is_file():
-            total_bytes += item.stat().st_size
-    return total_bytes, total_items
 
 
 def _scan_local_or_downloaded_path(
@@ -2743,7 +2638,7 @@ def _scan_local_or_downloaded_path(
     audit_result: ModelAuditResultModel,
     path_state: _ScanPathState,
     runtime: _ScanRuntimeConfig,
-    progress_tracker: Any | None,
+    show_progress: bool,
     blacklist: tuple[str, ...],
     *,
     verbose: bool,
@@ -2774,11 +2669,7 @@ def _scan_local_or_downloaded_path(
         click.echo(f"Scanning {display_path}...")
 
     try:
-        progress_callback = _create_path_progress_callback(
-            spinner=spinner,
-            progress_tracker=progress_tracker,
-            actual_path=actual_path,
-        )
+        progress_callback = _create_path_progress_callback(spinner=spinner, show_progress=show_progress)
 
         if runtime.scan_and_delete and os.path.isdir(actual_path):
             from .core import scan_model_streaming
@@ -2808,7 +2699,7 @@ def _scan_local_or_downloaded_path(
             return
 
         config_overrides: dict[str, Any] = {
-            "enable_progress": bool(progress_tracker),
+            "enable_progress": runtime.show_progress,
             "progress_update_interval": 2.0,
             **_scan_options(runtime, blacklist),
         }
@@ -2918,9 +2809,6 @@ def _scan_local_or_downloaded_path(
         click.echo(f"Error scanning {display_path}: {display_error}", err=True)
         audit_result.has_errors = True
         path_state.scanned_paths.append(actual_path)
-
-        if progress_tracker:
-            progress_tracker.report_error(Exception(display_error))
 
 
 def _resolve_scan_source_for_path(
@@ -3885,7 +3773,7 @@ def scan_command(
     \b
     Defaults:
         • Input type (local/cloud/registry) → optimal download & caching
-        • File size (>1GB) → large model optimizations + progress bars
+        • File size (>1GB) → large model optimizations + progress updates
         • Terminal type (TTY/CI) → appropriate UI (progress vs quiet)
         • Cloud operations → automatic caching, size limits, timeouts
 
@@ -3973,12 +3861,7 @@ def scan_command(
         verbose=verbose,
     )
     _configure_scan_logging(verbose)
-    progress_tracker = _initialize_progress_tracking(
-        runtime,
-        expanded_paths,
-        output=output,
-        verbose=verbose,
-    )
+    show_progress = runtime.show_progress and runtime.output_format == "text" and not output
 
     # Aggregated results using Pydantic model from the start
     from .models import create_initial_audit_result
@@ -4020,7 +3903,7 @@ def scan_command(
                         audit_result,
                         path_state,
                         runtime,
-                        progress_tracker,
+                        show_progress,
                         blacklist,
                         verbose=verbose,
                     )
@@ -4032,9 +3915,6 @@ def scan_command(
                 click.echo(f"Unexpected error processing {display_path}: {display_error}", err=True)
                 path_state.scanned_paths.append(source_result.actual_path)
                 audit_result.has_errors = True
-
-                if progress_tracker:
-                    progress_tracker.report_error(Exception(display_error))
 
             finally:
                 path_state.defer_temp_cleanup(
@@ -4061,7 +3941,8 @@ def scan_command(
             if should_break:
                 break
 
-    _complete_progress_tracking(progress_tracker, verbose=verbose)
+    if show_progress and not audit_result.has_errors:
+        click.echo("Scan completed")
     _reconcile_cross_directory_shard_coverage(audit_result, path_state.validated_shard_targets)
     check_weight_file_coverage(audit_result)
     if (

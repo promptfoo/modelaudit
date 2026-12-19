@@ -189,7 +189,6 @@ logger = logging.getLogger("modelaudit.core")
 
 _add_asset_to_results = core_results.add_asset_to_results
 _add_error_asset_to_results = core_results.add_error_asset_to_results
-_DIRECTORY_PRECOUNT_CHILD_LIMIT = 1000
 _COMPRESSED_TAR_STREAM_INCOMPLETE_REASON = "tar_compressed_stream_incomplete"
 _HDF5_TAR_PREFIX_OWNERSHIP_INCOMPLETE_REASON = "hdf5_tar_prefix_ownership_incomplete"
 _HDF5_COMPRESSED_PREFIX_OWNERSHIP_INCOMPLETE_REASON = "hdf5_compressed_prefix_ownership_incomplete"
@@ -211,17 +210,6 @@ def _repository_member_path_for_scan(scan_path: str, scan_root: Path | None) -> 
             if normalized_relative is not None:
                 return normalized_relative
     return normalize_repository_member_path(Path(scan_path).name)
-
-
-def _count_immediate_children_up_to(path: Path, limit: int) -> int:
-    """Count at most `limit` immediate children for directory-size heuristics."""
-    return sum(1 for _child in itertools.islice(path.iterdir(), limit))
-
-
-def _count_files_up_to(path: Path, limit: int) -> int | None:
-    """Return an exact recursive file count only while it stays within `limit`."""
-    count = sum(1 for candidate in itertools.islice((item for item in path.rglob("*") if item.is_file()), limit + 1))
-    return None if count > limit else count
 
 
 _add_issue_to_model = core_results.add_issue_to_model
@@ -3395,32 +3383,8 @@ class _ScanRun:
             if directory_owner_result is not None:
                 merge_directory_owner_result(directory_owner_result, dispatched=False)
 
-            # Scan all files in the directory. File counts are only needed for
-            # progress percentages, so avoid the extra tree walk when callers do
-            # not request progress updates.
-            total_files = None  # Will be set to actual count if directory is small
-            processed_files = 0
+            total_files = 0
             limit_reached = False
-
-            if progress_callback:
-                # Quick check: count files only if directory seems reasonable in size.
-                # This avoids the expensive rglob() on large directories.
-                try:
-                    directory_file_count_started_at = _start_phase_timing(phase_timings)
-                    # Do a quick count of immediate children first.
-                    immediate_children = _count_immediate_children_up_to(
-                        Path(path),
-                        _DIRECTORY_PRECOUNT_CHILD_LIMIT,
-                    )
-                    # Only run the recursive count for narrower roots.
-                    if immediate_children < _DIRECTORY_PRECOUNT_CHILD_LIMIT:
-                        total_files = _count_files_up_to(Path(path), _DIRECTORY_PRECOUNT_CHILD_LIMIT)
-                except (OSError, PermissionError):
-                    # If we can't count, just proceed without progress percentage.
-                    total_files = None
-                finally:
-                    _finish_phase_timing(phase_timings, "directory_file_count", directory_file_count_started_at)
-
             base_dir = Path(path).resolve()
             hf_cache_root = _find_hf_cache_root(base_dir)
             is_hf_cache = hf_cache_root is not None
@@ -4588,7 +4552,6 @@ class _ScanRun:
                                     recorded_content_hashes.add(owner_content_hash)
                             results.bytes_scanned += sum(owner_sizes[source] for source in owner_only_sources)
                             results.files_scanned += len(owner_only_sources)
-                            processed_files += len(owner_only_sources)
                         merge_directory_owner_result(directory_owner_result, dispatched=owner_scan_started)
 
                 for family_targets in shard_family_targets.values():
@@ -4634,6 +4597,10 @@ class _ScanRun:
                 if len(scan_entries) > 1:
                     self.pickle_source_snapshot_stack.enter_context(shared_source_sensitive_caches())
 
+                if progress_callback:
+                    # Count scheduled paths, including groups of shards and owner-only sources.
+                    total_files = results.files_scanned + sum(len(paths) for _, paths, _, _ in scan_entries)
+
                 for file_entry in scan_entries:
                     representative_file, scanned_file_paths, _, _ = file_entry
                     # Check for interrupts
@@ -4648,14 +4615,14 @@ class _ScanRun:
                         scan_label = Path(representative_file).name
                         if len(scanned_file_paths) > 1:
                             scan_label = f"{scan_label} ({len(scanned_file_paths)} shards)"
-                        if total_files is not None and total_files > 0:
+                        if total_files > results.files_scanned:
                             progress_callback(
-                                f"Scanning file {processed_files + 1}/{total_files}: {scan_label}",
-                                processed_files / total_files * 100,
+                                f"Scanning file {results.files_scanned + 1}/{total_files}: {scan_label}",
+                                results.files_scanned / total_files * 100,
                             )
                         else:
                             progress_callback(
-                                f"Scanning file {processed_files + 1}: {scan_label}",
+                                f"Scanning file {results.files_scanned + 1}: {scan_label}",
                                 0.0,
                             )
 
@@ -4697,7 +4664,6 @@ class _ScanRun:
                             scan_metadata["has_operational_errors"] = True
                         results.bytes_scanned += file_result.bytes_scanned
                         results.files_scanned += len(scanned_file_paths)
-                        processed_files += len(scanned_file_paths)
                         hashes = itertools.chain(
                             (content_hashes.get(p) for p in scanned_file_paths),
                             (
@@ -4784,9 +4750,9 @@ class _ScanRun:
                         _record_dvc_output_limit_incomplete(results, dvc_path, dvc_resolution)
 
             # Final progress update for directory scan
-            if progress_callback and not limit_reached and total_files is not None and total_files > 0:
+            if progress_callback and not limit_reached and total_files:
                 progress_callback(
-                    f"Completed scanning {processed_files} files",
+                    f"Completed scanning {results.files_scanned} files",
                     100.0,
                 )
             # Stop scanning if size limit reached
