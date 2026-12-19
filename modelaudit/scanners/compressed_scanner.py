@@ -96,6 +96,34 @@ class _BoundedCompressedSource:
         return data
 
 
+_DecoderErrors = tuple[type[BaseException], ...]
+
+
+class _Lz4ChunkDecoder:
+    """Adapt the legacy LZ4 chunk API to the same bounded member reader as other codecs."""
+
+    def __init__(self, create: Callable[[], Any], decode: Callable[..., Any]):
+        self._decode = decode
+        self._context = create()
+        self._partial = b""
+        self.eof = False
+        self.needs_input = True
+        self.unconsumed_tail = b""
+
+    def decompress(self, data: bytes, *, max_length: int) -> bytes:
+        data = self._partial + data
+        output, consumed, self.eof = self._decode(self._context, data, max_length=max_length)
+        if not isinstance(consumed, int) or not 0 <= consumed <= len(data):
+            raise _CorruptStreamError("Invalid lz4 stream: decompressor reported invalid consumed byte count")
+
+        # An incomplete frame header needs more input before retrying the same bytes.
+        stalled = not (self.eof or consumed or output)
+        self._partial = data if stalled else b""
+        self.unconsumed_tail = b"" if stalled else data[consumed:]
+        self.needs_input = len(output) < max_length
+        return output
+
+
 class _DecompressedOutputSink:
     """Write aggregate and per-member decompressed payloads to temp files."""
 
@@ -429,16 +457,14 @@ class CompressedScanner(BaseScanner):
 
     @staticmethod
     def _probe_limit(total_out: int, max_decompressed_bytes: int, chunk_size: int) -> int:
-        remaining_budget = CompressedScanner._remaining_decompressed_budget(total_out, max_decompressed_bytes)
-        budget_probe = remaining_budget + 1 if remaining_budget > 0 else 1
-        return min(budget_probe, max(chunk_size, 1))
+        return max(1, min(max_decompressed_bytes - total_out + 1, chunk_size))
 
     @staticmethod
     def _read_concatenated_stream_with_limits(
         source: Any,
         destination: Any,
         decompressor_factory: Callable[[], Any],
-        error_types: tuple[type[BaseException], ...],
+        error_types: _DecoderErrors | Callable[[], _DecoderErrors],
         codec: str,
         max_decompressed_bytes: int,
         max_ratio: float,
@@ -448,197 +474,87 @@ class CompressedScanner(BaseScanner):
         allow_nonmember_trailing: bool = False,
         allow_zero_padding_trailing: bool = False,
     ) -> int:
+        """Drain bounded output, starting a fresh decoder at each member boundary."""
         decompressor = decompressor_factory()
+        if callable(error_types):
+            error_types = error_types()
         total_out = 0
-        ignored_nonmember_trailing = False
+        pending = b""
+        accepted_zero_padding = False
 
-        def should_ignore_proven_nonmember_trailing(pending: bytes) -> bool:
-            return bool(pending) and allow_nonmember_trailing and codec == "gzip"
-
-        def _consume_pending(pending: bytes) -> None:
-            nonlocal decompressor, ignored_nonmember_trailing, total_out
-            while pending or not getattr(decompressor, "needs_input", True):
-                if getattr(decompressor, "eof", False):
-                    if not pending:
-                        break
-                    if allow_zero_padding_trailing and CompressedScanner._accept_zero_padding(
-                        pending,
-                        source,
-                        chunk_size,
-                    ):
-                        ignored_nonmember_trailing = True
-                        return
-                    if should_ignore_proven_nonmember_trailing(pending):
-                        ignored_nonmember_trailing = True
-                        return
-                    if on_new_member is not None:
-                        on_new_member()
-                    decompressor = decompressor_factory()
-
-                try:
-                    output = decompressor.decompress(
-                        pending,
-                        max_length=CompressedScanner._probe_limit(total_out, max_decompressed_bytes, chunk_size),
-                    )
-                except error_types as exc:
-                    raise _CorruptStreamError(f"Invalid {codec} stream: {exc}") from exc
-
-                pending = b""
-                total_out = CompressedScanner._write_decompressed_output_with_limits(
-                    output=output,
-                    destination=destination,
-                    total_out=total_out,
-                    max_decompressed_bytes=max_decompressed_bytes,
-                    max_ratio=max_ratio,
-                    compressed_size=compressed_size,
-                )
-
-                unconsumed_tail = getattr(decompressor, "unconsumed_tail", b"")
-                if unconsumed_tail:
-                    pending = unconsumed_tail
-                    continue
-
-                unused_data = getattr(decompressor, "unused_data", b"")
-                if unused_data:
-                    if allow_zero_padding_trailing and CompressedScanner._accept_zero_padding(
-                        unused_data,
-                        source,
-                        chunk_size,
-                    ):
-                        ignored_nonmember_trailing = True
-                        return
-                    if should_ignore_proven_nonmember_trailing(unused_data):
-                        ignored_nonmember_trailing = True
-                        return
-                    pending = unused_data
-                    if on_new_member is not None:
-                        on_new_member()
-                    decompressor = decompressor_factory()
+        def write(output: bytes) -> None:
+            nonlocal total_out
+            total_out = CompressedScanner._write_decompressed_output_with_limits(
+                output, destination, total_out, max_decompressed_bytes, max_ratio, compressed_size
+            )
 
         while True:
-            pending = source.read(chunk_size)
-            if not pending:
-                break
-            _consume_pending(pending)
-            if ignored_nonmember_trailing:
-                break
+            # BZ2, XZ and LZ4 can keep output buffered after consuming all input.
+            at_eof = getattr(decompressor, "eof", False)
+            if not pending and (at_eof or getattr(decompressor, "needs_input", True)):
+                pending = source.read(chunk_size)
+                if not pending:
+                    break
 
-        _consume_pending(b"")
+            if at_eof:
+                if allow_zero_padding_trailing and CompressedScanner._accept_zero_padding(pending, source, chunk_size):
+                    accepted_zero_padding = True
+                    break
+                if allow_nonmember_trailing and codec == "gzip":
+                    break
+                if on_new_member is not None:
+                    on_new_member()
+                decompressor = decompressor_factory()
 
-        if ignored_nonmember_trailing:
-            return total_out
+            limit = CompressedScanner._probe_limit(total_out, max_decompressed_bytes, chunk_size)
+            try:
+                output = decompressor.decompress(pending, max_length=limit)
+            except error_types as exc:
+                raise _CorruptStreamError(f"Invalid {codec} stream: {exc}") from exc
+            write(output)
+            # At EOF zlib can return the same bytes in both tails. Feeding these
+            # back to the exhausted decoder would never advance to the next member.
+            pending = getattr(decompressor, "unconsumed_tail", b"") or getattr(decompressor, "unused_data", None) or b""
+
+        if codec == "zlib":
+            try:
+                final = decompressor.flush(
+                    CompressedScanner._probe_limit(total_out, max_decompressed_bytes, chunk_size)
+                )
+            except zlib.error as exc:
+                raise _CorruptStreamError(f"Invalid zlib stream flush: {exc}") from exc
+            write(final)
+            if decompressor.unused_data and not accepted_zero_padding:
+                raise _CorruptStreamError("Invalid zlib stream: unexpected trailing bytes after compressed payload")
 
         if not getattr(decompressor, "eof", False):
             raise _CorruptStreamError(f"Invalid {codec} stream: missing end-of-stream marker")
-
         return total_out
 
-    @staticmethod
-    def _read_gzip_stream_with_limits(
-        source: Any,
-        destination: Any,
-        max_decompressed_bytes: int,
-        max_ratio: float,
-        compressed_size: int,
-        chunk_size: int,
-        on_new_member: Callable[[], None] | None = None,
-        allow_nonmember_trailing: bool = False,
-        allow_zero_padding_trailing: bool = False,
-    ) -> int:
-        return CompressedScanner._read_concatenated_stream_with_limits(
-            source=source,
-            destination=destination,
-            decompressor_factory=lambda: zlib.decompressobj(16 + zlib.MAX_WBITS),
-            error_types=(zlib.error,),
-            codec="gzip",
-            max_decompressed_bytes=max_decompressed_bytes,
-            max_ratio=max_ratio,
-            compressed_size=compressed_size,
-            chunk_size=chunk_size,
-            on_new_member=on_new_member,
+    def _stream_reader(self, codec: str, *, allow_nonmember_trailing: bool = False) -> Callable[..., int]:
+        """Bind codec-specific decoding to the common bounded reader."""
+        factory: Callable[[], Any]
+        errors: _DecoderErrors
+        if codec == "gzip":
+            factory, errors = partial(zlib.decompressobj, 16 + zlib.MAX_WBITS), (zlib.error,)
+        elif codec == "zlib":
+            factory, errors = zlib.decompressobj, (zlib.error,)
+        elif codec == "xz":
+            factory, errors = lzma.LZMADecompressor, (lzma.LZMAError, EOFError)
+        elif codec == "bzip2":
+            factory, errors = bz2.BZ2Decompressor, (OSError, EOFError)
+        elif codec == "lz4":
+            lz4_frame = self._get_lz4_frame_module()
+            return partial(self._read_lz4_stream_with_limits, lz4_frame=lz4_frame)
+        else:
+            raise _CorruptStreamError(f"Unsupported compression codec: {codec}")
+        return partial(
+            CompressedScanner._read_concatenated_stream_with_limits,
+            codec=codec,
+            decompressor_factory=factory,
+            error_types=errors,
             allow_nonmember_trailing=allow_nonmember_trailing,
-            allow_zero_padding_trailing=allow_zero_padding_trailing,
         )
-
-    @staticmethod
-    def _read_zlib_stream_with_limits(
-        source: Any,
-        destination: Any,
-        max_decompressed_bytes: int,
-        max_ratio: float,
-        compressed_size: int,
-        chunk_size: int,
-        on_new_member: Callable[[], None] | None = None,
-        allow_zero_padding_trailing: bool = False,
-    ) -> int:
-        decompressor = zlib.decompressobj()
-        total_out = 0
-        accepted_zero_padding = False
-
-        def _write_decompressed_output(output: bytes) -> None:
-            nonlocal total_out
-            total_out = CompressedScanner._write_decompressed_output_with_limits(
-                output=output,
-                destination=destination,
-                total_out=total_out,
-                max_decompressed_bytes=max_decompressed_bytes,
-                max_ratio=max_ratio,
-                compressed_size=compressed_size,
-            )
-
-        def _probe_limit() -> int:
-            return CompressedScanner._probe_limit(total_out, max_decompressed_bytes, chunk_size)
-
-        while True:
-            pending = source.read(chunk_size)
-            if not pending:
-                break
-
-            while pending:
-                try:
-                    out = decompressor.decompress(pending, max_length=_probe_limit())
-                except zlib.error as exc:
-                    raise _CorruptStreamError(f"Invalid zlib stream: {exc}") from exc
-
-                _write_decompressed_output(out)
-
-                if decompressor.unconsumed_tail and not decompressor.eof:
-                    pending = decompressor.unconsumed_tail
-                    continue
-
-                if decompressor.eof and decompressor.unused_data:
-                    if allow_zero_padding_trailing and CompressedScanner._accept_zero_padding(
-                        decompressor.unused_data,
-                        source,
-                        chunk_size,
-                    ):
-                        accepted_zero_padding = True
-                        pending = b""
-                        break
-                    # Support concatenated zlib members while rejecting raw
-                    # trailer bytes that could hide an unscanned payload.
-                    pending = decompressor.unused_data
-                    if on_new_member is not None:
-                        on_new_member()
-                    decompressor = zlib.decompressobj()
-                    continue
-
-                pending = b""
-
-        try:
-            final = decompressor.flush(_probe_limit())
-        except zlib.error as exc:
-            raise _CorruptStreamError(f"Invalid zlib stream flush: {exc}") from exc
-
-        _write_decompressed_output(final)
-
-        if not decompressor.eof:
-            raise _CorruptStreamError("Invalid zlib stream: missing end-of-stream marker")
-
-        if decompressor.unused_data and not accepted_zero_padding:
-            raise _CorruptStreamError("Invalid zlib stream: unexpected trailing bytes after compressed payload")
-
-        return total_out
 
     @staticmethod
     def _get_lz4_frame_module() -> Any:
@@ -648,7 +564,7 @@ class CompressedScanner(BaseScanner):
             raise _MissingOptionalDependencyError("Optional dependency 'lz4' is not installed") from exc
 
     @staticmethod
-    def _lz4_error_types(lz4_frame: Any) -> tuple[type[BaseException], ...]:
+    def _lz4_error_types(lz4_frame: Any) -> _DecoderErrors:
         error_types: list[type[BaseException]] = [OSError, EOFError, RuntimeError]
         frame_error = getattr(lz4_frame, "LZ4FrameError", None)
         if isinstance(frame_error, type) and issubclass(frame_error, BaseException):
@@ -667,26 +583,26 @@ class CompressedScanner(BaseScanner):
         on_new_member: Callable[[], None] | None = None,
         allow_zero_padding_trailing: bool = False,
     ) -> int:
+        errors: _DecoderErrors | Callable[[], _DecoderErrors]
         try:
             decompressor_factory = lz4_frame.LZ4FrameDecompressor
         except AttributeError:
-            return CompressedScanner._read_lz4_chunk_stream_with_limits(
-                source=source,
-                destination=destination,
-                lz4_frame=lz4_frame,
-                max_decompressed_bytes=max_decompressed_bytes,
-                max_ratio=max_ratio,
-                compressed_size=compressed_size,
-                chunk_size=chunk_size,
-                on_new_member=on_new_member,
-                allow_zero_padding_trailing=allow_zero_padding_trailing,
-            )
-
+            create = getattr(lz4_frame, "create_decompression_context", None)
+            decode = getattr(lz4_frame, "decompress_chunk", None)
+            if not callable(create) or not callable(decode):
+                raise _CorruptStreamError(
+                    "Invalid lz4 stream: lz4.frame lacks supported incremental decompression APIs"
+                ) from None
+            decompressor_factory = partial(_Lz4ChunkDecoder, create, decode)
+            # Legacy modules can register their error type when creating the first context.
+            errors = partial(CompressedScanner._lz4_error_types, lz4_frame)
+        else:
+            errors = CompressedScanner._lz4_error_types(lz4_frame)
         return CompressedScanner._read_concatenated_stream_with_limits(
             source=source,
             destination=destination,
             decompressor_factory=decompressor_factory,
-            error_types=CompressedScanner._lz4_error_types(lz4_frame),
+            error_types=errors,
             codec="lz4",
             max_decompressed_bytes=max_decompressed_bytes,
             max_ratio=max_ratio,
@@ -695,102 +611,6 @@ class CompressedScanner(BaseScanner):
             on_new_member=on_new_member,
             allow_zero_padding_trailing=allow_zero_padding_trailing,
         )
-
-    @staticmethod
-    def _read_lz4_chunk_stream_with_limits(
-        source: Any,
-        destination: Any,
-        lz4_frame: Any,
-        max_decompressed_bytes: int,
-        max_ratio: float,
-        compressed_size: int,
-        chunk_size: int,
-        on_new_member: Callable[[], None] | None = None,
-        allow_zero_padding_trailing: bool = False,
-    ) -> int:
-        create_context = getattr(lz4_frame, "create_decompression_context", None)
-        decompress_chunk = getattr(lz4_frame, "decompress_chunk", None)
-        if not callable(create_context) or not callable(decompress_chunk):
-            raise _CorruptStreamError("Invalid lz4 stream: lz4.frame lacks supported incremental decompression APIs")
-
-        context = create_context()
-        error_types = CompressedScanner._lz4_error_types(lz4_frame)
-        total_out = 0
-        frame_eof = False
-        pending = b""
-        probe_buffered_output = False
-
-        while True:
-            if not pending and not probe_buffered_output:
-                pending = source.read(chunk_size)
-                if not pending:
-                    break
-
-                if frame_eof:
-                    if allow_zero_padding_trailing and CompressedScanner._accept_zero_padding(
-                        pending,
-                        source,
-                        chunk_size,
-                    ):
-                        break
-                    if on_new_member is not None:
-                        on_new_member()
-                    context = create_context()
-                    frame_eof = False
-
-            max_length = CompressedScanner._probe_limit(total_out, max_decompressed_bytes, chunk_size)
-            try:
-                output, bytes_read, frame_eof = decompress_chunk(
-                    context,
-                    pending,
-                    max_length=max_length,
-                )
-            except error_types as exc:
-                raise _CorruptStreamError(f"Invalid lz4 stream: {exc}") from exc
-
-            if not isinstance(bytes_read, int) or bytes_read < 0 or bytes_read > len(pending):
-                raise _CorruptStreamError("Invalid lz4 stream: decompressor reported invalid consumed byte count")
-
-            total_out = CompressedScanner._write_decompressed_output_with_limits(
-                output=output,
-                destination=destination,
-                total_out=total_out,
-                max_decompressed_bytes=max_decompressed_bytes,
-                max_ratio=max_ratio,
-                compressed_size=compressed_size,
-            )
-
-            pending = pending[bytes_read:]
-            if frame_eof:
-                if pending:
-                    if allow_zero_padding_trailing and CompressedScanner._accept_zero_padding(
-                        pending,
-                        source,
-                        chunk_size,
-                    ):
-                        break
-                    if on_new_member is not None:
-                        on_new_member()
-                    context = create_context()
-                    frame_eof = False
-                probe_buffered_output = False
-                continue
-
-            if pending and bytes_read == 0 and not output:
-                next_chunk = source.read(chunk_size)
-                if not next_chunk:
-                    break
-                pending += next_chunk
-                continue
-
-            probe_buffered_output = not pending and bool(output) and len(output) >= max_length
-            if pending or probe_buffered_output:
-                continue
-
-        if not frame_eof:
-            raise _CorruptStreamError("Invalid lz4 stream: missing end-of-stream marker")
-
-        return total_out
 
     def _decompress_to_tempfiles(
         self,
@@ -813,32 +633,12 @@ class CompressedScanner(BaseScanner):
                     self.max_zero_padding_bytes,
                 )
                 source = bounded_source
-                if codec == "gzip":
-                    reader: Callable[..., int] = partial(
-                        self._read_gzip_stream_with_limits,
-                        allow_nonmember_trailing=bool(self.config.get(ALLOW_SAFETENSORS_NONMEMBER_TRAILING_CONFIG_KEY)),
-                    )
-                elif codec == "bzip2":
-                    reader = partial(
-                        CompressedScanner._read_concatenated_stream_with_limits,
-                        decompressor_factory=bz2.BZ2Decompressor,
-                        error_types=(OSError, EOFError),
-                        codec="bzip2",
-                    )
-                elif codec == "xz":
-                    reader = partial(
-                        CompressedScanner._read_concatenated_stream_with_limits,
-                        decompressor_factory=lambda: lzma.LZMADecompressor(format=lzma.FORMAT_AUTO),
-                        error_types=(lzma.LZMAError, EOFError),
-                        codec="xz",
-                    )
-                elif codec == "lz4":
-                    lz4_frame = self._get_lz4_frame_module()
-                    reader = partial(self._read_lz4_stream_with_limits, lz4_frame=lz4_frame)
-                elif codec == "zlib":
-                    reader = self._read_zlib_stream_with_limits
-                else:
-                    raise _CorruptStreamError(f"Unsupported compression codec: {codec}")
+                # Pin the source before resolving a deferred policy or loading a codec.
+                reader = self._stream_reader(
+                    codec,
+                    allow_nonmember_trailing=codec == "gzip"
+                    and bool(self.config.get(ALLOW_SAFETENSORS_NONMEMBER_TRAILING_CONFIG_KEY)),
+                )
                 total_out = reader(
                     source=source,
                     destination=outputs,
