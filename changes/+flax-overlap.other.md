@@ -1,0 +1,1 @@
+Flax MessagePack scans keep streamed pattern matches and evidence consistent when a binary value ends in an incomplete UTF-8 sequence. A buffered byte no longer triggers a separate check of the previous window.

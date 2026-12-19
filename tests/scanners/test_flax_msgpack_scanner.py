@@ -287,6 +287,18 @@ def test_flax_msgpack_over_budget_padded_restore_fn_benign_value_is_not_critical
     ]
 
 
+@pytest.mark.parametrize("binary", [False, True])
+def test_flax_streamed_restore_fn_suffix_invalidates_padded_name(tmp_path: Path, binary: bool) -> None:
+    path = tmp_path / "padded_prefix.msgpack"
+    value = "eval" + " " * _STREAM_TEXT_CHUNK_BYTES + "safe"
+    create_msgpack_file(path, {"params": {}, "restore_fn": value.encode() if binary else value})
+
+    result = FlaxMsgpackScanner(config={"max_msgpack_decode_bytes": 16}).scan(str(path))
+
+    assert result.success
+    assert not any(check.name == "Object Attribute Security Check" for check in result.checks)
+
+
 def test_flax_msgpack_binary_function_metadata_value_still_critical(tmp_path: Path) -> None:
     path = tmp_path / "binary_callable.msgpack"
     create_msgpack_file(path, {"params": {"eval_fn": b"eval", "compiled_fn": b"exec"}})
@@ -506,6 +518,26 @@ def test_flax_msgpack_trailing_objects_share_an_aggregate_node_budget(tmp_path: 
     budget_checks = [check for check in result.checks if check.name == "Flax MessagePack Structure Budget"]
     assert len(budget_checks) == 1
     assert budget_checks[0].details["max_allowed"] == 5
+
+
+def test_flax_msgpack_trailing_findings_do_not_replace_primary_metadata(tmp_path: Path) -> None:
+    path = tmp_path / "three_checkpoints.msgpack"
+    primary = {"params": {"encoder": [1]}}
+    trailing = ({"optimizer": "adam"}, {"restore_fn": "eval"})
+    path.write_bytes(b"".join(msgpack.packb(obj, use_bin_type=True) for obj in (primary, *trailing)))
+
+    # Both independent budgets are full when the object limit is reached.
+    config = {"max_msgpack_structure_nodes": 4, "max_msgpack_stream_objects": 3}
+    result = FlaxMsgpackScanner(config=config).scan(str(path))
+
+    assert result.metadata["msgpack_object_count"] == 3
+    assert result.metadata["msgpack_stream_analyzed_nodes"] == 8
+    assert result.metadata["top_level_keys"] == ["params"]
+    assert not result.metadata["jax_metadata"]["has_optimizer_state"]
+    assert any(
+        issue.location == "root[msgpack_object_2]/restore_fn" and issue.severity == IssueSeverity.CRITICAL
+        for issue in result.issues
+    )
 
 
 def test_flax_msgpack_node_budget_stops_before_incomplete_nested_object(tmp_path: Path) -> None:
@@ -1084,6 +1116,20 @@ def test_flax_msgpack_large_binary_fails_closed_when_optional_regex_anchor_is_ab
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     coverage_check = next(check for check in result.checks if check.name == "Flax MessagePack Binary Pattern Coverage")
     assert coverage_check.details["pattern"] == pattern
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_flax_msgpack_getattr_after_dense_separators(tmp_path: Path, quote: str) -> None:
+    path = tmp_path / "dense_separators.msgpack"
+    payload = "GETATTR \t(model" + "," * 32000 + f"{quote}__ordinary{quote}, {quote}__custom_hook__{quote})"
+    create_msgpack_file(path, {"params": {"blob": payload.ljust(2 * _STREAM_TEXT_CHUNK_BYTES)}})
+
+    result = FlaxMsgpackScanner().scan(str(path))
+
+    assert any(
+        check.name == "Code Pattern Security Check" and check.details["pattern"] == _UNBOUNDED_GETATTR_PATTERN
+        for check in result.checks
+    )
 
 
 def test_flax_msgpack_does_not_execute_stream_unsafe_regex_on_large_values(tmp_path: Path) -> None:
@@ -2690,3 +2736,33 @@ def _assert_flax_key(path: Path, message: str, location: str, key: str) -> None:
         and issue.details["suspicious_key"] == key
         for issue in result.issues
     )
+
+
+@pytest.mark.parametrize("suffix", [b"\xe2", b"\xf0\x9f", b"\xf0\x9f\x92"])
+def test_streamed_partial_utf8_preserves_the_pattern_window(tmp_path: Path, suffix: bytes) -> None:
+    path = tmp_path / "flax_model.msgpack"
+    sample = b"sample_marker getattr(x,'__get__') ".ljust(_STREAM_TEXT_OVERLAP_CHARS, b"a")
+    # Lowercasing the first code point expands it. The match occurs in the final window.
+    prefix = "\u0130".encode().ljust(_STREAM_TEXT_CHUNK_BYTES - len(sample), b"p")
+    create_msgpack_file(path, {"params": {"a": prefix + sample + suffix}})
+
+    result = FlaxMsgpackScanner({"max_msgpack_decode_bytes": _STREAM_TEXT_CHUNK_BYTES}).scan(str(path))
+
+    (finding,) = [check for check in result.checks if check.name == "Code Pattern Security Check"]
+    assert finding.severity == IssueSeverity.CRITICAL
+    assert finding.details["sample"] == "<redacted>"
+    assert "sample_marker" not in result.to_json()
+
+
+@pytest.mark.parametrize("streamed", [True, False])
+def test_partial_utf8_preserves_anchored_matches_and_final_flush(tmp_path: Path, streamed: bool) -> None:
+    path = tmp_path / "flax_model.msgpack"
+    data = b"x" * _STREAM_TEXT_CHUNK_BYTES + b"\xe2"
+    create_msgpack_file(path, {"params": {"a": data}})
+    pattern = rf"^x{{{_STREAM_TEXT_OVERLAP_CHARS}}}$"
+    limit = _STREAM_TEXT_CHUNK_BYTES if streamed else len(data)
+    scanner = FlaxMsgpackScanner({"max_msgpack_decode_bytes": limit, "suspicious_patterns": [pattern, "x\ufffd$"]})
+
+    result = scanner.scan(str(path))
+    patterns = [check.details["pattern"] for check in result.checks if check.name == "Code Pattern Security Check"]
+    assert set(patterns) == ({"x\ufffd$"} if streamed else {pattern, "x\ufffd$"})
