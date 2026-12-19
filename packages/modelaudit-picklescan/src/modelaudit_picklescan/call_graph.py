@@ -21,10 +21,10 @@ import zipimport
 from _collections import defaultdict as _CANONICAL_COLLECTIONS_DEFAULTDICT
 from codecs import BOM_UTF8
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
 from importlib.machinery import (
     BYTECODE_SUFFIXES,
@@ -1318,29 +1318,26 @@ def _site_package_root_from_pth_value(value: str, trusted_root: Path) -> Path | 
 
 
 def _pth_site_directory_value(argument: ast.expr) -> str | None:
-    if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
-        return argument.value
-    if not isinstance(argument, ast.Call) or len(argument.args) != 1 or argument.keywords:
-        return None
-    function = argument.func
-    if not isinstance(function, ast.Attribute) or function.attr != "fsdecode":
-        return None
-    imported_module = function.value
-    if (
-        not isinstance(imported_module, ast.Call)
-        or not isinstance(imported_module.func, ast.Name)
-        or imported_module.func.id != "__import__"
-        or len(imported_module.args) != 1
-        or imported_module.keywords
-        or not isinstance(imported_module.args[0], ast.Constant)
-        or imported_module.args[0].value not in _REVIEWED_INERT_STDLIB_IMPORTS
-    ):
-        return None
-    encoded_path = argument.args[0]
-    if not isinstance(encoded_path, ast.Constant) or type(encoded_path.value) is not bytes:
-        return None
+    match argument:
+        case ast.Constant(value=str() as path):
+            return path
+        case ast.Call(
+            func=ast.Attribute(value=module, attr="fsdecode"),
+            args=[ast.Constant(value=encoded)],
+            keywords=[],
+        ) if type(encoded) is bytes:
+            pass
+        case _:
+            return None
+
+    match module:
+        case ast.Call(func=ast.Name(id="__import__"), args=[ast.Constant(value=name)], keywords=[]):
+            if name not in _REVIEWED_INERT_STDLIB_IMPORTS:
+                return None
+        case _:
+            return None
     try:
-        return encoded_path.value.decode(sys.getfilesystemencoding(), errors=sys.getfilesystemencodeerrors())
+        return encoded.decode(sys.getfilesystemencoding(), errors=sys.getfilesystemencodeerrors())
     except (LookupError, UnicodeError):
         return None
 
@@ -1365,23 +1362,17 @@ def _pth_delegated_site_package_paths(pth_path: Path, trusted_root: Path) -> tup
             except SyntaxError:
                 continue
             for statement in tree.body:
-                if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
-                    continue
-                node = statement.value
-                if len(node.args) != 1 or node.keywords:
-                    continue
-                function = node.func
-                argument = node.args[0]
-                if not (
-                    isinstance(function, ast.Attribute)
-                    and isinstance(function.value, ast.Name)
-                    and function.value.id == "site"
-                    and function.attr == "addsitedir"
-                ):
-                    continue
-                value = _pth_site_directory_value(argument)
-                if value is not None:
-                    values.append(value)
+                match statement:
+                    case ast.Expr(
+                        value=ast.Call(
+                            func=ast.Attribute(value=ast.Name(id="site"), attr="addsitedir"),
+                            args=[argument],
+                            keywords=[],
+                        )
+                    ):
+                        value = _pth_site_directory_value(argument)
+                        if value is not None:
+                            values.append(value)
         else:
             values.append(line)
 
@@ -1962,24 +1953,43 @@ class _ModuleSourceContext:
     lazy_import_readers: frozenset[tuple[str, int]]
 
 
+@dataclass(frozen=True, eq=False)
+class _ClassScope:
+    """Classes from one module share a namespace at each stage of alias analysis."""
+
+    module_name: str
+    statements: tuple[ast.stmt, ...]
+    aliases: dict[str, str]
+    local_defs: set[str]
+    classes: dict[str, ast.ClassDef]
+
+    @classmethod
+    def from_module(cls, name: str, statements: tuple[ast.stmt, ...], is_package: bool) -> _ClassScope:
+        return cls(
+            name,
+            statements,
+            _collect_import_aliases(statements, name, is_package),
+            _collect_local_defs(statements),
+            {node.name: node for node in statements if isinstance(node, ast.ClassDef)},
+        )
+
+    def base_targets(self, node: ast.ClassDef) -> tuple[str, ...]:
+        # Resolve directly here to preserve the stack available to deep class hierarchies.
+        targets: list[str] = []
+        for base in node.bases:
+            resolved = _resolve_expr(base, self.module_name, self.aliases, self.local_defs)
+            if resolved is not None:
+                targets.append(resolved)
+        return tuple(targets)
+
+
 @dataclass(frozen=True)
 class _ClassSourceContext:
-    module_name: str
+    scope: _ClassScope
     class_node: ast.ClassDef
-    module_statements: tuple[ast.stmt, ...]
-    aliases: dict[str, str]
-    local_defs: set[str]
-    local_class_nodes: dict[str, ast.ClassDef]
 
 
-@dataclass(frozen=True)
-class _InheritedClassMethod:
-    node: ast.FunctionDef | ast.AsyncFunctionDef
-    module_name: str
-    aliases: dict[str, str]
-    local_defs: set[str]
-
-
+_InheritedClassMethod = tuple[ast.FunctionDef | ast.AsyncFunctionDef, _ClassScope]
 _ImportCallPath = tuple[str, str, tuple[str, ...]]
 
 
@@ -2007,7 +2017,7 @@ def find_dangerous_call_graphs(
             if _reference_may_enter_template_method(module, name, reference):
                 invoked_references.discard((module, name))
 
-    analysis_limit_error: _CallGraphAnalysisLimitError | None = None
+    first_error: _CallGraphAnalysisLimitError | None = None
     for reference in _iter_call_graph_references(import_references, callable_references, invoked_references):
         module = str(reference["module"])
         name = str(reference["name"])
@@ -2017,8 +2027,7 @@ def find_dangerous_call_graphs(
         try:
             entrypoints = _call_graph_entrypoints_for_reference(module, name, reference)
         except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
+            first_error = first_error or error
             entrypoints = error.partial_entrypoints
         template_entrypoints = {f"{module}.{name}", *entrypoints} & _TEMPLATE_ENTRYPOINTS
         template_mapping_entrypoints = template_entrypoints & _TEMPLATE_MAPPING_ENTRYPOINTS
@@ -2027,18 +2036,12 @@ def find_dangerous_call_graphs(
             and reference.get("invocation_import_reference")
             and _template_uses_reviewed_lazy_pattern()
         ):
-            if reference.get("template_receiver_state_unmodified") is not True and analysis_limit_error is None:
-                analysis_limit_error = _CallGraphAnalysisLimitError(
-                    "string.Template receiver state cannot be proven unchanged"
-                )
-            if (
-                template_mapping_entrypoints
-                and reference.get("template_mapping_callbacks_complete") is not True
-                and analysis_limit_error is None
-            ):
+            if reference.get("template_receiver_state_unmodified") is not True and first_error is None:
+                first_error = _CallGraphAnalysisLimitError("string.Template receiver state cannot be proven unchanged")
+            if template_mapping_entrypoints and reference.get("template_mapping_callbacks_complete") is not True:
                 # Resolved aliases need the same proof; retain their original report identity.
                 # Missing coverage must not hide independent Template sinks.
-                analysis_limit_error = _CallGraphAnalysisLimitError(
+                first_error = first_error or _CallGraphAnalysisLimitError(
                     "string.Template mapping callbacks cannot be proven covered"
                 )
         if not entrypoints:
@@ -2054,8 +2057,7 @@ def find_dangerous_call_graphs(
             )
             sink_path = _first_matching_path(entrypoints, path_for)
         except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
+            first_error = first_error or error
             sink_path = error.partial_path
         if sink_path is None:
             for entrypoint in entrypoints:
@@ -2070,8 +2072,7 @@ def find_dangerous_call_graphs(
                         allow_non_lifecycle_entrypoint=allow_invoked_non_lifecycle_entrypoint,
                     )
                 except _CallGraphAnalysisLimitError as error:
-                    if analysis_limit_error is None:
-                        analysis_limit_error = error
+                    first_error = first_error or error
                     sink_path = error.partial_path
                 if sink_path is not None:
                     break
@@ -2089,8 +2090,7 @@ def find_dangerous_call_graphs(
                         ),
                     )
                 except _CallGraphAnalysisLimitError as error:
-                    if analysis_limit_error is None:
-                        analysis_limit_error = error
+                    first_error = first_error or error
                     sink_path = error.partial_path
                 if sink_path is not None:
                     break
@@ -2120,11 +2120,8 @@ def find_dangerous_call_graphs(
         )
         if len(findings) >= _MAX_IMPORT_REFERENCES:
             break
-    if analysis_limit_error is not None:
-        raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error),
-            partial_findings=tuple(findings),
-        ) from analysis_limit_error
+    if first_error is not None:
+        raise _CallGraphAnalysisLimitError(str(first_error), partial_findings=tuple(findings)) from first_error
     return tuple(findings)
 
 
@@ -2143,7 +2140,7 @@ def find_startup_hook_write_call_graphs(
     for reference in _iter_callable_invocation_references(callable_invocations):
         key = (str(reference["module"]), str(reference["name"]))
         invocations_by_reference.setdefault(key, []).append(reference)
-    analysis_limit_error: _CallGraphAnalysisLimitError | None = None
+    first_error: _CallGraphAnalysisLimitError | None = None
     for reference in _iter_import_references(import_references):
         module = str(reference.get("module", ""))
         name = str(reference.get("name", ""))
@@ -2163,8 +2160,7 @@ def find_startup_hook_write_call_graphs(
                         require_entrypoint_analysis=True,
                     )
                 except _CallGraphAnalysisLimitError as error:
-                    if analysis_limit_error is None:
-                        analysis_limit_error = error
+                    first_error = first_error or error
                     continue
                 if trusted_constructor:
                     trusted_constructor_references.append(invocation_reference)
@@ -2189,37 +2185,33 @@ def find_startup_hook_write_call_graphs(
                     else _safe_call_graph_entrypoints(f"{module}.{name}")
                 )
             except _CallGraphAnalysisLimitError as error:
-                if analysis_limit_error is None:
-                    analysis_limit_error = error
+                first_error = first_error or error
                 resolved_entrypoints = error.partial_entrypoints
             selected_entrypoints.update(dict.fromkeys(resolved_entrypoints))
         entrypoints = tuple(selected_entrypoints)
         if not entrypoints:
             continue
         try:
-            has_sink_path = _first_matching_path(entrypoints, _find_sink_path) is not None
+            sink_path = _first_matching_path(entrypoints, _find_sink_path)
         except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
-            has_sink_path = error.partial_path is not None
-        if has_sink_path:
+            first_error = first_error or error
+            sink_path = error.partial_path
+        if sink_path is not None:
             continue
         for paths, path_for in ((openers, _find_file_open_path), (writers, _find_file_write_path)):
             try:
                 path = _first_matching_path(entrypoints, path_for)
             except _CallGraphAnalysisLimitError as error:
-                if analysis_limit_error is None:
-                    analysis_limit_error = error
+                first_error = first_error or error
                 path = error.partial_path
             if path is not None:
                 paths.setdefault(f"{module}.{name}", (module, name, path))
 
     findings = _materialize_startup_hook_write_findings(openers, writers)
-    if analysis_limit_error is not None:
+    if first_error is not None:
         raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error),
-            partial_startup_hook_write_findings=findings,
-        ) from analysis_limit_error
+            str(first_error), partial_startup_hook_write_findings=findings
+        ) from first_error
     return findings
 
 
@@ -3295,28 +3287,40 @@ def _safe_call_graph_entrypoints(function_name: str) -> tuple[str, ...]:
         return ()
 
 
+def _finish_path(
+    path: tuple[str, ...] | None, first_error: _CallGraphAnalysisLimitError | None
+) -> tuple[str, ...] | None:
+    """Retain the first coverage error, but only the path accepted by this search."""
+    if first_error is not None:
+        raise _CallGraphAnalysisLimitError(str(first_error), partial_path=path) from first_error
+    return path
+
+
+def _finish_entrypoints(
+    entrypoints: tuple[str, ...], first_error: _CallGraphAnalysisLimitError | RecursionError | None
+) -> tuple[str, ...]:
+    if first_error is not None:
+        raise _CallGraphAnalysisLimitError(str(first_error), partial_entrypoints=entrypoints) from first_error
+    return entrypoints
+
+
 def _first_matching_path(
     entrypoints: Iterable[str],
     path_for: Callable[[str], tuple[str, ...] | None],
 ) -> tuple[str, ...] | None:
-    analysis_limit_error: _CallGraphAnalysisLimitError | None = None
+    first_error: _CallGraphAnalysisLimitError | None = None
     for entrypoint in entrypoints:
         try:
             path = path_for(entrypoint)
         except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
+            first_error = first_error or error
             path = error.partial_path
         except Exception:
             continue
         if path is not None:
-            if analysis_limit_error is not None:
-                raise _CallGraphAnalysisLimitError(
-                    str(analysis_limit_error), partial_path=path
-                ) from analysis_limit_error
-            return path
-    if analysis_limit_error is not None:
-        raise analysis_limit_error
+            return _finish_path(path, first_error)
+    if first_error is not None:
+        raise first_error
     return None
 
 
@@ -3459,11 +3463,11 @@ def _call_graph_entrypoints_for_reference(
     name: str,
     reference: Mapping[str, object],
 ) -> tuple[str, ...]:
-    analysis_limit_error = None
+    first_error = None
     try:
         entrypoints = _resolved_call_graph_entrypoints_for_reference(module, name, reference)
     except _CallGraphAnalysisLimitError as error:
-        analysis_limit_error = error
+        first_error = error
         entrypoints = error.partial_entrypoints
     try:
         context = _module_source_context(module)
@@ -3479,18 +3483,12 @@ def _call_graph_entrypoints_for_reference(
                         module, export_name, analysis, allow_loaded_extension_bypass=not separator
                     )
                     deleted |= getter is not None and getter in entrypoints
-            if deleted and analysis_limit_error is None:
+            if deleted and first_error is None:
                 # Keep existing possible paths; later namespace mutations can restore deleted exports.
-                analysis_limit_error = _CallGraphAnalysisLimitError("module export deletion is not fully analyzed")
+                first_error = _CallGraphAnalysisLimitError("module export deletion is not fully analyzed")
     except (_CallGraphAnalysisLimitError, RecursionError) as error:
-        raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error or error), partial_entrypoints=entrypoints
-        ) from error
-    if analysis_limit_error is not None:
-        raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error), partial_entrypoints=entrypoints
-        ) from analysis_limit_error
-    return entrypoints
+        raise _CallGraphAnalysisLimitError(str(first_error or error), partial_entrypoints=entrypoints) from error
+    return _finish_entrypoints(entrypoints, first_error)
 
 
 def _reference_reads_lazy_import(module: str, name: str) -> bool:
@@ -3525,7 +3523,7 @@ def _resolved_call_graph_entrypoints_for_reference(
             return entrypoints
         if _resolve_class_target(f"{module}.{name}") is not None:
             return _filter_class_entrypoints(entrypoints, methods)
-    analysis_limit_error = None
+    first_error = None
     returned_entrypoints: tuple[str, ...] = ()
     try:
         if (
@@ -3540,18 +3538,14 @@ def _resolved_call_graph_entrypoints_for_reference(
             (*returned_entrypoints, *_module_getattr_returned_class_entrypoints(f"{module}.{name}", methods=methods))
         )
     except (_CallGraphAnalysisLimitError, RecursionError) as error:
-        analysis_limit_error = error
+        first_error = error
         partial_entrypoints = error.partial_entrypoints if isinstance(error, _CallGraphAnalysisLimitError) else ()
         returned_entrypoints = _dedupe_calls((*returned_entrypoints, *partial_entrypoints))
     if methods is not None:
         returned_entrypoints = _filter_class_entrypoints(returned_entrypoints, methods)
     # Resolving an export still executes the hook before invoking its returned class.
     combined = _dedupe_calls((*entrypoints, *returned_entrypoints))
-    if analysis_limit_error is not None:
-        raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error), partial_entrypoints=combined
-        ) from analysis_limit_error
-    return combined
+    return _finish_entrypoints(combined, first_error)
 
 
 def _pickle_entrypoint_positional_arg_count(
@@ -6002,93 +5996,88 @@ def _find_matching_call_path(
     *,
     import_execution_fallback_allowed: bool = False,
     ignored_direct_import_from: str | None = None,
+    short: bool = False,
 ) -> tuple[str, ...] | None:
-    queue: deque[tuple[str, tuple[str, ...]]] = deque([(start, (start,))])
+    """Search directly, then probe callees in priority order before expanding the frontier."""
+    queue: deque[tuple[str, ...]] = deque([(start,)])
     visited = {start}
-    import_execution_fallback_path: tuple[str, ...] | None = None
-    analysis_limit_error: _CallGraphAnalysisLimitError | None = None
+    misses: set[str] = set()
+    import_path: tuple[str, ...] | None = None
+    first_error: _CallGraphAnalysisLimitError | None = None
 
     while queue and len(visited) <= _MAX_VISITED_FUNCTIONS:
-        function_name, path = queue.popleft()
-        sink = sink_for(function_name)
-        if sink is not None:
-            if analysis_limit_error is not None:
-                raise _CallGraphAnalysisLimitError(
-                    str(analysis_limit_error), partial_path=path
-                ) from analysis_limit_error
-            return path
-        resolved_function = _resolve_function_target(function_name)
-        if resolved_function is not None and resolved_function != function_name:
-            sink = sink_for(resolved_function)
-            if sink is not None:
-                if analysis_limit_error is not None:
-                    raise _CallGraphAnalysisLimitError(
-                        str(analysis_limit_error), partial_path=(*path, sink)
-                    ) from analysis_limit_error
-                return (*path, sink)
-
+        path = queue.popleft()
+        function_name = path[-1]
+        if not short:
+            if sink_for(function_name) is not None:
+                return _finish_path(path, first_error)
+            target = _resolve_function_target(function_name)
+            if target is not None and target != function_name and (sink := sink_for(target)) is not None:
+                return _finish_path((*path, sink), first_error)
         try:
             calls = _calls_for_function(function_name)
         except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
+            first_error = first_error or error
             calls = error.partial_calls
-        if calls is None:
+        if not calls:
             continue
         if function_name == ignored_direct_import_from:
             calls = tuple(call for call in calls if call != _IMPORT_EXECUTION_SINK)
+        calls = calls[:_MAX_CALLS_PER_FUNCTION]
 
-        bounded_calls = calls[:_MAX_CALLS_PER_FUNCTION]
-        for call in bounded_calls:
+        if short:
+            # Short probes inspect edges in source order. Alias resolution
+            # can itself fail, so preserve its order relative to finding a sink.
+            for call in calls:
+                sink = sink_for(call)
+                if sink is not None:
+                    if not _is_import_execution_sink(sink):
+                        return _finish_path((*path, sink), first_error)
+                    continue
+                if len(path) <= _MAX_SHORT_SINK_DEPTH:
+                    resolved = _resolve_function_target(call)
+                    if resolved is not None and resolved not in visited:
+                        visited.add(resolved)
+                        queue.append((*path, resolved))
+            continue
+
+        # The full search prefers direct sinks to any path through a wrapper.
+        for call in calls:
             sink = sink_for(call)
-            if sink is not None:
-                # Tcl dispatch risk depends on the local call argument shape; do not
-                # propagate it through wrappers whose arguments may be fixed safely.
-                if _is_tcl_interpreter_dispatch_call(sink) and len(path) > 1:
-                    continue
-                if _is_import_execution_sink(sink):
-                    if import_execution_fallback_allowed and import_execution_fallback_path is None:
-                        import_execution_fallback_path = (*path, sink)
-                    continue
-                if analysis_limit_error is not None:
-                    raise _CallGraphAnalysisLimitError(
-                        str(analysis_limit_error), partial_path=(*path, sink)
-                    ) from analysis_limit_error
-                return (*path, sink)
+            if sink is None or (len(path) > 1 and _is_tcl_interpreter_dispatch_call(sink)):
+                continue
+            if not _is_import_execution_sink(sink):
+                return _finish_path((*path, sink), first_error)
+            if import_execution_fallback_allowed and import_path is None:
+                import_path = (*path, sink)
 
         if sink_for is _rce_sink:
-            for call in sorted(bounded_calls, key=_short_sink_call_priority):
+            # Each probe has fresh visit and depth budgets. A completed miss
+            # for this exact callee is independent of the parent in this walk.
+            candidates = (call for call in calls if call not in misses)
+            for call in sorted(candidates, key=_short_sink_call_priority):
                 try:
-                    short_sink_path = _find_short_matching_call_path(
-                        call, sink_for, ignored_direct_import_from=ignored_direct_import_from
+                    found = _find_matching_call_path(
+                        call, sink_for, ignored_direct_import_from=ignored_direct_import_from, short=True
                     )
+                    if found is None:
+                        misses.add(call)
                 except _CallGraphAnalysisLimitError as error:
-                    if analysis_limit_error is None:
-                        analysis_limit_error = error
-                    short_sink_path = error.partial_path
-                if short_sink_path is not None:
-                    sink = short_sink_path[-1]
-                    if _is_tcl_interpreter_dispatch_call(sink) or _is_import_execution_sink(sink):
-                        continue
-                    if analysis_limit_error is not None:
-                        raise _CallGraphAnalysisLimitError(
-                            str(analysis_limit_error), partial_path=(*path, *short_sink_path)
-                        ) from analysis_limit_error
-                    return (*path, *short_sink_path)
+                    first_error = first_error or error
+                    found = error.partial_path
+                # A wrapper may supply fixed Tcl arguments. Keep only local Tcl evidence.
+                if found and not (_is_tcl_interpreter_dispatch_call(found[-1]) or _is_import_execution_sink(found[-1])):
+                    return _finish_path((*path, *found), first_error)
 
-        for call in bounded_calls:
-            if len(path) > _MAX_CALL_GRAPH_DEPTH:
-                continue
-            resolved = _resolve_function_target(call)
-            if resolved is None or resolved in visited:
-                continue
-            visited.add(resolved)
-            queue.append((resolved, (*path, resolved)))
-    if analysis_limit_error is not None:
-        raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error), partial_path=import_execution_fallback_path
-        ) from analysis_limit_error
-    return import_execution_fallback_path
+        if len(path) <= _MAX_CALL_GRAPH_DEPTH:
+            for call in calls:
+                resolved = _resolve_function_target(call)
+                if resolved is not None and resolved not in visited:
+                    visited.add(resolved)
+                    queue.append((*path, resolved))
+    if short and first_error is not None:
+        raise first_error
+    return _finish_path(import_path, first_error)
 
 
 def _short_sink_call_priority(call_name: str) -> int:
@@ -6098,50 +6087,6 @@ def _short_sink_call_priority(call_name: str) -> int:
     if any(token in tail for token in _SHORT_SINK_SECONDARY_PRIORITY_TOKENS):
         return 1
     return 2
-
-
-def _find_short_matching_call_path(
-    start: str,
-    sink_for: Callable[[str], str | None],
-    *,
-    ignored_direct_import_from: str | None = None,
-) -> tuple[str, ...] | None:
-    queue: deque[tuple[str, tuple[str, ...], int]] = deque([(start, (start,), 0)])
-    visited = {start}
-    analysis_limit_error: _CallGraphAnalysisLimitError | None = None
-
-    while queue and len(visited) <= _MAX_VISITED_FUNCTIONS:
-        function_name, path, depth = queue.popleft()
-        try:
-            calls = _calls_for_function(function_name)
-        except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
-            calls = error.partial_calls
-        if calls is None:
-            continue
-        if function_name == ignored_direct_import_from:
-            calls = tuple(call for call in calls if call != _IMPORT_EXECUTION_SINK)
-        for call in calls[:_MAX_CALLS_PER_FUNCTION]:
-            sink = sink_for(call)
-            if sink is not None:
-                if _is_import_execution_sink(sink):
-                    continue
-                if analysis_limit_error is not None:
-                    raise _CallGraphAnalysisLimitError(
-                        str(analysis_limit_error), partial_path=(*path, sink)
-                    ) from analysis_limit_error
-                return (*path, sink)
-            if depth >= _MAX_SHORT_SINK_DEPTH:
-                continue
-            resolved = _resolve_function_target(call)
-            if resolved is None or resolved in visited:
-                continue
-            visited.add(resolved)
-            queue.append((resolved, (*path, resolved), depth + 1))
-    if analysis_limit_error is not None:
-        raise analysis_limit_error
-    return None
 
 
 def _calls_for_function(function_name: str) -> tuple[str, ...] | None:
@@ -6937,12 +6882,12 @@ def _loaded_extension_callable_bypasses_module_getattr(module_name: str, name: s
     return False
 
 
+def _is_alias_sink(name: str) -> bool:
+    return _rce_sink(name) is not None or _file_open_sink(name) is not None or _file_write_sink(name) is not None
+
+
 def _resolve_alias_function_target(alias_target: str) -> str | None:
-    if (
-        _rce_sink(alias_target) is not None
-        or _file_open_sink(alias_target) is not None
-        or _file_write_sink(alias_target) is not None
-    ):
+    if _is_alias_sink(alias_target):
         return alias_target
     return _resolve_function_target(alias_target)
 
@@ -7086,60 +7031,47 @@ def _module_getattr_loop_body_is_unreachable(
 def _module_getattr_return_statements(
     getter: ast.FunctionDef, parameter_name: str, export_name: object
 ) -> tuple[ast.Return, ...]:
-    def visit(statements: Iterable[ast.stmt]) -> tuple[list[ast.Return], bool]:
-        returns: list[ast.Return] = []
+    def visit(statements: Iterable[ast.stmt], returns: list[ast.Return]) -> bool:
+        """Collect possible returns in source order, stopping when all paths terminate."""
         for statement in statements:
             if isinstance(statement, ast.Return):
                 returns.append(statement)
-                return returns, True
+                return True
             if isinstance(statement, ast.Raise):
-                return returns, True
+                return True
             if isinstance(statement, ast.For | ast.While) and _module_getattr_loop_body_is_unreachable(
                 statement, parameter_name, export_name
             ):
-                loop_returns, loop_terminated = visit(statement.orelse)
-                returns.extend(loop_returns)
-                if loop_terminated:
-                    return returns, True
+                if visit(statement.orelse, returns):
+                    return True
             elif isinstance(statement, ast.If):
                 condition = _module_getattr_condition_value(statement.test, parameter_name, export_name)
-                branches: tuple[list[ast.stmt], ...]
-                if condition is None:
-                    branches = (statement.body, statement.orelse)
-                else:
-                    branches = (statement.body if condition else statement.orelse,)
-                terminated = []
-                for branch in branches:
-                    branch_returns, branch_terminated = visit(branch)
-                    returns.extend(branch_returns)
-                    terminated.append(branch_terminated)
-                if all(terminated):
-                    return returns, True
+                # Visit both feasible branches even when the first can fall through.
+                body_stops = condition is False or visit(statement.body, returns)
+                else_stops = condition is True or visit(statement.orelse, returns)
+                if body_stops and else_stops:
+                    return True
             elif isinstance(statement, ast.Try):
-                final_returns, final_terminated = visit(statement.finalbody)
-                if final_terminated:
-                    returns.extend(final_returns)
-                    return returns, True
-                body_returns, body_terminated = visit(statement.body)
-                returns.extend(body_returns)
-                if not body_terminated:
-                    else_returns, body_terminated = visit(statement.orelse)
-                    returns.extend(else_returns)
-                handlers_terminated = []
+                # A terminating finally block supersedes all returns in the try.
+                final: list[ast.Return] = []
+                if visit(statement.finalbody, final):
+                    returns.extend(final)
+                    return True
+                stops = visit(statement.body, returns) or visit(statement.orelse, returns)
                 for handler in statement.handlers:
-                    handler_returns, handler_terminated = visit(handler.body)
-                    returns.extend(handler_returns)
-                    handlers_terminated.append(handler_terminated)
-                returns.extend(final_returns)
-                if body_terminated and all(handlers_terminated):
-                    return returns, True
+                    if not visit(handler.body, returns):
+                        stops = False
+                returns.extend(final)
+                if stops:
+                    return True
             else:
                 for body in _definition_scope_child_bodies(statement):
-                    body_returns, _ = visit(body)
-                    returns.extend(body_returns)
-        return returns, False
+                    visit(body, returns)
+        return False
 
-    return tuple(visit(getter.body)[0])
+    returns: list[ast.Return] = []
+    visit(getter.body, returns)
+    return tuple(returns)
 
 
 def _module_getattr_binding_statements(
@@ -7268,30 +7200,30 @@ def _module_getattr_returned_class_entrypoints(
     )
     if getter_target is None or _safe_call_graph_entrypoints(function_name) != (getter_target,):
         return ()
-    analysis_limit_error = None
+    first_error = None
     exporting_context = _module_source_context(module_name)
     if exporting_context is not None:
-        analysis_limit_error = _module_getattr_hook_binding_error(
+        first_error = _module_getattr_hook_binding_error(
             _module_getattr_binding_statements(exporting_context.module_body, "__getattr__")
         )
     module_name, getter_name = _split_function_name(getter_target)
     if module_name is None:
-        if analysis_limit_error is not None:
-            raise analysis_limit_error
+        if first_error is not None:
+            raise first_error
         return ()
     if "." in getter_name:
-        if _find_sink_path(getter_target) is not None and analysis_limit_error is None:
+        if _find_sink_path(getter_target) is not None and first_error is None:
             return ()
         raise _CallGraphAnalysisLimitError("module __getattr__ uses a class-method hook whose returns are not analyzed")
     context = _module_source_context(module_name)
     analysis = _analyze_module(module_name)
     if context is None or analysis is None:
-        if analysis_limit_error is not None:
-            raise analysis_limit_error
+        if first_error is not None:
+            raise first_error
         return ()
     getter_bindings = _module_getattr_binding_statements(context.module_body, getter_name)
-    analysis_limit_error = analysis_limit_error or _module_getattr_hook_binding_error(getter_bindings)
-    if _find_sink_path(getter_target) is not None and analysis_limit_error is None:
+    first_error = first_error or _module_getattr_hook_binding_error(getter_bindings)
+    if _find_sink_path(getter_target) is not None and first_error is None:
         return ()
     entrypoints: dict[str, None] = {}
     for getter in getter_bindings:
@@ -7302,17 +7234,12 @@ def _module_getattr_returned_class_entrypoints(
                 module_name, export_name, getter, context, analysis, member_path=member_path, methods=methods
             )
         except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
+            first_error = first_error or error
             returned_entrypoints = error.partial_entrypoints
         entrypoints.update(dict.fromkeys(returned_entrypoints))
         if len(entrypoints) > _MAX_CALLS_PER_FUNCTION:
             raise _CallGraphAnalysisLimitError("module __getattr__ returned-class entrypoints exceed analysis limit")
-    if analysis_limit_error is not None:
-        raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error), partial_entrypoints=tuple(entrypoints)
-        ) from analysis_limit_error
-    return tuple(entrypoints)
+    return _finish_entrypoints(tuple(entrypoints), first_error)
 
 
 def _module_getattr_decorators_preserve_returns(
@@ -7573,7 +7500,7 @@ def _returned_class_entrypoints_for_getter(
             yield f"{module_name}.{target_name}", before, in_function
 
     entrypoints: dict[str, None] = {}
-    analysis_limit_error = None
+    first_error = None
     returns = _module_getattr_return_statements(getter, condition_parameter, condition_value)
     if len(returns) > _MAX_CALLS_PER_FUNCTION:
         raise _CallGraphAnalysisLimitError("module __getattr__ return statements exceed analysis limit")
@@ -7589,8 +7516,7 @@ def _returned_class_entrypoints_for_getter(
                         continue
                     returned_entrypoints = _returned_class_target_entrypoints(target, member_path, methods)
                 except _CallGraphAnalysisLimitError as error:
-                    if analysis_limit_error is None:
-                        analysis_limit_error = error
+                    first_error = first_error or error
                     returned_entrypoints = error.partial_entrypoints
                 entrypoints.update(dict.fromkeys(returned_entrypoints))
                 if len(entrypoints) > _MAX_CALLS_PER_FUNCTION:
@@ -7598,15 +7524,10 @@ def _returned_class_entrypoints_for_getter(
                         "module __getattr__ returned-class entrypoints exceed analysis limit"
                     )
         except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
+            first_error = first_error or error
         if len(entrypoints) > _MAX_CALLS_PER_FUNCTION:
             raise _CallGraphAnalysisLimitError("module __getattr__ returned-class entrypoints exceed analysis limit")
-    if analysis_limit_error is not None:
-        raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error), partial_entrypoints=tuple(entrypoints)
-        ) from analysis_limit_error
-    return tuple(entrypoints)
+    return _finish_entrypoints(tuple(entrypoints), first_error)
 
 
 def _returned_class_target_entrypoints(
@@ -7666,14 +7587,9 @@ def _analyze_module(module_name: str) -> _ModuleAnalysis | None:
         return None
 
     export_summary = _collect_module_export_summary(context.module_statements, module_name, context.is_package)
-    import_aliases = _collect_import_aliases(context.module_statements, module_name, context.is_package)
-    local_defs = _collect_local_defs(context.module_statements)
-    local_class_entrypoints = _collect_local_class_entrypoints(
-        context.module_statements,
-        module_name,
-        import_aliases,
-        local_defs,
-    )
+    scope = _ClassScope.from_module(module_name, context.module_statements, context.is_package)
+    import_aliases, local_defs = scope.aliases, scope.local_defs
+    local_class_entrypoints = _collect_local_class_entrypoints(scope)
     local_class_targets = set(local_class_entrypoints)
     aliases = {
         **import_aliases,
@@ -7685,30 +7601,15 @@ def _analyze_module(module_name: str) -> _ModuleAnalysis | None:
             local_class_targets,
         ),
     }
-    aliases.update(
-        _collect_class_instance_default_aliases(
-            context.module_statements,
-            module_name,
-            aliases,
-            local_defs,
-            local_class_targets,
-        )
-    )
+    scope = replace(scope, aliases=aliases)
+    aliases.update(_collect_class_instance_default_aliases(scope, local_class_targets))
     if (
         module_name == "typing"
         and aliases.get("_lazy_annotationlib") == "typing._LazyAnnotationLib"
         and _typing_uses_reviewed_annotationlib_proxy(context)
     ):
         aliases["_lazy_annotationlib"] = "annotationlib"
-    calls_by_function = _collect_function_calls(
-        context.module_statements,
-        module_name,
-        context.is_package,
-        aliases,
-        local_defs,
-        local_class_targets,
-        local_class_entrypoints,
-    )
+    calls_by_function = _collect_function_calls(scope, context.is_package, local_class_targets, local_class_entrypoints)
     return _ModuleAnalysis(
         aliases=aliases,
         direct_names=export_summary.direct_names,
@@ -8022,19 +7923,13 @@ def _typing_extensions_runtime_guard_value(
     statement: ast.If,
     module_name: str | None,
 ) -> bool | None:
-    test = statement.test
-    if (
-        module_name != "typing_extensions"
-        or not isinstance(test, ast.Call)
-        or not isinstance(test.func, ast.Name)
-        or test.func.id != "hasattr"
-        or len(test.args) != 2
-        or test.keywords
-        or not isinstance(test.args[0], ast.Name)
-        or not isinstance(test.args[1], ast.Constant)
-    ):
+    if module_name != "typing_extensions":
         return None
-    guard = (test.args[0].id, test.args[1].value)
+    match statement.test:
+        case ast.Call(func=ast.Name(id="hasattr"), args=[ast.Name(id=owner), ast.Constant(value=name)], keywords=[]):
+            guard = (owner, name)
+        case _:
+            return None
     if guard not in {("typing", "ReadOnly"), ("builtins", "sentinel")}:
         return None
 
@@ -8146,13 +8041,11 @@ def _module_initialization_statement_is_inert(statement: ast.stmt) -> bool:
     if isinstance(statement, ast.Import):
         return all(_stdlib_import_is_reviewed_inert(alias.name) for alias in statement.names)
     if isinstance(statement, ast.ImportFrom):
-        if statement.level == 0 and statement.module == "__future__":
-            return all(alias.name != "*" for alias in statement.names)
         return (
             statement.level == 0
             and statement.module is not None
             and all(alias.name != "*" for alias in statement.names)
-            and _stdlib_import_is_reviewed_inert(statement.module)
+            and (statement.module == "__future__" or _stdlib_import_is_reviewed_inert(statement.module))
         )
     if isinstance(statement, ast.Assign):
         return all(_inert_assignment_target(target) for target in statement.targets) and _inert_definition_expression(
@@ -8188,14 +8081,9 @@ def _statement_binds_name(statement: ast.stmt, name: str, *, class_body: bool = 
         return any((alias.asname or alias.name.split(".")[0]) == name for alias in statement.names)
     if isinstance(statement, ast.ImportFrom):
         return any((alias.asname or alias.name) == name for alias in statement.names)
-    if isinstance(statement, ast.Assign):
+    if isinstance(statement, ast.Assign) or (class_body and isinstance(statement, ast.Delete)):
         return any(_assignment_target_binds_name(target, name) for target in statement.targets)
-    if class_body:
-        if isinstance(statement, ast.AnnAssign | ast.AugAssign):
-            return _assignment_target_binds_name(statement.target, name)
-        if isinstance(statement, ast.Delete):
-            return any(_assignment_target_binds_name(target, name) for target in statement.targets)
-    elif isinstance(statement, ast.AnnAssign):
+    if isinstance(statement, ast.AnnAssign) or (class_body and isinstance(statement, ast.AugAssign)):
         return _assignment_target_binds_name(statement.target, name)
     return False
 
@@ -8380,25 +8268,14 @@ def _collect_local_defs(statements: Iterable[ast.stmt]) -> set[str]:
     return local_defs
 
 
-def _collect_local_class_entrypoints(
-    statements: Iterable[ast.stmt],
-    module_name: str,
-    aliases: dict[str, str],
-    local_defs: set[str],
-) -> dict[str, tuple[str, ...]]:
+def _collect_local_class_entrypoints(scope: _ClassScope) -> dict[str, tuple[str, ...]]:
     class_entrypoints: dict[str, tuple[str, ...]] = {}
-    statement_tuple = tuple(statements)
-    local_class_nodes = _local_class_nodes(statement_tuple)
-    for statement in statement_tuple:
+    for statement in scope.statements:
         if not isinstance(statement, ast.ClassDef):
             continue
-        class_name = f"{module_name}.{statement.name}"
-        method_names = set(_class_method_nodes(statement))
-        inherited_method_names = set(
-            _inherited_class_methods(
-                _ClassSourceContext(module_name, statement, statement_tuple, aliases, local_defs, local_class_nodes)
-            )
-        )
+        class_name = f"{scope.module_name}.{statement.name}"
+        method_names = _class_method_nodes(statement)
+        inherited_method_names = _inherited_class_methods(_ClassSourceContext(scope, statement))
         entrypoints = tuple(
             f"{class_name}.{method_name}"
             for method_name in _CLASS_ENTRYPOINT_METHODS
@@ -8408,10 +8285,6 @@ def _collect_local_class_entrypoints(
         existing = class_entrypoints.get(class_name)
         class_entrypoints[class_name] = entrypoints if existing is None else _dedupe_calls((*existing, *entrypoints))
     return class_entrypoints
-
-
-def _local_class_nodes(statements: Iterable[ast.stmt]) -> dict[str, ast.ClassDef]:
-    return {statement.name: statement for statement in statements if isinstance(statement, ast.ClassDef)}
 
 
 def _class_method_nodes(class_node: ast.ClassDef) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
@@ -8450,7 +8323,8 @@ def _class_lookup_has_source_backed_plain_metaclass(context: _ClassSourceContext
         current = pending.pop()
         class_node = current.class_node
         # Imported class contexts may parse the same definition into distinct AST nodes.
-        class_key = (current.module_name, class_node.lineno, class_node.col_offset)
+        scope = current.scope
+        class_key = (scope.module_name, class_node.lineno, class_node.col_offset)
         if class_key in visited:
             continue
         visited.add(class_key)
@@ -8458,7 +8332,7 @@ def _class_lookup_has_source_backed_plain_metaclass(context: _ClassSourceContext
             return False
         remaining_bases -= len(class_node.bases)
         base_targets = _class_base_targets_for_static_lookup(
-            class_node, current.module_name, current.aliases, current.local_defs
+            class_node, scope.module_name, scope.aliases, scope.local_defs
         )
         if base_targets is None:
             return False
@@ -8490,7 +8364,7 @@ def _class_base_targets_for_static_lookup(
 def _class_attribute_rebound_after_definition(context: _ClassSourceContext, attribute: str) -> bool:
     class_aliases = {context.class_node.name}
     seen_class_definition = False
-    for statement in context.module_statements:
+    for statement in context.scope.statements:
         if statement is context.class_node:
             seen_class_definition = True
             continue
@@ -8577,20 +8451,14 @@ def _target_writes_class_attribute(target: ast.AST, class_aliases: set[str], att
 
 
 def _call_may_set_class_attribute(call: ast.Call, class_aliases: set[str], attribute: str) -> bool:
-    if not _is_setattr_like_call(call.func) or len(call.args) < 2:
-        return False
-    receiver, name_arg = call.args[0], call.args[1]
-    if not isinstance(receiver, ast.Name) or receiver.id not in class_aliases:
-        return False
-    return not isinstance(name_arg, ast.Constant) or name_arg.value == attribute
-
-
-def _is_setattr_like_call(func: ast.AST) -> bool:
-    if isinstance(func, ast.Name):
-        return func.id == "setattr"
-    if isinstance(func, ast.Attribute):
-        return func.attr in {"setattr", "__setattr__"}
-    return False
+    match call:
+        case ast.Call(
+            func=ast.Name(id="setattr") | ast.Attribute(attr="setattr" | "__setattr__"),
+            args=[ast.Name(id=receiver), name, *_],
+        ):
+            return receiver in class_aliases and (not isinstance(name, ast.Constant) or name.value == attribute)
+        case _:
+            return False
 
 
 def _statement_contains_runtime_call(statement: ast.stmt) -> bool:
@@ -8616,6 +8484,7 @@ def _inherited_class_methods(
     context: _ClassSourceContext,
     traversal: tuple[set[str], set[str], dict[str, _InheritedClassMethod]] | None = None,
 ) -> dict[str, _InheritedClassMethod]:
+    scope = context.scope
     if traversal is None:
         inherited: dict[str, _InheritedClassMethod] = {}
         direct_method_names = set(_class_method_nodes(context.class_node))
@@ -8623,22 +8492,17 @@ def _inherited_class_methods(
         traversal = visited, direct_method_names, inherited
     else:
         visited, direct_method_names, inherited = traversal
-        base_key = f"{context.module_name}.{context.class_node.name}"
+        base_key = f"{scope.module_name}.{context.class_node.name}"
         if base_key in visited or len(inherited) >= _MAX_INHERITED_CLASS_METHODS:
             return inherited
         visited.add(base_key)
         for method_name, method_node in _class_method_nodes(context.class_node).items():
             if method_name in direct_method_names or method_name in inherited:
                 continue
-            inherited[method_name] = _InheritedClassMethod(
-                node=method_node,
-                module_name=context.module_name,
-                aliases=context.aliases,
-                local_defs=context.local_defs,
-            )
+            inherited[method_name] = method_node, scope
             if len(inherited) >= _MAX_INHERITED_CLASS_METHODS:
                 return inherited
-    for base in _class_base_targets(context.class_node, context.module_name, context.aliases, context.local_defs):
+    for base in scope.base_targets(context.class_node):
         base_context = _class_source_context_for_target(base, context)
         if base_context is not None:
             _inherited_class_methods(base_context, traversal)
@@ -8646,16 +8510,9 @@ def _inherited_class_methods(
 
 
 def _class_source_context_for_target(class_target: str, context: _ClassSourceContext) -> _ClassSourceContext | None:
-    local_class_node = _local_class_node_from_target(class_target, context.module_name, context.local_class_nodes)
-    if local_class_node is not None:
-        return _ClassSourceContext(
-            module_name=context.module_name,
-            class_node=local_class_node,
-            module_statements=context.module_statements,
-            aliases=context.aliases,
-            local_defs=context.local_defs,
-            local_class_nodes=context.local_class_nodes,
-        )
+    module, separator, name = class_target.rpartition(".")
+    if separator and module == context.scope.module_name and name in context.scope.classes:
+        return _ClassSourceContext(context.scope, context.scope.classes[name])
     return _source_class_context(class_target)
 
 
@@ -8698,9 +8555,10 @@ def _source_function_context(
     inherited_method = _inherited_class_methods(class_context).get(method_name)
     if inherited_method is None:
         return None
-    inherited_source_path = _resolve_module_source(inherited_method.module_name)
+    method_node, owner = inherited_method
+    inherited_source_path = _resolve_module_source(owner.module_name)
     inherited_is_package = inherited_source_path is not None and inherited_source_path.name == "__init__.py"
-    return inherited_method.module_name, inherited_is_package, inherited_method.node
+    return owner.module_name, inherited_is_package, method_node
 
 
 @_register_source_sensitive_cache
@@ -8719,31 +8577,8 @@ def _find_class_source_context(
     class_node = _find_qualified_class_def(module_statements, qualified_name)
     if class_node is None:
         return None
-    is_package = source_path.name == "__init__.py"
-    aliases = _collect_import_aliases(module_statements, module_name, is_package)
-    local_defs = _collect_local_defs(module_statements)
-    return _ClassSourceContext(
-        module_name=module_name,
-        class_node=class_node,
-        module_statements=module_statements,
-        aliases=aliases,
-        local_defs=local_defs,
-        local_class_nodes=_local_class_nodes(module_statements),
-    )
-
-
-def _local_class_node_from_target(
-    class_target: str,
-    module_name: str,
-    local_class_nodes: dict[str, ast.ClassDef],
-) -> ast.ClassDef | None:
-    prefix = f"{module_name}."
-    if not class_target.startswith(prefix):
-        return None
-    class_name = class_target[len(prefix) :]
-    if "." in class_name:
-        return None
-    return local_class_nodes.get(class_name)
+    scope = _ClassScope.from_module(module_name, module_statements, source_path.name == "__init__.py")
+    return _ClassSourceContext(scope, class_node)
 
 
 def _contains_current_loop_break(nodes: Iterable[ast.stmt]) -> bool:
@@ -8763,73 +8598,52 @@ def _contains_current_loop_break(nodes: Iterable[ast.stmt]) -> bool:
 
 
 _TerminalAssignment = ast.Assign | ast.AnnAssign
-_TerminalAssignmentGroup = tuple[str, tuple[_TerminalAssignment | None, ...]]
+_TerminalBranches = tuple[dict[str, _TerminalAssignment], ...]
+_Binding = tuple[ast.AST, str]
 
 
-def _can_complete_normally(branch_body: Iterable[ast.stmt]) -> bool:
-    statements = tuple(branch_body)
-    return not statements or not isinstance(statements[-1], ast.Raise | ast.Return)
+def _continuing_branches(bodies: tuple[Iterable[ast.stmt], ...]) -> tuple[tuple[ast.stmt, ...], ...]:
+    """Retain terminating paths too when they bind a name written on a continuing path."""
+    branches = tuple(tuple(body) for body in bodies)
+    continuing = tuple(body for body in branches if not body or not isinstance(body[-1], ast.Raise | ast.Return))
+    if not continuing or len(continuing) == len(branches):
+        return continuing
+    continuing_names: set[str] = set()
+    terminating_names: set[str] = set()
+    for body in branches:
+        names = terminating_names if body and isinstance(body[-1], ast.Raise | ast.Return) else continuing_names
+        for statement in _definition_scope_statements(body):
+            names.update(_assignment_alias_target_names(statement))
+    return branches if continuing_names & terminating_names else continuing
 
 
-def _assignment_alias_targets(branch_body: Iterable[ast.stmt]) -> set[str]:
-    targets: set[str] = set()
-    for statement in _definition_scope_statements(branch_body):
-        targets.update(_assignment_alias_target_names(statement))
-    return targets
+def _terminal_assignments(body: Iterable[ast.stmt]) -> dict[str, _TerminalAssignment]:
+    """Last write per name in the straight-line suffix of this branch."""
+    assignments: dict[str, _TerminalAssignment] = {}
+    for statement in reversed(tuple(body)):
+        if isinstance(statement, ast.Expr | ast.Pass):
+            continue
+        if not isinstance(statement, ast.Assign | ast.AnnAssign) or statement.value is None:
+            break
+        for name in _assignment_alias_target_names(statement):
+            assignments.setdefault(name, statement)
+    return assignments
 
 
-def _terminal_assignment_groups(
-    branch_bodies: tuple[tuple[ast.stmt, ...], ...],
-) -> tuple[_TerminalAssignmentGroup, ...]:
-    terminal_assignments: list[dict[str, _TerminalAssignment]] = []
-    for branch_body in branch_bodies:
-        suffix_assignments: dict[str, _TerminalAssignment] = {}
-        for statement in reversed(branch_body):
-            if isinstance(statement, ast.Expr | ast.Pass):
-                continue
-            if not isinstance(statement, ast.Assign | ast.AnnAssign) or statement.value is None:
-                break
-            for target_name in _assignment_alias_target_names(statement):
-                suffix_assignments.setdefault(target_name, statement)
-        terminal_assignments.append(suffix_assignments)
-    if not terminal_assignments:
-        return ()
-    terminal_targets = set().union(*(set(assignments) for assignments in terminal_assignments))
-    return tuple(
-        (target_name, tuple(assignments.get(target_name) for assignments in terminal_assignments))
-        for target_name in sorted(terminal_targets)
-    )
-
-
-def _conditionally_rebound_assignment_nodes(
-    nodes: Iterable[ast.AST],
-) -> tuple[dict[str, set[int]], tuple[tuple[_TerminalAssignmentGroup, ...], ...]]:
-    """Return alternate-path assignment nodes grouped by ambiguously rebound name."""
-    node_list = tuple(nodes)
-    ambiguous_assignment_nodes: dict[str, set[int]] = {}
-    terminal_assignment_group_sets: list[tuple[_TerminalAssignmentGroup, ...]] = []
-    for node in node_list:
+def _conditional_assignments(nodes: Iterable[ast.AST]) -> tuple[set[_Binding], list[_TerminalBranches]]:
+    """Collect conditional writes and keep each branch's terminal writes sparse."""
+    ambiguous: set[_Binding] = set()
+    groups: list[_TerminalBranches] = []
+    for node in nodes:
         alternate_bodies: tuple[Iterable[ast.stmt], ...]
         branch_bodies: tuple[Iterable[ast.stmt], ...]
-        terminating_bodies: tuple[Iterable[ast.stmt], ...]
         deterministic_terminal_bodies: tuple[Iterable[ast.stmt], ...] | None = None
         if isinstance(node, ast.If) or (isinstance(node, ast.Try) and node.handlers):
             if isinstance(node, ast.If):
                 alternate_bodies = _definition_scope_child_bodies(node)
             else:
                 alternate_bodies = ((*node.body, *node.orelse), *(handler.body for handler in node.handlers))
-            terminating_bodies = tuple(
-                branch_body for branch_body in alternate_bodies if not _can_complete_normally(branch_body)
-            )
-            branch_bodies = tuple(
-                branch_body for branch_body in alternate_bodies if _can_complete_normally(branch_body)
-            )
-            continuing_targets = set().union(*(_assignment_alias_targets(branch_body) for branch_body in branch_bodies))
-            terminating_targets = set().union(
-                *(_assignment_alias_targets(branch_body) for branch_body in terminating_bodies)
-            )
-            if continuing_targets & terminating_targets:
-                branch_bodies = alternate_bodies
+            branch_bodies = _continuing_branches(alternate_bodies)
             if len(branch_bodies) < 2:
                 continue
             deterministic_terminal_bodies = branch_bodies
@@ -8847,183 +8661,117 @@ def _conditionally_rebound_assignment_nodes(
         else:
             continue
 
-        branch_statement_bodies = tuple(tuple(branch_body) for branch_body in branch_bodies)
-        for branch_body in branch_statement_bodies:
-            for statement in _definition_scope_statements(branch_body):
-                for target_name in _assignment_alias_target_names(statement):
-                    ambiguous_assignment_nodes.setdefault(target_name, set()).add(id(statement))
-
+        for body in branch_bodies:
+            for statement in _definition_scope_statements(body):
+                ambiguous.update((statement, name) for name in _assignment_alias_target_names(statement))
         if deterministic_terminal_bodies is not None:
-            groups = _terminal_assignment_groups(
-                tuple(tuple(branch_body) for branch_body in deterministic_terminal_bodies)
-            )
-            if groups:
-                terminal_assignment_group_sets.append(groups)
-    return ambiguous_assignment_nodes, tuple(terminal_assignment_group_sets)
+            branches = tuple(_terminal_assignments(body) for body in deterministic_terminal_bodies)
+            if any(branches):
+                groups.append(branches)
+    return ambiguous, groups
 
 
-def _resolved_terminal_assignment_nodes(
+def _resolve_terminal_assignments(
     nodes: tuple[ast.AST, ...],
-    terminal_assignment_group_sets: tuple[tuple[_TerminalAssignmentGroup, ...], ...],
-    ambiguous_assignment_nodes: dict[str, set[int]],
+    groups: list[_TerminalBranches],
+    ambiguous: set[_Binding],
     module_name: str,
     aliases: dict[str, str],
     local_defs: set[str],
     local_class_targets: set[str],
     *,
     class_name: str | None,
-) -> dict[str, set[int]]:
-    deterministic_node_ids: dict[str, set[int]] = {}
+) -> None:
+    """Remove writes proven to agree across all paths, including missing branches."""
+    if not groups:
+        return
+    # An ambiguous name stays active only until its next write. Link each read
+    # or write to its predecessor instead of copying the whole active set.
+    terminals = {statement for group in groups for branch in group for statement in branch.values()}
+    order = {node: index for index, node in enumerate(nodes)}
+    previous: dict[_Binding, ast.AST] = {}
+    last: dict[str, ast.AST] = {}
+    reads: dict[ast.AST, set[str]] = {}
+    for node in nodes:
+        targets = _assignment_alias_target_names(node)
+        if isinstance(node, ast.Assign | ast.AnnAssign) and node in terminals:
+            reads[node] = _assignment_value_read_names(node)
+            for name in targets | reads[node]:
+                if name in last:
+                    previous[node, name] = last[name]
+        for name in targets:
+            last[name] = node
 
-    def incoming_alias_value(
-        target_name: str,
-        statements: tuple[_TerminalAssignment | None, ...],
-        effective_ambiguous_node_ids: dict[str, set[int]],
-    ) -> tuple[bool, str | None]:
-        statement_ids = {id(statement) for statement in statements if statement is not None}
-        first_index = min(index for index, node in enumerate(nodes) if id(node) in statement_ids)
-        found_prior_assignment = False
-        incoming_value: str | None = None
-        for node in nodes[:first_index]:
-            if target_name not in _assignment_alias_target_names(node):
-                continue
-            if id(node) in effective_ambiguous_node_ids.get(target_name, set()):
-                continue
-            found_prior_assignment = True
-            incoming_value = _assignment_alias_value(
-                node,
-                module_name,
-                aliases,
-                local_defs,
-                local_class_targets,
-                class_name=class_name,
-            )
-        return found_prior_assignment, incoming_value
+    def was_ambiguous(node: ast.AST, name: str) -> bool:
+        prior = previous.get((node, name))
+        return prior is not None and (prior, name) in ambiguous
+
+    def incoming_value(node: ast.AST) -> str | None:
+        return _assignment_alias_value(
+            node, module_name, aliases, local_defs, local_class_targets, class_name=class_name
+        )
 
     while True:
-        effective_ambiguous_node_ids = {
-            target_name: node_ids - deterministic_node_ids.get(target_name, set())
-            for target_name, node_ids in ambiguous_assignment_nodes.items()
-            if node_ids - deterministic_node_ids.get(target_name, set())
-        }
-        active_ambiguous_targets: set[str] = set()
-        ambiguous_before_statement: dict[int, set[str]] = {}
-        for node in nodes:
-            target_names = _assignment_alias_target_names(node)
-            if not target_names:
-                continue
-            ambiguous_before_statement[id(node)] = set(active_ambiguous_targets)
-            for target_name in target_names:
-                if id(node) in effective_ambiguous_node_ids.get(target_name, set()):
-                    active_ambiguous_targets.add(target_name)
-                else:
-                    active_ambiguous_targets.discard(target_name)
-
-        changed = False
-        for terminal_assignment_groups in terminal_assignment_group_sets:
-            branch_count = len(terminal_assignment_groups[0][1])
-            resolved_by_branch: list[dict[str, str]] = []
-            for branch_index in range(branch_count):
-                branch_statements: dict[int, _TerminalAssignment] = {}
-                for _, statements in terminal_assignment_groups:
-                    statement = statements[branch_index]
-                    if statement is not None:
-                        branch_statements[id(statement)] = statement
-                branch_aliases = dict(aliases)
-                branch_local_targets: set[str] = set()
-                branch_resolved: dict[str, str] = {}
-                for statement in sorted(
-                    branch_statements.values(),
-                    key=lambda statement: (statement.lineno, statement.col_offset),
-                ):
-                    blocked_dependencies = (
-                        _assignment_value_read_names(statement)
-                        & ambiguous_before_statement.get(id(statement), set()) - branch_local_targets
-                    )
-                    if blocked_dependencies:
+        resolved: set[_Binding] = set()
+        for branches in groups:
+            by_name: dict[str, dict[_TerminalAssignment, str | None]] = {}
+            for branch in branches:
+                scoped = aliases.copy()
+                local: dict[str, str] = {}
+                for statement in sorted(set(branch.values()), key=lambda stmt: (stmt.lineno, stmt.col_offset)):
+                    if any(was_ambiguous(statement, name) for name in reads[statement] - local.keys()):
                         continue
-                    resolved = _assignment_alias_value(
-                        statement,
-                        module_name,
-                        branch_aliases,
-                        local_defs,
-                        local_class_targets,
-                        class_name=class_name,
+                    value = _assignment_alias_value(
+                        statement, module_name, scoped, local_defs, local_class_targets, class_name=class_name
                     )
-                    if resolved is None:
-                        continue
-                    for target_name in _assignment_alias_target_names(statement):
-                        branch_aliases[target_name] = resolved
-                        branch_local_targets.add(target_name)
-                        branch_resolved[target_name] = resolved
-                resolved_by_branch.append(branch_resolved)
+                    if value is not None:
+                        for name in _assignment_alias_target_names(statement):
+                            scoped[name] = local[name] = value
+                for name, statement in branch.items():
+                    by_name.setdefault(name, {})[statement] = local.get(name)
 
-            for target_name, statements in terminal_assignment_groups:
-                present_values = tuple(
-                    resolved_by_branch[index].get(target_name)
-                    for index, statement in enumerate(statements)
-                    if statement is not None
-                )
-                if None in present_values:
+            for name in sorted(by_name):
+                writes = by_name[name]
+                values = set(writes.values())
+                if None in values:
                     continue
-                resolved_values = list(present_values)
-                if any(statement is None for statement in statements):
-                    present_statements = tuple(statement for statement in statements if statement is not None)
-                    if any(
-                        target_name in ambiguous_before_statement.get(id(statement), set())
-                        for statement in present_statements
-                    ):
+                if len(writes) < len(branches):
+                    # A path with no terminal write keeps the earlier value, if bound.
+                    if any(was_ambiguous(statement, name) for statement in writes):
                         continue
-                    found_incoming, incoming_value = incoming_alias_value(
-                        target_name,
-                        statements,
-                        effective_ambiguous_node_ids,
-                    )
-                    if found_incoming:
-                        if incoming_value is None:
-                            continue
-                        resolved_values.append(incoming_value)
-                if resolved_values and len(set(resolved_values)) == 1:
-                    node_ids = deterministic_node_ids.setdefault(target_name, set())
-                    prior_count = len(node_ids)
-                    node_ids.update(id(statement) for statement in statements if statement is not None)
-                    changed = changed or len(node_ids) != prior_count
-        if not changed:
-            break
-    return deterministic_node_ids
+                    prior = previous.get((min(writes, key=order.__getitem__), name))
+                    if prior is not None:
+                        values.add(incoming_value(prior))
+                if len(values) == 1:
+                    resolved.update((stmt, name) for stmt in writes)
+        if resolved.isdisjoint(ambiguous):
+            return
+        ambiguous.difference_update(resolved)
 
 
-def _propagated_ambiguous_assignment_nodes(
+def _check_ambiguous_aliases(
     nodes: tuple[ast.AST, ...],
-    ambiguous_assignment_nodes: dict[str, set[int]],
-    deterministic_node_ids: dict[str, set[int]],
+    ambiguous: set[_Binding],
+    last_changed: dict[str, ast.AST],
+    last_resolved: dict[str, ast.AST],
     *,
     propagate_reads: bool,
-) -> tuple[dict[str, set[int]], dict[str, set[int]]]:
-    effective_ambiguous_node_ids = {
-        target_name: node_ids - deterministic_node_ids.get(target_name, set())
-        for target_name, node_ids in ambiguous_assignment_nodes.items()
-        if node_ids - deterministic_node_ids.get(target_name, set())
-    }
-    propagated_assignment_nodes: dict[str, set[int]] = {}
-    if not propagate_reads:
-        return effective_ambiguous_node_ids, propagated_assignment_nodes
-    active_ambiguous_targets: set[str] = set()
+) -> None:
+    active: set[str] = set()
     for node in nodes:
-        target_names = _assignment_alias_target_names(node)
-        if not target_names:
+        targets = _assignment_alias_target_names(node)
+        if not targets:
             continue
-        reads_ambiguous_target = bool(_assignment_alias_read_names(node) & active_ambiguous_targets)
-        for target_name in target_names:
-            conditional_node_ids = effective_ambiguous_node_ids.get(target_name, set())
-            if id(node) in conditional_node_ids or reads_ambiguous_target:
-                if reads_ambiguous_target:
-                    effective_ambiguous_node_ids.setdefault(target_name, set()).add(id(node))
-                    propagated_assignment_nodes.setdefault(target_name, set()).add(id(node))
-                active_ambiguous_targets.add(target_name)
+        reads_ambiguous = propagate_reads and bool(_assignment_alias_read_names(node) & active)
+        for name in targets:
+            if (node, name) in ambiguous or reads_ambiguous:
+                if node is last_changed.get(name) or (reads_ambiguous and node is last_resolved.get(name)):
+                    raise _CallGraphAnalysisLimitError(
+                        "assignment alias analysis encountered ambiguous conditional rebinding"
+                    )
+                active.add(name)
             else:
-                active_ambiguous_targets.discard(target_name)
-    return effective_ambiguous_node_ids, propagated_assignment_nodes
+                active.discard(name)
 
 
 def _collect_assignment_aliases(
@@ -9038,21 +8786,19 @@ def _collect_assignment_aliases(
     node_list = tuple(nodes)
     assignment_aliases: dict[str, str] = {}
     source_path = _resolve_module_source(module_name)
-    conditionally_rebound_node_ids, terminal_assignment_group_sets = _conditionally_rebound_assignment_nodes(node_list)
-    seen_states: set[tuple[tuple[str, str], ...]] = {()}
+    ambiguous, groups = _conditional_assignments(node_list)
+    state: tuple[tuple[str, str], ...] = ()
+    seen_states = {state}
     passes = 0
 
-    changed = True
-    while changed and len(assignment_aliases) < _MAX_ASSIGNMENT_ALIASES:
+    while len(assignment_aliases) < _MAX_ASSIGNMENT_ALIASES:
         if passes >= _MAX_ASSIGNMENT_ALIAS_PASSES:
             raise _CallGraphAnalysisLimitError(
                 f"assignment alias analysis exceeded {_MAX_ASSIGNMENT_ALIAS_PASSES} propagation passes"
             )
         passes += 1
-        state = tuple(sorted(assignment_aliases.items()))
-        changed = False
-        last_changed_node_ids: dict[str, int] = {}
-        last_resolved_node_ids: dict[str, int] = {}
+        last_changed: dict[str, ast.AST] = {}
+        last_resolved: dict[str, ast.AST] = {}
         scoped_aliases = {**aliases, **assignment_aliases}
         for node in node_list:
             resolved = _assignment_alias_value(
@@ -9066,50 +8812,38 @@ def _collect_assignment_aliases(
             if resolved is None:
                 continue
             for target_name in _assignment_alias_target_names(node):
-                last_resolved_node_ids[target_name] = id(node)
+                last_resolved[target_name] = node
                 if assignment_aliases.get(target_name) == resolved:
                     continue
                 assignment_aliases[target_name] = resolved
-                changed = True
-                last_changed_node_ids[target_name] = id(node)
+                last_changed[target_name] = node
                 if len(assignment_aliases) >= _MAX_ASSIGNMENT_ALIASES:
                     break
         next_state = tuple(sorted(assignment_aliases.items()))
         if next_state == state:
-            deterministic_node_ids = _resolved_terminal_assignment_nodes(
+            # Matching pass boundaries can hide conflicting writes within the pass.
+            _resolve_terminal_assignments(
                 node_list,
-                terminal_assignment_group_sets,
-                conditionally_rebound_node_ids,
+                groups,
+                ambiguous,
                 module_name,
-                {**aliases, **assignment_aliases},
+                scoped_aliases,
                 local_defs,
                 local_class_targets,
                 class_name=class_name,
             )
-            effective_conditionally_rebound_node_ids, propagated_rebound_node_ids = (
-                _propagated_ambiguous_assignment_nodes(
-                    node_list,
-                    conditionally_rebound_node_ids,
-                    deterministic_node_ids,
-                    propagate_reads=source_path is None or not _is_stdlib_source_path(str(source_path)),
-                )
+            _check_ambiguous_aliases(
+                node_list,
+                ambiguous,
+                last_changed,
+                last_resolved,
+                propagate_reads=source_path is None or not _is_stdlib_source_path(str(source_path)),
             )
-            changed_conditionally = any(
-                node_id in effective_conditionally_rebound_node_ids.get(target_name, set())
-                for target_name, node_id in last_changed_node_ids.items()
-            )
-            resolved_from_conditional_read = any(
-                node_id in propagated_rebound_node_ids.get(target_name, set())
-                for target_name, node_id in last_resolved_node_ids.items()
-            )
-            if changed_conditionally or resolved_from_conditional_read:
-                raise _CallGraphAnalysisLimitError(
-                    "assignment alias analysis encountered ambiguous conditional rebinding"
-                )
             break
         if next_state in seen_states:
             raise _CallGraphAnalysisLimitError("assignment alias analysis entered a propagation cycle")
         seen_states.add(next_state)
+        state = next_state
     return assignment_aliases
 
 
@@ -9139,13 +8873,7 @@ def _assignment_alias_value(
     resolved = _resolve_expr(value, module_name, aliases, local_defs, class_name)
     if resolved is None:
         return None
-    if any(resolved == class_target or resolved.startswith(f"{class_target}.") for class_target in local_class_targets):
-        return resolved
-    if (
-        _rce_sink(resolved) is not None
-        or _file_open_sink(resolved) is not None
-        or _file_write_sink(resolved) is not None
-    ):
+    if _refers_to_local_class(resolved, module_name, local_class_targets) or _is_alias_sink(resolved):
         return resolved
     alias_target = _static_import_reference_alias(resolved) or resolved
     if module_name == "typing_extensions" and alias_target == "typing.get_type_hints":
@@ -9170,11 +8898,7 @@ def _assignment_alias_value(
 
 def _assignment_alias_target_names(node: ast.AST) -> set[str]:
     if isinstance(node, ast.Assign):
-        targets: set[str] = set()
-        for target in node.targets:
-            if isinstance(target, ast.Name):
-                targets.add(target.id)
-        return targets
+        return {target.id for target in node.targets if isinstance(target, ast.Name)}
     if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
         return {node.target.id}
     return set()
@@ -9287,56 +9011,58 @@ def _is_stdlib_source_path(source_path: str) -> bool:
     )
 
 
-def _collect_class_instance_default_aliases(
-    statements: Iterable[ast.stmt],
-    module_name: str,
-    aliases: dict[str, str],
-    local_defs: set[str],
-    local_class_targets: set[str],
-) -> dict[str, str]:
+def _refers_to_local_class(name: str, module_name: str, targets: set[str]) -> bool:
+    # _collect_local_class_entrypoints keys are module + one ClassDef identifier.
+    # Test exactly that prefix so C.attr matches C but C2.attr does not.
+    end = name.find(".", len(module_name) + 1)
+    return (name if end == -1 else name[:end]) in targets
+
+
+def _constructor(node: ast.ClassDef) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    for child in node.body:
+        if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef) and child.name == "__init__":
+            return child
+    return None
+
+
+def _constructor_writes(
+    init: ast.FunctionDef | ast.AsyncFunctionDef, parameters: Container[str]
+) -> Iterator[tuple[str, str]]:
+    """Yield parameter and attribute pairs in alias budget order."""
+    for node in ast.walk(init):
+        if not isinstance(node, ast.Assign | ast.AnnAssign) or not isinstance(node.value, ast.Name):
+            continue
+        if node.value.id not in parameters:
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        names = {
+            target.attr
+            for target in targets
+            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self"
+        }
+        for name in sorted(names):
+            yield node.value.id, name
+
+
+def _collect_class_instance_default_aliases(scope: _ClassScope, local_class_targets: set[str]) -> dict[str, str]:
     instance_aliases: dict[str, str] = {}
-    for statement in statements:
-        if not isinstance(statement, ast.ClassDef):
+    for statement in scope.statements:
+        if not isinstance(statement, ast.ClassDef) or (init_node := _constructor(statement)) is None:
             continue
-        init_node = next(
-            (
-                child
-                for child in statement.body
-                if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef) and child.name == "__init__"
-            ),
-            None,
-        )
-        if init_node is None:
-            continue
-        default_aliases = _parameter_default_sink_aliases(
-            init_node,
-            module_name,
-            aliases,
-            local_defs,
-            local_class_targets,
-        )
+        default_aliases = _parameter_default_sink_aliases(init_node.args, scope, local_class_targets)
         if not default_aliases:
             continue
-        for node in ast.walk(init_node):
-            if not isinstance(node, ast.Assign | ast.AnnAssign):
-                continue
-            value = node.value
-            if not isinstance(value, ast.Name):
-                continue
-            resolved = default_aliases.get(value.id)
-            if resolved is None:
-                continue
-            for target_name in sorted(_self_attribute_assignment_target_names(node)):
-                instance_aliases[f"{statement.name}.{target_name}"] = resolved
-                if len(instance_aliases) >= _MAX_CLASS_INSTANCE_ALIASES:
-                    return instance_aliases
+        for parameter, target_name in _constructor_writes(init_node, default_aliases):
+            instance_aliases[f"{statement.name}.{target_name}"] = default_aliases[parameter]
+            if len(instance_aliases) >= _MAX_CLASS_INSTANCE_ALIASES:
+                return instance_aliases
         for call_node in _iter_call_nodes(init_node):
             if not _is_super_init_call(call_node.func):
                 continue
             forwarded_defaults = _super_init_forwarded_sink_defaults(call_node, default_aliases)
             if not forwarded_defaults:
                 continue
-            for base_target in _class_base_targets(statement, module_name, aliases, local_defs):
+            for base_target in scope.base_targets(statement):
                 for parameter_name, resolved in forwarded_defaults.items():
                     for target_name in _constructor_parameter_self_attribute_targets(base_target, parameter_name):
                         instance_aliases[f"{statement.name}.{target_name}"] = resolved
@@ -9346,70 +9072,32 @@ def _collect_class_instance_default_aliases(
 
 
 def _parameter_default_sink_aliases(
-    function_node: ast.FunctionDef | ast.AsyncFunctionDef,
-    module_name: str,
-    aliases: dict[str, str],
-    local_defs: set[str],
-    local_class_targets: set[str],
+    args: ast.arguments, scope: _ClassScope, local_class_targets: set[str]
 ) -> dict[str, str]:
-    default_aliases: dict[str, str] = {}
-    positional_args = (*function_node.args.posonlyargs, *function_node.args.args)
-    positional_defaults = function_node.args.defaults
-    if positional_defaults:
-        for arg, default in zip(positional_args[-len(positional_defaults) :], positional_defaults, strict=True):
-            if arg.arg in {"self", "cls"}:
-                continue
-            resolved = _sink_alias_default_target(default, module_name, aliases, local_defs, local_class_targets)
-            if resolved is not None:
-                default_aliases[arg.arg] = resolved
-    for arg, keyword_default in zip(function_node.args.kwonlyargs, function_node.args.kw_defaults, strict=True):
-        if keyword_default is None or arg.arg in {"self", "cls"}:
+    # Positional defaults align on the right. Keyword-only defaults include
+    # a None placeholder for each required argument.
+    positional = [*args.posonlyargs, *args.args]
+    optional = positional[len(positional) - len(args.defaults) :]
+    defaults = zip([*optional, *args.kwonlyargs], [*args.defaults, *args.kw_defaults], strict=True)
+    aliases = {}
+    for arg, default in defaults:
+        if default is None or arg.arg in {"self", "cls"}:
             continue
-        resolved = _sink_alias_default_target(keyword_default, module_name, aliases, local_defs, local_class_targets)
-        if resolved is not None:
-            default_aliases[arg.arg] = resolved
-    return default_aliases
-
-
-def _sink_alias_default_target(
-    default: ast.AST,
-    module_name: str,
-    aliases: dict[str, str],
-    local_defs: set[str],
-    local_class_targets: set[str],
-) -> str | None:
-    resolved = _resolve_expr(default, module_name, aliases, local_defs)
-    if resolved is None or any(
-        resolved == class_target or resolved.startswith(f"{class_target}.") for class_target in local_class_targets
-    ):
-        return None
-    alias_target = _static_import_reference_alias(resolved) or resolved
-    if (
-        _rce_sink(alias_target) is not None
-        or _file_open_sink(alias_target) is not None
-        or _file_write_sink(alias_target) is not None
-    ):
-        return alias_target
-    return None
-
-
-def _self_attribute_assignment_target_names(node: ast.Assign | ast.AnnAssign) -> set[str]:
-    targets: list[ast.AST] = list(node.targets) if isinstance(node, ast.Assign) else [node.target]
-    names: set[str] = set()
-    for target in targets:
-        if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self":
-            names.add(target.attr)
-    return names
+        resolved = _resolve_expr(default, scope.module_name, scope.aliases, scope.local_defs)
+        if resolved is None or _refers_to_local_class(resolved, scope.module_name, local_class_targets):
+            continue
+        target = _static_import_reference_alias(resolved) or resolved
+        if _is_alias_sink(target):
+            aliases[arg.arg] = target
+    return aliases
 
 
 def _is_super_init_call(expression: ast.AST) -> bool:
-    return (
-        isinstance(expression, ast.Attribute)
-        and expression.attr == "__init__"
-        and isinstance(expression.value, ast.Call)
-        and isinstance(expression.value.func, ast.Name)
-        and expression.value.func.id == "super"
-    )
+    match expression:
+        case ast.Attribute(value=ast.Call(func=ast.Name(id="super")), attr="__init__"):
+            return True
+        case _:
+            return False
 
 
 def _super_init_forwarded_sink_defaults(call_node: ast.Call, default_aliases: dict[str, str]) -> dict[str, str]:
@@ -9423,20 +9111,6 @@ def _super_init_forwarded_sink_defaults(call_node: ast.Call, default_aliases: di
     return forwarded
 
 
-def _class_base_targets(
-    class_node: ast.ClassDef,
-    module_name: str,
-    aliases: dict[str, str],
-    local_defs: set[str],
-) -> tuple[str, ...]:
-    targets: list[str] = []
-    for base in class_node.bases:
-        resolved = _resolve_expr(base, module_name, aliases, local_defs)
-        if resolved is not None:
-            targets.append(resolved)
-    return tuple(targets)
-
-
 @_register_source_sensitive_cache
 @lru_cache(maxsize=4096)
 def _constructor_parameter_self_attribute_targets(class_name: str, parameter_name: str) -> tuple[str, ...]:
@@ -9445,27 +9119,9 @@ def _constructor_parameter_self_attribute_targets(class_name: str, parameter_nam
         return ()
     _module_name, qualified_name, _source_path, statements = scope
     class_node = _find_qualified_class_def(statements, qualified_name)
-    if class_node is None:
+    if class_node is None or (init_node := _constructor(class_node)) is None:
         return ()
-    init_node = next(
-        (
-            child
-            for child in class_node.body
-            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef) and child.name == "__init__"
-        ),
-        None,
-    )
-    if init_node is None:
-        return ()
-
-    target_names: set[str] = set()
-    for node in ast.walk(init_node):
-        if not isinstance(node, ast.Assign | ast.AnnAssign):
-            continue
-        value = node.value
-        if isinstance(value, ast.Name) and value.id == parameter_name:
-            target_names.update(_self_attribute_assignment_target_names(node))
-    return tuple(sorted(target_names))
+    return tuple(sorted({attr for _, attr in _constructor_writes(init_node, {parameter_name})}))
 
 
 def _split_source_qualified_name(function_name: str) -> tuple[str | None, str]:
@@ -9516,15 +9172,21 @@ def _find_qualified_function_def(
 
 
 def _collect_function_calls(
-    statements: Iterable[ast.stmt],
-    module_name: str,
+    scope: _ClassScope,
     is_package: bool,
-    aliases: dict[str, str],
-    local_defs: set[str],
     local_class_targets: set[str],
     local_class_entrypoints: dict[str, tuple[str, ...]],
 ) -> dict[str, tuple[str, ...]]:
     calls_by_function: dict[str, tuple[str, ...]] = {}
+    module_name, aliases = scope.module_name, scope.aliases
+
+    # Scope identity distinguishes import-only and fully resolved aliases. Cache
+    # only bindings, never the calls that depend on each receiving subclass.
+    @lru_cache(maxsize=2)
+    def inherited_aliases(owner: _ClassScope) -> dict[str, str]:
+        bindings = aliases | owner.aliases
+        bindings.update((name, f"{owner.module_name}.{name}") for name in owner.local_defs)
+        return bindings
 
     def record_calls(
         function_name: str,
@@ -9538,7 +9200,7 @@ def _collect_function_calls(
             module_name,
             is_package,
             function_aliases,
-            local_defs,
+            scope.local_defs,
             local_class_targets,
             local_class_entrypoints,
             class_name=class_name,
@@ -9549,28 +9211,19 @@ def _collect_function_calls(
         existing = calls_by_function.get(function_name)
         calls_by_function[function_name] = calls if existing is None else _dedupe_calls((*existing, *calls))
 
-    statement_tuple = tuple(statements)
-    local_class_nodes = _local_class_nodes(statement_tuple)
-    for statement in statement_tuple:
+    for statement in scope.statements:
         if isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef):
-            function_name = f"{module_name}.{statement.name}"
-            record_calls(function_name, statement, aliases)
+            record_calls(f"{module_name}.{statement.name}", statement, aliases)
         elif isinstance(statement, ast.ClassDef):
+            prefix = f"{module_name}.{statement.name}."
             for method_name, child in _class_method_nodes(statement).items():
-                function_name = f"{module_name}.{statement.name}.{method_name}"
-                record_calls(function_name, child, aliases, statement.name)
-            for method_name, method in _inherited_class_methods(
-                _ClassSourceContext(module_name, statement, statement_tuple, aliases, local_defs, local_class_nodes)
-            ).items():
-                function_name = f"{module_name}.{statement.name}.{method_name}"
+                record_calls(prefix + method_name, child, aliases, statement.name)
+            context = _ClassSourceContext(scope, statement)
+            for method_name, (node, owner) in _inherited_class_methods(context).items():
+                function_name = prefix + method_name
                 if function_name in calls_by_function:
                     continue
-                inherited_aliases = {
-                    **aliases,
-                    **method.aliases,
-                    **{local_name: f"{method.module_name}.{local_name}" for local_name in method.local_defs},
-                }
-                record_calls(function_name, method.node, inherited_aliases, statement.name, method.module_name)
+                record_calls(function_name, node, inherited_aliases(owner), statement.name, owner.module_name)
     return calls_by_function
 
 
@@ -9856,26 +9509,33 @@ def _collect_function_instance_aliases(
     *,
     class_name: str | None,
 ) -> tuple[dict[str, str], set[str] | None]:
-    receiver_names = _method_call_receiver_names(call_nodes)
-    if not receiver_names:
-        return {}, None
-
-    assignment_candidates = tuple(
-        (node, target_names)
-        for node in _function_assignments(function_node)
-        if isinstance(node, ast.Assign | ast.AnnAssign)
-        and (target_names := _assignment_alias_target_names(node) & receiver_names)
-    )
-    if not assignment_candidates:
+    receiver_calls: dict[str, list[ast.Call]] = {}
+    for call in call_nodes:
+        if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+            receiver_calls.setdefault(call.func.value.id, []).append(call)
+    if not receiver_calls:
         return {}, None
 
     instance_aliases: dict[str, str] = {}
-    controlled_names = _parameter_controlled_names(function_node)
-    for node, target_names in assignment_candidates:
-        if not _function_instance_alias_is_parameter_controlled(node, target_names, call_nodes, controlled_names):
+    controlled_names = None
+    for node in _function_assignments(function_node):
+        if not isinstance(node, ast.Assign | ast.AnnAssign):
+            continue
+        target_names = _assignment_alias_target_names(node) & receiver_calls.keys()
+        if not target_names:
+            continue
+        if controlled_names is None:
+            controlled_names = _parameter_controlled_names(function_node)
+        if not isinstance(node.value, ast.Call):
+            continue
+        if not _call_uses_parameter_controlled_argument(node.value, controlled_names) and not any(
+            _call_uses_parameter_controlled_argument(call, controlled_names)
+            for target in target_names
+            for call in receiver_calls[target]
+        ):
             continue
         resolved = _function_instance_alias_value(
-            node,
+            node.value,
             module_name,
             {**aliases, **instance_aliases},
             local_defs,
@@ -9893,35 +9553,8 @@ def _collect_function_instance_aliases(
     return instance_aliases, controlled_names
 
 
-def _method_call_receiver_names(call_nodes: tuple[ast.Call, ...]) -> set[str]:
-    names: set[str] = set()
-    for call_node in call_nodes:
-        if isinstance(call_node.func, ast.Attribute) and isinstance(call_node.func.value, ast.Name):
-            names.add(call_node.func.value.id)
-    return names
-
-
-def _function_instance_alias_is_parameter_controlled(
-    node: ast.Assign | ast.AnnAssign,
-    target_names: set[str],
-    call_nodes: tuple[ast.Call, ...],
-    controlled_names: set[str],
-) -> bool:
-    value = node.value
-    if isinstance(value, ast.Call) and _call_uses_parameter_controlled_argument(value, controlled_names):
-        return True
-
-    return any(
-        isinstance(call_node.func, ast.Attribute)
-        and isinstance(call_node.func.value, ast.Name)
-        and call_node.func.value.id in target_names
-        and _call_uses_parameter_controlled_argument(call_node, controlled_names)
-        for call_node in call_nodes
-    )
-
-
 def _function_instance_alias_value(
-    node: ast.Assign | ast.AnnAssign,
+    value: ast.Call,
     module_name: str,
     aliases: dict[str, str],
     local_defs: set[str],
@@ -9929,10 +9562,6 @@ def _function_instance_alias_value(
     *,
     class_name: str | None,
 ) -> str | None:
-    value = node.value
-    if not isinstance(value, ast.Call):
-        return None
-
     call_target = _resolve_expr(value.func, module_name, aliases, local_defs, class_name)
     if call_target in local_class_targets:
         return call_target
@@ -9980,18 +9609,34 @@ def _scope_expressions(
 def _propagate_parameter_controlled_names(
     function_node: ast.FunctionDef | ast.AsyncFunctionDef, *, tcl_command: bool = False
 ) -> set[str]:
-    uses_names = _tcl_call_command_uses_names if tcl_command else _expr_uses_names
+    """Propagate control once per assignment, including cycles and forward references."""
     controlled = _initial_parameter_controlled_names(function_node)
-    assignments = _function_assignments(function_node)
+    if not controlled:
+        return controlled
 
-    while True:
-        before = len(controlled)
-        for node in assignments:
-            value = node.iter if isinstance(node, (ast.For, ast.AsyncFor)) else node.value
-            if value is not None and uses_names(value, controlled):
-                controlled.update(_assigned_names(node))
-        if len(controlled) == before:
-            return controlled
+    # Index by assignment, not by (input, output) pairs. A destructuring
+    # assignment can have many names on both sides.
+    assignments = _function_assignments(function_node)
+    readers: dict[str, list[int]] = {}
+    for index, node in enumerate(assignments):
+        value = node.iter if isinstance(node, ast.For | ast.AsyncFor) else node.value
+        if tcl_command:
+            value = _tcl_command_expression(value)
+        if value is not None:
+            for child in ast.walk(value):
+                if isinstance(child, ast.Name):
+                    readers.setdefault(child.id, []).append(index)
+
+    pending = list(controlled)
+    visited: set[int] = set()
+    while pending:
+        for index in readers.get(pending.pop(), ()):
+            if index not in visited:
+                visited.add(index)
+                new = _assigned_names(assignments[index]) - controlled
+                controlled.update(new)
+                pending.extend(new)
+    return controlled
 
 
 _parameter_controlled_names = _register_source_sensitive_cache(
@@ -10000,20 +9645,10 @@ _parameter_controlled_names = _register_source_sensitive_cache(
 
 
 def _initial_parameter_controlled_names(function_node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
-    controlled = {
-        arg.arg
-        for arg in (
-            *function_node.args.posonlyargs,
-            *function_node.args.args,
-            *function_node.args.kwonlyargs,
-        )
-        if arg.arg not in {"self", "cls"}
-    }
-    if function_node.args.vararg is not None:
-        controlled.add(function_node.args.vararg.arg)
-    if function_node.args.kwarg is not None:
-        controlled.add(function_node.args.kwarg.arg)
-
+    args = function_node.args
+    positional = (*args.posonlyargs, *args.args, *args.kwonlyargs)
+    controlled = {arg.arg for arg in positional if arg.arg not in {"self", "cls"}}
+    controlled.update(arg.arg for arg in (args.vararg, args.kwarg) if arg is not None)
     return controlled
 
 
@@ -10042,31 +9677,25 @@ def _tcl_dispatch_uses_parameter_controlled_command(
 ) -> bool:
     if call_name.endswith(_TCL_EVAL_DISPATCH_SUFFIXES):
         return _call_uses_parameter_controlled_argument(call_node, controlled_names)
-    if not call_node.args:
-        return False
-    return _tcl_call_command_uses_names(call_node.args[0], command_controlled_names)
+    command = _tcl_command_expression(call_node.args[0]) if call_node.args else None
+    return command is not None and _expr_uses_names(command, command_controlled_names)
 
 
-def _tcl_call_command_uses_names(expression: ast.AST, names: set[str]) -> bool:
-    if isinstance(expression, ast.Starred):
-        return _expr_uses_names(expression.value, names)
-    if isinstance(expression, ast.Tuple | ast.List):
-        if not expression.elts:
-            return False
-        return _tcl_call_command_uses_names(expression.elts[0], names)
-    if isinstance(expression, ast.BinOp) and isinstance(expression.op, ast.Add):
-        return _tcl_call_command_uses_names(expression.left, names)
-    if isinstance(expression, ast.Call) and _is_flatten_call(expression):
-        return bool(expression.args) and _tcl_call_command_uses_names(expression.args[0], names)
-    return _expr_uses_names(expression, names)
-
-
-def _is_flatten_call(expression: ast.Call) -> bool:
-    if isinstance(expression.func, ast.Name):
-        return expression.func.id == "_flatten"
-    if isinstance(expression.func, ast.Attribute):
-        return expression.func.attr == "_flatten"
-    return False
+def _tcl_command_expression(expression: ast.expr | None) -> ast.expr | None:
+    """Select only the command word. A starred expansion may supply it from any element."""
+    while expression is not None:
+        match expression:
+            case ast.Starred(value=value):
+                return value
+            case ast.Tuple(elts=items) | ast.List(elts=items):
+                expression = items[0] if items else None
+            case ast.BinOp(op=ast.Add(), left=left):
+                expression = left
+            case ast.Call(func=ast.Name(id="_flatten") | ast.Attribute(attr="_flatten"), args=args):
+                expression = args[0] if args else None
+            case _:
+                return expression
+    return None
 
 
 def _expr_uses_names(expression: ast.AST, names: set[str]) -> bool:
