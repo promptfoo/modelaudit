@@ -1547,14 +1547,9 @@ class ScanResultsCache:
             if resolved_version_info is None:
                 return None
 
-            # Create version fingerprint
-            version_str = json.dumps(resolved_version_info, sort_keys=True)
-            version_hash = hashlib.blake2b(version_str.encode(), digest_size=16).hexdigest()
-
-            # Combine file hash with version hash
-            # Remove any prefix from file hash for key generation
-            clean_file_key = file_key.split(":")[-1]
-            return f"{clean_file_key}_{version_hash}"
+            # Routing and neighboring files depend on the path, even for identical bytes.
+            key = json.dumps((os.path.abspath(file_path), file_key, resolved_version_info), sort_keys=True)
+            return hashlib.blake2b(key.encode(), digest_size=32).hexdigest()
 
         except Exception as e:
             logger.debug(f"Failed to generate cache key for {file_path}: {e}")
