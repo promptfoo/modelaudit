@@ -5,7 +5,7 @@ This package contains utilities for accessing models from various sources:
 - dvc.py - DVC (Data Version Control)
 - huggingface.py - Hugging Face Hub
 - jfrog.py - JFrog Artifactory utilities
-- pytorch_hub.py - PyTorch Hub
+- pytorch_hub.py - recognition of unsupported PyTorch Hub pages
 """
 
 from modelaudit.utils.sources import cloud_storage, dvc, huggingface, jfrog, pytorch_hub
