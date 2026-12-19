@@ -62,7 +62,7 @@ from ..utils.repository_context import (
     safetensors_alternative_filenames_for_member,
 )
 from ._archive_config import get_archive_depth
-from ._archive_locations import rewrite_extracted_member_location
+from ._archive_locations import DEFAULT_CRITICAL_SYSTEM_PATHS, rewrite_nested_member
 from ._evidence_redaction import redact_evidence_string, redact_untrusted_error_message
 from ._pickle_memo import _coerce_memo_key
 from .archive_dispatch import NESTED_SCAN_CALLBACK_CONFIG_KEY, scan_nested_file
@@ -447,19 +447,7 @@ _PYTORCH_STORAGE_REDACTED_BINPERSID_PREVIEW = re.compile(
     r", str_span\(len=(?P<key_len>[0-9]+)\), str_span\(len=(?P<device_len>[0-9]+)\), int:(?P<size>[0-9]+)\)$"
 )
 _ZIP_LOCAL_FILE_SIGNATURES: tuple[bytes, ...] = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
-CRITICAL_SYSTEM_PATHS: tuple[str, ...] = (
-    "/etc",
-    "/bin",
-    "/usr",
-    "/var",
-    "/lib",
-    "/boot",
-    "/sys",
-    "/proc",
-    "/dev",
-    "/sbin",
-    "C:\\Windows",
-)
+CRITICAL_SYSTEM_PATHS = DEFAULT_CRITICAL_SYSTEM_PATHS
 _WINDOWS_RESERVED_DEVICE_NAMES: frozenset[str] = frozenset(
     {"CON", "PRN", "AUX", "NUL"} | {f"COM{index}" for index in range(1, 10)} | {f"LPT{index}" for index in range(1, 10)}
 )
@@ -1300,7 +1288,7 @@ class PyTorchZipScanner(BaseScanner):
         safe_entries: list[zipfile.ZipInfo] = []
         seen_entries: dict[str, zipfile.ZipInfo] = {}
         path_traversal_found = False
-        symlink_issues_found = False
+        symlink_seen = False
         compression_issues_found = False
         duplicate_entry_collisions_found = False
         temp_base = os.path.join(tempfile.gettempdir(), "extract")
@@ -1416,59 +1404,26 @@ class PyTorchZipScanner(BaseScanner):
                 path_traversal_found = True
                 continue
 
-            # Check for symlinks (ZIP slip variant attack)
-            is_symlink = _is_zip_symlink(info)
-            if is_symlink:
-                scan_symlink_content = True
+            if _is_zip_symlink(info):
+                symlink_seen = True
+                target_complete = False
+                target_class = "invalid"
+                rule_code: str | None = "S406"
+                sizes: dict[str, int] = {}
                 if info.file_size > self.MAX_SYMLINK_TARGET_BYTES:
-                    result.add_check(
-                        name="Symlink Safety Validation",
-                        passed=False,
-                        message=f"Symlink {name} has an invalid target that exceeds the maximum length",
-                        severity=IssueSeverity.CRITICAL,
-                        rule_code="S406",
-                        location=f"{path}:{name}",
-                        details={
-                            "entry": name,
-                            "target": "<oversized>",
-                            "target_class": "invalid",
-                            "target_size": info.file_size,
-                            "max_target_size": self.MAX_SYMLINK_TARGET_BYTES,
-                        },
-                    )
-                    scan_symlink_content = False
+                    safe_target = "<oversized>"
+                    message = f"Symlink {name} has an invalid target that exceeds the maximum length"
+                    sizes = {"target_size": info.file_size, "max_target_size": self.MAX_SYMLINK_TARGET_BYTES}
                 elif info.compress_size > self.MAX_SYMLINK_TARGET_COMPRESSED_BYTES:
-                    result.add_check(
-                        name="Symlink Safety Validation",
-                        passed=False,
-                        message=f"Symlink {name} has an invalid target with excessive compressed input",
-                        severity=IssueSeverity.CRITICAL,
-                        rule_code="S406",
-                        location=f"{path}:{name}",
-                        details={
-                            "entry": name,
-                            "target": "<compressed-input-too-large>",
-                            "target_class": "invalid",
-                            "compressed_size": info.compress_size,
-                            "max_compressed_size": self.MAX_SYMLINK_TARGET_COMPRESSED_BYTES,
-                        },
-                    )
-                    scan_symlink_content = False
+                    safe_target = "<compressed-input-too-large>"
+                    message = f"Symlink {name} has an invalid target with excessive compressed input"
+                    sizes = {
+                        "compressed_size": info.compress_size,
+                        "max_compressed_size": self.MAX_SYMLINK_TARGET_COMPRESSED_BYTES,
+                    }
                 elif not self._zip_payload_bounds_match(zip_file, info):
-                    result.add_check(
-                        name="Symlink Safety Validation",
-                        passed=False,
-                        message=f"Symlink {name} has inconsistent ZIP payload bounds",
-                        severity=IssueSeverity.CRITICAL,
-                        rule_code="S406",
-                        location=f"{path}:{name}",
-                        details={
-                            "entry": name,
-                            "target": "<inconsistent-zip-metadata>",
-                            "target_class": "invalid",
-                        },
-                    )
-                    scan_symlink_content = False
+                    safe_target = "<inconsistent-zip-metadata>"
+                    message = f"Symlink {name} has inconsistent ZIP payload bounds"
                 else:
                     try:
                         target, target_complete = self._read_symlink_target(zip_file, info, result)
@@ -1491,82 +1446,50 @@ class PyTorchZipScanner(BaseScanner):
                                 "scan_outcome_reason": reason,
                             },
                         )
-                        scan_symlink_content = False
-                    else:
-                        safe_target = redact_evidence_string(target, max_chars=1024)
-                        if not target_complete:
-                            result.add_check(
-                                name="Symlink Safety Validation",
-                                passed=False,
-                                message=f"Symlink {name} has an invalid target that exceeds the maximum length",
-                                severity=IssueSeverity.CRITICAL,
-                                rule_code="S406",
-                                location=f"{path}:{name}",
-                                details={"entry": name, "target": safe_target, "target_class": "invalid"},
-                            )
-                            scan_symlink_content = False
-                        elif not target or "\x00" in target:
-                            invalid_reason = "empty" if not target else "contains a NUL byte"
-                            result.add_check(
-                                name="Symlink Safety Validation",
-                                passed=False,
-                                message=f"Symlink {name} has an invalid target that {invalid_reason}",
-                                severity=IssueSeverity.CRITICAL,
-                                rule_code="S406",
-                                location=f"{path}:{name}",
-                                details={"entry": name, "target": safe_target, "target_class": "invalid"},
-                            )
-                        elif _targets_windows_reserved_device(target):
-                            result.add_check(
-                                name="Symlink Safety Validation",
-                                passed=False,
-                                message=f"Symlink {name} targets a reserved Windows device name",
-                                severity=IssueSeverity.CRITICAL,
-                                rule_code="S406",
-                                location=f"{path}:{name}",
-                                details={"entry": name, "target": safe_target, "target_class": "invalid"},
-                            )
-                        else:
-                            _target_resolved, target_safe = self._resolve_symlink_target(
-                                target,
-                                resolved_name=resolved_name,
-                                extraction_root=temp_base,
-                            )
-                            normalized_absolute_target = posixpath.normpath(target.replace("\\", "/"))
-                            targets_critical_system_path = is_absolute_archive_path(target) and is_critical_system_path(
-                                normalized_absolute_target,
-                                CRITICAL_SYSTEM_PATHS,
-                            )
-                            if not target_safe:
-                                if targets_critical_system_path:
-                                    message = f"Symlink {name} points to critical system path: {safe_target}"
-                                    target_class = "critical_system_path"
-                                    rule_code = "S408"
-                                else:
-                                    message = f"Symlink {name} resolves outside extraction directory"
-                                    target_class = "external"
-                                    rule_code = "S406"
-                                result.add_check(
-                                    name="Symlink Safety Validation",
-                                    passed=False,
-                                    message=message,
-                                    severity=IssueSeverity.CRITICAL,
-                                    rule_code=rule_code,
-                                    location=f"{path}:{name}",
-                                    details={"entry": name, "target": safe_target, "target_class": target_class},
-                                )
-                            else:
-                                result.add_check(
-                                    name="Symlink Safety Validation",
-                                    passed=True,
-                                    message=f"Symlink {name} is safe",
-                                    location=f"{path}:{name}",
-                                    rule_code=None,
-                                    details={"entry": name, "target": safe_target, "target_class": "safe"},
-                                )
+                        continue
 
-                symlink_issues_found = True
-                if not scan_symlink_content:
+                    safe_target = redact_evidence_string(target, max_chars=1024)
+                    target_complete = bool(target_complete)
+                    if not target_complete:
+                        message = f"Symlink {name} has an invalid target that exceeds the maximum length"
+                    elif not target or "\x00" in target:
+                        invalid_reason = "empty" if not target else "contains a NUL byte"
+                        message = f"Symlink {name} has an invalid target that {invalid_reason}"
+                    elif _targets_windows_reserved_device(target):
+                        message = f"Symlink {name} targets a reserved Windows device name"
+                    else:
+                        _, target_safe = self._resolve_symlink_target(
+                            target,
+                            resolved_name=resolved_name,
+                            extraction_root=temp_base,
+                        )
+                        normalized_absolute_target = posixpath.normpath(target.replace("\\", "/"))
+                        targets_critical_system_path = is_absolute_archive_path(target) and is_critical_system_path(
+                            normalized_absolute_target, CRITICAL_SYSTEM_PATHS
+                        )
+                        if target_safe:
+                            message = f"Symlink {name} is safe"
+                            target_class = "safe"
+                            rule_code = None
+                        elif targets_critical_system_path:
+                            message = f"Symlink {name} points to critical system path: {safe_target}"
+                            target_class = "critical_system_path"
+                            rule_code = "S408"
+                        else:
+                            message = f"Symlink {name} resolves outside extraction directory"
+                            target_class = "external"
+
+                result.add_check(
+                    name="Symlink Safety Validation",
+                    passed=rule_code is None,
+                    message=message,
+                    severity=None if rule_code is None else IssueSeverity.CRITICAL,
+                    rule_code=rule_code,
+                    location=f"{path}:{name}",
+                    details={"entry": name, "target": safe_target, "target_class": target_class, **sizes},
+                )
+                # A readable link may itself carry a pickle, even when its target is unsafe.
+                if not target_complete:
                     continue
 
             # Skip directories for content checks
@@ -1620,7 +1543,7 @@ class PyTorchZipScanner(BaseScanner):
                 details=dict(entry_summary_details),
             )
 
-        if not symlink_issues_found and archive_entries:
+        if not symlink_seen and archive_entries:
             result.add_check(
                 name="Symlink Safety Validation",
                 passed=True,
@@ -1981,7 +1904,9 @@ class PyTorchZipScanner(BaseScanner):
                 else:
                     nested_result = scan_nested_file(temp_path, nested_config)
 
-                self._rewrite_nested_result_context(nested_result, temp_path, path, self._get_zip_member_name(entry))
+                rewrite_nested_member(
+                    nested_result, temp_path, path, self._get_zip_member_name(entry), entry_key="zip_entry"
+                )
                 self._merge_nested_zip_result(result, nested_result, entry_name)
                 self._check_timeout()
             except TimeoutError:
@@ -2176,29 +2101,6 @@ class PyTorchZipScanner(BaseScanner):
                 }
             )
         result.remove_failed_raw_detector_clean_checks()
-
-    @staticmethod
-    def _rewrite_nested_result_context(
-        nested_result: ScanResult,
-        temp_path: str,
-        archive_path: str,
-        member_name: str,
-    ) -> None:
-        """Rewrite extracted nested ZIP paths back to archive provenance."""
-        archive_location = f"{archive_path}:{member_name}"
-
-        findings: Iterator[Issue | Check] = chain(nested_result.issues, nested_result.checks)
-        for finding in findings:
-            finding.location = rewrite_extracted_member_location(
-                finding.location,
-                temp_path,
-                archive_location,
-                preserve_non_delimited_suffix=False,
-            )
-            existing_entry = finding.details.get("zip_entry")
-            finding.details["zip_entry"] = (
-                f"{member_name}:{existing_entry}" if isinstance(existing_entry, str) and existing_entry else member_name
-            )
 
     def _entry_looks_like_pickle(
         self,
