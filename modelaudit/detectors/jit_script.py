@@ -17,6 +17,7 @@ import re
 import textwrap
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
 
 from modelaudit.detectors._jit_builtins import (
@@ -44,6 +45,12 @@ def create_jit_finding(**kwargs: Any) -> "JITScriptFinding":
     if "import_" in kwargs:
         kwargs["import"] = kwargs.pop("import_")
     return JITScriptFinding(**kwargs)
+
+
+# Preserve explicit nulls for callers using model_dump(exclude_unset=True).
+_finding = partial(
+    create_jit_finding, pattern=None, framework=None, code_snippet=None, operation=None, builtin=None, import_=None
+)
 
 
 # Dangerous TorchScript operations that can execute arbitrary code
@@ -9631,20 +9638,15 @@ def _embedded_python_analysis_incomplete_finding(
     if candidates_count is not None:
         details["candidate_snippets"] = candidates_count
 
-    return create_jit_finding(
+    return _finding(
         message=message,
         severity="INFO",
         context=context,
-        pattern=None,
         recommendation="Treat JIT/embedded Python coverage as inconclusive and review the model source.",
         confidence=1.0,
         details=details,
         framework=framework,
-        code_snippet=None,
         type="analysis_incomplete",
-        operation=None,
-        builtin=None,
-        import_=None,
     )
 
 
@@ -14601,6 +14603,35 @@ _CODE_EXECUTION_PATTERN_BUILTINS = {
 }
 
 
+def _import_names(node: ast.Import | ast.ImportFrom) -> Iterator[str]:
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            yield alias.name
+    elif node.module:
+        yield node.module
+
+
+def _dangerous_imports(node: ast.Import | ast.ImportFrom) -> Iterator[str]:
+    """Map imports to their configured module roots, including dotted names."""
+    for name in _import_names(node):
+        for root in DANGEROUS_IMPORTS:
+            if name == root or name.startswith(f"{root}."):
+                yield root
+
+
+def _operation_text(data: bytes) -> str:
+    try:
+        return data.decode("utf-8", errors="ignore")
+    except Exception:
+        return str(data)
+
+
+def _has_saved_python_function(data: bytes) -> bool:
+    return (b"SavedFunction" in data or b"saved_model.pb" in data) and (
+        b"python_function" in data or b"function_spec" in data
+    )
+
+
 class JITScriptDetector:
     """Detects dangerous JIT/Script code execution patterns in ML models."""
 
@@ -14631,10 +14662,8 @@ class JITScriptDetector:
     @staticmethod
     def _looks_like_dangerous_python_source(data: bytes) -> bool:
         """Return whether marker-free bytes look like dangerous embedded Python source."""
-        bounded = data
         try:
-            source = textwrap.dedent(bounded.decode("utf-8"))
-            full_tree = ast.parse(source)
+            full_tree = ast.parse(textwrap.dedent(data.decode("utf-8")))
         except (SyntaxError, UnicodeDecodeError, ValueError):
             return False
 
@@ -14682,46 +14711,24 @@ class JITScriptDetector:
         if JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) or limits:
             return True
 
-        def is_dangerous_import(module_name: str) -> bool:
-            return any(
-                module_name == dangerous_import or module_name.startswith(f"{dangerous_import}.")
-                for dangerous_import in DANGEROUS_IMPORTS
-            )
-
-        def dotted_name(node: ast.AST) -> str | None:
-            if isinstance(node, ast.Name):
-                return node.id
-            if isinstance(node, ast.Attribute):
-                parent = dotted_name(node.value)
-                return f"{parent}.{node.attr}" if parent else None
-            return None
-
         for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                if any(is_dangerous_import(alias.name) for alias in node.names):
-                    return True
-            elif isinstance(node, ast.ImportFrom):
-                if node.module and is_dangerous_import(node.module):
-                    return True
-            elif isinstance(node, ast.Call):
-                operation = dotted_name(node.func)
-                if operation is None:
-                    continue
-                if operation in {
-                    "socket.socket",
-                    "socket.create_connection",
-                    "urllib.urlopen",
-                    "urllib.request.urlopen",
-                    "requests.get",
-                    "requests.post",
-                    "requests.put",
-                    "requests.delete",
-                    "subprocess.call",
-                    "subprocess.run",
-                    "subprocess.Popen",
-                    "subprocess.check_output",
-                }:
-                    return True
+            if isinstance(node, (ast.Import, ast.ImportFrom)) and any(_dangerous_imports(node)):
+                return True
+            if isinstance(node, ast.Call) and _simple_reference_name(node.func) in {
+                "socket.socket",
+                "socket.create_connection",
+                "urllib.urlopen",
+                "urllib.request.urlopen",
+                "requests.get",
+                "requests.post",
+                "requests.put",
+                "requests.delete",
+                "subprocess.call",
+                "subprocess.run",
+                "subprocess.Popen",
+                "subprocess.check_output",
+            }:
+                return True
         return False
 
     @staticmethod
@@ -14763,20 +14770,38 @@ class JITScriptDetector:
 
     @staticmethod
     def _dangerous_imports_in_tree(tree: ast.AST) -> set[str]:
-        dangerous_imports: set[str] = set()
-        for node in ast.walk(tree):
-            imported_modules: list[str] = []
-            if isinstance(node, ast.Import):
-                imported_modules.extend(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module is not None:
-                imported_modules.append(node.module)
-            for module_name in imported_modules:
-                dangerous_imports.update(
-                    dangerous_import
-                    for dangerous_import in DANGEROUS_IMPORTS
-                    if module_name == dangerous_import or module_name.startswith(f"{dangerous_import}.")
-                )
-        return dangerous_imports
+        return {
+            module
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+            for module in _dangerous_imports(node)
+        }
+
+    def _operation_findings(
+        self, data: bytes, context: str, framework: Literal["TorchScript", "TensorFlow"]
+    ) -> list["JITScriptFinding"]:
+        torchscript = framework == "TorchScript"
+        operations = self.dangerous_torch_ops if torchscript else self.dangerous_tf_ops
+        text = _operation_text(data)
+        return [
+            _finding(
+                message=f"Dangerous {framework} operation found: {op}",
+                severity="CRITICAL",
+                context=context,
+                pattern=op if torchscript else None,
+                recommendation=(
+                    "Review the model source - this operation can execute arbitrary code"
+                    if torchscript
+                    else "This operation can execute arbitrary Python code"
+                ),
+                confidence=1.0 if torchscript else 0.9,
+                framework=framework,
+                type="dangerous_operation",
+                operation=op,
+            )
+            for op in operations
+            if op in text
+        ]
 
     def scan_torchscript(
         self,
@@ -14794,51 +14819,21 @@ class JITScriptDetector:
         Returns:
             List of findings with details
         """
-        findings = []
-
-        # Convert to string for pattern matching
-        try:
-            text_data = data.decode("utf-8", errors="ignore")
-        except Exception:
-            text_data = str(data)
-
-        # Check for dangerous Torch operations
-        for op in self.dangerous_torch_ops:
-            if op in text_data:
-                findings.append(
-                    create_jit_finding(
-                        message=f"Dangerous TorchScript operation found: {op}",
-                        severity="CRITICAL",
-                        context=context,
-                        pattern=op,
-                        recommendation="Review the model source - this operation can execute arbitrary code",
-                        confidence=1.0,
-                        framework="TorchScript",
-                        code_snippet=None,
-                        type="dangerous_operation",
-                        operation=op,
-                        builtin=None,
-                        import_=None,
-                    )
-                )
+        findings = self._operation_findings(data, context, "TorchScript")
 
         # Check for TorchScript markers
         if self.strict_mode and (b"TorchScript" in data or b"torch.jit" in data):
-            finding_data = {
-                "message": "TorchScript JIT compilation detected",
-                "severity": "WARNING",
-                "context": context,
-                "pattern": None,
-                "recommendation": "JIT-compiled models can contain arbitrary code - verify source",
-                "confidence": 0.8,
-                "framework": "TorchScript",
-                "code_snippet": None,
-                "type": "jit_usage",
-                "operation": None,
-                "builtin": None,
-                "import": None,
-            }
-            findings.append(create_jit_finding(**finding_data))
+            findings.append(
+                _finding(
+                    message="TorchScript JIT compilation detected",
+                    severity="WARNING",
+                    context=context,
+                    recommendation="JIT-compiled models can contain arbitrary code - verify source",
+                    confidence=0.8,
+                    framework="TorchScript",
+                    type="jit_usage",
+                )
+            )
 
         # Look for embedded Python code even when framework markers are absent.
         # Scanner callers can hand us raw code-bearing blobs, and an attacker can
@@ -14846,25 +14841,19 @@ class JITScriptDetector:
         if source_like_embedded_python is None:
             source_like_embedded_python = _has_source_like_embedded_python_start(data)
         if source_like_embedded_python:
-            code_findings = self._extract_and_check_python_code(data, "TorchScript", context)
-            findings.extend(code_findings)
+            findings.extend(self._extract_and_check_python_code(data, "TorchScript", context))
 
         # Check for pickle within TorchScript (common attack vector)
         if b"GLOBAL" in data and b"torch" in data:
             findings.append(
-                create_jit_finding(
+                _finding(
                     message="Embedded pickle data in TorchScript model",
                     severity="WARNING",
                     context=context,
-                    pattern=None,
                     recommendation="TorchScript with pickle can execute arbitrary code during loading",
                     confidence=0.9,
                     framework="TorchScript",
-                    code_snippet=None,
                     type="embedded_pickle",
-                    operation=None,
-                    builtin=None,
-                    import_=None,
                 )
             )
 
@@ -14880,75 +14869,38 @@ class JITScriptDetector:
         Returns:
             List of findings with details
         """
-        findings: list[JITScriptFinding] = []
-
-        # Convert to string for pattern matching
-        try:
-            text_data = data.decode("utf-8", errors="ignore")
-        except Exception:
-            text_data = str(data)
-
-        # Check for dangerous TF operations
-        for op in self.dangerous_tf_ops:
-            if op in text_data:
-                findings.append(
-                    create_jit_finding(
-                        message=f"Dangerous TensorFlow operation found: {op}",
-                        severity="CRITICAL",
-                        context=context,
-                        pattern=None,
-                        recommendation="This operation can execute arbitrary Python code",
-                        confidence=0.9,
-                        framework="TensorFlow",
-                        code_snippet=None,
-                        type="dangerous_operation",
-                        operation=op,
-                        builtin=None,
-                        import_=None,
-                    )
-                )
+        findings = self._operation_findings(data, context, "TensorFlow")
 
         # Check for SavedFunction markers
-        if b"SavedFunction" in data or b"saved_model.pb" in data:
-            if b"py_func" in data or b"numpy_function" in data:
-                findings.append(
-                    create_jit_finding(
-                        message="TensorFlow py_func/numpy_function allows arbitrary code execution",
-                        severity="CRITICAL",
-                        context=context,
-                        pattern=None,
-                        recommendation="Remove py_func operations or verify their implementation",
-                        confidence=0.9,
-                        framework="TensorFlow",
-                        code_snippet=None,
-                        type="py_func_usage",
-                        operation=None,
-                        builtin=None,
-                        import_=None,
-                    )
+        if (b"SavedFunction" in data or b"saved_model.pb" in data) and (
+            b"py_func" in data or b"numpy_function" in data
+        ):
+            findings.append(
+                _finding(
+                    message="TensorFlow py_func/numpy_function allows arbitrary code execution",
+                    severity="CRITICAL",
+                    context=context,
+                    recommendation="Remove py_func operations or verify their implementation",
+                    confidence=0.9,
+                    framework="TensorFlow",
+                    type="py_func_usage",
                 )
+            )
 
-            # Check for embedded Python code in SavedFunction
-            if b"python_function" in data or b"function_spec" in data:
-                code_findings = self._extract_and_check_python_code(data, "TensorFlow", context)
-                findings.extend(code_findings)
+        if _has_saved_python_function(data):
+            findings.extend(self._extract_and_check_python_code(data, "TensorFlow", context))
 
         # Check for Keras Lambda layers (can contain arbitrary code)
-        if b"Lambda" in data and (b"keras" in data or b"tensorflow.keras" in data):
+        if b"Lambda" in data and b"keras" in data:
             findings.append(
-                create_jit_finding(
+                _finding(
                     message="Keras Lambda layer detected - may contain arbitrary code",
                     severity="WARNING",
                     context=context,
-                    pattern=None,
                     recommendation="Lambda layers can execute arbitrary Python - verify implementation",
                     confidence=0.8,
                     framework="TensorFlow/Keras",
-                    code_snippet=None,
                     type="lambda_layer",
-                    operation=None,
-                    builtin=None,
-                    import_=None,
                 )
             )
 
@@ -14964,26 +14916,19 @@ class JITScriptDetector:
         Returns:
             List of findings with details
         """
-        from modelaudit.models import JITScriptFinding
-
         findings: list[JITScriptFinding] = []
 
         # Check for custom operators (potential security risk)
         if b"custom_op" in data or b"ai.onnx.contrib" in data:
             findings.append(
-                create_jit_finding(
+                _finding(
                     message="Custom ONNX operator detected",
                     severity="WARNING",
                     context=context,
-                    pattern=None,
                     recommendation="Custom operators can contain native code - verify implementation",
                     confidence=0.7,
                     framework="ONNX",
-                    code_snippet=None,
                     type="custom_operator",
-                    operation=None,
-                    builtin=None,
-                    import_=None,
                 )
             )
 
@@ -14994,38 +14939,28 @@ class JITScriptDetector:
         )
         if python_op_pattern.search(data):
             findings.append(
-                create_jit_finding(
+                _finding(
                     message="Python operator in ONNX model - can execute arbitrary code",
                     severity="CRITICAL",
                     context=context,
-                    pattern=None,
                     recommendation="Remove Python operators or thoroughly audit their code",
                     confidence=0.9,
                     framework="ONNX",
-                    code_snippet=None,
                     type="python_operator",
-                    operation=None,
-                    builtin=None,
-                    import_=None,
                 )
             )
 
         # Check for function extensions
         if b"onnx.function" in data:
             findings.append(
-                create_jit_finding(
+                _finding(
                     message="ONNX function extension detected",
                     severity="INFO",
                     context=context,
-                    pattern=None,
                     recommendation="Review function implementations for security",
                     confidence=0.5,
                     framework="ONNX",
-                    code_snippet=None,
                     type="function_extension",
-                    operation=None,
-                    builtin=None,
-                    import_=None,
                 )
             )
 
@@ -15050,8 +14985,6 @@ class JITScriptDetector:
         Returns:
             List of findings from code analysis
         """
-        from modelaudit.models import JITScriptFinding
-
         findings: list[JITScriptFinding] = []
 
         if not self.check_ast:
@@ -15148,6 +15081,21 @@ class JITScriptDetector:
                 bounded_high_risk_calls = None
                 bounded_builtin_calls = None
 
+        def report_builtin(builtin: str, source: str) -> None:
+            findings.append(
+                _finding(
+                    message=f"Dangerous builtin '{builtin}' used in embedded code",
+                    severity="CRITICAL",
+                    context=context,
+                    recommendation=f"Remove {builtin} usage - it can execute arbitrary code",
+                    confidence=0.9,
+                    framework=framework,
+                    code_snippet=format_evidence_string(source, max_chars=200),
+                    type="dangerous_builtin",
+                    builtin=builtin,
+                )
+            )
+
         for match, span, real_ranges in prioritized_matches:
             proven_high_risk_calls: set[tuple[str, str]] = set()
             for rule_code, (call_name, probe) in _PROVEN_HIGH_RISK_CALL_PROBES.items():
@@ -15198,18 +15146,15 @@ class JITScriptDetector:
                     )
                     if has_dangerous_import:
                         findings.append(
-                            create_jit_finding(
+                            _finding(
                                 message=f"Dangerous import '{dangerous_import}' in embedded code",
                                 severity="CRITICAL",
                                 context=context,
-                                pattern=None,
                                 recommendation=f"Remove {dangerous_import} import - it can be used maliciously",
                                 confidence=0.9,
                                 framework=framework,
                                 code_snippet=format_evidence_string(code_str, max_chars=200),
                                 type="dangerous_import",
-                                operation=None,
-                                builtin=None,
                                 import_=dangerous_import,
                             )
                         )
@@ -15222,22 +15167,7 @@ class JITScriptDetector:
                         else re.search(rf"(?<![.\w]){re.escape(builtin)}\s*\(", code_str) is not None
                     )
                     if has_builtin_call:
-                        findings.append(
-                            create_jit_finding(
-                                message=f"Dangerous builtin '{builtin}' used in embedded code",
-                                severity="CRITICAL",
-                                context=context,
-                                pattern=None,
-                                recommendation=f"Remove {builtin} usage - it can execute arbitrary code",
-                                confidence=0.9,
-                                framework=framework,
-                                code_snippet=format_evidence_string(code_str, max_chars=200),
-                                type="dangerous_builtin",
-                                operation=None,
-                                builtin=builtin,
-                                import_=None,
-                            )
-                        )
+                        report_builtin(builtin, code_str)
 
                 # Use the parsed source, including a completed same-line candidate when applicable.
                 if parsed_snippet is not None:
@@ -15301,24 +15231,8 @@ class JITScriptDetector:
         }
         for builtin, code_str in contextual_builtin_sources.items():
             snippet_builtin_calls.add(builtin)
-            if builtin in reported_builtins:
-                continue
-            findings.append(
-                create_jit_finding(
-                    message=f"Dangerous builtin '{builtin}' used in embedded code",
-                    severity="CRITICAL",
-                    context=context,
-                    pattern=None,
-                    recommendation=f"Remove {builtin} usage - it can execute arbitrary code",
-                    confidence=0.9,
-                    framework=framework,
-                    code_snippet=format_evidence_string(code_str, max_chars=200),
-                    type="dangerous_builtin",
-                    operation=None,
-                    builtin=builtin,
-                    import_=None,
-                )
-            )
+            if builtin not in reported_builtins:
+                report_builtin(builtin, code_str)
 
         if _SEQUENCE_LIMIT_REASON in builtin_limits:
             findings.append(
@@ -15381,7 +15295,7 @@ class JITScriptDetector:
                     continue
             if pattern_match:  # Limit search size
                 findings.append(
-                    create_jit_finding(
+                    _finding(
                         message=description,
                         severity="CRITICAL",
                         context=context,
@@ -15389,11 +15303,7 @@ class JITScriptDetector:
                         recommendation="This pattern indicates potential code execution - review carefully",
                         confidence=0.8,
                         framework=framework,
-                        code_snippet=None,
                         type="code_execution_pattern",
-                        operation=None,
-                        builtin=None,
-                        import_=None,
                     )
                 )
 
@@ -15407,18 +15317,7 @@ class JITScriptDetector:
         *,
         resolved_dangerous_builtins: set[str] | None = None,
     ) -> list["JITScriptFinding"]:
-        """Analyze Python AST for dangerous patterns.
-
-        Args:
-            tree: Python AST tree
-            framework: The ML framework
-            context: Context string
-
-        Returns:
-            List of findings from AST analysis
-        """
-        from modelaudit.models import JITScriptFinding
-
+        """Report exact imports and direct builtin calls in AST traversal order."""
         findings: list[JITScriptFinding] = []
         dangerous_builtin_calls = (
             self._dangerous_builtin_calls_in_tree(tree)
@@ -15427,85 +15326,50 @@ class JITScriptDetector:
         )
 
         class DangerousNodeVisitor(ast.NodeVisitor):
-            def __init__(self) -> None:
-                self.findings: list[JITScriptFinding] = []
-
-            def visit_Import(self, node: ast.Import) -> None:
-                for alias in node.names:
-                    if alias.name in DANGEROUS_IMPORTS:
-                        self.findings.append(
-                            create_jit_finding(
-                                message=f"AST analysis: Dangerous import '{alias.name}'",
+            def visit_Import(self, node: ast.Import | ast.ImportFrom) -> None:
+                # AST findings identify exact imports, unlike the broader module root check.
+                label = "import" if isinstance(node, ast.Import) else "import from"
+                for name in _import_names(node):
+                    if name in DANGEROUS_IMPORTS:
+                        findings.append(
+                            _finding(
+                                message=f"AST analysis: Dangerous {label} '{name}'",
                                 severity="CRITICAL",
                                 context=context,
-                                pattern=None,
                                 recommendation="Remove dangerous imports to prevent code execution",
                                 confidence=0.9,
                                 framework=framework,
-                                code_snippet=None,
                                 type="ast_dangerous_import",
-                                operation=None,
-                                builtin=None,
-                                import_=alias.name,
+                                import_=name,
                             )
                         )
-                self.generic_visit(node)
 
-            def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-                if node.module and node.module in DANGEROUS_IMPORTS:
-                    self.findings.append(
-                        create_jit_finding(
-                            message=f"AST analysis: Dangerous import from '{node.module}'",
-                            severity="CRITICAL",
-                            context=context,
-                            pattern=None,
-                            recommendation="Remove dangerous imports to prevent code execution",
-                            confidence=0.9,
-                            framework=framework,
-                            code_snippet=None,
-                            type="ast_dangerous_import",
-                            operation=None,
-                            builtin=None,
-                            import_=node.module,
-                        )
-                    )
-                self.generic_visit(node)
+            visit_ImportFrom = visit_Import
 
             def visit_Call(self, node: ast.Call) -> None:
-                # Check for dangerous function calls
                 if isinstance(node.func, ast.Name) and node.func.id in dangerous_builtin_calls:
-                    self.findings.append(
-                        create_jit_finding(
+                    findings.append(
+                        _finding(
                             message=f"AST analysis: Dangerous function call '{node.func.id}'",
                             severity="CRITICAL",
                             context=context,
-                            pattern=None,
                             recommendation="Remove dangerous function calls to prevent code execution",
                             confidence=0.9,
                             framework=framework,
-                            code_snippet=None,
                             type="ast_dangerous_call",
-                            operation=None,
                             builtin=node.func.id,
-                            import_=None,
                         )
                     )
                 self.generic_visit(node)
 
-        visitor = DangerousNodeVisitor()
-        visitor.visit(tree)
-        findings.extend(visitor.findings)
-
+        DangerousNodeVisitor().visit(tree)
         return findings
 
     def scan_advanced_torchscript_vulnerabilities(self, data: bytes, context: str = "") -> list["JITScriptFinding"]:
         """Advanced TorchScript vulnerability scanning for sophisticated attacks"""
         findings: list[JITScriptFinding] = []
 
-        try:
-            text_data = data.decode("utf-8", errors="ignore")
-        except Exception:
-            text_data = str(data)
+        text_data = _operation_text(data)
 
         def scan(
             patterns: tuple[tuple[str, str], ...],
@@ -15545,12 +15409,12 @@ class JITScriptDetector:
                 (r"pickle\.loads.*torch", "Unsafe pickle deserialization with torch"),
             ),
             kind="torchscript_serialization_injection",
+            builtin=None,
+            import_=None,
             heading="TorchScript serialization vulnerability",
             severity="CRITICAL",
             confidence=0.9,
             recommendation="Use safe serialization methods and validate all model sources",
-            builtin=None,
-            import_=None,
         )
         scan(
             (
@@ -15562,13 +15426,13 @@ class JITScriptDetector:
                 (r"torch\.jit\.unused.*__import__", "Unused decorator bypass"),
             ),
             kind="torchscript_module_manipulation",
+            builtin=None,
+            import_=None,
             heading="TorchScript module manipulation",
             severity="HIGH",
             confidence=0.8,
             recommendation="Review model architecture for unauthorized module modifications",
             flags=re.DOTALL,
-            builtin=None,
-            import_=None,
         )
         scan(
             (
@@ -15676,77 +15540,40 @@ class JITScriptDetector:
                 model_type = "pytorch"
             elif b"tensorflow" in data or b"saved_model.pb" in data:
                 model_type = "tensorflow"
-            elif b"onnx" in data or b"ai.onnx" in data:
+            elif b"onnx" in data:
                 model_type = "onnx"
 
-        source_like_embedded_python = (
-            _has_source_like_embedded_python_start(data)
-            if model_type == "pickle"
-            or (
-                model_type in ["pytorch", "torchscript", "unknown"] and len(data) <= _EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT
-            )
-            else False
-        )
-        model_specific_embedded_python_fully_scanned = False
-        model_specific_embedded_python_prefix_scanned = False
+        # Only use all framework detectors for genuinely unknown inputs. For
+        # example, applying TorchScript patterns to ONNX metadata causes false positives.
+        unknown = model_type == "unknown"
+        torch = model_type in ("pytorch", "torchscript")
+        within_limit = len(data) <= _EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT
+        prefix_scanned = fully_scanned = False
 
-        # Scan based on model type
-        if model_type in ["pytorch", "torchscript"]:
-            torchscript_source_like_embedded_python = (
-                source_like_embedded_python
-                if len(data) <= _EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT
-                else _has_source_like_embedded_python_start(data)
-            )
-            findings.extend(
-                self.scan_torchscript(
-                    data,
-                    context,
-                    source_like_embedded_python=torchscript_source_like_embedded_python,
-                )
-            )
+        if torch or unknown:
+            has_source = _has_source_like_embedded_python_start(data)
+            findings.extend(self.scan_torchscript(data, context, source_like_embedded_python=has_source))
             findings.extend(self.scan_advanced_torchscript_vulnerabilities(data, context))
-            model_specific_embedded_python_prefix_scanned = torchscript_source_like_embedded_python
-            model_specific_embedded_python_fully_scanned = (
-                source_like_embedded_python and len(data) <= _EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT
-            )
+            # Unknown inputs still need the generic framed prefix check.
+            prefix_scanned = torch and has_source
+            fully_scanned = within_limit and has_source
 
-        if model_type in ["tensorflow", "tf", "keras"]:
+        if unknown or model_type in ("tensorflow", "tf", "keras"):
             findings.extend(self.scan_tensorflow(data, context))
-            model_specific_embedded_python_fully_scanned = (
-                len(data) <= _EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT
-                and (b"SavedFunction" in data or b"saved_model.pb" in data)
-                and (b"python_function" in data or b"function_spec" in data)
-                and _has_source_like_embedded_python_start(data)
-            )
+            if not unknown:
+                fully_scanned = (
+                    within_limit and _has_saved_python_function(data) and _has_source_like_embedded_python_start(data)
+                )
 
-        if model_type == "onnx":
+        if unknown or model_type == "onnx":
             findings.extend(self.scan_onnx(data, context))
 
-        if model_type == "pickle" and source_like_embedded_python:
+        if model_type == "pickle" and _has_source_like_embedded_python_start(data):
             findings.extend(self._extract_and_check_python_code(data, "Generic Python", context))
-            model_specific_embedded_python_fully_scanned = len(data) <= _EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT
-
-        # Always check for generic dangerous patterns
-        # Only run fallback scanners if model type is truly unknown
-        # Don't run fallback on known types (pytorch, tensorflow, onnx) even if they have no findings
-        # because that causes false positives (e.g. TorchScript patterns matching ONNX metadata)
-        if model_type == "unknown":
-            # Check all frameworks if type is unknown
-            findings.extend(self.scan_torchscript(data, context))
-            findings.extend(self.scan_advanced_torchscript_vulnerabilities(data, context))
-            findings.extend(self.scan_tensorflow(data, context))
-            findings.extend(self.scan_onnx(data, context))
-            model_specific_embedded_python_fully_scanned = len(data) <= _EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT and (
-                source_like_embedded_python
-                or (
-                    (b"SavedFunction" in data or b"saved_model.pb" in data)
-                    and (b"python_function" in data or b"function_spec" in data)
-                    and _has_source_like_embedded_python_start(data)
-                )
-            )
+            fully_scanned = within_limit
 
         dangerous_python_source = self._looks_like_dangerous_python_source(data)
-        if not model_specific_embedded_python_fully_scanned and dangerous_python_source:
+        if not fully_scanned and dangerous_python_source:
             findings.extend(
                 self._extract_and_check_python_code(
                     data,
@@ -15756,7 +15583,7 @@ class JITScriptDetector:
                 )
             )
         elif not dangerous_python_source and (
-            not model_specific_embedded_python_fully_scanned or any(marker in data[2:] for marker in (b"\x00", b"\xff"))
+            not fully_scanned or any(marker in data[2:] for marker in (b"\x00", b"\xff"))
         ):
             prioritized_snippets_by_window: dict[int, list[_SelectedEmbeddedPythonCandidate]] = {}
             extraction_windows = _embedded_python_extraction_windows(data)
@@ -15766,11 +15593,7 @@ class JITScriptDetector:
                 extraction_windows=extraction_windows,
             ):
                 for window_index, (window, include_full_source) in enumerate(extraction_windows):
-                    if (
-                        model_specific_embedded_python_prefix_scanned
-                        and not include_full_source
-                        and window == data[: len(window)]
-                    ):
+                    if prefix_scanned and not include_full_source and window == data[: len(window)]:
                         continue
                     findings.extend(
                         self._extract_and_check_python_code(
@@ -15799,38 +15622,26 @@ def detect_jit_script_risks(file_path: str, max_size: int = 500 * 1024 * 1024) -
 
     if not os.path.exists(file_path):
         return [
-            create_jit_finding(
+            _finding(
                 message=f"File not found: {file_path}",
                 severity="WARNING",
                 context=file_path,
-                pattern=None,
                 recommendation="Verify the file path is correct",
                 confidence=1.0,
-                framework=None,
-                code_snippet=None,
                 type="error",
-                operation=None,
-                builtin=None,
-                import_=None,
             )
         ]
 
     file_size = os.path.getsize(file_path)
     if file_size > max_size:
         return [
-            create_jit_finding(
+            _finding(
                 message=f"File too large: {file_size} bytes (max: {max_size})",
                 severity="INFO",
                 context=file_path,
-                pattern=None,
                 recommendation="Consider increasing the max_size parameter for large model files",
                 confidence=1.0,
-                framework=None,
-                code_snippet=None,
                 type="error",
-                operation=None,
-                builtin=None,
-                import_=None,
             )
         ]
 
