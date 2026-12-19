@@ -1830,6 +1830,24 @@ def test_wide_rng_state_tuple_preserves_storage_id_validation(use_as_persistent_
     assert parsed.all_persistent_ids_are_pytorch_storage is (not use_as_persistent_id)
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"P('storage', <class 'torch.FloatStorage'>, '0', 'cpu', -1)\n.",
+        b"P('storage', <class 'torch.FloatStorage'>, '0', 'cpu')\n.",
+        _pytorch_storage_persistent_id_payload("0", size_opcode=b"\x88"),  # bool is not an element count
+        _pytorch_storage_persistent_id_payload("0", size_opcode=b"K\x01K\x02"),
+    ],
+)
+def test_invalid_storage_sizes_keep_key_without_granting_trust(payload: bytes) -> None:
+    parsed = PyTorchZipScanner._trusted_storage_keys_from_pickle_bytes(payload, {"0"})
+    assert parsed.parse_complete
+    assert parsed.referenced_keys == {"0"}
+    assert not parsed.storage_refs_by_key
+    assert not parsed.all_persistent_ids_are_pytorch_storage
+    assert not PyTorchZipScanner._trusted_storage_keys_from_pickle_bytes(payload, {"1"}).referenced_keys
+
+
 def test_pickle_coverage_is_attributed_to_the_referenced_storage_member(tmp_path: Path) -> None:
     blob = b"cos\nsystem\n."
     result = _scan_referenced_float_storage_blob(tmp_path, "embedded.pt", blob)
@@ -4978,6 +4996,17 @@ def test_pytorch_zip_literal_text_route_bounds_spaced_call_near_match() -> None:
     assert elapsed < 1.0
 
 
+def test_pytorch_zip_encoded_nested_pickle_route_bounds_dense_separator_memory() -> None:
+    payload = b"A " * 65536
+    tracemalloc.start()
+    try:
+        assert not PyTorchZipScanner._literal_value_has_encoded_nested_security_pickle(payload)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 12 * len(payload)
+
+
 def test_pytorch_zip_encoded_nested_pickle_route_normalizes_wrapped_tokens() -> None:
     payload = b"cposix\nsystem\n)R."
     base64_token = base64.b64encode(payload)
@@ -5169,7 +5198,7 @@ def test_pytorch_zip_operand_recovery_work_is_linear(
     elif scan_kind in {"inst", "inst_local"}:
         value = b"K(" + b"i!" * repeats + (b"(imod\nrun\n." if security_signal else b"N.")
         signal = (
-            PyTorchZipScanner._raw_nested_proto0_inst_with_prior_window_mark_seen(value, 0, len(value), [64])
+            PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(value, [64], window=(0, len(value)))
             if scan_kind == "inst"
             else PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(value, [64])
         )
@@ -5943,6 +5972,25 @@ def test_pytorch_zip_literal_marker_search_work_is_linear(marker: bytes) -> None
     assert CountingBytes.search_bytes <= len(value) * 64
 
 
+def test_pytorch_zip_dense_persid_decoys_skip_repeated_search_of_absent_marker() -> None:
+    class CountedBytes(bytes):
+        searched = 0
+
+        def find(self, sub: Any, start: Any = 0, end: Any = None) -> int:
+            stop = len(self) if end is None else end
+            found = super().find(sub, start, stop)
+            self.searched += (stop if found < 0 else found + 1) - start
+            return found
+
+    noise = CountedBytes(b"Q!" * 2048)
+    budget = [64]
+    assert not PyTorchZipScanner._raw_nested_persistent_id_opcode_seen(noise, budget)
+    assert budget == [64]
+    assert noise.searched <= 2 * len(noise)
+    assert PyTorchZipScanner._raw_nested_persistent_id_opcode_seen(noise + b"Pstorage\n.", budget)
+    assert budget == [63]
+
+
 def test_pytorch_zip_raw_nested_literal_bounds_dense_persid_candidates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6018,20 +6066,18 @@ def test_pytorch_zip_raw_nested_inst_context_ignores_literal_mark_before_valid_o
     live_mark_value += (b"!" * (candidate_bytes + 16)) + b"ishutil\nrmtree\n"
 
     assert (
-        PyTorchZipScanner._raw_nested_proto0_inst_with_prior_window_mark_seen(
+        PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(
             benign_value,
-            0,
-            len(benign_value),
             [pytorch_zip_scanner_module._MAX_RAW_NESTED_PICKLE_CANDIDATES],
+            window=(0, len(benign_value)),
         )
         is False
     )
     assert (
-        PyTorchZipScanner._raw_nested_proto0_inst_with_prior_window_mark_seen(
+        PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(
             live_mark_value,
-            0,
-            len(live_mark_value),
             [pytorch_zip_scanner_module._MAX_RAW_NESTED_PICKLE_CANDIDATES],
+            window=(0, len(live_mark_value)),
         )
         is True
     )
@@ -6306,11 +6352,10 @@ def test_pytorch_zip_prior_window_inst_name_parse_is_window_bounded(monkeypatch:
     value = b"x" * 64 + b"i" * (window_end * 4)
 
     assert (
-        PyTorchZipScanner._raw_nested_proto0_inst_with_prior_window_mark_seen(
+        PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(
             value,
-            0,
-            window_end,
             parse_budget_remaining,
+            window=(0, window_end),
         )
         is False
     )
@@ -6327,20 +6372,18 @@ def test_pytorch_zip_proto0_inst_context_ignores_mark_inside_literal() -> None:
     positive_value = b"(" + invalid_inst_tail
 
     assert (
-        PyTorchZipScanner._raw_nested_proto0_inst_with_prior_window_mark_seen(
+        PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(
             benign_value,
-            0,
-            len(benign_value),
             [pytorch_zip_scanner_module._MAX_RAW_NESTED_PICKLE_CANDIDATES],
+            window=(0, len(benign_value)),
         )
         is False
     )
     assert (
-        PyTorchZipScanner._raw_nested_proto0_inst_with_prior_window_mark_seen(
+        PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(
             positive_value,
-            0,
-            len(positive_value),
             [pytorch_zip_scanner_module._MAX_RAW_NESTED_PICKLE_CANDIDATES],
+            window=(0, len(positive_value)),
         )
         is True
     )
@@ -6540,11 +6583,10 @@ def test_pytorch_zip_prior_window_inst_name_parse_fails_closed_after_budget() ->
     parse_budget_remaining = [0]
 
     assert (
-        PyTorchZipScanner._raw_nested_proto0_inst_with_prior_window_mark_seen(
+        PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(
             value,
-            0,
-            pytorch_zip_scanner_module._PICKLE_DISCOVERY_LONG_PROBE_BYTES,
             parse_budget_remaining,
+            window=(0, pytorch_zip_scanner_module._PICKLE_DISCOVERY_LONG_PROBE_BYTES),
         )
         is True
     )
@@ -7804,6 +7846,49 @@ def test_pytorch_zip_scanner_with_blacklist(tmp_path):
     # Should detect our blacklisted pattern
     blacklist_issues = [issue for issue in result.issues if "suspicious_function" in issue.message.lower()]
     assert len(blacklist_issues) > 0
+
+
+@pytest.mark.parametrize(("name", "kind"), [("data.pkl", "pickle"), ("config.txt", "text")])
+def test_streaming_blacklist_matches_split_utf8_once(tmp_path: Path, name: str, kind: str) -> None:
+    path = tmp_path / "archive.pt"
+    scanner = PyTorchZipScanner()
+    result = ScanResult(scanner=scanner)
+    pattern = "évil"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(name, b"x" * (1024 * 1024 - 1) + pattern.encode())
+    with zipfile.ZipFile(path) as archive:
+        scanner._scan_large_file_for_patterns(archive, archive.getinfo(name), [pattern, pattern], result)
+    (finding,) = result.checks
+    assert finding.status == CheckStatus.FAILED
+    assert finding.severity == IssueSeverity.CRITICAL
+    assert finding.details == {"file": name, "file_type": kind, "pattern": pattern, "scan_method": "streaming"}
+
+
+@pytest.mark.parametrize(("name", "match"), [("weights.pkl", "BLOCKED"), ("config.txt", "blocked")])
+def test_streaming_blacklist_matches_before_deduplication(tmp_path: Path, name: str, match: str) -> None:
+    class Folded(str):
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, str) and self.casefold() == other.casefold()
+
+        def __hash__(self) -> int:
+            return hash(self.casefold())
+
+    class Label(str):
+        __hash__ = None  # type: ignore[assignment]
+
+    path = tmp_path / "archive.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(name, match.encode())
+
+    scanner = PyTorchZipScanner()
+    patterns: list[str] = [Folded("BLOCKED"), Folded("blocked")]
+    with zipfile.ZipFile(path) as archive:
+        for labels in (patterns, [match, Label("unused")]):
+            result = ScanResult(scanner=scanner)
+            scanner._scan_large_file_for_patterns(archive, archive.getinfo(name), labels, result)
+            (finding,) = result.checks
+            assert finding.severity == IssueSeverity.CRITICAL
+            assert str(finding.details["pattern"]) == match
 
 
 def _assert_blacklist_inconclusive_not_cached(
@@ -11453,6 +11538,24 @@ def test_pytorch_zip_oversized_symlink_target_is_critical(tmp_path: Path) -> Non
     assert "pytorch_zip_symlink_target_read_incomplete" not in result.metadata.get("scan_outcome_reasons", [])
 
 
+@pytest.mark.parametrize("dangerous", [False, True])
+def test_invalid_symlink_target_does_not_hide_pickle_content(tmp_path: Path, dangerous: bool) -> None:
+    path = tmp_path / "model.pt"
+    payload = _malicious_proto0_system_payload() if dangerous else b"N."
+    _write_pytorch_zip_with_symlink(path, "extra.pkl", payload + b"\x00")
+
+    result = PyTorchZipScanner().scan(str(path))
+
+    assert any(check.rule_code == "S406" and check.details.get("target_class") == "invalid" for check in result.checks)
+    assert "extra.pkl" in result.metadata["pickle_files"]
+    assert (
+        any(
+            issue.rule_code == "S201" and issue.details.get("pickle_filename") == "extra.pkl" for issue in result.issues
+        )
+        is dangerous
+    )
+
+
 def test_pytorch_zip_symlink_metadata_does_not_skip_pickle_analysis(tmp_path: Path) -> None:
     zip_path = tmp_path / "symlink-marked-data-pickle.pt"
     with zipfile.ZipFile(zip_path, "w") as zip_file:
@@ -12980,6 +13083,25 @@ def test_pytorch_zip_tensor_metadata_mismatch_detection(tmp_path: Path, monkeypa
     ]
     assert mismatch.details["cve_id"] == "CVE-2026-24747"
     assert mismatch.details["total_mismatches"] == 1
+
+
+@pytest.mark.parametrize(("back", "ahead", "total"), [(9, 27, 12), (10, 27, 0), (9, 28, 0)])
+def test_tensor_metadata_window_and_report_limit(back: int, ahead: int, total: int) -> None:
+    declaration = (
+        _pickle_short_binunicode(b"_rebuild_tensor_v2")
+        + b"N" * back
+        + b"\x93"
+        + _pickle_short_binunicode(b"0")
+        + b"N" * ahead
+        + _pickle_binint(24)
+    )
+    blobs = {"0": [("data/0", 1)]}
+    check = PyTorchZipScanner()._check_tensor_storage_mismatches
+    data = declaration * 12
+    sample, count, complete = check(data + b".", blobs)
+    assert complete and count == total and len(sample) == min(total, 10)
+    # A malformed suffix invalidates even the first few declarations.
+    assert check(data + b"!", blobs) == ([], 0, False)
 
 
 def test_pytorch_zip_tensor_metadata_preserves_blob_and_control_order(
@@ -14792,7 +14914,9 @@ def test_pytorch_zip_literal_work_budget_empty_pop_keeps_candidate_progression(
         sample_is_prefix: bool = False,
         work_budget_remaining: list[int] | None = None,
         known_size: int | None = None,
+        decoded: bool = False,
     ) -> bool:
+        assert not decoded
         starts.append(search_start)
         return original(
             value,
@@ -17165,8 +17289,8 @@ def test_pytorch_zip_native7_p2_inst_exhaustion_is_not_absent_mark(allowance: in
     value = b"C\x01(0" * 128 + b"ix\nz\n" * 16
     remaining = [allowance]
     if window:
-        result = PyTorchZipScanner._raw_nested_proto0_inst_with_prior_window_mark_seen(
-            value, 0, len(value), [64], work_budget_remaining=remaining
+        result = PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(
+            value, [64], window=(0, len(value)), work_budget_remaining=remaining
         )
     else:
         result = PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(value, [64], work_budget_remaining=remaining)
@@ -17482,15 +17606,15 @@ def test_pytorch_zip_inst_name_validation_preserves_beyond_window_accounting(
         assert slots[-1] == (0, 0, False)
 
 
+_decoded_fallback = partial(
+    PyTorchZipScanner._raw_nested_security_pickle_candidate_budget_exhausted_needs_scan, decoded=True
+)
+
+
 def test_pytorch_zip_inst_name_validation_preserves_stripped_late_invalid_control() -> None:
     value = b"!" * 128 + b" \x00\t" * 40 + b"i" + b"a" * 65_500 + b"\xff\nname\n"
     remaining = [65_536]
-    assert (
-        PyTorchZipScanner._encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan(
-            value, search_start=128, work_budget_remaining=remaining
-        )
-        is False
-    )
+    assert _decoded_fallback(value, search_start=128, work_budget_remaining=remaining) is False
     assert remaining[0] >= 0
 
 
@@ -18368,12 +18492,12 @@ def test_pytorch_zip_native9_global_name_work_is_bounded(
                 )
     else:
         remaining = [65536]
-        inspect = {
+        probes: dict[str, Callable[..., bool]] = {
             "raw": PyTorchZipScanner._raw_nested_security_pickle_candidate_budget_exhausted_needs_scan,
-            "encoded": PyTorchZipScanner._encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan,
+            "encoded": _decoded_fallback,
             "later": PyTorchZipScanner._raw_nested_security_pickle_candidate_has_later_structural_signal,
-        }[route]
-        assert inspect(value, work_budget_remaining=remaining) is False
+        }
+        assert probes[route](value, work_budget_remaining=remaining) is False
         assert remaining[0] >= 0
     assert 0 < decoded_bytes <= factor * len(value) + 65536
 
@@ -19813,11 +19937,7 @@ def test_pytorch_zip_complete_binary_nested_encoding_reserves_shared_inspection(
     monkeypatch.setattr(
         PyTorchZipScanner, "_complete_trivial_literal_pickle_has_nested_security_pickle", staticmethod(recorded)
     )
-    scan = (
-        PyTorchZipScanner._literal_value_has_raw_nested_security_pickle
-        if route == "raw"
-        else PyTorchZipScanner._encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan
-    )
+    scan = PyTorchZipScanner._literal_value_has_raw_nested_security_pickle if route == "raw" else _decoded_fallback
     assert (
         scan(value, sample_is_prefix=sample_is_prefix, nested_literal_depth=2, work_budget_remaining=remaining) is False
     )
@@ -19843,11 +19963,7 @@ def test_pytorch_zip_complete_binary_nested_encoding_refusal_stays_sticky(
     monkeypatch.setattr(
         PyTorchZipScanner, "_complete_trivial_literal_pickle_has_nested_security_pickle", staticmethod(unexpected)
     )
-    scan = (
-        PyTorchZipScanner._literal_value_has_raw_nested_security_pickle
-        if route == "raw"
-        else PyTorchZipScanner._encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan
-    )
+    scan = PyTorchZipScanner._literal_value_has_raw_nested_security_pickle if route == "raw" else _decoded_fallback
     assert scan(value, sample_is_prefix=False, work_budget_remaining=remaining) is True
     assert remaining == [-1]
     assert scan(b"", sample_is_prefix=False, work_budget_remaining=remaining) is True
@@ -19868,11 +19984,7 @@ def test_pytorch_zip_complete_binary_nested_encoding_keeps_direct_evidence_first
     monkeypatch.setattr(
         PyTorchZipScanner, "_complete_trivial_literal_pickle_has_nested_security_pickle", staticmethod(unexpected)
     )
-    scan = (
-        PyTorchZipScanner._literal_value_has_raw_nested_security_pickle
-        if route == "raw"
-        else PyTorchZipScanner._encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan
-    )
+    scan = PyTorchZipScanner._literal_value_has_raw_nested_security_pickle if route == "raw" else _decoded_fallback
     assert scan(b"\x80\x04ca\nbb\n.", sample_is_prefix=True, work_budget_remaining=remaining) is True
     assert remaining == [0]
 
@@ -19880,11 +19992,7 @@ def test_pytorch_zip_complete_binary_nested_encoding_keeps_direct_evidence_first
 @pytest.mark.parametrize("route", ["raw", "fallback"])
 def test_pytorch_zip_complete_binary_nested_encoding_preserves_depth_limit(route: str) -> None:
     remaining = [pytorch_zip_scanner_module._PICKLE_DISCOVERY_LONG_PROBE_BYTES]
-    scan = (
-        PyTorchZipScanner._literal_value_has_raw_nested_security_pickle
-        if route == "raw"
-        else PyTorchZipScanner._encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan
-    )
+    scan = PyTorchZipScanner._literal_value_has_raw_nested_security_pickle if route == "raw" else _decoded_fallback
     assert (
         scan(
             b"\x80\x04N.",
@@ -19905,11 +20013,7 @@ def test_pytorch_zip_complete_binary_nested_encoding_keeps_later_independent_str
     token = base64.b64encode(b"ca\nbb\n." if security_signal else b"N.")
     value = b"\x80\x04N." + b"\x80\x04C" + bytes([len(token)]) + token + b"."
     remaining = [pytorch_zip_scanner_module._PICKLE_DISCOVERY_LONG_PROBE_BYTES]
-    scan = (
-        PyTorchZipScanner._literal_value_has_raw_nested_security_pickle
-        if route == "raw"
-        else PyTorchZipScanner._encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan
-    )
+    scan = PyTorchZipScanner._literal_value_has_raw_nested_security_pickle if route == "raw" else _decoded_fallback
     assert scan(value, sample_is_prefix=False, work_budget_remaining=remaining) is security_signal
     assert remaining[0] >= 0
 
@@ -19919,11 +20023,7 @@ def test_pytorch_zip_complete_binary_nested_encoding_respects_candidate_origin(r
     token = base64.b64encode(b"ca\nbb\n.")
     value = b"\x80\x04C" + bytes([len(token)]) + token + b"."
     remaining = [pytorch_zip_scanner_module._PICKLE_DISCOVERY_LONG_PROBE_BYTES]
-    scan = (
-        PyTorchZipScanner._literal_value_has_raw_nested_security_pickle
-        if route == "raw"
-        else PyTorchZipScanner._encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan
-    )
+    scan = PyTorchZipScanner._literal_value_has_raw_nested_security_pickle if route == "raw" else _decoded_fallback
     assert scan(value, search_end=0, sample_is_prefix=False, work_budget_remaining=remaining) is False
     assert remaining == [pytorch_zip_scanner_module._PICKLE_DISCOVERY_LONG_PROBE_BYTES]
 
@@ -19934,7 +20034,7 @@ def test_pytorch_zip_complete_binary_nested_encoding_shares_raw_and_fallback_all
     remaining = [pytorch_zip_scanner_module._PICKLE_DISCOVERY_LONG_PROBE_BYTES]
     routes = (
         PyTorchZipScanner._literal_value_has_raw_nested_security_pickle,
-        PyTorchZipScanner._encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan,
+        _decoded_fallback,
     )
     for index in range(remaining[0] // size):
         assert routes[index % len(routes)](value, sample_is_prefix=False, work_budget_remaining=remaining) is False
@@ -20699,3 +20799,141 @@ def test_ordinary_archive_skips_torchscript_storage_probes(tmp_path: Path, monke
             members["model/data.pkl"],
             picklescan_api._declared_torchscript_global_positions,
         )
+
+
+@pytest.mark.parametrize("scanner_only", [False, True])
+def test_protocol0_storage_reference_override_preserves_executable_alerts(tmp_path: Path, scanner_only: bool) -> None:
+    class RejectStorageScanner(PyTorchZipScanner):
+        @classmethod
+        def _storage_ref_from_protocol0_persid_text(
+            cls, pid_text: Any, trusted_storage_keys: set[str] | None = None
+        ) -> None:
+            return None
+
+    path = tmp_path / "checkpoint.pt"
+    metadata = b"P('storage', <class 'torch.FloatStorage'>, '0', 'cpu', 4)\n."
+    _write_referenced_float_storage(path, b"\x7fELF\x02\x01\x01" + bytes(9), metadata=metadata)
+    config = {"scanners": ["pytorch_zip"]} if scanner_only else {}
+    result = RejectStorageScanner(config=config).scan(str(path))
+
+    assert any(issue.rule_code == "S502" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+    assert not any(check.details.get("trusted_pytorch_archive_context") for check in result.checks)
+    if not scanner_only:
+        assert any(issue.rule_code == "S212" and issue.severity == IssueSeverity.WARNING for issue in result.issues)
+
+
+@pytest.mark.parametrize("member", ["archive/data/0", "archive/extra"])
+def test_pickle_discovery_uses_reader_installed_after_short_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, member: str
+) -> None:
+    path = tmp_path / "probe.pt"
+    payload = b"N" * 16 + b"\x80\x04csubprocess\nPopen\n)R.\0"
+    if member == "archive/data/0":
+        _write_referenced_float_storage(path, payload)
+    else:
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("archive/version", "3\n")
+            archive.writestr("archive/data.pkl", pickle.dumps({}))
+            archive.writestr(member, payload)
+
+    scanner = PyTorchZipScanner()
+    read = scanner._read_member_prefix
+
+    def short_probe(
+        archive: zipfile.ZipFile, name: str | zipfile.ZipInfo, limit: int, *, phase: str, result: ScanResult
+    ) -> bytes:
+        if phase == "pickle_discovery" and scanner._get_zip_member_name(name) == member:
+            monkeypatch.setattr(scanner, "_read_member_prefix", read)
+            limit = min(limit, 16)
+        return read(archive, name, limit, phase=phase, result=result)
+
+    monkeypatch.setattr(scanner, "_read_member_prefix", short_probe)
+    with _isolated_runtime_import_path():
+        result = scanner.scan(str(path))
+
+    assert any(i.rule_code == "S201" and i.severity == IssueSeverity.CRITICAL for i in result.issues)
+
+
+@pytest.mark.parametrize("signature", [b"PE\0\0", b"PX\0\0"])
+@pytest.mark.parametrize("reader", ["paged", "invalid_size", "rounded", "literal_prefix", "mapped"])
+def test_executable_probe_uses_size_after_short_read_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signature: bytes, reader: str
+) -> None:
+    path = create_mock_pytorch_zip(tmp_path / "probe.pt")
+    member = "archive/weights/loader.dat"
+    body = b"MZ" + bytes(58) + struct.pack("<I", 2048) + bytes(2048 - 64) + signature
+    with zipfile.ZipFile(path, "a") as archive:
+        archive.writestr(member, body)
+
+    scanner = PyTorchZipScanner()
+    read = scanner._read_member_prefix
+    requests: list[int] = []
+
+    class LiteralPrefix(bytes):
+        def startswith(self, prefix: Any, *bounds: Any) -> bool:
+            if reader == "mapped":
+                raise NotImplementedError("slice the page before matching")
+            return not bounds and super().startswith(prefix)
+
+    def paged_read(
+        archive: zipfile.ZipFile, name: str | zipfile.ZipInfo, limit: int, *, phase: str, result: ScanResult
+    ) -> bytes:
+        if phase == "executable member content probe" and isinstance(name, zipfile.ZipInfo) and name.filename == member:
+            requests.append(limit)
+            if reader == "mapped":
+                return LiteralPrefix(body)
+            if reader == "invalid_size":
+                # The provider lost the size before completing the MZ header.
+                cast(Any, name).file_size = None
+                return body[:16]
+            if reader == "rounded" and len(requests) == 2:
+                # The final page already contains the signature. The record has expired.
+                del name.file_size
+                return body
+            # A paged reader learns the full size while retrying the first short read.
+            name.file_size = 1024 if len(requests) == 1 else len(body)
+            if len(requests) == 1:
+                limit = 16
+            if reader == "literal_prefix":
+                return LiteralPrefix(body[:limit])
+        return read(archive, name, limit, phase=phase, result=result)
+
+    monkeypatch.setattr(scanner, "_read_member_prefix", paged_read)
+    result = scanner.scan(str(path))
+    if reader == "invalid_size":
+        assert "pytorch_zip_executable_member_probe_failed" in result.metadata["scan_outcome_reasons"]
+        assert requests == [1024]
+        return
+    expected = {"rounded": [1024, 1024], "mapped": [1024]}
+    assert requests == expected.get(reader, [1024, 1024, 2052])
+    assert "pytorch_zip_executable_member_probe_failed" not in result.metadata.get("scan_outcome_reasons", [])
+    found = any(issue.rule_code == "S501" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+    assert found == (signature == b"PE\0\0")
+
+
+@pytest.mark.parametrize("arch_count", [1, 61])
+def test_rounded_initial_page_keeps_macho_probe_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arch_count: int
+) -> None:
+    path = create_mock_pytorch_zip(tmp_path / "probe.pt")
+    member = "archive/extra/Example.class"
+    # Java 17 shares the big-endian Mach-O magic. Its version resembles 61 architectures.
+    body = bytes.fromhex("cafebabe") + arch_count.to_bytes(4, "big") + bytes(1800)
+    with zipfile.ZipFile(path, "a") as archive:
+        archive.writestr(member, body)
+
+    scanner = PyTorchZipScanner()
+    read = scanner._read_member_prefix
+
+    def rounded_read(
+        archive: zipfile.ZipFile, name: str | zipfile.ZipInfo, limit: int, *, phase: str, result: ScanResult
+    ) -> bytes:
+        if phase == "executable member content probe" and scanner._get_zip_member_name(name) == member:
+            assert limit == 1024
+            return body
+        return read(archive, name, limit, phase=phase, result=result)
+
+    monkeypatch.setattr(scanner, "_read_member_prefix", rounded_read)
+    result = scanner.scan(str(path))
+    assert "pytorch_zip_executable_member_probe_failed" not in result.metadata.get("scan_outcome_reasons", [])
+    assert any(i.rule_code == "S503" for i in result.issues) == (arch_count == 1)
