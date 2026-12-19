@@ -47,8 +47,6 @@ _JFROG_IPV6_TRANSITION_NETWORKS = (
     ipaddress.ip_network("2002::/16"),
 )
 _JFROG_CONTENT_SNIFF_BYTES = 64 * 1024
-_TFLITE_MAGIC_OFFSET = 4
-_TFLITE_MAGIC_BYTES = b"TFL3"
 _WINDOWS_RESERVED_LOCAL_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL"} | {f"COM{index}" for index in range(1, 10)} | {f"LPT{index}" for index in range(1, 10)}
 )
@@ -784,7 +782,7 @@ def _detect_jfrog_mxnet_symbol_route(
     """Return a bounded MXNet/XGBoost JSON route for a suffix-skipped JFrog artifact."""
     from modelaudit.utils.file.detection import MXNET_SYMBOL_SIGNATURE_READ_BYTES, _detect_mxnet_symbol_prefix_route
 
-    normalized_prefix = prefix[3:] if prefix.startswith(b"\xef\xbb\xbf") else prefix
+    normalized_prefix = prefix.removeprefix(b"\xef\xbb\xbf")
     if not normalized_prefix.lstrip().startswith(b"{"):
         return None
 
@@ -824,7 +822,7 @@ def _detect_jfrog_extensionless_xgboost_ubjson_route(file_url: str, prefix: byte
 def _detect_jfrog_jax_json_checkpoint_route(prefix: bytes, size_hint: int) -> str | None:
     from modelaudit.utils.file.detection import has_jax_json_checkpoint_structure
 
-    normalized_prefix = prefix[3:] if prefix.startswith(b"\xef\xbb\xbf") else prefix
+    normalized_prefix = prefix.removeprefix(b"\xef\xbb\xbf")
     sample_is_prefix = (size_hint > len(prefix)) or (size_hint <= 0 and len(prefix) >= _JFROG_CONTENT_SNIFF_BYTES)
     trimmed_prefix = normalized_prefix.lstrip()
     if not trimmed_prefix:
@@ -972,7 +970,7 @@ def _detect_jfrog_content_route_format(
     except (TypeError, ValueError):
         size_hint = 0
 
-    from ._routing import _is_remote_safetensors_candidate
+    from ._routing import _detect_remote_magic, _is_remote_safetensors_candidate
 
     if _is_remote_safetensors_candidate(prefix, size_hint if size_hint > 0 else None, read_prefix=None):
         return "safetensors", probe_download_url
@@ -988,8 +986,8 @@ def _detect_jfrog_content_route_format(
         _looks_like_onnx_model_proto_stream,
         _looks_like_proto0_or_1_pickle,
         _looks_like_proto_message_prefix,
+        _looks_like_tflite_header,
         _looks_like_uncompressed_tar_header,
-        detect_format_from_magic_bytes,
     )
 
     if _is_cntk_signature(prefix):
@@ -1008,14 +1006,10 @@ def _detect_jfrog_content_route_format(
     if _is_executorch_binary_signature(prefix):
         return "executorch", probe_download_url
 
-    detected_format = detect_format_from_magic_bytes(
-        prefix[:4],
-        prefix[:8],
-        prefix[:16],
-        max(size_hint, len(prefix), 1),
-        None,
-        pickle_probe_sample=prefix,
-        pickle_probe_is_prefix=size_hint > len(prefix) or (size_hint <= 0 and len(prefix) >= probe_limit),
+    detected_format = _detect_remote_magic(
+        prefix,
+        size_hint=size_hint,
+        sample_is_prefix=size_hint > len(prefix) or (size_hint <= 0 and len(prefix) >= probe_limit),
     )
     if detected_format == "zip":
         route = _detect_jfrog_zip_route(prefix, size_hint=size_hint, probe_limit=probe_limit, file_url=file_url)
@@ -1023,7 +1017,7 @@ def _detect_jfrog_content_route_format(
     if detected_format != "unknown":
         return detected_format, probe_download_url
 
-    if prefix[_TFLITE_MAGIC_OFFSET : _TFLITE_MAGIC_OFFSET + len(_TFLITE_MAGIC_BYTES)] == _TFLITE_MAGIC_BYTES:
+    if _looks_like_tflite_header(prefix):
         return "tflite", probe_download_url
     if _could_start_proto0_or_1_pickle(prefix) and _looks_like_proto0_or_1_pickle(
         prefix, sample_is_prefix=size_hint > len(prefix) or len(prefix) >= _JFROG_CONTENT_SNIFF_BYTES
