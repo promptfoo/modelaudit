@@ -5,17 +5,20 @@ import json
 import lzma
 import os
 import pickle
+import sys
 import tarfile
+import tempfile
 import zlib
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 
 from modelaudit.cache import get_cache_manager, reset_cache_manager
 from modelaudit.core import determine_exit_code, scan_model_directory_or_file
+from modelaudit.scanner_results import Check, Issue, ScanResult
 from modelaudit.scanners import get_scanner_for_file
 from modelaudit.scanners.base import CheckStatus, IssueSeverity
 from modelaudit.scanners.compressed_scanner import (
@@ -419,6 +422,38 @@ def test_compressed_scanner_nested_python_payload_preserves_security_name(tmp_pa
     python_checks = [check for check in result.checks if check.name == "Python Archive Member Security"]
     assert any(check.rule_code == "S101" for check in python_checks)
     assert determine_exit_code(aggregate) == 1
+
+
+def test_compressed_scanner_resolves_issue_batch_before_rewriting_checks(tmp_path: Path) -> None:
+    class BatchScanner(CompressedScanner):
+        def _create_result(self) -> ScanResult:
+            result = super()._create_result()
+            pending: list[Check] = []
+
+            class BufferedChecks(list[Check]):
+                def append(self, check: Check) -> None:
+                    if check.name == "Executable Archive Member Detection":
+                        pending.append(check)
+                    else:
+                        super().append(check)
+
+            class Issues(list[Issue]):
+                def __getitem__(self, index: Any) -> Any:
+                    if isinstance(index, slice):
+                        result.checks.extend(pending)
+                        pending.clear()
+                    return super().__getitem__(index)
+
+            result.checks = BufferedChecks()
+            result.issues = Issues()
+            return result
+
+    path = tmp_path / "native.py.gz"
+    path.write_bytes(gzip.compress(b"\x7fELF" + bytes(48)) * 2)
+    result = BatchScanner().scan(str(path))
+    checks = [check for check in result.checks if check.name == "Executable Archive Member Detection"]
+    assert [check.location for check in checks] == [f"{path} -> native.py"]
+    assert checks[0].details["compressed_wrapper"] == checks[0].location
 
 
 def test_compressed_scanner_python_named_executable_bytes_still_report_executable(tmp_path: Path) -> None:
@@ -1251,6 +1286,27 @@ def test_compressed_scanner_corrupt_stream_preserves_exit1_and_is_not_cached(tmp
         assert get_cache_manager(str(tmp_path / "cache"), enabled=True).get_stats()["total_entries"] == 0
 
 
+@pytest.mark.skipif(sys.platform != "linux" or not Path("/proc/self/fd").is_dir(), reason="needs Linux fd paths")
+def test_compressed_retains_member_alert_near_path_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A regular temporary file fits, but a private directory plus a temporary file does not.
+    scratch = tmp_path
+    while len(os.fsencode(scratch)) < 3900:
+        scratch /= "x" * 99
+    scratch /= "x" * (4071 - len(os.fsencode(scratch)))
+    scratch.mkdir(parents=True)
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+
+    path = tmp_path / "weights.pkl.gz"
+    fixture = Path(__file__).parents[1] / "assets/samples/pickles/malicious_system_call.pkl"
+    path.write_bytes(gzip.compress(b"N.") + gzip.compress(fixture.read_bytes()))
+    result = CompressedScanner().scan(str(path))
+
+    assert any(
+        issue.rule_code == "S201" and issue.location == f"{path} -> weights.pkl#member-2" for issue in result.issues
+    )
+    assert not list(scratch.iterdir())
+
+
 def test_compressed_scanner_keeps_split_pickle_members_clean(tmp_path: Path) -> None:
     payload = pickle.dumps({"weights": [1, 2, 3]}, protocol=4)
     split_at = len(payload) // 2
@@ -1490,6 +1546,47 @@ def test_compressed_scanner_missing_lz4_is_exit2_and_not_cached(
         assert get_cache_manager(str(tmp_path / "cache"), enabled=True).get_stats()["total_entries"] == 0
 
 
+@pytest.mark.parametrize("limited", [False, True])
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_discard_all_outputs_after_failed_tokenizer_routing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    interrupt: bool,
+    limited: bool,
+) -> None:
+    """A failed second rename must discard the aggregate and all members, even renamed ones."""
+    path = tmp_path / "tokenizer.gz"
+    data = gzip.compress(b"plain data") + gzip.compress(b"more data")
+    path.write_bytes(data[:-1] if limited else data)
+    scanner = CompressedScanner({PRESERVE_LIMITED_PREFIX_PAYLOAD_CONFIG_KEY: limited})
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    replace = os.replace
+    calls = 0
+
+    def fail_second(source: str, destination: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            if interrupt:
+                raise KeyboardInterrupt
+            raise OSError("simulated rename failure")
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", fail_second)
+    if interrupt:
+        with pytest.raises(KeyboardInterrupt):
+            scanner.scan(str(path))
+    else:
+        result = scanner.scan(str(path))
+        assert not result.success
+        if limited:
+            assert result.metadata["scan_outcome"] == "inconclusive"
+    assert calls == 2
+    assert not list(scratch.iterdir())
+
+
 def test_lz4_chunk_reader_retries_partial_headers() -> None:
     class SplitHeader(_FakeLz4ChunkModule):
         def decompress_chunk(
@@ -1557,6 +1654,19 @@ def test_gzip_source_is_open_before_trailing_policy_lookup(tmp_path: Path) -> No
     assert not replacement.exists()
     assert not result.success
     assert any(issue.rule_code == "S201" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+
+
+@pytest.mark.parametrize("preserve", [False, True])
+def test_compressed_scanner_checks_first_member_budget(tmp_path: Path, preserve: bool) -> None:
+    path = tmp_path / "first.pkl.gz"
+    path.write_bytes(gzip.compress(b"payload"))
+    scanner = CompressedScanner({PRESERVE_LIMITED_PREFIX_PAYLOAD_CONFIG_KEY: preserve})
+    scanner.max_members = 0  # A caller has exhausted its budget before scanning this file.
+
+    result = scanner.scan(str(path))
+
+    assert not result.success
+    assert result.metadata["scan_outcome_reasons"] == ["compressed_member_limit_exceeded"]
 
 
 def test_lz4_retains_prefix_when_decoder_never_reaches_eof(tmp_path: Path) -> None:
