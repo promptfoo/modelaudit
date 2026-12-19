@@ -1,0 +1,1 @@
+XGBoost inspection is now always static. Remove `enable_xgb_loading` from scanner configuration. Requests for native validation of legacy binaries now return an inconclusive result. XGBoost metadata ignores `--trust-loaders` and omits Booster-derived training details and feature importance.

@@ -17,7 +17,7 @@ import json
 import os
 import pickle
 import struct
-import subprocess as real_subprocess
+import sys
 import tarfile
 import tempfile
 import zipfile
@@ -1295,7 +1295,9 @@ class TestXGBoostUBJScanning:
         with patch("modelaudit.scanners.xgboost_scanner._check_ubjson_available", return_value=False):
             result = xgboost_scanner.scan(str(ubj_file))
 
-        # Message changed to "Cannot scan UBJ file"
+        check = next(check for check in result.checks if check.name == "UBJSON Library Check")
+        assert check.details["required_package"] == "py-ubjson"
+        assert check.details["install_command"] == "pip install py-ubjson"
         assert any("cannot scan ubj file" in str(issue.message).lower() for issue in result.issues)
         assert result.success is False
         assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
@@ -1454,7 +1456,7 @@ class TestXGBoostBinaryScanning:
         assert read_checks[0].severity == IssueSeverity.INFO
         assert not any(issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL} for issue in result.issues)
 
-    def test_binary_read_failure_skips_optional_loading_and_safe_mode_check(self, temp_dir: Path) -> None:
+    def test_binary_read_failure_skips_loading_check(self, temp_dir: Path) -> None:
         binary_file = temp_dir / "unreadable.bst"
         binary_file.write_bytes(b"binf" + (b"\0" * 64))
         scanner = XGBoostScanner({"enable_xgb_loading": True})
@@ -1467,11 +1469,11 @@ class TestXGBoostBinaryScanning:
             patch.object(scanner, "_is_pickle_file", return_value=False),
             patch.object(scanner, "_is_ubjson_file", return_value=False),
             patch.object(scanner, "_validate_binary_structure", side_effect=record_read_failure),
-            patch.object(scanner, "_safe_xgboost_load") as mock_safe_load,
+            patch("subprocess.run") as run,
         ):
             scanner._scan_binary_model(str(binary_file), result)
 
-        mock_safe_load.assert_not_called()
+        run.assert_not_called()
         assert "xgboost_read_failed" in result.metadata["scan_outcome_reasons"]
         assert not any(check.name == "XGBoost Loading" for check in result.checks)
 
@@ -1565,13 +1567,7 @@ class TestXGBoostBinaryScanning:
         assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
         assert "xgboost_binary_structure_unrecognized" in result.metadata["scan_outcome_reasons"]
 
-    @patch("modelaudit.scanners.xgboost_scanner._check_xgboost_available")
-    def test_xgboost_loading_disabled_by_default(
-        self, mock_check_xgb: Mock, temp_dir: Path, xgboost_scanner: XGBoostScanner
-    ) -> None:
-        """Test that XGBoost loading is disabled by default."""
-        mock_check_xgb.return_value = True
-
+    def test_xgboost_loading_disabled_by_default(self, temp_dir: Path, xgboost_scanner: XGBoostScanner) -> None:
         binary_file = temp_dir / "test.bst"
         binary_file.write_bytes(b"some_binary_data gbtree reg:squarederror")
 
@@ -1580,204 +1576,70 @@ class TestXGBoostBinaryScanning:
         # Should indicate safe mode (loading disabled)
         assert any("safe mode" in str(check.message) for check in result.checks)
 
-    def test_ubjson_bst_without_decoder_uses_loading_fallback(self, temp_dir: Path) -> None:
-        """Detected UBJSON .bst files should still exercise XGBoost loading when enabled."""
+    @pytest.mark.parametrize("load_requested", [False, True])
+    def test_ubjson_bst_without_decoder_fails_closed(self, temp_dir: Path, load_requested: bool) -> None:
+        """Missing UBJSON support must not trigger loading or legacy binary checks."""
         ubjson_bst = temp_dir / "model.bst"
         ubjson_bst.write_bytes(_xgboost_ubjson_probe())
-        loading_scanner = XGBoostScanner({"enable_xgb_loading": True})
-
-        def record_successful_load(path: str, result: ScanResult) -> None:
-            result.add_check(
-                name="XGBoost Model Loading",
-                passed=True,
-                message="XGBoost model loaded successfully in isolated process",
-                location=path,
-                details={"load_test": "passed"},
-            )
 
         with (
             patch("modelaudit.scanners.xgboost_scanner._check_ubjson_available", return_value=False),
-            patch.object(loading_scanner, "_safe_xgboost_load", side_effect=record_successful_load) as mock_safe_load,
+            patch("subprocess.run") as run,
         ):
-            result = loading_scanner.scan(str(ubjson_bst))
+            result = XGBoostScanner({"enable_xgb_loading": load_requested}).scan(str(ubjson_bst))
 
-        mock_safe_load.assert_called_once()
-        assert mock_safe_load.call_args.args[0] == str(ubjson_bst)
-        assert result.success is False
-        assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-        assert "xgboost_ubj_dependency_missing" in result.metadata["scan_outcome_reasons"]
-        assert any(check.name == "UBJSON Library Check" for check in result.checks)
-        assert any(
-            check.name == "XGBoost Model Loading" and check.status == CheckStatus.PASSED for check in result.checks
-        )
-        assert not any(check.name == "Binary Structure Validation" for check in result.checks)
-
-    def test_ubjson_bst_without_decoder_or_loading_fails_closed(self, temp_dir: Path) -> None:
-        """Detected UBJSON .bst files should not be misreported as malformed legacy binaries."""
-        ubjson_bst = temp_dir / "model.bst"
-        ubjson_bst.write_bytes(_xgboost_ubjson_probe())
-
-        with patch("modelaudit.scanners.xgboost_scanner._check_ubjson_available", return_value=False):
-            result = XGBoostScanner({"enable_xgb_loading": False}).scan(str(ubjson_bst))
-
+        run.assert_not_called()
         assert result.success is False
         assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
         assert "xgboost_ubj_dependency_missing" in result.metadata["scan_outcome_reasons"]
         assert any(check.name == "UBJSON Library Check" for check in result.checks)
         assert not any(check.name == "Binary Structure Validation" for check in result.checks)
 
-    def test_ubjson_bst_oversized_count_skips_loading_fallback(self, temp_dir: Path) -> None:
-        """The optional XGBoost loader must not receive unsafe counted UBJSON arrays."""
+    @pytest.mark.parametrize(
+        "probe",
+        [
+            _xgboost_ubjson_counted_null_array_probe,
+            _xgboost_ubjson_counted_null_array_before_learner_probe,
+            _xgboost_ubjson_noops_before_counted_null_array_probe,
+        ],
+    )
+    def test_ubjson_bst_without_decoder_reports_oversized_arrays(
+        self, temp_dir: Path, probe: Callable[[], bytes]
+    ) -> None:
         ubjson_bst = temp_dir / "model.bst"
-        ubjson_bst.write_bytes(_xgboost_ubjson_counted_null_array_probe())
-        loading_scanner = XGBoostScanner({"enable_xgb_loading": True})
+        ubjson_bst.write_bytes(probe())
 
         with (
             patch("modelaudit.scanners.xgboost_scanner._check_ubjson_available", return_value=False),
-            patch.object(loading_scanner, "_safe_xgboost_load") as mock_safe_load,
+            patch("subprocess.run") as run,
         ):
-            result = loading_scanner.scan(str(ubjson_bst))
+            result = XGBoostScanner({"enable_xgb_loading": True}).scan(str(ubjson_bst))
 
-        mock_safe_load.assert_not_called()
+        run.assert_not_called()
         assert result.success is False
         assert "xgboost_ubj_dependency_missing" in result.metadata["scan_outcome_reasons"]
         assert "xgboost_ubj_array_limit_exceeded" in result.metadata["scan_outcome_reasons"]
         assert any(check.name == "UBJ Decode Resource Limit" for check in result.checks)
 
-    def test_ubjson_bst_oversized_count_before_learner_skips_loading_fallback(self, temp_dir: Path) -> None:
-        """Unsafe UBJSON arrays must be blocked even before a claimed model's learner key."""
-        ubjson_bst = temp_dir / "model.bst"
-        ubjson_bst.write_bytes(_xgboost_ubjson_counted_null_array_before_learner_probe())
-        loading_scanner = XGBoostScanner({"enable_xgb_loading": True})
+    @pytest.mark.parametrize("prefix", [b"binf", b"junk"])
+    def test_loading_flags_never_invoke_native_loader(self, temp_dir: Path, prefix: bytes) -> None:
+        path = temp_dir / "model.bst"
+        path.write_bytes(prefix + bytes(64))
+        scanner = XGBoostScanner({"enable_xgb_loading": True, "allow_metadata_deserialization": True})
+        native = Mock()
+        with patch.dict(sys.modules, {"xgboost": native}), patch("subprocess.run") as run:
+            result = scanner.scan(str(path))
+            metadata = scanner.extract_metadata(str(path))
 
-        with (
-            patch("modelaudit.scanners.xgboost_scanner._check_ubjson_available", return_value=False),
-            patch.object(loading_scanner, "_safe_xgboost_load") as mock_safe_load,
-        ):
-            result = loading_scanner.scan(str(ubjson_bst))
-
-        mock_safe_load.assert_not_called()
-        assert result.success is False
-        assert "xgboost_ubj_dependency_missing" in result.metadata["scan_outcome_reasons"]
-        assert "xgboost_ubj_array_limit_exceeded" in result.metadata["scan_outcome_reasons"]
-        assert any(check.name == "UBJ Decode Resource Limit" for check in result.checks)
-
-    def test_ubjson_bst_noops_before_oversized_count_skip_loading_fallback(self, temp_dir: Path) -> None:
-        """A bounded no-op prefix must not allow unsafe UBJSON into native loading."""
-        ubjson_bst = temp_dir / "model.bst"
-        ubjson_bst.write_bytes(_xgboost_ubjson_noops_before_counted_null_array_probe())
-        loading_scanner = XGBoostScanner({"enable_xgb_loading": True})
-
-        with (
-            patch("modelaudit.scanners.xgboost_scanner._check_ubjson_available", return_value=False),
-            patch.object(loading_scanner, "_safe_xgboost_load") as mock_safe_load,
-        ):
-            result = loading_scanner.scan(str(ubjson_bst))
-
-        mock_safe_load.assert_not_called()
-        assert result.success is False
-        assert "xgboost_ubj_dependency_missing" in result.metadata["scan_outcome_reasons"]
-        assert "xgboost_ubj_array_limit_exceeded" in result.metadata["scan_outcome_reasons"]
-        assert any(check.name == "UBJ Decode Resource Limit" for check in result.checks)
-
-    @patch("modelaudit.scanners.xgboost_scanner._check_xgboost_available")
-    @patch("modelaudit.scanners.xgboost_scanner.subprocess")
-    def test_xgboost_loading_success(self, mock_subprocess: Mock, mock_check_xgb: Mock, temp_dir: Path) -> None:
-        """Test successful XGBoost model loading."""
-        mock_check_xgb.return_value = True
-        mock_proc = Mock()
-        mock_proc.returncode = 0
-        mock_proc.stdout = "SUCCESS: Model loaded successfully"
-        mock_proc.stderr = ""
-        mock_subprocess.run.return_value = mock_proc
-
-        # Create scanner with loading enabled
-        loading_scanner = XGBoostScanner({"enable_xgb_loading": True})
-
-        binary_file = temp_dir / "valid.bst"
-        binary_file.write_bytes(b"dummy_xgboost_data gbtree reg:squarederror")
-
-        result = loading_scanner.scan(str(binary_file))
-
-        assert any("loaded successfully" in str(check.message) for check in result.checks)
-        mock_subprocess.run.assert_called_once()
-        _, run_kwargs = mock_subprocess.run.call_args
-        assert "cwd" in run_kwargs
-        assert run_kwargs["cwd"] is not None
-        assert "env" in run_kwargs
-        assert isinstance(run_kwargs["env"], dict)
-        assert "PYTHONPATH" not in run_kwargs["env"]
-
-    @patch("modelaudit.scanners.xgboost_scanner._check_xgboost_available")
-    @patch("modelaudit.scanners.xgboost_scanner.subprocess")
-    def test_xgboost_loading_failure(self, mock_subprocess: Mock, mock_check_xgb: Mock, temp_dir: Path) -> None:
-        """Test XGBoost model loading failure detection."""
-        mock_check_xgb.return_value = True
-        mock_proc = Mock()
-        mock_proc.returncode = 1
-        mock_proc.stdout = ""
-        mock_proc.stderr = "ERROR: Invalid model format"
-        mock_subprocess.run.return_value = mock_proc
-
-        loading_scanner = XGBoostScanner({"enable_xgb_loading": True})
-
-        binary_file = temp_dir / "invalid.bst"
-        binary_file.write_bytes(b"invalid_data gbtree reg:squarederror")
-
-        result = loading_scanner.scan(str(binary_file))
-
-        assert any("Failed to load XGBoost model" in str(issue.message) for issue in result.issues)
+        run.assert_not_called()
+        native.Booster.assert_not_called()
+        assert metadata["deserialization_skipped"] is True
+        assert metadata["allow_metadata_deserialization_ignored"] is True
         assert result.success is False
         assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-        assert "xgboost_binary_load_failed" in result.metadata["scan_outcome_reasons"]
-
-    @patch("modelaudit.scanners.xgboost_scanner._check_xgboost_available")
-    @patch("modelaudit.scanners.xgboost_scanner.subprocess")
-    def test_xgboost_loading_windows_path_passed_via_argv(self, mock_subprocess: Mock, mock_check_xgb: Mock) -> None:
-        """Test subprocess load command handles backslashes by passing paths via argv."""
-        mock_check_xgb.return_value = True
-        mock_proc = Mock()
-        mock_proc.returncode = 0
-        mock_proc.stdout = "SUCCESS: Model loaded successfully"
-        mock_proc.stderr = ""
-        mock_subprocess.run.return_value = mock_proc
-
-        loading_scanner = XGBoostScanner({"enable_xgb_loading": True})
-        result = loading_scanner._create_result()
-        windows_path = r"C:\temp\model\xgboost.bin"
-
-        loading_scanner._safe_xgboost_load(windows_path, result)
-
-        run_args, run_kwargs = mock_subprocess.run.call_args
-        cmd = run_args[0]
-        script = cmd[3]
-        assert cmd[1] == "-I"
-        assert "sys.argv[1]" in script
-        assert windows_path not in script
-        assert cmd[4] == windows_path
-        assert run_kwargs["cwd"] != str(Path.cwd())
-        assert "PYTHONPATH" not in run_kwargs["env"]
-        assert any("loaded successfully" in str(check.message) for check in result.checks)
-
-    @patch("modelaudit.scanners.xgboost_scanner._check_xgboost_available")
-    @patch("modelaudit.scanners.xgboost_scanner.subprocess")
-    def test_xgboost_loading_timeout(self, mock_subprocess: Mock, mock_check_xgb: Mock, temp_dir: Path) -> None:
-        """Test XGBoost model loading timeout handling."""
-        mock_check_xgb.return_value = True
-        mock_subprocess.TimeoutExpired = real_subprocess.TimeoutExpired
-        mock_subprocess.run.side_effect = real_subprocess.TimeoutExpired(["python"], 30)
-
-        loading_scanner = XGBoostScanner({"enable_xgb_loading": True})
-
-        binary_file = temp_dir / "timeout.bst"
-        binary_file.write_bytes(b"data_that_causes_timeout gbtree reg:squarederror")
-
-        result = loading_scanner.scan(str(binary_file))
-
-        assert any("timeout" in str(issue.message).lower() for issue in result.issues)
-        assert result.success is False
-        assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
-        assert "xgboost_binary_load_timeout" in result.metadata["scan_outcome_reasons"]
+        assert "xgboost_binary_load_unsupported" in result.metadata["scan_outcome_reasons"]
+        if prefix == b"junk":
+            assert "xgboost_binary_structure_unrecognized" in result.metadata["scan_outcome_reasons"]
 
 
 class TestXGBoostFailClosedEndToEnd:
@@ -3282,15 +3144,6 @@ class TestXGBoostFailClosedEndToEnd:
                 assert any("expected XGBoost binary signature" in str(issue.message) for issue in result.issues)
 
             assert get_cache_manager(str(cache_dir), enabled=True).get_stats()["total_entries"] == 0
-
-
-class TestXGBoostScannerConfiguration:
-    """Test XGBoost scanner configuration options."""
-
-    def test_xgboost_loading_enabled(self, temp_dir):
-        """Test enabling XGBoost loading."""
-        loading_scanner = XGBoostScanner({"enable_xgb_loading": True})
-        assert loading_scanner.enable_xgb_loading is True
 
 
 class TestXGBoostSecurityPatterns:

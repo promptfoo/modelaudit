@@ -351,8 +351,7 @@ SCANNER_REGISTRY_METADATA: dict[str, dict[str, Any]] = _with_scanner_defaults(
             priority=7,
             # Allow local UBJSON inspection without downloading all extensionless objects.
             remote_excluded_extensions=[""],
-            dependencies=["xgboost", "ubjson"],
-            numpy_sensitive=True,
+            dependencies=["ubjson"],
         ),
         "mxnet": _scanner(
             "MXNetScanner", [".json", ".params"], "Scans MXNet symbol/params model artifacts", priority=8
