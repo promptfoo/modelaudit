@@ -1868,6 +1868,25 @@ def test_llamafile_detects_torch7_header_cut_by_embedded_gguf_marker(tmp_path: P
     )
 
 
+@pytest.mark.parametrize("separator", [b"\n", b"\r", b"\r\n"])
+def test_llamafile_uses_only_valid_ascii_torch7_boundaries(tmp_path: Path, separator: bytes) -> None:
+    header = separator.join([b"4", b"1", b"6", b"V -1.2", b"13", b"nn.Sequential", b""])
+    decoy = header.replace(b"13", b"12") + b"cmd = os.execute('id')\n"
+    payload = header + b"require('torch')\nrequire [=[untrusted.loader]=]\n"
+    blob = _build_llamafile_blob(embedded_payload=decoy + bytes(256) + payload)
+    binary = tmp_path / "ascii-torch7.llamafile"
+    binary.write_bytes(blob)
+
+    assert find_structural_torch7_offset(blob) == blob.index(payload)
+    result = LlamafileScanner().scan(str(binary))
+    assert result.metadata["embedded_torch7_offset"] == blob.index(payload)
+    assert not _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
+    assert any(
+        check.severity == IssueSeverity.WARNING
+        for check in _failed_checks(result, "Torch7 Dynamic Module Load Analysis")
+    )
+
+
 def test_llamafile_ignores_many_invalid_ascii_torch7_header_decoys(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
