@@ -2,15 +2,16 @@
 
 import ast
 import builtins
-import json
-from collections.abc import Iterable, Iterator, Mapping
-from typing import Any, TypeVar
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from typing import NamedTuple, TypeVar
 
+_ContainerAliases = dict[tuple[object, ...], str | None]
+_ContainerFunctions = dict[tuple[object, ...], tuple[tuple[str, int], ...]]
 _BuiltinAliasBinding = tuple[
     str | None,
     bool,
-    dict[tuple[object, ...], str | None],
-    dict[tuple[object, ...], tuple[tuple[str, int], ...]],
+    _ContainerAliases,
+    _ContainerFunctions,
     set[str],
     dict[tuple[str, ...], str | None],
     str | None,
@@ -23,14 +24,6 @@ _FunctionAliasSummary = tuple[
     _BuiltinAliasBinding | None,
     tuple[tuple[str, int], ...],
 ]
-_BuiltinAliasState = tuple[
-    list[dict[str, str | None]],
-    list[set[str]],
-    list[set[str]],
-    list[dict[str, dict[tuple[object, ...], str | None]]],
-    list[dict[tuple[str, ...], str | None]],
-    list[dict[str, int | None]],
-]
 _InstanceBindings = tuple[
     dict[tuple[str, ...], str | None],
     dict[tuple[str, ...], dict[tuple[object, ...], str | None]],
@@ -39,6 +32,69 @@ _ContainerValue = TypeVar("_ContainerValue")
 _ScopeKey = TypeVar("_ScopeKey")
 _BUILTINS_MODULE_NAMES = frozenset({"builtins", "__builtin__", "__builtins__"})
 _PYTHON_BUILTIN_NAMES = frozenset(dir(builtins))
+
+
+class _AssignmentValue(NamedTuple):
+    binding: _BuiltinAliasBinding
+    identity: int | None
+    operator: str | None
+    summary: _FunctionAliasSummary | None
+    class_alias: bool
+    methods: dict[tuple[str, ...], _FunctionAliasSummary]
+
+
+class _BuiltinAliasState(NamedTuple):
+    aliases: list[dict[str, str | None]]
+    modules: list[set[str]]
+    defined: list[set[str]]
+    containers: list[dict[str, _ContainerAliases]]
+    container_functions: list[dict[str, _ContainerFunctions]]
+    summaries: list[dict[str, _FunctionAliasSummary | None]]
+    attributes: list[dict[tuple[str, ...], str | None]]
+    identities: list[dict[str, int | None]]
+
+    def copy(self) -> "_BuiltinAliasState":
+        return _BuiltinAliasState(
+            [scope.copy() for scope in self.aliases],
+            [scope.copy() for scope in self.modules],
+            [scope.copy() for scope in self.defined],
+            # Published container snapshots are shared. Writes replace a snapshot
+            # instead of changing data retained by aliases or a different branch.
+            [scope.copy() for scope in self.containers],
+            [scope.copy() for scope in self.container_functions],
+            [scope.copy() for scope in self.summaries],
+            [scope.copy() for scope in self.attributes],
+            [scope.copy() for scope in self.identities],
+        )
+
+
+def _merge_scopes(
+    original: list[dict[_ScopeKey, _ContainerValue]],
+    branches: list[list[dict[_ScopeKey, _ContainerValue]]],
+    combine: Callable[..., _ContainerValue],
+) -> list[dict[_ScopeKey, _ContainerValue]]:
+    """An absent binding in a branch inherits its value from before the branch."""
+    merged = []
+    for index, scope in enumerate(original):
+        choices = [branch[index] for branch in branches]
+        current = scope.copy()
+        keys = set(scope)
+        for choice in choices:
+            keys.update(choice)
+        # Aliases of one list have the same snapshots in every branch. Merge
+        # those snapshots once, including when one branch mutated the list.
+        combinations: dict[tuple[int, ...], _ContainerValue] = {}
+        for key in keys:
+            values = [choice.get(key, scope.get(key)) for choice in choices]
+            if values and values[0] is not None and all(v is values[0] for v in values):
+                current[key] = values[0]
+                continue
+            identity = tuple(map(id, values))
+            if identity not in combinations:
+                combinations[identity] = combine(*values)
+            current[key] = combinations[identity]
+        merged.append(current)
+    return merged
 
 
 def _visit_callable_defaults(self: ast.NodeVisitor, node: ast.Lambda | ast.FunctionDef | ast.AsyncFunctionDef) -> None:
@@ -153,13 +209,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     _OPERATOR_MODULE_MARKER = "__modelaudit_operator_module__:"
     _OPERATOR_HELPER_MARKER = "__modelaudit_operator_helper__:"
     _CONSTANT_STRING_MARKER = "__modelaudit_constant_string__:"
-    _FUNCTION_EFFECT_MARKER = "__modelaudit_function_effect__:"
     _CALLBACK_INVOKER_MARKER = "__modelaudit_callback_invoker__:"
     _BUILTIN_HELPER_MARKER = "__modelaudit_builtin_helper__:"
     _ATTRIBUTE_CONTAINER_MARKER = "__modelaudit_attribute_container__:"
     _ATTRIBUTE_FUNCTION_MARKER = "__modelaudit_attribute_function__:"
     _CLASS_MARKER = "__modelaudit_class__:"
-    _CONTAINER_FUNCTION_MARKER = "__modelaudit_container_function__:"
     _GLOBAL_DELETE_MARKER = "__modelaudit_global_delete__:"
     _MAX_CONSTANT_STRING_CANDIDATES = 16
 
@@ -169,7 +223,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.alias_scopes: list[dict[str, str | None]] = [{}]
         self.builtins_module_aliases: list[set[str]] = [set()]
         self.defined_names: list[set[str]] = [set()]
-        self.container_alias_scopes: list[dict[str, dict[tuple[object, ...], str | None]]] = [{}]
+        self.container_alias_scopes: list[dict[str, _ContainerAliases]] = [{}]
+        self.container_function_scopes: list[dict[str, _ContainerFunctions]] = [{}]
+        self.function_summary_scopes: list[dict[str, _FunctionAliasSummary | None]] = [{}]
         self.container_identity_scopes: list[dict[str, int | None]] = [{}]
         self.attribute_alias_scopes: list[dict[tuple[str, ...], str | None]] = [{}]
         self.attribute_container_names: list[set[str]] = [set()]
@@ -201,6 +257,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.builtins_module_aliases.append(set())
         self.defined_names.append(set())
         self.container_alias_scopes.append({})
+        self.container_function_scopes.append({})
+        self.function_summary_scopes.append({})
         self.container_identity_scopes.append({})
         self.attribute_alias_scopes.append({})
         self.attribute_container_names.append(set())
@@ -241,6 +299,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.builtins_module_aliases.pop()
         self.defined_names.pop()
         self.container_alias_scopes.pop()
+        self.container_function_scopes.pop()
+        self.function_summary_scopes.pop()
         self.container_identity_scopes.pop()
         self.attribute_alias_scopes.pop()
         self.attribute_container_names.pop()
@@ -298,10 +358,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return f"{cls._CONSTANT_STRING_MARKER}{name}\0"
 
     @classmethod
-    def _function_effect_marker_prefix(cls, name: str) -> str:
-        return f"{cls._FUNCTION_EFFECT_MARKER}{name}\0"
-
-    @classmethod
     def _callback_invoker_marker_prefix(cls, name: str) -> str:
         return f"{cls._CALLBACK_INVOKER_MARKER}{name}\0"
 
@@ -320,10 +376,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     @classmethod
     def _global_delete_marker(cls, name: str) -> str:
         return f"{cls._GLOBAL_DELETE_MARKER}{name}"
-
-    @classmethod
-    def _container_function_marker_prefix(cls, name: str) -> str:
-        return f"{cls._CONTAINER_FUNCTION_MARKER}{name}\0"
 
     @classmethod
     def _attribute_container_name(cls, key: tuple[str, ...]) -> str:
@@ -453,194 +505,36 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             for decorator in node.decorator_list
         )
 
-    @classmethod
-    def _json_value_payload(cls, value: object) -> object:
-        if isinstance(value, bytes):
-            return {"type": "bytes", "value": value.hex()}
-        if value is Ellipsis:
-            return {"type": "ellipsis"}
-        if isinstance(value, complex):
-            return {"type": "complex", "real": value.real, "imag": value.imag}
-        if isinstance(value, tuple):
-            return {"type": "tuple", "items": [cls._json_value_payload(item) for item in value]}
-        return value
-
-    @classmethod
-    def _json_value_from_payload(cls, value: object) -> object:
-        if isinstance(value, list):
-            return tuple(cls._json_value_from_payload(item) for item in value)
-        if not isinstance(value, dict):
-            return value
-        value_type = value.get("type")
-        if value_type == "bytes":
-            return bytes.fromhex(str(value["value"]))
-        if value_type == "ellipsis":
-            return Ellipsis
-        if value_type == "complex":
-            return complex(float(value["real"]), float(value["imag"]))
-        if value_type == "tuple":
-            return tuple(cls._json_value_from_payload(item) for item in value["items"])
-        return value
-
-    def _register_container_functions(
-        self,
-        name: str,
-        functions: dict[tuple[object, ...], tuple[tuple[str, int], ...]],
-        *,
-        scope_index: int = -1,
-    ) -> None:
-        prefix = self._container_function_marker_prefix(name)
-        self.builtins_module_aliases[scope_index] = {
-            marker for marker in self.builtins_module_aliases[scope_index] if not marker.startswith(prefix)
-        }
-        for path, callable_functions in functions.items():
-            payload = {
-                "path": [self._json_value_payload(item) for item in path],
-                "functions": [list(function) for function in callable_functions],
-            }
-            self.builtins_module_aliases[scope_index].add(
-                f"{prefix}{json.dumps(payload, sort_keys=True, separators=(',', ':'))}"
-            )
-
-    def _lookup_container_functions(
-        self,
-        name: str,
-    ) -> dict[tuple[object, ...], tuple[tuple[str, int], ...]]:
-        prefix = self._container_function_marker_prefix(name)
+    def _lookup_container_functions(self, name: str) -> _ContainerFunctions:
         for index in self._visible_scope_indexes(name):
-            functions: dict[tuple[object, ...], tuple[tuple[str, int], ...]] = {}
-            for marker in self.builtins_module_aliases[index]:
-                if not marker.startswith(prefix):
-                    continue
-                payload = json.loads(marker.removeprefix(prefix))
-                path = tuple(self._json_value_from_payload(item) for item in payload["path"])
-                functions[path] = tuple(
-                    (str(function_id), int(positional_offset))
-                    for function_id, positional_offset in payload["functions"]
-                )
-            return functions
+            return self.container_function_scopes[index].get(name, {})
         return {}
 
-    @classmethod
-    def _binding_payload(cls, binding: _BuiltinAliasBinding) -> dict[str, Any]:
-        (
-            builtin,
-            builtins_module,
-            container_aliases,
-            container_functions,
-            constant_strings,
-            attribute_aliases,
-            builtin_helper,
-            callback_invoker,
-            callable_functions,
-        ) = binding
-        return {
-            "builtin": builtin,
-            "builtins_module": builtins_module,
-            "container_aliases": [
-                [[cls._json_value_payload(item) for item in path], nested_builtin]
-                for path, nested_builtin in container_aliases.items()
-            ],
-            "container_functions": [
-                [
-                    [cls._json_value_payload(item) for item in path],
-                    [list(function) for function in functions],
-                ]
-                for path, functions in container_functions.items()
-            ],
-            "constant_strings": sorted(constant_strings),
-            "attribute_aliases": [[list(path), nested_builtin] for path, nested_builtin in attribute_aliases.items()],
-            "builtin_helper": builtin_helper,
-            "callback_invoker": callback_invoker,
-            "callable_functions": [list(function) for function in callable_functions],
-        }
-
-    @classmethod
-    def _binding_from_payload(cls, payload: dict[str, Any]) -> _BuiltinAliasBinding:
-        return (
-            payload.get("builtin"),
-            bool(payload.get("builtins_module")),
-            {
-                tuple(cls._json_value_from_payload(item) for item in path): builtin
-                for path, builtin in payload.get("container_aliases", [])
-            },
-            {
-                tuple(cls._json_value_from_payload(item) for item in path): tuple(
-                    (str(function_id), int(positional_offset)) for function_id, positional_offset in functions
-                )
-                for path, functions in payload.get("container_functions", [])
-            },
-            set(payload.get("constant_strings", [])),
-            {tuple(str(item) for item in path): builtin for path, builtin in payload.get("attribute_aliases", [])},
-            payload.get("builtin_helper"),
-            payload.get("callback_invoker"),
-            tuple(
-                (str(function_id), int(positional_offset))
-                for function_id, positional_offset in payload.get("callable_functions", [])
-            ),
-        )
-
-    def _register_function_summary(
-        self,
-        function_name: str,
-        summary: _FunctionAliasSummary,
-        *,
-        scope_index: int = -1,
-    ) -> None:
-        prefix = self._function_effect_marker_prefix(function_name)
-        self.builtins_module_aliases[scope_index] = {
-            marker for marker in self.builtins_module_aliases[scope_index] if not marker.startswith(prefix)
-        }
-        effects, return_binding, functions = summary
-        payload = {
-            "effects": [
-                {
-                    "kind": kind,
-                    "name": name,
-                    "binding": self._binding_payload(binding),
-                }
-                for kind, name, binding in effects
-            ],
-            "return_binding": (self._binding_payload(return_binding) if return_binding is not None else None),
-            "functions": [list(function) for function in functions],
-        }
-        self.builtins_module_aliases[scope_index].add(
-            f"{prefix}{json.dumps(payload, sort_keys=True, separators=(',', ':'))}"
-        )
-
     def _lookup_function_summary(self, name: str) -> tuple[int, _FunctionAliasSummary | None]:
-        prefix = self._function_effect_marker_prefix(name)
         for index in self._visible_scope_indexes(name):
-            effect_bindings: dict[tuple[str, str], list[_BuiltinAliasBinding]] = {}
-            return_bindings: list[_BuiltinAliasBinding] = []
-            functions: set[tuple[str, int]] = set()
-            for marker in self.builtins_module_aliases[index]:
-                if marker.startswith(prefix):
-                    payload = json.loads(marker.removeprefix(prefix))
-                    for effect in payload.get("effects", []):
-                        effect_bindings.setdefault((effect["kind"], effect["name"]), []).append(
-                            self._binding_from_payload(effect["binding"])
-                        )
-                    return_payload = payload.get("return_binding")
-                    if return_payload is not None:
-                        return_bindings.append(self._binding_from_payload(return_payload))
-                    functions.update(
-                        (str(function_id), int(positional_offset))
-                        for function_id, positional_offset in payload.get("functions", [])
-                    )
-            if effect_bindings or return_bindings or functions:
-                effects = [
-                    (kind, target_name, binding)
-                    for (kind, target_name), bindings in effect_bindings.items()
-                    if (binding := self._merge_bindings(bindings)) is not None
-                ]
-                return index, (
-                    effects,
-                    self._merge_bindings(return_bindings),
-                    tuple(sorted(functions)),
-                )
-            return index, None
+            return index, self.function_summary_scopes[index].get(name)
         return -1, None
+
+    def _merge_function_summaries(self, *summaries: _FunctionAliasSummary | None) -> _FunctionAliasSummary | None:
+        effect_bindings: dict[tuple[str, str], list[_BuiltinAliasBinding]] = {}
+        return_bindings: list[_BuiltinAliasBinding] = []
+        functions: set[tuple[str, int]] = set()
+        for summary in summaries:
+            if summary is None:
+                continue
+            for kind, name, effect in summary[0]:
+                effect_bindings.setdefault((kind, name), []).append(effect)
+            if summary[1] is not None:
+                return_bindings.append(summary[1])
+            functions.update(summary[2])
+        if not (effect_bindings or return_bindings or functions):
+            return None
+        effects = [
+            (kind, name, binding)
+            for (kind, name), bindings in effect_bindings.items()
+            if (binding := self._merge_bindings(bindings)) is not None
+        ]
+        return effects, self._merge_bindings(return_bindings), tuple(sorted(functions))
 
     def _function_summary_for_node(self, node: ast.AST) -> _FunctionAliasSummary | None:
         if isinstance(node, ast.Await):
@@ -813,8 +707,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return (
             self.alias_scopes[scope_index].get(name),
             name in self.builtins_module_aliases[scope_index],
-            dict(self.container_alias_scopes[scope_index].get(name, {})),
-            dict(self._lookup_container_functions(name)),
+            self.container_alias_scopes[scope_index].get(name, {}),
+            self._lookup_container_functions(name),
             {
                 marker.removeprefix(marker_prefix)
                 for marker in self.builtins_module_aliases[scope_index]
@@ -840,6 +734,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _merge_bindings(self, bindings: list[_BuiltinAliasBinding]) -> _BuiltinAliasBinding | None:
         if not bindings:
             return None
+        if all(binding is bindings[0] for binding in bindings):
+            return bindings[0]
         merged_attributes: dict[tuple[str, ...], str | None] = {}
         for binding in bindings:
             for path, builtin in binding[5].items():
@@ -898,11 +794,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             {(name, *path): nested_builtin for path, nested_builtin in attribute_aliases.items()}
         )
         if callable_functions:
-            self._register_function_summary(
-                name,
-                ([], None, callable_functions),
-                scope_index=scope_index,
-            )
+            self.function_summary_scopes[scope_index][name] = ([], None, callable_functions)
 
     def _apply_function_effects(self, node: ast.AST) -> None:
         if not isinstance(node, ast.Name):
@@ -962,7 +854,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         for index in self._visible_scope_indexes():
             container = self.container_alias_scopes[index].get(synthetic_name)
             if container is not None:
-                return dict(container)
+                return container
             if root_name in self.alias_scopes[index]:
                 return {}
         return {}
@@ -977,7 +869,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         root_name = key[0]
         for index in self._visible_scope_indexes():
             containers = {
-                attribute_key[len(key) :]: dict(container)
+                attribute_key[len(key) :]: container
                 for name in self.attribute_container_names[index]
                 if (attribute_key := self._attribute_container_key(name)) is not None
                 and len(attribute_key) > len(key)
@@ -1038,6 +930,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return self._container_expression_identity(node.value)
         if isinstance(node, (ast.List, ast.ListComp)):
             return self._new_container_identity(mutable_sequence=True)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+            for operand in (node.left, node.right):
+                if isinstance(operand, ast.List) or (
+                    isinstance(operand, ast.Name)
+                    and self._lookup_container_identity(operand.id) in self.mutable_sequence_identities
+                ):
+                    return self._new_container_identity(mutable_sequence=True)
         if isinstance(node, (ast.Dict, ast.DictComp)):
             return self._new_container_identity(mutable_mapping=True)
         if isinstance(node, (ast.SetComp, ast.GeneratorExp)):
@@ -1275,12 +1174,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             prefixes = next_prefixes
         return tuple(sorted(prefixes, key=repr))
 
-    @staticmethod
-    def _merge_container_aliases(
-        *containers: dict[tuple[object, ...], str | None],
-    ) -> dict[tuple[object, ...], str | None]:
-        merged: dict[tuple[object, ...], str | None] = {}
+    def _merge_container_aliases(self, *containers: _ContainerAliases | None) -> _ContainerAliases:
+        if containers and all(container is containers[0] for container in containers):
+            return containers[0] or {}
+        merged: _ContainerAliases = {}
         for container in containers:
+            if container is None:
+                continue
             for path, builtin in container.items():
                 if builtin is not None or path not in merged:
                     merged[path] = builtin
@@ -1298,12 +1198,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 del container[path]
         container.update(replacement)
 
-    @staticmethod
-    def _merge_container_functions(
-        *containers: dict[tuple[object, ...], tuple[tuple[str, int], ...]],
-    ) -> dict[tuple[object, ...], tuple[tuple[str, int], ...]]:
+    def _merge_container_functions(self, *containers: _ContainerFunctions | None) -> _ContainerFunctions:
+        if containers and all(container is containers[0] for container in containers):
+            return containers[0] or {}
         merged: dict[tuple[object, ...], set[tuple[str, int]]] = {}
         for container in containers:
+            if container is None:
+                continue
             for path, functions in container.items():
                 merged.setdefault(path, set()).update(functions)
         return {path: tuple(sorted(functions)) for path, functions in merged.items()}
@@ -1332,16 +1233,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if isinstance(node, ast.Await):
             return self._resolve_builtin_container(node.value)
         if binding := self.comprehension_bindings.get(id(node)):
-            return dict(binding[2])
+            return binding[2]
         if return_binding := self._function_return_binding(node):
-            return dict(return_binding[2])
+            return return_binding[2]
         if isinstance(node, ast.Name):
-            return dict(self._lookup_container_alias(node.id))
+            return self._lookup_container_alias(node.id)
         if isinstance(node, ast.Attribute):
             if isinstance(node.value, ast.Call):
                 _attributes, containers = self._constructor_call_instance_bindings(node.value)
                 if (container := containers.get((node.attr,))) is not None:
-                    return dict(container)
+                    return container
             attribute_key = self._attribute_alias_key(node)
             return self._lookup_attribute_container(attribute_key) if attribute_key is not None else {}
         if isinstance(node, ast.NamedExpr):
@@ -1351,7 +1252,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return self._sequence_binding([binding])[2] if binding is not None else {}
         if isinstance(node, ast.DictComp):
             binding = self._dict_comprehension_binding(node)
-            return dict(binding[2]) if binding is not None else {}
+            return binding[2] if binding is not None else {}
         if isinstance(node, (ast.List, ast.Tuple)):
             resolved: dict[tuple[object, ...], str | None] = {}
             for index, element in enumerate(node.elts):
@@ -1391,7 +1292,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return dict_resolved
         if isinstance(node, ast.Call):
             if popitem_binding := self._mapping_popitem_binding(node):
-                return dict(popitem_binding[2])
+                return popitem_binding[2]
             if (
                 any(self._is_builtin_helper(node.func, name) for name in ("list", "set", "tuple"))
                 and len(node.args) == 1
@@ -1400,7 +1301,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 elements = self._literal_iterable_elements(node.args[0])
                 if elements is not None and not isinstance(node.args[0], ast.Dict):
                     return self._sequence_binding([self._binding_from_expression(element) for element in elements])[2]
-                return dict(self._resolve_builtin_container(node.args[0]))
+                return self._resolve_builtin_container(node.args[0])
             if self._is_builtin_helper(node.func, "dict"):
                 if len(node.args) > 1:
                     return {}
@@ -1488,13 +1389,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         node: ast.AST,
     ) -> dict[tuple[object, ...], tuple[tuple[str, int], ...]]:
         if return_binding := self._function_return_binding(node):
-            return dict(return_binding[3])
+            return return_binding[3]
         if isinstance(node, ast.Await):
             return self._resolve_function_container(node.value)
-        if cached_functions := self.comprehension_function_containers.get(id(node)):
-            return dict(cached_functions)
+        if (cached_functions := self.comprehension_function_containers.get(id(node))) is not None:
+            return cached_functions
         if isinstance(node, ast.Name):
-            return dict(self._lookup_container_functions(node.id))
+            return self._lookup_container_functions(node.id)
         if isinstance(node, ast.NamedExpr):
             return self._resolve_function_container(node.value)
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
@@ -1502,7 +1403,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return self._sequence_binding([binding])[3] if binding is not None else {}
         if isinstance(node, ast.DictComp):
             binding = self._dict_comprehension_binding(node)
-            return dict(binding[3]) if binding is not None else {}
+            return binding[3] if binding is not None else {}
         if isinstance(node, (ast.List, ast.Tuple)):
             resolved: dict[tuple[object, ...], tuple[tuple[str, int], ...]] = {}
             for index, element in enumerate(node.elts):
@@ -1546,7 +1447,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return resolved
         if isinstance(node, ast.Call):
             if popitem_binding := self._mapping_popitem_binding(node):
-                return dict(popitem_binding[3])
+                return popitem_binding[3]
             if (
                 any(self._is_builtin_helper(node.func, name) for name in ("list", "set", "tuple"))
                 and len(node.args) == 1
@@ -1555,7 +1456,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 elements = self._literal_iterable_elements(node.args[0])
                 if elements is not None and not isinstance(node.args[0], ast.Dict):
                     return self._sequence_binding([self._binding_from_expression(element) for element in elements])[3]
-                return dict(self._resolve_function_container(node.args[0]))
+                return self._resolve_function_container(node.args[0])
             if self._is_builtin_helper(node.func, "dict"):
                 if len(node.args) > 1:
                     return {}
@@ -2117,7 +2018,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         scope_index: int = -1,
     ) -> None:
         self.alias_scopes[scope_index][name] = builtin
-        self.container_alias_scopes[scope_index][name] = dict(container_aliases or {})
+        self.container_alias_scopes[scope_index][name] = container_aliases or {}
+        self.container_function_scopes[scope_index][name] = container_functions or {}
+        self.function_summary_scopes[scope_index][name] = None
         self.container_identity_scopes[scope_index][name] = container_identity
         self.builtins_module_aliases[scope_index].discard(f"{self._FUNCTOOLS_MODULE_MARKER}{name}")
         self.builtins_module_aliases[scope_index].discard(f"{self._FUNCTOOLS_PARTIAL_MARKER}{name}")
@@ -2125,20 +2028,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.builtins_module_aliases[scope_index].discard(self._class_marker(name))
         self.builtins_module_aliases[scope_index].discard(self._global_delete_marker(name))
         constant_string_prefix = self._constant_string_marker_prefix(name)
-        function_effect_prefix = self._function_effect_marker_prefix(name)
         callback_invoker_prefix = self._callback_invoker_marker_prefix(name)
         builtin_helper_prefix = self._builtin_helper_marker_prefix(name)
         operator_helper_prefix = self._operator_helper_marker_prefix(name)
-        container_function_prefix = self._container_function_marker_prefix(name)
         self.builtins_module_aliases[scope_index] = {
             marker
             for marker in self.builtins_module_aliases[scope_index]
             if not marker.startswith(constant_string_prefix)
-            and not marker.startswith(function_effect_prefix)
             and not marker.startswith(callback_invoker_prefix)
             and not marker.startswith(builtin_helper_prefix)
             and not marker.startswith(operator_helper_prefix)
-            and not marker.startswith(container_function_prefix)
         }
         self.builtins_module_aliases[scope_index].update(
             f"{constant_string_prefix}{value}" for value in (constant_strings or set())
@@ -2149,12 +2048,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.builtins_module_aliases[scope_index].add(f"{builtin_helper_prefix}{builtin_helper}")
         if operator_helper is not None:
             self.builtins_module_aliases[scope_index].add(f"{operator_helper_prefix}{operator_helper}")
-        if container_functions:
-            self._register_container_functions(
-                name,
-                container_functions,
-                scope_index=scope_index,
-            )
         attribute_aliases = self.attribute_alias_scopes[scope_index]
         for key in tuple(attribute_aliases):
             if key[0] == name:
@@ -2193,7 +2086,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     ) -> None:
         self.attribute_alias_scopes[scope_index][key] = builtin
         synthetic_name = self._attribute_container_name(key)
-        self.container_alias_scopes[scope_index][synthetic_name] = dict(container_aliases or {})
+        self.container_alias_scopes[scope_index][synthetic_name] = container_aliases or {}
         self.attribute_container_names[scope_index].add(synthetic_name)
         self.attribute_alias_scopes[scope_index].update(
             {(*key, *path): nested_builtin for path, nested_builtin in (attribute_aliases or {}).items()}
@@ -2202,11 +2095,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.attribute_function_names[scope_index].add(function_name)
         self._bind_name(function_name, None, scope_index=scope_index)
         if function_summary is not None:
-            self._register_function_summary(
-                function_name,
-                function_summary,
-                scope_index=scope_index,
-            )
+            self.function_summary_scopes[scope_index][function_name] = function_summary
 
     def _remove_name_binding(self, name: str, *, scope_index: int = -1) -> None:
         self._bind_name(name, None, defined=False, scope_index=scope_index)
@@ -2278,11 +2167,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 {(target.id, *path): nested_builtin for path, nested_builtin in (attribute_aliases or {}).items()}
             )
             if function_summary is not None:
-                self._register_function_summary(
-                    target.id,
-                    function_summary,
-                    scope_index=scope_index,
-                )
+                self.function_summary_scopes[scope_index][target.id] = function_summary
         elif isinstance(target, ast.Attribute):
             attribute_key = self._attribute_alias_key(target)
             if attribute_key is not None:
@@ -2317,8 +2202,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 )
             elif (target_path := self._container_target_path(target)) is not None:
                 container_name, raw_prefix = target_path
-                container = dict(self._lookup_container_alias(container_name))
-                function_container = dict(self._lookup_container_functions(container_name))
+                container = self._lookup_container_alias(container_name)
+                function_container = self._lookup_container_functions(container_name)
                 container_identity = self._lookup_container_identity(container_name)
                 prefixes = self._container_access_prefixes(container, raw_prefix) or (raw_prefix,)
                 container = {
@@ -2345,11 +2230,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 else:
                     for index in self._visible_scope_indexes(container_name):
                         self.container_alias_scopes[index][container_name] = container
-                        self._register_container_functions(
-                            container_name,
-                            function_container,
-                            scope_index=index,
-                        )
+                        self.container_function_scopes[index][container_name] = function_container
                         break
         elif isinstance(target, (ast.Tuple, ast.List)):
             for element in target.elts:
@@ -2559,77 +2440,77 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         else:
             self._bind_target(target, None)
 
-    def _bind_target_from_value(self, target: ast.AST, value: ast.AST, *, scope_index: int = -1) -> None:
-        if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
-            starred_index = next(
-                (index for index, element in enumerate(target.elts) if isinstance(element, ast.Starred)),
-                None,
-            )
-            if starred_index is not None:
-                trailing_count = len(target.elts) - starred_index - 1
-                for index, element in enumerate(target.elts[:starred_index]):
-                    if index < len(value.elts):
-                        self._bind_target_from_value(element, value.elts[index], scope_index=scope_index)
-                remainder_end = len(value.elts) - trailing_count if trailing_count else len(value.elts)
-                starred = target.elts[starred_index]
-                assert isinstance(starred, ast.Starred)
-                self._apply_binding_to_target(
-                    starred.value,
-                    self._sequence_binding(
-                        [self._binding_from_expression(element) for element in value.elts[starred_index:remainder_end]]
-                    ),
-                    scope_index=scope_index,
-                )
-                for offset, element in enumerate(target.elts[starred_index + 1 :]):
-                    value_index = remainder_end + offset
-                    if value_index < len(value.elts):
-                        self._bind_target_from_value(
-                            element,
-                            value.elts[value_index],
-                            scope_index=scope_index,
-                        )
-                return
-            for index, element in enumerate(target.elts):
-                if index < len(value.elts):
-                    self._bind_target_from_value(element, value.elts[index], scope_index=scope_index)
-                else:
-                    self._bind_target(element, None, scope_index=scope_index)
+    def _assignment_items(self, target: ast.AST, value: ast.AST) -> Iterator[tuple[ast.AST, ast.AST]]:
+        if not isinstance(target, (ast.Tuple, ast.List)) or not isinstance(value, (ast.Tuple, ast.List)):
+            yield target, value
             return
-        if isinstance(target, (ast.Tuple, ast.List)):
-            container = self._resolve_builtin_container(value)
-            function_container = self._resolve_function_container(value)
-            if container or function_container:
-                self._bind_destructured_target_from_container(
-                    target,
-                    container,
-                    function_container,
-                    scope_index=scope_index,
-                )
+        values = value.elts
+        cursor = 0
+        for index, item in enumerate(target.elts):
+            if isinstance(item, ast.Starred):
+                end = max(index, len(values) - (len(target.elts) - index - 1))
+                yield item.value, ast.List(elts=values[index:end], ctx=ast.Load())
+                cursor = end
             else:
-                self._bind_target(target, None, scope_index=scope_index)
-            return
+                element = values[cursor] if cursor < len(values) else ast.Constant(value=None)
+                cursor += 1
+                yield from self._assignment_items(item, element)
 
-        class_alias = self._is_class_name(value)
-        attribute_function_summaries = self._resolve_attribute_function_summaries(value)
+    def _assignment_value(self, value: ast.AST) -> _AssignmentValue:
+        return _AssignmentValue(
+            self._binding_from_expression(value),
+            self._container_expression_identity(value),
+            self._resolve_operator_helper(value),
+            self._function_summary_for_node(value),
+            self._is_class_name(value),
+            self._resolve_attribute_function_summaries(value),
+        )
+
+    def _bind_targets_from_value(self, targets: Iterable[ast.AST], value: ast.AST, *, scope_index: int = -1) -> None:
+        # Snapshot the complete RHS before writing any target, including indexed
+        # swaps. Projecting through a sequence would lose helpers and identities.
+        items = [pair for target in targets for pair in self._assignment_items(target, value)]
+        values: dict[ast.AST, _AssignmentValue] = {}
+        for _, expr in items:
+            if expr not in values:
+                values[expr] = self._assignment_value(expr)
+        for index, (item, expr) in enumerate(items):
+            resolved = values[expr]
+            # In p[0], q = cb, p the saved value is a reference to the list.
+            # A write to that list is visible through q, a rebinding of p isn't.
+            if (
+                index
+                and isinstance(expr, ast.Name)
+                and resolved.identity is not None
+                and self._lookup_container_identity(expr.id) == resolved.identity
+            ):
+                resolved = self._assignment_value(expr)
+            self._assign_value(item, resolved, scope_index)
+
+    def _assign_value(self, target: ast.AST, resolved: _AssignmentValue, scope_index: int) -> None:
+        binding = resolved.binding
+        if isinstance(target, (ast.Tuple, ast.List)):
+            self._bind_destructured_target_from_container(target, binding[2], binding[3], scope_index=scope_index)
+            return
         self._bind_target(
             target,
-            self._resolve_builtin(value),
-            builtins_module=self._is_builtins_namespace(value),
-            container_aliases=self._resolve_builtin_container(value),
-            container_identity=self._container_expression_identity(value),
-            constant_strings=self._constant_strings(value),
-            attribute_aliases=self._resolve_attribute_aliases(value),
-            callback_invoker=self._resolve_callback_invoker(value),
-            builtin_helper=self._resolve_builtin_helper(value),
-            operator_helper=self._resolve_operator_helper(value),
-            container_functions=self._resolve_function_container(value),
-            function_summary=self._function_summary_for_node(value),
+            binding[0],
+            builtins_module=binding[1],
+            container_aliases=binding[2],
+            container_identity=resolved.identity,
+            constant_strings=binding[4],
+            attribute_aliases=binding[5],
+            callback_invoker=binding[7],
+            builtin_helper=binding[6],
+            operator_helper=resolved.operator,
+            container_functions=binding[3],
+            function_summary=resolved.summary,
             scope_index=scope_index,
         )
         if isinstance(target, ast.Name):
-            if class_alias:
+            if resolved.class_alias:
                 self.builtins_module_aliases[scope_index].add(self._class_marker(target.id))
-            for path, summary in attribute_function_summaries.items():
+            for path, summary in resolved.methods.items():
                 key = (target.id, *path)
                 self._bind_attribute_key(
                     key,
@@ -2712,7 +2593,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._bind_target(target, None)
             return
         if len(elements) == 1:
-            self._bind_target_from_value(target, elements[0])
+            self._bind_targets_from_value((target,), elements[0])
             return
         self._bind_target_from_values(target, elements)
 
@@ -2815,129 +2696,61 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return bool(node.value)
         return None
 
-    @staticmethod
-    def _copy_alias_scopes(
-        scopes: list[dict[_ScopeKey, _ContainerValue]],
-    ) -> list[dict[_ScopeKey, _ContainerValue]]:
-        return [dict(scope) for scope in scopes]
+    def _snapshot_alias_state(self) -> _BuiltinAliasState:
+        return _BuiltinAliasState(
+            self.alias_scopes,
+            self.builtins_module_aliases,
+            self.defined_names,
+            self.container_alias_scopes,
+            self.container_function_scopes,
+            self.function_summary_scopes,
+            self.attribute_alias_scopes,
+            self.container_identity_scopes,
+        ).copy()
 
-    @staticmethod
-    def _copy_builtins_module_aliases(aliases: list[set[str]]) -> list[set[str]]:
-        return [set(scope) for scope in aliases]
+    def _restore_alias_state(self, state: _BuiltinAliasState) -> None:
+        (
+            self.alias_scopes,
+            self.builtins_module_aliases,
+            self.defined_names,
+            self.container_alias_scopes,
+            self.container_function_scopes,
+            self.function_summary_scopes,
+            self.attribute_alias_scopes,
+            self.container_identity_scopes,
+        ) = state.copy()
 
-    @staticmethod
-    def _copy_defined_names(defined_names: list[set[str]]) -> list[set[str]]:
-        return [set(scope) for scope in defined_names]
+    def _merge_alias_state_variants(self, original: _BuiltinAliasState, variants: list[_BuiltinAliasState]) -> None:
+        def first_alias(*aliases: str | None) -> str | None:
+            for alias in aliases:
+                if alias is not None:
+                    return alias
+            return None
 
-    @staticmethod
-    def _copy_container_alias_scopes(
-        scopes: list[dict[str, dict[tuple[object, ...], str | None]]],
-    ) -> list[dict[str, dict[tuple[object, ...], str | None]]]:
-        return [{name: dict(values) for name, values in scope.items()} for scope in scopes]
-
-    _copy_container_identity_scopes = _copy_alias_scopes
-
-    _copy_attribute_alias_scopes = _copy_alias_scopes
-
-    def _snapshot_alias_state(
-        self,
-    ) -> _BuiltinAliasState:
-        return (
-            self._copy_alias_scopes(self.alias_scopes),
-            self._copy_builtins_module_aliases(self.builtins_module_aliases),
-            self._copy_defined_names(self.defined_names),
-            self._copy_container_alias_scopes(self.container_alias_scopes),
-            self._copy_attribute_alias_scopes(self.attribute_alias_scopes),
-            self._copy_container_identity_scopes(self.container_identity_scopes),
-        )
-
-    def _restore_alias_state(
-        self,
-        state: _BuiltinAliasState,
-    ) -> None:
-        self.alias_scopes = self._copy_alias_scopes(state[0])
-        self.builtins_module_aliases = self._copy_builtins_module_aliases(state[1])
-        self.defined_names = self._copy_defined_names(state[2])
-        self.container_alias_scopes = self._copy_container_alias_scopes(state[3])
-        self.attribute_alias_scopes = self._copy_attribute_alias_scopes(state[4])
-        self.container_identity_scopes = self._copy_container_identity_scopes(state[5])
-
-    def _merge_alias_state_variants(
-        self,
-        original: _BuiltinAliasState,
-        variants: list[_BuiltinAliasState],
-    ) -> None:
-        merged_scopes = self._copy_alias_scopes(original[0])
-        for index, alias_scope in enumerate(merged_scopes):
-            names = set(alias_scope)
-            for variant_scopes, *_variant_state in variants:
-                names.update(variant_scopes[index])
-            for name in names:
-                candidates = [
-                    variant_scopes[index].get(name, original[0][index].get(name))
-                    for variant_scopes, *_variant_state in variants
-                ]
-                alias_scope[name] = next((candidate for candidate in candidates if candidate is not None), None)
-        self.alias_scopes = merged_scopes
+        # Keep possible aliases from any branch, but only trust definite assignments
+        # and container identities when every branch agrees.
+        self.alias_scopes = _merge_scopes(original.aliases, [v.aliases for v in variants], first_alias)
+        self.attribute_alias_scopes = _merge_scopes(original.attributes, [v.attributes for v in variants], first_alias)
         self.builtins_module_aliases = [
-            set().union(*(variant_modules[index] for _variant_scopes, variant_modules, *_variant_state in variants))
-            for index in range(len(original[1]))
+            set().union(*(v.modules[i] for v in variants)) for i in range(len(original.modules))
         ]
-        self.defined_names = [
-            set.intersection(
-                *(
-                    variant_defined_names[index]
-                    for _variant_scopes, _variant_modules, variant_defined_names, *_variant_state in variants
-                )
-            )
-            for index in range(len(original[2]))
-        ]
-        merged_containers = self._copy_container_alias_scopes(original[3])
-        for index, container_scope in enumerate(merged_containers):
-            names = set(container_scope)
-            for *_prefix, variant_containers, _variant_attributes, _variant_identities in variants:
-                names.update(variant_containers[index])
-            for name in names:
-                merged_values: dict[tuple[object, ...], str | None] = {}
-                for *_prefix, variant_containers, _variant_attributes, _variant_identities in variants:
-                    merged_values = self._merge_container_aliases(
-                        merged_values,
-                        variant_containers[index].get(name, original[3][index].get(name, {})),
-                    )
-                container_scope[name] = merged_values
-        self.container_alias_scopes = merged_containers
-        merged_attributes = self._copy_attribute_alias_scopes(original[4])
-        for index, attribute_scope in enumerate(merged_attributes):
-            attribute_keys = set(attribute_scope)
-            for *_prefix, variant_attributes, _variant_identities in variants:
-                attribute_keys.update(variant_attributes[index])
-            for attribute_key in attribute_keys:
-                candidates = [
-                    variant_attributes[index].get(attribute_key, original[4][index].get(attribute_key))
-                    for *_prefix, variant_attributes, _variant_identities in variants
-                ]
-                attribute_scope[attribute_key] = next(
-                    (candidate for candidate in candidates if candidate is not None),
-                    None,
-                )
-        self.attribute_alias_scopes = merged_attributes
-        merged_identities = self._copy_container_identity_scopes(original[5])
-        for index, identity_scope in enumerate(merged_identities):
-            names = set(identity_scope)
-            for *_prefix, variant_identities in variants:
-                names.update(variant_identities[index])
-            for name in names:
-                identity_candidates = [
-                    variant_identities[index].get(name, original[5][index].get(name))
-                    for *_prefix, variant_identities in variants
-                ]
-                identity_scope[name] = (
-                    identity_candidates[0]
-                    if identity_candidates
-                    and all(candidate == identity_candidates[0] for candidate in identity_candidates)
-                    else None
-                )
-        self.container_identity_scopes = merged_identities
+        self.defined_names = [set.intersection(*(v.defined[i] for v in variants)) for i in range(len(original.defined))]
+        self.container_alias_scopes = _merge_scopes(
+            original.containers,
+            [v.containers for v in variants],
+            self._merge_container_aliases,
+        )
+        self.container_function_scopes = _merge_scopes(
+            original.container_functions, [v.container_functions for v in variants], self._merge_container_functions
+        )
+        self.function_summary_scopes = _merge_scopes(
+            original.summaries, [v.summaries for v in variants], self._merge_function_summaries
+        )
+        self.container_identity_scopes = _merge_scopes(
+            original.identities,
+            [v.identities for v in variants],
+            lambda *ids: ids[0] if ids and ids.count(ids[0]) == len(ids) else None,
+        )
 
     def _visit_statements(self, statements: list[ast.stmt]) -> ast.stmt | None:
         for statement in statements:
@@ -3025,41 +2838,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def visit_Assign(self, node: ast.Assign) -> None:
         self.visit(node.value)
-        if len(node.targets) > 1 and not any(isinstance(target, (ast.Tuple, ast.List)) for target in node.targets):
-            builtin = self._resolve_builtin(node.value)
-            builtins_module = self._is_builtins_namespace(node.value)
-            container_aliases = self._resolve_builtin_container(node.value)
-            container_identity = self._container_expression_identity(node.value)
-            constant_strings = self._constant_strings(node.value)
-            attribute_aliases = self._resolve_attribute_aliases(node.value)
-            callback_invoker = self._resolve_callback_invoker(node.value)
-            builtin_helper = self._resolve_builtin_helper(node.value)
-            operator_helper = self._resolve_operator_helper(node.value)
-            container_functions = self._resolve_function_container(node.value)
-            function_summary = self._function_summary_for_node(node.value)
-            for target in node.targets:
-                self._bind_target(
-                    target,
-                    builtin,
-                    builtins_module=builtins_module,
-                    container_aliases=container_aliases,
-                    container_identity=container_identity,
-                    constant_strings=constant_strings,
-                    attribute_aliases=attribute_aliases,
-                    callback_invoker=callback_invoker,
-                    builtin_helper=builtin_helper,
-                    operator_helper=operator_helper,
-                    container_functions=container_functions,
-                    function_summary=function_summary,
-                )
-            return
-        for target in node.targets:
-            self._bind_target_from_value(target, node.value)
+        self._bind_targets_from_value(node.targets, node.value)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         if node.value is not None:
             self.visit(node.value)
-            self._bind_target_from_value(node.target, node.value)
+            self._bind_targets_from_value((node.target,), node.value)
         else:
             self._bind_target(node.target, None)
 
@@ -3102,7 +2886,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         scope_index = len(self.scope_kinds) - 1
         while scope_index > 0 and self.scope_kinds[scope_index] == "comprehension":
             scope_index -= 1
-        self._bind_target_from_value(node.target, node.value, scope_index=scope_index)
+        self._bind_targets_from_value((node.target,), node.value, scope_index=scope_index)
 
     def visit_Return(self, node: ast.Return) -> None:
         if node.value is not None:
@@ -3185,7 +2969,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._pop_scope()
         function_id = str(id(node))
         self.function_nodes[function_id] = node
-        self._register_function_summary(node.name, (effects, return_binding, ((function_id, 0),)))
+        self.function_summary_scopes[-1][node.name] = (effects, return_binding, ((function_id, 0),))
         if not self.deferred_annotations:
             annotation_bindings = {
                 name: self._binding_from_expression(annotation) for name, annotation in _function_annotations(node)
@@ -3422,7 +3206,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if len(key) > 1 and key[0] == receiver_name
             }
             container_aliases = {
-                key[1:]: dict(container)
+                key[1:]: container
                 for name, container in self.container_alias_scopes[-1].items()
                 if (key := self._attribute_container_key(name)) is not None and len(key) > 1 and key[0] == receiver_name
             }
@@ -3509,9 +3293,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if self._attribute_function_key(name) is None
         }
         class_containers = {
-            name: dict(container)
-            for name, container in self.container_alias_scopes[-1].items()
-            if name in class_aliases
+            name: container for name, container in self.container_alias_scopes[-1].items() if name in class_aliases
         }
         class_attributes = dict(self.attribute_alias_scopes[-1])
         method_nodes = {
@@ -3767,9 +3549,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if not elements or not isinstance(node.iter, (ast.List, ast.Tuple)):
             return
         if isinstance(body_terminal, ast.Break):
-            self._bind_target_from_value(node.target, elements[0])
+            self._bind_targets_from_value((node.target,), elements[0])
         elif not self._loop_body_may_break(node.body):
-            self._bind_target_from_value(node.target, elements[-1])
+            self._bind_targets_from_value((node.target,), elements[-1])
 
     def _visit_loop(self, node: ast.For | ast.AsyncFor) -> None:
         self.visit(node.iter)
@@ -4002,7 +3784,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 functions: dict[tuple[object, ...], tuple[tuple[str, int], ...]] = {}
                 for element in exact_elements:
                     self._restore_alias_state(initial_comprehension_state)
-                    self._bind_target_from_value(first_generator.target, element)
+                    self._bind_targets_from_value((first_generator.target,), element)
                     key_resolved, key = self._constant_container_key(owner.key)
                     if not key_resolved:
                         mapping_bindings = {}
@@ -4028,7 +3810,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 nested_function_containers = []
                 for element in exact_elements:
                     self._restore_alias_state(initial_comprehension_state)
-                    self._bind_target_from_value(first_generator.target, element)
+                    self._bind_targets_from_value((first_generator.target,), element)
                     sequence_bindings.append(self._binding_from_expression(result_nodes[0]))
                     nested_function_containers.append(self._resolve_function_container(result_nodes[0]))
                 self.comprehension_bindings[id(owner)] = self._sequence_binding(sequence_bindings)
@@ -4208,12 +3990,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         ):
             for name, identity in identity_scope.items():
                 if identity == container_identity:
-                    container_scope[name] = dict(container)
-                    self._register_container_functions(
-                        name,
-                        function_container,
-                        scope_index=scope_index,
-                    )
+                    container_scope[name] = container
+                    self.container_function_scopes[scope_index][name] = function_container
 
     def _bind_container_setitem_call(self, node: ast.Call) -> None:
         if not isinstance(node.func, ast.Attribute) or node.func.attr != "__setitem__" or node.keywords:
@@ -4280,8 +4058,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if node.func.attr == "update" and container_identity in self.mutable_mapping_identities:
             if len(node.args) > 1:
                 return
-            updates = self._resolve_builtin_container(node.args[0]) if node.args else {}
-            function_updates = self._resolve_function_container(node.args[0]) if node.args else {}
+            updates = dict(self._resolve_builtin_container(node.args[0])) if node.args else {}
+            function_updates = dict(self._resolve_function_container(node.args[0])) if node.args else {}
             for keyword in node.keywords:
                 if keyword.arg is None:
                     updates = self._merge_container_aliases(
@@ -4352,8 +4130,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._replace_mapping_container_entries(container, {}, {keys[-1]})
             self._replace_mapping_container_entries(function_container, {}, {keys[-1]})
         elif node.func.attr == "update" and len(node.args) <= 1:
-            replacement = self._resolve_builtin_container(node.args[0]) if node.args else {}
-            replacement_functions = self._resolve_function_container(node.args[0]) if node.args else {}
+            replacement = dict(self._resolve_builtin_container(node.args[0])) if node.args else {}
+            replacement_functions = dict(self._resolve_function_container(node.args[0])) if node.args else {}
             for keyword in node.keywords:
                 if keyword.arg is None:
                     replacement = self._merge_container_aliases(
