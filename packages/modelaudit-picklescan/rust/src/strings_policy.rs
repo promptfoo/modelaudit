@@ -22,13 +22,6 @@ pub(crate) const BASE64_CASEFOLD_DANGEROUS_SEEDS: &[&[u8]] = &[
     b"os.s", b"eval", b"exec", b"__im", b"__la", b"subp", b"syst", b"geta",
 ];
 
-pub(crate) struct ModuleAttrPattern {
-    pub(crate) module: &'static str,
-    pub(crate) attr: &'static str,
-    pub(crate) label: &'static str,
-    pub(crate) prefix: bool,
-}
-
 pub(crate) const CALL_LIKE_PATTERNS: &[(&str, &str)] = &[
     ("base64.b64decode", "base64.b64decode"),
     ("compile", "compile("),
@@ -36,25 +29,10 @@ pub(crate) const CALL_LIKE_PATTERNS: &[(&str, &str)] = &[
     ("exec", "exec("),
 ];
 
-pub(crate) const MODULE_ATTR_PATTERNS: &[ModuleAttrPattern] = &[
-    ModuleAttrPattern {
-        module: "os",
-        attr: "system",
-        label: "os.system",
-        prefix: false,
-    },
-    ModuleAttrPattern {
-        module: "os",
-        attr: "popen",
-        label: "os.popen",
-        prefix: false,
-    },
-    ModuleAttrPattern {
-        module: "os",
-        attr: "spawn",
-        label: "os.spawn*",
-        prefix: true,
-    },
+pub(crate) const OS_CALL_PATTERNS: &[(&str, bool, &str)] = &[
+    ("system", false, "os.system"),
+    ("popen", false, "os.popen"),
+    ("spawn", true, "os.spawn*"),
 ];
 
 pub(crate) const SUBPROCESS_CALL_NEEDLES: &[&str] = &[
@@ -78,11 +56,14 @@ pub(crate) const PICKLE_LOADER_NEEDLES: &[&str] = &[
 pub(crate) const COPYREG_EXTENSION_NEEDLES: &[&str] =
     &["copyreg.add_extension", "copyreg.remove_extension"];
 
+// Preserve reporting order. Popen triggers both its own and the process label.
 pub(crate) const GETATTR_TARGET_PATTERNS: &[(&str, &str)] = &[
     ("system", "getattr system"),
     ("exec", "getattr exec"),
     ("eval", "getattr eval"),
     ("popen", "getattr popen"),
+    ("popen", "getattr process call"),
+    ("spawn", "getattr process call"),
+    ("call", "getattr process call"),
+    ("run", "getattr process call"),
 ];
-
-pub(crate) const GETATTR_PROCESS_TARGETS: &[&str] = &["spawn", "call", "run", "popen"];
