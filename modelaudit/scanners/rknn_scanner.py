@@ -78,10 +78,6 @@ class RknnScanner(BaseScanner):
         self.max_scan_bytes = int(self.config.get("rknn_max_scan_bytes", MAX_SCAN_BYTES))
         self.max_extracted_strings = int(self.config.get("rknn_max_extracted_strings", MAX_EXTRACTED_STRINGS))
 
-    @staticmethod
-    def _has_rknn_signature(prefix: bytes) -> bool:
-        return prefix.startswith(RKNN_MAGIC)
-
     @classmethod
     def can_handle(cls, path: str) -> bool:
         if not os.path.isfile(path):
@@ -98,7 +94,7 @@ class RknnScanner(BaseScanner):
         except OSError:
             return False
 
-        return cls._has_rknn_signature(prefix)
+        return prefix.startswith(RKNN_MAGIC)
 
     def scan(self, path: str) -> ScanResult:
         result = self._run_preflight_checks(path)
@@ -114,7 +110,7 @@ class RknnScanner(BaseScanner):
             result.finish(success=False)
             return result
 
-        if not self._has_rknn_signature(payload[:MAX_SIGNATURE_BYTES]):
+        if not payload.startswith(RKNN_MAGIC):
             result.add_check(
                 name="RKNN Header Signature",
                 passed=False,
@@ -145,78 +141,36 @@ class RknnScanner(BaseScanner):
             result.finish(success=False)
             return result
 
-        structural_magic_count = self._count_structural_magic(payload)
-        if structural_magic_count > 2:
-            result.add_check(
-                name="RKNN Structural Integrity",
-                passed=False,
-                message="Unexpectedly many RKNN structural magic headers found; possible tampering",
-                severity=IssueSeverity.WARNING,
-                location=path,
-                details={"structural_magic_count": structural_magic_count},
-            )
-        else:
-            result.add_check(
-                name="RKNN Structural Integrity",
-                passed=True,
-                message="RKNN container header layout appears consistent",
-                location=path,
-            )
+        # Byte regex word boundaries use exactly ASCII letters, digits and
+        # underscore. An identifier such as RKNN_OP_NNBG is not a header.
+        headers = payload.count(RKNN_MAGIC)
+        if headers > 2:
+            headers = sum(1 for _ in re.finditer(rb"\bRKNN\b", payload))
+        result.add_check(
+            name="RKNN Structural Integrity",
+            passed=headers <= 2,
+            message=(
+                "Unexpectedly many RKNN structural magic headers found; possible tampering"
+                if headers > 2
+                else "RKNN container header layout appears consistent"
+            ),
+            severity=IssueSeverity.WARNING if headers > 2 else None,
+            location=path,
+            details={"structural_magic_count": headers} if headers > 2 else None,
+        )
 
-        extracted_strings, strings_truncated = self._extract_strings(payload)
+        extracted_strings, strings_truncated = extract_bounded_printable_strings(
+            payload, PRINTABLE_TEXT_PATTERN, self.max_extracted_strings
+        )
         record_string_budget(
             result, path, "RKNN", len(extracted_strings), strings_truncated, self.max_extracted_strings
         )
 
-        self._check_path_references(path, extracted_strings, result)
-        self._check_command_and_network_indicators(path, extracted_strings, result)
-        self._check_obfuscated_payload_hints(path, extracted_strings, result)
-
+        self._check_metadata(path, extracted_strings, result)
         result.finish(
             success=result.metadata.get("scan_outcome") != INCONCLUSIVE_SCAN_OUTCOME and not result.has_errors,
         )
         return result
-
-    @staticmethod
-    def _count_structural_magic(payload: bytes) -> int:
-        """Count RKNN magic bytes that appear as structural headers.
-
-        RKNN files legitimately contain two structural magic markers (file
-        header + FlatBuffer header) plus occurrences inside JSON metadata
-        strings like ``RKNN_OP_NNBG``.  Only count magic bytes that are
-        NOT part of a longer ASCII identifier (i.e. not preceded or followed
-        by an alphanumeric/underscore character).
-        """
-        count = 0
-        idx = 0
-        while True:
-            pos = payload.find(RKNN_MAGIC, idx)
-            if pos == -1:
-                break
-            before_ok = pos == 0 or payload[pos - 1 : pos] not in (
-                b"_",
-                *[bytes([c]) for c in range(ord("A"), ord("Z") + 1)],
-                *[bytes([c]) for c in range(ord("a"), ord("z") + 1)],
-                *[bytes([c]) for c in range(ord("0"), ord("9") + 1)],
-            )
-            after_pos = pos + len(RKNN_MAGIC)
-            after_ok = after_pos >= len(payload) or payload[after_pos : after_pos + 1] not in (
-                b"_",
-                *[bytes([c]) for c in range(ord("A"), ord("Z") + 1)],
-                *[bytes([c]) for c in range(ord("a"), ord("z") + 1)],
-                *[bytes([c]) for c in range(ord("0"), ord("9") + 1)],
-            )
-            if before_ok and after_ok:
-                count += 1
-            idx = pos + 4
-        return count
-
-    def _extract_strings(self, payload: bytes) -> tuple[list[str], bool]:
-        return extract_bounded_printable_strings(
-            payload,
-            PRINTABLE_TEXT_PATTERN,
-            self.max_extracted_strings,
-        )
 
     _is_public_ip = staticmethod(_is_public_ip)
 
@@ -233,70 +187,58 @@ class RknnScanner(BaseScanner):
     def _snippet(text: str, max_chars: int = 180) -> str:
         return redact_evidence_string(text, max_chars=max_chars)
 
-    def _check_path_references(self, path: str, extracted_strings: list[str], result: ScanResult) -> None:
-        risky_references: list[dict[str, str]] = []
-        for text in extracted_strings:
-            scan_text = self._metadata_value_for_scanning(text)
-            if not scan_text:
-                continue
-
-            if TRAVERSAL_PATH_PATTERN.search(scan_text):
-                risky_references.append({"reference": self._snippet(scan_text), "type": "filesystem_path"})
-                continue
-            if REAL_FS_PREFIX_PATTERN.search(scan_text):
-                # Short strings matching ~/ are likely binary noise, not real
-                # home-directory references — require a minimum length.
-                if scan_text.startswith("~/") and len(scan_text) < 8:
-                    continue
-                risky_references.append({"reference": self._snippet(scan_text), "type": "filesystem_path"})
-                continue
-            if URL_PATTERN.search(scan_text):
-                risky_references.append({"reference": self._snippet(scan_text), "type": "url_reference"})
-
-        if risky_references:
-            result.add_check(
-                name="RKNN Path Reference Validation",
-                passed=False,
-                message="Suspicious file/URL references detected in RKNN metadata text",
-                severity=IssueSeverity.WARNING,
-                location=path,
-                details={"references": risky_references[:10]},
-            )
-        else:
-            result.add_check(
-                name="RKNN Path Reference Validation",
-                passed=True,
-                message="No suspicious path or URL references detected in extracted metadata text",
-                location=path,
-            )
-
-    def _check_command_and_network_indicators(
-        self,
-        path: str,
-        extracted_strings: list[str],
-        result: ScanResult,
-    ) -> None:
+    def _check_metadata(self, path: str, strings: list[str], result: ScanResult) -> None:
+        references: list[dict[str, str]] = []
         command_hits: list[str] = []
         command_network_hits: list[str] = []
+        obfuscated_hits: list[str] = []
 
-        for text in extracted_strings:
-            scan_text = self._metadata_value_for_scanning(text)
-            if not scan_text:
+        for raw in strings:
+            text = self._metadata_value_for_scanning(raw)
+            if not text:
                 continue
+            url = URL_PATTERN.search(text)
+            if len(references) < 10:
+                # Traversal always wins. Ignore short ~/ prefixes common in binary noise.
+                traversal = TRAVERSAL_PATH_PATTERN.search(text)
+                if traversal or REAL_FS_PREFIX_PATTERN.search(text):
+                    if traversal or not text.startswith("~/") or len(text) >= 8:
+                        references.append({"reference": self._snippet(text), "type": "filesystem_path"})
+                elif url:
+                    references.append({"reference": self._snippet(text), "type": "url_reference"})
 
-            command_match = COMMAND_PATTERN.search(scan_text)
-            if not command_match:
-                continue
+            # A command only correlates with network evidence in the same fragment.
+            command = COMMAND_PATTERN.search(text)
+            if command and len(command_network_hits) < 5:
+                network = (
+                    url
+                    or NETWORK_CONTEXT_PATTERN.search(text)
+                    or any(self._is_public_ip(candidate) for candidate in IP_PATTERN.findall(text))
+                )
+                examples = command_network_hits if network else command_hits
+                if len(examples) < 5:
+                    examples.append(self._snippet(text))
 
-            snippet = self._snippet(scan_text)
-            has_network_context = bool(NETWORK_CONTEXT_PATTERN.search(scan_text) or URL_PATTERN.search(scan_text))
-            has_public_ip = any(self._is_public_ip(candidate) for candidate in IP_PATTERN.findall(scan_text))
+            if (
+                len(obfuscated_hits) < 5
+                and BASE64_BLOB_PATTERN.search(text)
+                and DECODE_CONTEXT_PATTERN.search(text)
+                and (command or EXEC_CONTEXT_PATTERN.search(text))
+            ):
+                obfuscated_hits.append(self._snippet(text))
 
-            if has_network_context or has_public_ip:
-                command_network_hits.append(snippet)
-            else:
-                command_hits.append(snippet)
-
+        result.add_check(
+            name="RKNN Path Reference Validation",
+            passed=not references,
+            message=(
+                "Suspicious file/URL references detected in RKNN metadata text"
+                if references
+                else "No suspicious path or URL references detected in extracted metadata text"
+            ),
+            severity=IssueSeverity.WARNING if references else None,
+            location=path,
+            details={"references": references} if references else None,
+        )
         if command_network_hits:
             result.add_check(
                 name="RKNN Command and Network Indicator Correlation",
@@ -305,7 +247,7 @@ class RknnScanner(BaseScanner):
                 severity=IssueSeverity.CRITICAL,
                 location=path,
                 details={
-                    "examples": command_network_hits[:5],
+                    "examples": command_network_hits,
                     "signal_type": "command_and_network",
                     "same_fragment_correlation": True,
                 },
@@ -317,7 +259,7 @@ class RknnScanner(BaseScanner):
                 message="Command execution indicators detected in RKNN metadata text",
                 severity=IssueSeverity.WARNING,
                 location=path,
-                details={"examples": command_hits[:5], "signal_type": "command_only"},
+                details={"examples": command_hits, "signal_type": "command_only"},
             )
         else:
             result.add_check(
@@ -327,32 +269,15 @@ class RknnScanner(BaseScanner):
                 location=path,
             )
 
-    def _check_obfuscated_payload_hints(self, path: str, extracted_strings: list[str], result: ScanResult) -> None:
-        obfuscated_hits: list[str] = []
-
-        for text in extracted_strings:
-            scan_text = self._metadata_value_for_scanning(text)
-            if not BASE64_BLOB_PATTERN.search(scan_text):
-                continue
-            if not DECODE_CONTEXT_PATTERN.search(scan_text):
-                continue
-            if not (EXEC_CONTEXT_PATTERN.search(scan_text) or COMMAND_PATTERN.search(scan_text)):
-                continue
-            obfuscated_hits.append(self._snippet(scan_text))
-
-        if obfuscated_hits:
-            result.add_check(
-                name="RKNN Obfuscated Payload Indicators",
-                passed=False,
-                message="Possible encoded payload markers found with decode/exec context",
-                severity=IssueSeverity.WARNING,
-                location=path,
-                details={"examples": obfuscated_hits[:5]},
-            )
-        else:
-            result.add_check(
-                name="RKNN Obfuscated Payload Indicators",
-                passed=True,
-                message="No encoded payload markers found in executable context",
-                location=path,
-            )
+        result.add_check(
+            name="RKNN Obfuscated Payload Indicators",
+            passed=not obfuscated_hits,
+            message=(
+                "Possible encoded payload markers found with decode/exec context"
+                if obfuscated_hits
+                else "No encoded payload markers found in executable context"
+            ),
+            severity=IssueSeverity.WARNING if obfuscated_hits else None,
+            location=path,
+            details={"examples": obfuscated_hits} if obfuscated_hits else None,
+        )
