@@ -10,6 +10,7 @@ import unicodedata
 import zipfile
 from bisect import bisect_right
 from collections.abc import Callable, Collection, Iterator, Mapping
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from operator import itemgetter
 from pathlib import Path, PurePosixPath
@@ -42,8 +43,6 @@ _CLEARTEXT_CLOUD_ERROR = "Cleartext cloud storage URL is not supported"
 _CACHE_ENTRY_NAMESPACE = ".entries-v2"
 
 _CLOUD_CONTENT_SNIFF_BYTES = 8 * 1024
-_TFLITE_MAGIC_OFFSET = 4
-_TFLITE_MAGIC_BYTES = b"TFL3"
 _MSGPACK_CONTAINER_MARKERS = frozenset((*range(0x80, 0x90), 0xDE, 0xDF))
 _MAX_CLOUD_METADATA_ERROR_SAMPLES = 3
 _MAX_CLOUD_METADATA_ERROR_DISPLAY_CHARS = 512
@@ -1130,6 +1129,24 @@ class _CloudDownloadBudget:
             self._check_size(size)
         return size
 
+    def complete_pickle_probe(self, fs: Any, file_url: str, file_info: dict[str, Any]) -> bytes | None:
+        """Extend a provisional route only when the end fits the budget and agrees with the listing."""
+        size = _get_cloud_content_size_for_routing(fs, file_url)
+        needed = size - len(self._prefixes.get(file_url, b""))
+        if not 0 <= needed <= self.remaining_bytes:
+            return None
+        try:
+            reported = _parse_size_value(file_info.get("size"))
+        except (TypeError, ValueError):
+            reported = None
+        if reported is not None and reported > size:
+            return None
+
+        # If possible, read through the reported end to catch a stale or underreported size.
+        limit = size + 1 if needed < self.remaining_bytes else size
+        probe = _read_cloud_content(fs, file_url, limit, self)
+        return probe if len(probe) == size else None
+
     def classification_error(self, file_url: str) -> ValueError:
         """Build an error for an inconclusive budget-limited probe."""
         return ValueError(
@@ -1276,10 +1293,8 @@ def _detect_cloud_shared_skip_filter_route(
     fs: Any,
     file_url: str,
     prefix: bytes,
-    size: int,
-    *,
-    size_is_known: bool,
-    sniff_budget: _CloudDownloadBudget | None = None,
+    size: int | None,
+    sniff_budget: _CloudDownloadBudget | None,
 ) -> str | None:
     """Route skipped cloud objects through the same bounded detector as local skips."""
     from modelaudit.utils.file.detection import (
@@ -1299,12 +1314,10 @@ def _detect_cloud_shared_skip_filter_route(
 
     probe_size = _CLOUD_CONTENT_SNIFF_BYTES
     is_llamafile_candidate = _is_supported_llamafile_executable_header(prefix[:4])
-    normalized_prefix = prefix.lstrip()
-    if normalized_prefix.startswith(b"\xef\xbb\xbf"):
-        normalized_prefix = normalized_prefix[3:].lstrip()
+    normalized_prefix = prefix.lstrip().removeprefix(b"\xef\xbb\xbf").lstrip()
     if normalized_prefix.startswith((b"{", b"[")):
         probe_size = max(probe_size, MXNET_SYMBOL_SIGNATURE_READ_BYTES + 1)
-    if not normalized_prefix and not size_is_known:
+    if not normalized_prefix and size is None:
         probe_size = max(
             probe_size,
             JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES + 1,
@@ -1320,40 +1333,30 @@ def _detect_cloud_shared_skip_filter_route(
         probe_size = max(probe_size, _XML_MODEL_SIGNATURE_READ_BYTES)
     if is_llamafile_candidate:
         size = _get_cloud_content_size_for_routing(fs, file_url)
-        size_is_known = True
         probe_size = max(probe_size, LLAMAFILE_ROUTE_SCAN_BYTES)
 
-    if size_is_known:
-        probe_size = min(size, probe_size)
-
-    probe_read_size = probe_size if size_is_known else probe_size + 1
+    probe_read_size = min(size, probe_size) if size is not None else probe_size + 1
     probe = prefix
     if len(probe) < probe_read_size:
         probe = _read_cloud_content(fs, file_url, probe_read_size, sniff_budget)
     if (
-        not size_is_known
+        size is None
         and len(probe) < probe_read_size
         and (sniff_budget is None or file_url in sniff_budget._complete_prefixes)
     ):
         size = len(probe)
-        size_is_known = True
-
-    tail: bytes | None = None
-    tail_offset: int | None = None
-    if size_is_known and size > LLAMAFILE_ROUTE_SCAN_BYTES and is_llamafile_candidate:
-        tail_size = min(size, LLAMAFILE_ROUTE_TAIL_SCAN_BYTES)
-        tail_offset = size - tail_size
-        tail = _read_cloud_content(fs, file_url, tail_size, sniff_budget, offset=tail_offset)
 
     basename = _cloud_probe_basename(file_url)
     with tempfile.TemporaryDirectory(prefix="modelaudit_cloud_probe_") as temp_dir:
         probe_path = Path(temp_dir) / Path(basename).name
         with probe_path.open("wb") as handle:
             handle.write(probe)
-            if tail is not None and tail_offset is not None:
+            if is_llamafile_candidate and size is not None and size > LLAMAFILE_ROUTE_SCAN_BYTES:
+                tail_size = min(size, LLAMAFILE_ROUTE_TAIL_SCAN_BYTES)
+                tail_offset = size - tail_size
                 handle.seek(tail_offset)
-                handle.write(tail)
-            if size_is_known and size > probe_path.stat().st_size:
+                handle.write(_read_cloud_content(fs, file_url, tail_size, sniff_budget, offset=tail_offset))
+            if size is not None and size > probe_path.stat().st_size:
                 handle.truncate(size)
 
         detected_format = detect_file_format_for_skip_filter(str(probe_path))
@@ -1364,40 +1367,48 @@ def _detect_cloud_mxnet_symbol_route(
     fs: Any,
     file_url: str,
     prefix: bytes,
-    size: int,
-    *,
-    size_is_known: bool,
-    sniff_budget: _CloudDownloadBudget | None = None,
+    size: int | None,
+    sniff_budget: _CloudDownloadBudget | None,
 ) -> str | None:
     """Return a bounded MXNet JSON route for a suffix-skipped remote object."""
     from modelaudit.utils.file.detection import MXNET_SYMBOL_SIGNATURE_READ_BYTES, _detect_mxnet_symbol_prefix_route
 
-    normalized_prefix = prefix[3:] if prefix.startswith(b"\xef\xbb\xbf") else prefix
+    normalized_prefix = prefix.removeprefix(b"\xef\xbb\xbf")
     if not normalized_prefix.lstrip().startswith(b"{"):
         return None
 
     max_probe_size = MXNET_SYMBOL_SIGNATURE_READ_BYTES + 1
-    if size_is_known:
+    if size is not None:
         max_probe_size = min(size, max_probe_size)
     mxnet_probe = _read_cloud_content(fs, file_url, max_probe_size, sniff_budget)
-    mxnet_probe = mxnet_probe[3:] if mxnet_probe.startswith(b"\xef\xbb\xbf") else mxnet_probe
-    if len(mxnet_probe) > MXNET_SYMBOL_SIGNATURE_READ_BYTES:
-        return _detect_mxnet_symbol_prefix_route(
-            mxnet_probe[:MXNET_SYMBOL_SIGNATURE_READ_BYTES],
-            fail_closed_without_hint=True,
+    mxnet_probe = mxnet_probe.removeprefix(b"\xef\xbb\xbf")
+    if size is not None:
+        partial = size > len(mxnet_probe)
+    else:
+        partial = len(mxnet_probe) >= max_probe_size or (
+            sniff_budget is not None and file_url not in sniff_budget._complete_prefixes
         )
     return _detect_mxnet_symbol_prefix_route(
-        mxnet_probe,
-        sample_is_prefix=(size_is_known and size > len(mxnet_probe))
-        or (
-            not size_is_known
-            and (
-                len(mxnet_probe) >= max_probe_size
-                or (sniff_budget is not None and file_url not in sniff_budget._complete_prefixes)
-            )
-        ),
+        mxnet_probe[:MXNET_SYMBOL_SIGNATURE_READ_BYTES],
+        sample_is_prefix=partial or len(mxnet_probe) > MXNET_SYMBOL_SIGNATURE_READ_BYTES,
         fail_closed_without_hint=True,
     )
+
+
+@contextmanager
+def _cloud_zip_source(fs: Any, file_url: str, budget: _CloudDownloadBudget | None) -> Iterator[Any]:
+    """Prefer a complete cached prefix and charge random access only for missing ranges."""
+    if budget is None:
+        with fs.open(file_url, "rb") as stream:
+            yield stream
+        return
+    size = _get_cloud_content_size_for_routing(fs, file_url)
+    cached = budget._prefixes.get(file_url, b"")
+    if size <= len(cached):
+        yield io.BytesIO(cached[:size])
+    else:
+        with fs.open(file_url, "rb") as stream:
+            yield _BudgetedCloudContentReader(stream, budget, file_url, size)
 
 
 def _detect_cloud_content_route_format(
@@ -1413,8 +1424,10 @@ def _detect_cloud_content_route_format(
         if sniff_budget is not None:
             sniff_budget.require_classification_capacity(file_url)
         return None
-    size = len(prefix)
-    size_is_known = (file_url in sniff_budget._complete_prefixes) if sniff_budget is not None else size < prefix_limit
+    complete_prefix = (
+        file_url in sniff_budget._complete_prefixes if sniff_budget is not None else len(prefix) < prefix_limit
+    )
+    size = len(prefix) if complete_prefix else None
 
     from modelaudit.utils.file.detection import (
         PICKLE_ROUTING_INCONCLUSIVE_FORMAT,
@@ -1424,8 +1437,8 @@ def _detect_cloud_content_route_format(
         _is_content_routed_lightgbm_signature,
         _is_keras_zip_archive_content,
         _looks_like_proto0_or_1_pickle,
+        _looks_like_tflite_header,
         _looks_like_uncompressed_tar_header,
-        detect_format_from_magic_bytes,
     )
     from modelaudit.utils.file.filtering import _zip_archive_has_scannable_content
 
@@ -1438,119 +1451,51 @@ def _detect_cloud_content_route_format(
     if _is_content_routed_lightgbm_signature(prefix):
         return "lightgbm"
 
-    mxnet_route = _detect_cloud_mxnet_symbol_route(
-        fs,
-        file_url,
-        prefix,
-        size,
-        size_is_known=size_is_known,
-        sniff_budget=sniff_budget,
-    )
+    mxnet_route = _detect_cloud_mxnet_symbol_route(fs, file_url, prefix, size, sniff_budget)
     if mxnet_route is not None:
         return mxnet_route
 
-    from ._routing import _is_remote_safetensors_candidate
+    from ._routing import _detect_remote_magic, _is_remote_safetensors_candidate
 
     if _is_remote_safetensors_candidate(
         prefix,
-        size if size_is_known else None,
+        size,
         lambda max_bytes: _read_cloud_content(fs, file_url, max_bytes, sniff_budget),
     ):
         return "safetensors"
 
     if _could_start_proto0_or_1_pickle(prefix):
-        max_probe_size = min(size, PROTO0_1_MAX_PROBE_BYTES) if size_is_known else PROTO0_1_MAX_PROBE_BYTES
+        max_probe_size = min(size, PROTO0_1_MAX_PROBE_BYTES) if size is not None else PROTO0_1_MAX_PROBE_BYTES
         pickle_probe = _read_cloud_content(fs, file_url, max_probe_size, sniff_budget)
         if _looks_like_proto0_or_1_pickle(
             pickle_probe,
-            sample_is_prefix=(not size_is_known and len(pickle_probe) >= max_probe_size) or size > len(pickle_probe),
+            sample_is_prefix=(size is None and len(pickle_probe) >= max_probe_size) or len(prefix) > len(pickle_probe),
         ):
             return "pickle"
 
-    detected_format = detect_format_from_magic_bytes(
-        prefix[:4],
-        prefix[:8],
-        prefix[:16],
-        max(size, len(prefix)),
-        None,
-        pickle_probe_sample=prefix,
-        pickle_probe_is_prefix=not size_is_known,
-    )
-    if (
-        sniff_budget is not None
-        and not size_is_known
-        and detected_format in {"pickle", PICKLE_ROUTING_INCONCLUSIVE_FORMAT}
-    ):
-        cached_prefix = sniff_budget._prefixes.get(file_url, b"")
+    detected_format = _detect_remote_magic(prefix, sample_is_prefix=size is None)
+    if sniff_budget is not None and size is None and detected_format in {"pickle", PICKLE_ROUTING_INCONCLUSIVE_FORMAT}:
         try:
-            proven_size = _get_cloud_content_size_for_routing(fs, file_url)
+            complete = sniff_budget.complete_pickle_probe(fs, file_url, file_info)
         except ValueError:
+            # An optional read failure must not discard a positive prefix detection.
             if detected_format != "pickle":
                 raise
-            proven_size = None
-        if (
-            proven_size is not None
-            and proven_size >= len(cached_prefix)
-            and proven_size - len(cached_prefix) <= sniff_budget.remaining_bytes
-        ):
-            try:
-                reported_size = _parse_size_value(file_info.get("size"))
-            except (TypeError, ValueError):
-                reported_size = None
-            size_proof_is_contradicted = reported_size is not None and reported_size > proven_size
-            if not size_proof_is_contradicted:
-                remaining_probe_bytes = proven_size - len(cached_prefix)
-                complete_probe_limit = proven_size + int(remaining_probe_bytes < sniff_budget.remaining_bytes)
-                try:
-                    complete_probe = _read_cloud_content(fs, file_url, complete_probe_limit, sniff_budget)
-                except ValueError:
-                    if detected_format != "pickle":
-                        raise
-                else:
-                    if len(complete_probe) != proven_size:
-                        return detected_format
-                    prefix = complete_probe
-                    size = proven_size
-                    size_is_known = True
-                    detected_format = detect_format_from_magic_bytes(
-                        prefix[:4],
-                        prefix[:8],
-                        prefix[:16],
-                        size,
-                        None,
-                        pickle_probe_sample=prefix,
-                        pickle_probe_is_prefix=False,
-                    )
-    if (
-        detected_format == "unknown"
-        and prefix[_TFLITE_MAGIC_OFFSET : _TFLITE_MAGIC_OFFSET + len(_TFLITE_MAGIC_BYTES)] == _TFLITE_MAGIC_BYTES
-    ):
+            return detected_format
+        if complete is None:
+            return detected_format
+        prefix, size = complete, len(complete)
+        detected_format = _detect_remote_magic(prefix, sample_is_prefix=False)
+
+    if detected_format == "unknown" and _looks_like_tflite_header(prefix):
         return "tflite"
     if detected_format == "zip":
         incomplete_stream_reads = sniff_budget.incomplete_stream_reads if sniff_budget is not None else 0
         try:
-            if sniff_budget is not None:
-                actual_size = _get_cloud_content_size_for_routing(fs, file_url)
-                cached_prefix = sniff_budget._prefixes.get(file_url, b"")
-                if actual_size <= len(cached_prefix):
-                    with zipfile.ZipFile(io.BytesIO(cached_prefix[:actual_size]), "r") as archive:
-                        return (
-                            "zip"
-                            if _is_keras_zip_archive_content(archive) or _zip_archive_has_scannable_content(archive)
-                            else None
-                        )
-            with fs.open(file_url, "rb") as remote_file:
-                zip_source = (
-                    remote_file
-                    if sniff_budget is None
-                    else _BudgetedCloudContentReader(remote_file, sniff_budget, file_url, actual_size)
-                )
-                with zipfile.ZipFile(zip_source, "r") as archive:
-                    return (
-                        "zip"
-                        if _is_keras_zip_archive_content(archive) or _zip_archive_has_scannable_content(archive)
-                        else None
-                    )
+            with _cloud_zip_source(fs, file_url, sniff_budget) as source, zipfile.ZipFile(source) as archive:
+                if _is_keras_zip_archive_content(archive) or _zip_archive_has_scannable_content(archive):
+                    return "zip"
+                return None
         except _CloudContentSniffBudgetExceeded as exc:
             assert sniff_budget is not None
             raise sniff_budget.classification_error(file_url) from exc
@@ -1564,16 +1509,9 @@ def _detect_cloud_content_route_format(
     if detected_format != "unknown":
         return detected_format
 
-    shared_detected_format = _detect_cloud_shared_skip_filter_route(
-        fs,
-        file_url,
-        prefix,
-        size,
-        size_is_known=size_is_known,
-        sniff_budget=sniff_budget,
-    )
+    shared_detected_format = _detect_cloud_shared_skip_filter_route(fs, file_url, prefix, size, sniff_budget)
     if shared_detected_format is None and sniff_budget is not None:
-        if size_is_known or (
+        if size is not None or (
             sniff_budget.remaining_bytes == 0
             and _get_cloud_content_size_for_routing(fs, file_url) == len(sniff_budget._prefixes.get(file_url, b""))
         ):
