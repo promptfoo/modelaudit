@@ -3257,6 +3257,15 @@ class TestJITScriptDetector:
         source = _padded_source(b"\x00\xff" + prefix, late_state)
         assert expected_pattern in _execution_patterns(source)
 
+    @pytest.mark.parametrize(("member", "should_detect"), [(b"open", True), (b"open_new", False)])
+    def test_late_update_checks_each_typed_member_independently(self, member: bytes, should_detect: bool) -> None:
+        source = _padded_source(
+            b"\x00\xffimport webbrowser as wb\n",
+            b"original = wb.open\nwb.__dict__.update(open_new=print, open=original)\n"
+            b"f = wb." + member + b"\nf('demo')\n",
+        )
+        assert ("Web browser launch detected" in _execution_patterns(source)) is should_detect
+
     def test_scan_model_detects_native_load_in_rebound_typed_member_self_write(self) -> None:
         source = _padded_source(
             b"\x00\xffimport ctypes as c\nimport webbrowser as wb\n", b"wb = c.cdll\nwb.open = wb.open\n"
