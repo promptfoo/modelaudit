@@ -362,3 +362,11 @@ def test_pdiparams_magic_bytes_validation_passes(tmp_path: Path) -> None:
     path.write_bytes(struct.pack("<4f", 1.0, -2.5, 3.14, 0.0))
 
     assert validate_file_type(str(path)), ".pdiparams should pass file type validation (no magic byte mismatch)"
+
+
+@pytest.mark.parametrize("prefix", [b"\xff" * 256, "中".encode() * 128])
+def test_regex_boundary_counts_decoded_characters(tmp_path: Path, prefix: bytes) -> None:
+    path = tmp_path / "weights.pdiparams"
+    path.write_bytes((prefix + b"base64.").rjust(1024 * 1024, b"\0") + b"b64decode")
+    result = PaddleScanner().scan(str(path))
+    assert [issue.details["pattern"] for issue in result.issues] == [r"base64\.b64decode"]
