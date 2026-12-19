@@ -1528,7 +1528,12 @@ _NAMESPACE_LOOKUP_DESCRIPTORS = frozenset(
     f"{prefix}.{method}" for prefix in ("dict", "builtins.dict") for method in _NAMESPACE_LOOKUP_METHODS
 )
 _NAMESPACE_WRITE_METHODS = frozenset({"__setitem__", "setdefault"})
-_NAMESPACE_MUTATION_METHODS = _NAMESPACE_WRITE_METHODS | frozenset({"pop", "__delitem__"})
+# Counts exclude the receiver even for unbound dict methods.
+_NAMESPACE_MUTATION_ARITIES = {"__setitem__": (2,), "setdefault": (1, 2), "pop": (1, 2), "__delitem__": (1,)}
+_NAMESPACE_MUTATION_METHODS = _NAMESPACE_MUTATION_ARITIES.keys()
+_DICT_UPDATE_DESCRIPTORS = frozenset(
+    f"{root}.{method}" for root in ("dict", "builtins.dict") for method in ("update", "__ior__")
+)
 _NAMESPACE_MUTATION_DESCRIPTORS = frozenset(
     f"{prefix}.{method}" for prefix in ("dict", "builtins.dict") for method in _NAMESPACE_MUTATION_METHODS
 )
@@ -2735,20 +2740,9 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             reset_to_canonical=reset_to_canonical,
         )
 
-    def _bind_name(self, name: str, resolved_names: _AliasValue) -> None:
-        previous_names, _found = _lookup_bound_alias(name, self.alias_scopes)
-        preserves_module_binding = (
-            isinstance(previous_names, frozenset)
-            and isinstance(resolved_names, frozenset)
-            and bool(previous_names & resolved_names)
-        )
-        if not preserves_module_binding:
-            self._shadow_member_bindings(-1, name)
-        self.alias_scopes[-1][name] = resolved_names
-        self._record_member_binding_name(name)
-
-    def _bind_name_in_scope(self, scope_index: int, name: str, resolved_names: _AliasValue) -> None:
-        previous_names, _found = _lookup_bound_alias(name, self.alias_scopes[: scope_index + 1])
+    def _bind_name(self, name: str, resolved_names: _AliasValue, *, scope_index: int = -1) -> None:
+        visible = self.alias_scopes if scope_index == -1 else self.alias_scopes[: scope_index + 1]
+        previous_names, _found = _lookup_bound_alias(name, visible)
         preserves_module_binding = (
             isinstance(previous_names, frozenset)
             and isinstance(resolved_names, frozenset)
@@ -2770,16 +2764,10 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         if not isinstance(resolved_names, frozenset):
             return resolved_names
         localized_names = set(resolved_names)
-        if _STATIC_INERT_CTYPES_LIBRARY_LOADER in localized_names:
-            localized_names.remove(_STATIC_INERT_CTYPES_LIBRARY_LOADER)
-            localized_names.add(
-                self._localized_instance_root_for_binding(_STATIC_INERT_CTYPES_LIBRARY_LOADER, local_name)
-            )
-        if _CTYPES_LIBRARY_LOADER_INSTANCE_ROOT in localized_names:
-            localized_names.remove(_CTYPES_LIBRARY_LOADER_INSTANCE_ROOT)
-            localized_names.add(
-                self._localized_instance_root_for_binding(_CTYPES_LIBRARY_LOADER_INSTANCE_ROOT, local_name)
-            )
+        for root in (_STATIC_INERT_CTYPES_LIBRARY_LOADER, _CTYPES_LIBRARY_LOADER_INSTANCE_ROOT):
+            if root in localized_names:
+                localized_names.remove(root)
+                localized_names.add(self._localized_instance_root_for_binding(root, local_name))
         if isinstance(value, ast.Call):
             call = _ResolvedCall.resolve(value, self.alias_scopes, self._locals_alias)
             for controller_root in call.controller_roots:
@@ -2805,30 +2793,6 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             f"{root_alias}.{member_suffix}" in _STATIC_OVERWRITABLE_HIGH_RISK_REFERENCES for root_alias in root_aliases
         )
 
-    def _bind_local_static_member_aliases(
-        self,
-        reference_name: str,
-        resolved_names: _AliasValue,
-        *,
-        eager_scope_index: int | None = None,
-    ) -> None:
-        local_names: set[tuple[int, str]] = set()
-        for scope_index, scope in enumerate(self.alias_scopes):
-            for local_name in tuple(scope):
-                if "." not in local_name:
-                    continue
-                root_name, member_suffix = local_name.split(".", maxsplit=1)
-                root_aliases, _found = _lookup_bound_alias(root_name, self.alias_scopes[: scope_index + 1])
-                if not isinstance(root_aliases, frozenset):
-                    continue
-                if any(f"{root_alias}.{member_suffix}" == reference_name for root_alias in root_aliases):
-                    local_names.add((scope_index, local_name))
-        for scope_index, local_name in local_names:
-            if eager_scope_index is None:
-                self._bind_name(local_name, resolved_names)
-            elif scope_index <= eager_scope_index:
-                self._bind_name_in_scope(scope_index, local_name, resolved_names)
-
     def _bind_member_reference(self, reference_name: str, resolved_names: _AliasValue) -> None:
         eager_scope_index = (
             self._comprehension_outer_scope_indices[-1]
@@ -2836,21 +2800,32 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             else None
         )
 
-        def bind_name(name: str, value: _AliasValue) -> None:
-            if eager_scope_index is not None:
-                self._bind_name_in_scope(eager_scope_index, name, value)
-            else:
-                self._bind_name(name, value)
-
+        scope_index = -1 if eager_scope_index is None else eager_scope_index
         if reference_name in _TRACKED_STATIC_MEMBER_REFERENCES:
-            bind_name(f"{_STATIC_CANONICAL_MEMBER_PREFIX}{reference_name}", resolved_names)
-        bind_name(reference_name, resolved_names)
-        if reference_name in _STATIC_OVERWRITABLE_HIGH_RISK_REFERENCES:
-            self._bind_local_static_member_aliases(
-                reference_name,
-                resolved_names,
-                eager_scope_index=eager_scope_index,
+            self._bind_name(
+                f"{_STATIC_CANONICAL_MEMBER_PREFIX}{reference_name}", resolved_names, scope_index=scope_index
             )
+        self._bind_name(reference_name, resolved_names, scope_index=scope_index)
+        if reference_name not in _STATIC_OVERWRITABLE_HIGH_RISK_REFERENCES:
+            return
+
+        # A local name substitutes just the first component. For example,
+        # ctypes.cdll.LoadLibrary can match c.cdll.LoadLibrary or loader.LoadLibrary.
+        roots = {reference_name[i + 1 :]: reference_name[:i] for i, ch in enumerate(reference_name) if ch == "."}
+        local_names: set[tuple[int, str]] = set()
+        for index, scope in enumerate(self.alias_scopes):
+            for name in scope:
+                local_root, _, suffix = name.partition(".")
+                if (root := roots.get(suffix)) is None:
+                    continue
+                aliases, _found = _lookup_bound_alias(local_root, self.alias_scopes[: index + 1])
+                if isinstance(aliases, frozenset) and root in aliases:
+                    local_names.add((index, name))
+        for index, name in local_names:
+            if eager_scope_index is None:
+                self._bind_name(name, resolved_names)
+            elif index <= eager_scope_index:
+                self._bind_name(name, resolved_names, scope_index=index)
 
     @staticmethod
     def _generator_direct_body_is_guaranteed(node: ast.GeneratorExp) -> bool:
@@ -3196,79 +3171,42 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         if node.keywords:
             return None
 
-        method_name: str
-        mapping_node: ast.AST
-        key_node: ast.AST
-        value_node: ast.AST | None
+        args = node.args
         if isinstance(node.func, ast.Attribute) and node.func.attr in _NAMESPACE_MUTATION_METHODS:
-            descriptor_name = _resolve_call_name(node.func)
-            resolved_descriptor_names = (
-                _apply_aliases(descriptor_name, self.alias_scopes) if descriptor_name is not None else None
-            )
-            is_descriptor = bool(
-                resolved_descriptor_names and resolved_descriptor_names & _NAMESPACE_MUTATION_DESCRIPTORS
-            )
-            method_name = node.func.attr
-            argument_offset = 1 if is_descriptor else 0
-            if method_name in {"__setitem__", "__delitem__"}:
-                expected_arg_counts = {3} if is_descriptor else {2}
-                if method_name == "__delitem__":
-                    expected_arg_counts = {2} if is_descriptor else {1}
-            else:
-                expected_arg_counts = {2, 3} if is_descriptor else {1, 2}
-            if len(node.args) not in expected_arg_counts:
-                return None
-            mapping_node = node.args[0] if is_descriptor else node.func.value
-            key_node = node.args[argument_offset]
-            value_node = (
-                node.args[argument_offset + 1]
-                if method_name in _NAMESPACE_WRITE_METHODS and len(node.args) > argument_offset + 1
-                else None
-            )
-        elif isinstance(node.func, ast.Name):
-            resolved_descriptor_names = self._resolve_reference_names(node.func)
-            for bound_method in ("__setitem__", "setdefault", "pop", "__delitem__"):
-                bound_roots = {
-                    resolved_name.removesuffix(f".__dict__.{bound_method}")
-                    for resolved_name in resolved_descriptor_names or frozenset()
-                    if resolved_name.endswith(f".__dict__.{bound_method}")
-                }
-                expected_lengths = {
-                    "__setitem__": {2},
-                    "setdefault": {1, 2},
-                    "pop": {1, 2},
-                    "__delitem__": {1},
-                }[bound_method]
-                if bound_roots and len(node.args) in expected_lengths:
-                    key = _resolve_static_string(node.args[0])
+            method = node.func.attr
+            name = _resolve_call_name(node.func)
+            names = _apply_aliases(name, self.alias_scopes) if name is not None else None
+            mapping = node.func.value
+            if names and names & _NAMESPACE_MUTATION_DESCRIPTORS:
+                if not args:
+                    return None
+                mapping, args = args[0], args[1:]
+        elif isinstance(node.func, ast.Name) and args:
+            names = self._resolve_reference_names(node.func) or frozenset()
+            for method, arities in _NAMESPACE_MUTATION_ARITIES.items():
+                suffix = f".__dict__.{method}"
+                bound = frozenset(name.removesuffix(suffix) for name in names if name.endswith(suffix))
+                if bound and len(args) in arities:
+                    key = _resolve_static_string(args[0])
                     if key is not None:
-                        value_node = (
-                            node.args[1] if bound_method in _NAMESPACE_WRITE_METHODS and len(node.args) > 1 else None
-                        )
-                        return bound_method, frozenset(bound_roots), key, value_node
-            descriptor_methods = {
-                resolved_name.rsplit(".", maxsplit=1)[-1]
-                for resolved_name in (resolved_descriptor_names or frozenset()) & _NAMESPACE_MUTATION_DESCRIPTORS
-            }
-            if len(descriptor_methods) != 1:
+                        value = args[1] if method in _NAMESPACE_WRITE_METHODS and len(args) == 2 else None
+                        return method, bound, key, value
+            descriptors = {name.rpartition(".")[2] for name in names & _NAMESPACE_MUTATION_DESCRIPTORS}
+            if len(descriptors) != 1:
                 return None
-            method_name = descriptor_methods.pop()
-            expected_arg_counts = {3} if method_name == "__setitem__" else {2, 3}
-            if method_name == "__delitem__":
-                expected_arg_counts = {2}
-            if len(node.args) not in expected_arg_counts:
-                return None
-            mapping_node = node.args[0]
-            key_node = node.args[1]
-            value_node = node.args[2] if method_name in _NAMESPACE_WRITE_METHODS and len(node.args) > 2 else None
+            method = descriptors.pop()
+            mapping, args = args[0], args[1:]
         else:
             return None
 
-        roots = _resolve_namespace_mapping_roots(mapping_node, self.alias_scopes, self._locals_alias)
-        key = _resolve_static_string(key_node)
+        if len(args) not in _NAMESPACE_MUTATION_ARITIES[method]:
+            return None
+        roots = _resolve_namespace_mapping_roots(mapping, self.alias_scopes, self._locals_alias)
+        key = _resolve_static_string(args[0])
         if roots is None or key is None:
             return None
-        return method_name, roots, key, value_node
+        value = args[1] if method in _NAMESPACE_WRITE_METHODS and len(args) == 2 else None
+        return method, roots, key, value
 
     @staticmethod
     def _merge_alias_values(*values: _AliasValue) -> _AliasValue:
@@ -3281,26 +3219,21 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
 
     def _setdefault_value_for_key(self, root: str, key: str, default_names: _AliasValue) -> _AliasValue:
         if root in _TRACKED_MODULE_NAMESPACE_ALIASES:
-            existing_names, guaranteed = _resolve_module_namespace_key_names(key, self.alias_scopes, self._locals_alias)
-            if guaranteed:
-                return default_names if existing_names == frozenset() else existing_names
-            return self._merge_alias_values(existing_names, default_names)
-        if root == _LOCAL_NAMESPACE_MAPPING_ALIAS:
-            existing_names, guaranteed = _resolve_local_namespace_key_names(key, self.alias_scopes)
-            if guaranteed:
-                return default_names if existing_names == frozenset() else existing_names
-            return self._merge_alias_values(default_names)
-        if root == _SYS_MODULES_NAMESPACE_ALIAS:
-            existing_names, guaranteed = _lookup_bound_alias(f"{_SYS_MODULES_BINDING_PREFIX}{key}", self.alias_scopes)
-            if guaranteed:
-                return default_names if existing_names == frozenset() else existing_names
-            return self._merge_alias_values(existing_names, default_names)
-
-        member_name = f"{root}.{key}"
-        existing_names, guaranteed = _lookup_bound_alias(member_name, self.alias_scopes)
+            existing, guaranteed = _resolve_module_namespace_key_names(key, self.alias_scopes, self._locals_alias)
+        elif root == _LOCAL_NAMESPACE_MAPPING_ALIAS:
+            existing, guaranteed = _resolve_local_namespace_key_names(key, self.alias_scopes)
+            if not guaranteed:
+                return self._merge_alias_values(default_names)
+        elif root == _SYS_MODULES_NAMESPACE_ALIAS:
+            existing, guaranteed = _lookup_bound_alias(f"{_SYS_MODULES_BINDING_PREFIX}{key}", self.alias_scopes)
+        else:
+            member = f"{root}.{key}"
+            existing, guaranteed = _lookup_bound_alias(member, self.alias_scopes)
+            if not guaranteed:
+                existing = frozenset({member})
         if guaranteed:
-            return default_names if existing_names == frozenset() else existing_names
-        return self._merge_alias_values(frozenset({member_name}), default_names)
+            return default_names if existing == frozenset() else existing
+        return self._merge_alias_values(existing, default_names)
 
     def _delete_module_namespace_key(self, key: str) -> None:
         write_name = f"{_MODULE_NAMESPACE_WRITE_PREFIX}{key}"
@@ -3535,7 +3468,9 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         if not indexed_names:
             return [] if _STATIC_SEQUENCE_COMPLETE_ALIAS in aliases else None
         item_count = max(indexed_names) + 1
-        if set(indexed_names) != set(range(item_count)):
+        # Non-negative, distinct indices are contiguous exactly when their
+        # count reaches max(index) + 1. Never allocate for gaps.
+        if len(indexed_names) != item_count:
             return None
         return [frozenset(indexed_names[index]) for index in range(item_count)]
 
@@ -3745,13 +3680,10 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             self._clear_static_container(target_name, aliases)
             return
 
-        if method_name in {"__setitem__", "setdefault", "pop", "__delitem__"} and not keywords:
-            expected_lengths = {
-                "__setitem__": {2},
-                "setdefault": {1, 2},
-                "pop": {0, 1} if item_prefix == _STATIC_SEQUENCE_ITEM_ALIAS_PREFIX else {1, 2},
-                "__delitem__": {1},
-            }[method_name]
+        if method_name in _NAMESPACE_MUTATION_METHODS and not keywords:
+            expected_lengths = _NAMESPACE_MUTATION_ARITIES[method_name]
+            if method_name == "pop" and item_prefix == _STATIC_SEQUENCE_ITEM_ALIAS_PREFIX:
+                expected_lengths = (0, 1)
             if len(arguments) in expected_lengths:
                 key_node = arguments[0] if arguments else ast.Constant(value=-1)
                 key_resolved, key = _resolve_static_item_key(key_node)
@@ -3778,46 +3710,36 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                         self._replace_static_container_item(target_name, aliases, key, default_node)
                     return
 
-        if method_name in {"update", "__ior__"} and item_prefix == _STATIC_DICT_ITEM_ALIAS_PREFIX:
-            updates: list[tuple[_StaticItemKey, _AliasValue]] = []
-            if len(arguments) <= 1:
-                positional_updates = (
-                    _resolve_static_container_update_names(arguments[0], self.alias_scopes, self._locals_alias)
-                    if arguments
-                    else []
-                )
-                if positional_updates is not None:
-                    updates.extend(positional_updates)
-                    precise_keywords = True
-                    for keyword in keywords:
-                        if keyword.arg is not None:
-                            updates.append((keyword.arg, self._resolve_binding_value_names(keyword.value)))
-                            if len(updates) > _MAX_STATIC_CONTAINER_UPDATE_ITEMS:
-                                precise_keywords = False
-                                break
-                            continue
-                        expanded_updates = _resolve_static_container_update_names(
+        if (
+            method_name in {"update", "__ior__"}
+            and item_prefix == _STATIC_DICT_ITEM_ALIAS_PREFIX
+            and len(arguments) <= 1
+        ):
+            updates = (
+                _resolve_static_container_update_names(arguments[0], self.alias_scopes, self._locals_alias)
+                if arguments
+                else []
+            )
+            if updates is not None:
+                for keyword in keywords:
+                    if keyword.arg is not None:
+                        updates.append((keyword.arg, self._resolve_binding_value_names(keyword.value)))
+                    else:
+                        expanded = _resolve_static_container_update_names(
                             keyword.value, self.alias_scopes, self._locals_alias
                         )
-                        if expanded_updates is None:
-                            precise_keywords = False
+                        if expanded is None:
                             break
-                        updates.extend(expanded_updates)
-                        if len(updates) > _MAX_STATIC_CONTAINER_UPDATE_ITEMS:
-                            precise_keywords = False
+                        updates.extend(expanded)
+                    if len(updates) > _MAX_STATIC_CONTAINER_UPDATE_ITEMS:
+                        break
+                else:
+                    for key, value_names in updates:
+                        current_aliases = _apply_aliases(target_name, self.alias_scopes)
+                        if current_aliases is None:
                             break
-                    if precise_keywords:
-                        for key, value_names in updates:
-                            current_aliases = _apply_aliases(target_name, self.alias_scopes)
-                            if current_aliases is None:
-                                break
-                            self._replace_static_container_item_names(
-                                target_name,
-                                current_aliases,
-                                key,
-                                value_names,
-                            )
-                        return
+                        self._replace_static_container_item_names(target_name, current_aliases, key, value_names)
+                    return
 
         if item_prefix == _STATIC_SEQUENCE_ITEM_ALIAS_PREFIX and complete_alias in aliases and not keywords:
             sequence_items = self._static_sequence_items(aliases)
@@ -3862,13 +3784,12 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                         self._bind_static_sequence_items(target_name, aliases, sequence_items * max(multiplier, 0))
                         return
 
-        if complete_alias in aliases or self._static_container_kind(aliases) is not None:
-            self._mark_static_container_uncertain(
-                target_name,
-                aliases,
-                possible_value_node=arguments[-1] if arguments else None,
-                include_existing_as_possible=item_prefix == _STATIC_SEQUENCE_ITEM_ALIAS_PREFIX,
-            )
+        self._mark_static_container_uncertain(
+            target_name,
+            aliases,
+            possible_value_node=arguments[-1] if arguments else None,
+            include_existing_as_possible=item_prefix == _STATIC_SEQUENCE_ITEM_ALIAS_PREFIX,
+        )
 
     def _apply_resolved_namespace_item_write(
         self,
@@ -3876,27 +3797,40 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         roots: frozenset[str],
         key: str,
         value_names: _AliasValue,
+        *,
+        value_node: ast.AST | None = None,
+        localize: bool = False,
     ) -> None:
         if method_name in {"pop", "__delitem__"}:
             for root in roots:
                 self._delete_namespace_key(root, key)
             return
-        roots = self._promote_mutated_statically_inert_loader_roots(roots, key, None, value_names)
+        roots = self._promote_mutated_statically_inert_loader_roots(roots, key, value_node, value_names)
         for root in roots:
-            resolved_value = (
+            resolved = (
                 self._setdefault_value_for_key(root, key, value_names) if method_name == "setdefault" else value_names
             )
-            if root in _TRACKED_MODULE_NAMESPACE_ALIASES:
-                self._bind_module_namespace_key(key, resolved_value)
-                self._restore_reassigned_instance_member_defaults(key, resolved_value)
+            if root in _TRACKED_MODULE_NAMESPACE_ALIASES or root == _LOCAL_NAMESPACE_MAPPING_ALIAS:
+                if localize:
+                    resolved = self._localize_instance_binding_value(key, value_node, resolved)
+                if root == _LOCAL_NAMESPACE_MAPPING_ALIAS:
+                    self._bind_name(key, resolved)
+                else:
+                    self._bind_module_namespace_key(key, resolved)
+                self._restore_reassigned_instance_member_defaults(key, resolved)
             elif root == _SYS_MODULES_NAMESPACE_ALIAS:
                 if key in _TRACKED_STATIC_MODULE_ROOTS:
-                    self._bind_name(f"{_SYS_MODULES_BINDING_PREFIX}{key}", resolved_value)
-            elif root == _LOCAL_NAMESPACE_MAPPING_ALIAS:
-                self._bind_name(key, resolved_value)
-                self._restore_reassigned_instance_member_defaults(key, resolved_value)
+                    self._bind_name(f"{_SYS_MODULES_BINDING_PREFIX}{key}", resolved)
             else:
-                self._bind_member_reference(f"{root}.{key}", resolved_value)
+                self._bind_member_reference(f"{root}.{key}", resolved)
+
+    def _is_dict_update_descriptor(self, names: _AliasValue) -> bool:
+        for name in (names or frozenset()) & _DICT_UPDATE_DESCRIPTORS:
+            root = name.rpartition(".")[0]
+            rebound, found = _lookup_bound_alias(root, self.alias_scopes)
+            if not found or rebound == frozenset({root}):
+                return True
+        return False
 
     def _record_namespace_write_call(self, node: ast.Call) -> bool:
         methodcaller_fields = _operator_methodcaller_fields(self._resolve_reference_names(node.func))
@@ -3960,92 +3894,47 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         resolved_method_names = (
             _apply_aliases(syntactic_method_name, self.alias_scopes) if syntactic_method_name is not None else None
         )
-        descriptor_names: set[str] = set()
-        for resolved_method_name in resolved_method_names or frozenset():
-            if resolved_method_name not in {
-                "dict.update",
-                "builtins.dict.update",
-                "dict.__ior__",
-                "builtins.dict.__ior__",
-            }:
-                continue
-            descriptor_root = resolved_method_name.rsplit(".", maxsplit=1)[0]
-            rebound_root_names, has_rebound_root = _lookup_bound_alias(descriptor_root, self.alias_scopes)
-            if not has_rebound_root or rebound_root_names == frozenset({descriptor_root}):
-                descriptor_names.add(resolved_method_name)
-        if descriptor_names and node.args:
+        if node.args and self._is_dict_update_descriptor(resolved_method_names):
             update_roots = _resolve_namespace_mapping_roots(node.args[0], self.alias_scopes, self._locals_alias)
             update_arguments = node.args[1:]
         elif isinstance(node.func, ast.Attribute) and node.func.attr in update_methods:
-            resolved_attribute_methods = self._resolve_reference_names(node.func)
-            attribute_descriptor_names: set[str] = set()
-            for resolved_method_name in (resolved_attribute_methods or frozenset()) & {
-                "dict.update",
-                "builtins.dict.update",
-                "dict.__ior__",
-                "builtins.dict.__ior__",
-            }:
-                descriptor_root = resolved_method_name.rsplit(".", maxsplit=1)[0]
-                rebound_root_names, has_rebound_root = _lookup_bound_alias(descriptor_root, self.alias_scopes)
-                if not has_rebound_root or rebound_root_names == frozenset({descriptor_root}):
-                    attribute_descriptor_names.add(resolved_method_name)
-            if attribute_descriptor_names and node.args:
-                update_roots = _resolve_namespace_mapping_roots(node.args[0], self.alias_scopes, self._locals_alias)
+            if node.args and self._is_dict_update_descriptor(self._resolve_reference_names(node.func)):
+                target = node.args[0]
                 update_arguments = node.args[1:]
             else:
-                update_roots = _resolve_namespace_mapping_roots(node.func.value, self.alias_scopes, self._locals_alias)
+                target = node.func.value
+            update_roots = _resolve_namespace_mapping_roots(target, self.alias_scopes, self._locals_alias)
         else:
-            resolved_method_names = self._resolve_reference_names(node.func)
-            if resolved_method_names is not None:
-                aliased_descriptor_names = resolved_method_names & {
-                    "dict.update",
-                    "builtins.dict.update",
-                    "dict.__ior__",
-                    "builtins.dict.__ior__",
-                }
-                if aliased_descriptor_names and node.args:
-                    update_roots = _resolve_namespace_mapping_roots(node.args[0], self.alias_scopes, self._locals_alias)
-                    update_arguments = node.args[1:]
-                bound_roots = {
-                    name.rsplit(".__dict__.", maxsplit=1)[0]
-                    for name in resolved_method_names
-                    if name.endswith((".__dict__.update", ".__dict__.__ior__"))
-                }
-                if bound_roots:
-                    update_roots = frozenset(bound_roots)
-        positional_updates = _resolve_static_updates(update_arguments[0], namespace=True) if update_arguments else []
-        if (
-            update_roots is not None
-            and len(update_arguments) <= 1
-            and positional_updates is not None
-            and all(
-                keyword.arg is not None
-                or (
-                    isinstance(keyword.value, ast.Dict)
-                    and all(
-                        update_key_node is not None and _resolve_static_string(update_key_node) is not None
-                        for update_key_node in keyword.value.keys
-                    )
-                )
-                for keyword in node.keywords
+            names = self._resolve_reference_names(node.func) or frozenset()
+            if names & _DICT_UPDATE_DESCRIPTORS and node.args:
+                update_roots = _resolve_namespace_mapping_roots(node.args[0], self.alias_scopes, self._locals_alias)
+                update_arguments = node.args[1:]
+            bound_roots = frozenset(
+                name.rsplit(".__dict__.", maxsplit=1)[0]
+                for name in names
+                if name.endswith((".__dict__.update", ".__dict__.__ior__"))
             )
-        ):
-            updates = list(positional_updates)
-            for keyword in node.keywords:
-                if keyword.arg is not None:
-                    updates.append((keyword.arg, keyword.value))
-                elif isinstance(keyword.value, ast.Dict):
-                    for update_key_node, update_value_node in zip(
-                        keyword.value.keys, keyword.value.values, strict=True
-                    ):
-                        if update_key_node is None:
-                            continue
-                        update_key = _resolve_static_string(update_key_node)
-                        if update_key is not None:
-                            updates.append((update_key, update_value_node))
-            self._apply_static_namespace_updates(update_roots, updates)
-            return True
+            if bound_roots:
+                update_roots = bound_roots
         if update_roots is not None:
+            positional = _resolve_static_updates(update_arguments[0], namespace=True) if update_arguments else []
+            if positional is not None and len(update_arguments) <= 1:
+                updates = list(positional)
+                # Preserve duplicate keys and the order of assignments. Keyword
+                # expansions must be flat dicts with literal string keys.
+                for keyword in node.keywords:
+                    if keyword.arg is not None:
+                        updates.append((keyword.arg, keyword.value))
+                        continue
+                    if not isinstance(keyword.value, ast.Dict):
+                        break
+                    keys = [_resolve_static_string(k) if k is not None else None for k in keyword.value.keys]
+                    if None in keys:
+                        break
+                    updates.extend((k, v) for k, v in zip(keys, keyword.value.values, strict=True) if k is not None)
+                else:
+                    self._apply_static_namespace_updates(update_roots, updates)
+                    return True
             self._invalidate_unknown_namespace_updates(update_roots)
             return True
         write_call = self._resolve_namespace_write_call(node)
@@ -4056,138 +3945,78 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         if self._namespace_mapping_dispatch_is_uncertain(roots):
             self._invalidate_unknown_callable_side_effects()
             return True
-        if method_name in {"pop", "__delitem__"}:
-            for root in roots:
-                self._delete_namespace_key(root, key)
-            return True
-
         value_names = self._resolve_binding_value_names(value_node) if value_node is not None else None
-        roots = self._promote_mutated_statically_inert_loader_roots(roots, key, value_node, value_names)
-        for root in roots:
-            resolved_value = (
-                self._setdefault_value_for_key(root, key, value_names) if method_name == "setdefault" else value_names
-            )
-            if root in _TRACKED_MODULE_NAMESPACE_ALIASES:
-                localized_value = self._localize_instance_binding_value(key, value_node, resolved_value)
-                self._bind_module_namespace_key(key, localized_value)
-                self._restore_reassigned_instance_member_defaults(key, localized_value)
-                continue
-            if root == _SYS_MODULES_NAMESPACE_ALIAS:
-                if key in _TRACKED_STATIC_MODULE_ROOTS:
-                    self._bind_name(f"{_SYS_MODULES_BINDING_PREFIX}{key}", resolved_value)
-                continue
-            if root == _LOCAL_NAMESPACE_MAPPING_ALIAS:
-                localized_value = self._localize_instance_binding_value(key, value_node, resolved_value)
-                self._bind_name(key, localized_value)
-                self._restore_reassigned_instance_member_defaults(key, localized_value)
-                continue
-            self._bind_member_reference(f"{root}.{key}", resolved_value)
+        self._apply_resolved_namespace_item_write(
+            method_name, roots, key, value_names, value_node=value_node, localize=True
+        )
         return True
 
-    def _record_setattr_call(self, node: ast.Call) -> bool:
-        helper_name = _resolve_call_name(node.func)
-        resolved_helper_names = _apply_aliases(helper_name, self.alias_scopes) if helper_name is not None else None
-        expanded_args = _expanded_static_call_args(node)
-        if expanded_args is None or not _keywords_are_all_empty_static_kwargs(node.keywords):
+    def _record_attribute_write(self, node: ast.Call, *, delete: bool) -> bool:
+        helper = _resolve_call_name(node.func)
+        names = _apply_aliases(helper, self.alias_scopes) if helper is not None else None
+        builtin = "delattr" if delete else "setattr"
+        is_builtin = bool(names and names & {builtin, f"builtins.{builtin}"})
+        if delete and not is_builtin:
             return False
-        target_node: ast.AST
-        value_node: ast.AST
-        is_bound_inert_setattr = False
-        if resolved_helper_names and resolved_helper_names & {"setattr", "builtins.setattr"}:
-            if len(expanded_args) != 3:
+        args = _expanded_static_call_args(node)
+        if args is None or not _keywords_are_all_empty_static_kwargs(node.keywords):
+            return False
+        bound = False
+        if is_builtin:
+            if len(args) != (2 if delete else 3):
                 return False
-            target_node, attr_node, value_node = expanded_args
-        elif isinstance(node.func, ast.Attribute) and node.func.attr == "__setattr__":
-            if len(expanded_args) != 2:
+            target, attribute = args[:2]
+        elif not delete and len(args) == 2:
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr == "__call__":
+                func = func.value
+            if not isinstance(func, ast.Attribute) or func.attr != "__setattr__":
                 return False
-            target_node = node.func.value
-            attr_node, value_node = expanded_args
-            is_bound_inert_setattr = True
-        elif (
-            isinstance(node.func, ast.Attribute)
-            and node.func.attr == "__call__"
-            and isinstance(node.func.value, ast.Attribute)
-            and node.func.value.attr == "__setattr__"
-        ):
-            if len(expanded_args) != 2:
-                return False
-            target_node = node.func.value.value
-            attr_node, value_node = expanded_args
-            is_bound_inert_setattr = True
+            target, attribute = func.value, args[0]
+            bound = True
         else:
             return False
-        attr_name = _resolve_static_string(attr_node)
+        attr_name = _resolve_static_string(attribute)
         if attr_name is None:
             return False
-        for class_name in self._resolve_class_identity_names(target_node):
+        for class_name in self._resolve_class_identity_names(target):
             self._bind_name(f"{_STATIC_INERT_METHOD_PREFIX}{class_name}.{attr_name}", None)
-        target_roots = self._resolve_reference_names(target_node)
-        if target_roots is None:
+        roots = self._resolve_reference_names(target)
+        if roots is None:
             return False
-        target_is_statically_inert = self._contains_statically_inert_value(target_roots)
-        if is_bound_inert_setattr and not target_is_statically_inert:
+        inert = self._contains_statically_inert_value(roots)
+        if bound and not inert:
             return False
-        resolved_value = self._resolve_binding_value_names(value_node)
-        target_roots = self._promote_mutated_statically_inert_loader_roots(
-            target_roots,
-            attr_name,
-            value_node,
-            resolved_value,
-            invokes_setattr_dispatch=True,
-        )
-        self._record_statically_inert_loader_member_write(target_roots, attr_name, resolved_value)
-        target_names = {
-            target_name
-            for target_root in target_roots
-            for target_name in (f"{target_root}.{attr_name}",)
-            if _is_overwritable_high_risk_reference(target_name)
-        }
-        syntactic_target_root = _resolve_call_name(target_node)
-        syntactic_target_name = f"{syntactic_target_root}.{attr_name}" if syntactic_target_root is not None else None
-        if syntactic_target_name is not None and target_names:
-            target_names.add(syntactic_target_name)
-        for target_name in target_names:
-            self._bind_member_reference(target_name, resolved_value)
-        return target_is_statically_inert or (
-            bool(target_names) and self._module_attribute_helper_has_canonical_dispatch(target_roots)
-        )
+        value: _AliasValue
+        if delete:
+            self._invalidate_noncanonical_statically_inert_loader_dispatch(target, _LOADER_DELETE_HOOKS)
+            self._record_deleted_statically_inert_loader_member(roots, attr_name)
+            value = frozenset()
+        else:
+            value = self._resolve_binding_value_names(args[-1])
+            roots = self._promote_mutated_statically_inert_loader_roots(
+                roots, attr_name, args[-1], value, invokes_setattr_dispatch=True
+            )
+            self._record_statically_inert_loader_member_write(roots, attr_name, value)
 
-    def _record_delattr_call(self, node: ast.Call) -> bool:
-        helper_name = _resolve_call_name(node.func)
-        resolved_helper_names = _apply_aliases(helper_name, self.alias_scopes) if helper_name is not None else None
-        if not resolved_helper_names or not (resolved_helper_names & {"delattr", "builtins.delattr"}):
-            return False
-        expanded_args = _expanded_static_call_args(node)
-        if expanded_args is None or len(expanded_args) != 2 or not _keywords_are_all_empty_static_kwargs(node.keywords):
-            return False
-        target_node = expanded_args[0]
-        attr_name = _resolve_static_string(expanded_args[1])
-        if attr_name is None:
-            return False
-        for class_name in self._resolve_class_identity_names(target_node):
-            self._bind_name(f"{_STATIC_INERT_METHOD_PREFIX}{class_name}.{attr_name}", None)
-        target_roots = self._resolve_reference_names(target_node)
-        if target_roots is None:
-            return False
-        self._invalidate_noncanonical_statically_inert_loader_dispatch(target_node, _LOADER_DELETE_HOOKS)
-        self._record_deleted_statically_inert_loader_member(target_roots, attr_name)
-        target_names = {
-            target_name
-            for target_root in target_roots
-            for target_name in (f"{target_root}.{attr_name}",)
-            if _is_overwritable_high_risk_reference(target_name)
+        members = {
+            f"{root}.{attr_name}" for root in roots if _is_overwritable_high_risk_reference(f"{root}.{attr_name}")
         }
-        syntactic_target_root = _resolve_call_name(target_node)
-        syntactic_target_name = f"{syntactic_target_root}.{attr_name}" if syntactic_target_root is not None else None
-        if syntactic_target_name is not None and target_names:
-            target_names.add(syntactic_target_name)
-        has_canonical_dispatch = self._module_attribute_helper_has_canonical_dispatch(target_roots)
-        if self._restore_deleted_dynamic_target_bindings(target_names, syntactic_target_name):
-            return True
-        for target_name in target_names:
-            if _is_overwritable_high_risk_reference(target_name):
-                self._bind_member_reference(target_name, frozenset())
-        return bool(target_names) and has_canonical_dispatch
+        syntactic_root = _resolve_call_name(target)
+        syntactic_name = f"{syntactic_root}.{attr_name}" if syntactic_root is not None else None
+        if syntactic_name is not None and members:
+            members.add(syntactic_name)
+        if delete:
+            canonical = self._module_attribute_helper_has_canonical_dispatch(roots)
+            if self._restore_deleted_dynamic_target_bindings(members, syntactic_name):
+                return True
+            for name in members:
+                if _is_overwritable_high_risk_reference(name):
+                    self._bind_member_reference(name, value)
+            return bool(members) and canonical
+        for name in members:
+            self._bind_member_reference(name, value)
+        return inert or (bool(members) and self._module_attribute_helper_has_canonical_dispatch(roots))
 
     def _module_attribute_helper_has_canonical_dispatch(self, target_roots: frozenset[str]) -> bool:
         if not target_roots or not target_roots <= _TRACKED_STATIC_MODULE_ROOTS:
@@ -5734,10 +5563,10 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
         self.visit(node.value)
         if isinstance(node.target, ast.Name) and self._comprehension_outer_scope_indices:
-            self._bind_name_in_scope(
-                self._comprehension_outer_scope_indices[-1],
+            self._bind_name(
                 node.target.id,
                 self._resolve_binding_value_names(node.value),
+                scope_index=self._comprehension_outer_scope_indices[-1],
             )
         else:
             self._bind_target_to_value(node.target, node.value)
@@ -6073,7 +5902,9 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         ) and not self._statically_inert_loader_dispatch_is_canonical(_LOADER_CONSTRUCTION_HOOKS):
             self._invalidate_unknown_callable_side_effects()
         modeled_namespace_mutation = self._record_namespace_write_call(node)
-        modeled_static_helper_mutation = self._record_setattr_call(node) or self._record_delattr_call(node)
+        modeled_static_helper_mutation = self._record_attribute_write(
+            node, delete=False
+        ) or self._record_attribute_write(node, delete=True)
         resolved_function_names = self._resolve_reference_names(node.func)
         modeled_truthy_builtin_call = self._truthy_builtin_call_is_statically_side_effect_free(
             node, resolved_function_names
