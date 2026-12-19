@@ -1318,29 +1318,26 @@ def _site_package_root_from_pth_value(value: str, trusted_root: Path) -> Path | 
 
 
 def _pth_site_directory_value(argument: ast.expr) -> str | None:
-    if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
-        return argument.value
-    if not isinstance(argument, ast.Call) or len(argument.args) != 1 or argument.keywords:
-        return None
-    function = argument.func
-    if not isinstance(function, ast.Attribute) or function.attr != "fsdecode":
-        return None
-    imported_module = function.value
-    if (
-        not isinstance(imported_module, ast.Call)
-        or not isinstance(imported_module.func, ast.Name)
-        or imported_module.func.id != "__import__"
-        or len(imported_module.args) != 1
-        or imported_module.keywords
-        or not isinstance(imported_module.args[0], ast.Constant)
-        or imported_module.args[0].value not in _REVIEWED_INERT_STDLIB_IMPORTS
-    ):
-        return None
-    encoded_path = argument.args[0]
-    if not isinstance(encoded_path, ast.Constant) or type(encoded_path.value) is not bytes:
-        return None
+    match argument:
+        case ast.Constant(value=str() as path):
+            return path
+        case ast.Call(
+            func=ast.Attribute(value=module, attr="fsdecode"),
+            args=[ast.Constant(value=encoded)],
+            keywords=[],
+        ) if type(encoded) is bytes:
+            pass
+        case _:
+            return None
+
+    match module:
+        case ast.Call(func=ast.Name(id="__import__"), args=[ast.Constant(value=name)], keywords=[]):
+            if name not in _REVIEWED_INERT_STDLIB_IMPORTS:
+                return None
+        case _:
+            return None
     try:
-        return encoded_path.value.decode(sys.getfilesystemencoding(), errors=sys.getfilesystemencodeerrors())
+        return encoded.decode(sys.getfilesystemencoding(), errors=sys.getfilesystemencodeerrors())
     except (LookupError, UnicodeError):
         return None
 
@@ -1365,23 +1362,17 @@ def _pth_delegated_site_package_paths(pth_path: Path, trusted_root: Path) -> tup
             except SyntaxError:
                 continue
             for statement in tree.body:
-                if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
-                    continue
-                node = statement.value
-                if len(node.args) != 1 or node.keywords:
-                    continue
-                function = node.func
-                argument = node.args[0]
-                if not (
-                    isinstance(function, ast.Attribute)
-                    and isinstance(function.value, ast.Name)
-                    and function.value.id == "site"
-                    and function.attr == "addsitedir"
-                ):
-                    continue
-                value = _pth_site_directory_value(argument)
-                if value is not None:
-                    values.append(value)
+                match statement:
+                    case ast.Expr(
+                        value=ast.Call(
+                            func=ast.Attribute(value=ast.Name(id="site"), attr="addsitedir"),
+                            args=[argument],
+                            keywords=[],
+                        )
+                    ):
+                        value = _pth_site_directory_value(argument)
+                        if value is not None:
+                            values.append(value)
         else:
             values.append(line)
 
@@ -2007,7 +1998,7 @@ def find_dangerous_call_graphs(
             if _reference_may_enter_template_method(module, name, reference):
                 invoked_references.discard((module, name))
 
-    analysis_limit_error: _CallGraphAnalysisLimitError | None = None
+    first_error: _CallGraphAnalysisLimitError | None = None
     for reference in _iter_call_graph_references(import_references, callable_references, invoked_references):
         module = str(reference["module"])
         name = str(reference["name"])
@@ -2017,8 +2008,7 @@ def find_dangerous_call_graphs(
         try:
             entrypoints = _call_graph_entrypoints_for_reference(module, name, reference)
         except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
+            first_error = first_error or error
             entrypoints = error.partial_entrypoints
         template_entrypoints = {f"{module}.{name}", *entrypoints} & _TEMPLATE_ENTRYPOINTS
         template_mapping_entrypoints = template_entrypoints & _TEMPLATE_MAPPING_ENTRYPOINTS
@@ -2027,18 +2017,12 @@ def find_dangerous_call_graphs(
             and reference.get("invocation_import_reference")
             and _template_uses_reviewed_lazy_pattern()
         ):
-            if reference.get("template_receiver_state_unmodified") is not True and analysis_limit_error is None:
-                analysis_limit_error = _CallGraphAnalysisLimitError(
-                    "string.Template receiver state cannot be proven unchanged"
-                )
-            if (
-                template_mapping_entrypoints
-                and reference.get("template_mapping_callbacks_complete") is not True
-                and analysis_limit_error is None
-            ):
+            if reference.get("template_receiver_state_unmodified") is not True and first_error is None:
+                first_error = _CallGraphAnalysisLimitError("string.Template receiver state cannot be proven unchanged")
+            if template_mapping_entrypoints and reference.get("template_mapping_callbacks_complete") is not True:
                 # Resolved aliases need the same proof; retain their original report identity.
                 # Missing coverage must not hide independent Template sinks.
-                analysis_limit_error = _CallGraphAnalysisLimitError(
+                first_error = first_error or _CallGraphAnalysisLimitError(
                     "string.Template mapping callbacks cannot be proven covered"
                 )
         if not entrypoints:
@@ -2054,8 +2038,7 @@ def find_dangerous_call_graphs(
             )
             sink_path = _first_matching_path(entrypoints, path_for)
         except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
+            first_error = first_error or error
             sink_path = error.partial_path
         if sink_path is None:
             for entrypoint in entrypoints:
@@ -2070,8 +2053,7 @@ def find_dangerous_call_graphs(
                         allow_non_lifecycle_entrypoint=allow_invoked_non_lifecycle_entrypoint,
                     )
                 except _CallGraphAnalysisLimitError as error:
-                    if analysis_limit_error is None:
-                        analysis_limit_error = error
+                    first_error = first_error or error
                     sink_path = error.partial_path
                 if sink_path is not None:
                     break
@@ -2089,8 +2071,7 @@ def find_dangerous_call_graphs(
                         ),
                     )
                 except _CallGraphAnalysisLimitError as error:
-                    if analysis_limit_error is None:
-                        analysis_limit_error = error
+                    first_error = first_error or error
                     sink_path = error.partial_path
                 if sink_path is not None:
                     break
@@ -2120,11 +2101,8 @@ def find_dangerous_call_graphs(
         )
         if len(findings) >= _MAX_IMPORT_REFERENCES:
             break
-    if analysis_limit_error is not None:
-        raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error),
-            partial_findings=tuple(findings),
-        ) from analysis_limit_error
+    if first_error is not None:
+        raise _CallGraphAnalysisLimitError(str(first_error), partial_findings=tuple(findings)) from first_error
     return tuple(findings)
 
 
@@ -2143,7 +2121,7 @@ def find_startup_hook_write_call_graphs(
     for reference in _iter_callable_invocation_references(callable_invocations):
         key = (str(reference["module"]), str(reference["name"]))
         invocations_by_reference.setdefault(key, []).append(reference)
-    analysis_limit_error: _CallGraphAnalysisLimitError | None = None
+    first_error: _CallGraphAnalysisLimitError | None = None
     for reference in _iter_import_references(import_references):
         module = str(reference.get("module", ""))
         name = str(reference.get("name", ""))
@@ -2163,8 +2141,7 @@ def find_startup_hook_write_call_graphs(
                         require_entrypoint_analysis=True,
                     )
                 except _CallGraphAnalysisLimitError as error:
-                    if analysis_limit_error is None:
-                        analysis_limit_error = error
+                    first_error = first_error or error
                     continue
                 if trusted_constructor:
                     trusted_constructor_references.append(invocation_reference)
@@ -2189,37 +2166,33 @@ def find_startup_hook_write_call_graphs(
                     else _safe_call_graph_entrypoints(f"{module}.{name}")
                 )
             except _CallGraphAnalysisLimitError as error:
-                if analysis_limit_error is None:
-                    analysis_limit_error = error
+                first_error = first_error or error
                 resolved_entrypoints = error.partial_entrypoints
             selected_entrypoints.update(dict.fromkeys(resolved_entrypoints))
         entrypoints = tuple(selected_entrypoints)
         if not entrypoints:
             continue
         try:
-            has_sink_path = _first_matching_path(entrypoints, _find_sink_path) is not None
+            sink_path = _first_matching_path(entrypoints, _find_sink_path)
         except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
-            has_sink_path = error.partial_path is not None
-        if has_sink_path:
+            first_error = first_error or error
+            sink_path = error.partial_path
+        if sink_path is not None:
             continue
         for paths, path_for in ((openers, _find_file_open_path), (writers, _find_file_write_path)):
             try:
                 path = _first_matching_path(entrypoints, path_for)
             except _CallGraphAnalysisLimitError as error:
-                if analysis_limit_error is None:
-                    analysis_limit_error = error
+                first_error = first_error or error
                 path = error.partial_path
             if path is not None:
                 paths.setdefault(f"{module}.{name}", (module, name, path))
 
     findings = _materialize_startup_hook_write_findings(openers, writers)
-    if analysis_limit_error is not None:
+    if first_error is not None:
         raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error),
-            partial_startup_hook_write_findings=findings,
-        ) from analysis_limit_error
+            str(first_error), partial_startup_hook_write_findings=findings
+        ) from first_error
     return findings
 
 
@@ -3295,28 +3268,40 @@ def _safe_call_graph_entrypoints(function_name: str) -> tuple[str, ...]:
         return ()
 
 
+def _finish_path(
+    path: tuple[str, ...] | None, first_error: _CallGraphAnalysisLimitError | None
+) -> tuple[str, ...] | None:
+    """Retain the first coverage error, but only the path accepted by this search."""
+    if first_error is not None:
+        raise _CallGraphAnalysisLimitError(str(first_error), partial_path=path) from first_error
+    return path
+
+
+def _finish_entrypoints(
+    entrypoints: tuple[str, ...], first_error: _CallGraphAnalysisLimitError | RecursionError | None
+) -> tuple[str, ...]:
+    if first_error is not None:
+        raise _CallGraphAnalysisLimitError(str(first_error), partial_entrypoints=entrypoints) from first_error
+    return entrypoints
+
+
 def _first_matching_path(
     entrypoints: Iterable[str],
     path_for: Callable[[str], tuple[str, ...] | None],
 ) -> tuple[str, ...] | None:
-    analysis_limit_error: _CallGraphAnalysisLimitError | None = None
+    first_error: _CallGraphAnalysisLimitError | None = None
     for entrypoint in entrypoints:
         try:
             path = path_for(entrypoint)
         except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
+            first_error = first_error or error
             path = error.partial_path
         except Exception:
             continue
         if path is not None:
-            if analysis_limit_error is not None:
-                raise _CallGraphAnalysisLimitError(
-                    str(analysis_limit_error), partial_path=path
-                ) from analysis_limit_error
-            return path
-    if analysis_limit_error is not None:
-        raise analysis_limit_error
+            return _finish_path(path, first_error)
+    if first_error is not None:
+        raise first_error
     return None
 
 
@@ -3459,11 +3444,11 @@ def _call_graph_entrypoints_for_reference(
     name: str,
     reference: Mapping[str, object],
 ) -> tuple[str, ...]:
-    analysis_limit_error = None
+    first_error = None
     try:
         entrypoints = _resolved_call_graph_entrypoints_for_reference(module, name, reference)
     except _CallGraphAnalysisLimitError as error:
-        analysis_limit_error = error
+        first_error = error
         entrypoints = error.partial_entrypoints
     try:
         context = _module_source_context(module)
@@ -3479,18 +3464,12 @@ def _call_graph_entrypoints_for_reference(
                         module, export_name, analysis, allow_loaded_extension_bypass=not separator
                     )
                     deleted |= getter is not None and getter in entrypoints
-            if deleted and analysis_limit_error is None:
+            if deleted and first_error is None:
                 # Keep existing possible paths; later namespace mutations can restore deleted exports.
-                analysis_limit_error = _CallGraphAnalysisLimitError("module export deletion is not fully analyzed")
+                first_error = _CallGraphAnalysisLimitError("module export deletion is not fully analyzed")
     except (_CallGraphAnalysisLimitError, RecursionError) as error:
-        raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error or error), partial_entrypoints=entrypoints
-        ) from error
-    if analysis_limit_error is not None:
-        raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error), partial_entrypoints=entrypoints
-        ) from analysis_limit_error
-    return entrypoints
+        raise _CallGraphAnalysisLimitError(str(first_error or error), partial_entrypoints=entrypoints) from error
+    return _finish_entrypoints(entrypoints, first_error)
 
 
 def _reference_reads_lazy_import(module: str, name: str) -> bool:
@@ -3525,7 +3504,7 @@ def _resolved_call_graph_entrypoints_for_reference(
             return entrypoints
         if _resolve_class_target(f"{module}.{name}") is not None:
             return _filter_class_entrypoints(entrypoints, methods)
-    analysis_limit_error = None
+    first_error = None
     returned_entrypoints: tuple[str, ...] = ()
     try:
         if (
@@ -3540,18 +3519,14 @@ def _resolved_call_graph_entrypoints_for_reference(
             (*returned_entrypoints, *_module_getattr_returned_class_entrypoints(f"{module}.{name}", methods=methods))
         )
     except (_CallGraphAnalysisLimitError, RecursionError) as error:
-        analysis_limit_error = error
+        first_error = error
         partial_entrypoints = error.partial_entrypoints if isinstance(error, _CallGraphAnalysisLimitError) else ()
         returned_entrypoints = _dedupe_calls((*returned_entrypoints, *partial_entrypoints))
     if methods is not None:
         returned_entrypoints = _filter_class_entrypoints(returned_entrypoints, methods)
     # Resolving an export still executes the hook before invoking its returned class.
     combined = _dedupe_calls((*entrypoints, *returned_entrypoints))
-    if analysis_limit_error is not None:
-        raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error), partial_entrypoints=combined
-        ) from analysis_limit_error
-    return combined
+    return _finish_entrypoints(combined, first_error)
 
 
 def _pickle_entrypoint_positional_arg_count(
@@ -6066,93 +6041,88 @@ def _find_matching_call_path(
     *,
     import_execution_fallback_allowed: bool = False,
     ignored_direct_import_from: str | None = None,
+    short: bool = False,
 ) -> tuple[str, ...] | None:
-    queue: deque[tuple[str, tuple[str, ...]]] = deque([(start, (start,))])
+    """Search directly, then probe callees in priority order before expanding the frontier."""
+    queue: deque[tuple[str, ...]] = deque([(start,)])
     visited = {start}
-    import_execution_fallback_path: tuple[str, ...] | None = None
-    analysis_limit_error: _CallGraphAnalysisLimitError | None = None
+    misses: set[str] = set()
+    import_path: tuple[str, ...] | None = None
+    first_error: _CallGraphAnalysisLimitError | None = None
 
     while queue and len(visited) <= _MAX_VISITED_FUNCTIONS:
-        function_name, path = queue.popleft()
-        sink = sink_for(function_name)
-        if sink is not None:
-            if analysis_limit_error is not None:
-                raise _CallGraphAnalysisLimitError(
-                    str(analysis_limit_error), partial_path=path
-                ) from analysis_limit_error
-            return path
-        resolved_function = _resolve_function_target(function_name)
-        if resolved_function is not None and resolved_function != function_name:
-            sink = sink_for(resolved_function)
-            if sink is not None:
-                if analysis_limit_error is not None:
-                    raise _CallGraphAnalysisLimitError(
-                        str(analysis_limit_error), partial_path=(*path, sink)
-                    ) from analysis_limit_error
-                return (*path, sink)
-
+        path = queue.popleft()
+        function_name = path[-1]
+        if not short:
+            if sink_for(function_name) is not None:
+                return _finish_path(path, first_error)
+            target = _resolve_function_target(function_name)
+            if target is not None and target != function_name and (sink := sink_for(target)) is not None:
+                return _finish_path((*path, sink), first_error)
         try:
             calls = _calls_for_function(function_name)
         except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
+            first_error = first_error or error
             calls = error.partial_calls
-        if calls is None:
+        if not calls:
             continue
         if function_name == ignored_direct_import_from:
             calls = tuple(call for call in calls if call != _IMPORT_EXECUTION_SINK)
+        calls = calls[:_MAX_CALLS_PER_FUNCTION]
 
-        bounded_calls = calls[:_MAX_CALLS_PER_FUNCTION]
-        for call in bounded_calls:
+        if short:
+            # Short probes inspect edges in source order. Alias resolution
+            # can itself fail, so preserve its order relative to finding a sink.
+            for call in calls:
+                sink = sink_for(call)
+                if sink is not None:
+                    if not _is_import_execution_sink(sink):
+                        return _finish_path((*path, sink), first_error)
+                    continue
+                if len(path) <= _MAX_SHORT_SINK_DEPTH:
+                    resolved = _resolve_function_target(call)
+                    if resolved is not None and resolved not in visited:
+                        visited.add(resolved)
+                        queue.append((*path, resolved))
+            continue
+
+        # The full search prefers direct sinks to any path through a wrapper.
+        for call in calls:
             sink = sink_for(call)
-            if sink is not None:
-                # Tcl dispatch risk depends on the local call argument shape; do not
-                # propagate it through wrappers whose arguments may be fixed safely.
-                if _is_tcl_interpreter_dispatch_call(sink) and len(path) > 1:
-                    continue
-                if _is_import_execution_sink(sink):
-                    if import_execution_fallback_allowed and import_execution_fallback_path is None:
-                        import_execution_fallback_path = (*path, sink)
-                    continue
-                if analysis_limit_error is not None:
-                    raise _CallGraphAnalysisLimitError(
-                        str(analysis_limit_error), partial_path=(*path, sink)
-                    ) from analysis_limit_error
-                return (*path, sink)
+            if sink is None or (len(path) > 1 and _is_tcl_interpreter_dispatch_call(sink)):
+                continue
+            if not _is_import_execution_sink(sink):
+                return _finish_path((*path, sink), first_error)
+            if import_execution_fallback_allowed and import_path is None:
+                import_path = (*path, sink)
 
         if sink_for is _rce_sink:
-            for call in sorted(bounded_calls, key=_short_sink_call_priority):
+            # Each probe has fresh visit and depth budgets. A completed miss
+            # for this exact callee is independent of the parent in this walk.
+            candidates = (call for call in calls if call not in misses)
+            for call in sorted(candidates, key=_short_sink_call_priority):
                 try:
-                    short_sink_path = _find_short_matching_call_path(
-                        call, sink_for, ignored_direct_import_from=ignored_direct_import_from
+                    found = _find_matching_call_path(
+                        call, sink_for, ignored_direct_import_from=ignored_direct_import_from, short=True
                     )
+                    if found is None:
+                        misses.add(call)
                 except _CallGraphAnalysisLimitError as error:
-                    if analysis_limit_error is None:
-                        analysis_limit_error = error
-                    short_sink_path = error.partial_path
-                if short_sink_path is not None:
-                    sink = short_sink_path[-1]
-                    if _is_tcl_interpreter_dispatch_call(sink) or _is_import_execution_sink(sink):
-                        continue
-                    if analysis_limit_error is not None:
-                        raise _CallGraphAnalysisLimitError(
-                            str(analysis_limit_error), partial_path=(*path, *short_sink_path)
-                        ) from analysis_limit_error
-                    return (*path, *short_sink_path)
+                    first_error = first_error or error
+                    found = error.partial_path
+                # A wrapper may supply fixed Tcl arguments. Keep only local Tcl evidence.
+                if found and not (_is_tcl_interpreter_dispatch_call(found[-1]) or _is_import_execution_sink(found[-1])):
+                    return _finish_path((*path, *found), first_error)
 
-        for call in bounded_calls:
-            if len(path) > _MAX_CALL_GRAPH_DEPTH:
-                continue
-            resolved = _resolve_function_target(call)
-            if resolved is None or resolved in visited:
-                continue
-            visited.add(resolved)
-            queue.append((resolved, (*path, resolved)))
-    if analysis_limit_error is not None:
-        raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error), partial_path=import_execution_fallback_path
-        ) from analysis_limit_error
-    return import_execution_fallback_path
+        if len(path) <= _MAX_CALL_GRAPH_DEPTH:
+            for call in calls:
+                resolved = _resolve_function_target(call)
+                if resolved is not None and resolved not in visited:
+                    visited.add(resolved)
+                    queue.append((*path, resolved))
+    if short and first_error is not None:
+        raise first_error
+    return _finish_path(import_path, first_error)
 
 
 def _short_sink_call_priority(call_name: str) -> int:
@@ -6162,50 +6132,6 @@ def _short_sink_call_priority(call_name: str) -> int:
     if any(token in tail for token in _SHORT_SINK_SECONDARY_PRIORITY_TOKENS):
         return 1
     return 2
-
-
-def _find_short_matching_call_path(
-    start: str,
-    sink_for: Callable[[str], str | None],
-    *,
-    ignored_direct_import_from: str | None = None,
-) -> tuple[str, ...] | None:
-    queue: deque[tuple[str, tuple[str, ...], int]] = deque([(start, (start,), 0)])
-    visited = {start}
-    analysis_limit_error: _CallGraphAnalysisLimitError | None = None
-
-    while queue and len(visited) <= _MAX_VISITED_FUNCTIONS:
-        function_name, path, depth = queue.popleft()
-        try:
-            calls = _calls_for_function(function_name)
-        except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
-            calls = error.partial_calls
-        if calls is None:
-            continue
-        if function_name == ignored_direct_import_from:
-            calls = tuple(call for call in calls if call != _IMPORT_EXECUTION_SINK)
-        for call in calls[:_MAX_CALLS_PER_FUNCTION]:
-            sink = sink_for(call)
-            if sink is not None:
-                if _is_import_execution_sink(sink):
-                    continue
-                if analysis_limit_error is not None:
-                    raise _CallGraphAnalysisLimitError(
-                        str(analysis_limit_error), partial_path=(*path, sink)
-                    ) from analysis_limit_error
-                return (*path, sink)
-            if depth >= _MAX_SHORT_SINK_DEPTH:
-                continue
-            resolved = _resolve_function_target(call)
-            if resolved is None or resolved in visited:
-                continue
-            visited.add(resolved)
-            queue.append((resolved, (*path, resolved), depth + 1))
-    if analysis_limit_error is not None:
-        raise analysis_limit_error
-    return None
 
 
 def _calls_for_function(function_name: str) -> tuple[str, ...] | None:
@@ -7150,60 +7076,47 @@ def _module_getattr_loop_body_is_unreachable(
 def _module_getattr_return_statements(
     getter: ast.FunctionDef, parameter_name: str, export_name: object
 ) -> tuple[ast.Return, ...]:
-    def visit(statements: Iterable[ast.stmt]) -> tuple[list[ast.Return], bool]:
-        returns: list[ast.Return] = []
+    def visit(statements: Iterable[ast.stmt], returns: list[ast.Return]) -> bool:
+        """Collect possible returns in source order, stopping when all paths terminate."""
         for statement in statements:
             if isinstance(statement, ast.Return):
                 returns.append(statement)
-                return returns, True
+                return True
             if isinstance(statement, ast.Raise):
-                return returns, True
+                return True
             if isinstance(statement, ast.For | ast.While) and _module_getattr_loop_body_is_unreachable(
                 statement, parameter_name, export_name
             ):
-                loop_returns, loop_terminated = visit(statement.orelse)
-                returns.extend(loop_returns)
-                if loop_terminated:
-                    return returns, True
+                if visit(statement.orelse, returns):
+                    return True
             elif isinstance(statement, ast.If):
                 condition = _module_getattr_condition_value(statement.test, parameter_name, export_name)
-                branches: tuple[list[ast.stmt], ...]
-                if condition is None:
-                    branches = (statement.body, statement.orelse)
-                else:
-                    branches = (statement.body if condition else statement.orelse,)
-                terminated = []
-                for branch in branches:
-                    branch_returns, branch_terminated = visit(branch)
-                    returns.extend(branch_returns)
-                    terminated.append(branch_terminated)
-                if all(terminated):
-                    return returns, True
+                # Visit both feasible branches even when the first can fall through.
+                body_stops = condition is False or visit(statement.body, returns)
+                else_stops = condition is True or visit(statement.orelse, returns)
+                if body_stops and else_stops:
+                    return True
             elif isinstance(statement, ast.Try):
-                final_returns, final_terminated = visit(statement.finalbody)
-                if final_terminated:
-                    returns.extend(final_returns)
-                    return returns, True
-                body_returns, body_terminated = visit(statement.body)
-                returns.extend(body_returns)
-                if not body_terminated:
-                    else_returns, body_terminated = visit(statement.orelse)
-                    returns.extend(else_returns)
-                handlers_terminated = []
+                # A terminating finally block supersedes all returns in the try.
+                final: list[ast.Return] = []
+                if visit(statement.finalbody, final):
+                    returns.extend(final)
+                    return True
+                stops = visit(statement.body, returns) or visit(statement.orelse, returns)
                 for handler in statement.handlers:
-                    handler_returns, handler_terminated = visit(handler.body)
-                    returns.extend(handler_returns)
-                    handlers_terminated.append(handler_terminated)
-                returns.extend(final_returns)
-                if body_terminated and all(handlers_terminated):
-                    return returns, True
+                    if not visit(handler.body, returns):
+                        stops = False
+                returns.extend(final)
+                if stops:
+                    return True
             else:
                 for body in _definition_scope_child_bodies(statement):
-                    body_returns, _ = visit(body)
-                    returns.extend(body_returns)
-        return returns, False
+                    visit(body, returns)
+        return False
 
-    return tuple(visit(getter.body)[0])
+    returns: list[ast.Return] = []
+    visit(getter.body, returns)
+    return tuple(returns)
 
 
 def _module_getattr_binding_statements(
@@ -7332,30 +7245,30 @@ def _module_getattr_returned_class_entrypoints(
     )
     if getter_target is None or _safe_call_graph_entrypoints(function_name) != (getter_target,):
         return ()
-    analysis_limit_error = None
+    first_error = None
     exporting_context = _module_source_context(module_name)
     if exporting_context is not None:
-        analysis_limit_error = _module_getattr_hook_binding_error(
+        first_error = _module_getattr_hook_binding_error(
             _module_getattr_binding_statements(exporting_context.module_body, "__getattr__")
         )
     module_name, getter_name = _split_function_name(getter_target)
     if module_name is None:
-        if analysis_limit_error is not None:
-            raise analysis_limit_error
+        if first_error is not None:
+            raise first_error
         return ()
     if "." in getter_name:
-        if _find_sink_path(getter_target) is not None and analysis_limit_error is None:
+        if _find_sink_path(getter_target) is not None and first_error is None:
             return ()
         raise _CallGraphAnalysisLimitError("module __getattr__ uses a class-method hook whose returns are not analyzed")
     context = _module_source_context(module_name)
     analysis = _analyze_module(module_name)
     if context is None or analysis is None:
-        if analysis_limit_error is not None:
-            raise analysis_limit_error
+        if first_error is not None:
+            raise first_error
         return ()
     getter_bindings = _module_getattr_binding_statements(context.module_body, getter_name)
-    analysis_limit_error = analysis_limit_error or _module_getattr_hook_binding_error(getter_bindings)
-    if _find_sink_path(getter_target) is not None and analysis_limit_error is None:
+    first_error = first_error or _module_getattr_hook_binding_error(getter_bindings)
+    if _find_sink_path(getter_target) is not None and first_error is None:
         return ()
     entrypoints: dict[str, None] = {}
     for getter in getter_bindings:
@@ -7366,17 +7279,12 @@ def _module_getattr_returned_class_entrypoints(
                 module_name, export_name, getter, context, analysis, member_path=member_path, methods=methods
             )
         except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
+            first_error = first_error or error
             returned_entrypoints = error.partial_entrypoints
         entrypoints.update(dict.fromkeys(returned_entrypoints))
         if len(entrypoints) > _MAX_CALLS_PER_FUNCTION:
             raise _CallGraphAnalysisLimitError("module __getattr__ returned-class entrypoints exceed analysis limit")
-    if analysis_limit_error is not None:
-        raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error), partial_entrypoints=tuple(entrypoints)
-        ) from analysis_limit_error
-    return tuple(entrypoints)
+    return _finish_entrypoints(tuple(entrypoints), first_error)
 
 
 def _module_getattr_decorators_preserve_returns(
@@ -7637,7 +7545,7 @@ def _returned_class_entrypoints_for_getter(
             yield f"{module_name}.{target_name}", before, in_function
 
     entrypoints: dict[str, None] = {}
-    analysis_limit_error = None
+    first_error = None
     returns = _module_getattr_return_statements(getter, condition_parameter, condition_value)
     if len(returns) > _MAX_CALLS_PER_FUNCTION:
         raise _CallGraphAnalysisLimitError("module __getattr__ return statements exceed analysis limit")
@@ -7653,8 +7561,7 @@ def _returned_class_entrypoints_for_getter(
                         continue
                     returned_entrypoints = _returned_class_target_entrypoints(target, member_path, methods)
                 except _CallGraphAnalysisLimitError as error:
-                    if analysis_limit_error is None:
-                        analysis_limit_error = error
+                    first_error = first_error or error
                     returned_entrypoints = error.partial_entrypoints
                 entrypoints.update(dict.fromkeys(returned_entrypoints))
                 if len(entrypoints) > _MAX_CALLS_PER_FUNCTION:
@@ -7662,15 +7569,10 @@ def _returned_class_entrypoints_for_getter(
                         "module __getattr__ returned-class entrypoints exceed analysis limit"
                     )
         except _CallGraphAnalysisLimitError as error:
-            if analysis_limit_error is None:
-                analysis_limit_error = error
+            first_error = first_error or error
         if len(entrypoints) > _MAX_CALLS_PER_FUNCTION:
             raise _CallGraphAnalysisLimitError("module __getattr__ returned-class entrypoints exceed analysis limit")
-    if analysis_limit_error is not None:
-        raise _CallGraphAnalysisLimitError(
-            str(analysis_limit_error), partial_entrypoints=tuple(entrypoints)
-        ) from analysis_limit_error
-    return tuple(entrypoints)
+    return _finish_entrypoints(tuple(entrypoints), first_error)
 
 
 def _returned_class_target_entrypoints(
@@ -8086,19 +7988,13 @@ def _typing_extensions_runtime_guard_value(
     statement: ast.If,
     module_name: str | None,
 ) -> bool | None:
-    test = statement.test
-    if (
-        module_name != "typing_extensions"
-        or not isinstance(test, ast.Call)
-        or not isinstance(test.func, ast.Name)
-        or test.func.id != "hasattr"
-        or len(test.args) != 2
-        or test.keywords
-        or not isinstance(test.args[0], ast.Name)
-        or not isinstance(test.args[1], ast.Constant)
-    ):
+    if module_name != "typing_extensions":
         return None
-    guard = (test.args[0].id, test.args[1].value)
+    match statement.test:
+        case ast.Call(func=ast.Name(id="hasattr"), args=[ast.Name(id=owner), ast.Constant(value=name)], keywords=[]):
+            guard = (owner, name)
+        case _:
+            return None
     if guard not in {("typing", "ReadOnly"), ("builtins", "sentinel")}:
         return None
 
@@ -8210,13 +8106,11 @@ def _module_initialization_statement_is_inert(statement: ast.stmt) -> bool:
     if isinstance(statement, ast.Import):
         return all(_stdlib_import_is_reviewed_inert(alias.name) for alias in statement.names)
     if isinstance(statement, ast.ImportFrom):
-        if statement.level == 0 and statement.module == "__future__":
-            return all(alias.name != "*" for alias in statement.names)
         return (
             statement.level == 0
             and statement.module is not None
             and all(alias.name != "*" for alias in statement.names)
-            and _stdlib_import_is_reviewed_inert(statement.module)
+            and (statement.module == "__future__" or _stdlib_import_is_reviewed_inert(statement.module))
         )
     if isinstance(statement, ast.Assign):
         return all(_inert_assignment_target(target) for target in statement.targets) and _inert_definition_expression(
@@ -8252,14 +8146,9 @@ def _statement_binds_name(statement: ast.stmt, name: str, *, class_body: bool = 
         return any((alias.asname or alias.name.split(".")[0]) == name for alias in statement.names)
     if isinstance(statement, ast.ImportFrom):
         return any((alias.asname or alias.name) == name for alias in statement.names)
-    if isinstance(statement, ast.Assign):
+    if isinstance(statement, ast.Assign) or (class_body and isinstance(statement, ast.Delete)):
         return any(_assignment_target_binds_name(target, name) for target in statement.targets)
-    if class_body:
-        if isinstance(statement, ast.AnnAssign | ast.AugAssign):
-            return _assignment_target_binds_name(statement.target, name)
-        if isinstance(statement, ast.Delete):
-            return any(_assignment_target_binds_name(target, name) for target in statement.targets)
-    elif isinstance(statement, ast.AnnAssign):
+    if isinstance(statement, ast.AnnAssign) or (class_body and isinstance(statement, ast.AugAssign)):
         return _assignment_target_binds_name(statement.target, name)
     return False
 
@@ -8641,20 +8530,14 @@ def _target_writes_class_attribute(target: ast.AST, class_aliases: set[str], att
 
 
 def _call_may_set_class_attribute(call: ast.Call, class_aliases: set[str], attribute: str) -> bool:
-    if not _is_setattr_like_call(call.func) or len(call.args) < 2:
-        return False
-    receiver, name_arg = call.args[0], call.args[1]
-    if not isinstance(receiver, ast.Name) or receiver.id not in class_aliases:
-        return False
-    return not isinstance(name_arg, ast.Constant) or name_arg.value == attribute
-
-
-def _is_setattr_like_call(func: ast.AST) -> bool:
-    if isinstance(func, ast.Name):
-        return func.id == "setattr"
-    if isinstance(func, ast.Attribute):
-        return func.attr in {"setattr", "__setattr__"}
-    return False
+    match call:
+        case ast.Call(
+            func=ast.Name(id="setattr") | ast.Attribute(attr="setattr" | "__setattr__"),
+            args=[ast.Name(id=receiver), name, *_],
+        ):
+            return receiver in class_aliases and (not isinstance(name, ast.Constant) or name.value == attribute)
+        case _:
+            return False
 
 
 def _statement_contains_runtime_call(statement: ast.stmt) -> bool:
@@ -9234,11 +9117,7 @@ def _assignment_alias_value(
 
 def _assignment_alias_target_names(node: ast.AST) -> set[str]:
     if isinstance(node, ast.Assign):
-        targets: set[str] = set()
-        for target in node.targets:
-            if isinstance(target, ast.Name):
-                targets.add(target.id)
-        return targets
+        return {target.id for target in node.targets if isinstance(target, ast.Name)}
     if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
         return {node.target.id}
     return set()
@@ -9467,13 +9346,11 @@ def _self_attribute_assignment_target_names(node: ast.Assign | ast.AnnAssign) ->
 
 
 def _is_super_init_call(expression: ast.AST) -> bool:
-    return (
-        isinstance(expression, ast.Attribute)
-        and expression.attr == "__init__"
-        and isinstance(expression.value, ast.Call)
-        and isinstance(expression.value.func, ast.Name)
-        and expression.value.func.id == "super"
-    )
+    match expression:
+        case ast.Attribute(value=ast.Call(func=ast.Name(id="super")), attr="__init__"):
+            return True
+        case _:
+            return False
 
 
 def _super_init_forwarded_sink_defaults(call_node: ast.Call, default_aliases: dict[str, str]) -> dict[str, str]:
@@ -9920,26 +9797,33 @@ def _collect_function_instance_aliases(
     *,
     class_name: str | None,
 ) -> tuple[dict[str, str], set[str] | None]:
-    receiver_names = _method_call_receiver_names(call_nodes)
-    if not receiver_names:
-        return {}, None
-
-    assignment_candidates = tuple(
-        (node, target_names)
-        for node in _function_assignments(function_node)
-        if isinstance(node, ast.Assign | ast.AnnAssign)
-        and (target_names := _assignment_alias_target_names(node) & receiver_names)
-    )
-    if not assignment_candidates:
+    receiver_calls: dict[str, list[ast.Call]] = {}
+    for call in call_nodes:
+        if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+            receiver_calls.setdefault(call.func.value.id, []).append(call)
+    if not receiver_calls:
         return {}, None
 
     instance_aliases: dict[str, str] = {}
-    controlled_names = _parameter_controlled_names(function_node)
-    for node, target_names in assignment_candidates:
-        if not _function_instance_alias_is_parameter_controlled(node, target_names, call_nodes, controlled_names):
+    controlled_names = None
+    for node in _function_assignments(function_node):
+        if not isinstance(node, ast.Assign | ast.AnnAssign):
+            continue
+        target_names = _assignment_alias_target_names(node) & receiver_calls.keys()
+        if not target_names:
+            continue
+        if controlled_names is None:
+            controlled_names = _parameter_controlled_names(function_node)
+        if not isinstance(node.value, ast.Call):
+            continue
+        if not _call_uses_parameter_controlled_argument(node.value, controlled_names) and not any(
+            _call_uses_parameter_controlled_argument(call, controlled_names)
+            for target in target_names
+            for call in receiver_calls[target]
+        ):
             continue
         resolved = _function_instance_alias_value(
-            node,
+            node.value,
             module_name,
             {**aliases, **instance_aliases},
             local_defs,
@@ -9957,35 +9841,8 @@ def _collect_function_instance_aliases(
     return instance_aliases, controlled_names
 
 
-def _method_call_receiver_names(call_nodes: tuple[ast.Call, ...]) -> set[str]:
-    names: set[str] = set()
-    for call_node in call_nodes:
-        if isinstance(call_node.func, ast.Attribute) and isinstance(call_node.func.value, ast.Name):
-            names.add(call_node.func.value.id)
-    return names
-
-
-def _function_instance_alias_is_parameter_controlled(
-    node: ast.Assign | ast.AnnAssign,
-    target_names: set[str],
-    call_nodes: tuple[ast.Call, ...],
-    controlled_names: set[str],
-) -> bool:
-    value = node.value
-    if isinstance(value, ast.Call) and _call_uses_parameter_controlled_argument(value, controlled_names):
-        return True
-
-    return any(
-        isinstance(call_node.func, ast.Attribute)
-        and isinstance(call_node.func.value, ast.Name)
-        and call_node.func.value.id in target_names
-        and _call_uses_parameter_controlled_argument(call_node, controlled_names)
-        for call_node in call_nodes
-    )
-
-
 def _function_instance_alias_value(
-    node: ast.Assign | ast.AnnAssign,
+    value: ast.Call,
     module_name: str,
     aliases: dict[str, str],
     local_defs: set[str],
@@ -9993,10 +9850,6 @@ def _function_instance_alias_value(
     *,
     class_name: str | None,
 ) -> str | None:
-    value = node.value
-    if not isinstance(value, ast.Call):
-        return None
-
     call_target = _resolve_expr(value.func, module_name, aliases, local_defs, class_name)
     if call_target in local_class_targets:
         return call_target
@@ -10044,18 +9897,34 @@ def _scope_expressions(
 def _propagate_parameter_controlled_names(
     function_node: ast.FunctionDef | ast.AsyncFunctionDef, *, tcl_command: bool = False
 ) -> set[str]:
-    uses_names = _tcl_call_command_uses_names if tcl_command else _expr_uses_names
+    """Propagate control once per assignment, including cycles and forward references."""
     controlled = _initial_parameter_controlled_names(function_node)
-    assignments = _function_assignments(function_node)
+    if not controlled:
+        return controlled
 
-    while True:
-        before = len(controlled)
-        for node in assignments:
-            value = node.iter if isinstance(node, (ast.For, ast.AsyncFor)) else node.value
-            if value is not None and uses_names(value, controlled):
-                controlled.update(_assigned_names(node))
-        if len(controlled) == before:
-            return controlled
+    # Index by assignment, not by (input, output) pairs. A destructuring
+    # assignment can have many names on both sides.
+    assignments = _function_assignments(function_node)
+    readers: dict[str, list[int]] = {}
+    for index, node in enumerate(assignments):
+        value = node.iter if isinstance(node, ast.For | ast.AsyncFor) else node.value
+        if tcl_command:
+            value = _tcl_command_expression(value)
+        if value is not None:
+            for child in ast.walk(value):
+                if isinstance(child, ast.Name):
+                    readers.setdefault(child.id, []).append(index)
+
+    pending = list(controlled)
+    visited: set[int] = set()
+    while pending:
+        for index in readers.get(pending.pop(), ()):
+            if index not in visited:
+                visited.add(index)
+                new = _assigned_names(assignments[index]) - controlled
+                controlled.update(new)
+                pending.extend(new)
+    return controlled
 
 
 _parameter_controlled_names = _register_source_sensitive_cache(
@@ -10064,20 +9933,10 @@ _parameter_controlled_names = _register_source_sensitive_cache(
 
 
 def _initial_parameter_controlled_names(function_node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
-    controlled = {
-        arg.arg
-        for arg in (
-            *function_node.args.posonlyargs,
-            *function_node.args.args,
-            *function_node.args.kwonlyargs,
-        )
-        if arg.arg not in {"self", "cls"}
-    }
-    if function_node.args.vararg is not None:
-        controlled.add(function_node.args.vararg.arg)
-    if function_node.args.kwarg is not None:
-        controlled.add(function_node.args.kwarg.arg)
-
+    args = function_node.args
+    positional = (*args.posonlyargs, *args.args, *args.kwonlyargs)
+    controlled = {arg.arg for arg in positional if arg.arg not in {"self", "cls"}}
+    controlled.update(arg.arg for arg in (args.vararg, args.kwarg) if arg is not None)
     return controlled
 
 
@@ -10106,31 +9965,25 @@ def _tcl_dispatch_uses_parameter_controlled_command(
 ) -> bool:
     if call_name.endswith(_TCL_EVAL_DISPATCH_SUFFIXES):
         return _call_uses_parameter_controlled_argument(call_node, controlled_names)
-    if not call_node.args:
-        return False
-    return _tcl_call_command_uses_names(call_node.args[0], command_controlled_names)
+    command = _tcl_command_expression(call_node.args[0]) if call_node.args else None
+    return command is not None and _expr_uses_names(command, command_controlled_names)
 
 
-def _tcl_call_command_uses_names(expression: ast.AST, names: set[str]) -> bool:
-    if isinstance(expression, ast.Starred):
-        return _expr_uses_names(expression.value, names)
-    if isinstance(expression, ast.Tuple | ast.List):
-        if not expression.elts:
-            return False
-        return _tcl_call_command_uses_names(expression.elts[0], names)
-    if isinstance(expression, ast.BinOp) and isinstance(expression.op, ast.Add):
-        return _tcl_call_command_uses_names(expression.left, names)
-    if isinstance(expression, ast.Call) and _is_flatten_call(expression):
-        return bool(expression.args) and _tcl_call_command_uses_names(expression.args[0], names)
-    return _expr_uses_names(expression, names)
-
-
-def _is_flatten_call(expression: ast.Call) -> bool:
-    if isinstance(expression.func, ast.Name):
-        return expression.func.id == "_flatten"
-    if isinstance(expression.func, ast.Attribute):
-        return expression.func.attr == "_flatten"
-    return False
+def _tcl_command_expression(expression: ast.expr | None) -> ast.expr | None:
+    """Select only the command word. A starred expansion may supply it from any element."""
+    while expression is not None:
+        match expression:
+            case ast.Starred(value=value):
+                return value
+            case ast.Tuple(elts=items) | ast.List(elts=items):
+                expression = items[0] if items else None
+            case ast.BinOp(op=ast.Add(), left=left):
+                expression = left
+            case ast.Call(func=ast.Name(id="_flatten") | ast.Attribute(attr="_flatten"), args=args):
+                expression = args[0] if args else None
+            case _:
+                return expression
+    return None
 
 
 def _expr_uses_names(expression: ast.AST, names: set[str]) -> bool:
