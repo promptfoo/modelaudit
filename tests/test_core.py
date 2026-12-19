@@ -2902,6 +2902,40 @@ def _mock_sharded_scan_result(bytes_scanned: int, *, missing_shards: int = 0) ->
     return result
 
 
+def test_single_file_scan_resolves_context_before_snapshotting_coverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "model.pkl"
+    path.write_bytes(b"N.")
+    reasons: list[str] = []
+    hashes: dict[str, str] = {}
+
+    class DeferredContext(dict[str, float]):
+        def __iter__(self) -> Iterator[str]:
+            return super().__iter__()
+
+        def __getitem__(self, key: str) -> float:
+            reasons.append("missing_data")
+            hashes["sha256"] = "8" * 64
+            return super().__getitem__(key)
+
+    result = ScanResult(scanner_name="provider")
+    result.metadata.update(
+        ml_context=DeferredContext(overall_confidence=0.8), file_hashes=hashes, scan_outcome_reasons=reasons
+    )
+    result.finish(success=True)
+    monkeypatch.setattr(core_module, "scan_file", lambda path, config: result)
+
+    report = scan_model_directory_or_file(str(path), cache_scan_results=False)
+
+    assert not report.success
+    assert determine_exit_code(report) == 2
+    metadata = report.file_metadata[str(path)]
+    assert metadata.get("scan_outcome_reasons") == ["missing_data"]
+    assert metadata.file_hashes is not None
+    assert metadata.file_hashes.sha256 == "8" * 64
+
+
 def test_directory_scan_scans_sharded_model_family_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
