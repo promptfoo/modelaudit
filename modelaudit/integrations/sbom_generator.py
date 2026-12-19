@@ -30,10 +30,9 @@ _DESCRIPTOR_WALK_SUPPORTED = (
 )
 
 
-def _sbom_property_value(value: object) -> str:
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    return str(value)
+def _field(record: Any, key: str) -> Any:
+    """Read typed attributes directly. Mapping views may return serialized values."""
+    return record.get(key) if isinstance(record, dict) else getattr(record, key, None)
 
 
 def _serialize_member_file_hashes(value: object) -> str:
@@ -63,8 +62,8 @@ class _BomRefState:
 
 def _get_component_type(path: str, metadata: dict[str, Any] | None) -> ComponentType:
     """Determine the appropriate CycloneDX v1.6 component type for a file."""
-    # ML model file types should use MACHINE_LEARNING_MODEL component type
-    ml_extensions = {
+    file_ext = os.path.splitext(path.lower())[1]
+    if file_ext in {
         ".pkl",
         ".pickle",
         ".safetensors",
@@ -84,33 +83,20 @@ def _get_component_type(path: str, metadata: dict[str, Any] | None) -> Component
         ".tflite",
         ".mlmodel",
         ".joblib",
-        ".joblib.gz",
         ".dill",
         ".xgb",
         ".lgb",
         ".cbm",
         ".pmml",
-    }
-
-    file_ext = os.path.splitext(path.lower())[1]
-
-    # Check if it's a machine learning model
-    if file_ext in ml_extensions:
+    } or (metadata and (metadata.get("is_model") or metadata.get("tensors"))):
         return ComponentType.MACHINE_LEARNING_MODEL
 
-    # Check metadata for model indicators
-    if metadata and (metadata.get("is_model") or metadata.get("tensors")):
-        return ComponentType.MACHINE_LEARNING_MODEL
-
-    # Archive/container types
     if file_ext in {".zip", ".tar", ".gz", ".7z", ".bz2"}:
         return ComponentType.CONTAINER
 
-    # Data files
     if file_ext in {".json", ".yaml", ".yml", ".xml", ".csv", ".txt", ".md"}:
         return ComponentType.DATA
 
-    # Default to FILE for everything else
     return ComponentType.FILE
 
 
@@ -190,29 +176,19 @@ def _is_path_within_directory(path: str, directory: str) -> bool:
         return False
 
 
-def _lstat_size(path: str) -> int:
-    try:
-        return os.lstat(path).st_size
-    except OSError:
-        return 0
-
-
 def _supports_descriptor_walk() -> bool:
     return _DESCRIPTOR_WALK_SUPPORTED
 
 
 def _directory_open_flags(*, readable: bool) -> int:
-    if readable:
-        flags = os.O_RDONLY
-    elif hasattr(os, "O_PATH"):
-        flags = os.O_PATH
-    elif hasattr(os, "O_SEARCH"):
-        flags = os.O_SEARCH
-    else:
-        flags = os.O_RDONLY
-    flags |= os.O_DIRECTORY | os.O_NOFOLLOW
-    if hasattr(os, "O_CLOEXEC"):
-        flags |= os.O_CLOEXEC
+    search = getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
+    return (os.O_RDONLY if readable else search) | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+
+def _file_open_flags() -> int:
+    flags = os.O_RDONLY
+    for name in ("O_BINARY", "O_NOFOLLOW", "O_CLOEXEC", "O_NONBLOCK"):
+        flags |= getattr(os, name, 0)
     return flags
 
 
@@ -242,8 +218,6 @@ def _open_scan_root_fd(scan_root: str, *, readable: bool = False) -> int | None:
 def _iter_scan_root_files(
     input_path: str,
     scan_root_fd: int | None,
-    *,
-    require_stable_root: bool,
 ) -> Iterable[tuple[str, str]]:
     """Yield display and root-relative paths from a pinned directory when available."""
     if scan_root_fd is not None:
@@ -260,7 +234,7 @@ def _iter_scan_root_files(
             return
         return
 
-    if require_stable_root:
+    if _supports_descriptor_walk():
         return
 
     for root, _, files in os.walk(input_path):
@@ -295,7 +269,7 @@ def _symlink_target_parts(target: str, resolved_parts: list[str], scan_root: str
     return _relative_path_parts(relative_target)
 
 
-def _open_file_beneath_root(root_fd: int, relative_path: str, scan_root: str) -> int | None:
+def _open_file_beneath_root(root_fd: int, relative_path: str, scan_root: str, *, follow_links: bool) -> int | None:
     """Open a root-relative file without following mutable parent paths."""
     pending_parts = _relative_path_parts(relative_path)
     if not pending_parts:
@@ -303,31 +277,19 @@ def _open_file_beneath_root(root_fd: int, relative_path: str, scan_root: str) ->
 
     resolved_parts: list[str] = []
     symlink_hops = 0
+    current_fd = -1
     try:
         current_fd = os.dup(root_fd)
-    except OSError:
-        return None
-    try:
         while pending_parts:
             component = pending_parts.pop(0)
-            try:
-                component_stat = os.stat(component, dir_fd=current_fd, follow_symlinks=False)
-            except OSError:
-                return None
-
+            component_stat = os.stat(component, dir_fd=current_fd, follow_symlinks=False)
             if stat.S_ISLNK(component_stat.st_mode):
                 symlink_hops += 1
-                if symlink_hops > _MAX_SYMLINK_HOPS:
+                if not follow_links or symlink_hops > _MAX_SYMLINK_HOPS:
                     return None
-                try:
-                    target = os.readlink(component, dir_fd=current_fd)
-                except OSError:
-                    return None
-                try:
-                    current_stat = os.stat(component, dir_fd=current_fd, follow_symlinks=False)
-                except OSError:
-                    return None
-                if (component_stat.st_dev, component_stat.st_ino) != (current_stat.st_dev, current_stat.st_ino):
+                target = os.readlink(component, dir_fd=current_fd)
+                current_stat = os.stat(component, dir_fd=current_fd, follow_symlinks=False)
+                if not os.path.samestat(component_stat, current_stat):
                     return None
                 target_parts = _symlink_target_parts(target, resolved_parts, scan_root)
                 if target_parts is None:
@@ -335,40 +297,23 @@ def _open_file_beneath_root(root_fd: int, relative_path: str, scan_root: str) ->
                 pending_parts = target_parts + pending_parts
                 os.close(current_fd)
                 current_fd = -1
-                try:
-                    current_fd = os.dup(root_fd)
-                except OSError:
-                    return None
+                current_fd = os.dup(root_fd)
                 resolved_parts.clear()
                 continue
 
-            flags = os.O_RDONLY | os.O_NOFOLLOW
-            if hasattr(os, "O_BINARY"):
-                flags |= os.O_BINARY
-            if hasattr(os, "O_CLOEXEC"):
-                flags |= os.O_CLOEXEC
-            is_final_component = not pending_parts
-            if is_final_component:
+            if not pending_parts:
                 if not stat.S_ISREG(component_stat.st_mode):
                     return None
-            else:
-                if not stat.S_ISDIR(component_stat.st_mode):
-                    return None
-                flags |= os.O_DIRECTORY
-            if is_final_component and hasattr(os, "O_NONBLOCK"):
-                flags |= os.O_NONBLOCK
+                return os.open(component, _file_open_flags(), dir_fd=current_fd)
 
-            try:
-                opened_fd = os.open(component, flags, dir_fd=current_fd)
-            except OSError:
+            if not stat.S_ISDIR(component_stat.st_mode):
                 return None
-
-            if is_final_component:
-                return opened_fd
-
+            opened_fd = os.open(component, _directory_open_flags(readable=True), dir_fd=current_fd)
             os.close(current_fd)
             current_fd = opened_fd
             resolved_parts.append(component)
+    except OSError:
+        return None
     finally:
         if current_fd >= 0:
             os.close(current_fd)
@@ -376,153 +321,141 @@ def _open_file_beneath_root(root_fd: int, relative_path: str, scan_root: str) ->
     return None
 
 
-def _opened_file_size_and_sha256(
-    path: str,
-    scan_root: str | None,
-    *,
-    scan_root_fd: int | None = None,
-    relative_path: str | None = None,
-    require_stable_root: bool = False,
-) -> tuple[int, str] | None:
-    """Hash one opened file descriptor after binding it to a contained path."""
-    if scan_root is not None and scan_root_fd is not None and relative_path is not None:
-        fd = _open_file_beneath_root(scan_root_fd, relative_path, scan_root)
+_LocalRoot = tuple[str, int | None, str]
+
+
+def _component_digest(
+    path: str, local: _LocalRoot | None, metadata: FileMetadataModel | dict[str, Any] | None, *, allow_recorded: bool
+) -> tuple[int, str]:
+    """Use recorded evidence only for opaque identifiers and confirmed missing streams."""
+    if local is None:
+        return _recorded_digest(metadata) if allow_recorded else (0, "")
+
+    root, root_fd, relative = local
+    appeared = None
+    if allow_recorded:
+        # Metadata lookup can materialize an absent file. Only ENOENT confirms it is still absent.
+        try:
+            appeared = os.lstat(path)
+        except FileNotFoundError:
+            return _recorded_digest(metadata)
+        except OSError:
+            return 0, ""
+        if not stat.S_ISREG(appeared.st_mode):
+            return appeared.st_size, ""
+
+    # Only a newly materialized stream can also have created its parent.
+    new_stream = appeared is not None
+    reopen = new_stream and root_fd is None and _supports_descriptor_walk()
+    if reopen:
+        root_fd = _open_scan_root_fd(root)
+    if root_fd is not None:
+        try:
+            fd = _open_file_beneath_root(root_fd, relative, root, follow_links=not new_stream)
+        finally:
+            if reopen:
+                os.close(root_fd)
         if fd is None:
-            return None
+            return 0, ""
     else:
-        if require_stable_root:
-            return None
-        hash_path = os.path.realpath(path) if scan_root is not None else path
-        if scan_root is not None and not _is_path_within_directory(hash_path, scan_root):
-            return None
-
+        # A failed descriptor walk must never downgrade to path-based access.
+        if _supports_descriptor_walk() or not _is_path_within_directory(path, root):
+            return 0, ""
+        # Preserve the final name for O_NOFOLLOW even if the link target has the same inode.
+        hash_path = os.path.join(root, relative) if new_stream else os.path.realpath(path)
+        if not _is_path_within_directory(hash_path, root):
+            return 0, ""
         try:
-            candidate_stat = os.stat(hash_path, follow_symlinks=False)
+            if not stat.S_ISREG(os.stat(hash_path, follow_symlinks=False).st_mode):
+                return 0, ""
+            fd = os.open(hash_path, _file_open_flags())
         except OSError:
-            return None
-        if not stat.S_ISREG(candidate_stat.st_mode):
-            return None
-
-        flags = os.O_RDONLY
-        if hasattr(os, "O_BINARY"):
-            flags |= os.O_BINARY
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        if hasattr(os, "O_CLOEXEC"):
-            flags |= os.O_CLOEXEC
-        if hasattr(os, "O_NONBLOCK"):
-            flags |= os.O_NONBLOCK
-
-        try:
-            fd = os.open(hash_path, flags)
-        except OSError:
-            return None
+            return 0, ""
 
     try:
-        opened_stat = os.fstat(fd)
-        if not stat.S_ISREG(opened_stat.st_mode):
-            return None
-        if scan_root is not None and scan_root_fd is None:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or (appeared is not None and not os.path.samestat(appeared, opened)):
+            return 0, ""
+        if root_fd is None:
             current_path = os.path.realpath(path)
             if os.path.normcase(current_path) != os.path.normcase(hash_path) or not _is_path_within_directory(
-                current_path, scan_root
+                current_path, root
             ):
-                return None
+                return 0, ""
             try:
-                current_stat = os.stat(current_path, follow_symlinks=False)
+                current = os.stat(current_path, follow_symlinks=False)
             except OSError:
-                return None
-            if (opened_stat.st_dev, opened_stat.st_ino) != (current_stat.st_dev, current_stat.st_ino):
-                return None
+                return 0, ""
+            if not os.path.samestat(opened, current):
+                return 0, ""
 
-        h = hashlib.sha256()
-        with os.fdopen(fd, "rb") as f:
-            fd = -1
-            for chunk in iter(lambda: f.read(8192), b""):
-                h.update(chunk)
-        return opened_stat.st_size, h.hexdigest()
+        digest = hashlib.sha256()
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            for chunk in iter(lambda: stream.read(8192), b""):
+                digest.update(chunk)
+        return opened.st_size, digest.hexdigest()
     finally:
-        if fd >= 0:
-            os.close(fd)
+        os.close(fd)
 
 
-def _resolve_component_size_and_sha256(
-    path: str,
-    metadata: FileMetadataModel | dict[str, Any] | None,
-    scan_root: str | None = None,
-    *,
-    allow_metadata_fallback: bool = True,
-    scan_root_fd: int | None = None,
-    relative_path: str | None = None,
-    require_stable_root: bool = False,
-) -> tuple[int, str]:
-    """Resolve component size/hash from disk, falling back to recorded metadata."""
-    if scan_root is not None:
-        if require_stable_root and scan_root_fd is None:
-            return 0, ""
-        if scan_root_fd is None and not _is_path_within_directory(path, scan_root):
-            return 0, ""
-
-    path_exists = False if allow_metadata_fallback and _is_non_filesystem_identifier(path) else os.path.lexists(path)
-    if scan_root is not None or path_exists or not allow_metadata_fallback:
-        opened_file = _opened_file_size_and_sha256(
-            path,
-            scan_root,
-            scan_root_fd=scan_root_fd,
-            relative_path=relative_path,
-            require_stable_root=require_stable_root,
-        )
-        if opened_file is not None:
-            return opened_file
-    if scan_root is not None:
-        return 0, ""
-    if path_exists:
-        return _lstat_size(path), ""
-    if not allow_metadata_fallback:
-        return 0, ""
-
-    file_size = 0
-    sha256 = ""
-
+def _recorded_digest(metadata: FileMetadataModel | dict[str, Any] | None) -> tuple[int, str]:
+    """Use scan evidence only for remote identifiers and missing streamed files."""
     if isinstance(metadata, FileMetadataModel):
-        if metadata.file_size is not None:
-            file_size = metadata.file_size
-        if metadata.file_hashes and metadata.file_hashes.sha256:
-            sha256 = metadata.file_hashes.sha256
-    elif isinstance(metadata, dict):
+        # Read the value after checking availability. Resolving it can also finalize the producer path.
+        file_size = metadata.file_size if metadata.file_size is not None else 0
+        sha256 = metadata.file_hashes.sha256 if metadata.file_hashes and metadata.file_hashes.sha256 else ""
+        return file_size, sha256
+    if isinstance(metadata, dict):
         raw_size = metadata.get("file_size")
-        if isinstance(raw_size, int):
-            file_size = raw_size
-        raw_hashes = metadata.get("file_hashes")
-        if isinstance(raw_hashes, dict):
-            raw_sha256 = raw_hashes.get("sha256")
-            if isinstance(raw_sha256, str):
-                sha256 = raw_sha256
-
-    return file_size, sha256
+        size = raw_size if isinstance(raw_size, int) else 0
+        hashes = metadata.get("file_hashes")
+        digest = hashes.get("sha256") if isinstance(hashes, dict) else None
+        return size, digest if isinstance(digest, str) else ""
+    return 0, ""
 
 
-def _should_skip_sbom_file(path: str) -> bool:
-    """Skip cache bookkeeping files that are not model artifacts."""
-    filename = os.path.basename(path)
+def _component_files(path: str, streamed: set[str]) -> Iterable[tuple[str, _LocalRoot | None, bool]]:
+    """Yield each path, its local root, and whether recorded evidence is eligible."""
+    # A schemeless URL can also name a local file on POSIX.
+    double_slash = path.startswith("//") and not path.startswith("///")
+    stream = double_slash or path in streamed
+    if "://" in path or (double_slash and os.name == "nt") or (stream and "\x00" in path):
+        yield path, None, True
+        return
 
-    if filename.endswith(".metadata") or filename.endswith(".lock"):
-        return True
+    directory = os.path.isdir(path)
+    parent = path if directory else os.path.dirname(path) or "."
+    allow_recorded = not directory and stream
+    missing_stream = False
+    try:
+        if allow_recorded:
+            # Only genuine absence allows lazy materialization.
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                missing_stream = True
+        root = os.path.realpath(parent)
+        relative = "" if directory else os.path.relpath(path, parent)
+    except (OSError, ValueError, RecursionError):
+        if not allow_recorded:
+            raise
+        # An inaccessible path cannot establish absence or a safe root for hashing.
+        yield path, None, False
+        return
 
-    if filename in {".gitignore", ".gitattributes", "main", "HEAD"}:
-        return True
-
-    normalized_path = path.replace("\\", "/")
-    return "/refs/" in normalized_path and filename in {"main", "HEAD"}
-
-
-def _is_non_filesystem_identifier(path: str) -> bool:
-    """Return whether metadata identifies a remote source rather than a local path."""
-    if "://" in path:
-        return True
-    if path.startswith("//") and not path.startswith("///"):
-        return os.name == "nt" or not os.path.lexists(path)
-    return False
+    root_fd = _open_scan_root_fd(root, readable=directory)
+    try:
+        if not directory:
+            yield path, (root, root_fd, relative), missing_stream
+            return
+        for file_path, relative in _iter_scan_root_files(path, root_fd):
+            name = os.path.basename(file_path)
+            if name.endswith((".metadata", ".lock")) or name in {".gitignore", ".gitattributes", "main", "HEAD"}:
+                continue
+            yield file_path, (root, root_fd, relative), False
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
 
 
 def _component_identity(
@@ -562,21 +495,14 @@ def _source_order(
 
 def _trusted_metadata_fallback_paths(assets: Iterable[Any] | None) -> set[str]:
     """Collect ephemeral streamed assets whose scan-time metadata is authoritative."""
-    trusted_paths: set[str] = set()
-    if assets is None:
-        return trusted_paths
-    for asset in assets:
-        if isinstance(asset, dict):
-            asset_path = asset.get("path")
-            asset_type = asset.get("type")
-            is_streamed = asset.get("is_streamed")
-        else:
-            asset_path = getattr(asset, "path", None)
-            asset_type = getattr(asset, "type", None)
-            is_streamed = getattr(asset, "is_streamed", None)
-        if (is_streamed is True or asset_type == "streaming") and isinstance(asset_path, str):
-            trusted_paths.add(asset_path)
-    return trusted_paths
+    streamed: set[str] = set()
+    for asset in () if assets is None else assets:
+        # Lazy assets may finalize their streaming status when resolving the path.
+        path = _field(asset, "path")
+        kind = _field(asset, "type")
+        if (_field(asset, "is_streamed") is True or kind == "streaming") and isinstance(path, str):
+            streamed.add(path)
+    return streamed
 
 
 def _calculate_risk_score(path: str, issues: Iterable[Issue | Mapping[str, Any]], *, typed: bool) -> int:
@@ -607,10 +533,10 @@ def _calculate_risk_score(path: str, issues: Iterable[Issue | Mapping[str, Any]]
     return min(score, 10)
 
 
-def _license_expression(legacy: object, detected: Iterable[Any], *, typed: bool) -> LicenseExpression | None:
-    """Combine first-seen identifiers, starting with the legacy license field."""
+def _license_expression(legacy: str | None, detected: Iterable[Any] | None, *, typed: bool) -> LicenseExpression | None:
+    """Preserve first-seen license identifiers from the caller's schema."""
     identifiers = [str(legacy)] if legacy else []
-    for item in detected:
+    for item in () if detected is None else detected:
         if typed:
             identifier = item.spdx_id or item.name
             if identifier:
@@ -620,7 +546,6 @@ def _license_expression(legacy: object, detected: Iterable[Any], *, typed: bool)
                 identifiers.append(str(item["spdx_id"]))
             elif item.get("name"):
                 identifiers.append(str(item["name"]))
-
     return LicenseExpression(" OR ".join(dict.fromkeys(identifiers))) if identifiers else None
 
 
@@ -628,28 +553,24 @@ def _append_metadata_properties(props: list[Property], metadata: FileMetadataMod
     """Emit properties in order, retaining the typed and legacy representations."""
     typed = isinstance(metadata, FileMetadataModel)
 
-    def field(key: str) -> Any:
-        # A typed model may expose serialized nested objects through its mapping view.
-        return getattr(metadata, key) if typed else metadata.get(key)
+    def field(key: str, record: Any = metadata) -> Any:
+        # The metadata schema also determines how to read nested context fields.
+        return getattr(record, key, None) if typed else record.get(key)
 
-    if field("is_dataset"):
-        props.append(Property(name="ml:is_dataset", value="true"))
-    if field("is_model"):
-        props.append(Property(name="ml:is_model", value="true"))
+    for key in ("is_dataset", "is_model"):
+        if field(key):
+            props.append(Property(name=f"ml:{key}", value="true"))
 
-    context = getattr(metadata, "ml_context", None) if typed else metadata.get("ml_context")
+    context = field("ml_context")
     if context and (typed or isinstance(context, dict)):
-        for field_name in ("framework", "model_type", "confidence"):
-            value = getattr(context, field_name, None) if typed else context.get(field_name)
-            if field_name == "confidence":
-                if value is None:
-                    continue
-                name = "ml:confidence_score"
-            elif value:
-                name = f"ml:{field_name}"
-            else:
-                continue
-            props.append(Property(name=name, value=str(value if typed else context[field_name])))
+        for key in ("framework", "model_type"):
+            if value := field(key, context):
+                props.append(Property(name=f"ml:{key}", value=str(value if typed else context[key])))
+        confidence = field("confidence", context)
+        if confidence is not None:
+            props.append(
+                Property(name="ml:confidence_score", value=str(confidence if typed else context["confidence"]))
+            )
 
     notices = field("copyright_notices")
     if notices:
@@ -674,64 +595,43 @@ def _append_metadata_properties(props: list[Property], metadata: FileMetadataMod
     for key in ("member_file_hashes_total", "member_file_hashes_truncated", "member_file_hashes_omitted"):
         value = field(key)
         if value is not None and (typed or isinstance(value, (bool, int))):
-            props.append(Property(name=f"modelaudit:{key}", value=_sbom_property_value(value)))
+            props.append(
+                Property(name=f"modelaudit:{key}", value=str(value).lower() if isinstance(value, bool) else str(value))
+            )
 
 
 def _component_for_file(
     path: str,
     metadata: FileMetadataModel | dict[str, Any] | None,
-    issues: Iterable[Any],
-    scan_root: str | None = None,
+    sha256: str,
+    props: list[Property],
+    identity_path: str,
+    bom_ref_state: _BomRefState,
     *,
-    allow_metadata_fallback: bool = True,
-    scan_root_fd: int | None = None,
-    relative_path: str | None = None,
-    require_stable_root: bool = False,
-    bom_ref_state: _BomRefState | None = None,
-    typed: bool = False,
-    classification_path: str | None = None,
-    reported_path: str | None = None,
+    reported_path: str | None,
+    typed: bool,
 ) -> Component:
-    size, sha256 = _resolve_component_size_and_sha256(
-        path,
-        metadata,
-        scan_root,
-        allow_metadata_fallback=allow_metadata_fallback,
-        scan_root_fd=scan_root_fd,
-        relative_path=relative_path,
-        require_stable_root=require_stable_root,
-    )
-    props = [Property(name="size", value=str(size))]
-
-    # Compute risk score based on issues related to this file
-    identity_path = _source_identity_path(path, metadata) if classification_path is None else classification_path
-    score = _calculate_risk_score(identity_path, issues, typed=typed)
-    props.append(Property(name="risk_score", value=str(score)))
-
+    # The entrypoint decides how to read licenses and classify components.
+    # A typed plugin provider can itself be a dictionary subclass.
     license_expression = None
     if typed:
-        if metadata:
-            model = cast(FileMetadataModel, metadata)
+        model = cast(FileMetadataModel, metadata)
+        if model:
             license_expression = _license_expression(model.license, model.license_info or (), typed=True)
             _append_metadata_properties(props, model)
     elif isinstance(metadata, dict):
         license_expression = _license_expression(metadata.get("license"), metadata.get("license_info", []), typed=False)
         _append_metadata_properties(props, metadata)
 
-    # The legacy entrypoint also marks files without metadata as scanned.
     if not typed or metadata:
         props.append(Property(name="security:scanned", value="true"))
         props.append(Property(name="security:scanner", value="ModelAudit"))
         props.append(Property(name="security:scanner_version", value=SCANNER_VERSION))
 
-    # Determine appropriate component type for CycloneDX v1.6
-    component_metadata = (
-        (cast(FileMetadataModel, metadata).model_dump() if metadata else None)
-        if typed
-        else metadata
-        if isinstance(metadata, dict)
-        else None
-    )
+    if typed:
+        component_metadata = model.model_dump() if model else None
+    else:
+        component_metadata = metadata if isinstance(metadata, dict) else None
     component_type = _get_component_type(identity_path, component_metadata)
     component_name, bom_ref = _component_identity(path, sha256, bom_ref_state, reported_path)
 
@@ -764,77 +664,42 @@ def _generate_sbom(
     file_meta = results.file_metadata or {} if typed else results.get("file_metadata", {})
     trusted_metadata_paths = _trusted_metadata_fallback_paths(results.assets if typed else results.get("assets", []))
 
-    def metadata_for(path: str) -> Any:
-        metadata = file_meta.get(path)
-        if typed:
-            return metadata
-        return metadata.model_dump() if metadata is not None and hasattr(metadata, "model_dump") else metadata or {}
-
-    def path_score(path: str) -> int:
-        identity = _source_identity_path(path, file_meta.get(path))
-        if typed and classification_paths:
-            identity = classification_paths.get(path, identity)
+    def score_for(identity: str) -> int:
+        # Looking up this component's metadata can finish populating issue locations.
         return _calculate_risk_score(identity, issues, typed=typed)
 
-    ordered_paths = _source_order(paths, path_score, file_meta.get)
-    bom_ref_state = _BomRefState(reserved={path for path in ordered_paths if serialize_source_identifier(path) == path})
-    for input_path in ordered_paths:
-        is_remote_identifier = _is_non_filesystem_identifier(input_path)
-        if not is_remote_identifier and os.path.isdir(input_path):
-            scan_root = os.path.realpath(input_path)
-            require_stable_root = _supports_descriptor_walk()
-            scan_root_fd = _open_scan_root_fd(scan_root, readable=True)
-            try:
-                for fp, relative_path in _iter_scan_root_files(
-                    input_path,
-                    scan_root_fd,
-                    require_stable_root=require_stable_root,
-                ):
-                    if _should_skip_sbom_file(fp):
-                        continue
-                    component = _component_for_file(
-                        fp,
-                        metadata_for(fp),
-                        issues,
-                        scan_root,
-                        allow_metadata_fallback=False,
-                        scan_root_fd=scan_root_fd,
-                        relative_path=relative_path,
-                        require_stable_root=require_stable_root,
-                        bom_ref_state=bom_ref_state,
-                        typed=typed,
-                    )
-                    bom.components.add(component)
-            finally:
-                if scan_root_fd is not None:
-                    os.close(scan_root_fd)
-        else:
-            allow_metadata_fallback = (is_remote_identifier or input_path in trusted_metadata_paths) and (
-                is_remote_identifier or not os.path.lexists(input_path)
-            )
-            input_directory = os.path.dirname(input_path) or "."
-            single_scan_root = None if allow_metadata_fallback else os.path.realpath(input_directory)
-            require_stable_root = single_scan_root is not None and _supports_descriptor_walk()
-            scan_root_fd = _open_scan_root_fd(single_scan_root) if single_scan_root is not None else None
-            try:
-                component = _component_for_file(
-                    input_path,
-                    metadata_for(input_path),
-                    issues,
-                    single_scan_root,
-                    allow_metadata_fallback=allow_metadata_fallback,
-                    scan_root_fd=scan_root_fd,
-                    relative_path=(None if single_scan_root is None else os.path.relpath(input_path, input_directory)),
-                    require_stable_root=require_stable_root,
-                    bom_ref_state=bom_ref_state,
-                    typed=typed,
-                    classification_path=(classification_paths or {}).get(input_path),
-                    reported_path=(reported_paths or {}).get(input_path),
+    def source_score(path: str) -> int:
+        identity = _source_identity_path(path, file_meta.get(path))
+        return score_for(classification_paths.get(path, identity) if classification_paths else identity)
+
+    ordered_paths = _source_order(paths, source_score, file_meta.get)
+    refs = _BomRefState(reserved={path for path in ordered_paths if serialize_source_identifier(path) == path})
+    for source in ordered_paths:
+        for path, local, allow_recorded in _component_files(source, trusted_metadata_paths):
+            metadata = file_meta.get(path)
+            if not typed:
+                # A false metadata record means absent, except when explicitly serialized.
+                metadata = (
+                    metadata.model_dump()
+                    if metadata is not None and hasattr(metadata, "model_dump")
+                    else metadata or {}
                 )
-                bom.components.add(component)
-            finally:
-                if scan_root_fd is not None:
-                    os.close(scan_root_fd)
+
+            # Only explicit inputs retain the original source object. Lazy overrides can
+            # finish collecting hashes and issue locations, just like the metadata lookup.
+            identity_path = classification_paths.get(path) if path is source and classification_paths else None
+            reported_path = reported_paths.get(path) if path is source and reported_paths else None
+
+            size, sha256 = _component_digest(path, local, metadata, allow_recorded=allow_recorded)
+            # Rendering size can finish resolving the producer and its findings.
+            props = [Property(name="size", value=str(size))]
+            if identity_path is None:
+                identity_path = _source_identity_path(path, metadata)
+            props.append(Property(name="risk_score", value=str(score_for(identity_path))))
+            component = _component_for_file(
+                path, metadata, sha256, props, identity_path, refs, reported_path=reported_path, typed=typed
+            )
+            bom.components.add(component)
     outputter = make_outputter(bom, OutputFormat.JSON, SchemaVersion.V1_6)
     return str(outputter.output_as_string(indent=2))
 
