@@ -2914,14 +2914,17 @@ def test_detect_oversized_tf_flax_overlap_reports_inconclusive_route(
     _assert_magic_skip_and_full_format(oversized_overlap, TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT)
 
 
+@pytest.mark.parametrize("first, second", [(2, 2), (2, 4), (4, 2), (4, 4)])
 def test_detect_renamed_tf_candidate_payload_budget_reports_inconclusive_route(
+    first: int,
+    second: int,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(file_detection, "_TF_METAGRAPH_MAX_ROUTING_PAYLOAD_BYTES", 16)
     candidate = tmp_path / "repeated-candidates.jpg"
     candidate.write_bytes(
-        _proto_varint_field(1, 1) + _proto_length_field(2, b"\x00" * 12) + _proto_length_field(2, b"\x00" * 12)
+        _proto_varint_field(1, 1) + _proto_length_field(first, b"\x00" * 12) + _proto_length_field(second, b"\x00" * 12)
     )
 
     _assert_magic_skip_and_full_format(candidate, TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT)
