@@ -6216,6 +6216,17 @@ def test_storage_literal_text_normalization_bounds_fragment_memory(unit: str) ->
     assert peak < 8 * len(text)
 
 
+def test_encoded_nested_pickle_route_bounds_dense_separator_memory() -> None:
+    payload = b"A " * 65536
+    tracemalloc.start()
+    try:
+        assert not package_api._literal_value_has_encoded_nested_security_pickle(payload)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 12 * len(payload)
+
+
 def test_encoded_nested_pickle_route_normalizes_wrapped_tokens() -> None:
     payload = b"cposix\nsystem\n)R."
     base64_token = base64.b64encode(payload)
@@ -6585,6 +6596,24 @@ def test_raw_nested_literal_routes_extension_before_unknown_opcode() -> None:
 
 def test_raw_nested_literal_preserves_text_marker_after_budget_exhaustion() -> None:
     assert package_api._literal_value_has_raw_nested_security_pickle(_budget_exhausted_truncated_inst_literal())
+
+
+@pytest.mark.parametrize(
+    ("suffix", "raw", "decoded"),
+    [
+        (b"c \x82", False, True),  # Only decoded text skips leading 'c' markers.
+        (b"\x80\x04N.", False, False),
+        (b"\x80\x04ca\nb\n.", True, True),
+        (b"c !ca\nb\n.", True, True),  # No leading candidate. Check the rest of the suffix.
+    ],
+)
+def test_nested_candidate_fallback_preserves_origin(suffix: bytes, raw: bool, decoded: bool) -> None:
+    value = b"c" * package_api._MAX_RAW_NESTED_PICKLE_CANDIDATES + suffix
+    assert package_api._literal_value_has_raw_nested_security_pickle(value) is raw
+    assert (
+        package_api._literal_value_has_raw_nested_security_pickle(value, fail_closed_on_candidate_budget=False)
+        is decoded
+    )
 
 
 def test_raw_nested_structural_fallback_bounds_binary_opcode_candidates(
@@ -16021,6 +16050,40 @@ def test_raw_nested_extension_reduce_candidate_skips_removed_or_shadowed_callabl
         benign_candidate,
         [package_api._MAX_RAW_NESTED_PICKLE_CANDIDATES],
     )
+
+
+@pytest.mark.parametrize("operation", [b"e", b"u", b"\x90"])
+def test_extension_batch_uses_receiver_below_innermost_mark(operation: bytes) -> None:
+    prefix = b"N" * 1024 + b"(e" * 512 + b"\x82\x01q\x000"
+    live = prefix + b"h\x00(N" + operation + b"."
+    shadowed = prefix + b"h\x00(N(N" + operation + b"."
+    assert package_api._has_executable_extension_opcode_before_stop(live)
+    assert not package_api._has_executable_extension_opcode_before_stop(shadowed)
+
+
+def test_nested_extension_search_preserves_candidate_order_and_budget() -> None:
+    unknown = b"\x82\x01\xff"
+    live = b"\x84\x01\x00\x00\x00)R."
+    budget = [64]
+    assert package_api._raw_nested_extension_opcode_candidate_has_structural_signal(
+        unknown * 5 + live + unknown, budget
+    )
+    assert budget == [58]
+    budget = [64]
+    assert not package_api._raw_nested_extension_opcode_candidate_has_structural_signal(unknown * 64, budget)
+    assert budget == [0]
+    assert package_api._raw_nested_extension_opcode_candidate_has_structural_signal(unknown * 65, [64])
+
+
+def test_nested_protocol_search_requires_both_bytes_in_probe() -> None:
+    limit = package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES
+    prefix = b"!" * (limit - 2)
+    signal = b"\x80\x02cos\nsystem\n."
+    budget = [1]
+    assert not package_api._raw_nested_binary_protocol_candidate_has_structural_signal(b"!" + prefix + signal, budget)
+    assert budget == [1]
+    assert package_api._raw_nested_binary_protocol_candidate_has_structural_signal(prefix + signal, budget)
+    assert budget == [0]
 
 
 def test_raw_nested_extension_routes_unknown_opcode_when_fail_closed_requested() -> None:

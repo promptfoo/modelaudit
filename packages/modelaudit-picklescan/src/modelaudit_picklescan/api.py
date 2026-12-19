@@ -25,7 +25,7 @@ from importlib import metadata as importlib_metadata
 from pathlib import Path
 from typing import Any, BinaryIO, cast
 
-from ._storage_literals import StorageLiteralMatcher, base64_token_segments
+from ._storage_literals import _STANDARD_BASE64, StorageLiteralMatcher, base64_token_segments
 from .call_graph import (
     _BUILTIN_SINK_NAMES,
     _PYTORCH_FIXED_STORAGE_ITEM_SIZES,
@@ -73,6 +73,8 @@ _PYTORCH_ZIP_METADATA_BASENAMES = frozenset({"version", "byteorder"})
 _PYTORCH_CHECKPOINT_SUFFIXES = frozenset({".pt", ".pth", ".ckpt"})
 _PICKLE_MEMBER_SUFFIXES = (".pkl", ".pickle")
 _PICKLE_BINARY_PROTOCOL_PREFIXES = (b"\x80\x01", b"\x80\x02", b"\x80\x03", b"\x80\x04", b"\x80\x05")
+# Complete two-byte prefixes cannot overlap. Stop before a partial prefix at the probe boundary.
+_PICKLE_PROTOCOL_RE = re.compile(b"|".join(map(re.escape, _PICKLE_BINARY_PROTOCOL_PREFIXES)))
 _PICKLE_OPCODE_BYTES = frozenset(ord(opcode.code) for opcode in pickletools.opcodes)
 _PICKLE_SECURITY_RELEVANT_OPCODES = frozenset(
     {
@@ -157,7 +159,8 @@ _PICKLE_LITERAL_OPCODES = _PROTO0_1_LITERAL_OPCODES | _PICKLE_BINARY_BYTE_LITERA
 _BASE64_NESTED_LITERAL_TOKEN_RE = re.compile(
     rb"[A-Za-z0-9+/_-][A-Za-z0-9+/_=\-\s\r\n\t!\"#$%&'()*.,:;<>?@\[\]\\^`{|}~]{7,}"
 )
-_BASE64_NESTED_LITERAL_SEPARATOR_RE = re.compile(rb"[^A-Za-z0-9+/_=-]+")
+# Drop separators and normalize URL-safe tokens without allocating a fragment per match.
+_BASE64_SEPARATORS = re.sub(rb"[A-Za-z0-9+/_=-]", b"", bytes(range(256)))
 _HEX_NESTED_LITERAL_TOKEN_RE = re.compile(rb"[0-9A-Fa-f][0-9A-Fa-f\s\r\n\t]{15,}")
 _RAW_NESTED_TEXT_SECURITY_PICKLE_START_BYTES = b"\x80(cioRbP\x82\x83\x84"
 _RAW_NESTED_BINARY_SECURITY_PICKLE_START_BYTES = b"\x8c\x8d\x95"
@@ -1642,98 +1645,57 @@ def _has_executable_extension_opcode_before_stop(
     fail_closed_on_truncated_extension: bool = True,
     fail_closed_on_unknown_after_extension: bool = False,
 ) -> bool:
-    stack: list[str] = []
-    memo: dict[str, str] = {}
+    # Keep one byte per entry. A consumed MARK and its suffix are never
+    # searched again, even when many empty batches follow a deep stack.
+    other, mark, extension = 0, 1, 2
+    stack = bytearray()
+    memo: dict[str, int] = {}
     saw_extension_opcode = False
     parsed_after_extension = False
-
-    def pop() -> None:
-        if stack:
-            stack.pop()
-
-    def pop_until_mark() -> None:
-        while stack:
-            if stack.pop() == "mark":
-                break
-
-    def callable_is_extension(offset_from_top: int) -> bool:
-        return len(stack) >= offset_from_top and stack[-offset_from_top] == "extension"
-
-    def last_mark_index() -> int:
-        try:
-            return len(stack) - 1 - stack[::-1].index("mark")
-        except ValueError:
-            return -1
-
-    def mark_target_is_extension() -> bool:
-        mark_index = last_mark_index()
-        return mark_index > 0 and stack[mark_index - 1] == "extension"
-
     try:
         for opcode, arg, _pos in pickletools.genops(candidate):
-            if opcode.name in _PICKLE_EXTENSION_OPCODES:
+            name = opcode.name
+            if name in _PICKLE_EXTENSION_OPCODES:
                 saw_extension_opcode = True
-                stack.append("extension")
+                stack.append(extension)
                 continue
             if saw_extension_opcode:
                 parsed_after_extension = True
-            if opcode.name == "MARK":
-                stack.append("mark")
-                continue
-            if opcode.name == "STOP":
+            if name == "STOP":
                 return False
-            if opcode.name == "POP_MARK":
-                pop_until_mark()
-                continue
-            if opcode.name in {"BINPUT", "LONG_BINPUT", "PUT"}:
+            if name == "MARK":
+                stack.append(mark)
+            elif name in {"BINPUT", "LONG_BINPUT", "PUT", "MEMOIZE"}:
                 if stack:
-                    memo[str(arg)] = stack[-1]
-                continue
-            if opcode.name == "MEMOIZE":
-                if stack:
-                    memo[str(len(memo))] = stack[-1]
-                continue
-            if opcode.name in {"BINGET", "LONG_BINGET", "GET"}:
-                stack.append(memo.get(str(arg), "other"))
-                continue
-            if opcode.name == "DUP":
-                stack.append(stack[-1] if stack else "other")
-                continue
-            if opcode.name in {"TUPLE", "LIST", "DICT", "FROZENSET"}:
-                pop_until_mark()
-                stack.append("other")
-                continue
-            if opcode.name in {"APPENDS", "SETITEMS", "ADDITEMS"}:
-                if mark_target_is_extension():
+                    memo[str(len(memo) if name == "MEMOIZE" else arg)] = stack[-1]
+            elif name in {"BINGET", "LONG_BINGET", "GET"}:
+                stack.append(memo.get(str(arg), other))
+            elif name == "DUP":
+                stack.append(stack[-1] if stack else other)
+            elif name in {"POP_MARK", "TUPLE", "LIST", "DICT", "FROZENSET", "OBJ", "APPENDS", "SETITEMS", "ADDITEMS"}:
+                index = stack.rfind(mark)
+                batch = name in {"APPENDS", "SETITEMS", "ADDITEMS"}
+                if batch and index > 0 and stack[index - 1] == extension:
                     return True
-                pop_until_mark()
-                continue
-            if opcode.name == "APPEND":
-                if callable_is_extension(2):
+                if name == "OBJ" and 0 <= index < len(stack) - 1 and stack[index + 1] == extension:
                     return True
-                pop()
-                continue
-            if opcode.name == "SETITEM":
-                if callable_is_extension(3):
+                del stack[max(index, 0) :]
+                if not batch and name != "POP_MARK":
+                    stack.append(other)
+            else:
+                count = len(opcode.stack_before)
+                if name in {"APPEND", "SETITEM", "REDUCE", "NEWOBJ", "NEWOBJ_EX", "BUILD"} and (
+                    len(stack) >= count and stack[-count] == extension
+                ):
                     return True
-                pop()
-                pop()
-                continue
-            if opcode.name in {"REDUCE", "NEWOBJ", "BUILD"} and callable_is_extension(2):
-                return True
-            if opcode.name == "NEWOBJ_EX" and callable_is_extension(3):
-                return True
-            if opcode.name == "OBJ":
-                mark_index = last_mark_index()
-                if mark_index >= 0 and mark_index + 1 < len(stack) and stack[mark_index + 1] == "extension":
-                    return True
-                pop_until_mark()
-                stack.append("other")
-                continue
-            for _ in opcode.stack_before:
-                pop()
-            for _ in opcode.stack_after:
-                stack.append("other")
+                if name in {"APPEND", "SETITEM"}:
+                    # Mutations leave their receiver on the stack.
+                    del stack[1 - count :]
+                    continue
+                if count:
+                    del stack[-count:]
+                for _ in opcode.stack_after:
+                    stack.append(other)
     except Exception as error:
         if not saw_extension_opcode:
             return False
@@ -2122,7 +2084,7 @@ def _literal_value_has_raw_nested_security_pickle(
         candidate_count += 1
         if candidate_count > _MAX_RAW_NESTED_PICKLE_CANDIDATES:
             if not fail_closed_on_candidate_budget:
-                return _encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan(value[offset:])
+                return _raw_nested_security_pickle_candidate_has_structural_signal(value[offset:], decoded=True)
             return _raw_nested_security_pickle_candidate_budget_exhausted_needs_scan(value[offset:])
         candidate_start = offset
         extension = trailing_sample_is_prefix is None and marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES
@@ -2215,51 +2177,28 @@ def _budget_exhausted_suffix_is_only_incomplete_extension_after_text_noise(value
     return len(candidate) < 1 + operand_len
 
 
-def _encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan(value: bytes) -> bool:
-    if any(marker in value for marker in _RAW_NESTED_SECURITY_PICKLE_TEXT_MARKERS):
-        return True
-    value = value.lstrip(b"c \t\r\n\x00")
-    candidate = value[:_MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
-    candidate_is_prefix = len(value) > len(candidate)
-    if not candidate:
-        return False
-    marker = candidate[0]
-    if marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES:
-        return True
-    if marker == 0x80 and _looks_like_binary_pickle_prefix(candidate, sample_is_prefix=candidate_is_prefix):
-        return _has_security_relevant_pickle_opcode(candidate) or candidate_is_prefix
-    if marker in _RAW_NESTED_BINARY_SECURITY_PICKLE_START_BYTES and _raw_nested_binary_candidate_should_scan(
-        candidate,
-        candidate_is_prefix=candidate_is_prefix,
-    ):
-        return True
-    has_candidate_signal = (
-        marker in _PROTO0_1_START_BYTES
-        and _has_security_relevant_pickle_opcode(candidate)
-        and (
-            _has_complete_pickle_stream_without_frame_stop_overrun(candidate)
-            or _looks_like_proto0_or_1_pickle(candidate, sample_is_prefix=candidate_is_prefix)
-        )
-    )
-    if has_candidate_signal:
-        return True
-    return _raw_nested_security_pickle_candidate_has_structural_signal(value)
-
-
-def _raw_nested_security_pickle_candidate_has_structural_signal(value: bytes) -> bool:
-    parse_budget_remaining = [_MAX_RAW_NESTED_PICKLE_CANDIDATES]
-    if _raw_nested_proto0_global_ref_seen(value):
-        return True
-    if _raw_nested_binary_protocol_candidate_has_structural_signal(value, parse_budget_remaining):
-        return True
-    if _raw_nested_extension_opcode_candidate_has_structural_signal(
-        value,
-        parse_budget_remaining,
-    ):
-        return True
-    if _raw_nested_binary_opcode_candidate_has_structural_signal(value, parse_budget_remaining):
-        return True
-    stripped = value.lstrip(b" \t\r\n\x00")
+def _raw_nested_security_pickle_candidate_has_structural_signal(value: bytes, *, decoded: bool = False) -> bool:
+    # Decoded text gets a first look at its leading candidate before the
+    # structural search. A recognized binary protocol settles it either way.
+    if decoded:
+        if any(marker in value for marker in _RAW_NESTED_SECURITY_PICKLE_TEXT_MARKERS):
+            return True
+        stripped = value.lstrip(b"c \t\r\n\x00")
+        parse_budget_remaining = None
+    else:
+        parse_budget_remaining = [_MAX_RAW_NESTED_PICKLE_CANDIDATES]
+        if _raw_nested_proto0_global_ref_seen(value):
+            return True
+        if _raw_nested_binary_protocol_candidate_has_structural_signal(value, parse_budget_remaining):
+            return True
+        if _raw_nested_extension_opcode_candidate_has_structural_signal(
+            value,
+            parse_budget_remaining,
+        ):
+            return True
+        if _raw_nested_binary_opcode_candidate_has_structural_signal(value, parse_budget_remaining):
+            return True
+        stripped = value.lstrip(b" \t\r\n\x00")
     candidate = stripped[:_MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
     candidate_is_prefix = len(stripped) > len(candidate)
     if not candidate:
@@ -2267,7 +2206,7 @@ def _raw_nested_security_pickle_candidate_has_structural_signal(value: bytes) ->
     marker = candidate[0]
     if marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES:
         return True
-    if not _consume_raw_nested_structural_parse_budget(parse_budget_remaining):
+    if parse_budget_remaining is not None and not _consume_raw_nested_structural_parse_budget(parse_budget_remaining):
         return True
     if marker == 0x80 and _looks_like_binary_pickle_prefix(candidate, sample_is_prefix=candidate_is_prefix):
         return _has_security_relevant_pickle_opcode(candidate) or candidate_is_prefix
@@ -2276,16 +2215,18 @@ def _raw_nested_security_pickle_candidate_has_structural_signal(value: bytes) ->
         candidate_is_prefix=candidate_is_prefix,
     ):
         return True
-    if marker == ord("c"):
+    if not decoded and marker == ord("c"):
         return False
-    return (
+    if (
         marker in _PROTO0_1_START_BYTES
         and _has_security_relevant_pickle_opcode(candidate)
         and (
             _has_complete_pickle_stream_without_frame_stop_overrun(candidate)
             or _looks_like_proto0_or_1_pickle(candidate, sample_is_prefix=candidate_is_prefix)
         )
-    )
+    ):
+        return True
+    return decoded and _raw_nested_security_pickle_candidate_has_structural_signal(stripped)
 
 
 def _consume_raw_nested_structural_parse_budget(parse_budget_remaining: list[int]) -> bool:
@@ -2331,22 +2272,25 @@ def _raw_nested_proto0_global_ref_seen(value: bytes) -> bool:
     return False
 
 
+def _opcode_offsets(value: bytes, markers: bytes) -> Iterator[int]:
+    """Visit markers in byte order, advancing only the marker just consumed."""
+    end = min(len(value), _PICKLE_DISCOVERY_LONG_PROBE_BYTES)
+    # Distinct one-byte opcodes cannot occur at the same position.
+    pending = {pos: marker for marker in markers if (pos := value.find(marker, 0, end)) >= 0}
+    while pending:
+        offset = min(pending)
+        yield offset
+        marker = pending.pop(offset)
+        if (found := value.find(marker, offset + 1, end)) >= 0:
+            pending[found] = marker
+
+
 def _raw_nested_binary_protocol_candidate_has_structural_signal(
     value: bytes, parse_budget_remaining: list[int]
 ) -> bool:
     search_limit = min(len(value), _PICKLE_DISCOVERY_LONG_PROBE_BYTES)
-    search_start = 0
-    while search_start < search_limit:
-        offset = min(
-            (
-                found
-                for prefix in _PICKLE_BINARY_PROTOCOL_PREFIXES
-                if (found := value.find(prefix, search_start, search_limit)) >= 0
-            ),
-            default=-1,
-        )
-        if offset < 0:
-            return False
+    for match in _PICKLE_PROTOCOL_RE.finditer(value, 0, search_limit):
+        offset = match.start()
         if not _consume_raw_nested_structural_parse_budget(parse_budget_remaining):
             return True
         candidate = value[offset : offset + _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
@@ -2355,7 +2299,6 @@ def _raw_nested_binary_protocol_candidate_has_structural_signal(
             _has_security_relevant_pickle_opcode(candidate) or candidate_is_prefix
         ):
             return True
-        search_start = offset + 1
     return False
 
 
@@ -2365,19 +2308,7 @@ def _raw_nested_extension_opcode_candidate_has_structural_signal(
     *,
     fail_closed_on_unknown_after_extension: bool = False,
 ) -> bool:
-    search_limit = min(len(value), _PICKLE_DISCOVERY_LONG_PROBE_BYTES)
-    search_start = 0
-    while search_start < search_limit:
-        offset = min(
-            (
-                found
-                for marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES
-                if (found := value.find(bytes([marker]), search_start, search_limit)) >= 0
-            ),
-            default=-1,
-        )
-        if offset < 0:
-            return False
+    for offset in _opcode_offsets(value, _BINARY_EXTENSION_SECURITY_OPCODE_BYTES):
         candidate_start, exhausted_budget = _raw_nested_extension_candidate_start(
             value,
             offset,
@@ -2402,7 +2333,6 @@ def _raw_nested_extension_opcode_candidate_has_structural_signal(
             return True
         if _raw_nested_binary_candidate_should_scan(candidate, candidate_is_prefix=candidate_is_prefix):
             return True
-        search_start = offset + 1
     return False
 
 
@@ -2515,26 +2445,13 @@ def _parsed_raw_nested_extension_candidate_start(
 
 
 def _raw_nested_binary_opcode_candidate_has_structural_signal(value: bytes, parse_budget_remaining: list[int]) -> bool:
-    search_limit = min(len(value), _PICKLE_DISCOVERY_LONG_PROBE_BYTES)
-    search_start = 0
-    while search_start < search_limit:
-        offset = min(
-            (
-                found
-                for marker in _RAW_NESTED_BINARY_SECURITY_PICKLE_START_BYTES
-                if (found := value.find(bytes([marker]), search_start, search_limit)) >= 0
-            ),
-            default=-1,
-        )
-        if offset < 0:
-            return False
+    for offset in _opcode_offsets(value, _RAW_NESTED_BINARY_SECURITY_PICKLE_START_BYTES):
         if not _consume_raw_nested_structural_parse_budget(parse_budget_remaining):
             return True
         candidate = value[offset : offset + _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
         candidate_is_prefix = offset + len(candidate) < len(value)
         if _raw_nested_binary_candidate_should_scan(candidate, candidate_is_prefix=candidate_is_prefix):
             return True
-        search_start = offset + 1
     return False
 
 
@@ -2609,17 +2526,14 @@ def _literal_value_has_encoded_nested_security_pickle(value: bytes, *, nested_li
     if nested_literal_depth > _MAX_NESTED_LITERAL_SCAN_DEPTH:
         return True
     for match in _BASE64_NESTED_LITERAL_TOKEN_RE.finditer(value):
-        token = _BASE64_NESTED_LITERAL_SEPARATOR_RE.sub(b"", match.group(0)).translate(bytes.maketrans(b"-_", b"+/"))
+        token = match.group().translate(_STANDARD_BASE64, _BASE64_SEPARATORS)
         token_segments = base64_token_segments(token)
         if token_segments is None:
             return True
         for token_start, token_end in token_segments:
-            candidate_token = token[token_start:token_end]
+            candidate_token = token[token_start:token_end].rstrip(b"=")
             for shift in range(min(4, len(candidate_token))):
                 shifted_token = candidate_token[shift:]
-                shifted_token = shifted_token.rstrip(b"=")
-                if not shifted_token:
-                    continue
                 shifted_token += b"=" * (-len(shifted_token) % 4)
                 try:
                     decoded = base64.b64decode(shifted_token, validate=True)
@@ -2632,7 +2546,7 @@ def _literal_value_has_encoded_nested_security_pickle(value: bytes, *, nested_li
                 ):
                     return True
     for match in _HEX_NESTED_LITERAL_TOKEN_RE.finditer(value):
-        compact = re.sub(rb"\s+", b"", match.group(0))
+        compact = match.group().translate(None, b" \t\r\n\v\f")
         for shift in range(min(2, len(compact))):
             shifted_token = compact[shift:]
             shifted_token = shifted_token[: len(shifted_token) - (len(shifted_token) % 2)]
