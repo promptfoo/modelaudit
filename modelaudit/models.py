@@ -261,23 +261,6 @@ class JITScriptFinding(DetectorFinding):
     import_: str | None = Field(None, description="Detected import statement", alias="import")
 
 
-class NetworkCommFinding(DetectorFinding):
-    """Pydantic model for network communication detector findings"""
-
-    url: str | None = Field(None, description="Detected URL")
-    ip_address: str | None = Field(None, description="Detected IP address")
-    domain: str | None = Field(None, description="Detected domain")
-    protocol: str | None = Field(None, description="Detected protocol")
-
-
-class SecretsFinding(DetectorFinding):
-    """Pydantic model for secrets detector findings"""
-
-    secret_type: str | None = Field(None, description="Type of secret detected")
-    location: str | None = Field(None, description="Location in file/data")
-    masked_value: str | None = Field(None, description="Masked version of detected secret")
-
-
 class DictCompatMixin:
     """Mixin providing dictionary-like access to Pydantic models for backward compatibility."""
 
@@ -1009,40 +992,6 @@ class ScanConfigModel(BaseModel):
     def from_dict(cls, data: dict[str, Any]) -> "ScanConfigModel":
         """Create from dictionary with validation"""
         return cls(**data)
-
-
-class NetworkPatternModel(BaseModel):
-    """Pydantic model for network communication pattern detection"""
-
-    model_config = ConfigDict(
-        validate_assignment=True,
-        frozen=True,  # Make patterns immutable for performance
-    )
-
-    pattern: str = Field(..., description="The regex pattern or string to match")
-    category: str = Field(..., description="Category of pattern (url, ip, domain, library, function)")
-    severity: str = Field(default="warning", description="Severity level for matches")
-    description: str = Field(..., description="Human-readable description of what this pattern detects")
-
-    # Note: In a real implementation, these would be better as Enums, but keeping as strings for simplicity
-
-
-class ScannerCapabilities(BaseModel):
-    """Model for scanner capability information"""
-
-    model_config = ConfigDict(validate_assignment=True)
-
-    can_stream: bool = Field(default=False, description="Can handle streaming analysis")
-    can_partial_scan: bool = Field(default=False, description="Can perform partial file scans")
-    supports_metadata_only: bool = Field(default=False, description="Can extract just metadata")
-    parallel_safe: bool = Field(default=True, description="Safe to run in parallel")
-    memory_efficient: bool = Field(default=True, description="Uses memory efficiently")
-
-    # Analysis capabilities
-    detects_malicious_code: bool = Field(default=True, description="Detects malicious code patterns")
-    extracts_metadata: bool = Field(default=True, description="Extracts file metadata")
-    validates_format: bool = Field(default=True, description="Validates file format")
-    analyzes_structure: bool = Field(default=False, description="Performs structural analysis")
 
 
 class ScannerPerformanceMetrics(BaseModel):
