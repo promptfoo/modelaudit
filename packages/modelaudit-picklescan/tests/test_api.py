@@ -4715,6 +4715,34 @@ def test_merge_call_graph_source_fingerprints_preserves_source_independence_only
     )
 
 
+def test_integer_flag_does_not_prove_critical_source_coverage() -> None:
+    proof = package_api._source_independent_call_graph_fingerprint_metadata()
+    malformed = {**proof, "critical_references_covered": 1}
+    assert package_api._merge_call_graph_source_fingerprint_metadata(malformed, proof) == proof
+
+
+def test_pytorch_zip_fingerprint_merge_isolates_member_bindings_and_retains_conflicts() -> None:
+    key = "call_graph_source_fingerprints"
+
+    def member(snapshot: dict[str, Any]) -> PickleReport:
+        return PickleReport("data.pkl", ScanStatus.COMPLETE, SafetyVerdict.CLEAN, private_metadata={key: snapshot})
+
+    independent = member(package_api._source_independent_call_graph_fingerprint_metadata(critical_references=True))
+    source = member({"reusable": True, "fingerprints": {"helper.py": "first"}})
+    conflict = member({"reusable": True, "fingerprints": {"helper.py": "changed", "extra.py": "new"}})
+    reports = [independent, source, conflict, independent, source]
+
+    merged = package_api._combine_call_graph_source_fingerprint_private_metadata(reports)[key]
+
+    assert merged["fingerprints"] == {"helper.py": "first", "extra.py": "new"}
+    assert merged["reusable"] is False
+    assert "source_independent" not in merged
+    assert "critical_references_covered" not in merged
+    assert source.private_metadata[key]["fingerprints"] == {"helper.py": "first"}
+    assert conflict.private_metadata[key]["fingerprints"]["helper.py"] == "changed"
+    assert package_api._combine_call_graph_source_fingerprint_private_metadata([source])[key]["reusable"] is True
+
+
 def test_combine_pytorch_zip_reports_marks_missing_member_fingerprint_provenance_unreusable() -> None:
     source_independent = package_api._source_independent_call_graph_fingerprint_metadata()
     proven_member = PickleReport(
@@ -7934,18 +7962,15 @@ def test_import_report_copies_reset_private_metadata_only_when_changed(monkeypat
         private_metadata={"call_graph_source_fingerprints": {"reusable": True}},
     )
     monkeypatch.setattr(package_api, "_non_allowlisted_import_finding_is_proven_safe", lambda *args, **kwargs: True)
-    proofs: tuple[frozenset[Any], ...] = (frozenset(),) * 7
-    removed = package_api._without_proven_safe_import_findings(report, *proofs, suppress_safe_numpy_reconstruct=False)
+    proofs = package_api._ImportProofs()
+    removed = package_api._without_proven_safe_import_findings(report, proofs)
     appended = package_api._append_untrusted_import_findings(report, [finding])
     assert removed.findings == ()
     assert appended.findings == (finding, finding)
     assert removed.private_metadata == appended.private_metadata == {}
     assert package_api._append_untrusted_import_findings(report, []) is report
     monkeypatch.setattr(package_api, "_non_allowlisted_import_finding_is_proven_safe", lambda *args, **kwargs: False)
-    assert (
-        package_api._without_proven_safe_import_findings(report, *proofs, suppress_safe_numpy_reconstruct=False)
-        is report
-    )
+    assert package_api._without_proven_safe_import_findings(report, proofs) is report
 
 
 def test_scan_stream_scans_partial_bytes_on_short_read() -> None:
@@ -14242,6 +14267,40 @@ def test_invalid_position_on_a_duplicate_call_still_reports_incomplete_analysis(
     assert all(error.exception_type == "TypeError" and error.details["analysis_incomplete"] for error in updated.errors)
 
 
+def test_import_origin_warning_survives_invalid_invocation_reference_position(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Origin checks accept a reference with no usable position. Invocation proofs
+    # need a real integer offset and must never treat False as byte offset 0.
+    monkeypatch.setattr(package_api, "import_only_module_requires_origin_review", lambda *_: True)
+    reference = {
+        "module": "missing_module",
+        "name": "Gadget",
+        "import_reference": "missing_module.Gadget",
+        "requires_origin_verification": True,
+        "position": False,
+    }
+    report = PickleReport(
+        source="invalid-import.pkl",
+        status=ScanStatus.COMPLETE,
+        verdict=SafetyVerdict.CLEAN,
+        metadata={
+            "import_references": [reference, reference],
+            "callable_invocations": [{"global_position": 0, "opcode": "REDUCE"}],
+        },
+    )
+
+    updated = package_api._with_call_graph_findings(report)
+
+    _assert_report_state(updated, ScanStatus.INCONCLUSIVE, SafetyVerdict.SUSPICIOUS)
+    assert len(updated.findings) == 1
+    assert updated.findings[0].rule_code == "NON_ALLOWLISTED_GLOBAL"
+    assert updated.findings[0].details["position"] is None
+    assert any(
+        error.details.get("analysis") == "python_import_allowlist_loaded_identity"
+        and error.exception_type == "TypeError"
+        for error in updated.errors
+    )
+
+
 @pytest.mark.parametrize("position", [100, None, False, "0"])
 def test_safe_import_suppression_does_not_cross_invocation_positions(position: int | str | None) -> None:
     reference = ("_xxsubinterpreters", "create")
@@ -14261,12 +14320,13 @@ def test_safe_import_suppression_does_not_cross_invocation_positions(position: i
 
     proven_safe = package_api._non_allowlisted_import_finding_is_proven_safe(
         finding,
-        inert_initialization_modules=frozenset(),
-        trusted_import_references=frozenset({reference}),
-        invoked_global_positions=frozenset({100}),
-        analyzed_invocation_global_positions=frozenset({0}),
-        invocation_load_safe_modules=frozenset({reference[0]}),
-        trusted_reconstruction_global_positions=frozenset({0}),
+        package_api._ImportProofs(
+            trusted_references=frozenset({reference}),
+            invoked_positions=frozenset({100}),
+            analyzed_positions=frozenset({0}),
+            load_safe_modules=frozenset({reference[0]}),
+            reconstruction_positions=frozenset({0}),
+        ),
     )
 
     assert proven_safe is False
@@ -14290,22 +14350,21 @@ def test_source_backed_framework_suppression_requires_contextual_invocation_trus
 
     assert not package_api._non_allowlisted_import_finding_is_proven_safe(
         finding,
-        inert_initialization_modules=frozenset(),
-        trusted_import_references=frozenset({reference}),
-        invoked_global_positions=frozenset({42}),
-        analyzed_invocation_global_positions=frozenset({42}),
-        invocation_load_safe_modules=frozenset({reference[0]}),
-        trusted_reconstruction_global_positions=frozenset(),
+        package_api._ImportProofs(
+            trusted_references=frozenset({reference}),
+            invoked_positions=frozenset({42}),
+            analyzed_positions=frozenset({42}),
+            load_safe_modules=frozenset({reference[0]}),
+        ),
     )
     assert package_api._non_allowlisted_import_finding_is_proven_safe(
         finding,
-        inert_initialization_modules=frozenset(),
-        trusted_import_references=frozenset(),
-        invoked_global_positions=frozenset({42}),
-        analyzed_invocation_global_positions=frozenset({42}),
-        invocation_load_safe_modules=frozenset({reference[0]}),
-        trusted_reconstruction_global_positions=frozenset(),
-        trusted_invocation_global_positions=frozenset({42}),
+        package_api._ImportProofs(
+            invoked_positions=frozenset({42}),
+            analyzed_positions=frozenset({42}),
+            load_safe_modules=frozenset({reference[0]}),
+            trusted_invocation_positions=frozenset({42}),
+        ),
     )
 
 
