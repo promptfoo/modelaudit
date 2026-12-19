@@ -36,6 +36,7 @@ from modelaudit.utils.helpers.retry import RetryError
 from modelaudit.utils.sources.cloud_storage import (
     _CLOUD_CONTENT_SNIFF_BYTES,
     GCSCache,
+    _BudgetedCloudContentReader,
     _build_cloud_download_plan,
     _build_safe_local_path,
     _cloud_directory_cache_scope,
@@ -1563,6 +1564,35 @@ def test_filter_scannable_cloud_files_reuses_partial_prefix_at_exact_zip_budget(
     expected = [] if expected_format is None else [{**files[0], "content_detected_format": expected_format}]
     assert _filter_scannable_cloud_files(files, fs=fs, sniff_budget=_CloudDownloadBudget(len(payload))) == expected
     assert transferred[0] <= len(payload)
+
+
+def test_cloud_zip_reader_reuses_joined_short_reads() -> None:
+    class ShortRead(_CountingBytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            return super().read(2 if size is None or size < 0 else min(2, size))
+
+    payload = bytes(range(64))
+    transferred = [0]
+    budget = _CloudDownloadBudget(len(payload))
+    reader = _BudgetedCloudContentReader(ShortRead(payload, transferred), budget, "sample", len(payload))
+    for offset, size in [(20, 12), (44, 20), (8, 48), (0, 10), (0, 64)]:
+        reader.seek(offset)
+        assert reader.read(size) == payload[offset : offset + size]
+    assert budget.remaining_bytes == 0
+    assert transferred == [len(payload)]
+
+
+def test_cloud_probe_rejects_a_provider_ignoring_the_read_limit() -> None:
+    class OverRead(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            return super().read()
+
+    fs = make_fs_mock()
+    fs.open.side_effect = lambda *_: OverRead(b"\x80\x04N." * 10)
+    files = [{"path": "s3://bucket/file.payload", "name": "file.payload", "size": 40}]
+    with pytest.raises(ValueError, match="cloud filesystem exceeded the requested read size"):
+        _filter_scannable_cloud_files(files, fs=fs, sniff_budget=_CloudDownloadBudget(16))
+    fs.open.assert_called_once()
 
 
 def test_filter_scannable_cloud_files_handles_short_remote_reads() -> None:
@@ -4589,3 +4619,15 @@ def test_cloud_unknown_size_progress_filters_controls(
     output = capsys.readouterr().out
     assert "disk check" in output
     assert "\x1b" not in output and "\x07" not in output
+
+
+def test_cloud_random_access_merges_ranges_without_recharging() -> None:
+    data = bytes(range(32))
+    budget = _CloudDownloadBudget(len(data))
+    reader = _BudgetedCloudContentReader(BytesIO(data), budget, "s3://bucket/a.zip", len(data))
+
+    # Disjoint segments, then bridge them with a read starting and ending in the gaps.
+    for offset, length, remaining in [(16, 4, 28), (8, 4, 24), (6, 16, 16), (0, 32, 0), (4, 24, 0)]:
+        reader.seek(offset)
+        assert reader.read(length) == data[offset : offset + length]
+        assert budget.remaining_bytes == remaining
