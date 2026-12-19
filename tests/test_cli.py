@@ -60,6 +60,46 @@ from tests.helpers.file_creators import (
 )
 
 
+def test_cli_preserves_pickle_import_trust_at_startup(tmp_path: Path) -> None:
+    # CliRunner inherits pytest's imports, unlike a fresh command-line scan.
+    vector = tmp_path / "vector.pkl"
+    vector.write_bytes(b"\x80\x04carray\narray\nVf\n\x85R.")
+    trusted = tmp_path / "initial.pkl"
+    trusted.write_bytes(b"\x80\x04ctarfile\nTarInfo\n)R.")
+    namespace = tmp_path / "namespace.pkl"
+    namespace.write_bytes(b"\x80\x04cargparse\nNamespace\n)R.")
+    late = tmp_path / "late.pkl"
+    late.write_bytes(b"\x80\x04cconcurrent.futures\nFuture\n)R.")
+    output = tmp_path / "report.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "modelaudit",
+            "scan",
+            "--no-cache",
+            "--no-triage",
+            "--format",
+            "json",
+            "--output",
+            str(output),
+            str(trusted),
+            str(vector),
+            str(namespace),
+            str(late),
+        ],
+        capture_output=True,
+        timeout=90,
+    )
+    assert result.returncode == 1, result.stderr
+    report = json.loads(output.read_bytes())
+    assert report["success"] and report["files_scanned"] == 4
+    locations = [issue["location"] for issue in report["issues"] if issue["rule_code"] == "NON_ALLOWLISTED_GLOBAL"]
+    assert len(locations) == 2
+    for path in (late, namespace):
+        assert any(path.name in location for location in locations)
+
+
 def test_local_txt_zip_prefilter_uses_bounded_zip_probe(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
