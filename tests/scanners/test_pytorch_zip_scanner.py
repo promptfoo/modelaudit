@@ -4996,6 +4996,17 @@ def test_pytorch_zip_literal_text_route_bounds_spaced_call_near_match() -> None:
     assert elapsed < 1.0
 
 
+def test_pytorch_zip_encoded_nested_pickle_route_bounds_dense_separator_memory() -> None:
+    payload = b"A " * 65536
+    tracemalloc.start()
+    try:
+        assert not PyTorchZipScanner._literal_value_has_encoded_nested_security_pickle(payload)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 12 * len(payload)
+
+
 def test_pytorch_zip_encoded_nested_pickle_route_normalizes_wrapped_tokens() -> None:
     payload = b"cposix\nsystem\n)R."
     base64_token = base64.b64encode(payload)
@@ -5959,6 +5970,25 @@ def test_pytorch_zip_literal_marker_search_work_is_linear(marker: bytes) -> None
         value = CountingBytes(payload)
         assert PyTorchZipScanner._raw_nested_window_has_literal_security_stream(value, 0, len(value)) is False
     assert CountingBytes.search_bytes <= len(value) * 64
+
+
+def test_pytorch_zip_dense_persid_decoys_skip_repeated_search_of_absent_marker() -> None:
+    class CountedBytes(bytes):
+        searched = 0
+
+        def find(self, sub: Any, start: Any = 0, end: Any = None) -> int:
+            stop = len(self) if end is None else end
+            found = super().find(sub, start, stop)
+            self.searched += (stop if found < 0 else found + 1) - start
+            return found
+
+    noise = CountedBytes(b"Q!" * 2048)
+    budget = [64]
+    assert not PyTorchZipScanner._raw_nested_persistent_id_opcode_seen(noise, budget)
+    assert budget == [64]
+    assert noise.searched <= 2 * len(noise)
+    assert PyTorchZipScanner._raw_nested_persistent_id_opcode_seen(noise + b"Pstorage\n.", budget)
+    assert budget == [63]
 
 
 def test_pytorch_zip_raw_nested_literal_bounds_dense_persid_candidates(
