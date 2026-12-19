@@ -24,7 +24,6 @@ from yaspin import yaspin
 from yaspin.spinners import Spinners
 
 from . import __version__
-from ._cli_interrupt import StartupInterrupted
 from .auth.client import auth_client
 from .auth.config import (
     cloud_config,
@@ -2700,24 +2699,6 @@ def _record_scan_end_and_exit(audit_result: ModelAuditResultModel, scan_start_ti
     sys.exit(determine_exit_code(audit_result))
 
 
-def _emit_triage(audit_result: ModelAuditResultModel) -> None:
-    """Keep optional triage failures and output separate from scanner results."""
-    try:
-        from .triage import triage_findings
-
-        lines = triage_findings(audit_result)
-    except (Exception, KeyboardInterrupt, StartupInterrupted) as exc:
-        lines = [f"AI triage unavailable ({type(exc).__name__}: {exc}); scanner result unchanged."]
-    if lines:
-        with contextlib.suppress(Exception, KeyboardInterrupt, StartupInterrupted):
-            try:
-                click.echo("\n".join(_escape_terminal_text(line) for line in lines), err=True)
-            except OSError:
-                # Prevent Python's shutdown flush from replacing the scan exit code with 120.
-                with open(os.devnull, "w") as sink:
-                    os.dup2(sink.fileno(), sys.stderr.fileno())
-
-
 def _should_skip_non_model_file(scan_path: str, runtime: _ScanRuntimeConfig, *, verbose: bool) -> bool:
     """Return True when the local scan prefilter should skip a non-model file."""
     if _local_path_will_be_scanned(scan_path, skip_non_model_files=runtime.skip_non_model_files):
@@ -4058,15 +4039,10 @@ def delegate_info() -> None:
 @click.option("--verbose", "-v", is_flag=True, help="Enable verbose output")
 @click.option("--quiet", "-q", is_flag=True, help="Silence detection messages")
 @click.option(
-    "--triage",
-    is_flag=True,
-    help="Send selected README/model-card findings and text, possibly including secrets, to OpenAI for advisory "
-    "triage (requires OPENAI_API_KEY).",
-)
-@click.option(
     "--no-triage",
     is_flag=True,
-    help="Skip advisory AI triage (default). Overrides --triage.",
+    expose_value=False,
+    help="Retained for compatibility. Scans no longer send documentation to OpenAI.",
 )
 # Security behavior
 @click.option(
@@ -4180,8 +4156,6 @@ def scan_command(
     output: str | None,
     verbose: bool,
     quiet: bool,
-    triage: bool,
-    no_triage: bool,
     blacklist: tuple[str, ...],
     strict: bool,
     no_whitelist: bool,
@@ -4518,14 +4492,6 @@ def scan_command(
         flush_telemetry()
         raise
 
-    if (
-        triage
-        and not no_triage
-        and not dry_run
-        and not interrupt_handler.is_interrupted()
-        and os.environ.get("OPENAI_API_KEY", "").strip()
-    ):
-        _emit_triage(audit_result)
     _record_scan_end_and_exit(audit_result, scan_start_time)
 
 
