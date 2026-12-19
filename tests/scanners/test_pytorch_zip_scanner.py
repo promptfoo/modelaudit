@@ -11496,6 +11496,24 @@ def test_pytorch_zip_oversized_symlink_target_is_critical(tmp_path: Path) -> Non
     assert "pytorch_zip_symlink_target_read_incomplete" not in result.metadata.get("scan_outcome_reasons", [])
 
 
+@pytest.mark.parametrize("dangerous", [False, True])
+def test_invalid_symlink_target_does_not_hide_pickle_content(tmp_path: Path, dangerous: bool) -> None:
+    path = tmp_path / "model.pt"
+    payload = _malicious_proto0_system_payload() if dangerous else b"N."
+    _write_pytorch_zip_with_symlink(path, "extra.pkl", payload + b"\x00")
+
+    result = PyTorchZipScanner().scan(str(path))
+
+    assert any(check.rule_code == "S406" and check.details.get("target_class") == "invalid" for check in result.checks)
+    assert "extra.pkl" in result.metadata["pickle_files"]
+    assert (
+        any(
+            issue.rule_code == "S201" and issue.details.get("pickle_filename") == "extra.pkl" for issue in result.issues
+        )
+        is dangerous
+    )
+
+
 def test_pytorch_zip_symlink_metadata_does_not_skip_pickle_analysis(tmp_path: Path) -> None:
     zip_path = tmp_path / "symlink-marked-data-pickle.pt"
     with zipfile.ZipFile(zip_path, "w") as zip_file:
