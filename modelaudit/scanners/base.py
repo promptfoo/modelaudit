@@ -183,22 +183,6 @@ def _log_raw_detector_failure(detector: str, context: str, error: Exception) -> 
     return {"detector": detector, "context": context, "error": error}
 
 
-def _detector_summary_examples(findings: list[dict]) -> list[dict[str, Any]]:
-    """Bound summary examples without modifying the full detector findings."""
-    examples = []
-    for finding in findings[:10]:
-        try:
-            example = dict(finding)
-        except Exception:
-            example = {"value": str(finding)}
-        example.pop("matched_text", None)
-        for key, value in example.items():
-            if isinstance(value, str) and len(value) > 200:
-                example[key] = value[:200] + "..."
-        examples.append(example)
-    return examples
-
-
 @lru_cache(maxsize=16)
 def _warn_if_whitelist_is_stale(generated_at: str) -> None:
     try:
@@ -922,55 +906,6 @@ class BaseScanner(ABC):
                 self._mark_raw_detector_analysis_incomplete(result, **failure)
             return []
 
-    def summarize_jit_script_findings(
-        self,
-        findings: list[dict],
-        result: ScanResult,
-        context: str = "",
-    ) -> None:
-        """Create a single aggregated check from JIT/script findings.
-
-        Args:
-            findings: List of findings to summarize
-            result: ScanResult to add the summary check to
-            context: Context string for reporting
-        """
-        if findings:
-            max_severity = IssueSeverity.INFO
-            for finding in findings:
-                severity = _DETECTOR_SEVERITIES.get(finding.get("severity", "WARNING"), IssueSeverity.WARNING)
-                if severity == IssueSeverity.CRITICAL or max_severity == IssueSeverity.INFO:
-                    max_severity = severity
-
-            examples = _detector_summary_examples(findings)
-
-            result.add_check(
-                name="JIT/Script Code Execution Summary",
-                passed=False,
-                message=f"Found {len(findings)} JIT/Script code risks across file",
-                severity=max_severity,
-                location=context,
-                details={
-                    "findings_count": len(findings),
-                    "findings": examples,
-                    "total_findings": len(findings),
-                    "aggregated": True,
-                    "aggregation_type": "summary",
-                },
-                why="JIT/Script code patterns can execute arbitrary code during model loading",
-            )
-        elif not self._raw_detector_failed(result, "jit_script"):
-            result.add_check(
-                name="JIT/Script Code Execution Summary",
-                passed=True,
-                message="No JIT/Script code execution risks detected",
-                location=context,
-                details={
-                    "aggregated": True,
-                    "aggregation_type": "summary",
-                },
-            )
-
     def check_for_jit_script_code(
         self,
         data: bytes,
@@ -1130,71 +1065,6 @@ class BaseScanner(ABC):
             if result is not None:
                 self._mark_raw_detector_analysis_incomplete(result, **failure)
             return []
-
-    def summarize_network_communication_findings(
-        self,
-        findings: list[dict],
-        result: ScanResult,
-        context: str = "",
-    ) -> None:
-        """Create a single aggregated check from network communication findings.
-
-        Args:
-            findings: List of findings to summarize
-            result: ScanResult to add the summary check to
-            context: Context string for reporting
-        """
-        if findings:
-            # URL matches stay informational. Read every severity so that malformed
-            # records beyond the example limit still fail here.
-            severity_map = {
-                "CRITICAL": IssueSeverity.INFO,
-                "HIGH": IssueSeverity.INFO,
-                "MEDIUM": IssueSeverity.INFO,
-                "LOW": IssueSeverity.INFO,
-            }
-            max_severity = IssueSeverity.INFO
-            for finding in findings:
-                max_severity = severity_map.get(finding.get("severity", "INFO"), IssueSeverity.INFO)
-
-            unique_patterns: set[str] = set()
-            for finding in findings[:10]:
-                for field in ("pattern", "domain", "url", "message"):
-                    pattern = str(finding.get(field, "") or "").strip()
-                    if pattern and len(pattern) < 50:
-                        unique_patterns.add(pattern)
-
-            examples = _detector_summary_examples(findings)
-
-            patterns = sorted(unique_patterns)[:10]
-            pattern_summary = ", ".join(patterns[:5]) if patterns else "various patterns"
-            result.add_check(
-                name="Network Communication Summary",
-                passed=False,
-                message=f"Found {len(findings)} network communication patterns ({pattern_summary}) across file",
-                severity=max_severity,
-                location=context,
-                details={
-                    "findings_count": len(findings),
-                    "findings": examples,
-                    "total_findings": len(findings),
-                    "patterns": patterns,
-                    "aggregated": True,
-                    "aggregation_type": "summary",
-                },
-                why="Models should not contain network communication capabilities",
-            )
-        elif not self._raw_detector_failed(result, "network_communication"):
-            result.add_check(
-                name="Network Communication Summary",
-                passed=True,
-                message="No network communication patterns detected",
-                location=context,
-                details={
-                    "aggregated": True,
-                    "aggregation_type": "summary",
-                },
-            )
 
     def check_for_network_communication(
         self,
