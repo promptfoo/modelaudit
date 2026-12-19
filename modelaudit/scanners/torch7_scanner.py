@@ -151,9 +151,7 @@ class Torch7Scanner(BaseScanner):
             result, path, "Torch7", len(extracted_strings), strings_truncated, self.max_extracted_strings
         )
 
-        self._analyze_execution_primitives(path, extracted_strings, result)
-        self._analyze_dynamic_loads(path, extracted_strings, result)
-        self._analyze_network_shell_strings(path, extracted_strings, result)
+        self._analyze_strings(path, extracted_strings, result)
 
         result.finish(
             success=result.metadata.get("scan_outcome") != INCONCLUSIVE_SCAN_OUTCOME and not result.has_errors,
@@ -180,7 +178,7 @@ class Torch7Scanner(BaseScanner):
         for match in EXECUTION_ASSIGNMENT_TARGET_PATTERN.finditer(text):
             if match.start() < cursor:
                 continue
-            statement_end = Torch7Scanner._statement_end(text, match.end())
+            statement_end = _statement_value_end(text, match.end())
             execution_match = EXEC_PRIMITIVE_CALL_PATTERN.search(text, match.end(), statement_end)
             if execution_match is None:
                 continue
@@ -231,110 +229,74 @@ class Torch7Scanner(BaseScanner):
         return f"{redacted[: max_chars - 3]}..."
 
     @staticmethod
-    def _statement_end(text: str, start: int) -> int:
-        return _statement_value_end(text, start)
+    def _has_dynamic_load(text: str) -> bool:
+        if DYNAMIC_LOAD_PATTERN.search(text):
+            return True
+        for quoted_paren, _, long_paren, quoted_bare, _, long_bare in REQUIRE_PATTERN.findall(text):
+            module = (quoted_paren or long_paren or quoted_bare or long_bare).lower()
+            if module and module not in SAFE_REQUIRE_MODULES and not module.startswith("torch."):
+                return True
+        return False
 
-    def _analyze_execution_primitives(self, path: str, strings: list[str], result: ScanResult) -> None:
-        critical_hits: list[str] = []
-        warning_hits: list[str] = []
-
+    def _analyze_strings(self, path: str, strings: list[str], result: ScanResult) -> None:
+        critical: list[str] = []
+        warnings: list[str] = []
+        dynamic: list[str] = []
+        network: list[str] = []
         for index, text in enumerate(strings):
-            if not EXEC_PRIMITIVE_CALL_PATTERN.search(text):
-                continue
+            if EXEC_PRIMITIVE_CALL_PATTERN.search(text):
+                context = " ".join(strings[max(0, index - 1) : index + 2])
+                examples = critical if NETWORK_OR_SHELL_PATTERN.search(context) else warnings
+                if len(examples) < 5:
+                    examples.append(text)
+            if len(dynamic) < 5 and self._has_dynamic_load(text):
+                dynamic.append(text)
+            if len(network) < 8 and NETWORK_OR_SHELL_PATTERN.search(text):
+                network.append(text)
 
-            window_start = max(0, index - 1)
-            window_end = min(len(strings), index + 2)
-            context_window = " ".join(strings[window_start:window_end])
-            has_network_shell_context = bool(NETWORK_OR_SHELL_PATTERN.search(context_window))
-
-            snippet = self._snippet(text)
-            if has_network_shell_context:
-                critical_hits.append(snippet)
-            else:
-                warning_hits.append(snippet)
-
-        if critical_hits:
+        def record(
+            name: str,
+            hits: list[str],
+            severity: IssueSeverity,
+            found: str,
+            clean: str,
+            signal: str | None = None,
+        ) -> None:
+            details: dict[str, Any] = {}
+            if hits:
+                details["examples"] = [self._snippet(hit) for hit in hits]
+                if signal:
+                    details["signal"] = signal
             result.add_check(
-                name="Torch7 Lua Execution Primitive Analysis",
-                passed=False,
-                message="Execution primitives found with network/shell context",
-                severity=IssueSeverity.CRITICAL,
+                name=name,
+                passed=not hits,
+                message=found if hits else clean,
+                severity=severity if hits else None,
                 location=path,
-                details={"examples": critical_hits[:5], "signal": "exec_with_network_shell_context"},
-            )
-        elif warning_hits:
-            result.add_check(
-                name="Torch7 Lua Execution Primitive Analysis",
-                passed=False,
-                message="Execution primitives found without correlated network/shell context",
-                severity=IssueSeverity.WARNING,
-                location=path,
-                details={"examples": warning_hits[:5], "signal": "exec_only"},
-            )
-        else:
-            result.add_check(
-                name="Torch7 Lua Execution Primitive Analysis",
-                passed=True,
-                message="No Lua execution primitive calls detected",
-                location=path,
+                details=details,
             )
 
-    def _analyze_dynamic_loads(self, path: str, strings: list[str], result: ScanResult) -> None:
-        dynamic_hits: list[str] = []
-
-        for text in strings:
-            load_hit = bool(DYNAMIC_LOAD_PATTERN.search(text))
-            requires = [
-                module
-                for quoted_paren, _, long_paren, quoted_bare, _, long_bare in REQUIRE_PATTERN.findall(text)
-                for module in (quoted_paren, long_paren, quoted_bare, long_bare)
-                if module
-            ]
-            suspicious_requires = [
-                module
-                for module in requires
-                if module.lower() not in SAFE_REQUIRE_MODULES and not module.lower().startswith("torch.")
-            ]
-
-            if load_hit or suspicious_requires:
-                dynamic_hits.append(self._snippet(text))
-
-        if dynamic_hits:
-            result.add_check(
-                name="Torch7 Dynamic Module Load Analysis",
-                passed=False,
-                message="Dynamic module loading references detected in Torch7 text regions",
-                severity=IssueSeverity.WARNING,
-                location=path,
-                details={"examples": dynamic_hits[:5]},
-            )
-        else:
-            result.add_check(
-                name="Torch7 Dynamic Module Load Analysis",
-                passed=True,
-                message="No suspicious dynamic module loading references detected",
-                location=path,
-            )
-
-    def _analyze_network_shell_strings(self, path: str, strings: list[str], result: ScanResult) -> None:
-        findings: list[str] = []
-        for text in strings:
-            if NETWORK_OR_SHELL_PATTERN.search(text):
-                findings.append(self._snippet(text))
-
-        if findings:
-            result.add_check(
-                name="Torch7 Network and Shell String Analysis",
-                passed=False,
-                message="Network or shell-related strings detected in Torch7 serialized text",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={"examples": findings[:8]},
-            )
-        else:
-            result.add_check(
-                name="Torch7 Network and Shell String Analysis",
-                passed=True,
-                message="No network or shell-related strings detected",
-                location=path,
-            )
+        record(
+            "Torch7 Lua Execution Primitive Analysis",
+            critical or warnings,
+            IssueSeverity.CRITICAL if critical else IssueSeverity.WARNING,
+            "Execution primitives found with network/shell context"
+            if critical
+            else "Execution primitives found without correlated network/shell context",
+            "No Lua execution primitive calls detected",
+            "exec_with_network_shell_context" if critical else "exec_only",
+        )
+        record(
+            "Torch7 Dynamic Module Load Analysis",
+            dynamic,
+            IssueSeverity.WARNING,
+            "Dynamic module loading references detected in Torch7 text regions",
+            "No suspicious dynamic module loading references detected",
+        )
+        record(
+            "Torch7 Network and Shell String Analysis",
+            network,
+            IssueSeverity.INFO,
+            "Network or shell-related strings detected in Torch7 serialized text",
+            "No network or shell-related strings detected",
+        )
