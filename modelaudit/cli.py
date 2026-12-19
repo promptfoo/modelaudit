@@ -145,7 +145,6 @@ from .utils.sources.jfrog import (
     is_jfrog_url,
 )
 from .utils.sources.pytorch_hub import (
-    download_pytorch_hub_model,
     is_cleartext_pytorch_hub_url,
     is_pytorch_hub_url,
 )
@@ -1431,7 +1430,6 @@ class _ScanRuntimeConfig:
     scanner_selection: dict[str, Any] | None
     scanner_selection_metadata: dict[str, Any] | None
     scannable_extensions: frozenset[str] | None
-    pytorch_hub_scannable_extensions: frozenset[str] | None
     scannable_filenames: frozenset[str] | None
     scannable_scanner_ids: frozenset[str] | None
     hf_stream_include_all_files: bool
@@ -2256,16 +2254,6 @@ def _resolve_scan_runtime_config(
     scannable_extensions = (
         selected_scanner_extensions(scanner_policy, conservative=True) if scanner_policy.active else None
     )
-    pytorch_hub_scannable_extensions = scannable_extensions
-    # Header-routed and generic container scanners must see every supported Hub
-    # artifact; suffix filtering here would create selection-specific false negatives.
-    if (
-        scanner_policy.active
-        and pytorch_hub_scannable_extensions is None
-        and scanner_policy.exclude_scanner_ids
-        and not scanner_policy.exact_scanner_ids
-    ):
-        pytorch_hub_scannable_extensions = selected_scanner_extensions(scanner_policy)
     scannable_filenames = (
         selected_scanner_filenames(scanner_policy, conservative=True) if scanner_policy.active else None
     )
@@ -2295,7 +2283,6 @@ def _resolve_scan_runtime_config(
         scanner_selection=scanner_selection if isinstance(scanner_selection, dict) else None,
         scanner_selection_metadata=scanner_policy.to_metadata() if scanner_policy.active else None,
         scannable_extensions=scannable_extensions,
-        pytorch_hub_scannable_extensions=pytorch_hub_scannable_extensions,
         scannable_filenames=scannable_filenames,
         scannable_scanner_ids=scannable_scanner_ids,
         hf_stream_include_all_files=scannable_extensions is None,
@@ -3010,6 +2997,15 @@ def _resolve_scan_source_for_path(
         audit_result.has_errors = True
         return None
 
+    if is_pytorch_hub_url(path):
+        click.echo(
+            f"Error: PyTorch Hub pages are no longer supported: {_display_path(path)}. "
+            "Download the model weights and scan the local files instead.",
+            err=True,
+        )
+        audit_result.has_errors = True
+        return None
+
     is_hf_file = is_huggingface_file_url(path)
     if dry_run and (is_hf_file or is_huggingface_url(path)):
         display_path = _display_path(path)
@@ -3360,10 +3356,9 @@ def _resolve_scan_source_for_path(
             )
             return None
 
-    pytorch_hub = is_pytorch_hub_url(path)
-    if pytorch_hub or is_cloud_url(path):
+    if is_cloud_url(path):
         display_path = _display_path(path)
-        if dry_run and not pytorch_hub:
+        if dry_run:
             import asyncio
 
             from .utils.sources.cloud_storage import analyze_cloud_target
@@ -3400,46 +3395,30 @@ def _resolve_scan_source_for_path(
 
         download_spinner = None
         try:
-            provider = "pytorch_hub" if pytorch_hub else "cloud_storage"
+            provider = "cloud_storage"
             record_download_started(provider, path)
             record_feature_used(f"{provider}_download", cache_enabled=runtime.cache_enabled)
             download_start = time.time()
 
-            if not pytorch_hub:
-                cloud_download_kwargs = _download_filters(runtime)
-                if runtime.scanner_selection is not None:
-                    cloud_download_kwargs["scanner_selection"] = runtime.scanner_selection
+            cloud_download_kwargs = _download_filters(runtime)
+            if runtime.scanner_selection is not None:
+                cloud_download_kwargs["scanner_selection"] = runtime.scanner_selection
 
             if runtime.scan_and_delete:
                 from .core import scan_model_streaming
+                from .utils.sources.cloud_storage import download_from_cloud_streaming
 
-                if pytorch_hub:
-                    from .utils.sources.pytorch_hub import download_pytorch_hub_model_streaming
+                if runtime.show_styled_output:
+                    click.echo(style_text("🔄 Starting streaming scan from cloud storage...", fg="cyan"))
 
-                    if runtime.show_styled_output:
-                        click.echo(style_text("🔄 Starting streaming scan...", fg="cyan"))
-
-                    file_generator = download_pytorch_hub_model_streaming(
-                        path,
-                        show_progress=runtime.show_progress,
-                        max_size=runtime.max_download_bytes,
-                        scannable_extensions=runtime.pytorch_hub_scannable_extensions,
-                        timeout=runtime.timeout,
-                    )
-                else:
-                    from .utils.sources.cloud_storage import download_from_cloud_streaming
-
-                    if runtime.show_styled_output:
-                        click.echo(style_text("🔄 Starting streaming scan from cloud storage...", fg="cyan"))
-
-                    file_generator = download_from_cloud_streaming(
-                        path,
-                        cache_dir=Path(runtime.cache_dir) if runtime.cache_dir else None,
-                        max_size=runtime.max_download_bytes,
-                        show_progress=runtime.show_progress,
-                        selective=runtime.selective_download,
-                        **cloud_download_kwargs,
-                    )
+                file_generator = download_from_cloud_streaming(
+                    path,
+                    cache_dir=Path(runtime.cache_dir) if runtime.cache_dir else None,
+                    max_size=runtime.max_download_bytes,
+                    show_progress=runtime.show_progress,
+                    selective=runtime.selective_download,
+                    **cloud_download_kwargs,
+                )
                 streaming_result = scan_model_streaming(
                     file_generator=file_generator,
                     shard_family_group=f"stream-invocation:{id(file_generator):x}",
@@ -3462,28 +3441,20 @@ def _resolve_scan_source_for_path(
             elif runtime.show_styled_output:
                 click.echo(f"Downloading from {display_path}...")
 
-            if pytorch_hub:
-                download_path = download_pytorch_hub_model(
-                    path,
-                    cache_dir=Path(runtime.cache_dir) if runtime.cache_dir else None,
-                    max_size=runtime.max_download_bytes,
-                    scannable_extensions=runtime.pytorch_hub_scannable_extensions,
-                )
-            else:
-                download_path = download_from_cloud(  # type: ignore[assignment]
-                    path,
-                    cache_dir=Path(runtime.cache_dir) if runtime.cache_dir else None,
-                    max_size=runtime.max_download_bytes,
-                    use_cache=runtime.cache_enabled,
-                    show_progress=verbose,
-                    selective=runtime.selective_download,
-                    stream_analyze=runtime.stream_analysis,
-                    **cloud_download_kwargs,
-                )
+            cloud_path = download_from_cloud(
+                path,
+                cache_dir=Path(runtime.cache_dir) if runtime.cache_dir else None,
+                max_size=runtime.max_download_bytes,
+                use_cache=runtime.cache_enabled,
+                show_progress=verbose,
+                selective=runtime.selective_download,
+                stream_analyze=runtime.stream_analysis,
+                **cloud_download_kwargs,
+            )
             download_duration = time.time() - download_start
             try:
                 download_size = sum(
-                    file_path.stat().st_size for file_path in Path(download_path).rglob("*") if file_path.is_file()
+                    file_path.stat().st_size for file_path in Path(cloud_path).rglob("*") if file_path.is_file()
                 )
                 record_download_completed(provider, download_duration, download_size, path)
             except Exception:
@@ -3495,8 +3466,8 @@ def _resolve_scan_source_for_path(
                 click.echo("Downloaded successfully")
 
             return _SourceDispatchResult(
-                actual_path=str(download_path),
-                temp_path=str(download_path) if pytorch_hub or not runtime.cache_enabled else None,
+                actual_path=str(cloud_path),
+                temp_path=str(cloud_path) if not runtime.cache_enabled else None,
             )
         except Exception as exc:
             if download_spinner:
@@ -3516,9 +3487,8 @@ def _resolve_scan_source_for_path(
                     err=True,
                 )
             else:
-                subject = "model from" if pytorch_hub else "from"
-                logger.error(f"Failed to download {subject} {display_path}: {error_msg}")
-                click.echo(f"Error downloading {subject} {display_path}: {error_msg}", err=True)
+                logger.error(f"Failed to download from {display_path}: {error_msg}")
+                click.echo(f"Error downloading from {display_path}: {error_msg}", err=True)
 
             audit_result.has_errors = True
             return None
