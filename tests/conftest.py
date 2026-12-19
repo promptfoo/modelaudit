@@ -233,7 +233,7 @@ def pytest_runtest_setup(item):
             "test_evidence_redaction_authorization_continuation.py",  # Folded auth-header redaction regressions
             "test_executorch_scanner.py",  # ExecuTorch scanner tests
             "test_telemetry.py",  # telemetry payload and availability tests
-            "test_debug_command.py",  # debug output telemetry flags
+            "test_debug_command.py",  # scanner diagnostics
             "test_auth_config.py",  # auth config path and secret-storage hardening tests
             "test_utils.py",  # archive path sanitization regression coverage
             "test_exit_codes.py",  # exit-code precedence regression tests
