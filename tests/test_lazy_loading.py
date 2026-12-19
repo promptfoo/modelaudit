@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+from collections.abc import Collection
 from pathlib import Path
 
 import pytest
@@ -63,6 +64,7 @@ def test_loaded_scanner_remains_available_without_reimport(monkeypatch: pytest.M
 
 
 def test_legacy_registry_sequence_prioritizes_pickle_over_zip() -> None:
+    assert isinstance(SCANNER_REGISTRY, Collection)
     classes = list(SCANNER_REGISTRY)
     assert PickleScanner in SCANNER_REGISTRY
     assert classes.index(PickleScanner) < classes.index(ZipScanner)
