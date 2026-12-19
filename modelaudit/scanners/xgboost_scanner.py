@@ -20,15 +20,10 @@ Security Focus:
 
 import base64
 import binascii
-import importlib.util
 import json
-import logging
 import os
 import re
 import struct
-import subprocess
-import sys
-import tempfile
 from io import BytesIO
 from typing import Any, ClassVar, cast
 
@@ -41,8 +36,6 @@ from ..utils.file.detection import (
     is_sentencepiece_model_proto_file,
 )
 from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, IssueSeverity, ScanResult
-
-logger = logging.getLogger(__name__)
 
 # Precompiled regex patterns for performance
 SUSPICIOUS_JSON_PATTERNS = [
@@ -90,11 +83,6 @@ def configure_content_routed_json_scan(config: dict[str, Any], *, max_bytes: int
         if isinstance(value, int) and not isinstance(value, bool) and value > 0:
             limits.append(value)
     config["max_file_read_size"] = min(limits)
-
-
-def _check_xgboost_available() -> bool:
-    """Check if XGBoost package is available."""
-    return importlib.util.find_spec("xgboost") is not None
 
 
 def _check_ubjson_available() -> bool:
@@ -326,16 +314,12 @@ class XGBoostScanner(BaseScanner):
         "binary_structure_unrecognized": "xgboost_binary_structure_unrecognized",
         "binary_analysis_failed": "xgboost_binary_analysis_failed",
         "binary_pickle_spoof": "xgboost_binary_pickle_spoof",
-        "binary_load_dependency_missing": "xgboost_binary_load_dependency_missing",
-        "binary_load_failed": "xgboost_binary_load_failed",
-        "binary_load_timeout": "xgboost_binary_load_timeout",
-        "binary_load_exception": "xgboost_binary_load_exception",
+        "binary_load_unsupported": "xgboost_binary_load_unsupported",
         "read_failed": "xgboost_read_failed",
     }
 
     def __init__(self, config: dict[str, Any] | None = None):
         super().__init__(config)
-        self.enable_xgb_loading = self._get_bool_config("enable_xgb_loading", False)
         self.max_num_trees = self.config.get("max_num_trees", 10000)
         self.max_tree_depth = self.config.get("max_tree_depth", 1000)
 
@@ -873,20 +857,15 @@ class XGBoostScanner(BaseScanner):
                 return
 
             # Modern XGBoost (2.0+) saves .bst files in UBJSON format by default.
-            # Route to the UBJ scanner when the decoder is available; otherwise
-            # fail closed while still attempting the optional XGBoost load.
             file_ext = os.path.splitext(path)[1].lower()
-            is_ubjson = self._is_ubjson_file(path, require_strong_marker=file_ext not in {".bst", ".model"})
-            if is_ubjson:
-                if _check_ubjson_available():
+            load_requested = self._get_bool_config("enable_xgb_loading", False)
+            if self._is_ubjson_file(path, require_strong_marker=file_ext not in {".bst", ".model"}):
+                if load_requested and not _check_ubjson_available():
+                    # Preserve the resource-limit diagnostics from the former loader fallback.
+                    self._record_missing_ubjson_dependency(path, result)
+                    self._read_ubjson_for_safe_decode(path, result)
+                else:
                     self._scan_ubj_model(path, result)
-                    return
-
-                self._record_missing_ubjson_dependency(path, result)
-                if self.enable_xgb_loading:
-                    if self._read_ubjson_for_safe_decode(path, result) is None:
-                        return
-                    self._safe_xgboost_load(path, result)
                 return
 
             # Basic binary structure validation
@@ -894,9 +873,16 @@ class XGBoostScanner(BaseScanner):
             if self._INCONCLUSIVE_REASONS["read_failed"] in result.metadata.get("scan_outcome_reasons", []):
                 return
 
-            # Attempt safe XGBoost loading if enabled
-            if self.enable_xgb_loading:
-                self._safe_xgboost_load(path, result)
+            # Never report a requested compatibility test as having succeeded.
+            if load_requested:
+                result.add_check(
+                    name="XGBoost Loading",
+                    passed=False,
+                    message="Native loading is no longer supported. Remove enable_xgb_loading for static scans.",
+                    severity=IssueSeverity.INFO,
+                    location=path,
+                )
+                self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["binary_load_unsupported"])
             else:
                 result.add_check(
                     name="XGBoost Loading",
@@ -925,17 +911,17 @@ class XGBoostScanner(BaseScanner):
             name="UBJSON Library Check",
             passed=False,
             message=(
-                "Cannot scan UBJ file: ubjson package is not installed. "
-                "Install with 'pip install ubjson' to enable scanning."
+                "Cannot scan UBJ file: py-ubjson package is not installed. "
+                "Install with 'pip install py-ubjson' to enable scanning."
             ),
             severity=IssueSeverity.INFO,
             location=path,
             details={
-                "required_package": "ubjson",
-                "install_command": "pip install ubjson",
+                "required_package": "py-ubjson",
+                "install_command": "pip install py-ubjson",
                 "detected_format": "ubjson",
             },
-            why="UBJ file scanning requires the ubjson package to decode Universal Binary JSON format",
+            why="UBJ file scanning requires the py-ubjson package to decode Universal Binary JSON format",
         )
         self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["ubj_dependency_missing"])
 
@@ -1730,10 +1716,9 @@ class XGBoostScanner(BaseScanner):
                                 "or mislabeled model file"
                             ),
                         )
-                    if not self.enable_xgb_loading:
-                        self._mark_inconclusive_scan_result(
-                            result, self._INCONCLUSIVE_REASONS["binary_structure_unrecognized"]
-                        )
+                    self._mark_inconclusive_scan_result(
+                        result, self._INCONCLUSIVE_REASONS["binary_structure_unrecognized"]
+                    )
                 else:
                     binary_format = "binf" if has_binary_signature else "headerless_legacy"
                     result.add_check(
@@ -1768,186 +1753,11 @@ class XGBoostScanner(BaseScanner):
             )
             self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["binary_analysis_failed"])
 
-    def _safe_xgboost_load(self, path: str, result: ScanResult) -> None:
-        """Attempt to safely load XGBoost model with timeout and error handling."""
-        if not _check_xgboost_available():
-            result.add_check(
-                name="XGBoost Library Check",
-                passed=False,
-                message="XGBoost library not available for model validation",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={"required_package": "xgboost"},
-            )
-            self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["binary_load_dependency_missing"])
-            return
-
-        try:
-            # Use subprocess for isolation
-            timeout = min(self.timeout, 30)  # Max 30 seconds for model loading
-            cmd = [
-                sys.executable,
-                "-c",
-                """
-import sys
-import xgboost as xgb
-try:
-    booster = xgb.Booster()
-    booster.load_model(sys.argv[1])
-    sys.stdout.write("SUCCESS: Model loaded successfully\\n")
-except Exception as e:
-    sys.stderr.write(f"ERROR: {e}\\n")
-    sys.exit(1)
-""",
-                path,
-            ]
-
-            cmd.insert(1, "-I")
-            env = os.environ.copy()
-            env.pop("PYTHONPATH", None)
-
-            with tempfile.TemporaryDirectory(prefix="modelaudit-xgb-") as safe_cwd:
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    cwd=safe_cwd,
-                    env=env,
-                )
-
-            if proc.returncode == 0 and "SUCCESS" in proc.stdout:
-                result.add_check(
-                    name="XGBoost Model Loading",
-                    passed=True,
-                    message="XGBoost model loaded successfully in isolated process",
-                    location=path,
-                    details={"load_test": "passed"},
-                )
-            else:
-                error_msg = proc.stderr.strip() or proc.stdout.strip()
-                result.add_check(
-                    name="XGBoost Model Loading",
-                    passed=False,
-                    message=f"Failed to load XGBoost model: {error_msg}",
-                    severity=IssueSeverity.INFO,
-                    location=path,
-                    details={"error": error_msg, "return_code": proc.returncode},
-                    why=(
-                        "Loading failures may indicate file corruption or version incompatibility. "
-                        "This is a compatibility test run in an isolated subprocess for safety."
-                    ),
-                )
-                self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["binary_load_failed"])
-
-        except subprocess.TimeoutExpired:
-            result.add_check(
-                name="XGBoost Model Loading",
-                passed=False,
-                message=f"XGBoost model loading timeout after {timeout} seconds",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={"timeout": timeout},
-                why="Loading timeout may indicate an extremely large model. The subprocess was safely terminated.",
-            )
-            self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["binary_load_timeout"])
-        except Exception as e:
-            result.add_check(
-                name="XGBoost Model Loading",
-                passed=False,
-                message=f"Error during XGBoost model loading test: {e!s}",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={"exception": str(e)},
-            )
-            self._mark_inconclusive_scan_result(result, self._INCONCLUSIVE_REASONS["binary_load_exception"])
-
     def extract_metadata(self, file_path: str) -> dict[str, Any]:
-        """Extract XGBoost model metadata."""
+        """Return file metadata without deserializing a Booster, even for trusted files."""
         metadata = super().extract_metadata(file_path)
-        allow_deserialization = self.config.get("allow_metadata_deserialization", False)
-
-        if not allow_deserialization:
-            metadata["deserialization_skipped"] = True
-            metadata["reason"] = "Deserialization disabled for metadata extraction"
-            return metadata
-
-        try:
-            import xgboost as xgb
-
-            # SECURITY: xgb.Booster().load_model() deserializes the model in-process.
-            # Only reached when allow_metadata_deserialization is explicitly True.
-            model = xgb.Booster()
-            model.load_model(file_path)
-
-            # Basic model info
-            metadata.update(
-                {
-                    "xgboost_version": xgb.__version__,
-                    "model_type": "XGBoost Booster",
-                }
-            )
-
-            # Get model attributes
-            try:
-                # Number of boosting rounds
-                num_boosted_rounds = model.num_boosted_rounds()
-                metadata["num_boosted_rounds"] = num_boosted_rounds
-
-                # Number of features
-                num_features = model.num_features()
-                metadata["num_features"] = num_features
-
-                # Model configuration
-                config = model.save_config()
-                if config:
-                    try:
-                        config_dict = json.loads(config)
-
-                        # Extract key parameters
-                        learner_config = config_dict.get("learner", {})
-                        if learner_config:
-                            gradient_booster = learner_config.get("gradient_booster", {})
-                            objective = learner_config.get("objective", {})
-
-                            metadata.update(
-                                {
-                                    "booster_type": gradient_booster.get("name", "unknown"),
-                                    "objective_type": objective.get("name", "unknown"),
-                                }
-                            )
-
-                            # Tree-specific parameters
-                            if gradient_booster.get("name") == "gbtree":
-                                gbtree_params = gradient_booster.get("gbtree_train_param", {})
-                                metadata.update(
-                                    {
-                                        "max_depth": gbtree_params.get("max_depth", "unknown"),
-                                        "eta": gbtree_params.get("eta", "unknown"),
-                                        "subsample": gbtree_params.get("subsample", "unknown"),
-                                        "colsample_bytree": gbtree_params.get("colsample_bytree", "unknown"),
-                                    }
-                                )
-                    except Exception as exc:
-                        logger.debug("Unable to parse XGBoost model configuration: %s", exc)
-
-                # Feature importance (if available)
-                try:
-                    importance = model.get_score(importance_type="gain")
-                    if importance:
-                        metadata.update(
-                            {
-                                "feature_importance_available": True,
-                                "top_features": dict(sorted(importance.items(), key=lambda x: x[1], reverse=True)[:10]),
-                            }
-                        )
-                except Exception:
-                    metadata["feature_importance_available"] = False
-
-            except Exception as e:
-                metadata["model_info_error"] = str(e)
-
-        except Exception as e:
-            metadata["extraction_error"] = str(e)
-
+        metadata["deserialization_skipped"] = True
+        metadata["reason"] = "Deserialization disabled for metadata extraction"
+        if self.config.get("allow_metadata_deserialization"):
+            metadata["allow_metadata_deserialization_ignored"] = True
         return metadata
