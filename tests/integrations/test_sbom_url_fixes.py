@@ -10,9 +10,10 @@ import json
 import os
 import sys
 import time
+from collections import ChainMap, UserDict
 from contextlib import nullcontext
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import MappingProxyType, ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
@@ -1086,3 +1087,25 @@ def test_sbom_saved_oversized_streams_keep_source_associations(legacy: bool, sca
             assert all(not c.get("hashes") for c in components)
         exports.append(components)
     assert exports[0] == exports[1] == exports[2]
+
+
+@pytest.mark.parametrize("wrap", [dict, MappingProxyType, UserDict, ChainMap])
+def test_legacy_sbom_uses_producer_locations_from_mapping_issues(wrap: Any) -> None:
+    raw, producer = "s3://example/model.pkl?version=1", "s3://example/model.pkl"
+    issue = {
+        "location": raw,
+        "severity": "critical",
+        "finding_identity": {"producer": "stream", "fields": {"location": producer}},
+    }
+    untrusted = {
+        "location": raw,
+        "severity": "warning",
+        "finding_identity": {"producer": "unknown", "fields": {"location": producer}},
+    }
+    report = {
+        "issues": [wrap(issue), wrap(untrusted)],
+        "file_metadata": {raw: {"source_identity": {"producer": "stream", "path": producer}}},
+    }
+    components = json.loads(generate_sbom([raw], report))["components"]
+    assert _component_property_values(components, "risk_score") == {raw: "5"}
+    assert issue["location"] == raw
