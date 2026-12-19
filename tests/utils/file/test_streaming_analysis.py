@@ -1,7 +1,8 @@
 import pickle
+from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, PropertyMock
 from urllib.parse import urlsplit, urlunsplit
 
 import click
@@ -884,3 +885,121 @@ def _assert_streaming_short_read_metadata(
     assert was_complete is False
     assert result.metadata["bytes_analyzed"] == case_bytes_analyzed
     assert result.metadata["bytes_complete"] is False
+
+
+def test_fallback_rewinds_after_failed_stream_scanner(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = b"\x80\x04]."
+    _mock_s3_reads(monkeypatch, size=len(payload), payload=payload)
+    calls: list[bytes] = []
+
+    class FallbackScanner(HeaderOnlyScanner):
+        def scan_stream(self, stream: BytesIO, size: int, source: str) -> ScanResult:
+            calls.append(stream.read(size))
+            raise OSError(source)
+
+        def scan_fileobj(self, stream: BytesIO) -> ScanResult:
+            calls.append(stream.read())
+            result = ScanResult(scanner_name=self.name)
+            result.finish(success=True)
+            return result
+
+    result, complete = streaming.stream_analyze_file("s3://bucket/model.pkl", FallbackScanner())
+    assert calls == [payload, payload]
+    assert complete and result is not None and result.success
+    assert result.bytes_scanned == len(payload)
+
+
+def test_fallback_rewinds_after_method_lookup_probes_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = b"cos\nsystem\n.N."
+    _mock_s3_reads(monkeypatch, size=len(payload), payload=payload)
+
+    class ProbingScanner(HeaderOnlyScanner):
+        def scan_stream(self, stream: BytesIO, size: int) -> ScanResult:
+            self.stream = stream
+            raise OSError("try the file object scanner")
+
+        @property
+        def scan_fileobj(self) -> Callable[[BytesIO], ScanResult]:
+            self.stream.seek(0)
+            self.stream.read(12)
+            return lambda file: PickleScanner().scan_stream(file, None)
+
+    result, complete = streaming.stream_analyze_file("s3://bucket/model.pkl", ProbingScanner())
+    assert complete and result is not None
+    assert any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+
+
+def test_fallback_lookup_failure_is_not_a_clean_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = b"cos\nsystem\n."
+    _mock_s3_reads(monkeypatch, size=len(payload), payload=payload)
+
+    class ExpiringScanner(HeaderOnlyScanner):
+        scan_bytes = PropertyMock(side_effect=[MagicMock(), OSError("backend unavailable")])
+        scan_fileobj = MagicMock()
+
+    scanner = ExpiringScanner()
+    result, complete = streaming.stream_analyze_file("s3://bucket/model.pkl", scanner)
+    scanner.scan_fileobj.assert_not_called()
+    assert result is None and not complete
+
+
+def test_header_fallback_preserves_newline_and_overlapping_patterns(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = b"os\nsystem execfile"
+    _mock_s3_reads(monkeypatch, size=len(payload), payload=payload)
+    result, complete = streaming.stream_analyze_file("s3://bucket/model.pkl", HeaderOnlyScanner())
+    assert not complete and result is not None
+    assert [issue.details["pattern"] for issue in result.issues if issue.severity == IssueSeverity.CRITICAL] == [
+        "os\nsystem",
+        "exec",
+        "file",
+        "execfile",
+    ]
+    assert "streaming_header_only_fallback" in result.metadata["scan_outcome_reasons"]
+
+
+@pytest.mark.parametrize(("cap", "expected_reads"), [(8, [8]), (128, [128, 1])])
+def test_streaming_size_arithmetic_does_not_wrap(
+    monkeypatch: pytest.MonkeyPatch, cap: int, expected_reads: list[int]
+) -> None:
+    class SignedByte(int):
+        def __add__(self, other: int) -> int:
+            return (int(self) + other + 128) % 256 - 128
+
+    reads = _mock_s3_reads(monkeypatch, size=SignedByte(127), payload=b"x" * 127)
+    result, complete = streaming.stream_analyze_file("s3://bucket/model.pkl", RecordingStreamScanner(), max_bytes=cap)
+    assert reads == expected_reads
+    assert complete is (cap > 127)
+    assert result is not None and result.metadata["bytes_analyzed"] == min(cap, 127)
+
+
+def test_streaming_cap_does_not_wrap_while_comparing_probe_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    class SignedLimit(int):
+        def __gt__(self, other: int) -> bool:
+            return int(self) > (other + 128) % 256 - 128
+
+    reads = _mock_s3_reads(monkeypatch, size=127, payload=b"x" * 127)
+    result, complete = streaming.stream_analyze_file(
+        "s3://bucket/model.pkl", RecordingStreamScanner(), max_bytes=SignedLimit(8)
+    )
+    assert reads == [8]
+    assert result is not None and result.bytes_scanned == 8
+    assert not complete
+
+
+def test_streaming_consumes_eof_probe_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    checked = False
+
+    class Probe(bytes):
+        def __bool__(self) -> bool:
+            nonlocal checked
+            if checked:
+                raise ValueError("probe already consumed")
+            checked = True
+            return bool(len(self))
+
+    filesystem = MagicMock()
+    filesystem.info.return_value = {"size": 2}
+    filesystem.open.return_value.__enter__.return_value.read.side_effect = [b"N.", Probe()]
+    monkeypatch.setattr(fsspec, "filesystem", lambda *args, **kwargs: filesystem)
+    result, complete = streaming.stream_analyze_file("s3://bucket/model.pkl", RecordingStreamScanner())
+    assert checked and complete and result is not None
