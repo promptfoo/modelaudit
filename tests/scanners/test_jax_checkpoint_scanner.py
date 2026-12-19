@@ -1686,6 +1686,25 @@ def test_oversized_jax_json_checkpoint_decodes_pattern_in_truncated_string_value
     )
 
 
+@pytest.mark.parametrize("suffix", ["\\", r"\u", r"\u0", r"\u00", r"\u002"])
+def test_bounded_jax_array_resumes_after_nested_values_and_recovers_partial_escape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    from modelaudit.scanners import jax_checkpoint_scanner
+
+    prefix = r'{"framework":"jax","data":[null,{},[1,2],{"run":"jax\u002edebug.callback' + suffix
+    monkeypatch.setattr(jax_checkpoint_scanner, "JAX_JSON_CHECKPOINT_STRUCTURE_READ_BYTES", len(prefix))
+    path = tmp_path / "partial.checkpoint"
+    path.write_text(prefix + r"\u0020"[len(suffix) :] + '"}]}', encoding="utf-8")
+
+    result = JaxCheckpointScanner().scan(str(path))
+
+    assert result.metadata["scan_outcome"] == "inconclusive"
+    assert [check.details["context"] for check in _failed_checks(result, "JSON Pattern Security Check")] == [
+        "json_checkpoint_bounded_prefix.data[3].run"
+    ]
+
+
 def test_oversized_jax_json_checkpoint_decodes_truncated_documentation_before_suppression(tmp_path: Path) -> None:
     checkpoint_path = tmp_path / "escaped-long-documentation.checkpoint"
     _assert_bounded_jax_documentation(
