@@ -7,6 +7,7 @@ import gzip
 import lzma
 import os
 import re
+import zlib
 from bisect import bisect_right
 from dataclasses import dataclass
 from functools import cached_property
@@ -2308,7 +2309,7 @@ class _ExtractedString:
 
 
 @dataclass(frozen=True)
-class _XZAnalysisLimits:
+class _DecompressionLimits:
     compressed_size: int
     max_decompressed_bytes: int
     max_decompression_ratio: float
@@ -2415,7 +2416,7 @@ class RSerializedScanner(BaseScanner):
 
         try:
             prefix = cls._read_decompressed_prefix(path, compression, cls._CAN_HANDLE_DECOMPRESSED_LIMIT)
-        except (EOFError, OSError, gzip.BadGzipFile, lzma.LZMAError):
+        except (EOFError, OSError, lzma.LZMAError, zlib.error):
             # Corrupt compressed wrappers should still route to this scanner.
             return True
 
@@ -2455,11 +2456,9 @@ class RSerializedScanner(BaseScanner):
     @classmethod
     def _read_decompressed_prefix(cls, path: str, compression: str, limit: int) -> bytes:
         read_limit = limit + 1
-        if compression == "gzip":
-            with gzip.open(path, "rb") as stream:
-                return stream.read(read_limit)[:limit]
-        if compression == "bzip2":
-            with bz2.open(path, "rb") as stream:
+        if compression in {"gzip", "bzip2"}:
+            opener = gzip.open if compression == "gzip" else bz2.open
+            with opener(path, "rb") as stream:
                 return stream.read(read_limit)[:limit]
         if compression == "xz":
             prefix, _, _ = cls._read_xz(
@@ -2476,7 +2475,7 @@ class RSerializedScanner(BaseScanner):
         path: str,
         output_limit: int,
         memlimit: int,
-        analysis_limits: _XZAnalysisLimits | None = None,
+        analysis_limits: _DecompressionLimits | None = None,
     ) -> tuple[bytes, bool, int]:
         """Read an exact signature prefix or account for whole chunks under the full scan's limits."""
         if analysis_limits is None and output_limit <= 0:
@@ -2549,27 +2548,22 @@ class RSerializedScanner(BaseScanner):
             truncated = len(payload) > self.max_scan_bytes
             return payload[: self.max_scan_bytes], "none", truncated, min(len(payload), self.max_scan_bytes)
 
-        if compression == "gzip":
-            with gzip.open(path, "rb") as stream:
-                payload, truncated, total_decompressed = self._read_decompressed_stream(stream, file_size)
-        elif compression == "bzip2":
-            with bz2.open(path, "rb") as stream:
-                payload, truncated, total_decompressed = self._read_decompressed_stream(stream, file_size)
+        limits = _DecompressionLimits(file_size, self.max_decompressed_bytes, self.max_decompression_ratio)
+        if compression in {"gzip", "bzip2"}:
+            opener = gzip.open if compression == "gzip" else bz2.open
+            with opener(path, "rb") as stream:
+                payload, truncated, total_decompressed = self._read_decompressed_stream(stream, limits)
         else:
             payload, truncated, total_decompressed = self._read_xz(
                 path=path,
                 output_limit=self.max_scan_bytes,
                 memlimit=self.max_decompressed_bytes,
-                analysis_limits=_XZAnalysisLimits(
-                    compressed_size=file_size,
-                    max_decompressed_bytes=self.max_decompressed_bytes,
-                    max_decompression_ratio=self.max_decompression_ratio,
-                ),
+                analysis_limits=limits,
             )
 
         return payload, compression, truncated, total_decompressed
 
-    def _read_decompressed_stream(self, stream: Any, file_size: int) -> tuple[bytes, bool, int]:
+    def _read_decompressed_stream(self, stream: Any, limits: _DecompressionLimits) -> tuple[bytes, bool, int]:
         decompressed = bytearray()
         total_decompressed = 0
         truncated = False
@@ -2580,15 +2574,7 @@ class RSerializedScanner(BaseScanner):
                 break
 
             total_decompressed += len(chunk)
-            if total_decompressed > self.max_decompressed_bytes:
-                raise ValueError(f"Decompressed stream exceeded limit ({self.max_decompressed_bytes} bytes)")
-
-            if file_size > 0 and total_decompressed / file_size > self.max_decompression_ratio:
-                raise ValueError(
-                    f"Suspicious decompression ratio ({total_decompressed / file_size:.1f}x > "
-                    f"{self.max_decompression_ratio:.1f}x)"
-                )
-
+            limits.check(total_decompressed)
             if len(decompressed) >= self.max_scan_bytes:
                 truncated = True
                 break
@@ -2977,17 +2963,9 @@ class RSerializedScanner(BaseScanner):
 
         try:
             payload, compression, truncated, decompressed_bytes = self._read_payload_for_analysis(path, file_size)
-        except gzip.BadGzipFile as exc:
-            self._mark_decode_failure(result, path, exc)
-            result.finish(success=False)
-            return result
-        except OSError as exc:
-            if exc.errno is not None:
+        except (EOFError, OSError, ValueError, MemoryError, lzma.LZMAError, zlib.error) as exc:
+            if isinstance(exc, OSError) and exc.errno is not None and not isinstance(exc, gzip.BadGzipFile):
                 return self._finish_read_failure(result, path, exc)
-            self._mark_decode_failure(result, path, exc)
-            result.finish(success=False)
-            return result
-        except (EOFError, ValueError, MemoryError, lzma.LZMAError) as exc:
             self._mark_decode_failure(result, path, exc)
             result.finish(success=False)
             return result
