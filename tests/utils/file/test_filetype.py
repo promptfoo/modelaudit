@@ -1288,6 +1288,29 @@ def test_large_static_library_does_not_claim_protobuf_analysis(tmp_path: Path) -
         assert detect(str(archive)) == "pickle"
 
 
+def test_coreml_group_must_not_supply_model_or_description_evidence() -> None:
+    probe = file_detection._looks_like_coreml_model_proto_prefix
+    description = _coreml_field_bytes(100, b"")
+    model = _coreml_field_varint(1, 8) + _coreml_field_bytes(2, description) + _coreml_field_bytes(500, b"\x08\x01")
+    start, end = b"\x1b\x23", b"\x24\x1c"
+    assert probe(start + model + end) is False
+    assert probe(start + model + end + model) is True
+    assert probe(start + model + b"\x1c", sample_is_prefix=True) is False
+    assert probe(start + model, sample_is_prefix=True) is None
+    assert file_detection._looks_like_coreml_description_proto_prefix(start + description + end) is False
+
+
+def test_coreml_group_end_consumes_the_last_description_field() -> None:
+    probe = file_detection._looks_like_coreml_description_proto_prefix
+    # An unknown group with 510 varints fills the 512-field budget when closed.
+    body = b"\x1b" + b"\x08\x01" * 510
+    hint = _coreml_field_bytes(100, b"")
+    assert probe(body + b"\x1c" + hint) is False
+    assert probe(body + b"\x1c" + hint, sample_is_prefix=True) is None
+    assert probe(body + b"\x08\x01\x1c" + hint) is None
+    assert probe(body[:-2] + b"\x1c" + hint) is True
+
+
 def test_detect_file_format_routes_renamed_coreml_structure_and_rejects_near_match(tmp_path: Path) -> None:
     model_path = create_mock_coreml(tmp_path / "model.jpg")
     prefixed_model_path = create_mock_coreml(tmp_path / "prefixed-model.jpg")
@@ -2641,6 +2664,45 @@ def test_detect_generic_depth_budget_without_mxnet_hint_fails_closed(
     )
 
     _assert_full_and_magic_format(model_path, MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT)
+
+
+@pytest.mark.parametrize(
+    ("members", "expected"),
+    [
+        (b'"metadata":{}', None),
+        (b'"nodes":[{"op":"Custom","name":"load"}],"arg_nodes":[],"heads":[]', "mxnet"),
+        (
+            b'"nodes":[{"op":"Custom","name":"load"}],"nodes":[],"arg_nodes":[],"heads":[]',
+            MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT,
+        ),
+    ],
+)
+def test_mxnet_local_json_continues_past_padding_once(
+    monkeypatch: pytest.MonkeyPatch, members: bytes, expected: str | None
+) -> None:
+    monkeypatch.setattr(file_detection, "_MXNET_SYMBOL_PREFIX_MAX_VALUES", 3)
+    probe = b'{"padding":[0,1,2,3],' + members + b"}"
+    diagnostics: dict[str, Any] = {}
+    skip_string = file_detection._json_probe_skip_string
+    padding_reads = 0
+
+    def count_padding_reads(data: bytes, offset: int, *, strict: bool = True) -> int | None:
+        nonlocal padding_reads
+        if offset == 1:
+            padding_reads += 1
+        return skip_string(data, offset, strict=strict)
+
+    monkeypatch.setattr(file_detection, "_json_probe_skip_string", count_padding_reads)
+    route = file_detection._detect_mxnet_symbol_prefix_route(probe, sample_is_prefix=False, diagnostics=diagnostics)
+    assert route == expected
+    assert diagnostics == {
+        "probe_stop": "value_limit",
+        "probe_bytes": len(probe),
+        "probe_limit": 3,
+        "values_visited": 4,
+        "mxnet_hint_seen": False,
+    }
+    assert padding_reads == 1
 
 
 def test_detect_generic_json_value_budget_without_mxnet_hint_remains_unclaimed(tmp_path: Path) -> None:
