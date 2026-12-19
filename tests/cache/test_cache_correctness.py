@@ -4899,6 +4899,41 @@ def test_batch_lookup_returns_cached_entries(tmp_path: Path) -> None:
     assert cached_results[str(file_path)] == expected
 
 
+@pytest.mark.parametrize("malformed", ["null", '{"file_info":null}'])
+def test_path_lookup_discards_malformed_cached_identity(tmp_path: Path, malformed: str) -> None:
+    source = str(_make_cacheable_file(tmp_path))
+    cache = ScanResultsCache(str(tmp_path / "cache"))
+    key = cache.generate_cache_key(source)
+    assert key is not None
+    entry = cache._get_cache_file_path(key)
+    entry.parent.mkdir(parents=True)
+    entry.write_text(malformed, encoding="utf-8")
+
+    assert cache.get_cached_result(source) is None
+    assert not entry.exists()
+
+
+def test_cache_stats_and_cleanup_without_metadata_file(tmp_path: Path) -> None:
+    cache = ScanResultsCache(str(tmp_path / "cache"))
+    cache.metadata_file.unlink()
+    stale = cache.cache_dir / "ab" / "cd" / "stale.json"
+    stale.parent.mkdir(parents=True)
+    stale.write_text(json.dumps({"cache_metadata": {"last_access": 0}}))
+    (stale.parent / "broken.json").write_text("{")
+    fresh = cache.cache_dir / "fresh.json"
+    fresh.write_text(json.dumps({"cache_metadata": {"last_access": time.time()}}))
+    other = cache.cache_dir / "other.tmp"
+    other.write_bytes(b"123")
+
+    assert cache.get_cache_stats()["total_entries"] == 3
+    assert cache.cleanup_old_entries() == 2
+    assert not stale.parent.parent.exists()
+    assert fresh.exists() and other.exists()
+    stats = cache.get_cache_stats()
+    assert stats["total_entries"] == 1
+    assert stats["total_size_mb"] == (fresh.stat().st_size + 3) / (1024 * 1024)
+
+
 def test_batch_lookup_rejects_transient_clean_hash_for_malicious_final_bytes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
