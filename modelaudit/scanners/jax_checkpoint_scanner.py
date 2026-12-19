@@ -94,14 +94,13 @@ class _MetadataPath:
         return "".join(self.parts)
 
 
-@dataclass
+@dataclass(slots=True)
 class _BoundedJsonPrefixFrame:
     """Track visible JSON container position while a bounded prefix is walked."""
 
-    kind: str
+    opener: str
     context: _MetadataPath
-    state: str
-    pending_key: str | None = None
+    needs_separator: bool = False
     next_index: int = 0
 
 
@@ -457,28 +456,16 @@ class JaxCheckpointScanner(BaseScanner):
     @staticmethod
     def _decode_truncated_json_string_fragment(fragment: str) -> str | None:
         """Decode visible string content cut off by the bounded prefix read."""
-        candidate = fragment
         try:
-            decoded = json.loads(f'"{candidate}"')
+            decoded = json.loads(f'"{fragment}"')
         except json.JSONDecodeError:
-            escape_start = candidate.rfind("\\")
-            if escape_start < 0:
+            # A cut can leave a backslash or part of a Unicode escape. Retry
+            # only that suffix. The decoder still rejects unpaired backslashes.
+            escape = fragment.rfind("\\", -5)
+            if escape < 0 or re.fullmatch(r"\\(?:u[0-9a-fA-F]{0,3})?", fragment[escape:]) is None:
                 return None
-
-            preceding_backslashes = 0
-            for character in reversed(candidate[:escape_start]):
-                if character != "\\":
-                    break
-                preceding_backslashes += 1
-            if preceding_backslashes % 2 != 0:
-                return None
-
-            incomplete_escape = candidate[escape_start:]
-            if incomplete_escape != "\\" and re.fullmatch(r"\\u[0-9a-fA-F]{0,3}", incomplete_escape) is None:
-                return None
-
             try:
-                decoded = json.loads(f'"{candidate[:escape_start]}"')
+                decoded = json.loads(f'"{fragment[:escape]}"')
             except json.JSONDecodeError:
                 return None
 
@@ -521,129 +508,80 @@ class JaxCheckpointScanner(BaseScanner):
         *,
         root_context: str = "json_checkpoint_bounded_prefix",
     ) -> Iterator[tuple[_MetadataPath, str | None]]:
-        """Yield visible strings and depth-limit markers even when the JSON is incomplete."""
+        """Recover string values from a prefix without recursing or requiring valid trailing JSON."""
         decoder = json.JSONDecoder()
-        frames: list[_BoundedJsonPrefixFrame] = []
-        offset = 0
-        root_complete = False
+        size = len(prefix_text)
 
-        def finish_value() -> None:
-            if not frames:
-                return
-            parent = frames[-1]
-            parent.state = "separator"
-            parent.pending_key = None
-            if parent.kind == "array":
-                parent.next_index += 1
-
-        def value_context(frame: _BoundedJsonPrefixFrame) -> _MetadataPath | None:
-            if frame.kind == "object":
-                return frame.context.child(frame.pending_key) if frame.pending_key is not None else None
-            return frame.context.child(frame.next_index)
-
-        while offset < len(prefix_text):
-            if prefix_text[offset].isspace():
+        def skip_space(offset: int) -> int:
+            while offset < size and prefix_text[offset].isspace():
                 offset += 1
-                continue
+            return offset
 
-            if not frames:
-                if root_complete:
-                    return
-                if prefix_text[offset] not in "{[":
-                    return
-                kind = "object" if prefix_text[offset] == "{" else "array"
-                state = "key" if kind == "object" else "value"
-                frames.append(_BoundedJsonPrefixFrame(kind, _MetadataPath((root_context,)), state))
-                offset += 1
-                continue
-
+        offset = skip_space(0)
+        if offset == size or prefix_text[offset] not in "{[":
+            return
+        frames = [_BoundedJsonPrefixFrame(prefix_text[offset], _MetadataPath((root_context,)))]
+        offset += 1
+        while frames:
             frame = frames[-1]
-            marker = prefix_text[offset]
-            if frame.kind == "object" and frame.state == "key":
-                if marker == "}":
-                    frames.pop()
-                    offset += 1
-                    root_complete = not frames
-                    finish_value()
-                    continue
-                if marker != '"':
+            offset = skip_space(offset)
+            if offset == size:
+                return
+            if prefix_text[offset] == ("}" if frame.opener == "{" else "]"):
+                frames.pop()
+                offset += 1
+                continue
+            if frame.needs_separator:
+                if prefix_text[offset] != ",":
+                    return
+                frame.needs_separator = False
+                offset += 1
+                continue
+
+            if frame.opener == "{":
+                if prefix_text[offset] != '"':
                     return
                 try:
                     key, offset = decoder.raw_decode(prefix_text, offset)
                 except json.JSONDecodeError:
                     return
-                if not isinstance(key, str):
+                offset = skip_space(offset)
+                if offset == size or prefix_text[offset] != ":":
                     return
-                frame.pending_key = key
-                frame.state = "colon"
-                continue
+                offset = skip_space(offset + 1)
+                if offset == size:
+                    return
+                context = frame.context.child(key)
+            else:
+                context = frame.context.child(frame.next_index)
+                frame.next_index += 1
 
-            if frame.kind == "object" and frame.state == "colon":
-                if marker != ":":
+            # Advance the parent before descending, so closing any container simply pops it.
+            frame.needs_separator = True
+            marker = prefix_text[offset]
+            if marker == '"':
+                try:
+                    value, offset = decoder.raw_decode(prefix_text, offset)
+                except json.JSONDecodeError:
+                    visible = cls._decode_truncated_json_string_fragment(prefix_text[offset + 1 :])
+                    if visible:
+                        yield context, visible
                     return
-                frame.state = "value"
-                offset += 1
-                continue
-
-            if frame.state == "value":
-                if frame.kind == "array" and marker == "]":
-                    frames.pop()
-                    offset += 1
-                    root_complete = not frames
-                    finish_value()
-                    continue
-                context = value_context(frame)
-                if context is None:
-                    return
-                if marker == '"':
-                    try:
-                        text_value, offset = decoder.raw_decode(prefix_text, offset)
-                    except json.JSONDecodeError:
-                        text_value = cls._decode_truncated_json_string_fragment(prefix_text[offset + 1 :])
-                        if text_value:
-                            yield context, text_value
+                yield context, value
+            elif marker in "{[":
+                if len(frames) >= cls._MAX_METADATA_TRAVERSAL_DEPTH:
+                    yield context, None
+                    end = cls._skip_bounded_json_prefix_container(prefix_text, offset)
+                    if end is None:
                         return
-                    if not isinstance(text_value, str):
-                        return
-                    yield context, text_value
-                    finish_value()
-                    continue
-                if marker in "{[":
-                    if len(frames) >= cls._MAX_METADATA_TRAVERSAL_DEPTH:
-                        yield context, None
-                        skipped_offset = cls._skip_bounded_json_prefix_container(prefix_text, offset)
-                        if skipped_offset is None:
-                            return
-                        offset = skipped_offset
-                        finish_value()
-                        continue
-                    kind = "object" if marker == "{" else "array"
-                    state = "key" if kind == "object" else "value"
-                    frames.append(_BoundedJsonPrefixFrame(kind, context, state))
+                    offset = end
+                else:
+                    frames.append(_BoundedJsonPrefixFrame(marker, context))
                     offset += 1
-                    continue
-                scalar_end = offset
-                while scalar_end < len(prefix_text) and prefix_text[scalar_end] not in ",}]":
-                    scalar_end += 1
-                if scalar_end == len(prefix_text):
-                    return
-                offset = scalar_end
-                finish_value()
-                continue
-
-            if frame.state != "separator":
-                return
-            closing_marker = "}" if frame.kind == "object" else "]"
-            if marker == closing_marker:
-                frames.pop()
-                offset += 1
-                root_complete = not frames
-                finish_value()
-                continue
-            if marker != ",":
-                return
-            frame.state = "key" if frame.kind == "object" else "value"
-            offset += 1
+            else:
+                # As in the full scan, non-string scalar values have no pattern evidence.
+                while offset < size and prefix_text[offset] not in ",}]":
+                    offset += 1
 
     def _scan_bounded_json_prefix_patterns(self, path: str, result: ScanResult, *, orbax: bool = False) -> None:
         """Recover visible metadata even when a bounded read ends mid-value."""
