@@ -8422,6 +8422,51 @@ class TestJITScriptDetector:
     def test_scan_model_avoids_stale_tracked_sequence_state(self, body: str) -> None:
         _assert_benign_body_no_builtin(body)
 
+    def test_conditional_callback_write_and_definite_replacement(self) -> None:
+        prefix = "callbacks = [len]\n    if flag:\n        callbacks[0] = eval\n    "
+        _assert_eval_body_detected(prefix + "return callbacks[0](value)")
+        _assert_benign_body_no_builtin(prefix + "callbacks[0] = len\n    return callbacks[0](value)")
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "p[0], q = 1, [len, eval]\n    q.reverse()\n    return q[0](value)",
+            "p[0], run = 1, map\n    return list(run(eval, value))",
+            "p[0], name = 1, 'eval'\n    return getattr(__builtins__, name)(value)",
+            "p[0], module = 1, __builtins__\n    return module.eval(value)",
+            "p[0], (name, lookup) = 1, ('eval', getattr)\n    return lookup(__builtins__, name)(value)",
+            "p[0], *q, run = 1, 2, eval\n    return run(value)",
+            "p[0], q = eval, p\n    return q[0](value)",
+            "p[0] = eval\n    p, q = [len], p\n    return q[0](value)",
+            "p[0] = eval\n    p[0], x = a, b = len, p[0]\n    return b(value)",
+            "q = r = [len, eval]\n    q.reverse()\n    return r[0](value)",
+        ],
+    )
+    def test_mixed_unpacking_keeps_full_alias_bindings(self, body: str) -> None:
+        setup = "p = [0]\n    "
+        _assert_eval_body_detected(setup + body)
+        _assert_benign_body_no_builtin(setup + body.replace("eval", "len"))
+
+    @pytest.mark.parametrize("write", ["a.reverse()", "a[0] = eval", "if flag: a.reverse()"])
+    def test_alias_writes_share_new_snapshot_only_with_same_list(self, write: str) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        prefix = f"q = [len, eval] * 8\na = b = c = q\ncopy = list(q)\n{write}\n"
+        for name in ("b", "copy"):
+            visitor = _DangerousBuiltinCallVisitor({"eval"})
+            visitor.visit(ast.parse(prefix + f"{name}[0](v)"))
+            assert visitor._lookup_container_alias("a") is visitor._lookup_container_alias("c")
+            assert visitor._lookup_container_alias("a") is not visitor._lookup_container_alias("copy")
+            assert visitor.findings == ({"eval"} if name == "b" else set())
+
+    def test_function_container_aliases_share_one_snapshot(self) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        visitor = _DangerousBuiltinCallVisitor({"eval"})
+        visitor.visit(ast.parse("def run(f): f(v)\na = b = c = [run, run]\nif flag: pass\nc[1](eval)"))
+        assert visitor._lookup_container_functions("a") is visitor._lookup_container_functions("c")
+        assert visitor.findings == {"eval"}
+
     @pytest.mark.parametrize(
         "body",
         [
