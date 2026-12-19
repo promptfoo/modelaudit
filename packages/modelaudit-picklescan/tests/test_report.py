@@ -202,3 +202,29 @@ def test_rust_report_conversion_keeps_private_metadata_out_of_public_serializati
 
     assert report.private_metadata == {"cache_only": {"paths": ("helper.py",)}}
     assert "private_metadata" not in report.to_dict()
+
+
+def test_storage_proof_does_not_copy_or_discard_unrelated_evidence() -> None:
+    from modelaudit_picklescan.api import _with_canonical_pytorch_storage_persistent_id_metadata
+
+    flag = "pytorch_storage_persistent_id"
+    reference = {"module": "torch", "name": "FloatStorage", flag: True, "evidence": [{"key": "0"}]}
+    other = Finding("call", Severity.CRITICAL, rule_code="DANGEROUS_CALL", details={"module": "os"})
+    storage = Finding(
+        "persistent", Severity.WARNING, rule_code="PERSISTENT_ID", details={"opcode": "BINPERSID", flag: True}
+    )
+    report = PickleReport(
+        "model.pkl",
+        ScanStatus.COMPLETE,
+        SafetyVerdict.MALICIOUS,
+        findings=(storage, other),
+        metadata={"import_references": [reference, {"module": "os", "name": "system", flag: True}]},
+    )
+
+    normalized = _with_canonical_pytorch_storage_persistent_id_metadata(report, b"not a pickle")
+
+    assert normalized.findings[1] is other
+    assert normalized.findings[0].details.get(flag) is None
+    assert all(flag not in item for item in normalized.metadata["import_references"])
+    assert normalized.to_dict()["metadata"]["import_references"][0]["evidence"] == [{"key": "0"}]
+    assert report.findings[0].details[flag] is True
