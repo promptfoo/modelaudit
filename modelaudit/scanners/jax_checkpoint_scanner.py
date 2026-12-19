@@ -1084,6 +1084,41 @@ class JaxCheckpointScanner(BaseScanner):
             or ("expected " in message and " bytes " in message and "remain" in message)
         )
 
+    def _apply_pickle_stack_effect(self, stack: list[Any], opcode: Any, *, probe: bool) -> bool:
+        """Apply generic pickletools effects without executing any opcodes.
+
+        A structural probe rejects underflow. The bounded scanner can lose old
+        entries and must continue looking for threats after such a gap.
+        """
+        before = opcode.stack_before
+        pop_count = len(before)
+        push_count = len(opcode.stack_after)
+        if pickletools.markobject in before:
+            # A MARK delimits a variable-length slice. Items below it that
+            # survive the operation retain their modeled values.
+            preserved = before.index(pickletools.markobject)
+            while stack:
+                if stack.pop() is self._PICKLE_MARKER:
+                    break
+            else:
+                if probe:
+                    return False
+            if probe and len(stack) < preserved:
+                return False
+            pop_count = max(0, preserved - push_count)
+            push_count = max(0, push_count - preserved)
+
+        if probe and pop_count > len(stack):
+            return False
+        if pop_count:
+            del stack[-pop_count:]
+        if push_count:
+            value = self._PICKLE_MARKER if opcode.name == "MARK" else self._PICKLE_PLACEHOLDER
+            stack.extend([value] * push_count)
+            if not probe and len(stack) > self._PICKLE_STACK_STATE_LIMIT:
+                del stack[: -self._PICKLE_STACK_STATE_LIMIT]
+        return True
+
     def _has_structural_legacy_pickle_prefix(self, path: str, header: bytes) -> bool:
         if not self._header_starts_with_legacy_pickle_opcode(header):
             return False
@@ -1094,44 +1129,11 @@ class JaxCheckpointScanner(BaseScanner):
             with open(path, "rb") as source:
                 data = source.read(read_limit)
 
-            marker = object()
             stack: list[object] = []
             memo_indices: set[int] = set()
             next_memo_index = 0
             parsed_opcode = False
             observed_security_relevant_opcode = False
-
-            def _apply_probe_stack_effect(opcode_info: Any) -> bool:
-                if opcode_info.name == "MARK":
-                    stack.append(marker)
-                    return True
-
-                stack_before = list(getattr(opcode_info, "stack_before", ()))
-                stack_after = list(getattr(opcode_info, "stack_after", ()))
-
-                if pickletools.markobject in stack_before:
-                    preserved_items_before_mark = stack_before.index(pickletools.markobject)
-                    if marker not in stack:
-                        return False
-                    marker_index = len(stack) - 1 - stack[::-1].index(marker)
-                    if marker_index < preserved_items_before_mark:
-                        return False
-                    del stack[marker_index:]
-                    if len(stack_after) > preserved_items_before_mark:
-                        stack.extend(object() for _ in range(len(stack_after) - preserved_items_before_mark))
-                    elif len(stack_after) < preserved_items_before_mark:
-                        remove_count = preserved_items_before_mark - len(stack_after)
-                        if len(stack) < remove_count:
-                            return False
-                        del stack[-remove_count:]
-                    return True
-
-                if len(stack) < len(stack_before):
-                    return False
-                if stack_before:
-                    del stack[-len(stack_before) :]
-                stack.extend(object() for _ in stack_after)
-                return True
 
             try:
                 for opcode, arg, _pos in pickletools.genops(data):
@@ -1158,7 +1160,7 @@ class JaxCheckpointScanner(BaseScanner):
                         memo_index = _coerce_memo_key(arg)
                         if memo_index is None or memo_index not in memo_indices:
                             return False
-                    if not _apply_probe_stack_effect(opcode):
+                    if not self._apply_pickle_stack_effect(stack, opcode, probe=True):
                         return False
                     if opcode.name == "STOP":
                         return True
@@ -1543,6 +1545,8 @@ class JaxCheckpointScanner(BaseScanner):
                 self._scan_numpy_checkpoint(path, result)
             elif self._header_looks_like_json(header) or is_jax_json_checkpoint_file(path):  # JSON format
                 self._scan_json_checkpoint(path, result)
+                self._scan_jinja_json_overlap(path, result)
+                self._scan_xgboost_json_overlap(path, result)
             else:
                 result.add_check(
                     name="Checkpoint Format Detection",
@@ -1649,53 +1653,10 @@ class JaxCheckpointScanner(BaseScanner):
                 else:
                     sticky_pickle_memo.pop(memo_index, None)
 
-            def _pop_pickle_mark() -> None:
-                """Pop modeled stack values until the most recent MARK sentinel."""
-                while pickle_stack:
-                    value = pickle_stack.pop()
-                    if value is self._PICKLE_MARKER:
-                        return
-
-            def _pop_pickle_values(count: int) -> None:
-                """Pop up to ``count`` modeled stack values."""
-                for _ in range(min(count, len(pickle_stack))):
-                    pickle_stack.pop()
-
-            def _sync_unhandled_pickle_stack_effect(opcode_info: Any) -> None:
-                """Apply generic stack effects for opcodes not modeled explicitly."""
-                stack_before = list(getattr(opcode_info, "stack_before", ()))
-                stack_after = list(getattr(opcode_info, "stack_after", ()))
-                if not stack_before and not stack_after:
-                    return
-
-                if pickletools.markobject in stack_before:
-                    preserved_items_before_mark = stack_before.index(pickletools.markobject)
-                    _pop_pickle_mark()
-                    if len(stack_after) > preserved_items_before_mark:
-                        for _ in range(len(stack_after) - preserved_items_before_mark):
-                            _push_pickle_value(self._PICKLE_PLACEHOLDER)
-                    elif len(stack_after) < preserved_items_before_mark:
-                        _pop_pickle_values(preserved_items_before_mark - len(stack_after))
-                    return
-
-                _pop_pickle_values(len(stack_before))
-                for _ in stack_after:
-                    _push_pickle_value(self._PICKLE_PLACEHOLDER)
-
             try:
                 for opcode, arg, pos in pickletools.genops(data):
                     if opcode.name in self._PICKLE_STRING_OPCODES and isinstance(arg, str):
                         _push_pickle_value(arg)
-                        continue
-                    if opcode.name == "MARK":
-                        _push_pickle_value(self._PICKLE_MARKER)
-                        continue
-                    if opcode.name == "POP":
-                        if pickle_stack:
-                            pickle_stack.pop()
-                        continue
-                    if opcode.name == "POP_MARK":
-                        _pop_pickle_mark()
                         continue
                     if opcode.name == "DUP":
                         if pickle_stack:
@@ -1792,7 +1753,7 @@ class JaxCheckpointScanner(BaseScanner):
                     if parsed_global is not None:
                         continue
 
-                    _sync_unhandled_pickle_stack_effect(opcode)
+                    self._apply_pickle_stack_effect(pickle_stack, opcode, probe=False)
             except ValueError:
                 if not pickle_prefix_truncated:
                     raise
@@ -1893,8 +1854,6 @@ class JaxCheckpointScanner(BaseScanner):
                     },
                     rule_code="S902",
                 )
-            self._scan_jinja_json_overlap(path, result)
-            self._scan_xgboost_json_overlap(path, result)
             return
 
         try:
@@ -1936,11 +1895,23 @@ class JaxCheckpointScanner(BaseScanner):
                 message=f"Error scanning JSON checkpoint: {e}",
                 context={"error": str(e), "error_type": type(e).__name__},
             )
-        self._scan_jinja_json_overlap(path, result)
-        self._scan_xgboost_json_overlap(path, result)
 
-    def _merge_filename_owned_result(self, result: ScanResult, owner_result: ScanResult) -> None:
-        """Merge an owner scan without dropping existing incomplete-coverage reasons."""
+    def _scan_json_owner(
+        self, path: str, result: ScanResult, owner: type[BaseScanner], label: str, *skip_keys: str
+    ) -> None:
+        """Honor scanner selection and disable recursive overlaps for a secondary JSON owner."""
+        if not owner.can_handle(path):
+            return
+        policy = policy_from_config(self.config)
+        if not policy.allows(owner.name):
+            if policy.active:
+                add_scanner_selection_skip_check(
+                    result, path, owner.name, policy, context=f"overlapping {label} JSON analysis"
+                )
+            return
+
+        config = {**self.config, **dict.fromkeys(skip_keys, True)}
+        owner_result = owner(config=config).scan(path)
         existing_reasons = list(result.metadata.get("scan_outcome_reasons", []))
         result.merge(owner_result)
         for reason in existing_reasons:
@@ -1964,22 +1935,7 @@ class JaxCheckpointScanner(BaseScanner):
 
         from .jinja2_template_scanner import JINJA_SKIP_JAX_JSON_OVERLAP_CONFIG_KEY, Jinja2TemplateScanner
 
-        if not Jinja2TemplateScanner.can_handle(path):
-            return
-
-        scanner_selection = policy_from_config(self.config)
-        if scanner_selection.allows("jinja2_template"):
-            jinja_config = dict(self.config)
-            jinja_config[JINJA_SKIP_JAX_JSON_OVERLAP_CONFIG_KEY] = True
-            self._merge_filename_owned_result(result, Jinja2TemplateScanner(config=jinja_config).scan(path))
-        elif scanner_selection.active:
-            add_scanner_selection_skip_check(
-                result,
-                path,
-                "jinja2_template",
-                scanner_selection,
-                context="overlapping Jinja JSON analysis",
-            )
+        self._scan_json_owner(path, result, Jinja2TemplateScanner, "Jinja", JINJA_SKIP_JAX_JSON_OVERLAP_CONFIG_KEY)
 
     def _scan_xgboost_json_overlap(self, path: str, result: ScanResult) -> None:
         """Preserve XGBoost JSON analysis when JAX evidence overlaps."""
@@ -1994,23 +1950,14 @@ class JaxCheckpointScanner(BaseScanner):
             XGBoostScanner,
         )
 
-        if not XGBoostScanner.can_handle(path):
-            return
-
-        scanner_selection = policy_from_config(self.config)
-        if scanner_selection.allows("xgboost"):
-            xgboost_config = dict(self.config)
-            xgboost_config[XGBOOST_SKIP_JAX_JSON_OVERLAP_CONFIG_KEY] = True
-            xgboost_config[XGBOOST_SKIP_JINJA_JSON_OVERLAP_CONFIG_KEY] = True
-            self._merge_filename_owned_result(result, XGBoostScanner(config=xgboost_config).scan(path))
-        elif scanner_selection.active:
-            add_scanner_selection_skip_check(
-                result,
-                path,
-                "xgboost",
-                scanner_selection,
-                context="overlapping XGBoost JSON analysis",
-            )
+        self._scan_json_owner(
+            path,
+            result,
+            XGBoostScanner,
+            "XGBoost",
+            XGBOOST_SKIP_JAX_JSON_OVERLAP_CONFIG_KEY,
+            XGBOOST_SKIP_JINJA_JSON_OVERLAP_CONFIG_KEY,
+        )
 
     def scan(self, path: str) -> ScanResult:
         """Scan JAX checkpoint file or directory."""
