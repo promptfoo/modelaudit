@@ -13,7 +13,7 @@ import tokenize
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
-from itertools import chain, islice, pairwise
+from itertools import chain, islice
 from pathlib import Path
 from typing import Any, BinaryIO, ClassVar, Literal, TextIO, cast
 
@@ -33,6 +33,7 @@ from ..scanner_results import (
     FILE_HASHES_COMPLETE_METADATA_KEY,
     Check,
     Issue,
+    iter_checks_then_issues,
     mark_inconclusive_scan_result,
 )
 from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, CheckStatus, IssueSeverity, ScanResult, logger
@@ -1393,62 +1394,6 @@ def _has_downloader_command(value: str) -> bool:
     )
 
 
-def _direct_pickle_dict_key_literal_positions(
-    operations: list[tuple[pickletools.OpcodeInfo, Any | None, int | None]],
-) -> frozenset[int]:
-    if any(opcode.name in _PICKLE_MEMO_READ_OPCODE_NAMES for opcode, _, _ in operations):
-        return frozenset()
-
-    def previous_direct_value(index: int) -> int | None:
-        index -= 1
-        while index >= 0 and operations[index][0].name in _PICKLE_MEMO_WRITE_OPCODE_NAMES:
-            index -= 1
-        if index < 0:
-            return None
-        opcode = operations[index][0]
-        if opcode.name not in _PICKLE_INERT_DIRECT_VALUE_OPCODE_NAMES:
-            return None
-        return index
-
-    key_positions: set[int] = set()
-    for index, (opcode, _, _) in enumerate(operations):
-        if opcode.name == "SETITEM":
-            value_index = previous_direct_value(index)
-            key_index = previous_direct_value(value_index) if value_index is not None else None
-            key_position = operations[key_index][2] if key_index is not None else None
-            if (
-                key_index is not None
-                and operations[key_index][0].name in _PICKLE_LITERAL_OPCODE_NAMES
-                and isinstance(key_position, int)
-            ):
-                key_positions.add(key_position)
-            continue
-        if opcode.name not in {"DICT", "SETITEMS"}:
-            continue
-        mark_index = next(
-            (candidate for candidate in range(index - 1, -1, -1) if operations[candidate][0].name == "MARK"),
-            None,
-        )
-        if mark_index is None:
-            continue
-        item_indexes: list[int] = []
-        for candidate in range(mark_index + 1, index):
-            candidate_opcode = operations[candidate][0]
-            if candidate_opcode.name in _PICKLE_MEMO_WRITE_OPCODE_NAMES:
-                continue
-            if candidate_opcode.name not in _PICKLE_INERT_DIRECT_VALUE_OPCODE_NAMES:
-                item_indexes = []
-                break
-            item_indexes.append(candidate)
-        if len(item_indexes) % 2:
-            continue
-        for candidate in item_indexes[::2]:
-            key_position = operations[candidate][2]
-            if operations[candidate][0].name in _PICKLE_LITERAL_OPCODE_NAMES and isinstance(key_position, int):
-                key_positions.add(key_position)
-    return frozenset(key_positions)
-
-
 def _literal_ast_has_downloader_url_context(tree: ast.Module) -> bool:
     dict_key_ids = {id(key) for node in ast.walk(tree) if isinstance(node, ast.Dict) for key in node.keys if key}
     values = [
@@ -1619,6 +1564,55 @@ def _inert_literal_url_stripped_scan_view(data: bytes) -> bytes:
     return data if remaining is None else bytes(stripped)
 
 
+def _passive_pickle_literals(payload: bytes, budget: int) -> tuple[list[tuple[int, int, str]], int] | None:
+    """Collect literal spans without retaining or rescanning the opcode stream."""
+    source = io.BytesIO(payload)
+    literals: list[tuple[int, int, str]] = []
+    keys: set[int] = set()
+    direct: list[int | None] = []
+    marked = memo_read = False
+    try:
+        for opcode, arg, position in pickletools.genops(source):
+            budget -= 1
+            if budget < 0:
+                return None
+            name = opcode.name
+            if name == "STOP":
+                break
+            if name in _PICKLE_MEMO_WRITE_OPCODE_NAMES:
+                continue
+            if name in _PICKLE_LITERAL_OPCODE_NAMES:
+                value = _literal_arg_text(arg)
+                if value is None or not isinstance(position, int):
+                    return None
+                literals.append((position, source.tell(), value))
+                direct.append(position)
+            elif name in _PICKLE_INERT_DIRECT_VALUE_OPCODE_NAMES:
+                direct.append(None)
+            else:
+                # SETITEM consumes one direct pair. A batch needs an unbroken
+                # run of pairs since MARK. Any memo read voids all key proofs.
+                if name == "SETITEM" and len(direct) >= 2:
+                    key = direct[-2]
+                    if key is not None:
+                        keys.add(key)
+                elif name in {"DICT", "SETITEMS"} and marked and len(direct) % 2 == 0:
+                    keys.update(pos for pos in direct[::2] if pos is not None)
+                elif name in _PICKLE_MEMO_READ_OPCODE_NAMES:
+                    memo_read = True
+                marked = name == "MARK"
+                direct.clear()
+        else:
+            return None
+    except Exception:
+        return None
+    if any(_PICKLE_LITERAL_URL_TEXT_RE.search(value) for _, _, value in literals) and any(
+        (memo_read or pos not in keys) and _has_downloader_command(value) for pos, _, value in literals
+    ):
+        return None
+    return literals, budget
+
+
 def _pickle_literal_url_stripped_scan_view(data: bytes, *, allow_filtering: bool) -> bytes:
     if not allow_filtering or _PICKLE_LITERAL_URL_RE.search(data) is None:
         return data
@@ -1634,41 +1628,15 @@ def _pickle_literal_url_stripped_scan_view(data: bytes, *, allow_filtering: bool
         if stream.offset < covered or data[covered : stream.offset].strip(b"\x00\t\n\x0b\x0c\r "):
             return data
         covered = stream.offset + len(stream.payload)
-        try:
-            operations = list(islice(pickletools.genops(stream.payload), budget + 1))
-        except Exception:
+        parsed = _passive_pickle_literals(stream.payload, budget)
+        if parsed is None:
             return data
-        if not operations or len(operations) > budget or operations[-1][0].name != "STOP":
-            return data
-        budget -= len(operations)
-        literal_records = [
-            (position, _literal_arg_text(arg))
-            for opcode, arg, position in operations
-            if opcode.name in _PICKLE_LITERAL_OPCODE_NAMES
-        ]
-        if any(value is None for _, value in literal_records):
-            return data
-        literal_values = [(position, value) for position, value in literal_records if value is not None]
-        dict_key_positions = _direct_pickle_dict_key_literal_positions(operations)
-        if any(_PICKLE_LITERAL_URL_TEXT_RE.search(value) for _, value in literal_values) and any(
-            position not in dict_key_positions and _has_downloader_command(value) for position, value in literal_values
-        ):
-            return data
-        for (opcode, arg, position), (_, _, next_position) in pairwise(operations):
-            if opcode.name in _PICKLE_LITERAL_OPCODE_NAMES:
-                if not isinstance(position, int) or not isinstance(next_position, int):
-                    return data
-                next_remaining = _strip_urls(
-                    data,
-                    _literal_arg_text(arg),
-                    stream.offset + position,
-                    stream.offset + next_position,
-                    stripped,
-                    remaining,
-                )
-                if next_remaining is None:
-                    return data
-                remaining = next_remaining
+        literals, budget = parsed
+        for start, end, text in literals:
+            next_remaining = _strip_urls(data, text, stream.offset + start, stream.offset + end, stripped, remaining)
+            if next_remaining is None:
+                return data
+            remaining = next_remaining
 
     if data[covered:].strip(b"\x00\t\n\x0b\x0c\r "):
         return data
@@ -2789,7 +2757,7 @@ class PickleScanner(BaseScanner):
         if not records_by_position:
             return
 
-        for finding in chain[Check | Issue](result.checks, result.issues):
+        for finding in iter_checks_then_issues(result):
             if not cls._is_unstructured_legacy_pytorch_binpersid_finding(finding.details):
                 continue
             position = cls._pickle_location_position(finding.location)
