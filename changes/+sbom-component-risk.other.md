@@ -1,0 +1,1 @@
+SBOM generation scores each component after reading its metadata, so lazy providers can finish assigning producer locations. The legacy API now uses those locations consistently for issues supplied as dictionaries, `ChainMap`, `UserDict` or `MappingProxyType` records.

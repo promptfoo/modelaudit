@@ -2,7 +2,7 @@ import hashlib
 import json
 import os
 import stat
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from importlib.metadata import version as _pkg_version
 from typing import Any, cast
@@ -579,7 +579,7 @@ def _trusted_metadata_fallback_paths(assets: Iterable[Any] | None) -> set[str]:
     return trusted_paths
 
 
-def _calculate_risk_score(path: str, issues: Iterable[Issue | dict[str, Any]], *, typed: bool) -> int:
+def _calculate_risk_score(path: str, issues: Iterable[Issue | Mapping[str, Any]], *, typed: bool) -> int:
     """Score producer locations using the original severity representation."""
     critical, warning, info = (
         (IssueSeverity.CRITICAL, IssueSeverity.WARNING, IssueSeverity.INFO)

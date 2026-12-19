@@ -1,5 +1,6 @@
 """Retain producer-derived identity inputs separately from displayed evidence."""
 
+from collections.abc import Mapping
 from typing import Any
 
 _FIELDS = frozenset({"message", "location", "type", "rule_code", "name"})
@@ -19,7 +20,8 @@ def readme_adjusted_occurrence(details: dict[str, Any]) -> str | int | None:
 
 def finding_identity(record: Any) -> Any:
     """Return an identity copy, accepting only producer-stamped record metadata."""
-    metadata = record.get("finding_identity") if isinstance(record, dict) else getattr(record, "finding_identity", None)
+    mapping = isinstance(record, Mapping)
+    metadata = record.get("finding_identity") if mapping else getattr(record, "finding_identity", None)
     if not isinstance(metadata, dict):
         return record
     producer = metadata.get("producer")
@@ -39,12 +41,12 @@ def finding_identity(record: Any) -> Any:
     }
     details = fields.get("details")
     if isinstance(details, dict):
-        original = record.get("details", {}) if isinstance(record, dict) else record.details
+        original = record.get("details", {}) if mapping else record.details
         updates["details"] = {
             **(original if isinstance(original, dict) else {}),
             **{name: value for name, value in details.items() if name in _DETAIL_FIELDS and isinstance(value, str)},
         }
-    return {**record, **updates} if isinstance(record, dict) else record.model_copy(update=updates)
+    return {**record, **updates} if mapping else record.model_copy(update=updates)
 
 
 def preserve_finding_identity(record: Any, producer: str, **fields: Any) -> None:
