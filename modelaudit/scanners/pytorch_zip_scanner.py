@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from functools import partial
 from itertools import chain, islice
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import Any, BinaryIO, ClassVar, Literal
 
 from modelaudit_picklescan import api as _picklescan_api
 from modelaudit_picklescan._storage_literals import (
@@ -3151,6 +3151,31 @@ class PyTorchZipScanner(BaseScanner):
         return work_budget_remaining[0] < 0
 
     @staticmethod
+    def _decode_proto0_string_literal(sample: bytes) -> bytes | None:
+        """Recover one complete quoted STRING and STOP when pickletools rejects non-ASCII bytes."""
+        if not sample.startswith(b"S"):
+            return None
+        line_end = sample.find(b"\n", 1)
+        if line_end < 0:
+            return None
+        literal = sample[1:line_end]
+        if len(literal) < 2 or literal[:1] not in {b"'", b'"'} or literal[-1:] != literal[:1]:
+            return None
+        trailing = sample[line_end + 1 :]
+        if not trailing.startswith(b".") or trailing[1:].strip(PROTO0_1_IGNORABLE_TRAILING_BYTES):
+            return None
+        try:
+            escape_decode: Any = codecs.escape_decode
+            decoded_literal = escape_decode(literal[1:-1])[0]
+        except Exception:
+            return None
+        return (
+            decoded_literal
+            if isinstance(decoded_literal, bytes)
+            else PyTorchZipScanner._literal_str_to_scan_bytes(decoded_literal)
+        )
+
+    @staticmethod
     def _complete_proto0_string_literal_has_nested_security_pickle(
         sample: bytes,
         *,
@@ -3161,27 +3186,9 @@ class PyTorchZipScanner(BaseScanner):
             work_budget_remaining = [_PICKLE_DISCOVERY_LONG_PROBE_BYTES]
         if nested_literal_depth > _MAX_NESTED_LITERAL_SCAN_DEPTH:
             return True
-        if not sample.startswith(b"S"):
+        literal_value = PyTorchZipScanner._decode_proto0_string_literal(sample)
+        if literal_value is None:
             return False
-        line_end = sample.find(b"\n", 1)
-        if line_end < 0:
-            return False
-        literal = sample[1:line_end]
-        if len(literal) < 2 or literal[:1] not in {b"'", b'"'} or literal[-1:] != literal[:1]:
-            return False
-        trailing = sample[line_end + 1 :]
-        if not trailing.startswith(b".") or trailing[1:].strip(PROTO0_1_IGNORABLE_TRAILING_BYTES):
-            return False
-        try:
-            escape_decode: Any = codecs.escape_decode
-            decoded_literal = escape_decode(literal[1:-1])[0]
-        except Exception:
-            return False
-        literal_value = (
-            decoded_literal
-            if isinstance(decoded_literal, bytes)
-            else PyTorchZipScanner._literal_str_to_scan_bytes(decoded_literal)
-        )
         return PyTorchZipScanner._literal_value_has_storage_scan_signal(
             literal_value,
             nested_literal_depth=nested_literal_depth + 1,
@@ -3377,20 +3384,12 @@ class PyTorchZipScanner(BaseScanner):
                 continue
             candidate_count += 1
             if candidate_count > _MAX_RAW_NESTED_PICKLE_CANDIDATES:
-                if origin == "decoded":
-                    return PyTorchZipScanner._encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan(
-                        value,
-                        search_start=offset,
-                        search_end=candidate_search_end,
-                        nested_literal_depth=nested_literal_depth,
-                        work_budget_remaining=work_budget_remaining,
-                        sample_is_prefix=sample_is_prefix,
-                    )
                 return PyTorchZipScanner._raw_nested_security_pickle_candidate_budget_exhausted_needs_scan(
                     value,
                     search_start=offset,
                     search_end=None if trailing else candidate_search_end,
-                    known_size=known_size,
+                    known_size=None if origin == "decoded" else known_size,
+                    decoded=origin == "decoded",
                     nested_literal_depth=nested_literal_depth,
                     work_budget_remaining=work_budget_remaining,
                     sample_is_prefix=sample_is_prefix,
@@ -3523,63 +3522,132 @@ class PyTorchZipScanner(BaseScanner):
         sample_is_prefix: bool = False,
         work_budget_remaining: list[int] | None = None,
         known_size: int | None = None,
+        decoded: bool = False,
     ) -> bool:
         if work_budget_remaining is None:
             work_budget_remaining = [_PICKLE_DISCOVERY_LONG_PROBE_BYTES]
         if work_budget_remaining[0] < 0:
             return True
-        cross_boundary_security_found = [False]
-        initial_span = (
-            PyTorchZipScanner._raw_nested_enclosing_pickle_literal_span(
+        if decoded:
+            # Decoded candidates have no outer literal to mask. A recognized
+            # binary pickle settles this probe even when it has no findings.
+            recursive_literal_scanned_until_ref = None
+            original_suffix = None
+            suffix = value[search_start:]
+            if PyTorchZipScanner._raw_nested_security_pickle_text_marker_seen(suffix):
+                return True
+            suffix = suffix.lstrip(b" \t\r\n\x00")
+            suffix_start = len(value) - len(suffix)
+            if search_end is not None and suffix_start >= search_end:
+                return False
+            if (
+                suffix
+                and suffix[0] in (_RAW_NESTED_STRUCTURAL_STRING_START_BYTES + _BINARY_EXTENSION_SECURITY_OPCODE_BYTES)
+                and not PyTorchZipScanner._consume_raw_nested_pickle_work_budget(
+                    work_budget_remaining, min(len(suffix), _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES)
+                )
+            ):
+                return True
+            candidate = suffix[:_MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
+            candidate_is_prefix = len(suffix) > len(candidate) or sample_is_prefix
+            if not candidate:
+                return False
+            marker = candidate[0]
+            if marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES:
+                return True
+            if marker == 0x80 and PyTorchZipScanner._looks_like_binary_pickle_prefix(
+                candidate,
+                sample_is_prefix=candidate_is_prefix,
+            ):
+                if PyTorchZipScanner._has_security_relevant_pickle_opcode(candidate):
+                    return True
+                if not PyTorchZipScanner._consume_raw_nested_pickle_work_budget(work_budget_remaining, len(candidate)):
+                    return True
+                if candidate_is_prefix and not PyTorchZipScanner._has_complete_pickle_stream_without_frame_stop_overrun(
+                    candidate
+                ):
+                    return True
+                return PyTorchZipScanner._complete_trivial_literal_pickle_has_nested_security_pickle(
+                    candidate,
+                    nested_literal_depth=nested_literal_depth + 1,
+                    work_budget_remaining=work_budget_remaining,
+                )
+            if (
+                marker in _RAW_NESTED_STRUCTURAL_STRING_START_BYTES
+                and PyTorchZipScanner._raw_nested_binary_candidate_should_scan(
+                    candidate,
+                    candidate_is_prefix=candidate_is_prefix,
+                    nested_literal_depth=nested_literal_depth + 1,
+                    work_budget_remaining=work_budget_remaining,
+                )
+            ):
+                return True
+            if (
+                marker in PROTO0_1_START_BYTES
+                and PyTorchZipScanner._has_security_relevant_pickle_opcode(candidate)
+                and (
+                    PyTorchZipScanner._has_complete_pickle_stream_without_frame_stop_overrun(candidate)
+                    or _looks_like_proto0_or_1_pickle(candidate, sample_is_prefix=candidate_is_prefix)
+                )
+            ):
+                return True
+        else:
+            cross_boundary_security_found = [False]
+            initial_span = (
+                PyTorchZipScanner._raw_nested_enclosing_pickle_literal_span(
+                    value,
+                    search_start,
+                    work_budget_remaining=work_budget_remaining,
+                    sample_is_prefix=sample_is_prefix,
+                    cross_boundary_security_found=cross_boundary_security_found,
+                )
+                if search_start > 0
+                else None
+            )
+            window_start_spans = {search_start: initial_span}
+            recursive_literal_scanned_until_ref = [search_start]
+            if (
+                work_budget_remaining[0] < 0
+                or cross_boundary_security_found[0]
+                or PyTorchZipScanner._raw_nested_window_has_literal_security_stream(
+                    value,
+                    search_start,
+                    min(len(value), search_start + _PICKLE_DISCOVERY_LONG_PROBE_BYTES),
+                    window_start_spans=window_start_spans,
+                    recursive_literal_scanned_until_ref=recursive_literal_scanned_until_ref,
+                    nested_literal_depth=nested_literal_depth,
+                    search_end=search_end,
+                    work_budget_remaining=work_budget_remaining,
+                    sample_is_prefix=sample_is_prefix,
+                    known_size=known_size,
+                )
+            ):
+                return True
+            suffix = PyTorchZipScanner._raw_nested_window_with_literal_payloads_masked(
                 value,
                 search_start,
+                len(value),
+                inert_only=True,
+                window_start_spans=window_start_spans,
                 work_budget_remaining=work_budget_remaining,
                 sample_is_prefix=sample_is_prefix,
                 cross_boundary_security_found=cross_boundary_security_found,
             )
-            if search_start > 0
-            else None
-        )
-        window_start_spans = {search_start: initial_span}
-        recursive_literal_scanned_until_ref = [search_start]
-        if (
-            work_budget_remaining[0] < 0
-            or cross_boundary_security_found[0]
-            or PyTorchZipScanner._raw_nested_window_has_literal_security_stream(
-                value,
-                search_start,
-                min(len(value), search_start + _PICKLE_DISCOVERY_LONG_PROBE_BYTES),
-                window_start_spans=window_start_spans,
-                recursive_literal_scanned_until_ref=recursive_literal_scanned_until_ref,
-                nested_literal_depth=nested_literal_depth,
-                search_end=search_end,
+            if work_budget_remaining[0] < 0 or cross_boundary_security_found[0]:
+                return True
+            if PyTorchZipScanner._raw_nested_security_pickle_text_marker_seen(suffix):
+                return True
+            suffix_start = search_start
+            original_suffix = value[search_start:]
+            if PyTorchZipScanner._budget_exhausted_suffix_is_only_incomplete_extension_after_text_noise(
+                suffix,
+                original_value=original_suffix,
                 work_budget_remaining=work_budget_remaining,
-                sample_is_prefix=sample_is_prefix,
-                known_size=known_size,
-            )
-        ):
-            return True
-        suffix = PyTorchZipScanner._raw_nested_window_with_literal_payloads_masked(
-            value,
-            search_start,
-            len(value),
-            inert_only=True,
-            window_start_spans=window_start_spans,
-            work_budget_remaining=work_budget_remaining,
-            sample_is_prefix=sample_is_prefix,
-            cross_boundary_security_found=cross_boundary_security_found,
-        )
-        if work_budget_remaining[0] < 0 or cross_boundary_security_found[0]:
-            return True
-        if PyTorchZipScanner._raw_nested_security_pickle_text_marker_seen(suffix):
-            return True
-        original_suffix = value[search_start:]
-        if PyTorchZipScanner._budget_exhausted_suffix_is_only_incomplete_extension_after_text_noise(
-            suffix,
-            original_value=original_suffix,
-            work_budget_remaining=work_budget_remaining,
-        ):
-            return False
+            ):
+                return False
+
+        # Reconstruct memo context at the original boundary, even when
+        # the decoded suffix skipped whitespace before its first opcode.
         parse_budget_remaining = [_MAX_RAW_NESTED_PICKLE_CANDIDATES]
         inst_name_validation: _InstNameValidation = (value, {})
         return (
@@ -3599,19 +3667,18 @@ class PyTorchZipScanner(BaseScanner):
                 suffix,
                 parse_budget_remaining=parse_budget_remaining,
                 nested_literal_depth=nested_literal_depth,
-                search_end=None if search_end is None else search_end - search_start,
+                search_end=None if search_end is None else search_end - suffix_start,
                 original_value=original_suffix,
                 work_budget_remaining=work_budget_remaining,
                 sample_is_prefix=sample_is_prefix,
                 inst_name_validation=inst_name_validation,
-                inst_name_offset=search_start,
-                known_size=None if known_size is None else known_size - search_start,
+                inst_name_offset=suffix_start,
+                known_size=None if known_size is None else known_size - suffix_start,
             )
-            or PyTorchZipScanner._raw_nested_proto0_inst_with_prior_window_mark_seen(
+            or PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(
                 value,
-                search_start,
-                min(len(value), search_start + _PICKLE_DISCOVERY_LONG_PROBE_BYTES),
                 parse_budget_remaining,
+                window=(search_start, min(len(value), search_start + _PICKLE_DISCOVERY_LONG_PROBE_BYTES)),
                 work_budget_remaining=work_budget_remaining,
                 inst_name_validation=inst_name_validation,
             )
@@ -3728,11 +3795,10 @@ class PyTorchZipScanner(BaseScanner):
                 known_size=None if known_size is None else known_size - window_start,
             ):
                 return True
-            if PyTorchZipScanner._raw_nested_proto0_inst_with_prior_window_mark_seen(
+            if PyTorchZipScanner._raw_nested_proto0_inst_ref_seen(
                 value,
-                window_start,
-                window_end,
                 parse_budget_remaining,
+                window=(window_start, window_end),
                 window_start_spans=window_start_spans,
                 work_budget_remaining=work_budget_remaining,
                 inst_name_validation=inst_name_validation,
@@ -4200,128 +4266,6 @@ class PyTorchZipScanner(BaseScanner):
         return len(candidate) < 1 + operand_len
 
     @staticmethod
-    def _encoded_raw_nested_security_pickle_candidate_budget_exhausted_needs_scan(
-        value: bytes,
-        *,
-        search_start: int = 0,
-        search_end: int | None = None,
-        nested_literal_depth: int = 0,
-        sample_is_prefix: bool = False,
-        work_budget_remaining: list[int] | None = None,
-    ) -> bool:
-        if work_budget_remaining is None:
-            work_budget_remaining = [_PICKLE_DISCOVERY_LONG_PROBE_BYTES]
-        if work_budget_remaining[0] < 0:
-            return True
-        suffix = value[search_start:]
-        if PyTorchZipScanner._raw_nested_security_pickle_text_marker_seen(suffix):
-            return True
-        stripped_suffix = suffix.lstrip(b" \t\r\n\x00")
-        if search_end is not None and len(value) - len(stripped_suffix) >= search_end:
-            return False
-        if (
-            stripped_suffix
-            and stripped_suffix[0]
-            in (_RAW_NESTED_STRUCTURAL_STRING_START_BYTES + _BINARY_EXTENSION_SECURITY_OPCODE_BYTES)
-            and not PyTorchZipScanner._consume_raw_nested_pickle_work_budget(
-                work_budget_remaining, min(len(stripped_suffix) - (0), _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES)
-            )
-        ):
-            return True
-        candidate = stripped_suffix[:_MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
-        candidate_is_prefix = len(stripped_suffix) > len(candidate) or sample_is_prefix
-        if not candidate:
-            return False
-        marker = candidate[0]
-        if marker in _BINARY_EXTENSION_SECURITY_OPCODE_BYTES:
-            return True
-        if marker == 0x80 and PyTorchZipScanner._looks_like_binary_pickle_prefix(
-            candidate,
-            sample_is_prefix=candidate_is_prefix,
-        ):
-            if PyTorchZipScanner._has_security_relevant_pickle_opcode(candidate) or (
-                candidate_is_prefix
-                and (
-                    not PyTorchZipScanner._consume_raw_nested_pickle_work_budget(work_budget_remaining, len(candidate))
-                    or not PyTorchZipScanner._has_complete_pickle_stream_without_frame_stop_overrun(candidate)
-                )
-            ):
-                return True
-            if not candidate_is_prefix and not PyTorchZipScanner._consume_raw_nested_pickle_work_budget(
-                work_budget_remaining, len(candidate)
-            ):
-                return True
-            return PyTorchZipScanner._complete_trivial_literal_pickle_has_nested_security_pickle(
-                candidate,
-                nested_literal_depth=nested_literal_depth + 1,
-                work_budget_remaining=work_budget_remaining,
-            )
-        if (
-            marker in _RAW_NESTED_STRUCTURAL_STRING_START_BYTES
-            and PyTorchZipScanner._raw_nested_binary_candidate_should_scan(
-                candidate,
-                candidate_is_prefix=candidate_is_prefix,
-                nested_literal_depth=nested_literal_depth + 1,
-                work_budget_remaining=work_budget_remaining,
-            )
-        ):
-            return True
-        has_candidate_signal = (
-            marker in PROTO0_1_START_BYTES
-            and PyTorchZipScanner._has_security_relevant_pickle_opcode(candidate)
-            and (
-                PyTorchZipScanner._has_complete_pickle_stream_without_frame_stop_overrun(candidate)
-                or _looks_like_proto0_or_1_pickle(candidate, sample_is_prefix=candidate_is_prefix)
-            )
-        )
-        if has_candidate_signal:
-            return True
-        parse_budget_remaining = [_MAX_RAW_NESTED_PICKLE_CANDIDATES]
-        inst_name_validation: _InstNameValidation = (value, {})
-        return (
-            PyTorchZipScanner._raw_nested_suffix_uses_prior_memo_security_context(
-                value,
-                search_start,
-                parse_budget_remaining,
-                sample_is_prefix=sample_is_prefix,
-                work_budget_remaining=work_budget_remaining,
-            )
-            or PyTorchZipScanner._raw_nested_persistent_id_opcode_seen(
-                stripped_suffix,
-                parse_budget_remaining,
-                work_budget_remaining=work_budget_remaining,
-            )
-            or PyTorchZipScanner._raw_nested_security_pickle_candidate_has_structural_signal(
-                stripped_suffix,
-                parse_budget_remaining=parse_budget_remaining,
-                nested_literal_depth=nested_literal_depth,
-                search_end=None if search_end is None else search_end - (len(value) - len(stripped_suffix)),
-                work_budget_remaining=work_budget_remaining,
-                sample_is_prefix=sample_is_prefix,
-                inst_name_validation=inst_name_validation,
-                inst_name_offset=len(value) - len(stripped_suffix),
-            )
-            or PyTorchZipScanner._raw_nested_proto0_inst_with_prior_window_mark_seen(
-                value,
-                search_start,
-                min(len(value), search_start + _PICKLE_DISCOVERY_LONG_PROBE_BYTES),
-                parse_budget_remaining,
-                work_budget_remaining=work_budget_remaining,
-                inst_name_validation=inst_name_validation,
-            )
-            or PyTorchZipScanner._raw_nested_security_pickle_candidate_has_later_structural_signal(
-                value,
-                parse_budget_remaining=parse_budget_remaining,
-                search_start=search_start,
-                search_end=search_end,
-                nested_literal_depth=nested_literal_depth,
-                work_budget_remaining=work_budget_remaining,
-                sample_is_prefix=sample_is_prefix,
-                inst_name_validation=inst_name_validation,
-            )
-        )
-
-    @staticmethod
     def _raw_nested_security_pickle_candidate_has_structural_signal(
         value: bytes,
         *,
@@ -4398,7 +4342,7 @@ class PyTorchZipScanner(BaseScanner):
             stripped
             and stripped[0] in (_RAW_NESTED_STRUCTURAL_STRING_START_BYTES + _BINARY_EXTENSION_SECURITY_OPCODE_BYTES)
             and not PyTorchZipScanner._consume_raw_nested_pickle_work_budget(
-                work_budget_remaining, min(len(stripped) - (0), _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES)
+                work_budget_remaining, min(len(stripped), _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES)
             )
         ):
             return True
@@ -5788,12 +5732,20 @@ class PyTorchZipScanner(BaseScanner):
         value: bytes,
         parse_budget_remaining: list[int],
         *,
+        window: tuple[int, int] | None = None,
+        window_start_spans: dict[int, tuple[int, int, int] | None] | None = None,
         original_value: bytes | None = None,
         original_offset: int = 0,
         work_budget_remaining: list[int] | None = None,
         inst_name_validation: _InstNameValidation | None = None,
         inst_name_offset: int | None = None,
     ) -> bool:
+        """Check INST names and preceding MARKs in masked bytes or a raw window.
+
+        Masked probes read names from the original bytes at the supplied offset.
+        Raw windows must skip literal payloads and charge truncated names against
+        the structural parse budget, even if no preceding MARK was found.
+        """
         if work_budget_remaining is None:
             work_budget_remaining = [_PICKLE_DISCOVERY_LONG_PROBE_BYTES]
         if work_budget_remaining[0] < 0:
@@ -5803,21 +5755,34 @@ class PyTorchZipScanner(BaseScanner):
         if inst_name_validation is not None and inst_name_offset is not None:
             name_source = inst_name_validation[0]
             name_offset = inst_name_offset
-        search_limit = min(len(value), _PICKLE_DISCOVERY_LONG_PROBE_BYTES)
-        search_start = 0
+        lower, search_limit = window if window is not None else (0, min(len(value), _PICKLE_DISCOVERY_LONG_PROBE_BYTES))
+        name_limit = min(len(value), search_limit) if window is not None else name_offset + search_limit
+        search_start = lower
         mark_search_start = 0
         prior_mark = -1
         mark_span_at = PyTorchZipScanner._raw_nested_literal_span_lookup(
             value, search_end=search_limit, work_budget_remaining=work_budget_remaining
         )
+        span_at = None
+        if window is not None:
+            span_at = PyTorchZipScanner._raw_nested_literal_span_lookup(
+                value,
+                lower if window_start_spans is not None else 0,
+                search_limit,
+                initial_span=window_start_spans[lower] if window_start_spans is not None else None,
+                work_budget_remaining=work_budget_remaining,
+            )
         while search_start < search_limit:
             offset = value.find(b"i", search_start, search_limit)
             if offset < 0:
                 return False
+            if span_at is not None and (span := span_at(offset)) is not None:
+                search_start = PyTorchZipScanner._raw_nested_offset_after_literal_span(value, offset, span[2])
+                continue
             name_end, next_search_start, truncated = PyTorchZipScanner._raw_nested_proto0_name_end(
                 name_source,
                 name_offset + offset,
-                name_offset + search_limit,
+                name_limit,
                 work_budget_remaining=work_budget_remaining,
                 inst_name_validation=inst_name_validation,
             )
@@ -5836,6 +5801,10 @@ class PyTorchZipScanner(BaseScanner):
                     return True
             if name_end is None:
                 if truncated:
+                    if window is not None and not PyTorchZipScanner._consume_raw_nested_structural_parse_budget(
+                        parse_budget_remaining
+                    ):
+                        return True
                     if prior_mark >= 0:
                         return True
                     next_mark = next(
@@ -5854,9 +5823,9 @@ class PyTorchZipScanner(BaseScanner):
                         prior_mark = next_mark
                         mark_search_start = next_mark + 1
                     next_search_start = next_mark + 1 if next_mark >= 0 else search_limit
-                search_start = next_search_start
+                search_start = max(next_search_start, offset + 1) if window is not None else next_search_start
                 continue
-            window_start = max(0, offset - _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES + 1)
+            window_start = max(lower, offset - _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES + 1)
             mark = prior_mark
             if mark < window_start and not PyTorchZipScanner._consume_raw_nested_structural_parse_budget(
                 parse_budget_remaining
@@ -5928,116 +5897,6 @@ class PyTorchZipScanner(BaseScanner):
                 search_start = PyTorchZipScanner._raw_nested_offset_after_literal_span(value, mark, literal_span[2])
 
     @staticmethod
-    def _raw_nested_proto0_inst_with_prior_window_mark_seen(
-        value: bytes,
-        window_start: int,
-        window_end: int,
-        parse_budget_remaining: list[int],
-        *,
-        window_start_spans: dict[int, tuple[int, int, int] | None] | None = None,
-        work_budget_remaining: list[int] | None = None,
-        inst_name_validation: _InstNameValidation | None = None,
-    ) -> bool:
-        if work_budget_remaining is None:
-            work_budget_remaining = [_PICKLE_DISCOVERY_LONG_PROBE_BYTES]
-        if work_budget_remaining[0] < 0:
-            return True
-        search_start = window_start
-        mark_search_start = 0
-        prior_mark = -1
-        mark_span_at = PyTorchZipScanner._raw_nested_literal_span_lookup(
-            value, search_end=window_end, work_budget_remaining=work_budget_remaining
-        )
-        span_at = PyTorchZipScanner._raw_nested_literal_span_lookup(
-            value,
-            window_start if window_start_spans is not None else 0,
-            window_end,
-            initial_span=window_start_spans[window_start] if window_start_spans is not None else None,
-            work_budget_remaining=work_budget_remaining,
-        )
-        while search_start < window_end:
-            offset = value.find(b"i", search_start, window_end)
-            if offset < 0:
-                return False
-            span = span_at(offset)
-            if span is not None:
-                search_start = PyTorchZipScanner._raw_nested_offset_after_literal_span(value, offset, span[2])
-                continue
-            name_limit = min(len(value), window_end)
-            name_end, next_search_start, truncated = PyTorchZipScanner._raw_nested_proto0_name_end(
-                value,
-                offset,
-                name_limit,
-                work_budget_remaining=work_budget_remaining,
-                inst_name_validation=inst_name_validation,
-            )
-            if work_budget_remaining[0] < 0:
-                return True
-            if name_end is not None or truncated:
-                for found_mark in PyTorchZipScanner._raw_nested_marks_outside_literals(
-                    value, mark_search_start, offset, work_budget_remaining=work_budget_remaining, span_at=mark_span_at
-                ):
-                    prior_mark = found_mark
-                mark_search_start = offset
-                if work_budget_remaining[0] < 0:
-                    return True
-            if name_end is None:
-                if truncated:
-                    if not PyTorchZipScanner._consume_raw_nested_structural_parse_budget(parse_budget_remaining):
-                        return True
-                    if prior_mark >= 0:
-                        return True
-                    next_mark = next(
-                        PyTorchZipScanner._raw_nested_marks_outside_literals(
-                            value,
-                            offset + 1,
-                            window_end,
-                            work_budget_remaining=work_budget_remaining,
-                            span_at=mark_span_at,
-                        ),
-                        -1,
-                    )
-                    if work_budget_remaining[0] < 0:
-                        return True
-                    if next_mark >= 0:
-                        prior_mark = next_mark
-                        mark_search_start = next_mark + 1
-                    next_search_start = next_mark + 1 if next_mark >= 0 else window_end
-                search_start = max(next_search_start, offset + 1)
-                continue
-
-            local_window_start = max(window_start, offset - _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES + 1)
-            mark = prior_mark
-            if mark < local_window_start and not PyTorchZipScanner._consume_raw_nested_structural_parse_budget(
-                parse_budget_remaining
-            ):
-                return True
-            while mark >= local_window_start:
-                if not PyTorchZipScanner._consume_raw_nested_structural_parse_budget(parse_budget_remaining):
-                    return True
-                candidate = value[mark : mark + _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
-                if mark + len(candidate) <= name_end:
-                    return True
-                candidate_is_prefix = mark + len(candidate) < len(value)
-                if PyTorchZipScanner._has_security_relevant_pickle_opcode(candidate) and (
-                    PyTorchZipScanner._has_complete_pickle_stream_without_frame_stop_overrun(candidate)
-                    or _looks_like_proto0_or_1_pickle(candidate, sample_is_prefix=candidate_is_prefix)
-                ):
-                    return True
-                # Backward queries cannot reuse a forward-only ownership lookup.
-                if not PyTorchZipScanner._consume_raw_nested_pickle_work_budget(work_budget_remaining, len(value)):
-                    return True
-                mark = PyTorchZipScanner._raw_nested_prior_mark_outside_literal(
-                    value, 0, mark, work_budget_remaining=work_budget_remaining
-                )
-                if work_budget_remaining[0] < 0:
-                    return True
-            if mark >= 0:
-                return True
-            search_start = offset + 1
-        return False
-
-    @staticmethod
     def _raw_nested_binary_protocol_candidate_has_structural_signal(
         value: bytes,
         parse_budget_remaining: list[int],
@@ -6048,18 +5907,8 @@ class PyTorchZipScanner(BaseScanner):
         if work_budget_remaining is None:
             work_budget_remaining = [_PICKLE_DISCOVERY_LONG_PROBE_BYTES]
         search_limit = min(len(value), _PICKLE_DISCOVERY_LONG_PROBE_BYTES)
-        search_start = 0
-        while search_start < search_limit:
-            offset = min(
-                (
-                    found
-                    for prefix in _PICKLE_BINARY_PROTOCOL_PREFIXES
-                    if (found := value.find(prefix, search_start, search_limit)) >= 0
-                ),
-                default=-1,
-            )
-            if offset < 0:
-                return False
+        for match in _PICKLE_PROTOCOL_RE.finditer(value, 0, search_limit):
+            offset = match.start()
             if not PyTorchZipScanner._consume_raw_nested_structural_parse_budget(parse_budget_remaining):
                 return True
             candidate = value[offset : offset + _MAX_RAW_NESTED_PICKLE_CANDIDATE_BYTES]
@@ -6080,7 +5929,6 @@ class PyTorchZipScanner(BaseScanner):
                 )
             ):
                 return True
-            search_start = offset + 1
         return False
 
     @staticmethod
@@ -7077,10 +6925,9 @@ class PyTorchZipScanner(BaseScanner):
                     if trusted_storage_keys is not None:
                         self._downgrade_trusted_storage_persistent_ids(sub_result, trusted_storage_keys)
                     spool.seek(0)
-                    self._preserve_literal_suspicious_text_finding_from_stream(
+                    self._preserve_literal_suspicious_text_finding(
                         sub_result,
-                        spool,
-                        member_size,
+                        (spool, member_size),
                         pickle_source=pickle_source,
                         pickle_filename=name,
                     )
@@ -7311,27 +7158,9 @@ class PyTorchZipScanner(BaseScanner):
     def _complete_proto0_string_literal_has_line_continuation_suspicious_text(
         sample: bytes, *, url_work_budget_remaining: list[int] | None = None
     ) -> bool:
-        if not sample.startswith(b"S"):
+        literal_value = PyTorchZipScanner._decode_proto0_string_literal(sample)
+        if literal_value is None:
             return False
-        line_end = sample.find(b"\n", 1)
-        if line_end < 0:
-            return False
-        literal = sample[1:line_end]
-        if len(literal) < 2 or literal[:1] not in {b"'", b'"'} or literal[-1:] != literal[:1]:
-            return False
-        trailing = sample[line_end + 1 :]
-        if not trailing.startswith(b".") or trailing[1:].strip(PROTO0_1_IGNORABLE_TRAILING_BYTES):
-            return False
-        try:
-            escape_decode: Any = codecs.escape_decode
-            decoded_literal = escape_decode(literal[1:-1])[0]
-        except Exception:
-            return False
-        literal_value = (
-            decoded_literal
-            if isinstance(decoded_literal, bytes)
-            else PyTorchZipScanner._literal_str_to_scan_bytes(decoded_literal)
-        )
         return PyTorchZipScanner._literal_value_has_line_continuation_suspicious_text(
             literal_value, url_work_budget_remaining=url_work_budget_remaining
         )
@@ -7339,7 +7168,7 @@ class PyTorchZipScanner(BaseScanner):
     @staticmethod
     def _preserve_literal_suspicious_text_finding(
         member_result: ScanResult,
-        pickle_data: bytes,
+        pickle_data: bytes | tuple[BinaryIO, int],
         *,
         pickle_source: str,
         pickle_filename: str,
@@ -7349,9 +7178,16 @@ class PyTorchZipScanner(BaseScanner):
         if any(issue.severity == IssueSeverity.CRITICAL for issue in member_result.issues):
             return
         try:
-            has_suspicious_literal = (
-                PyTorchZipScanner._complete_pickle_literal_member_has_line_continuation_suspicious_text(pickle_data)
-            )
+            if isinstance(pickle_data, bytes):
+                has_suspicious_literal = (
+                    PyTorchZipScanner._complete_pickle_literal_member_has_line_continuation_suspicious_text(pickle_data)
+                )
+            else:
+                has_suspicious_literal = (
+                    PyTorchZipScanner._complete_pickle_literal_stream_has_line_continuation_suspicious_text(
+                        *pickle_data
+                    )
+                )
         except _PickleLiteralPreservationBudgetExceeded:
             PyTorchZipScanner._mark_literal_preservation_incomplete(
                 member_result,
@@ -7365,41 +7201,6 @@ class PyTorchZipScanner(BaseScanner):
                 pickle_source=pickle_source,
                 pickle_filename=pickle_filename,
             )
-
-    @staticmethod
-    def _preserve_literal_suspicious_text_finding_from_stream(
-        member_result: ScanResult,
-        pickle_stream: Any,
-        pickle_size: int,
-        *,
-        pickle_source: str,
-        pickle_filename: str,
-    ) -> None:
-        if PyTorchZipScanner._result_has_suspicious_string_finding(member_result):
-            return
-        if any(issue.severity == IssueSeverity.CRITICAL for issue in member_result.issues):
-            return
-        try:
-            has_suspicious_literal = (
-                PyTorchZipScanner._complete_pickle_literal_stream_has_line_continuation_suspicious_text(
-                    pickle_stream,
-                    pickle_size,
-                )
-            )
-        except _PickleLiteralPreservationBudgetExceeded:
-            PyTorchZipScanner._mark_literal_preservation_incomplete(
-                member_result,
-                pickle_source=pickle_source,
-                pickle_filename=pickle_filename,
-            )
-            return
-        if not has_suspicious_literal:
-            return
-        PyTorchZipScanner._add_preserved_suspicious_literal_finding(
-            member_result,
-            pickle_source=pickle_source,
-            pickle_filename=pickle_filename,
-        )
 
     @staticmethod
     def _mark_literal_preservation_incomplete(
