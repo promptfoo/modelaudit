@@ -14651,31 +14651,24 @@ class JITScriptDetector:
             return False
         windows = extraction_windows if extraction_windows is not None else _embedded_python_extraction_windows(data)
         for window_index, (window, include_full_source) in enumerate(windows):
-            bounded = window if include_full_source else window[:1000000]
+            bounded = window if include_full_source else window[:_EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT]
             candidates = _candidate_embedded_python_snippets(bounded, include_full_source=include_full_source)
-            prioritized_snippets = _select_prioritized_embedded_python_snippets(candidates, bounded)[0]
-            if prioritized_snippets_by_window is not None:
+            prioritized_snippets, omitted = _select_prioritized_embedded_python_snippets(candidates, bounded)
+            # Keep the whole window selection. If snippets were omitted, let
+            # extraction recompute the selection to report incomplete coverage.
+            if prioritized_snippets_by_window is not None and not omitted:
                 prioritized_snippets_by_window[window_index] = prioritized_snippets
-            for candidate, span, real_ranges in prioritized_snippets:
-                if any(probe in candidate for _name, probe in _PROVEN_HIGH_RISK_CALL_PROBES.values()):
-                    if prioritized_snippets_by_window is not None:
-                        prioritized_snippets_by_window[window_index] = [(candidate, span, real_ranges)]
-                    return True
-                code_str = candidate.decode("utf-8", errors="ignore")
-                parsed_snippet = _parse_embedded_python_snippet(code_str)
-                if parsed_snippet is None:
-                    continue
-                snippet_tree, _parsed_chars = parsed_snippet
-                try:
-                    if JITScriptDetector._ast_contains_dangerous_python(snippet_tree):
-                        if prioritized_snippets_by_window is not None:
-                            prioritized_snippets_by_window[window_index] = [(candidate, span, real_ranges)]
-                        return True
-                except RecursionError:
-                    if any(probe in candidate for _name, probe in _PROVEN_HIGH_RISK_CALL_PROBES.values()):
-                        if prioritized_snippets_by_window is not None:
-                            prioritized_snippets_by_window[window_index] = [(candidate, span, real_ranges)]
-                        return True
+            for candidate, _, _ in prioritized_snippets:
+                if not any(probe in candidate for _name, probe in _PROVEN_HIGH_RISK_CALL_PROBES.values()):
+                    parsed = _parse_embedded_python_snippet(candidate.decode("utf-8", errors="ignore"))
+                    if parsed is None:
+                        continue
+                    try:
+                        if not JITScriptDetector._ast_contains_dangerous_python(parsed[0]):
+                            continue
+                    except RecursionError:
+                        continue
+                return True
         return False
 
     @staticmethod
