@@ -481,33 +481,21 @@ TF_OP_EXPLANATIONS = {
 }
 
 
-# Function to get explanation for a security issue
+_EXPLANATIONS = {
+    "import": DANGEROUS_IMPORTS,
+    "opcode": DANGEROUS_OPCODES,
+    "pattern": PATTERN_EXPLANATIONS,
+    "tf_op": TF_OP_EXPLANATIONS,
+}
+
+
 def get_explanation(category: str, specific_item: str | None = None) -> str | None:
-    """
-    Get a security explanation for a given category and item.
-
-    Args:
-        category: The category of security issue ('import', 'opcode', 'pattern', 'tf_op')
-        specific_item: The specific item (e.g., 'os', 'REDUCE', 'base64_payload', 'PyFunc')
-
-    Returns:
-        A security-team-friendly explanation, or None if not found
-    """
-    # Use pattern matching for cleaner category-based lookups (Python 3.10+)
-    match category:
-        case "import" if specific_item in DANGEROUS_IMPORTS:
-            return DANGEROUS_IMPORTS[specific_item]
-        case "opcode" if specific_item in DANGEROUS_OPCODES:
-            return DANGEROUS_OPCODES[specific_item]
-        case "pattern" if specific_item in PATTERN_EXPLANATIONS:
-            return PATTERN_EXPLANATIONS[specific_item]
-        case "tf_op" if specific_item in TF_OP_EXPLANATIONS:
-            return TF_OP_EXPLANATIONS[specific_item]
-
-    return None
+    """Look up an exact import, opcode, pattern or TensorFlow operation."""
+    if specific_item is None:
+        return None
+    return _EXPLANATIONS.get(category, {}).get(specific_item)
 
 
-# Convenience functions for common use cases
 def get_import_explanation(module_name: str) -> str | None:
     """Get explanation for a dangerous import/module."""
     while module_name not in DANGEROUS_IMPORTS and "." in module_name:
@@ -638,37 +626,16 @@ COMMON_MESSAGE_EXPLANATIONS = {
 
 
 def get_message_explanation(message: str, context: str | None = None) -> str | None:
-    """Return a default explanation for an issue message if available.
-
-    Args:
-        message: The issue message to find an explanation for
-        context: Optional context to provide more specific explanations
-                (e.g., scanner name, file type, etc.)
-
-    Returns:
-        An explanation string if a matching pattern is found, None otherwise
-    """
-    # First try to find a basic explanation
-    base_explanation = None
+    """Match the first known prefix, preferring scanner-specific guidance."""
     for prefix, explanation in COMMON_MESSAGE_EXPLANATIONS.items():
         if message.startswith(prefix):
-            base_explanation = explanation
-            break
-
-    # If no base explanation found, return None
-    if base_explanation is None:
-        return None
-
-    # If context is provided, try to enhance the explanation
-    if context:
-        enhanced_explanation = _enhance_explanation_with_context(message, base_explanation, context)
-        if enhanced_explanation:
-            return enhanced_explanation
-
-    return base_explanation
+            if context:
+                return _enhance_explanation_with_context(message, explanation, context)
+            return explanation
+    return None
 
 
-def _enhance_explanation_with_context(message: str, base_explanation: str, context: str) -> str | None:
+def _enhance_explanation_with_context(message: str, base_explanation: str, context: str) -> str:
     """Enhance explanations based on context information."""
     context_lower = context.lower()
 
@@ -703,8 +670,7 @@ def _enhance_explanation_with_context(message: str, base_explanation: str, conte
             "the sandboxing that interpreted models provide, making them particularly risky."
         )
 
-    # Return None if no context-specific enhancement applies
-    return None
+    return base_explanation
 
 
 # CVE-2025-32434 Specific Explanations
@@ -719,103 +685,6 @@ def get_cve_2025_32434_explanation(vulnerability_type: str) -> str:
     return (
         "CVE-2025-32434 affects torch.load(weights_only=True) when loading a legacy PyTorch TAR "
         "checkpoint with PyTorch before 2.6.0. Upgrade to PyTorch 2.6.0 or later."
-    )
-
-
-def get_cve_2026_24747_explanation(vulnerability_type: str) -> str:
-    """Get specific explanation for CVE-2026-24747 vulnerability types."""
-
-    explanations = {
-        "setitem_abuse": (
-            "CVE-2026-24747 exploits a flaw in PyTorch's weights_only=True restricted "
-            "unpickler that allows SETITEM/SETITEMS opcodes to operate on unexpected "
-            "object types. In legitimate pickles, SETITEM populates dicts. In this attack, "
-            "SETITEM is applied to reconstructed tensor objects, allowing the attacker to "
-            "manipulate object attributes and achieve heap layout control for code execution."
-        ),
-        "tensor_metadata_mismatch": (
-            "This model contains tensor storage declarations that do not match the actual "
-            "binary blob sizes in the archive. CVE-2026-24747 exploits such mismatches to "
-            "cause the restricted unpickler to allocate incorrectly sized memory regions, "
-            "enabling heap layout manipulation. Legitimate PyTorch models always have "
-            "consistent tensor metadata."
-        ),
-        "restricted_unpickler_bypass": (
-            "Unlike CVE-2025-32434 in the legacy TAR loader, "
-            "CVE-2026-24747 bypasses the enforcement mechanism itself. The restricted unpickler "
-            "correctly blocks REDUCE/GLOBAL with dangerous modules, but fails to restrict "
-            "SETITEM/SETITEMS on non-dict objects, allowing type confusion attacks that "
-            "ultimately achieve control flow hijacking."
-        ),
-        "pytorch_version": (
-            "CVE-2026-24747 affects all PyTorch versions before 2.10.0. The fix adds type "
-            "checking to SETITEM/SETITEMS opcodes in the restricted unpickler, ensuring they "
-            "can only operate on dict objects. Upgrade immediately and consider SafeTensors."
-        ),
-    }
-
-    return explanations.get(
-        vulnerability_type,
-        "This issue is related to CVE-2026-24747, a high-severity PyTorch vulnerability "
-        "that bypasses weights_only=True via SETITEM abuse. Update to PyTorch 2.10.0+.",
-    )
-
-
-def get_cve_2025_51480_explanation(vulnerability_type: str) -> str:
-    """Get specific explanation for CVE-2025-51480 (ONNX external-data write traversal)."""
-
-    explanations = {
-        "arbitrary_file_overwrite": (
-            "CVE-2025-51480 (CVSS 8.8): onnx.save() with external data can write "
-            "tensor bytes to attacker-controlled external_data locations. If a "
-            "location includes path traversal, saving a malicious model may "
-            "overwrite arbitrary files outside the model directory."
-        ),
-        "path_traversal": (
-            "ONNX external_data locations are file paths. Traversal components "
-            "like '../' can escape the output directory and redirect writes to "
-            "sensitive files when save_external_data is used."
-        ),
-        "onnx_version": (
-            "CVE-2025-51480 affects ONNX versions through 1.17.0. Upgrade to a "
-            "patched version, validate external_data paths, and run model "
-            "processing with least privilege."
-        ),
-    }
-
-    return explanations.get(
-        vulnerability_type,
-        "CVE-2025-51480: ONNX external_data path traversal can enable arbitrary file overwrite during save operations.",
-    )
-
-
-def get_cve_2022_45907_explanation(vulnerability_type: str) -> str:
-    """Get specific explanation for CVE-2022-45907 vulnerability types."""
-
-    explanations = {
-        "eval_injection": (
-            "CVE-2022-45907 exploits torch.jit.annotations.parse_type_line(), which passes "
-            "user-controlled type annotation strings directly to Python's eval(). An attacker "
-            "can craft a malicious type annotation string that, when parsed, executes arbitrary "
-            "code. This affects any code path that processes untrusted TorchScript type annotations."
-        ),
-        "type_annotation_parsing": (
-            "The vulnerable function parse_type_line in torch.jit.annotations processes type "
-            "annotation strings from TorchScript models. Since it uses eval() internally, any "
-            "string that reaches this function can execute arbitrary Python code, including "
-            "system commands, file operations, and network access."
-        ),
-        "pytorch_version": (
-            "CVE-2022-45907 affects all PyTorch versions before 1.13.1. The fix replaces the "
-            "unsafe eval()-based type parsing with a safe AST-based parser. Upgrade to "
-            "PyTorch 1.13.1+ immediately and avoid processing type annotations from untrusted sources."
-        ),
-    }
-
-    return explanations.get(
-        vulnerability_type,
-        "This issue is related to CVE-2022-45907, a critical PyTorch vulnerability "
-        "involving unsafe eval() in type annotation parsing. Update to PyTorch 1.13.1+.",
     )
 
 
@@ -849,170 +718,60 @@ def get_cve_2024_5480_explanation(vulnerability_type: str) -> str:
     )
 
 
-def get_cve_2024_48063_explanation(vulnerability_type: str) -> str:
-    """Get specific explanation for CVE-2024-48063 vulnerability types."""
-
-    explanations = {
-        "remote_module_deserialization": (
-            "CVE-2024-48063 exploits the deserialization of torch.distributed.rpc.RemoteModule "
-            "objects. RemoteModule uses Python's pickle for serialization, and its __reduce__ "
-            "method can be crafted to execute arbitrary code during deserialization. An attacker "
-            "can create a malicious RemoteModule pickle payload that runs code when loaded."
-        ),
-        "rpc_pickle_exploit": (
-            "The RemoteModule class in torch.distributed.rpc serializes its state using pickle. "
-            "Since pickle deserialization can execute arbitrary code via __reduce__, an attacker "
-            "who can inject a crafted RemoteModule payload into the RPC communication channel "
-            "can achieve remote code execution. This is disputed by PyTorch maintainers as "
-            "'intended behavior' since pickle is inherently unsafe."
-        ),
-        "pytorch_version": (
-            "CVE-2024-48063 affects all PyTorch versions before 2.5.0. While disputed as "
-            "'intended behavior,' the vulnerability poses real risks in environments where "
-            "RemoteModule objects may come from untrusted sources. Upgrade to PyTorch 2.5.0+ "
-            "and avoid deserializing RemoteModule objects from untrusted sources."
-        ),
-    }
-
-    return explanations.get(
-        vulnerability_type,
-        "This issue is related to CVE-2024-48063, a critical PyTorch vulnerability "
-        "involving RemoteModule deserialization. Update to PyTorch 2.5.0+.",
-    )
-
-
-def get_pytorch_security_explanation(issue_type: str) -> str:
-    """Get PyTorch-specific security explanations"""
-
-    explanations = {
-        "pickle_serialization": (
-            "PyTorch models use Python's pickle format for serialization, which is inherently "
-            "unsafe. Pickle can execute arbitrary code during deserialization through __reduce__ "
-            "methods, class instantiation, and module imports. This is not a bug but a "
-            "fundamental design characteristic. Use SafeTensors format for better security."
-        ),
-        "model_source_validation": (
-            "Model files should only be loaded from trusted, verified sources. Implement "
-            "cryptographic signature verification, hash validation, and supply chain security "
-            "practices. Never load models from untrusted URLs, user uploads, or unverified "
-            "repositories without thorough security scanning."
-        ),
-        "safe_loading_practices": (
-            "Safe model loading requires: (1) PyTorch 2.6.0+, (2) weights_only=True as basic "
-            "precaution, (3) model source validation, (4) hash verification, (5) security "
-            "scanning with tools like ModelAudit, and (6) sandboxed loading for untrusted "
-            "models. Consider migrating to SafeTensors format for inherent safety."
-        ),
-        "torchscript_security": (
-            "TorchScript models contain compiled code that can include dangerous operations. "
-            "Validate all script modules for unsafe operations, avoid dynamic code generation, "
-            "and review hook functions for malicious behavior. TorchScript can bypass some "
-            "Python-level security controls, making validation critical."
-        ),
-    }
-
-    return explanations.get(
-        issue_type,
-        "This is a PyTorch-specific security concern. Review PyTorch security best practices "
-        "and ensure you're following safe model loading procedures.",
-    )
-
-
 def get_cve_2025_9906_explanation(issue_type: str) -> str:
-    """Get explanation for CVE-2025-9906: Keras enable_unsafe_deserialization config bypass.
-
-    CVE-2025-9906 (HIGH): config.json in .keras archives can invoke
-    keras.config.enable_unsafe_deserialization() to disable safe_mode from within
-    the loading process, then include malicious Lambda layers. Fixed in Keras 3.11.0.
-    """
-    explanations = {
-        "config_bypass": (
+    if issue_type == "config_bypass":
+        return (
             "CVE-2025-9906: The config.json inside this .keras archive references "
             "enable_unsafe_deserialization, which can disable safe_mode from within the "
             "deserialization process itself. This allows an attacker to bypass safe_mode=True "
             "and then load malicious Lambda layers or other unsafe components. "
             "Upgrade to Keras >= 3.11.0 and only load models from trusted sources."
-        ),
-    }
-
-    return explanations.get(
-        issue_type,
+        )
+    return (
         "CVE-2025-9906: config.json can disable safe_mode via enable_unsafe_deserialization. "
-        "Upgrade to Keras >= 3.11.0.",
+        "Upgrade to Keras >= 3.11.0."
     )
 
 
 def get_cve_2025_49655_explanation(issue_type: str) -> str:
-    """Get explanation for CVE-2025-49655: Keras TorchModuleWrapper deserialization RCE.
-
-    CVE-2025-49655 (CVSS 9.8 CRITICAL): TorchModuleWrapper in Keras >= 3.11.0
-    and < 3.11.3 calls torch.load(weights_only=False) in from_config(), enabling
-    arbitrary code execution via pickle deserialization. Fixed in Keras 3.11.3.
-    """
-    explanations = {
-        "torch_module_wrapper": (
+    if issue_type == "torch_module_wrapper":
+        return (
             "CVE-2025-49655: The TorchModuleWrapper layer in Keras >= 3.11.0 and < 3.11.3 calls "
             "torch.load(weights_only=False) during from_config() deserialization, which allows "
             "arbitrary code execution via crafted pickle payloads in the model weights. "
             "Any .keras model containing a TorchModuleWrapper layer is potentially exploitable. "
             "Upgrade to Keras >= 3.11.3 where weights_only=True is enforced."
-        ),
-    }
-
-    return explanations.get(
-        issue_type,
-        "CVE-2025-49655: TorchModuleWrapper uses unsafe torch.load deserialization. Upgrade to Keras >= 3.11.3.",
-    )
+        )
+    return "CVE-2025-49655: TorchModuleWrapper uses unsafe torch.load deserialization. Upgrade to Keras >= 3.11.3."
 
 
 def get_cve_2025_12058_explanation(issue_type: str) -> str:
-    """Get explanation for CVE-2025-12058: Keras StringLookup vocabulary path loading.
-
-    CVE-2025-12058 (CVSS 5.9 MODERATE): A crafted .keras archive can configure
-    StringLookup with a local or remote vocabulary path. During model loading,
-    Keras may read arbitrary local files or make remote requests even with
-    safe_mode=True. Fixed in Keras 3.12.0.
-    """
-    explanations = {
-        "stringlookup_external_vocabulary": (
+    if issue_type == "stringlookup_external_vocabulary":
+        return (
             "CVE-2025-12058: This .keras archive configures a StringLookup layer with a "
             "vocabulary value that points to an external path or URL. In affected Keras "
             "versions, Model.load_model may read arbitrary local files or make server-side "
             "requests while loading the model, even when safe_mode=True is enabled. "
             "Upgrade to Keras >= 3.12.0 and avoid models that rely on external vocabulary paths."
-        ),
-    }
-
-    return explanations.get(
-        issue_type,
-        "CVE-2025-12058: StringLookup vocabulary paths can load local files or remote URLs. "
-        "Upgrade to Keras >= 3.12.0.",
+        )
+    return (
+        "CVE-2025-12058: StringLookup vocabulary paths can load local files or remote URLs. Upgrade to Keras >= 3.12.0."
     )
 
 
 def get_cve_2025_12060_explanation(issue_type: str) -> str:
-    """Get explanation for CVE-2025-12060: Keras get_file archive extraction traversal.
-
-    CVE-2025-12060 (CVSS 8.8 HIGH): A crafted .keras archive can configure
-    keras.utils.get_file with truthy untar or extract arguments that enable tar
-    extraction. During model loading, affected Keras versions may extract traversal
-    or symlink entries outside the intended cache directory. Fixed in Keras 3.12.0.
-    """
-    explanations = {
-        "get_file_extract_tar": (
+    if issue_type == "get_file_extract_tar":
+        return (
             "CVE-2025-12060: The config.json references keras.utils.get_file with "
             "a truthy untar argument, or a truthy extract argument with a tar-capable archive format. "
             "In affected Keras versions, loading the model may download and extract attacker-controlled "
             "archive entries "
             "that traverse outside the intended destination. Upgrade to Keras >= 3.12.0 "
             "and reject untrusted models that fetch and extract remote archives."
-        ),
-    }
-
-    return explanations.get(
-        issue_type,
+        )
+    return (
         "CVE-2025-12060: Truthy keras.utils.get_file untar or extract arguments can enable "
-        "remote tar extraction with traversal entries. Upgrade to Keras >= 3.12.0.",
+        "remote tar extraction with traversal entries. Upgrade to Keras >= 3.12.0."
     )
 
 
@@ -1047,131 +806,43 @@ def get_cve_2025_1550_explanation(issue_type: str) -> str:
 
 
 def get_cve_2025_8747_explanation(issue_type: str) -> str:
-    """Get explanation for CVE-2025-8747: Keras get_file gadget bypass.
-
-    CVE-2025-8747 (HIGH): Bypass of CVE-2025-1550 fix. Uses keras.utils.get_file
-    as a gadget to download and execute arbitrary files even with safe_mode=True.
-    Fixed in Keras 3.11.0.
-    """
-    explanations = {
-        "get_file_gadget": (
+    if issue_type == "get_file_gadget":
+        return (
             "CVE-2025-8747: The config.json references keras.utils.get_file along with "
             "a URL, indicating a potential safe_mode bypass. This gadget can download "
             "arbitrary files from remote URLs during model loading, even with safe_mode=True. "
             "This bypasses the CVE-2025-1550 module allowlist fix. "
             "Upgrade to Keras >= 3.11.0 and only load models from trusted sources."
-        ),
-    }
-
-    return explanations.get(
-        issue_type,
-        "CVE-2025-8747: keras.utils.get_file can be abused as a gadget to bypass safe_mode. "
-        "Upgrade to Keras >= 3.11.0.",
+        )
+    return (
+        "CVE-2025-8747: keras.utils.get_file can be abused as a gadget to bypass safe_mode. Upgrade to Keras >= 3.11.0."
     )
 
 
 def get_cve_2025_9905_explanation(issue_type: str) -> str:
-    """Get explanation for CVE-2025-9905: Keras H5 safe_mode ignored for Lambda layers.
-
-    CVE-2025-9905 (CVSS 7.3 HIGH): Keras Model.load_model silently ignores
-    safe_mode=True when loading .h5/.hdf5 files. Lambda layers execute arbitrary
-    code without any safe mode check. Fixed in Keras 3.11.3.
-    """
-    explanations = {
-        "h5_safe_mode_bypass": (
+    if issue_type == "h5_safe_mode_bypass":
+        return (
             "CVE-2025-9905: Keras Model.load_model silently ignores safe_mode=True when "
             "loading H5/HDF5 files. Lambda layers in H5 models can execute arbitrary Python "
             "code during deserialization with no safe mode protection. This means passing "
             "safe_mode=True provides a false sense of security for H5 format models. "
             "Upgrade to Keras >= 3.11.3 or convert models to .keras format which supports safe_mode."
-        ),
-    }
-
-    return explanations.get(
-        issue_type,
-        "CVE-2025-9905: H5 format ignores safe_mode=True for Lambda layers. Upgrade to Keras >= 3.11.3.",
-    )
+        )
+    return "CVE-2025-9905: H5 format ignores safe_mode=True for Lambda layers. Upgrade to Keras >= 3.11.3."
 
 
 def get_cve_2024_3660_explanation(issue_type: str) -> str:
-    """Get explanation for CVE-2024-3660: Keras Lambda layer code injection.
-
-    CVE-2024-3660 (CVSS 9.8 CRITICAL): Keras Lambda layers allow arbitrary Python
-    code injection during model loading. The code is executed when the model is
-    deserialized, enabling remote code execution. Fixed in Keras 2.13.
-    """
-    explanations = {
-        "lambda_code_injection": (
+    if issue_type == "lambda_code_injection":
+        return (
             "CVE-2024-3660: Keras Lambda layers contain arbitrary Python code that executes "
             "during model loading/deserialization. An attacker can craft a malicious model "
             "with Lambda layers that run arbitrary code when the model is loaded. "
             "Remove Lambda layers from untrusted models or upgrade Keras to >= 2.13 "
             "which adds safe_mode protections (though note H5 format safe_mode has its own "
             "issues per CVE-2025-9905)."
-        ),
-    }
-
-    return explanations.get(
-        issue_type,
-        "CVE-2024-3660: Lambda layers enable arbitrary code injection during model loading. Upgrade to Keras >= 2.13.",
-    )
-
-
-def get_cve_2022_25882_explanation(vulnerability_type: str) -> str:
-    """Get specific explanation for CVE-2022-25882 (ONNX external_data path traversal)."""
-    explanations = {
-        "path_traversal": (
-            "CVE-2022-25882 (CVSS 7.5): ONNX models can reference external data files "
-            "using the external_data location field. By using path traversal sequences "
-            "like '../../etc/passwd', an attacker can craft an ONNX model that reads "
-            "arbitrary files from the filesystem when loaded. This enables information "
-            "disclosure attacks, including reading sensitive configuration files, SSH keys, "
-            "and other private data."
-        ),
-        "directory_escape": (
-            "The external_data location field resolves to a path outside the model "
-            "directory. This is a directory traversal attack that bypasses the expected "
-            "sandboxing of model files. Legitimate ONNX models should only reference "
-            "external data files within the same directory as the model file."
-        ),
-        "onnx_version": (
-            "CVE-2022-25882 affects ONNX versions prior to 1.13.0. The fix adds "
-            "validation to reject external data paths that resolve outside the model "
-            "directory. Update to ONNX 1.13.0 or later and validate model files before "
-            "loading with untrusted inputs."
-        ),
-    }
-
-    return explanations.get(
-        vulnerability_type,
-        "CVE-2022-25882: ONNX external_data path traversal vulnerability. "
-        "Validate that external_data paths do not escape the model directory.",
-    )
-
-
-def get_cve_2024_27318_explanation(vulnerability_type: str) -> str:
-    """Get specific explanation for CVE-2024-27318 (ONNX nested path traversal bypass)."""
-    explanations = {
-        "nested_traversal": (
-            "CVE-2024-27318 (CVSS 7.5): ONNX external_data locations that start "
-            "with a legitimate directory prefix followed by '../' segments bypass "
-            "the lstrip-based sanitization added for CVE-2022-25882. For example, "
-            "'subdir/../../etc/passwd' passes the lstrip('.') check but still "
-            "resolves outside the model directory."
-        ),
-        "onnx_version": (
-            "CVE-2024-27318 affects ONNX versions through 1.15.x where the "
-            "external_data path validation relied on lstrip-based sanitization. "
-            "Upgrade to ONNX >= 1.16.0 and validate that external_data paths "
-            "resolve within the model directory."
-        ),
-    }
-
-    return explanations.get(
-        vulnerability_type,
-        "CVE-2024-27318: ONNX nested path traversal bypasses CVE-2022-25882 "
-        "sanitization via paths like 'subdir/../../etc/passwd'. Validate "
-        "external_data paths resolve within the model directory.",
+        )
+    return (
+        "CVE-2024-3660: Lambda layers enable arbitrary code injection during model loading. Upgrade to Keras >= 2.13."
     )
 
 
@@ -1181,71 +852,6 @@ def get_cve_2026_126974_explanation() -> str:
         "Affected llama.cpp control-vector loaders multiply the embedding width by a layer index parsed "
         "from a GGUF tensor name using signed 32-bit arithmetic. Overflow can cause an out-of-bounds "
         "write and code execution when the file is loaded as a control vector."
-    )
-
-
-def get_cve_2019_6446_explanation(vulnerability_type: str) -> str:
-    """Get specific explanation for CVE-2019-6446 (NumPy allow_pickle RCE)."""
-    explanations = {
-        "object_dtype": (
-            "CVE-2019-6446 (CVSS 9.8): NumPy .npy/.npz files with object dtype "
-            "use pickle serialization to store arbitrary Python objects. When "
-            "numpy.load() is called with allow_pickle=True (the default before "
-            "NumPy 1.16.3), these files can execute arbitrary code during "
-            "deserialization. The attacker embeds malicious pickle payloads in "
-            "the array data that execute when loaded."
-        ),
-        "allow_pickle": (
-            "Prior to NumPy 1.16.3, numpy.load() defaulted to allow_pickle=True, "
-            "which automatically deserializes pickled objects in .npy/.npz files. "
-            "After the fix, allow_pickle defaults to False and raises an error "
-            "when loading object arrays. However, many codebases still explicitly "
-            "pass allow_pickle=True, remaining vulnerable."
-        ),
-        "numpy_version": (
-            "CVE-2019-6446 was addressed in NumPy 1.16.3 by changing the "
-            "default of allow_pickle from True to False. Update to NumPy >= "
-            "1.16.3 and ensure your code never uses allow_pickle=True with "
-            "untrusted input files. Prefer numeric dtypes over object arrays."
-        ),
-    }
-
-    return explanations.get(
-        vulnerability_type,
-        "CVE-2019-6446: NumPy allow_pickle enables RCE via object dtype arrays. "
-        "Use NumPy >= 1.16.3 and never allow_pickle=True with untrusted files.",
-    )
-
-
-def get_cve_2025_23304_explanation(vulnerability_type: str) -> str:
-    """Get specific explanation for CVE-2025-23304 (NeMo Hydra _target_ injection)."""
-    explanations = {
-        "hydra_target_injection": (
-            "CVE-2025-23304 (CVSS 7.6): NVIDIA NeMo model files (.nemo) contain "
-            "YAML configuration with Hydra _target_ fields that specify Python "
-            "callables to instantiate. An attacker can set _target_ to dangerous "
-            "functions like os.system or subprocess.call. When the model is loaded "
-            "and hydra.utils.instantiate() processes the config, arbitrary code "
-            "executes. Over 700 models on HuggingFace use the NeMo format."
-        ),
-        "dangerous_target": (
-            "The _target_ field references a known dangerous Python callable "
-            "such as os.system, subprocess.Popen, eval, or exec. Hydra will "
-            "attempt to import and call this function with the remaining config "
-            "values as arguments, enabling full remote code execution."
-        ),
-        "nemo_version": (
-            "CVE-2025-23304 was fixed in NeMo 2.3.2 which adds safe_instantiate() "
-            "to validate _target_ values before execution. This function recursively "
-            "checks all _target_ values in the config and rejects dangerous ones. "
-            "Update to NeMo >= 2.3.2 and never load .nemo files from untrusted sources."
-        ),
-    }
-
-    return explanations.get(
-        vulnerability_type,
-        "CVE-2025-23304: NeMo Hydra _target_ injection enables RCE via malicious "
-        "model metadata. Update to NeMo >= 2.3.2.",
     )
 
 
