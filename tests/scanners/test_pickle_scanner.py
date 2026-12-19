@@ -869,6 +869,26 @@ def test_expensive_raw_prefilters_preserve_structured_secret_assignments(tmp_pat
     assert not result.metadata.get("pickle_secrets_raw_detector_skipped")
 
 
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (b"001.002.003.255", True),
+        (b"001.002.003.256", False),
+        (b"1000.0.0.1", False),
+        (b".1.2.3.4", False),
+        (b"1.2.3.4.5", False),
+        (b"1." * 2048 + b"1;192.0.2.1", True),
+        (b"a" * 64 + b".example/", False),
+        (b"abc.-example/", False),
+        (b"host.x9/", True),
+        ((b"a" * 63 + b".") * 3 + b"b" * 61 + b"/", True),
+        ((b"a" * 63 + b".") * 3 + b"b" * 62 + b"/", False),
+    ],
+)
+def test_pickle_network_gate_requires_whole_hosts_and_addresses(data: bytes, expected: bool) -> None:
+    assert pickle_scanner._has_domain_or_ip_shape(data) is expected
+
+
 def test_expensive_raw_prefilters_preserve_bare_ipv4_network_findings(tmp_path: Path) -> None:
     path = tmp_path / "bare-ipv4.pkl"
     path.write_bytes(pickle.dumps({"callback": "192.168.1.100"}, protocol=4))
@@ -5151,6 +5171,31 @@ def test_legacy_pytorch_storage_bytes_do_not_trigger_pickle_cve_patterns(tmp_pat
     assert result.success is True
     assert result.metadata["legacy_pytorch_storage_end"] == len(payload)
     assert not any(issue.details.get("cve_id") == "CVE-2024-5480" for issue in result.issues)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Replacing an open file requires POSIX semantics")
+def test_legacy_pytorch_suffix_scan_keeps_the_probed_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    payload, pickle_end = _make_legacy_pytorch_container(b"A" * 4096)
+    suffix = b"\x80\x02cos\nsystem\n(Vnever-run\ntR."
+    path = tmp_path / "checkpoint.pt"
+    path.write_bytes(payload + suffix)
+    replacement = tmp_path / "replacement.pt"
+    replacement.write_bytes(payload + b"N." + bytes(len(suffix) - 2))
+    probe = pickle_scanner._legacy_pytorch_suffix_pickle_offset
+
+    def swap_after_probe(data: bytes) -> int | None:
+        offset = probe(data)
+        assert data == suffix
+        replacement.replace(path)
+        return offset
+
+    monkeypatch.setattr(pickle_scanner, "_legacy_pytorch_suffix_pickle_offset", swap_after_probe)
+    with _isolated_runtime_import_path():
+        result = PickleScanner(config={"pickle_root_raw_scan_limit_bytes": pickle_end}).scan(str(path))
+
+    assert not replacement.exists()
+    assert result.metadata["pickle_verdict"] == "malicious"
+    assert any(issue.details.get("import_reference") == "os.system" for issue in result.issues)
 
 
 def test_legacy_pytorch_container_scans_pickle_after_large_storage(tmp_path: Path) -> None:
