@@ -1194,6 +1194,28 @@ class TestMemoryMappedHandler:
             check.name == "Suspicious Pattern Detection" and check.status.value == "failed" for check in result.checks
         )
 
+    @pytest.mark.skipif(os.name == "nt", reason="Windows can prevent replacement of an open file")
+    @pytest.mark.parametrize(("suffix", "expected"), [(b"os.system", True), (b"os.systen", False)])
+    def test_mmap_replacement_retains_findings_from_open_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: bytes, expected: bool
+    ) -> None:
+        model = tmp_path / "weights.bin"
+        model.write_bytes(b"a" * 16 + suffix)
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(b"b" * model.stat().st_size)
+        monkeypatch.setattr(handlers, "MMAP_MAX_WINDOW", 16)
+        handler = MemoryMappedHandler(str(model), PatternMemoryMappedScanner())
+
+        def replace_during_scan(_message: str, percentage: float) -> None:
+            if percentage < 100:
+                replacement.replace(model)
+
+        result = handler.scan_with_mmap(replace_during_scan)
+
+        assert not result.success
+        assert "memory_mapped_source_changed" in result.metadata["scan_outcome_reasons"]
+        assert any(issue.details.get("pattern") == "os.system" for issue in result.issues) is expected
+
     def test_mmap_file_growth_during_scan_is_inconclusive(
         self,
         tmp_path: Path,
@@ -1246,6 +1268,25 @@ class TestMemoryMappedHandler:
         stability_check = next(check for check in result.checks if check.name == "Memory-Mapped Source Stability")
         assert stability_check.details["opened_file_size"] == 32
         assert stability_check.details["final_file_size"] == 8
+
+    def test_window_smaller_than_overlap_advances_beyond_first_mib(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        window = 512 * 1024
+        monkeypatch.setattr(handlers, "MMAP_MAX_WINDOW", window)
+        path = tmp_path / "windows.bin"
+        path.write_bytes(b"a" * (3 * window) + b"os.system")
+        percentages: list[float] = []
+
+        def require_progress(_message: str, percentage: float) -> None:
+            if percentages and percentage <= percentages[-1]:
+                raise RuntimeError("window stopped advancing")
+            percentages.append(percentage)
+
+        result = MemoryMappedHandler(str(path), PatternMemoryMappedScanner()).scan_with_mmap(require_progress)
+        assert percentages[-1] == 100.0
+        assert result.bytes_scanned == path.stat().st_size
+        assert [issue.details["pattern"] for issue in result.issues] == ["os.system"]
 
     def test_mmap_progress_counts_unique_coverage(
         self,
@@ -2521,3 +2562,25 @@ def _recording_scanner(scanned_payloads: list[bytes]) -> type[Any]:
             return result
 
     return RecordingScanner
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Uses descriptor-relative Linux pinning")
+def test_interrupted_shard_scan_cleans_up_and_checks_identity(tmp_path: Path) -> None:
+    shard = tmp_path / "checkpoint_1.pt"
+    shard.write_bytes(b"before")
+
+    def interrupt_scan() -> None:
+        shard.write_bytes(b"after")
+        raise KeyboardInterrupt("scan interrupted")
+
+    with (
+        pytest.raises(KeyboardInterrupt, match="scan interrupted"),
+        handlers._pinned_shard_scan_path(str(shard), _validated_target(shard)) as pin,
+    ):
+        staged = Path(pin.path).resolve(strict=True)
+        assert staged.samefile(shard)
+        staged_dir = Path(pin.path).parent.resolve(strict=True)
+        interrupt_scan()
+    assert pin.changed_during_scan
+    assert not staged_dir.exists()
+    assert shard.read_bytes() == b"after"
