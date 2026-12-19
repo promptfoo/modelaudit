@@ -2427,257 +2427,140 @@ class KerasH5Scanner(BaseKerasScanner):
         callback_field: str = "function",
     ) -> None:
         """Check Lambda layer for executable Python code with validation"""
-        # Lambda layers can contain Python code in several forms:
-        # 1. As a string in 'function' field (serialized Python code)
-        # 2. As a module + function reference
-        # 3. As inline code
-
-        # Extract potential Python code from Lambda config
-        function_str = layer_config.get(callback_field)
-        function_type = layer_config.get(f"{callback_field}_type")
-        module_key = "module" if callback_field == "function" else f"{callback_field}_module"
-        module_name = layer_config.get(module_key)
-        function_name = layer_config.get("function_name") if callback_field == "function" else None
-
-        # Legacy Keras H5 stores named callables in `function` and distinguishes
-        # them from serialized Lambda code with `function_type="function"`.
-        is_named_function_reference = (
-            function_type == "function"
+        function = layer_config.get(callback_field)
+        primary = callback_field == "function"
+        module_name = layer_config.get("module" if primary else f"{callback_field}_module")
+        function_name = layer_config.get("function_name") if primary else None
+        # Only an explicit legacy marker plus a dotted identifier denotes a named callable.
+        named = (
+            layer_config.get(f"{callback_field}_type") == "function"
             and function_name is None
-            and isinstance(function_str, str)
-            and re.fullmatch(
-                r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*",
-                function_str.strip(),
-            )
-            is not None
+            and isinstance(function, str)
+            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", function.strip()) is not None
         )
-        reference_function_name = function_name
-        if reference_function_name is None and is_named_function_reference:
-            reference_function_name = function_str
+        if named:
+            function_name = function
 
-        callback_layer_name = layer_name if callback_field == "function" else f"{layer_name}.{callback_field}"
-        callback_details = {"layer_class": "Lambda", "callback_field": callback_field}
-        encoded_function_handled = False
-        function_requires_review = False
-        nested_callable_references: list[tuple[Any, Any]] = []
-        if isinstance(function_str, dict):
-            encoded_function_handled = check_lambda_dict_function(
-                function_str,
-                result,
-                self.current_file_path,
-                callback_layer_name,
-            )
-            nested_callable_references = self._lambda_callable_dict_references(function_str)
-            if not encoded_function_handled and not nested_callable_references:
-                function_requires_review = True
-                result.add_check(
-                    name="Lambda Layer Code Analysis",
-                    passed=False,
-                    message="Lambda layer contains unrecognized dict-format function metadata",
-                    severity=IssueSeverity.WARNING,
-                    location=self.current_file_path,
-                    details={
-                        **callback_details,
-                        "function_format": "dict",
-                        "parse_status": "unrecognized",
-                    },
-                    why="Unrecognized Lambda function metadata cannot be safely classified.",
-                    rule_code="S507",
+        callback_layer = layer_name if primary else f"{layer_name}.{callback_field}"
+        callback = {"layer_class": "Lambda", "callback_field": callback_field}
+        nested: list[tuple[Any, Any]] = []
+        requires_review = False
+        message: str | None = None
+        why: str | None = None
+        severity: IssueSeverity | None = IssueSeverity.WARNING
+        details = callback.copy()
+
+        if isinstance(function, dict):
+            requires_review = check_lambda_dict_function(function, result, self.current_file_path, callback_layer)
+            nested = self._lambda_callable_dict_references(function)
+            if not requires_review and not nested:
+                message = "Lambda layer contains unrecognized dict-format function metadata"
+                details.update(function_format="dict", parse_status="unrecognized")
+                why = "Unrecognized Lambda function metadata cannot be safely classified."
+        elif isinstance(function, list):
+            requires_review = check_lambda_list_function(function, result, self.current_file_path, callback_layer)
+        elif isinstance(function, str) and not named:
+            source = function.strip()
+            valid = bool(source) and validate_python_syntax(source)[0]
+            if not valid:
+                message = "Lambda layer contains malformed Python source"
+                details.update(
+                    validation_status="invalid_python",
+                    validation_error_omitted="lambda_code_may_contain_sensitive_literals",
                 )
-        elif isinstance(function_str, list):
-            encoded_function_handled = check_lambda_list_function(
-                function_str,
-                result,
-                self.current_file_path,
-                callback_layer_name,
-            )
-        # Check if there's actual Python code to validate
-        if isinstance(function_str, str) and not is_named_function_reference:
-            normalized_function_source = function_str.strip()
-            if normalized_function_source:
-                is_valid, _ = validate_python_syntax(normalized_function_source)
+                why = "Malformed Lambda source cannot be safely classified."
+            elif self._is_lambda_source_allowlisted(source):
+                message = "Lambda layer contains safe normalization pattern"
+                severity = None
+                details["pattern_type"] = "safe_normalization"
             else:
-                is_valid = False
-            is_safe_pattern = is_valid and self._is_lambda_source_allowlisted(normalized_function_source)
-
-            if is_safe_pattern:
-                result.add_check(
-                    name="Lambda Layer Code Analysis",
-                    passed=True,
-                    message="Lambda layer contains safe normalization pattern",
-                    location=self.current_file_path,
-                    details={
-                        **callback_details,
-                        "pattern_type": "safe_normalization",
-                    },
-                    rule_code=None,  # Passing check
+                details.update(
+                    code_analysis_omitted="lambda_code_analysis_may_contain_sensitive_identifiers",
+                    code_preview_omitted="lambda_code_may_contain_sensitive_literals",
                 )
-            else:
-                if is_valid:
-                    # It's valid Python! Check if it's dangerous
-                    is_dangerous, _ = is_code_potentially_dangerous(normalized_function_source, "low")
-
-                    # Check if code is dangerous
-                    if is_dangerous:
-                        result.add_check(
-                            name="Lambda Layer Code Analysis",
-                            passed=False,
-                            message="Lambda layer contains dangerous Python code",
-                            severity=IssueSeverity.CRITICAL,
-                            location=self.current_file_path,
-                            details={
-                                **callback_details,
-                                "code_analysis_omitted": "lambda_code_analysis_may_contain_sensitive_identifiers",
-                                "code_preview_omitted": "lambda_code_may_contain_sensitive_literals",
-                            },
-                            rule_code="S507",  # Python embedded code
-                        )
-                        function_requires_review = True
-                    else:
-                        # Valid Python outside the narrow allowlist is still attacker-controlled executable code.
-                        result.add_check(
-                            name="Lambda Layer Code Analysis",
-                            passed=False,
-                            message="Lambda layer contains non-allowlisted Python code",
-                            severity=IssueSeverity.WARNING,
-                            location=self.current_file_path,
-                            details={
-                                **callback_details,
-                                "validation_status": "valid_python",
-                                "code_analysis_omitted": "lambda_code_analysis_may_contain_sensitive_identifiers",
-                                "code_preview_omitted": "lambda_code_may_contain_sensitive_literals",
-                                "allowlist_status": "not_allowlisted",
-                            },
-                            rule_code="S507",  # Python embedded code
-                        )
-                        function_requires_review = True
+                if is_code_potentially_dangerous(source, "low")[0]:
+                    message = "Lambda layer contains dangerous Python code"
+                    severity = IssueSeverity.CRITICAL
                 else:
-                    result.add_check(
-                        name="Lambda Layer Code Analysis",
-                        passed=False,
-                        message="Lambda layer contains malformed Python source",
-                        severity=IssueSeverity.WARNING,
-                        location=self.current_file_path,
-                        details={
-                            **callback_details,
-                            "validation_status": "invalid_python",
-                            "validation_error_omitted": "lambda_code_may_contain_sensitive_literals",
-                        },
-                        why="Malformed Lambda source cannot be safely classified.",
-                        rule_code="S507",
-                    )
-                    function_requires_review = True
-        elif (
-            function_str is not None
-            and not isinstance(function_str, (dict, list))
-            and not (is_named_function_reference and isinstance(function_str, str))
-        ):
+                    message = "Lambda layer contains non-allowlisted Python code"
+                    details.update(validation_status="valid_python", allowlist_status="not_allowlisted")
+        elif function is not None and not named:
+            message = "Lambda layer uses malformed function metadata"
+            details.update(
+                function_type=type(function).__name__,
+                function_payload_omitted="malformed_lambda_function_may_contain_sensitive_payload",
+            )
+            why = "Lambda function metadata must be source text or a recognized serialized function structure."
+
+        if message is not None:
+            requires_review = severity is not None
             result.add_check(
                 name="Lambda Layer Code Analysis",
-                passed=False,
-                message="Lambda layer uses malformed function metadata",
-                severity=IssueSeverity.WARNING,
+                passed=not requires_review,
+                message=message,
+                severity=severity,
                 location=self.current_file_path,
-                details={
-                    **callback_details,
-                    "function_type": type(function_str).__name__,
-                    "function_payload_omitted": "malformed_lambda_function_may_contain_sensitive_payload",
-                },
-                why="Lambda function metadata must be source text or a recognized serialized function structure.",
-                rule_code="S507",
+                details=details,
+                why=why,
+                rule_code="S507" if requires_review else None,
             )
-            function_requires_review = True
 
-        module_references: list[tuple[Any, Any, str]] = []
-        if module_name is not None or reference_function_name is not None:
-            module_references.append((module_name, reference_function_name, "layer_config"))
-        module_references.extend((*reference, "function_dict") for reference in nested_callable_references)
-
-        allowlisted_references: list[tuple[str, str, str]] = []
-        reference_requires_review = encoded_function_handled or function_requires_review
-        for reference_module, reference_function, reference_source in module_references:
-            module_reference_values = (reference_module, reference_function)
-            has_invalid_module_reference = any(
-                value is not None and not isinstance(value, str) for value in module_reference_values
-            )
-            has_module_reference = any(
-                isinstance(value, str) and bool(value.strip()) for value in module_reference_values
-            )
-            if not has_module_reference and not has_invalid_module_reference:
+        references: list[tuple[Any, Any, str]] = []
+        if module_name is not None or function_name is not None:
+            references.append((module_name, function_name, "layer_config"))
+        references.extend((module, symbol, "function_dict") for module, symbol in nested)
+        allowed_sources: list[str] = []
+        omitted = {
+            "module_omitted": "artifact_controlled_lambda_reference",
+            "function_omitted": "artifact_controlled_lambda_reference",
+        }
+        for module, symbol, origin in references:
+            values = (module, symbol)
+            invalid = any(value is not None and not isinstance(value, str) for value in values)
+            if not invalid and not any(isinstance(value, str) and value.strip() for value in values):
                 continue
 
-            if self._is_lambda_module_reference_dangerous(reference_module, reference_function):
-                result.add_check(
-                    name="Lambda Layer Module Reference Check",
-                    passed=False,
-                    message="Lambda layer references a potentially dangerous module or function",
-                    severity=IssueSeverity.CRITICAL,
-                    location=self.current_file_path,
-                    details={
-                        **callback_details,
-                        "module_omitted": "artifact_controlled_lambda_reference",
-                        "function_omitted": "artifact_controlled_lambda_reference",
-                        "reference_source": reference_source,
-                    },
-                    why=get_pattern_explanation("lambda_layer"),
-                    rule_code="S1103",
-                )
-                reference_requires_review = True
-            elif has_invalid_module_reference:
-                result.add_check(
-                    name="Lambda Layer Module Reference Check",
-                    passed=False,
-                    message="Lambda layer uses malformed module/function reference metadata",
-                    severity=IssueSeverity.WARNING,
-                    location=self.current_file_path,
-                    details={
-                        **callback_details,
-                        "module_type": type(reference_module).__name__,
-                        "function_type": type(reference_function).__name__,
-                        "reference_source": reference_source,
-                    },
-                    why="Malformed Lambda module references cannot be safely classified.",
-                    rule_code="S1103",
-                )
-                reference_requires_review = True
-            elif self._is_lambda_module_reference_allowlisted(reference_module, reference_function):
-                allowlisted_references.append((reference_module, reference_function, reference_source))
+            details = {**callback, "reference_source": origin}
+            severity = IssueSeverity.WARNING
+            if self._is_lambda_module_reference_dangerous(module, symbol):
+                message = "Lambda layer references a potentially dangerous module or function"
+                severity = IssueSeverity.CRITICAL
+                details.update(omitted)
+                why = get_pattern_explanation("lambda_layer")
+            elif invalid:
+                message = "Lambda layer uses malformed module/function reference metadata"
+                details.update(module_type=type(module).__name__, function_type=type(symbol).__name__)
+                why = "Malformed Lambda module references cannot be safely classified."
+            elif self._is_lambda_module_reference_allowlisted(module, symbol):
+                allowed_sources.append(origin)
+                continue
             else:
-                result.add_check(
-                    name="Lambda Layer Module Reference Check",
-                    passed=False,
-                    message="Lambda layer contains non-allowlisted module reference",
-                    severity=IssueSeverity.WARNING,
-                    location=self.current_file_path,
-                    details={
-                        **callback_details,
-                        "module_omitted": "artifact_controlled_lambda_reference",
-                        "function_omitted": "artifact_controlled_lambda_reference",
-                        "reference_source": reference_source,
-                        "allowlist_status": "not_allowlisted",
-                    },
-                    why=get_pattern_explanation("lambda_layer"),
-                    rule_code="S1103",
-                )
-                reference_requires_review = True
+                message = "Lambda layer contains non-allowlisted module reference"
+                details.update(omitted, allowlist_status="not_allowlisted")
+                why = get_pattern_explanation("lambda_layer")
+            requires_review = True
+            result.add_check(
+                name="Lambda Layer Module Reference Check",
+                passed=False,
+                message=message,
+                severity=severity,
+                location=self.current_file_path,
+                details=details,
+                why=why,
+                rule_code="S1103",
+            )
 
-        if not reference_requires_review:
-            for _reference_module, _reference_function, reference_source in allowlisted_references:
+        # An allowlisted reference cannot vouch for a separately suspicious payload.
+        if not requires_review:
+            for origin in allowed_sources:
                 result.add_check(
                     name="Lambda Layer Module Reference Check",
                     passed=True,
                     message="Lambda layer module reference is allowlisted",
                     location=self.current_file_path,
-                    details={
-                        **callback_details,
-                        "module_omitted": "artifact_controlled_lambda_reference",
-                        "function_omitted": "artifact_controlled_lambda_reference",
-                        "reference_source": reference_source,
-                        "allowlist_status": "allowlisted",
-                    },
-                    rule_code=None,
+                    details={**callback, **omitted, "reference_source": origin, "allowlist_status": "allowlisted"},
                 )
-        if callback_field == "function":
+        if primary:
             for auxiliary_field in ("output_shape", "mask"):
                 auxiliary_value = layer_config.get(auxiliary_field)
                 is_serialized_lambda = (
@@ -2690,7 +2573,6 @@ class KerasH5Scanner(BaseKerasScanner):
                         layer_name,
                         callback_field=auxiliary_field,
                     )
-        # Don't flag Lambda layers without code - they might just be placeholders
 
     @staticmethod
     def _is_lambda_layer_class(layer_class: Any) -> bool:
