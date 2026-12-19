@@ -4530,6 +4530,37 @@ class TestCVE202523304HydraTarget:
 
         assert bool(checks) is expected_finding
 
+    @pytest.mark.parametrize(
+        ("count", "last", "expected_exit"),
+        [(1021, "safe", 0), (1021, "${oc.create:value}", 1), (1022, "safe", 2)],
+    )
+    def test_flat_helper_chain_respects_node_budget(
+        self, tmp_path: Path, count: int, last: str, expected_exit: int
+    ) -> None:
+        # Charge the config mapping, its first reference and all referenced values.
+        chain = {f"x{i}": f"${{x{i + 1}}}" for i in range(count)}
+        model = {"_target_": "hydra.utils.instantiate", "config": {"value": "${x0}"}}
+        path = _create_nemo_file(tmp_path, {"model": model, **chain, f"x{count}": last})
+
+        result = scan_model_directory_or_file(str(path), cache_enabled=False)
+
+        assert determine_exit_code(result) == expected_exit
+        if expected_exit == 1:
+            assert any(
+                check.name == "CVE-2025-23304: Dangerous Hydra helper argument"
+                and check.severity == IssueSeverity.CRITICAL
+                and check.details["argument"] == "model.config.value"
+                and check.details["reason"] == "interpolated_helper_argument"
+                for check in result.checks
+            )
+        elif expected_exit == 2:
+            assert any(
+                check.details.get("scan_outcome_reason") == "nemo_helper_config_traversal_node_limit"
+                for check in result.checks
+            )
+        else:
+            assert any(check.name == "Hydra _target_ Safety Check" for check in result.checks)
+
     def test_nested_dangerous_target_under_hydra_helper_remains_detected(self, tmp_path: Path) -> None:
         """Nested configs remain covered by normal recursive _target_ traversal."""
         target = "os.system"
