@@ -86,23 +86,20 @@ fn suspicious_string_matches_impl(value: &str, scan_base64: bool) -> Vec<String>
     let raw_has_plain_seed = has_suspicious_ascii_seed(value.as_bytes())
         || strip_python_line_continuations(value)
             .is_some_and(|normalized| has_suspicious_ascii_seed(normalized.as_bytes()));
-    let raw_has_encoded_seed = scan_base64
-        && has_base64_dangerous_seed(
-            value
-                .bytes()
+    let encoded_seed = |text: &str| {
+        has_base64_dangerous_seed(
+            text.bytes()
                 .filter(|byte| !is_base64_ignored_whitespace(*byte)),
-        );
+        )
+    };
+    let raw_has_encoded_seed = scan_base64 && encoded_seed(value);
     if !raw_has_plain_seed && !raw_has_encoded_seed {
         return Vec::new();
     }
 
     let (plain_value, url_limit_exceeded, url_context_incomplete) = strip_url_spans(value);
     let has_encoded_seed = raw_has_encoded_seed
-        && has_base64_dangerous_seed(
-            plain_value
-                .bytes()
-                .filter(|byte| !is_base64_ignored_whitespace(*byte)),
-        );
+        && (matches!(plain_value, Cow::Borrowed(_)) || encoded_seed(&plain_value));
     let mut matches = Vec::new();
     if url_limit_exceeded {
         matches.push(URL_SCAN_LIMIT_SENTINEL.to_string());
@@ -123,7 +120,7 @@ fn suspicious_string_matches_impl(value: &str, scan_base64: bool) -> Vec<String>
             continue;
         }
         let lower = plain.to_ascii_lowercase();
-        if plain.contains("__") && contains_magic_method(plain) {
+        if contains_magic_method(&lower) {
             push_unique(&mut matches, "magic method");
         }
 
@@ -168,7 +165,7 @@ fn suspicious_string_matches_impl(value: &str, scan_base64: bool) -> Vec<String>
             push_unique(&mut matches, "hex escape");
         }
         if lower.contains("getattr") {
-            let (targets, nested_getattr) = find_getattr_matches(plain);
+            let (targets, nested_getattr) = find_getattr_matches(&lower);
             for (found, (_, label)) in targets.into_iter().zip(GETATTR_TARGET_PATTERNS) {
                 if found {
                     push_unique(&mut matches, label);
@@ -320,106 +317,80 @@ fn strip_url_spans_with_context(
 
         let step_start = cursor;
         let byte = bytes[cursor];
-        match lex_stack.last().copied() {
-            Some(StringLexFrame::Comment(_)) => {
-                if matches!(byte, b'\r' | b'\n') {
+        use StringLexFrame::{Comment, FormatSpec, FormattedExpression as Expr, String as Quoted};
+        let mut opening = None;
+        match (lex_stack.last_mut(), byte) {
+            (Some(Comment(_) | Quoted(_, 1, _)), b'\r' | b'\n') => {
+                lex_stack.pop();
+            }
+            (Some(Quoted(_, _, true) | FormatSpec), b'{') => {
+                if bytes.get(cursor + 1) == Some(&b'{') {
+                    cursor += 1;
+                } else {
+                    opening = Some(Expr(1, 0));
+                }
+            }
+            (Some(Quoted(_, _, formatted)), b'\\') => {
+                if !*formatted || bytes.get(cursor + 1) != Some(&b'{') {
+                    cursor += if bytes.get(cursor + 1..cursor + 3) == Some(b"\r\n") {
+                        2
+                    } else {
+                        1
+                    };
+                }
+            }
+            (Some(Quoted(delimiter, width, _)), _)
+                if url_quote_closes(bytes, cursor, Some((*delimiter, *width))) =>
+            {
+                cursor += *width - 1;
+                lex_stack.pop();
+            }
+            (Some(FormatSpec), b'}') => {
+                lex_stack.pop();
+                if matches!(lex_stack.last(), Some(Expr(..))) {
                     lex_stack.pop();
                 }
             }
-            Some(StringLexFrame::String(delimiter, width, formatted)) => {
-                if width == 1 && matches!(byte, b'\r' | b'\n') {
-                    lex_stack.pop();
-                } else if formatted && byte == b'{' {
-                    if bytes.get(cursor + 1) == Some(&b'{') {
-                        cursor += 1;
-                    } else {
-                        context_incomplete |= !push_lex_frame(
-                            &mut lex_stack,
-                            StringLexFrame::FormattedExpression(1, 0),
-                        );
-                    }
-                } else if byte == b'\\' {
-                    if !formatted || bytes.get(cursor + 1) != Some(&b'{') {
-                        cursor += if bytes.get(cursor + 1..cursor + 3) == Some(b"\r\n") {
-                            2
-                        } else {
-                            1
-                        };
-                    }
-                } else if url_quote_closes(bytes, cursor, Some((delimiter, width))) {
-                    lex_stack.pop();
+            (Some(Expr(depth, _)), b'{') => *depth += 1,
+            (Some(Expr(_, grouping)), b'(' | b'[') => *grouping += 1,
+            (Some(Expr(_, grouping)), b')' | b']') if *grouping > 0 => *grouping -= 1,
+            (Some(Expr(1, 0)), b':') => opening = Some(FormatSpec),
+            (Some(Expr(1, _)), b'}') => {
+                lex_stack.pop();
+            }
+            (Some(Expr(depth, _)), b'}') => *depth -= 1,
+            (None, b'#') => opening = Some(Comment(!starts_comment(bytes, cursor))),
+            (Some(Expr(..)), b'#') => opening = Some(Comment(false)),
+            (context @ (None | Some(Expr(..))), b'\'' | b'"') => {
+                // Only unquoted text outside expressions has the long-run ambiguity.
+                let run = if context.is_none() {
+                    bytes[cursor..]
+                        .iter()
+                        .take_while(|candidate| **candidate == byte)
+                        .count()
+                } else {
+                    0
+                };
+                if run > 6 {
+                    context_incomplete = true;
+                    cursor += run - 1;
+                } else if let Some((frame, width)) = string_lex_frame_with_lookbehind(
+                    bytes,
+                    cursor,
+                    &lexical_lookbehind,
+                    continuation_trailing_backslash_odd,
+                ) {
+                    opening = Some(frame);
                     cursor += width - 1;
                 }
             }
-            Some(StringLexFrame::FormattedExpression(depth, grouping_depth)) => match byte {
-                b'#' => {
-                    context_incomplete |=
-                        !push_lex_frame(&mut lex_stack, StringLexFrame::Comment(false));
-                }
-                b'\'' | b'"' => {
-                    if let Some((frame, width)) = string_lex_frame_with_lookbehind(
-                        bytes,
-                        cursor,
-                        &lexical_lookbehind,
-                        continuation_trailing_backslash_odd,
-                    ) {
-                        context_incomplete |= !push_lex_frame(&mut lex_stack, frame);
-                        cursor += width - 1;
-                    }
-                }
-                b'{' => set_expr(&mut lex_stack, depth + 1, grouping_depth),
-                b'(' | b'[' => set_expr(&mut lex_stack, depth, grouping_depth + 1),
-                b')' | b']' if grouping_depth > 0 => {
-                    set_expr(&mut lex_stack, depth, grouping_depth - 1)
-                }
-                b':' if depth == 1 && grouping_depth == 0 => {
-                    context_incomplete |=
-                        !push_lex_frame(&mut lex_stack, StringLexFrame::FormatSpec);
-                }
-                b'}' if depth == 1 => {
-                    lex_stack.pop();
-                }
-                b'}' => set_expr(&mut lex_stack, depth - 1, grouping_depth),
-                _ => {}
-            },
-            Some(StringLexFrame::FormatSpec) => match byte {
-                b'{' if bytes.get(cursor + 1) == Some(&b'{') => cursor += 1,
-                b'{' => {
-                    context_incomplete |=
-                        !push_lex_frame(&mut lex_stack, StringLexFrame::FormattedExpression(1, 0));
-                }
-                b'}' => {
-                    lex_stack.pop();
-                    if matches!(
-                        lex_stack.last(),
-                        Some(StringLexFrame::FormattedExpression(..))
-                    ) {
-                        lex_stack.pop();
-                    }
-                }
-                _ => {}
-            },
-            None => {
-                if byte == b'#' {
-                    lex_stack.push(StringLexFrame::Comment(!starts_comment(bytes, cursor)));
-                } else if matches!(byte, b'\'' | b'"') {
-                    let quote_run = bytes[cursor..]
-                        .iter()
-                        .take_while(|candidate| **candidate == byte)
-                        .count();
-                    if quote_run > 6 {
-                        context_incomplete = true;
-                        cursor += quote_run - 1;
-                    } else if let Some((frame, width)) = string_lex_frame_with_lookbehind(
-                        bytes,
-                        cursor,
-                        &lexical_lookbehind,
-                        continuation_trailing_backslash_odd,
-                    ) {
-                        lex_stack.push(frame);
-                        cursor += width - 1;
-                    }
-                }
+            _ => {}
+        }
+        if let Some(frame) = opening {
+            if lex_stack.len() >= MAX_STRING_LEXER_DEPTH {
+                context_incomplete = true;
+            } else {
+                lex_stack.push(frame);
             }
         }
         let base64_feed_end = (cursor + 1).min(next_window_start);
@@ -461,19 +432,6 @@ fn strip_url_spans_with_context(
         context_incomplete,
         next_continuation,
     )
-}
-
-fn push_lex_frame(stack: &mut Vec<StringLexFrame>, frame: StringLexFrame) -> bool {
-    if stack.len() >= MAX_STRING_LEXER_DEPTH {
-        false
-    } else {
-        stack.push(frame);
-        true
-    }
-}
-
-fn set_expr(stack: &mut [StringLexFrame], depth: usize, grouping_depth: usize) {
-    *stack.last_mut().unwrap() = StringLexFrame::FormattedExpression(depth, grouping_depth);
 }
 
 fn string_lex_frame_with_lookbehind(
@@ -1371,126 +1329,68 @@ fn has_literal_padding_boundary(mut chars: impl Iterator<Item = char>) -> bool {
     chars.take(needed).filter(|ch| *ch == padding).count() == needed
 }
 
-fn contains_magic_method(value: &str) -> bool {
-    let chars: Vec<char> = value.chars().collect();
-    for start in 0..chars.len().saturating_sub(3) {
-        if start > 0 && is_python_word_char(chars[start - 1]) {
-            continue;
+fn contains_magic_method(lower: &str) -> bool {
+    // Only a full word can match. Visit its end once, even for runs of underscores.
+    lower.match_indices("__").any(|(start, _)| {
+        let before = &lower[..start];
+        if before.ends_with(is_python_word_char) {
+            return false;
         }
-        if chars[start] != '_' || chars[start + 1] != '_' {
-            continue;
+        let word = &lower[start..];
+        let end = word
+            .find(|ch| !is_python_word_char(ch))
+            .unwrap_or(word.len());
+        if !is_suspicious_magic_method(&word[..end]) {
+            return false;
         }
-        if !chars
-            .get(start + 2)
-            .is_some_and(|ch| ch.is_ascii_alphabetic())
-        {
-            continue;
-        }
-
-        let mut end = start + 3;
-        while end + 1 < chars.len() {
-            if chars[end] == '_' && chars[end + 1] == '_' {
-                let previous = chars[end - 1];
-                let next_is_word = chars
-                    .get(end + 2)
-                    .is_some_and(|next| is_python_word_char(*next));
-                let token = chars[start..=end + 1]
-                    .iter()
-                    .collect::<String>()
-                    .to_ascii_lowercase();
-                if previous.is_ascii_alphabetic()
-                    && !next_is_word
-                    && is_suspicious_magic_method(&token)
-                    && !magic_method_looks_like_prose(&chars, start, end + 2)
-                {
-                    return true;
-                }
-            }
-            if !is_ascii_word_char(chars[end]) {
-                break;
-            }
-            end += 1;
-        }
-    }
-    false
+        let after = &word[end..];
+        let prose = (before.is_empty() || before.ends_with(char::is_whitespace))
+            && after.starts_with(char::is_whitespace)
+            && after
+                .trim_start()
+                .starts_with(|ch: char| ch.is_ascii_alphabetic());
+        !prose
+    })
 }
 
-fn magic_method_looks_like_prose(chars: &[char], start: usize, token_end: usize) -> bool {
-    let before_is_prose_gap = start == 0 || chars[start - 1].is_whitespace();
-    if !before_is_prose_gap {
-        return false;
-    }
-    let mut cursor = token_end;
-    let mut saw_whitespace = false;
-    while chars.get(cursor).is_some_and(|ch| ch.is_whitespace()) {
-        saw_whitespace = true;
-        cursor += 1;
-    }
-    saw_whitespace && chars.get(cursor).is_some_and(|ch| ch.is_ascii_alphabetic())
-}
-
-fn find_getattr_matches(value: &str) -> ([bool; GETATTR_TARGET_PATTERNS.len()], bool) {
-    const GETATTR_LEN: usize = "getattr".len();
-
-    let bytes = value.as_bytes();
-    let mut matches = ([false; GETATTR_TARGET_PATTERNS.len()], false);
-    for (start, keyword) in bytes.windows(GETATTR_LEN).enumerate() {
-        let end = start + GETATTR_LEN;
-        if !keyword.eq_ignore_ascii_case(b"getattr")
-            || start > 0 && is_python_word_byte(bytes[start - 1])
-            || bytes
-                .get(end)
-                .is_some_and(|byte| is_python_word_byte(*byte))
-        {
+fn find_getattr_matches(lower: &str) -> ([bool; GETATTR_TARGET_PATTERNS.len()], bool) {
+    let mut found = [false; GETATTR_TARGET_PATTERNS.len()];
+    let mut nested = false;
+    for (start, keyword) in lower.match_indices("getattr") {
+        if start > 0 && is_python_word_byte(lower.as_bytes()[start - 1]) {
             continue;
         }
-
-        let Some(arguments) = value[end..]
+        let Some(args) = lower[start + keyword.len()..]
             .trim_start()
             .strip_prefix('(')
-            .map(str::trim_start)
         else {
             continue;
         };
-        if arguments
-            .get(..GETATTR_LEN)
-            .is_some_and(|name| name.eq_ignore_ascii_case("getattr"))
-            && arguments[GETATTR_LEN..].trim_start().starts_with('(')
-        {
-            matches.1 = true;
-        }
+        let args = args.trim_start();
+        nested |= args
+            .strip_prefix(keyword)
+            .is_some_and(|tail| tail.trim_start().starts_with('('));
 
-        let argument_end = arguments
-            .find(|ch| !is_python_word_char(ch))
-            .unwrap_or(arguments.len());
-        if argument_end == 0 {
+        let rest = args.trim_start_matches(is_python_word_char);
+        if rest.len() == args.len() {
             continue;
         }
-        let Some(target_literal) = arguments[argument_end..]
-            .trim_start()
-            .strip_prefix(',')
-            .map(str::trim_start)
-        else {
+        let Some(literal) = rest.trim_start().strip_prefix(',').map(str::trim_start) else {
             continue;
         };
-        let Some(quote @ ('\'' | '"')) = target_literal.chars().next() else {
+        let Some(quote @ ('\'' | '"')) = literal.chars().next() else {
             continue;
         };
-        let quoted = &target_literal[1..];
-        let Some(target_end) = quoted.find(quote) else {
+        let Some((name, tail)) = literal[1..].split_once(quote) else {
             continue;
         };
-        if quoted[target_end + 1..].trim_start().starts_with(')') {
-            for (found, (target, _)) in matches.0.iter_mut().zip(GETATTR_TARGET_PATTERNS) {
-                *found |= quoted[..target_end].eq_ignore_ascii_case(target);
+        if tail.trim_start().starts_with(')') {
+            for (hit, &(target, _)) in found.iter_mut().zip(GETATTR_TARGET_PATTERNS) {
+                *hit |= name == target;
             }
         }
     }
-    matches
-}
-
-fn is_ascii_word_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_'
+    (found, nested)
 }
 
 fn is_python_word_char(ch: char) -> bool {
@@ -1555,6 +1455,18 @@ mod tests {
                 "{literal:?}: unexpected matches {matches:?}"
             );
         }
+    }
+
+    #[test]
+    fn magic_methods_use_whole_words_and_preserve_unicode_boundaries() {
+        assert_string_match(".__REDUCE__()", "magic method");
+        assert_no_string_matches(&[
+            "β__reduce__",
+            "__reduce__α",
+            "__reduce__ examples",
+            "___reduce__",
+        ]);
+        assert!(!contains_magic_method(&format!("__a{}", "_".repeat(8192))));
     }
 
     #[test]
