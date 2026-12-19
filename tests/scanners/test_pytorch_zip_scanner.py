@@ -1830,6 +1830,24 @@ def test_wide_rng_state_tuple_preserves_storage_id_validation(use_as_persistent_
     assert parsed.all_persistent_ids_are_pytorch_storage is (not use_as_persistent_id)
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"P('storage', <class 'torch.FloatStorage'>, '0', 'cpu', -1)\n.",
+        b"P('storage', <class 'torch.FloatStorage'>, '0', 'cpu')\n.",
+        _pytorch_storage_persistent_id_payload("0", size_opcode=b"\x88"),  # bool is not an element count
+        _pytorch_storage_persistent_id_payload("0", size_opcode=b"K\x01K\x02"),
+    ],
+)
+def test_invalid_storage_sizes_keep_key_without_granting_trust(payload: bytes) -> None:
+    parsed = PyTorchZipScanner._trusted_storage_keys_from_pickle_bytes(payload, {"0"})
+    assert parsed.parse_complete
+    assert parsed.referenced_keys == {"0"}
+    assert not parsed.storage_refs_by_key
+    assert not parsed.all_persistent_ids_are_pytorch_storage
+    assert not PyTorchZipScanner._trusted_storage_keys_from_pickle_bytes(payload, {"1"}).referenced_keys
+
+
 def test_pickle_coverage_is_attributed_to_the_referenced_storage_member(tmp_path: Path) -> None:
     blob = b"cos\nsystem\n."
     result = _scan_referenced_float_storage_blob(tmp_path, "embedded.pt", blob)
@@ -20779,6 +20797,27 @@ def test_ordinary_archive_skips_torchscript_storage_probes(tmp_path: Path, monke
             members["model/data.pkl"],
             picklescan_api._declared_torchscript_global_positions,
         )
+
+
+@pytest.mark.parametrize("scanner_only", [False, True])
+def test_protocol0_storage_reference_override_preserves_executable_alerts(tmp_path: Path, scanner_only: bool) -> None:
+    class RejectStorageScanner(PyTorchZipScanner):
+        @classmethod
+        def _storage_ref_from_protocol0_persid_text(
+            cls, pid_text: Any, trusted_storage_keys: set[str] | None = None
+        ) -> None:
+            return None
+
+    path = tmp_path / "checkpoint.pt"
+    metadata = b"P('storage', <class 'torch.FloatStorage'>, '0', 'cpu', 4)\n."
+    _write_referenced_float_storage(path, b"\x7fELF\x02\x01\x01" + bytes(9), metadata=metadata)
+    config = {"scanners": ["pytorch_zip"]} if scanner_only else {}
+    result = RejectStorageScanner(config=config).scan(str(path))
+
+    assert any(issue.rule_code == "S502" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+    assert not any(check.details.get("trusted_pytorch_archive_context") for check in result.checks)
+    if not scanner_only:
+        assert any(issue.rule_code == "S212" and issue.severity == IssueSeverity.WARNING for issue in result.issues)
 
 
 @pytest.mark.parametrize("member", ["archive/data/0", "archive/extra"])

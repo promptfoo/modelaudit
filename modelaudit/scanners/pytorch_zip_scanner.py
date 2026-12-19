@@ -7992,74 +7992,72 @@ class PyTorchZipScanner(BaseScanner):
     _parse_pytorch_storage_element_count_text = staticmethod(_picklescan_api._parse_pytorch_storage_element_count_text)
 
     @classmethod
+    def _parse_storage_id(
+        cls, pid: Any, trusted_storage_keys: set[str] | None, *, protocol0: bool, key_only: bool = False
+    ) -> tuple[str, _PytorchStorageRef] | str | None:
+        """Return a proven reference, a structural key with no size proof, or no storage evidence."""
+        fields = None
+        if protocol0:
+            text = cls._coerce_pickle_string_arg(pid)
+            fields = cls._split_protocol0_persid_fields(text) if text is not None else None
+            if fields is None or (len(fields) < 4 if key_only else len(fields) != 5):
+                return None
+            if cls._quoted_protocol0_field_value(fields[0]) != "storage":
+                return None
+            kind = fields[1]
+            if not kind.startswith("<class '") or not kind.endswith("'>"):
+                return None
+            module, separator, name = kind[len("<class '") : -len("'>")].rpartition(".")
+            if not separator:
+                return None
+            key = cls._quoted_protocol0_field_value(fields[2])
+            location = cls._quoted_protocol0_field_value(fields[3])
+        else:
+            if not isinstance(pid, tuple) or len(pid) < 4 or pid[0] != "storage":
+                return None
+            if not isinstance(pid[1], _PickleGlobalRef):
+                return None
+            module, name = pid[1].module, pid[1].name
+            key = cls._coerce_pickle_string_arg(pid[2])
+            location = cls._coerce_pickle_string_arg(pid[3])
+
+        if (module, name) not in _PYTORCH_STORAGE_GLOBALS or location is None:
+            return None
+        if key is None or not cls._is_ascii_decimal_digits(key):
+            return None
+        if trusted_storage_keys is not None and key not in trusted_storage_keys:
+            return None
+
+        # Keep malformed sizes visible to coverage checks without treating them as trusted storage.
+        if fields is not None:
+            if key_only:
+                return key
+            size = cls._parse_pytorch_storage_element_count_text(fields[4])
+            if size is None:
+                return key
+        else:
+            size = pid[4] if len(pid) == 5 else None
+            if (
+                not isinstance(size, int)
+                or isinstance(size, bool)
+                or not 0 <= size <= _PYTORCH_STORAGE_TRUST_MAX_TENSOR_INDEX
+            ):
+                return key
+        return key, _PytorchStorageRef(module, name, location, size, _PYTORCH_STORAGE_ITEM_SIZES.get(name))
+
+    @classmethod
     def _storage_ref_from_protocol0_persid_text(
-        cls,
-        pid_text: Any,
-        trusted_storage_keys: set[str] | None = None,
+        cls, pid_text: Any, trusted_storage_keys: set[str] | None = None
     ) -> tuple[str, _PytorchStorageRef] | None:
-        text = cls._coerce_pickle_string_arg(pid_text)
-        if text is None:
-            return None
-        fields = cls._split_protocol0_persid_fields(text)
-        if fields is None or len(fields) != 5:
-            return None
-        if cls._quoted_protocol0_field_value(fields[0]) != "storage":
-            return None
-        storage_type_field = fields[1]
-        if not storage_type_field.startswith("<class '") or not storage_type_field.endswith("'>"):
-            return None
-        module, separator, name = storage_type_field[len("<class '") : -len("'>")].rpartition(".")
-        if not separator or (module, name) not in _PYTORCH_STORAGE_GLOBALS:
-            return None
-        storage_key = cls._quoted_protocol0_field_value(fields[2])
-        if storage_key is None or not cls._is_ascii_decimal_digits(storage_key):
-            return None
-        if trusted_storage_keys is not None and storage_key not in trusted_storage_keys:
-            return None
-        if cls._quoted_protocol0_field_value(fields[3]) is None:
-            return None
-        element_count = cls._parse_pytorch_storage_element_count_text(fields[4])
-        if element_count is None:
-            return None
-        return (
-            storage_key,
-            _PytorchStorageRef(
-                module=module,
-                name=name,
-                location=cls._quoted_protocol0_field_value(fields[3]) or "",
-                element_count=element_count,
-                item_size=_PYTORCH_STORAGE_ITEM_SIZES.get(name),
-            ),
-        )
+        parsed = cls._parse_storage_id(pid_text, trusted_storage_keys, protocol0=True)
+        return parsed if isinstance(parsed, tuple) else None
 
     @classmethod
     def _structural_storage_key_from_protocol0_persid_text(
-        cls,
-        pid_text: Any,
-        trusted_storage_keys: set[str] | None = None,
+        cls, pid_text: Any, trusted_storage_keys: set[str] | None = None
     ) -> str | None:
-        text = cls._coerce_pickle_string_arg(pid_text)
-        if text is None:
-            return None
-        fields = cls._split_protocol0_persid_fields(text)
-        if fields is None or len(fields) < 4:
-            return None
-        if cls._quoted_protocol0_field_value(fields[0]) != "storage":
-            return None
-        storage_type_field = fields[1]
-        if not storage_type_field.startswith("<class '") or not storage_type_field.endswith("'>"):
-            return None
-        module, separator, name = storage_type_field[len("<class '") : -len("'>")].rpartition(".")
-        if not separator or (module, name) not in _PYTORCH_STORAGE_GLOBALS:
-            return None
-        storage_key = cls._quoted_protocol0_field_value(fields[2])
-        if storage_key is None or not cls._is_ascii_decimal_digits(storage_key):
-            return None
-        if trusted_storage_keys is not None and storage_key not in trusted_storage_keys:
-            return None
-        if cls._quoted_protocol0_field_value(fields[3]) is None:
-            return None
-        return storage_key
+        parsed = cls._parse_storage_id(pid_text, trusted_storage_keys, protocol0=True, key_only=True)
+        return parsed if isinstance(parsed, str) else None
 
     @classmethod
     def _storage_key_from_protocol0_persid_text(
@@ -8105,61 +8103,6 @@ class PyTorchZipScanner(BaseScanner):
                 and len(memo) <= _PYTORCH_STORAGE_TRUST_MAX_MEMO_ENTRIES
                 and len(referenced_keys) <= _PYTORCH_STORAGE_TRUST_MAX_REFERENCED_KEYS
             )
-
-        def storage_ref_from_pid(pid: Any) -> tuple[str, _PytorchStorageRef] | None:
-            if not isinstance(pid, tuple) or len(pid) != 5:
-                return None
-            if pid[0] != "storage":
-                return None
-            storage_type = pid[1]
-            if not (
-                isinstance(storage_type, _PickleGlobalRef)
-                and (storage_type.module, storage_type.name) in _PYTORCH_STORAGE_GLOBALS
-            ):
-                return None
-            storage_key = cls._coerce_pickle_string_arg(pid[2])
-            if storage_key is None or not cls._is_ascii_decimal_digits(storage_key):
-                return None
-            if trusted_storage_keys is not None and storage_key not in trusted_storage_keys:
-                return None
-            if cls._coerce_pickle_string_arg(pid[3]) is None:
-                return None
-            storage_size = pid[4]
-            if (
-                not isinstance(storage_size, int)
-                or isinstance(storage_size, bool)
-                or storage_size < 0
-                or storage_size > _PYTORCH_STORAGE_TRUST_MAX_TENSOR_INDEX
-            ):
-                return None
-            return (
-                storage_key,
-                _PytorchStorageRef(
-                    module=storage_type.module,
-                    name=storage_type.name,
-                    location=cls._coerce_pickle_string_arg(pid[3]) or "",
-                    element_count=storage_size,
-                    item_size=_PYTORCH_STORAGE_ITEM_SIZES.get(storage_type.name),
-                ),
-            )
-
-        def structural_storage_key_from_pid(pid: Any) -> str | None:
-            if not isinstance(pid, tuple) or len(pid) < 4:
-                return None
-            if pid[0] != "storage":
-                return None
-            storage_type = pid[1]
-            if not (
-                isinstance(storage_type, _PickleGlobalRef)
-                and (storage_type.module, storage_type.name) in _PYTORCH_STORAGE_GLOBALS
-            ):
-                return None
-            storage_key = cls._coerce_pickle_string_arg(pid[2])
-            if storage_key is None or not cls._is_ascii_decimal_digits(storage_key):
-                return None
-            if trusted_storage_keys is not None and storage_key not in trusted_storage_keys:
-                return None
-            return storage_key if cls._coerce_pickle_string_arg(pid[3]) is not None else None
 
         try:
             for opcode_count, (opcode, arg, _pos) in enumerate(pickletools.genops(pickle_data), start=1):
@@ -8242,27 +8185,24 @@ class PyTorchZipScanner(BaseScanner):
                         stack.append(stack[-1])
                 elif opcode_name in {"BINPERSID", "PERSID"}:
                     if opcode_name == "BINPERSID":
-                        pid = stack.pop() if stack else None
-                        storage_ref = storage_ref_from_pid(pid)
+                        parsed = cls._parse_storage_id(
+                            stack.pop() if stack else None, trusted_storage_keys, protocol0=False
+                        )
                     else:
-                        storage_ref = cls._storage_ref_from_protocol0_persid_text(arg, trusted_storage_keys)
-                    if storage_ref is not None:
-                        storage_key, ref = storage_ref
+                        # Honor scanner-specific trust decisions before collecting structural evidence.
+                        parsed = cls._storage_ref_from_protocol0_persid_text(arg, trusted_storage_keys)
+                        if parsed is None:
+                            parsed = cls._structural_storage_key_from_protocol0_persid_text(arg, trusted_storage_keys)
+                    if isinstance(parsed, tuple):
+                        storage_key, ref = parsed
                         referenced_keys.add(storage_key)
                         existing_ref = storage_refs_by_key.get(storage_key)
                         if existing_ref is not None and existing_ref != ref:
                             all_persistent_ids_are_pytorch_storage = False
                         storage_refs_by_key[storage_key] = ref
                     else:
-                        if opcode_name == "BINPERSID":
-                            structural_key = structural_storage_key_from_pid(pid)
-                        else:
-                            structural_key = cls._structural_storage_key_from_protocol0_persid_text(
-                                arg,
-                                trusted_storage_keys,
-                            )
-                        if structural_key is not None:
-                            referenced_keys.add(structural_key)
+                        if parsed is not None:
+                            referenced_keys.add(parsed)
                         all_persistent_ids_are_pytorch_storage = False
                     stack.append(None)
                 else:
