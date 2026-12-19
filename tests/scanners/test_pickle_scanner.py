@@ -418,6 +418,25 @@ def test_legacy_pytorch_storage_records_reject_zip_style_five_field_id() -> None
     assert pickle_scanner._legacy_pytorch_storage_records(payload, ("0",)) is None
 
 
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (b"(V1\nlV10\na(V2\nV3\ne.", ("1", "10", "2", "3")),
+        (b"]M\x01\x00a.", None),  # integer instead of a decimal string
+        (b"]V1\na(V1\ne.", None),  # duplicate across batches
+        (b"]V2\naV10\na.", None),  # numeric but not lexicographic order
+        (b"]((V1\nle.", None),  # nested list
+        (b"](V1\na.", None),  # unmatched MARK
+        (b"]cos\nsystem\na.", None),
+        (b"]p0\nV1\np0\na.", None),  # invalid memo overwrite
+    ],
+)
+def test_legacy_pytorch_storage_keys_require_flat_ordered_strings(
+    data: bytes, expected: tuple[str, ...] | None
+) -> None:
+    assert pickle_scanner._legacy_pytorch_storage_keys(data) == expected
+
+
 def test_legacy_pytorch_storage_key_parser_stops_at_opcode_budget() -> None:
     append_count = pickle_scanner._PYTORCH_LEGACY_MAX_CONTROL_OPCODES // 2
     payload = b"\x80\x02]" + ((_binunicode(b"0") + b"a") * append_count) + b"."
@@ -2451,6 +2470,21 @@ def test_root_legacy_metadata_detectors_preserve_import_only_and_main_build_rule
     assert any("__main__.CustomModel" in issue.message for issue in result.issues)
 
 
+@pytest.mark.parametrize(("suppress", "expected"), [(set(), "S206"), ({"S206"}, "S207")])
+def test_legacy_import_deduplication_only_counts_emitted_issues(
+    monkeypatch: pytest.MonkeyPatch, suppress: set[str], expected: str
+) -> None:
+    from modelaudit.config import ModelAuditConfig
+
+    monkeypatch.setattr("modelaudit.config.get_config", lambda: ModelAuditConfig(suppress=suppress))
+    result = ScanResult(scanner_name="pickle")
+    reference = {"import_reference": "__main__.__dict__", "module": "__main__", "name": "__dict__", "opcode": "GLOBAL"}
+    result.metadata["import_references"] = [dict(reference, position=p) for p in (1, 42)]
+    PickleScanner()._add_root_legacy_metadata_detectors(result, "model.pkl")
+
+    assert [(issue.rule_code, issue.location) for issue in result.issues] == [(expected, "model.pkl (pos 1)")]
+
+
 def test_scan_stream_preserves_copyreg_extension_reduce_detection() -> None:
     payload = b"\x80\x04\x82\x01)R."
 
@@ -3825,6 +3859,21 @@ def test_legacy_pytorch_storage_pid_downgrades_wrapped_parser_layout_storage_imp
     assert result.issues == []
     assert result.metadata["pickle_verdict"] == "clean"
     assert any(check.details.get("pytorch_storage_import_reference") is True for check in result.checks)
+
+
+@pytest.mark.parametrize("position", [None, False, 8, "0"])
+def test_legacy_pytorch_import_requires_every_occurrence_to_be_trusted(position: object) -> None:
+    result = ScanResult("pickle")
+    result.metadata["import_references"] = [
+        {"import_reference": "torch.ByteStorage", "position": pos} for pos in (0, position, 0)
+    ]
+    _add_byte_storage_global_call_graph_finding(result, location="legacy.pt")
+    layout = _legacy_byte_storage_layout(("0",), storage_type_position=0)
+
+    PickleScanner._downgrade_legacy_pytorch_storage_persistent_ids(result, layout)
+
+    assert result.issues[0].rule_code == "DANGEROUS_CALL_GRAPH"
+    assert result.checks[0].status == CheckStatus.FAILED
 
 
 def test_legacy_pytorch_storage_pid_downgrades_duplicate_same_position_storage_import_call_graph() -> None:
