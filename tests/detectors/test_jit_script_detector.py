@@ -8790,6 +8790,51 @@ class TestJITScriptDetector:
         prefix = f"q = {prefix_expr}\n    "
         _assert_benign_body_no_builtin(prefix + write + "\n    return q[0](value)")
 
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "q.append(eval)",
+            "q.insert(-1, eval)",
+            "q.reverse(); q.append(eval)",
+            "q.extend([eval])",
+            "q += [eval]",
+            "p = []; p.extend(q); q = p; q.append(eval)",
+            "_, *q = q; q.append(eval)",
+            "def run(cb, *rest): cb('0')\nrun(*q, eval)",
+        ],
+    )
+    def test_unindexed_sequences_do_not_shift_later_callbacks(self, body: str) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        # Insufficient to index 17 slots, but enough to index a later small write.
+        visitor = _DangerousBuiltinCallVisitor({"eval", "exec"}, limits=set())
+        visitor.work.index_entries = 4
+        source = f"q = [{'len,' * 17}]\n{body}\nq[0]('0')\nexec('0')"
+        visitor.visit(ast.parse(source))
+        assert visitor.limits == {"jit_sequence_work_limit"}
+        assert visitor.findings == {"exec"}
+
+    def test_clear_reestablishes_an_empty_sequence_after_a_declined_read(self) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+        visitor.work.index_entries = 0
+        source = f"q = [{'len,' * 17}]\nq.reverse()\nq.clear()\nq.append(eval)\nq[0]('0')"
+        visitor.visit(ast.parse(source))
+        assert visitor.limits == {"jit_sequence_work_limit"}
+        assert visitor.findings == {"eval"}
+
+    def test_unreadable_slots_preserve_a_known_length_across_reversal(self) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        for index in (0, -1):
+            visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+            visitor.work.index_entries = 0
+            # Small snapshots still establish the length without a cached index.
+            visitor.visit(ast.parse(f"q = [len, len]\nq.reverse()\nq.append(eval)\nq[{index}]('0')"))
+            assert visitor.limits == {"jit_sequence_work_limit"}
+            assert visitor.findings == ({"eval"} if index == -1 else set())
+
     def test_append_to_list_constructor_preserves_known_tail(self) -> None:
         _assert_eval_body_detected("q = list(range(0))\n    q.append(eval)\n    return q[-1](value)")
         _assert_benign_body_no_builtin("q = list(range(0))\n    q.append(len)\n    return q[-1](value)")
