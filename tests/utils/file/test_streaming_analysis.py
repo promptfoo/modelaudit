@@ -974,8 +974,21 @@ def test_streaming_size_arithmetic_does_not_wrap(
 
 def test_streaming_cap_does_not_wrap_while_comparing_probe_size(monkeypatch: pytest.MonkeyPatch) -> None:
     class SignedLimit(int):
+        @staticmethod
+        def _signed(other: int) -> int:
+            return (other + 128) % 256 - 128
+
         def __gt__(self, other: int) -> bool:
-            return int(self) > (other + 128) % 256 - 128
+            return int(self) > self._signed(other)
+
+        def __ge__(self, other: int) -> bool:
+            return int(self) >= self._signed(other)
+
+        def __le__(self, other: int) -> bool:
+            return int(self) <= self._signed(other)
+
+        def __lt__(self, other: int) -> bool:
+            return int(self) < self._signed(other)
 
     reads = _mock_s3_reads(monkeypatch, size=127, payload=b"x" * 127)
     result, complete = streaming.stream_analyze_file(
@@ -986,6 +999,17 @@ def test_streaming_cap_does_not_wrap_while_comparing_probe_size(monkeypatch: pyt
     assert not complete
 
 
+def test_streaming_never_scans_a_provider_overread(monkeypatch: pytest.MonkeyPatch) -> None:
+    filesystem = MagicMock()
+    filesystem.info.return_value = {"size": 9}
+    filesystem.open.return_value.__enter__.return_value.read.return_value = b"123456789"
+    monkeypatch.setattr(fsspec, "filesystem", lambda *args, **kwargs: filesystem)
+    scanner = RecordingStreamScanner()
+    result, complete = streaming.stream_analyze_file("s3://bucket/model.pkl", scanner, max_bytes=4)
+    assert scanner.seen_size == 4
+    assert result is not None and not complete and not result.metadata["bytes_complete"]
+
+
 def test_streaming_consumes_eof_probe_once(monkeypatch: pytest.MonkeyPatch) -> None:
     checked = False
 
@@ -993,7 +1017,7 @@ def test_streaming_consumes_eof_probe_once(monkeypatch: pytest.MonkeyPatch) -> N
         def __bool__(self) -> bool:
             nonlocal checked
             if checked:
-                raise ValueError("probe already consumed")
+                raise TypeError("probe already consumed")
             checked = True
             return bool(len(self))
 
