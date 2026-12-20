@@ -1748,20 +1748,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             )
         return repeated or _UntrackedSequence(new_length)
 
-    @classmethod
-    def _container_path_element_matches(cls, element: object, key: object) -> bool:
-        if (
-            isinstance(element, tuple)
-            and len(element) == 3
-            and element[0] == cls._SEQUENCE_INDEX_MARKER
-            and isinstance(element[1], int)
-            and isinstance(element[2], int)
-            and isinstance(key, int)
-        ):
-            index = key if key >= 0 else element[2] + key
-            return element[1] == index
-        return element == key
-
     def _matching_roots(self, index: _PathIndex, key: object) -> list[object]:
         # Flat sequences have a single length. Branches can also carry dictionary
         # keys and sequences of different lengths, particularly for negative indices.
@@ -4282,32 +4268,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             node = node.body if truth else node.orelse
         if isinstance(node, ast.NamedExpr):
             node = node.target
-        if isinstance(node, ast.Name):
-            identity = self._lookup_container_identity(node.id)
-        elif isinstance(node, (ast.List, ast.Tuple, ast.Dict)):
-            identity = self._new_container_identity(
-                mutable_sequence=isinstance(node, ast.List), mutable_mapping=isinstance(node, ast.Dict)
-            )
-            children = self._literal_argument_references(node)
-            if children:
+        if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript, ast.List, ast.Tuple, ast.Dict)):
+            identity = self._container_expression_identity(node)
+        else:
+            call = self._evaluated_calls[-1].get(node)
+            identity = call.return_identity if call is not None else None
+        if identity is not None:
+            if isinstance(node, (ast.List, ast.Tuple, ast.Dict)) and (
+                children := self._literal_argument_references(node)
+            ):
                 self._argument_children[identity] = {
                     slot: (child, *self._argument_contents[child]) for slot, child in children.items()
                 }
-        elif (call := self._evaluated_calls[-1].get(node)) is not None:
-            identity = call.return_identity
-        elif isinstance(node, ast.Subscript) and isinstance(node.value, (ast.List, ast.Tuple, ast.Dict)):
-            known, index = self._constant_container_key(node.slice)
-            identity = next(
-                (
-                    child
-                    for slot, child in self._literal_argument_references(node.value).items()
-                    if known and len(slot) == 1 and self._container_path_element_matches(slot[0], index)
-                ),
-                None,
-            )
-        else:
-            identity = None
-        if identity is not None:
             references[key] = identity
             self._argument_contents[identity] = binding[2], binding[3]
         else:
@@ -4338,7 +4310,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     self._report_work_limit()
                     continue
                 children.update(self._literal_argument_references(value, path))
-            elif isinstance(value, ast.Name) and (child := self._slot_identity(value, capture=True)) is not None:
+            elif (child := self._slot_identity(value, capture=True)) is not None:
                 children[path] = child
         return children
 

@@ -250,6 +250,9 @@ def test_indexed_callback_transfers(body: str, control: bool) -> None:
 @pytest.mark.parametrize(
     "body",
     [
+        "def change(x): x.reverse()\nq = [p.copy()]; change(q[0]); q[0][0]('0')",
+        "def change(x): x.reverse()\nq = {'key': [p]}; change(x=q['key'][-1]); p[0]('0')",
+        "def change(x): x[0].reverse()\nq = [p]; change([q[0]]); q[0][0]('0')",
         "q = select([p][0], p.reverse())\nq[0]('0')",
         "q = select([p, p[:]], p.reverse())[1]\nq[1]('0')",
         "q = select(select([p], None), p.reverse())[0]\nq[0]('0')",
@@ -10331,15 +10334,15 @@ class TestJITScriptDetector:
             assert limits == {"jit_sequence_work_limit"}
 
     def test_sequence_mutation_does_not_rescan_each_prefix(self) -> None:
-        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor, _PathIndex
 
         class CountingVisitor(_DangerousBuiltinCallVisitor):
             comparisons = 0
 
-            @classmethod
-            def _container_path_element_matches(cls, element: object, key: object) -> bool:
-                cls.comparisons += 1
-                return super()._container_path_element_matches(element, key)
+            def _path_index(self, container: Mapping[tuple[object, ...], object]) -> _PathIndex:
+                if id(container) not in self._path_indexes:
+                    self.comparisons += len(container)
+                return super()._path_index(container)
 
         visitor = CountingVisitor({"eval"})
         size = 32
