@@ -149,3 +149,9 @@ def test_validate_patterns_with_invalid_entries(monkeypatch: pytest.MonkeyPatch)
     assert "Builtin name must be string: 123" in warnings
     assert "Opcode name must be string: 123" in warnings
     assert "Binary code pattern must be bytes: 'eval('" in warnings
+
+
+def test_validate_patterns_checks_newly_registered_cves(monkeypatch: pytest.MonkeyPatch) -> None:
+    info = next(iter(suspicious_symbols.CVE_COMBINED_PATTERNS.values()))
+    monkeypatch.setitem(suspicious_symbols.CVE_COMBINED_PATTERNS, "CVE-test", {**info, "patterns": ["["]})
+    assert any(warning.startswith("Invalid regex pattern '['") for warning in validate_patterns())
