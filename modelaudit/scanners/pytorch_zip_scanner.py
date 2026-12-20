@@ -23,6 +23,7 @@ from collections.abc import Callable, Container, Iterator, Mapping
 from contextlib import suppress
 from copy import copy, deepcopy
 from dataclasses import dataclass
+from functools import partial
 from itertools import chain, islice
 from pathlib import Path
 from typing import Any, ClassVar, Literal
@@ -62,7 +63,7 @@ from ..utils.repository_context import (
     safetensors_alternative_filenames_for_member,
 )
 from ._archive_config import get_archive_depth
-from ._archive_locations import rewrite_extracted_member_location
+from ._archive_locations import DEFAULT_CRITICAL_SYSTEM_PATHS, rewrite_nested_member
 from ._evidence_redaction import redact_evidence_string, redact_untrusted_error_message
 from ._pickle_memo import _coerce_memo_key
 from .archive_dispatch import NESTED_SCAN_CALLBACK_CONFIG_KEY, scan_nested_file
@@ -447,19 +448,7 @@ _PYTORCH_STORAGE_REDACTED_BINPERSID_PREVIEW = re.compile(
     r", str_span\(len=(?P<key_len>[0-9]+)\), str_span\(len=(?P<device_len>[0-9]+)\), int:(?P<size>[0-9]+)\)$"
 )
 _ZIP_LOCAL_FILE_SIGNATURES: tuple[bytes, ...] = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
-CRITICAL_SYSTEM_PATHS: tuple[str, ...] = (
-    "/etc",
-    "/bin",
-    "/usr",
-    "/var",
-    "/lib",
-    "/boot",
-    "/sys",
-    "/proc",
-    "/dev",
-    "/sbin",
-    "C:\\Windows",
-)
+CRITICAL_SYSTEM_PATHS = DEFAULT_CRITICAL_SYSTEM_PATHS
 _WINDOWS_RESERVED_DEVICE_NAMES: frozenset[str] = frozenset(
     {"CON", "PRN", "AUX", "NUL"} | {f"COM{index}" for index in range(1, 10)} | {f"LPT{index}" for index in range(1, 10)}
 )
@@ -1077,6 +1066,12 @@ class PyTorchZipScanner(BaseScanner):
         """Return the first matching ZipInfo entry for a member name, or None."""
         return find_zip_entry(entries, member_name)
 
+    def _prefix_reader(
+        self, zip_file: zipfile.ZipFile, entry: zipfile.ZipInfo, phase: str, result: ScanResult
+    ) -> Callable[[int], bytes]:
+        # A short probe can install the reader used for longer reads.
+        return lambda limit: self._read_member_prefix(zip_file, entry, limit, phase=phase, result=result)
+
     def _read_member_prefix(
         self,
         zip_file: zipfile.ZipFile,
@@ -1300,7 +1295,7 @@ class PyTorchZipScanner(BaseScanner):
         safe_entries: list[zipfile.ZipInfo] = []
         seen_entries: dict[str, zipfile.ZipInfo] = {}
         path_traversal_found = False
-        symlink_issues_found = False
+        symlink_seen = False
         compression_issues_found = False
         duplicate_entry_collisions_found = False
         temp_base = os.path.join(tempfile.gettempdir(), "extract")
@@ -1416,59 +1411,26 @@ class PyTorchZipScanner(BaseScanner):
                 path_traversal_found = True
                 continue
 
-            # Check for symlinks (ZIP slip variant attack)
-            is_symlink = _is_zip_symlink(info)
-            if is_symlink:
-                scan_symlink_content = True
+            if _is_zip_symlink(info):
+                symlink_seen = True
+                target_complete = False
+                target_class = "invalid"
+                rule_code: str | None = "S406"
+                sizes: dict[str, int] = {}
                 if info.file_size > self.MAX_SYMLINK_TARGET_BYTES:
-                    result.add_check(
-                        name="Symlink Safety Validation",
-                        passed=False,
-                        message=f"Symlink {name} has an invalid target that exceeds the maximum length",
-                        severity=IssueSeverity.CRITICAL,
-                        rule_code="S406",
-                        location=f"{path}:{name}",
-                        details={
-                            "entry": name,
-                            "target": "<oversized>",
-                            "target_class": "invalid",
-                            "target_size": info.file_size,
-                            "max_target_size": self.MAX_SYMLINK_TARGET_BYTES,
-                        },
-                    )
-                    scan_symlink_content = False
+                    safe_target = "<oversized>"
+                    message = f"Symlink {name} has an invalid target that exceeds the maximum length"
+                    sizes = {"target_size": info.file_size, "max_target_size": self.MAX_SYMLINK_TARGET_BYTES}
                 elif info.compress_size > self.MAX_SYMLINK_TARGET_COMPRESSED_BYTES:
-                    result.add_check(
-                        name="Symlink Safety Validation",
-                        passed=False,
-                        message=f"Symlink {name} has an invalid target with excessive compressed input",
-                        severity=IssueSeverity.CRITICAL,
-                        rule_code="S406",
-                        location=f"{path}:{name}",
-                        details={
-                            "entry": name,
-                            "target": "<compressed-input-too-large>",
-                            "target_class": "invalid",
-                            "compressed_size": info.compress_size,
-                            "max_compressed_size": self.MAX_SYMLINK_TARGET_COMPRESSED_BYTES,
-                        },
-                    )
-                    scan_symlink_content = False
+                    safe_target = "<compressed-input-too-large>"
+                    message = f"Symlink {name} has an invalid target with excessive compressed input"
+                    sizes = {
+                        "compressed_size": info.compress_size,
+                        "max_compressed_size": self.MAX_SYMLINK_TARGET_COMPRESSED_BYTES,
+                    }
                 elif not self._zip_payload_bounds_match(zip_file, info):
-                    result.add_check(
-                        name="Symlink Safety Validation",
-                        passed=False,
-                        message=f"Symlink {name} has inconsistent ZIP payload bounds",
-                        severity=IssueSeverity.CRITICAL,
-                        rule_code="S406",
-                        location=f"{path}:{name}",
-                        details={
-                            "entry": name,
-                            "target": "<inconsistent-zip-metadata>",
-                            "target_class": "invalid",
-                        },
-                    )
-                    scan_symlink_content = False
+                    safe_target = "<inconsistent-zip-metadata>"
+                    message = f"Symlink {name} has inconsistent ZIP payload bounds"
                 else:
                     try:
                         target, target_complete = self._read_symlink_target(zip_file, info, result)
@@ -1491,82 +1453,50 @@ class PyTorchZipScanner(BaseScanner):
                                 "scan_outcome_reason": reason,
                             },
                         )
-                        scan_symlink_content = False
-                    else:
-                        safe_target = redact_evidence_string(target, max_chars=1024)
-                        if not target_complete:
-                            result.add_check(
-                                name="Symlink Safety Validation",
-                                passed=False,
-                                message=f"Symlink {name} has an invalid target that exceeds the maximum length",
-                                severity=IssueSeverity.CRITICAL,
-                                rule_code="S406",
-                                location=f"{path}:{name}",
-                                details={"entry": name, "target": safe_target, "target_class": "invalid"},
-                            )
-                            scan_symlink_content = False
-                        elif not target or "\x00" in target:
-                            invalid_reason = "empty" if not target else "contains a NUL byte"
-                            result.add_check(
-                                name="Symlink Safety Validation",
-                                passed=False,
-                                message=f"Symlink {name} has an invalid target that {invalid_reason}",
-                                severity=IssueSeverity.CRITICAL,
-                                rule_code="S406",
-                                location=f"{path}:{name}",
-                                details={"entry": name, "target": safe_target, "target_class": "invalid"},
-                            )
-                        elif _targets_windows_reserved_device(target):
-                            result.add_check(
-                                name="Symlink Safety Validation",
-                                passed=False,
-                                message=f"Symlink {name} targets a reserved Windows device name",
-                                severity=IssueSeverity.CRITICAL,
-                                rule_code="S406",
-                                location=f"{path}:{name}",
-                                details={"entry": name, "target": safe_target, "target_class": "invalid"},
-                            )
-                        else:
-                            _target_resolved, target_safe = self._resolve_symlink_target(
-                                target,
-                                resolved_name=resolved_name,
-                                extraction_root=temp_base,
-                            )
-                            normalized_absolute_target = posixpath.normpath(target.replace("\\", "/"))
-                            targets_critical_system_path = is_absolute_archive_path(target) and is_critical_system_path(
-                                normalized_absolute_target,
-                                CRITICAL_SYSTEM_PATHS,
-                            )
-                            if not target_safe:
-                                if targets_critical_system_path:
-                                    message = f"Symlink {name} points to critical system path: {safe_target}"
-                                    target_class = "critical_system_path"
-                                    rule_code = "S408"
-                                else:
-                                    message = f"Symlink {name} resolves outside extraction directory"
-                                    target_class = "external"
-                                    rule_code = "S406"
-                                result.add_check(
-                                    name="Symlink Safety Validation",
-                                    passed=False,
-                                    message=message,
-                                    severity=IssueSeverity.CRITICAL,
-                                    rule_code=rule_code,
-                                    location=f"{path}:{name}",
-                                    details={"entry": name, "target": safe_target, "target_class": target_class},
-                                )
-                            else:
-                                result.add_check(
-                                    name="Symlink Safety Validation",
-                                    passed=True,
-                                    message=f"Symlink {name} is safe",
-                                    location=f"{path}:{name}",
-                                    rule_code=None,
-                                    details={"entry": name, "target": safe_target, "target_class": "safe"},
-                                )
+                        continue
 
-                symlink_issues_found = True
-                if not scan_symlink_content:
+                    safe_target = redact_evidence_string(target, max_chars=1024)
+                    target_complete = bool(target_complete)
+                    if not target_complete:
+                        message = f"Symlink {name} has an invalid target that exceeds the maximum length"
+                    elif not target or "\x00" in target:
+                        invalid_reason = "empty" if not target else "contains a NUL byte"
+                        message = f"Symlink {name} has an invalid target that {invalid_reason}"
+                    elif _targets_windows_reserved_device(target):
+                        message = f"Symlink {name} targets a reserved Windows device name"
+                    else:
+                        _, target_safe = self._resolve_symlink_target(
+                            target,
+                            resolved_name=resolved_name,
+                            extraction_root=temp_base,
+                        )
+                        normalized_absolute_target = posixpath.normpath(target.replace("\\", "/"))
+                        targets_critical_system_path = is_absolute_archive_path(target) and is_critical_system_path(
+                            normalized_absolute_target, CRITICAL_SYSTEM_PATHS
+                        )
+                        if target_safe:
+                            message = f"Symlink {name} is safe"
+                            target_class = "safe"
+                            rule_code = None
+                        elif targets_critical_system_path:
+                            message = f"Symlink {name} points to critical system path: {safe_target}"
+                            target_class = "critical_system_path"
+                            rule_code = "S408"
+                        else:
+                            message = f"Symlink {name} resolves outside extraction directory"
+                            target_class = "external"
+
+                result.add_check(
+                    name="Symlink Safety Validation",
+                    passed=rule_code is None,
+                    message=message,
+                    severity=None if rule_code is None else IssueSeverity.CRITICAL,
+                    rule_code=rule_code,
+                    location=f"{path}:{name}",
+                    details={"entry": name, "target": safe_target, "target_class": target_class, **sizes},
+                )
+                # A readable link may itself carry a pickle, even when its target is unsafe.
+                if not target_complete:
                     continue
 
             # Skip directories for content checks
@@ -1620,7 +1550,7 @@ class PyTorchZipScanner(BaseScanner):
                 details=dict(entry_summary_details),
             )
 
-        if not symlink_issues_found and archive_entries:
+        if not symlink_seen and archive_entries:
             result.add_check(
                 name="Symlink Safety Validation",
                 passed=True,
@@ -1981,7 +1911,9 @@ class PyTorchZipScanner(BaseScanner):
                 else:
                     nested_result = scan_nested_file(temp_path, nested_config)
 
-                self._rewrite_nested_result_context(nested_result, temp_path, path, self._get_zip_member_name(entry))
+                rewrite_nested_member(
+                    nested_result, temp_path, path, self._get_zip_member_name(entry), entry_key="zip_entry"
+                )
                 self._merge_nested_zip_result(result, nested_result, entry_name)
                 self._check_timeout()
             except TimeoutError:
@@ -2177,29 +2109,6 @@ class PyTorchZipScanner(BaseScanner):
             )
         result.remove_failed_raw_detector_clean_checks()
 
-    @staticmethod
-    def _rewrite_nested_result_context(
-        nested_result: ScanResult,
-        temp_path: str,
-        archive_path: str,
-        member_name: str,
-    ) -> None:
-        """Rewrite extracted nested ZIP paths back to archive provenance."""
-        archive_location = f"{archive_path}:{member_name}"
-
-        findings: Iterator[Issue | Check] = chain(nested_result.issues, nested_result.checks)
-        for finding in findings:
-            finding.location = rewrite_extracted_member_location(
-                finding.location,
-                temp_path,
-                archive_location,
-                preserve_non_delimited_suffix=False,
-            )
-            existing_entry = finding.details.get("zip_entry")
-            finding.details["zip_entry"] = (
-                f"{member_name}:{existing_entry}" if isinstance(existing_entry, str) and existing_entry else member_name
-            )
-
     def _entry_looks_like_pickle(
         self,
         zip_file: zipfile.ZipFile,
@@ -2207,24 +2116,13 @@ class PyTorchZipScanner(BaseScanner):
         result: ScanResult,
     ) -> bool:
         """Return True when a bounded ZIP member prefix structurally resembles pickle."""
-        data_start = self._read_member_prefix(
-            zip_file,
-            entry,
-            _PICKLE_DISCOVERY_SHORT_PROBE_BYTES,
-            phase="pickle_discovery",
-            result=result,
-        )
+        read_prefix = self._prefix_reader(zip_file, entry, "pickle_discovery", result)
+        data_start = read_prefix(_PICKLE_DISCOVERY_SHORT_PROBE_BYTES)
         if not data_start:
             return False
 
-        if any(data_start.startswith(magic) for magic in _PICKLE_BINARY_PROTOCOL_PREFIXES):
-            sample = self._read_member_prefix(
-                zip_file,
-                entry,
-                _PICKLE_DISCOVERY_LONG_PROBE_BYTES,
-                phase="pickle_discovery",
-                result=result,
-            )
+        if data_start.startswith(_PICKLE_BINARY_PROTOCOL_PREFIXES):
+            sample = read_prefix(_PICKLE_DISCOVERY_LONG_PROBE_BYTES)
             return self._looks_like_binary_pickle_prefix(sample, sample_is_prefix=entry.file_size > len(sample))
 
         if data_start[0] not in PROTO0_1_START_BYTES:
@@ -2232,13 +2130,7 @@ class PyTorchZipScanner(BaseScanner):
 
         sample = data_start
         if entry.file_size > len(data_start):
-            sample = self._read_member_prefix(
-                zip_file,
-                entry,
-                PROTO0_1_MAX_PROBE_BYTES,
-                phase="pickle_discovery",
-                result=result,
-            )
+            sample = read_prefix(PROTO0_1_MAX_PROBE_BYTES)
         return _looks_like_proto0_or_1_pickle(
             sample,
             sample_is_prefix=entry.file_size > len(sample),
@@ -2292,54 +2184,32 @@ class PyTorchZipScanner(BaseScanner):
         """Return True only for parse-confirmed pickle payloads in referenced tensor storage."""
         if work_budget_remaining is None:
             work_budget_remaining = [_PICKLE_DISCOVERY_LONG_PROBE_BYTES]
-        data_start = self._read_member_prefix(
-            zip_file,
-            entry,
-            _PICKLE_DISCOVERY_SHORT_PROBE_BYTES,
-            phase="pickle_discovery",
-            result=result,
-        )
+        read_prefix = self._prefix_reader(zip_file, entry, "pickle_discovery", result)
+        data_start = read_prefix(_PICKLE_DISCOVERY_SHORT_PROBE_BYTES)
         if not data_start:
             return False
+        charge_padding = partial(PyTorchZipScanner._charge_padding_probe_budget, padding_probe_bytes_remaining)
         if entry.file_size > len(data_start) and not data_start.strip(PROTO0_1_IGNORABLE_TRAILING_BYTES):
-            data_start = self._read_member_prefix(
-                zip_file,
-                entry,
-                min(entry.file_size, _TRUSTED_STORAGE_PICKLE_PROBE_BYTES),
-                phase="pickle_discovery",
-                result=result,
-            )
+            data_start = read_prefix(min(entry.file_size, _TRUSTED_STORAGE_PICKLE_PROBE_BYTES))
             if entry.file_size > len(data_start) and not data_start.strip(PROTO0_1_IGNORABLE_TRAILING_BYTES):
                 expanded_probe_bytes = min(entry.file_size, max_probe_bytes)
                 if expanded_probe_bytes > len(data_start):
-                    PyTorchZipScanner._charge_padding_probe_budget(
-                        padding_probe_bytes_remaining,
-                        expanded_probe_bytes - len(data_start),
-                    )
-                    data_start = self._read_member_prefix(
+                    charge_padding(expanded_probe_bytes - len(data_start))
+                    data_start = read_prefix(expanded_probe_bytes)
+            if entry.file_size > len(data_start) and not data_start.strip(PROTO0_1_IGNORABLE_TRAILING_BYTES):
+                if defer_padding_probe is not None:
+                    defer_padding_probe[0] = True
+                    return False
+                if not data_start.strip(b"\x00"):
+                    data_start = self._verified_nul_padding_storage_probe_sample(
                         zip_file,
                         entry,
-                        expanded_probe_bytes,
-                        phase="pickle_discovery",
+                        data_start,
+                        verified_prefix_bytes=len(data_start),
                         result=result,
+                        padding_probe_bytes_remaining=padding_probe_bytes_remaining,
+                        nul_padding_verify_bytes_remaining=nul_padding_verify_bytes_remaining,
                     )
-            if entry.file_size > len(data_start) and not data_start.strip(PROTO0_1_IGNORABLE_TRAILING_BYTES):
-                if not data_start.strip(b"\x00"):
-                    if defer_padding_probe is not None:
-                        defer_padding_probe[0] = True
-                        return False
-                    try:
-                        data_start = self._verified_nul_padding_storage_probe_sample(
-                            zip_file,
-                            entry,
-                            data_start,
-                            verified_prefix_bytes=len(data_start),
-                            result=result,
-                            padding_probe_bytes_remaining=padding_probe_bytes_remaining,
-                            nul_padding_verify_bytes_remaining=nul_padding_verify_bytes_remaining,
-                        )
-                    except ValueError:
-                        raise
                     if not data_start.strip(b"\x00"):
                         return False
                     data_start_is_prefix = entry.file_size > len(data_start)
@@ -2354,9 +2224,6 @@ class PyTorchZipScanner(BaseScanner):
                         work_budget_remaining=work_budget_remaining,
                     ):
                         raise _StorageProbeLimit("trusted PyTorch storage prefix exceeds pickle discovery probe")
-                    return False
-                if defer_padding_probe is not None:
-                    defer_padding_probe[0] = True
                     return False
                 if PyTorchZipScanner._trivial_complete_pickle_prefix_has_only_nul_padding(data_start):
                     return self._verified_nul_padding_storage_probe_should_scan(
@@ -2416,18 +2283,12 @@ class PyTorchZipScanner(BaseScanner):
                 padding_probe_bytes_remaining[0] = 0
                 detection_probe_budget_charge_bytes = 0
                 return
-            PyTorchZipScanner._charge_padding_probe_budget(
-                padding_probe_bytes_remaining,
-                detection_probe_budget_charge_bytes,
-            )
+            charge_padding(detection_probe_budget_charge_bytes)
             detection_probe_budget_charge_bytes = 0
 
         def charge_deferred_probe_budget_before_skip() -> bool:
             if charge_deferred_probe_budget_on_skip and detection_probe_budget_charge_bytes:
-                PyTorchZipScanner._charge_padding_probe_budget(
-                    padding_probe_bytes_remaining,
-                    detection_probe_budget_charge_bytes,
-                )
+                charge_padding(detection_probe_budget_charge_bytes)
             return False
 
         def impossible_prefix_tail_decision() -> bool | None:
@@ -2440,17 +2301,8 @@ class PyTorchZipScanner(BaseScanner):
                 return None
             if entry.file_size > len(sample):
                 charge_detection_probe_budget()
-                PyTorchZipScanner._charge_padding_probe_budget(
-                    padding_probe_bytes_remaining,
-                    entry.file_size - len(sample),
-                )
-                sample = self._read_member_prefix(
-                    zip_file,
-                    entry,
-                    entry.file_size,
-                    phase="pickle_discovery",
-                    result=result,
-                )
+                charge_padding(entry.file_size - len(sample))
+                sample = read_prefix(entry.file_size)
                 impossible_prefix_header_end = PyTorchZipScanner._impossible_declared_storage_prefix_header_end(
                     sample,
                     entry_size=entry.file_size,
@@ -2491,17 +2343,8 @@ class PyTorchZipScanner(BaseScanner):
                 else:
                     detection_probe_budget_charge_bytes = min(entry.file_size, probe_bytes)
             if probe_budget_charge_bytes:
-                PyTorchZipScanner._charge_padding_probe_budget(
-                    padding_probe_bytes_remaining,
-                    probe_budget_charge_bytes,
-                )
-            sample = self._read_member_prefix(
-                zip_file,
-                entry,
-                probe_bytes,
-                phase="pickle_discovery",
-                result=result,
-            )
+                charge_padding(probe_budget_charge_bytes)
+            sample = read_prefix(probe_bytes)
         if is_binary_pickle_candidate:
             should_scan = (
                 self._binary_pickle_probe_should_scan(sample, sample_is_prefix=entry.file_size > len(sample))
@@ -2525,33 +2368,20 @@ class PyTorchZipScanner(BaseScanner):
             return charge_deferred_probe_budget_before_skip()
         if is_headerless_binary_pickle_candidate:
             short_sample = sample[:_TRUSTED_STORAGE_PICKLE_PROBE_BYTES]
-            should_scan = (
-                PyTorchZipScanner._raw_nested_binary_candidate_should_scan(
-                    sample,
-                    candidate_is_prefix=entry.file_size > len(sample),
-                    work_budget_remaining=work_budget_remaining,
-                )
-                or (
-                    len(short_sample) < len(sample)
-                    and PyTorchZipScanner._raw_nested_binary_candidate_should_scan(
-                        short_sample,
-                        candidate_is_prefix=entry.file_size > len(short_sample),
-                        work_budget_remaining=work_budget_remaining,
-                    )
-                )
-                or PyTorchZipScanner._headerless_extension_candidate_should_scan_trusted_storage_sample(
-                    sample, work_budget_remaining=work_budget_remaining
-                )
-                or (
-                    len(short_sample) < len(sample)
-                    and PyTorchZipScanner._headerless_extension_candidate_should_scan_trusted_storage_sample(
-                        short_sample, work_budget_remaining=work_budget_remaining
-                    )
-                )
-            )
-            if should_scan:
-                charge_detection_probe_budget()
-                return True
+            probes = (sample, short_sample) if len(short_sample) < len(sample) else (sample,)
+            # Preserve detector order: both binary probes share a work budget with extension probes.
+            for probe in probes:
+                if PyTorchZipScanner._raw_nested_binary_candidate_should_scan(
+                    probe, candidate_is_prefix=entry.file_size > len(probe), work_budget_remaining=work_budget_remaining
+                ):
+                    charge_detection_probe_budget()
+                    return True
+            for probe in probes:
+                if PyTorchZipScanner._headerless_extension_candidate_should_scan_trusted_storage_sample(
+                    probe, work_budget_remaining=work_budget_remaining
+                ):
+                    charge_detection_probe_budget()
+                    return True
             if (
                 max_probe_bytes == _TRUSTED_STORAGE_PICKLE_PROBE_BYTES
                 and defer_padding_probe is not None
@@ -2605,17 +2435,8 @@ class PyTorchZipScanner(BaseScanner):
                 defer_padding_probe[0] = True
                 return charge_deferred_probe_budget_before_skip()
             expanded_probe_bytes = min(entry.file_size, _PICKLE_DISCOVERY_LONG_PROBE_BYTES)
-            PyTorchZipScanner._charge_padding_probe_budget(
-                padding_probe_bytes_remaining,
-                max(0, expanded_probe_bytes - len(sample)),
-            )
-            expanded_sample = self._read_member_prefix(
-                zip_file,
-                entry,
-                expanded_probe_bytes,
-                phase="pickle_discovery",
-                result=result,
-            )
+            charge_padding(max(0, expanded_probe_bytes - len(sample)))
+            expanded_sample = read_prefix(expanded_probe_bytes)
             if is_frame_first_candidate and self._frame_first_trusted_storage_probe_should_scan(
                 expanded_sample, work_budget_remaining=work_budget_remaining
             ):
@@ -2640,27 +2461,19 @@ class PyTorchZipScanner(BaseScanner):
             impossible_prefix_decision = impossible_prefix_tail_decision()
             if impossible_prefix_decision is not None:
                 return impossible_prefix_decision
-        if (
-            entry.file_size > len(sample)
-            and len(sample) >= _PICKLE_DISCOVERY_LONG_PROBE_BYTES
-            and PyTorchZipScanner._trivial_complete_pickle_prefix_has_only_padding(sample)
-        ):
+
+        if entry.file_size <= len(sample) or len(sample) < _PICKLE_DISCOVERY_LONG_PROBE_BYTES:
+            return charge_deferred_probe_budget_before_skip()
+
+        has_padding = PyTorchZipScanner._trivial_complete_pickle_prefix_has_only_padding(sample)
+        if has_padding:
             if defer_padding_probe is not None:
                 defer_padding_probe[0] = True
                 return charge_deferred_probe_budget_before_skip()
             padding_probe_bytes = min(entry.file_size, _PICKLE_DISCOVERY_PADDING_PROBE_BYTES)
             if padding_probe_bytes > len(sample):
-                PyTorchZipScanner._charge_padding_probe_budget(
-                    padding_probe_bytes_remaining,
-                    padding_probe_bytes - len(sample),
-                )
-                padding_sample = self._read_member_prefix(
-                    zip_file,
-                    entry,
-                    padding_probe_bytes,
-                    phase="pickle_discovery",
-                    result=result,
-                )
+                charge_padding(padding_probe_bytes - len(sample))
+                padding_sample = read_prefix(padding_probe_bytes)
                 if is_frame_first_candidate and self._frame_first_trusted_storage_probe_should_scan(
                     padding_sample, work_budget_remaining=work_budget_remaining
                 ):
@@ -2673,47 +2486,35 @@ class PyTorchZipScanner(BaseScanner):
                 ):
                     return True
                 sample = padding_sample
-            if PyTorchZipScanner._trivial_complete_pickle_prefix_has_only_padding(sample):
-                if entry.file_size > len(sample):
-                    if PyTorchZipScanner._trivial_complete_pickle_prefix_has_only_nul_padding(sample):
-                        return self._verified_nul_padding_storage_probe_should_scan(
-                            zip_file,
-                            entry,
-                            sample,
-                            result,
-                            padding_probe_bytes_remaining,
-                            nul_padding_verify_bytes_remaining,
-                            is_frame_first_candidate=is_frame_first_candidate,
-                            work_budget_remaining=work_budget_remaining,
-                        )
-                    raise ValueError("trusted PyTorch storage padding probe limit reached")
+            has_padding = PyTorchZipScanner._trivial_complete_pickle_prefix_has_only_padding(sample)
+            if entry.file_size <= len(sample):
                 return charge_deferred_probe_budget_before_skip()
-        if (
-            entry.file_size > len(sample)
-            and len(sample) >= _PICKLE_DISCOVERY_LONG_PROBE_BYTES
-            and PyTorchZipScanner._proto0_or_1_trusted_storage_probe_needs_expanded_sample(
-                sample,
-                entry_size=entry.file_size,
-            )
-        ):
+        if not has_padding:
+            if (
+                len(sample) < _PICKLE_DISCOVERY_LONG_PROBE_BYTES
+                or not PyTorchZipScanner._proto0_or_1_trusted_storage_probe_needs_expanded_sample(
+                    sample, entry_size=entry.file_size
+                )
+            ):
+                return charge_deferred_probe_budget_before_skip()
             impossible_prefix_decision = impossible_prefix_tail_decision()
             if impossible_prefix_decision is not None:
                 return impossible_prefix_decision
-            if PyTorchZipScanner._trivial_complete_pickle_prefix_has_only_padding(sample):
-                if PyTorchZipScanner._trivial_complete_pickle_prefix_has_only_nul_padding(sample):
-                    return self._verified_nul_padding_storage_probe_should_scan(
-                        zip_file,
-                        entry,
-                        sample,
-                        result,
-                        padding_probe_bytes_remaining,
-                        nul_padding_verify_bytes_remaining,
-                        is_frame_first_candidate=is_frame_first_candidate,
-                        work_budget_remaining=work_budget_remaining,
-                    )
-                raise ValueError("trusted PyTorch storage padding probe limit reached")
-            raise _StorageProbeLimit("trusted PyTorch storage prefix exceeds pickle discovery probe")
-        return charge_deferred_probe_budget_before_skip()
+            if not PyTorchZipScanner._trivial_complete_pickle_prefix_has_only_padding(sample):
+                raise _StorageProbeLimit("trusted PyTorch storage prefix exceeds pickle discovery probe")
+
+        if not PyTorchZipScanner._trivial_complete_pickle_prefix_has_only_nul_padding(sample):
+            raise ValueError("trusted PyTorch storage padding probe limit reached")
+        return self._verified_nul_padding_storage_probe_should_scan(
+            zip_file,
+            entry,
+            sample,
+            result,
+            padding_probe_bytes_remaining,
+            nul_padding_verify_bytes_remaining,
+            is_frame_first_candidate=is_frame_first_candidate,
+            work_budget_remaining=work_budget_remaining,
+        )
 
     def _verified_nul_padding_storage_probe_should_scan(
         self,
@@ -8191,74 +7992,72 @@ class PyTorchZipScanner(BaseScanner):
     _parse_pytorch_storage_element_count_text = staticmethod(_picklescan_api._parse_pytorch_storage_element_count_text)
 
     @classmethod
+    def _parse_storage_id(
+        cls, pid: Any, trusted_storage_keys: set[str] | None, *, protocol0: bool, key_only: bool = False
+    ) -> tuple[str, _PytorchStorageRef] | str | None:
+        """Return a proven reference, a structural key with no size proof, or no storage evidence."""
+        fields = None
+        if protocol0:
+            text = cls._coerce_pickle_string_arg(pid)
+            fields = cls._split_protocol0_persid_fields(text) if text is not None else None
+            if fields is None or (len(fields) < 4 if key_only else len(fields) != 5):
+                return None
+            if cls._quoted_protocol0_field_value(fields[0]) != "storage":
+                return None
+            kind = fields[1]
+            if not kind.startswith("<class '") or not kind.endswith("'>"):
+                return None
+            module, separator, name = kind[len("<class '") : -len("'>")].rpartition(".")
+            if not separator:
+                return None
+            key = cls._quoted_protocol0_field_value(fields[2])
+            location = cls._quoted_protocol0_field_value(fields[3])
+        else:
+            if not isinstance(pid, tuple) or len(pid) < 4 or pid[0] != "storage":
+                return None
+            if not isinstance(pid[1], _PickleGlobalRef):
+                return None
+            module, name = pid[1].module, pid[1].name
+            key = cls._coerce_pickle_string_arg(pid[2])
+            location = cls._coerce_pickle_string_arg(pid[3])
+
+        if (module, name) not in _PYTORCH_STORAGE_GLOBALS or location is None:
+            return None
+        if key is None or not cls._is_ascii_decimal_digits(key):
+            return None
+        if trusted_storage_keys is not None and key not in trusted_storage_keys:
+            return None
+
+        # Keep malformed sizes visible to coverage checks without treating them as trusted storage.
+        if fields is not None:
+            if key_only:
+                return key
+            size = cls._parse_pytorch_storage_element_count_text(fields[4])
+            if size is None:
+                return key
+        else:
+            size = pid[4] if len(pid) == 5 else None
+            if (
+                not isinstance(size, int)
+                or isinstance(size, bool)
+                or not 0 <= size <= _PYTORCH_STORAGE_TRUST_MAX_TENSOR_INDEX
+            ):
+                return key
+        return key, _PytorchStorageRef(module, name, location, size, _PYTORCH_STORAGE_ITEM_SIZES.get(name))
+
+    @classmethod
     def _storage_ref_from_protocol0_persid_text(
-        cls,
-        pid_text: Any,
-        trusted_storage_keys: set[str] | None = None,
+        cls, pid_text: Any, trusted_storage_keys: set[str] | None = None
     ) -> tuple[str, _PytorchStorageRef] | None:
-        text = cls._coerce_pickle_string_arg(pid_text)
-        if text is None:
-            return None
-        fields = cls._split_protocol0_persid_fields(text)
-        if fields is None or len(fields) != 5:
-            return None
-        if cls._quoted_protocol0_field_value(fields[0]) != "storage":
-            return None
-        storage_type_field = fields[1]
-        if not storage_type_field.startswith("<class '") or not storage_type_field.endswith("'>"):
-            return None
-        module, separator, name = storage_type_field[len("<class '") : -len("'>")].rpartition(".")
-        if not separator or (module, name) not in _PYTORCH_STORAGE_GLOBALS:
-            return None
-        storage_key = cls._quoted_protocol0_field_value(fields[2])
-        if storage_key is None or not cls._is_ascii_decimal_digits(storage_key):
-            return None
-        if trusted_storage_keys is not None and storage_key not in trusted_storage_keys:
-            return None
-        if cls._quoted_protocol0_field_value(fields[3]) is None:
-            return None
-        element_count = cls._parse_pytorch_storage_element_count_text(fields[4])
-        if element_count is None:
-            return None
-        return (
-            storage_key,
-            _PytorchStorageRef(
-                module=module,
-                name=name,
-                location=cls._quoted_protocol0_field_value(fields[3]) or "",
-                element_count=element_count,
-                item_size=_PYTORCH_STORAGE_ITEM_SIZES.get(name),
-            ),
-        )
+        parsed = cls._parse_storage_id(pid_text, trusted_storage_keys, protocol0=True)
+        return parsed if isinstance(parsed, tuple) else None
 
     @classmethod
     def _structural_storage_key_from_protocol0_persid_text(
-        cls,
-        pid_text: Any,
-        trusted_storage_keys: set[str] | None = None,
+        cls, pid_text: Any, trusted_storage_keys: set[str] | None = None
     ) -> str | None:
-        text = cls._coerce_pickle_string_arg(pid_text)
-        if text is None:
-            return None
-        fields = cls._split_protocol0_persid_fields(text)
-        if fields is None or len(fields) < 4:
-            return None
-        if cls._quoted_protocol0_field_value(fields[0]) != "storage":
-            return None
-        storage_type_field = fields[1]
-        if not storage_type_field.startswith("<class '") or not storage_type_field.endswith("'>"):
-            return None
-        module, separator, name = storage_type_field[len("<class '") : -len("'>")].rpartition(".")
-        if not separator or (module, name) not in _PYTORCH_STORAGE_GLOBALS:
-            return None
-        storage_key = cls._quoted_protocol0_field_value(fields[2])
-        if storage_key is None or not cls._is_ascii_decimal_digits(storage_key):
-            return None
-        if trusted_storage_keys is not None and storage_key not in trusted_storage_keys:
-            return None
-        if cls._quoted_protocol0_field_value(fields[3]) is None:
-            return None
-        return storage_key
+        parsed = cls._parse_storage_id(pid_text, trusted_storage_keys, protocol0=True, key_only=True)
+        return parsed if isinstance(parsed, str) else None
 
     @classmethod
     def _storage_key_from_protocol0_persid_text(
@@ -8304,61 +8103,6 @@ class PyTorchZipScanner(BaseScanner):
                 and len(memo) <= _PYTORCH_STORAGE_TRUST_MAX_MEMO_ENTRIES
                 and len(referenced_keys) <= _PYTORCH_STORAGE_TRUST_MAX_REFERENCED_KEYS
             )
-
-        def storage_ref_from_pid(pid: Any) -> tuple[str, _PytorchStorageRef] | None:
-            if not isinstance(pid, tuple) or len(pid) != 5:
-                return None
-            if pid[0] != "storage":
-                return None
-            storage_type = pid[1]
-            if not (
-                isinstance(storage_type, _PickleGlobalRef)
-                and (storage_type.module, storage_type.name) in _PYTORCH_STORAGE_GLOBALS
-            ):
-                return None
-            storage_key = cls._coerce_pickle_string_arg(pid[2])
-            if storage_key is None or not cls._is_ascii_decimal_digits(storage_key):
-                return None
-            if trusted_storage_keys is not None and storage_key not in trusted_storage_keys:
-                return None
-            if cls._coerce_pickle_string_arg(pid[3]) is None:
-                return None
-            storage_size = pid[4]
-            if (
-                not isinstance(storage_size, int)
-                or isinstance(storage_size, bool)
-                or storage_size < 0
-                or storage_size > _PYTORCH_STORAGE_TRUST_MAX_TENSOR_INDEX
-            ):
-                return None
-            return (
-                storage_key,
-                _PytorchStorageRef(
-                    module=storage_type.module,
-                    name=storage_type.name,
-                    location=cls._coerce_pickle_string_arg(pid[3]) or "",
-                    element_count=storage_size,
-                    item_size=_PYTORCH_STORAGE_ITEM_SIZES.get(storage_type.name),
-                ),
-            )
-
-        def structural_storage_key_from_pid(pid: Any) -> str | None:
-            if not isinstance(pid, tuple) or len(pid) < 4:
-                return None
-            if pid[0] != "storage":
-                return None
-            storage_type = pid[1]
-            if not (
-                isinstance(storage_type, _PickleGlobalRef)
-                and (storage_type.module, storage_type.name) in _PYTORCH_STORAGE_GLOBALS
-            ):
-                return None
-            storage_key = cls._coerce_pickle_string_arg(pid[2])
-            if storage_key is None or not cls._is_ascii_decimal_digits(storage_key):
-                return None
-            if trusted_storage_keys is not None and storage_key not in trusted_storage_keys:
-                return None
-            return storage_key if cls._coerce_pickle_string_arg(pid[3]) is not None else None
 
         try:
             for opcode_count, (opcode, arg, _pos) in enumerate(pickletools.genops(pickle_data), start=1):
@@ -8441,27 +8185,24 @@ class PyTorchZipScanner(BaseScanner):
                         stack.append(stack[-1])
                 elif opcode_name in {"BINPERSID", "PERSID"}:
                     if opcode_name == "BINPERSID":
-                        pid = stack.pop() if stack else None
-                        storage_ref = storage_ref_from_pid(pid)
+                        parsed = cls._parse_storage_id(
+                            stack.pop() if stack else None, trusted_storage_keys, protocol0=False
+                        )
                     else:
-                        storage_ref = cls._storage_ref_from_protocol0_persid_text(arg, trusted_storage_keys)
-                    if storage_ref is not None:
-                        storage_key, ref = storage_ref
+                        # Honor scanner-specific trust decisions before collecting structural evidence.
+                        parsed = cls._storage_ref_from_protocol0_persid_text(arg, trusted_storage_keys)
+                        if parsed is None:
+                            parsed = cls._structural_storage_key_from_protocol0_persid_text(arg, trusted_storage_keys)
+                    if isinstance(parsed, tuple):
+                        storage_key, ref = parsed
                         referenced_keys.add(storage_key)
                         existing_ref = storage_refs_by_key.get(storage_key)
                         if existing_ref is not None and existing_ref != ref:
                             all_persistent_ids_are_pytorch_storage = False
                         storage_refs_by_key[storage_key] = ref
                     else:
-                        if opcode_name == "BINPERSID":
-                            structural_key = structural_storage_key_from_pid(pid)
-                        else:
-                            structural_key = cls._structural_storage_key_from_protocol0_persid_text(
-                                arg,
-                                trusted_storage_keys,
-                            )
-                        if structural_key is not None:
-                            referenced_keys.add(structural_key)
+                        if parsed is not None:
+                            referenced_keys.add(parsed)
                         all_persistent_ids_are_pytorch_storage = False
                     stack.append(None)
                 else:
@@ -8913,38 +8654,20 @@ class PyTorchZipScanner(BaseScanner):
         result: ScanResult,
     ) -> tuple[str | None, dict[str, str] | None]:
         """Return a content-derived executable rule code or an incomplete-probe reason."""
-        prefix_cache = b""
-
-        def read_prefix(limit: int) -> bytes:
-            nonlocal prefix_cache
-            if (
-                limit <= len(prefix_cache)
-                or len(prefix_cache) >= entry.file_size
-                or (prefix_cache and not prefix_cache.startswith(b"MZ"))
-            ):
-                return prefix_cache[:limit]
-            expanded_prefix = self._read_member_prefix(
-                zip_file,
-                entry,
-                limit,
-                phase="executable member content probe",
-                result=result,
-            )
-            if len(expanded_prefix) > len(prefix_cache):
-                prefix_cache = expanded_prefix
-            return prefix_cache[:limit]
-
-        prefix = read_prefix(_EXECUTABLE_MEMBER_PROBE_BYTES)
-        rule_code = executable_archive_member_content_rule_code_from_bytes(prefix)
-        if rule_code is not None:
-            return rule_code, None
-        if not prefix.startswith(b"MZ"):
+        if entry.file_size <= 0:
             return None, None
 
-        probe_outcome = probe_executable_archive_member_signature(read_prefix)
-        if probe_outcome == "detected":
+        read_prefix = self._prefix_reader(zip_file, entry, "executable member content probe", result)
+        prefix = read_prefix(_EXECUTABLE_MEMBER_PROBE_BYTES)
+        rule_code = executable_archive_member_content_rule_code_from_bytes(prefix[:_EXECUTABLE_MEMBER_PROBE_BYTES])
+        if rule_code or prefix[:2] != b"MZ":
+            return rule_code, None
+        outcome = probe_executable_archive_member_signature(
+            read_prefix, prefix=prefix, file_size=lambda: entry.file_size
+        )
+        if outcome == "detected":
             return "S501", None
-        if probe_outcome == "incomplete":
+        if outcome == "incomplete":
             return None, {
                 "zip_entry": self._get_zip_member_name(entry),
                 "exception": "PE header pointer exceeds bounded executable-content probe budget",

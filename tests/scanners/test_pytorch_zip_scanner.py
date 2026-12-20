@@ -1830,6 +1830,24 @@ def test_wide_rng_state_tuple_preserves_storage_id_validation(use_as_persistent_
     assert parsed.all_persistent_ids_are_pytorch_storage is (not use_as_persistent_id)
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"P('storage', <class 'torch.FloatStorage'>, '0', 'cpu', -1)\n.",
+        b"P('storage', <class 'torch.FloatStorage'>, '0', 'cpu')\n.",
+        _pytorch_storage_persistent_id_payload("0", size_opcode=b"\x88"),  # bool is not an element count
+        _pytorch_storage_persistent_id_payload("0", size_opcode=b"K\x01K\x02"),
+    ],
+)
+def test_invalid_storage_sizes_keep_key_without_granting_trust(payload: bytes) -> None:
+    parsed = PyTorchZipScanner._trusted_storage_keys_from_pickle_bytes(payload, {"0"})
+    assert parsed.parse_complete
+    assert parsed.referenced_keys == {"0"}
+    assert not parsed.storage_refs_by_key
+    assert not parsed.all_persistent_ids_are_pytorch_storage
+    assert not PyTorchZipScanner._trusted_storage_keys_from_pickle_bytes(payload, {"1"}).referenced_keys
+
+
 def test_pickle_coverage_is_attributed_to_the_referenced_storage_member(tmp_path: Path) -> None:
     blob = b"cos\nsystem\n."
     result = _scan_referenced_float_storage_blob(tmp_path, "embedded.pt", blob)
@@ -11496,6 +11514,24 @@ def test_pytorch_zip_oversized_symlink_target_is_critical(tmp_path: Path) -> Non
     assert "pytorch_zip_symlink_target_read_incomplete" not in result.metadata.get("scan_outcome_reasons", [])
 
 
+@pytest.mark.parametrize("dangerous", [False, True])
+def test_invalid_symlink_target_does_not_hide_pickle_content(tmp_path: Path, dangerous: bool) -> None:
+    path = tmp_path / "model.pt"
+    payload = _malicious_proto0_system_payload() if dangerous else b"N."
+    _write_pytorch_zip_with_symlink(path, "extra.pkl", payload + b"\x00")
+
+    result = PyTorchZipScanner().scan(str(path))
+
+    assert any(check.rule_code == "S406" and check.details.get("target_class") == "invalid" for check in result.checks)
+    assert "extra.pkl" in result.metadata["pickle_files"]
+    assert (
+        any(
+            issue.rule_code == "S201" and issue.details.get("pickle_filename") == "extra.pkl" for issue in result.issues
+        )
+        is dangerous
+    )
+
+
 def test_pytorch_zip_symlink_metadata_does_not_skip_pickle_analysis(tmp_path: Path) -> None:
     zip_path = tmp_path / "symlink-marked-data-pickle.pt"
     with zipfile.ZipFile(zip_path, "w") as zip_file:
@@ -20714,3 +20750,141 @@ def test_ordinary_archive_skips_torchscript_storage_probes(tmp_path: Path, monke
             members["model/data.pkl"],
             picklescan_api._declared_torchscript_global_positions,
         )
+
+
+@pytest.mark.parametrize("scanner_only", [False, True])
+def test_protocol0_storage_reference_override_preserves_executable_alerts(tmp_path: Path, scanner_only: bool) -> None:
+    class RejectStorageScanner(PyTorchZipScanner):
+        @classmethod
+        def _storage_ref_from_protocol0_persid_text(
+            cls, pid_text: Any, trusted_storage_keys: set[str] | None = None
+        ) -> None:
+            return None
+
+    path = tmp_path / "checkpoint.pt"
+    metadata = b"P('storage', <class 'torch.FloatStorage'>, '0', 'cpu', 4)\n."
+    _write_referenced_float_storage(path, b"\x7fELF\x02\x01\x01" + bytes(9), metadata=metadata)
+    config = {"scanners": ["pytorch_zip"]} if scanner_only else {}
+    result = RejectStorageScanner(config=config).scan(str(path))
+
+    assert any(issue.rule_code == "S502" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+    assert not any(check.details.get("trusted_pytorch_archive_context") for check in result.checks)
+    if not scanner_only:
+        assert any(issue.rule_code == "S212" and issue.severity == IssueSeverity.WARNING for issue in result.issues)
+
+
+@pytest.mark.parametrize("member", ["archive/data/0", "archive/extra"])
+def test_pickle_discovery_uses_reader_installed_after_short_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, member: str
+) -> None:
+    path = tmp_path / "probe.pt"
+    payload = b"N" * 16 + b"\x80\x04csubprocess\nPopen\n)R.\0"
+    if member == "archive/data/0":
+        _write_referenced_float_storage(path, payload)
+    else:
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("archive/version", "3\n")
+            archive.writestr("archive/data.pkl", pickle.dumps({}))
+            archive.writestr(member, payload)
+
+    scanner = PyTorchZipScanner()
+    read = scanner._read_member_prefix
+
+    def short_probe(
+        archive: zipfile.ZipFile, name: str | zipfile.ZipInfo, limit: int, *, phase: str, result: ScanResult
+    ) -> bytes:
+        if phase == "pickle_discovery" and scanner._get_zip_member_name(name) == member:
+            monkeypatch.setattr(scanner, "_read_member_prefix", read)
+            limit = min(limit, 16)
+        return read(archive, name, limit, phase=phase, result=result)
+
+    monkeypatch.setattr(scanner, "_read_member_prefix", short_probe)
+    with _isolated_runtime_import_path():
+        result = scanner.scan(str(path))
+
+    assert any(i.rule_code == "S201" and i.severity == IssueSeverity.CRITICAL for i in result.issues)
+
+
+@pytest.mark.parametrize("signature", [b"PE\0\0", b"PX\0\0"])
+@pytest.mark.parametrize("reader", ["paged", "invalid_size", "rounded", "literal_prefix", "mapped"])
+def test_executable_probe_uses_size_after_short_read_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signature: bytes, reader: str
+) -> None:
+    path = create_mock_pytorch_zip(tmp_path / "probe.pt")
+    member = "archive/weights/loader.dat"
+    body = b"MZ" + bytes(58) + struct.pack("<I", 2048) + bytes(2048 - 64) + signature
+    with zipfile.ZipFile(path, "a") as archive:
+        archive.writestr(member, body)
+
+    scanner = PyTorchZipScanner()
+    read = scanner._read_member_prefix
+    requests: list[int] = []
+
+    class LiteralPrefix(bytes):
+        def startswith(self, prefix: Any, *bounds: Any) -> bool:
+            if reader == "mapped":
+                raise NotImplementedError("slice the page before matching")
+            return not bounds and super().startswith(prefix)
+
+    def paged_read(
+        archive: zipfile.ZipFile, name: str | zipfile.ZipInfo, limit: int, *, phase: str, result: ScanResult
+    ) -> bytes:
+        if phase == "executable member content probe" and isinstance(name, zipfile.ZipInfo) and name.filename == member:
+            requests.append(limit)
+            if reader == "mapped":
+                return LiteralPrefix(body)
+            if reader == "invalid_size":
+                # The provider lost the size before completing the MZ header.
+                cast(Any, name).file_size = None
+                return body[:16]
+            if reader == "rounded" and len(requests) == 2:
+                # The final page already contains the signature. The record has expired.
+                del name.file_size
+                return body
+            # A paged reader learns the full size while retrying the first short read.
+            name.file_size = 1024 if len(requests) == 1 else len(body)
+            if len(requests) == 1:
+                limit = 16
+            if reader == "literal_prefix":
+                return LiteralPrefix(body[:limit])
+        return read(archive, name, limit, phase=phase, result=result)
+
+    monkeypatch.setattr(scanner, "_read_member_prefix", paged_read)
+    result = scanner.scan(str(path))
+    if reader == "invalid_size":
+        assert "pytorch_zip_executable_member_probe_failed" in result.metadata["scan_outcome_reasons"]
+        assert requests == [1024]
+        return
+    expected = {"rounded": [1024, 1024], "mapped": [1024]}
+    assert requests == expected.get(reader, [1024, 1024, 2052])
+    assert "pytorch_zip_executable_member_probe_failed" not in result.metadata.get("scan_outcome_reasons", [])
+    found = any(issue.rule_code == "S501" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+    assert found == (signature == b"PE\0\0")
+
+
+@pytest.mark.parametrize("arch_count", [1, 61])
+def test_rounded_initial_page_keeps_macho_probe_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arch_count: int
+) -> None:
+    path = create_mock_pytorch_zip(tmp_path / "probe.pt")
+    member = "archive/extra/Example.class"
+    # Java 17 shares the big-endian Mach-O magic. Its version resembles 61 architectures.
+    body = bytes.fromhex("cafebabe") + arch_count.to_bytes(4, "big") + bytes(1800)
+    with zipfile.ZipFile(path, "a") as archive:
+        archive.writestr(member, body)
+
+    scanner = PyTorchZipScanner()
+    read = scanner._read_member_prefix
+
+    def rounded_read(
+        archive: zipfile.ZipFile, name: str | zipfile.ZipInfo, limit: int, *, phase: str, result: ScanResult
+    ) -> bytes:
+        if phase == "executable member content probe" and scanner._get_zip_member_name(name) == member:
+            assert limit == 1024
+            return body
+        return read(archive, name, limit, phase=phase, result=result)
+
+    monkeypatch.setattr(scanner, "_read_member_prefix", rounded_read)
+    result = scanner.scan(str(path))
+    assert "pytorch_zip_executable_member_probe_failed" not in result.metadata.get("scan_outcome_reasons", [])
+    assert any(i.rule_code == "S503" for i in result.issues) == (arch_count == 1)
