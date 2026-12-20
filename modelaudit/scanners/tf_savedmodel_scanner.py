@@ -10,7 +10,6 @@ import re
 import stat
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from itertools import chain
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -1606,34 +1605,6 @@ class TensorFlowSavedModelScanner(BaseScanner):
                     ),
                 )
                 return
-
-    # Intentionally excluded from scanning until these heuristic thresholds are validated.
-    def _check_protobuf_buffer_overflow(self, saved_model: Any, result: ScanResult) -> None:
-        for context in self._iter_saved_model_node_contexts(saved_model):
-            node = context.node
-            for index, name in enumerate(chain((node.name,), node.input)):
-                if len(name) <= 2048:
-                    continue
-                kind = "input" if index else "node"
-                details: dict[str, Any] = {
-                    f"{kind}_name_length": len(name),
-                    "name_threshold": 2048,
-                    "attack_type": "protobuf_buffer_overflow",
-                }
-                message = f"Abnormally long {kind} name (length: {len(name)})"
-                if index:
-                    message += f" in node {_redact_savedmodel_detail_string(node.name)}"
-                else:
-                    message += " may indicate buffer overflow attempt"
-                    details["node_name_preview"] = _redact_savedmodel_detail_string(name[:200])
-                result.add_check(
-                    name=f"Protobuf {kind.title()} Name Length Check",
-                    passed=False,
-                    message=message,
-                    severity=IssueSeverity.WARNING,
-                    location=self._build_node_location(context),
-                    details=self._build_node_details(context, details),
-                )
 
     def extract_metadata(self, file_path: str) -> dict[str, Any]:
         """Extract TensorFlow SavedModel metadata."""
