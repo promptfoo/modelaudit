@@ -8296,6 +8296,34 @@ def test_pytorch_zip_jit_nested_slices_keep_callback_order(tmp_path: Path, index
     )
 
 
+def test_pytorch_zip_jit_shares_work_across_members(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+    monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 64)
+    path = create_mock_pytorch_zip(tmp_path / "many.pt", prefix="archive")
+    with zipfile.ZipFile(path, "a") as archive:
+        for i in range(12):
+            archive.writestr(f"archive/member{i}.txt", "def f(): return [len] * 8\n")
+        archive.writestr("archive/last.txt", "def run(x): return eval(x)\n")
+
+    scanner = PyTorchZipScanner()
+    result = scanner.scan(str(path))
+    assert not result.success
+    assert "jit_sequence_work_limit" in result.metadata["scan_outcome_reasons"]
+    assert any(
+        issue.rule_code == "S510" and issue.severity == IssueSeverity.CRITICAL and "last.txt" in str(issue.location)
+        for issue in result.issues
+    )
+
+    # The next archive gets a fresh allowance even on the same scanner.
+    fresh = create_mock_pytorch_zip(tmp_path / "single.pt", prefix="archive")
+    with zipfile.ZipFile(fresh, "a") as archive:
+        archive.writestr("archive/single.txt", "def f(x): q = [eval] * 8; return q[-1](x)\n")
+    result = scanner.scan(str(fresh))
+    assert not result.metadata.get("analysis_incomplete")
+    assert any(issue.rule_code == "S510" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+
+
 def test_pytorch_zip_jit_scan_size_limit_marks_inconclusive(tmp_path: Path) -> None:
     model_path = tmp_path / "large_jit_member.pt"
     leaked_member_secret = "OVERSIZE-MEMBER-SECRET-123456"
