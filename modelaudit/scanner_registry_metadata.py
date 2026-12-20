@@ -145,6 +145,7 @@ SCANNER_REGISTRY_METADATA: dict[str, dict[str, Any]] = _with_scanner_defaults(
             "priority": 4,
         },
         "keras_h5": {
+            "version": "1.1",
             "class": "KerasH5Scanner",
             "description": "Scans Keras H5 model files for suspicious layer configurations",
             "extensions": [".h5", ".hdf5", ".keras"],
