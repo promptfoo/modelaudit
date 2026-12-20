@@ -52,9 +52,9 @@ _BUILTIN_BUDGETS: contextvars.ContextVar[_BuiltinBudgets | None] = contextvars.C
 
 
 @contextlib.contextmanager
-def _builtin_work_scope(*, new_scan: bool = False) -> Iterator[None]:
-    """Share work across source windows without letting selection probes starve analysis."""
-    if not new_scan and _BUILTIN_BUDGETS.get() is not None:
+def _builtin_work_scope() -> Iterator[None]:
+    """Share work across archive members and source windows, budgeting probes separately."""
+    if _BUILTIN_BUDGETS.get() is not None:
         yield
         return
     budgets = _BuiltinBudgets(_DangerousBuiltinCallVisitor.new_work(), _DangerousBuiltinCallVisitor.new_work())
@@ -14823,7 +14823,7 @@ class JITScriptDetector:
         )
         return findings
 
-    @_builtin_work_scope(new_scan=True)
+    @_builtin_work_scope()
     def scan_model(self, data: bytes, model_type: str = "unknown", context: str = "") -> list["JITScriptFinding"]:
         """Main entry point to scan a model for JIT/Script code execution risks.
 
