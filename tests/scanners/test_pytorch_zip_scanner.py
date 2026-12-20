@@ -8366,10 +8366,17 @@ def test_pytorch_zip_timeout_marks_inconclusive(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(("index", "exit_code"), [(0, 1), (1, 0)])
-def test_pytorch_zip_jit_nested_slices_keep_callback_order(tmp_path: Path, index: int, exit_code: int) -> None:
+@pytest.mark.parametrize(
+    "setup",
+    [
+        "p=[len,eval]\n    x=[(p.reverse(),len)[1]][:0][:0]" + "+[]" * 8,
+        "rows=[[len,eval]]; q=rows[0]; t=q; t.reverse(); p=q.copy() if v else q.copy(); q.reverse()",
+    ],
+    ids=["nested-slices", "aliased-list-copy"],
+)
+def test_pytorch_zip_jit_preserves_callback_order(tmp_path: Path, index: int, exit_code: int, setup: str) -> None:
     path = create_mock_pytorch_zip(tmp_path / "callbacks.pt", prefix="archive")
-    expression = "[(p.reverse(),len)[1]][:0][:0]" + "+[]" * 8
-    source = f"def f(v):\n    p=[len,eval]\n    x={expression}\n    return p[{index}](v)\n"
+    source = f"def f(v):\n    {setup}\n    return p[{index}](v)\n"
     with zipfile.ZipFile(path, "a") as archive:
         archive.writestr("archive/source.txt", source)
 
