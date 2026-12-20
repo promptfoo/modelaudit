@@ -8829,6 +8829,57 @@ class TestJITScriptDetector:
             assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == expected
             assert limits == {"jit_sequence_work_limit"}
 
+    @pytest.mark.parametrize(
+        "setup",
+        [
+            "q = [eval, len] if flag else [eval, len]",
+            "if flag: q = [eval, len]\nelse: q = [eval, len]",
+            "p = [eval, len]\nq = p if flag else p",
+            "p = [eval, len]\nb = p.copy()\nif flag: q = p\nelse: q = b",
+        ],
+    )
+    def test_equal_length_choices_keep_the_selected_mutable_identity(self, setup: str) -> None:
+        for callback in ("eval", "len"):
+            source = f"{setup}\nq.append({callback}); q = [] + q; q.append(len); q[-2](payload)"
+            limits: set[str] = set()
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+            assert found == ({"eval"} if callback == "eval" else set())
+            assert not limits
+
+    @pytest.mark.parametrize("callback", ["len", "eval"])
+    def test_equal_length_choices_replay_with_receiver_aliases(self, callback: str) -> None:
+        tree = ast.parse(
+            "class Model:\n"
+            f"    def setup(self): self.run = {callback}\n"
+            "    def call(self, flag):\n"
+            "        q = [len, len] if flag else [len, self.run]\n"
+            "        q.append(len); q = [] + q; q.append(len); q[-3](payload)"
+        )
+        limits: set[str] = set()
+        found = JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+        assert found == ({"eval"} if callback == "eval" else set())
+        assert not limits
+
+    def test_equal_length_choices_share_one_alternate_pass(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+        original = _DangerousBuiltinCallVisitor.visit_Module
+        passes = 0
+
+        def counted(self: _DangerousBuiltinCallVisitor, tree: ast.Module) -> None:
+            nonlocal passes
+            passes += 1
+            assert passes <= 2 and self.work is visitor.work
+            original(self, tree)
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "visit_Module", counted)
+        choices = "".join(f"q = [len] if flag{i} else [len]\n" for i in range(12))
+        visitor.visit(ast.parse(choices + "q.append(eval); q[-1]('0')"))
+        assert passes == 2
+        assert visitor.findings == {"eval"}
+        assert visitor.limits == {"jit_sequence_work_limit"}
+
     def test_scalar_choice_does_not_report_unknown_sequence_length(self) -> None:
         limits: set[str] = set()
         JITScriptDetector._dangerous_builtin_calls_in_tree(

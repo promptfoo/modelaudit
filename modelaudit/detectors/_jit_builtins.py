@@ -331,7 +331,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._evaluated_callables: list[dict[ast.AST, _EvaluatedCallable]] = [{}]
         self._optional_mutation = False
         self._sequence_conditions: set[ast.AST] = set()
-        self._sequence_branch: bool | None = None
+        self._sequence_branch = True
         self._argument_children: dict[int, dict[_ArgumentPath, tuple[int, _ContainerAliases, _ContainerFunctions]]] = {}
         self._argument_contents: dict[int, tuple[_ContainerAliases, _ContainerFunctions]] = {}
         self._evaluated_calls: list[dict[ast.Call, _CallBindings]] = [{}]
@@ -1500,17 +1500,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 first = length
         return False
 
-    def _conditional_sequence_lengths_differ(
+    def _needs_sequence_replay(
         self,
         left: _ContainerAliases,
         right: _ContainerAliases,
         left_source: int | ast.expr | None,
         right_source: int | ast.expr | None,
     ) -> bool:
-        if left is right:
-            return False
+        # Even identical snapshots can belong to different mutable objects.
+        # Replay the selection to bind the identity that later writes affect.
         a, b = self._sequence_container_length(left), self._sequence_container_length(right)
-        if a == b:
+        if a is None and b is None:
             return False
         if a is None or b is None:
             # A plain empty slot map also represents ordinary scalars. Split
@@ -1523,7 +1523,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._report_work_limit()
         return True
 
-    def _choose_sequence_branch(self, test: ast.AST) -> bool | None:
+    def _choose_sequence_branch(self, test: ast.AST) -> bool:
         if self._sequence_conditions and test not in self._sequence_conditions:
             # Two passes cannot cover all combinations of independent tests.
             self._report_work_limit()
@@ -1781,10 +1781,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 return self._resolve_builtin_container(node.orelse)
             left = self._resolve_builtin_container(node.orelse)
             right = self._resolve_builtin_container(node.body)
-            if self._conditional_sequence_lengths_differ(left, right, node.orelse, node.body):
-                choice = self._choose_sequence_branch(node.test)
-                if choice is not None:
-                    return right if choice else left
+            if self._needs_sequence_replay(left, right, node.orelse, node.body):
+                return right if self._choose_sequence_branch(node.test) else left
             return self._merge_container_aliases(left, right)
         return {}
 
@@ -3237,24 +3235,27 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     )
 
     def visit_Module(self, node: ast.Module) -> None:
-        if self._sequence_branch is None:
-            self._sequence_branch = True
         for statement in node.body:
             self._argument_children.clear()
             self._argument_contents.clear()
             self._evaluated_calls[-1].clear()
             self.visit(statement)
 
+        if alternate := self._alternate_sequence_pass():
+            try:
+                alternate.visit(node)
+            finally:
+                self.findings.update(alternate.findings)
+
+    def _alternate_sequence_pass(self) -> "_DangerousBuiltinCallVisitor | None":
         # A single alternate pass keeps lengths, callable positions and
         # mutable identities together. Share the original work allowances.
         if self._sequence_branch and self._sequence_conditions:
             alternate = _DangerousBuiltinCallVisitor(self.dangerous_builtins, limits=self.limits, work=self.work)
             alternate._sequence_branch = False
             alternate._sequence_conditions.update(self._sequence_conditions)
-            try:
-                alternate.visit(node)
-            finally:
-                self.findings.update(alternate.findings)
+            return alternate
+        return None
 
     def _visit_statements(self, statements: list[ast.stmt]) -> ast.stmt | None:
         for statement in statements:
@@ -4142,15 +4143,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             for i, left in enumerate(body.containers):
                 for name, entries in left.items():
                     other = orelse.containers[i].get(name)
-                    if other is not None and entries is not other:
-                        split |= self._conditional_sequence_lengths_differ(
-                            entries, other, body.identities[i].get(name), orelse.identities[i].get(name)
-                        )
+                    left_id, right_id = body.identities[i].get(name), orelse.identities[i].get(name)
+                    if other is not None and (entries is not other or left_id != right_id):
+                        split |= self._needs_sequence_replay(entries, other, left_id, right_id)
         if split:
-            choice = self._choose_sequence_branch(node.test)
-            if choice is not None:
-                self._restore_alias_state(body if choice else orelse)
-                return None
+            self._restore_alias_state(body if self._choose_sequence_branch(node.test) else orelse)
+            return None
 
         variants = []
         if body_terminal is None:
@@ -5123,21 +5121,24 @@ class _ClassInstanceBuiltinVisitor(ast.NodeVisitor):
         self.primary = primary
         self.findings: set[str] = set()
 
-    def _new_visitor(self) -> _DangerousBuiltinCallVisitor:
-        return _DangerousBuiltinCallVisitor(
+    def _visitors(self) -> Iterator[_DangerousBuiltinCallVisitor]:
+        visitor = _DangerousBuiltinCallVisitor(
             self.primary.dangerous_builtins, limits=self.primary.limits, work=self.primary.work
         )
+        yield visitor
+        if alternate := visitor._alternate_sequence_pass():
+            yield alternate
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         self.findings.update(self._class_instance_builtin_findings(node))
         self.generic_visit(node)
 
-    def _method_visitor(
+    def _visit_method(
         self,
+        method_analysis: _DangerousBuiltinCallVisitor,
         node: ast.FunctionDef | ast.AsyncFunctionDef,
         instance_aliases: dict[tuple[str, ...], str] | None = None,
-    ) -> tuple[_DangerousBuiltinCallVisitor, str | None]:
-        method_analysis = self._new_visitor()
+    ) -> str | None:
         positional = [*node.args.posonlyargs, *node.args.args]
         receiver_name = (
             positional[0].arg if positional and not method_analysis._has_named_decorator(node, "staticmethod") else None
@@ -5149,37 +5150,43 @@ class _ClassInstanceBuiltinVisitor(ast.NodeVisitor):
                 nested_container_path: tuple[str, ...] = (receiver_name, *path)
                 method_analysis.attribute_alias_scopes[-1][nested_container_path] = builtin
         method_analysis._visit_statements(node.body)
-        return method_analysis, receiver_name
+        return receiver_name
 
     def _class_instance_builtin_findings(self, node: ast.ClassDef) -> set[str]:
         instance_aliases: dict[tuple[str, ...], str] = {}
-        class_analysis = self._new_visitor()
-        class_analysis._push_scope(kind="class")
-        class_analysis._visit_statements(
-            [statement for statement in node.body if not isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef))]
-        )
-        for name, builtin in class_analysis.alias_scopes[-1].items():
-            if builtin is not None:
-                instance_aliases[(name,)] = builtin
+        for class_analysis in self._visitors():
+            class_analysis._push_scope(kind="class")
+            class_analysis._visit_statements(
+                [
+                    statement
+                    for statement in node.body
+                    if not isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef))
+                ]
+            )
+            for name, builtin in class_analysis.alias_scopes[-1].items():
+                if builtin is not None:
+                    instance_aliases[(name,)] = builtin
 
         methods = [
             statement for statement in node.body if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef))
         ]
         initial_findings: set[str] = set()
         for method in methods:
-            method_analysis, receiver_name = self._method_visitor(method)
-            initial_findings.update(method_analysis.findings)
-            if receiver_name is None:
-                continue
-            for key, builtin in method_analysis.attribute_alias_scopes[-1].items():
-                if key[0] == receiver_name and builtin is not None:
-                    instance_aliases[key[1:]] = builtin
+            for method_analysis in self._visitors():
+                receiver_name = self._visit_method(method_analysis, method)
+                initial_findings.update(method_analysis.findings)
+                if receiver_name is None:
+                    continue
+                for key, builtin in method_analysis.attribute_alias_scopes[-1].items():
+                    if key[0] == receiver_name and builtin is not None:
+                        instance_aliases[key[1:]] = builtin
 
         if not instance_aliases:
             return initial_findings
 
         findings: set[str] = set()
         for method in methods:
-            method_analysis, _receiver_name = self._method_visitor(method, instance_aliases)
-            findings.update(method_analysis.findings)
+            for method_analysis in self._visitors():
+                self._visit_method(method_analysis, method, instance_aliases)
+                findings.update(method_analysis.findings)
         return findings
