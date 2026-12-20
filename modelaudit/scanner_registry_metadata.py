@@ -379,6 +379,7 @@ SCANNER_REGISTRY_METADATA: dict[str, dict[str, Any]] = _with_scanner_defaults(
             "priority": 98,
         },
         "jinja2_template": {
+            "version": "1.1",
             "class": "Jinja2TemplateScanner",
             "description": "Scans for Jinja2 template injection vulnerabilities in ML models",
             "extensions": [".gguf", ".json", ".yaml", ".yml", ".jinja", ".j2", ".template"],
