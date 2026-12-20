@@ -1,6 +1,6 @@
 # Release compatibility for ModelAudit and PickleScan
 
-With PickleScan 0.3.0, both [#2355 at `2e8421ba`](https://github.com/promptfoo/modelaudit/commit/2e8421baf04d981723a38aa551b68c6dea741bac) and the [combined branch at `499b75b0`](https://github.com/promptfoo/modelaudit/commit/499b75b06a070a85c49327b6b2418aec8c46a501) preserved two distinct critical references at the same opcode offset. [Main at `e0d68521`](https://github.com/promptfoo/modelaudit/commit/e0d6852122f3060d81808cb4dba168ee1109f5d7) with PickleScan 0.2.1 lost one symbol despite reporting two critical findings. **Verify the symbols and coverage as well as the finding count.**
+With PickleScan 0.3.0, both [#2355 at `519d55ee`](https://github.com/promptfoo/modelaudit/commit/519d55eed302b25ffb22f1192ce0d08b4b02b941) and the [combined branch at `50d53952`](https://github.com/promptfoo/modelaudit/commit/50d5395265d5b31ce4b0ebb1370e40885fec11eb) preserved two distinct critical references at the same opcode offset. [Main at `e0d68521`](https://github.com/promptfoo/modelaudit/commit/e0d6852122f3060d81808cb4dba168ee1109f5d7) with PickleScan 0.2.1 lost one symbol despite reporting two critical findings. **Verify the symbols and coverage as well as the finding count.**
 
 ## Release order
 
@@ -28,6 +28,7 @@ Main requires PickleScan `>=0.2.1,<0.3.0`. We installed all six pairs with `uv p
 ## Additional checks
 
 - With PickleScan 0.3.0, the installed CLIs for #2355 and the combined branch each reported two critical S201 findings and exit 1 for the alert fixture, then no issues and exit 0 for a benign dictionary. Fresh JSON reports from `--no-cache --no-triage` marked both scans complete.
+- On both new pairs, the installed JIT detector flagged an `eval` callback selected inside `tuple([cb, (cb := other)])` before its name was rebound to `len`. Reversing the bindings produced no findings.
 - Both builds produced distinct bounded SARIF labels for two different 257-character identifiers.
 - On all three supported pairs, duplicate PyTorch members containing `copyreg.extension.code_1` and `os.system` retained both critical symbols and two SARIF fingerprints for raw and hex-encoded streams.
 - `uv lock --check --offline` passed for both packages on all three revisions.
@@ -44,6 +45,6 @@ The environments reused third-party files from the prepared environment. Its con
 | ------------------ | ------------------------------------------------------------------ | ------------------------------------------------------------------ |
 | Main               | `modelaudit-0.3.3-py3-none-any.whl`                                | `2b69f141aa91f5fa00ebe2e18c340ec7ae16287e54ea44120808acc952769ab8` |
 | Main               | `modelaudit_picklescan-0.2.1-cp310-abi3-manylinux_2_34_x86_64.whl` | `56e457f9e20db0fe906f26d6a86eddeebca64853563979c5bc82d434754c1b6e` |
-| #2355              | `modelaudit-0.3.3-py3-none-any.whl`                                | `aac934cc3771386817800296499eb7326ce67d96fd7ded59d709bae696bb1f29` |
+| #2355              | `modelaudit-0.3.3-py3-none-any.whl`                                | `1a0fbe83c284504652f95b377dcc4dad01adb09d3c9376908697c936aad0b45f` |
 | #2355 and combined | `modelaudit_picklescan-0.3.0-cp310-abi3-manylinux_2_34_x86_64.whl` | `a75ec91320c2bcc1f751279a9e6123bd3dea6bbe54516857a3ff102b0f909790` |
-| Combined           | `modelaudit-0.3.3-py3-none-any.whl`                                | `5e61bac7c26dc2b8fd188d240b6a4e6f21aa5a43410ba8af6f4a35d3a0d98dc1` |
+| Combined           | `modelaudit-0.3.3-py3-none-any.whl`                                | `a75897a107788d2729cc06ed338b930ec7fb80dcc74ce1c8bc9130c0c0dc1d6c` |
