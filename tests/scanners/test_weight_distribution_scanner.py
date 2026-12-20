@@ -16,7 +16,7 @@ from modelaudit.rules import Severity
 from modelaudit.scanners.base import INCONCLUSIVE_SCAN_OUTCOME, IssueSeverity
 from modelaudit.scanners.weight_distribution_scanner import WeightDistributionScanner
 from modelaudit.utils.tensorflow_compat import DataType, tensor_proto_to_ndarray
-from tests.helpers import create_mock_pytorch_zip
+from tests.helpers import create_mock_pytorch_zip, write_mock_pytorch_zip_metadata
 from tests.helpers.frameworks import has_tensorflow_runtime as has_tensorflow
 from tests.helpers.scanners import install_zip_open_failure
 
@@ -2302,15 +2302,21 @@ class TestWeightDistributionScanner:
         assert scanner.extraction_unsafe is False
         assert load_call == {"map_location": "cpu"}
 
+    @pytest.mark.parametrize("has_extension", [False, True], ids=["missing_pickle", "extension"])
     def test_blocked_torch_load_is_inconclusive_and_not_cached(
         self,
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
+        has_extension: bool,
     ) -> None:
         fake_load = _RecordingAnyTorchLoad()
 
         _install_fake_torch(monkeypatch, fake_load)
         model_path = create_mock_pytorch_zip(tmp_path / "blocked.pt", with_pickle=False)
+
+        if has_extension:
+            with zipfile.ZipFile(model_path, "a") as archive:
+                archive.writestr("data.pkl", b"\x80\x02}U\x0clayer.weight\x82\x01s.")
 
         direct = WeightDistributionScanner().scan(str(model_path))
 
@@ -2321,7 +2327,8 @@ class TestWeightDistributionScanner:
         assert analysis_check.severity == IssueSeverity.INFO
         assert analysis_check.rule_code is None
         assert analysis_check.details["extraction_incomplete_reasons"] == ["unsafe_pytorch_weight_extraction"]
-        assert "not a trust boundary" in analysis_check.details["unsafe_reason"]
+        reason = "Unsafe to extract weights from data.pkl" if has_extension else "not a trust boundary"
+        assert reason in analysis_check.details["unsafe_reason"]
         assert not any(check.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL} for check in direct.checks)
         assert fake_load.called is False
 
@@ -2404,6 +2411,7 @@ def test_weight_extensions_rejected_before_decoding(
     _install_fake_torch(monkeypatch)
     path = tmp_path / "extension.pt"
     with zipfile.ZipFile(path, "w") as archive:
+        write_mock_pytorch_zip_metadata(archive)
         archive.writestr("data.pkl", b"\x80\x02}U\x0clayer.weight" + reference + b"s.")
 
     class NoDecoder:
@@ -2430,6 +2438,7 @@ def test_weight_frame_split_preserves_anomaly_without_claiming_complete(
     payload = data[:3] + (start + 5 - 11).to_bytes(8, "little") + data[11:]
     path = tmp_path / "misaligned.pt"
     with zipfile.ZipFile(path, "w") as archive:
+        write_mock_pytorch_zip_metadata(archive)
         archive.writestr("data.pkl", payload)
     result = WeightDistributionScanner().scan(str(path))
     assert not result.success
