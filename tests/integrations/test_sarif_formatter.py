@@ -2301,6 +2301,59 @@ def test_baseline_cli_rejects_invalid_input(tmp_path: Path, invalid: str) -> Non
     assert not result.stdout
 
 
+def test_sarif_distinguishes_nested_post_budget_globals_at_same_offset() -> None:
+    def fingerprint(module: str, name: str, proximate: bool) -> str:
+        issue = Issue(
+            message="Nested pickle finding: Dangerous global-like byte pattern found after analysis limit",
+            severity=IssueSeverity.CRITICAL,
+            location="data.pkl (nested hex pickle at pos 11) (pos 6)",
+            rule_code="S206",
+            details={
+                "pickle_rule_code": "POST_BUDGET_GLOBAL",
+                "module": module,
+                "name": name,
+                "nested_details": {"reduce_proximate": proximate},
+            },
+        )
+        return sarif_formatter._fingerprint(issue, issue, issue.severity)
+
+    assert (
+        len(
+            {
+                fingerprint("copyreg.extension", "code_1", True),
+                fingerprint("os", "system", False),
+                fingerprint("os", "system", True),
+            }
+        )
+        == 3
+    )
+    assert fingerprint("os", "password=first-token", True) == fingerprint("os", "password=fresh-token", True)
+    assert fingerprint("os", "a/" * 1024, True) == fingerprint("os", "b/" * 1024, True)
+    assert fingerprint("os", "system", True) != fingerprint("os", "popen", True)
+
+
+@pytest.mark.parametrize("field", ["module", "name"])
+def test_sarif_baseline_treats_replaced_long_post_budget_symbols_as_new(tmp_path: Path, field: str) -> None:
+    def issue(symbol: str) -> Issue:
+        return Issue(
+            message="Dangerous global-like byte pattern found after analysis limit",
+            severity=IssueSeverity.CRITICAL,
+            location="data.pkl (pos 6)",
+            rule_code="S206",
+            details={"pickle_rule_code": "POST_BUDGET_GLOBAL", "module": "__main__", "name": "run", field: symbol},
+        )
+
+    audit = create_initial_audit_result()
+    prefix = "m." + "x" * 254
+    audit.issues = [issue(prefix + "a")]
+    prior = tmp_path / "prior.sarif"
+    prior.write_text(format_sarif_output(audit, ["data.pkl"]), encoding="utf-8")
+
+    audit.issues = [issue(prefix + "b")]
+    run = json.loads(format_sarif_output(audit, ["data.pkl"], baseline=load_sarif_baseline(prior)))["runs"][0]
+    assert run["results"][0]["baselineState"] == "new"
+
+
 def test_sarif_resolves_pending_hashes_before_reporting_coverage() -> None:
     class PendingMetadata(FileMetadataModel):
         def __getattribute__(self, name: str) -> Any:
