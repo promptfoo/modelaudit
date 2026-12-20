@@ -39,6 +39,95 @@ def test_alternative_callees_share_argument_evaluation_but_not_mutations(
     assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in findings) is expected
 
 
+def test_alternative_callees_charge_nested_argument_work_before_replay(monkeypatch: pytest.MonkeyPatch) -> None:
+    from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+    monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 256)
+    visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+    source = (
+        "def reverse(x): x.reverse()\n"
+        "def other(x): pass\n"
+        "if flag: f = reverse\n"
+        "else: f = other\n"
+        "p = [eval," + "len," * 130 + "]\n"
+        "f(p)\n"
+        "p[0]('0')"
+    )
+    visitor.visit(ast.parse(source))
+    assert visitor.limits == {"jit_sequence_work_limit"}
+    assert visitor.findings == {"eval"}
+
+
+def test_limited_replay_keeps_calls_proven_in_full_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+    monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_CALL_EXPANSIONS", 1)
+    findings = JITScriptDetector().scan_model(b"def f(cb): cb('0')\nf(eval)", "pytorch")
+    assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in findings)
+
+
+def test_class_methods_share_call_expansions(monkeypatch: pytest.MonkeyPatch) -> None:
+    from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+    monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_CALL_EXPANSIONS", 8)
+    reserve = _DangerousBuiltinCallVisitor._reserve_call_expansion
+    expanded = 0
+
+    def measured(visitor: _DangerousBuiltinCallVisitor) -> bool:
+        nonlocal expanded
+        allowed = reserve(visitor)
+        expanded += int(allowed)
+        return allowed
+
+    monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_reserve_call_expansion", measured)
+    method = "    def m{}(self):\n        def f(): pass\n        f()\n"
+    source = "class A:\n" + "".join(method.format(i) for i in range(12))
+    source += "    def set(self): self.run = eval\n    def call(self): self.run('0')"
+    limits: set[str] = set()
+    assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == {"eval"}
+    assert limits == {"jit_sequence_work_limit"}
+
+    assert expanded == 8
+    limits.clear()
+    JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse("class B:\n" + method.format(0)), limits=limits)
+    assert not limits
+
+
+def test_class_methods_share_repetition_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+    monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
+    repeat = _DangerousBuiltinCallVisitor._repeat_sequence_container
+    copied = 0
+
+    def measured(
+        visitor: _DangerousBuiltinCallVisitor, container: Mapping[tuple[object, ...], Any], count: int
+    ) -> dict[tuple[object, ...], Any]:
+        nonlocal copied
+        entries = repeat(visitor, container, count)
+        copied += len(entries)
+        return entries
+
+    monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_repeat_sequence_container", measured)
+    source = "class A:\n" + "".join(f"    def m{i}(self): q=[len]*16\n" for i in range(12))
+    source += "class B:\n    def set(self): self.run = eval\n    def call(self): self.run('0')"
+    limits: set[str] = set()
+    assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == {"eval"}
+    assert limits == {"jit_sequence_work_limit"}
+    assert 0 < copied <= 32
+
+    # Repeated source-window probes must neither reset the allowance nor consume
+    # entries reserved for reporting findings. Reusing a detector starts fresh.
+    detector = JITScriptDetector()
+    source = "".join(f"q{i}=[len]*32\n" for i in range(10)) + "eval('0')"
+    for _ in range(2):
+        copied = 0
+        findings = detector.scan_model(source.encode(), "pytorch")
+        assert 0 < copied <= 2 * 32
+        assert any(f.details.get("reason") == "jit_sequence_work_limit" for f in findings)
+        assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in findings)
+
+
 @pytest.mark.parametrize("condition", ["enabled", "True", "False"])
 @pytest.mark.parametrize("mutation", ["maybe(p)", "{flag} and p.reverse()", "p.reverse() if {flag} else None"])
 @pytest.mark.parametrize("alias", ["p", "q"])
@@ -8574,6 +8663,7 @@ class TestJITScriptDetector:
         "call",
         [
             "reduce(run, [p, p.reverse()])",
+            "reduce(run, tuple([p, p.reverse()]))",
             "reduce(run, [p.reverse()], p)",
             "list(map(run, [p], [p.reverse()]))",
             "list(filter(run, [p, p.reverse() or [len]]))",
@@ -8588,6 +8678,32 @@ class TestJITScriptDetector:
             "def run(x, y=None): x.reverse(); x[0]('0')\n"
             f"p = [{'eval, len' if unsafe else 'len, eval'}]\n"
             f"{call}"
+        )
+        visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+        visitor.visit(ast.parse(program))
+        assert visitor.findings == ({"eval"} if unsafe else set())
+        assert not visitor.limits
+
+    @pytest.mark.parametrize("unsafe", [False, True])
+    @pytest.mark.parametrize(
+        ("iterable", "sink"),
+        [
+            ("tuple([cb, (cb := other)])", "x"),
+            ("list(iter((cb, (cb := other))))", "x"),
+            ("{cb: (cb := other), 1: 2}", "x"),
+            ("enumerate([cb, (cb := other)])", "x[1]"),
+            ("zip([cb, None], [(cb := other), None])", "x[0]"),
+            ("tuple(enumerate(zip([cb, (cb := other)])))", "x[1][0]"),
+        ],
+    )
+    def test_invoker_captures_wrapped_iterable_slots(self, iterable: str, sink: str, unsafe: bool) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        program = (
+            "from functools import reduce\n"
+            f"def run(x, y): {sink}('0')\n"
+            f"cb, other = {'eval, len' if unsafe else 'len, eval'}\n"
+            f"reduce(run, {iterable})"
         )
         visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
         visitor.visit(ast.parse(program))
