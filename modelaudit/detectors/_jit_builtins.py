@@ -765,7 +765,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._report_work_limit()
         return False
 
-    def _capture_sequence_return(self, call: _CallBindings, returned: ast.expr, *, direct: bool) -> None:
+    def _capture_sequence_return(self, call: _CallBindings, returned: ast.expr, identity: int | None) -> None:
         # Charge new snapshots, but reuse nested calls already accounted for.
         inner = self._evaluated_calls[-1].get(returned) if isinstance(returned, ast.Call) else None
         if inner is not None and inner.returned_sequence is not None:
@@ -782,15 +782,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return
         summary = call.returned_sequence
         if summary is None:
-            # A parameter may become a tracked list only during invocation.
-            # Resolve a live name without replaying other return expressions.
-            # Direct returns are already handled by _function_return_binding
-            # without charging a second snapshot of an unchanged argument.
-            if (
-                direct
-                or not isinstance(returned, ast.Name)
-                or self._lookup_container_identity(returned.id) not in self.mutable_sequence_identities
-            ):
+            if identity not in self.mutable_sequence_identities:
                 return
         elif not isinstance(returned, ast.Name) and len(summary[2]) + len(summary[3]) > self.work.sequence_entries:
             self._report_work_limit()
@@ -804,7 +796,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return
         self.work.sequence_entries -= size
         call.returned_sequence = binding
-        call.return_identity = self._container_expression_identity(returned)
+        call.return_identity = identity if identity is not None else self._container_expression_identity(returned)
 
     def _list_copy(self, node: ast.Call) -> _BuiltinAliasBinding | None:
         if not (
@@ -4438,16 +4430,23 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 ):
                     if result is not None and self._sequence_container_length(result[2]) is not None:
                         call.returned_sequence = result
-                    if function_id not in self._ambiguous_returns:
-                        direct = isinstance(function_node, ast.Lambda) or (
-                            len(function_node.body) == 1 and isinstance(function_node.body[0], ast.Return)
-                        )
-                        self._capture_sequence_return(call, returned, direct=direct)
-                    elif (
+                    # Names and indexed or attribute references may become lists
+                    # only during invocation. A direct name already shares its
+                    # argument in _function_return_binding, without a second charge.
+                    identity = None
+                    direct_name = isinstance(returned, ast.Name) and (
+                        isinstance(function_node, ast.Lambda)
+                        or (len(function_node.body) == 1 and isinstance(function_node.body[0], ast.Return))
+                    )
+                    if (
                         call.returned_sequence is None
-                        and isinstance(returned, ast.Name)
-                        and self._lookup_container_identity(returned.id) in self.mutable_sequence_identities
+                        and not direct_name
+                        and isinstance(returned, (ast.Name, ast.Attribute, ast.Subscript))
                     ):
+                        identity = self._container_expression_identity(returned)
+                    if function_id not in self._ambiguous_returns:
+                        self._capture_sequence_return(call, returned, identity)
+                    elif identity in self.mutable_sequence_identities:
                         # Other return sites may refer to a different list.
                         self._report_work_limit()
             finally:

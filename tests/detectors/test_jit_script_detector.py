@@ -8881,6 +8881,17 @@ class TestJITScriptDetector:
         assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == expected
         assert not limits
 
+    @pytest.mark.parametrize(
+        "helper", ["def child(x): return x[0]", "def child(x): y = x; return y[-1]", "child = lambda x: x[0]"]
+    )
+    def test_returning_a_projected_list_preserves_the_live_child(self, helper: str) -> None:
+        setup = f"{helper}\np = [eval, len]; q = [p.copy()]; r = child(q); r.reverse()"
+        for index, expected in ((0, set()), (1, {"eval"})):
+            limits: set[str] = set()
+            tree = ast.parse(f"{setup}\nq[0][{index}]('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == expected
+            assert not limits
+
     def test_multiple_live_parameter_returns_report_uncertain_identity(self) -> None:
         source = "def f(x, y):\n    if flag: return x\n    return y\np = f([len], [eval]); p[0]('0')"
         limits: set[str] = set()
