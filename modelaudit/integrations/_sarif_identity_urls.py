@@ -139,47 +139,26 @@ def redact_cloud_error_for_display(message: object, source_url: str | None = Non
     return _redact_sensitive_header_assignments(redacted)
 
 
+def _decode_delimiter(match: re.Match[str]) -> str:
+    # Each caller's pattern restricts the allowed delimiter bytes for its URL component.
+    delimiter = match.group("delimiter")
+    return "/" if delimiter == "/" else chr(int(delimiter[-2:], 16))
+
+
 def normalize_escaped_url_delimiters_for_display(value: str) -> str:
     """Expose backslash-escaped URL structure so reporting redactors can inspect it."""
-    replacements = {
-        "/": "/",
-        "u002f": "/",
-        "u003a": ":",
-        "u003f": "?",
-        "u003d": "=",
-        "u0026": "&",
-        "u0023": "#",
-        "u003b": ";",
-        "x2f": "/",
-        "x3a": ":",
-        "x3f": "?",
-        "x3d": "=",
-        "x26": "&",
-        "x23": "#",
-        "x3b": ";",
-    }
-    normalized = _ESCAPED_URL_DELIMITER_RE.sub(
-        lambda match: replacements[match.group("delimiter").lower()],
-        value,
-    )
+    normalized = _ESCAPED_URL_DELIMITER_RE.sub(_decode_delimiter, value)
     return _PERCENT_ENCODED_URL_PREFIX_RE.sub(lambda match: f"{match.group('scheme')}://", normalized)
 
 
 def _normalize_percent_encoded_url_delimiters_for_display(url: str) -> str:
     """Expose encoded query structure without decoding ordinary path escapes."""
-    percent_replacements = {
-        "3f": "?",
-        "3d": "=",
-        "26": "&",
-        "23": "#",
-        "3b": ";",
-    }
 
     def normalize_token(match: re.Match[str]) -> str:
         token = match.group(0)
         for boundary in _PERCENT_ENCODED_URL_BOUNDARY_RE.finditer(token):
             decoded_suffix = _PERCENT_ENCODED_URL_DELIMITER_RE.sub(
-                lambda delimiter_match: percent_replacements[delimiter_match.group("delimiter").lower()],
+                _decode_delimiter,
                 token[boundary.start() :],
             )
             next_major_boundary = len(decoded_suffix)
@@ -208,16 +187,9 @@ def _normalize_percent_encoded_url_authority_for_display(url: str) -> str:
             authority_end = min(authority_end, delimiter_index)
 
     authority = url[authority_start:authority_end]
-    replacements = {"3a": ":", "40": "@", "5b": "[", "5d": "]"}
-    normalized_authority = _PERCENT_ENCODED_AUTHORITY_DELIMITER_RE.sub(
-        lambda match: replacements[match.group("delimiter").lower()],
-        authority,
-    )
-    if "@" in normalized_authority:
-        userinfo, host_and_path = normalized_authority.rsplit("@", 1)
-        normalized_authority = f"{userinfo}@{_PERCENT_ENCODED_SLASH_RE.sub('/', host_and_path)}"
-    else:
-        normalized_authority = _PERCENT_ENCODED_SLASH_RE.sub("/", normalized_authority)
+    normalized_authority = _PERCENT_ENCODED_AUTHORITY_DELIMITER_RE.sub(_decode_delimiter, authority)
+    userinfo, separator, host_path = normalized_authority.rpartition("@")
+    normalized_authority = userinfo + separator + _PERCENT_ENCODED_SLASH_RE.sub("/", host_path)
     return f"{url[:authority_start]}{normalized_authority}{url[authority_end:]}"
 
 
