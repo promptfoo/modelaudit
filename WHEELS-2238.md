@@ -1,6 +1,6 @@
 # Release compatibility for ModelAudit and PickleScan
 
-With PickleScan 0.3.0, both [#2355 at `ef4a8d6e`](https://github.com/promptfoo/modelaudit/commit/ef4a8d6e8802cbd277bc5c844ddef7ca48fa19fd) and the [combined branch at `9a4b1078`](https://github.com/promptfoo/modelaudit/commit/9a4b10785219878aada42de86a9b5294d064dda4) preserved two distinct critical references at the same opcode offset. [Main at `e0d68521`](https://github.com/promptfoo/modelaudit/commit/e0d6852122f3060d81808cb4dba168ee1109f5d7) with PickleScan 0.2.1 lost one symbol despite reporting two critical findings. **Verify the symbols and coverage as well as the finding count.**
+With PickleScan 0.3.0, both [#2355 at `2e8421ba`](https://github.com/promptfoo/modelaudit/commit/2e8421baf04d981723a38aa551b68c6dea741bac) and the [combined branch at `499b75b0`](https://github.com/promptfoo/modelaudit/commit/499b75b06a070a85c49327b6b2418aec8c46a501) preserved two distinct critical references at the same opcode offset. [Main at `e0d68521`](https://github.com/promptfoo/modelaudit/commit/e0d6852122f3060d81808cb4dba168ee1109f5d7) with PickleScan 0.2.1 lost one symbol despite reporting two critical findings. **Verify the symbols and coverage as well as the finding count.**
 
 ## Release order
 
@@ -34,7 +34,7 @@ Main requires PickleScan `>=0.2.1,<0.3.0`. We installed all six pairs with `uv p
 
 ## Build evidence and limits
 
-The new wheels used exact Git archives on Linux x86-64 with Python 3.12.14, Hatchling 1.33.0 and Maturin 1.13.3. The native build used `--offline --locked --release`. The PickleScan directory had the same Git tree on #2355 and the combined branch, so both used the same wheel. The two main wheels were reused from the earlier build.
+The new wheels used exact Git archives on Linux x86-64 with Python 3.12.14, Hatchling 1.33.0 and Maturin 1.13.3. The native build used `--offline --locked --release`. The PickleScan directory on #2355 and the combined branch matched Git tree `b40831f7` from the previous build. Both used its 0.3.0 wheel. The two main wheels were also reused.
 
 All packaged Python files matched their source archives byte for byte. ModelAudit contained 250 files on main, 251 on #2355 and 238 on the combined branch. Each PickleScan wheel contained six Python files and one ABI3 extension. In each of six disposable environments, installed Python and native files matched the wheels. Both packages and the extension imported from that environment outside the checkout.
 
@@ -44,6 +44,6 @@ The environments reused third-party files from the prepared environment. Its con
 | ------------------ | ------------------------------------------------------------------ | ------------------------------------------------------------------ |
 | Main               | `modelaudit-0.3.3-py3-none-any.whl`                                | `2b69f141aa91f5fa00ebe2e18c340ec7ae16287e54ea44120808acc952769ab8` |
 | Main               | `modelaudit_picklescan-0.2.1-cp310-abi3-manylinux_2_34_x86_64.whl` | `56e457f9e20db0fe906f26d6a86eddeebca64853563979c5bc82d434754c1b6e` |
-| #2355              | `modelaudit-0.3.3-py3-none-any.whl`                                | `2ec77a5ec11f6b6f19acc01405145f16968a74078c251d2261c4a36b348fc159` |
+| #2355              | `modelaudit-0.3.3-py3-none-any.whl`                                | `aac934cc3771386817800296499eb7326ce67d96fd7ded59d709bae696bb1f29` |
 | #2355 and combined | `modelaudit_picklescan-0.3.0-cp310-abi3-manylinux_2_34_x86_64.whl` | `a75ec91320c2bcc1f751279a9e6123bd3dea6bbe54516857a3ff102b0f909790` |
-| Combined           | `modelaudit-0.3.3-py3-none-any.whl`                                | `f5069366b8adf419115536a59e6b836143ba8d8f47d5ba12320265ef444391ea` |
+| Combined           | `modelaudit-0.3.3-py3-none-any.whl`                                | `5e61bac7c26dc2b8fd188d240b6a4e6f21aa5a43410ba8af6f4a35d3a0d98dc1` |

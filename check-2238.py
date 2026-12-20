@@ -69,6 +69,12 @@ def verify(path: Path) -> None:
             tree = git("merge-tree", "--write-tree", f"--merge-base={base}", previous, head)
             if tree != git("rev-parse", replay + "^{tree}"):
                 raise SystemExit(f"Replay tree disagrees with the complete PR diff at #{number}")
+            # A replay must also work without the unrelated PRs earlier in the sequence.
+            destination = base if direct else main
+            isolated = git("merge-tree", "--write-tree", f"--merge-base={previous}", destination, replay)
+            expected_diff = git("merge-tree", "--write-tree", f"--merge-base={base}", destination, head)
+            if isolated != expected_diff:
+                raise SystemExit(f"Replay draws in other changes at #{number}")
         except subprocess.CalledProcessError as error:
             raise SystemExit(f"Could not verify #{number}\n{error.output}") from error
 
