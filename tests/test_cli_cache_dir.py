@@ -9,6 +9,8 @@ import pytest
 from click.testing import CliRunner
 
 from modelaudit.cli import cli
+from modelaudit.core import scan_model_directory_or_file
+from modelaudit.utils.repository_context import REPOSITORY_CURRENT_FILE_CONFIG_KEY, REPOSITORY_FILE_INVENTORY_CONFIG_KEY
 
 HF_REPO = "hf://test/model"
 HF_FILE = "https://huggingface.co/test/model/resolve/main/model.pkl"
@@ -111,6 +113,32 @@ def test_hf_no_cache_scans_then_removes_private_download(
     assert Path(report["assets"][0]["path"]).is_relative_to(private)
     assert not private.exists()
     assert marker.read_bytes() == CLEAN
+
+
+def test_hf_file_under_stream_keeps_direct_file_context(tmp_path: Path) -> None:
+    """--stream must not turn an explicit file into a repository-wide scan."""
+    member = "weights/model.pkl"
+    source = HF_FILE.replace("model.pkl", member)
+
+    def download(_url: str, *, cache_dir: Path, repository_file_inventory: list[str], **_: object) -> Path:
+        repository_file_inventory.extend([member, "README.md"])
+        return _write_model(cache_dir, UNSAFE)
+
+    with (
+        patch("modelaudit.cli.download_file_from_hf", side_effect=download),
+        patch("modelaudit.utils.sources.huggingface.download_model_streaming") as stream,
+        patch("modelaudit.cli.scan_model_directory_or_file", wraps=scan_model_directory_or_file) as scan,
+    ):
+        result = CliRunner().invoke(cli, ["scan", "--stream", "--cache-dir", str(tmp_path), "--format", "json", source])
+
+    assert result.exit_code == 1, result.output
+    assert any(issue["rule_code"] == "S201" for issue in json.loads(result.stdout)["issues"])
+    stream.assert_not_called()
+    options = scan.call_args.kwargs
+    assert options[REPOSITORY_CURRENT_FILE_CONFIG_KEY] == member
+    assert options[REPOSITORY_FILE_INVENTORY_CONFIG_KEY] == (member, "README.md")
+    provenance = options["_trusted_source_provenance"]
+    assert (provenance.model_id, provenance.model_source) == ("test/model", "huggingface")
 
 
 def test_failed_hf_download_releases_private_cache_and_suggests_disk_remedy(
