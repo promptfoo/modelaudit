@@ -339,6 +339,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._argument_contents: dict[int, tuple[_ContainerAliases, _ContainerFunctions]] = {}
         self._evaluated_calls: list[dict[ast.Call, _CallBindings]] = [{}]
         self.work = work or self.new_work()
+        self._sequence_defaults: dict[ast.expr, _DefaultArgumentBinding] = {}
         self._resolving_arguments: set[ast.Call | ast.arguments] = set()
         self._path_indexes: dict[int, _PathIndex] = {}
         self.alias_scopes: list[dict[str, str | None]] = [{}]
@@ -415,7 +416,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         for name, (binding, container_identity) in default_bindings.items():
             self._apply_binding(
                 name,
-                binding,
+                self._live_list_binding(binding, container_identity),
                 scope_index=-1,
                 container_identity=container_identity,
             )
@@ -2979,6 +2980,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             else:
                 self._apply_binding_to_target(element, binding, scope_index=scope_index, identity=children.get(index))
 
+    def _live_list_binding(self, binding: _BuiltinAliasBinding, identity: int | None) -> _BuiltinAliasBinding:
+        if identity is not None and (key := f"<list:{identity}>") in self.container_alias_scopes[0]:
+            aliases = self.container_alias_scopes[0][key]
+            functions = self.container_function_scopes[0].get(key, {})
+            binding = (*binding[:2], aliases, functions, *binding[4:])
+        return binding
+
     def _apply_binding_to_target(
         self,
         target: ast.AST,
@@ -2987,10 +2995,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         scope_index: int = -1,
         identity: int | None = None,
     ) -> None:
-        if identity is not None and (key := f"<list:{identity}>") in self.container_alias_scopes[0]:
-            aliases = self.container_alias_scopes[0][key]
-            functions = self.container_function_scopes[0].get(key, {})
-            binding = (*binding[:2], aliases, functions, *binding[4:])
+        binding = self._live_list_binding(binding, identity)
         if isinstance(target, (ast.Tuple, ast.List)):
             self._bind_destructured_target_from_container(
                 target,
@@ -3721,6 +3726,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _argument_default_bindings(
         self,
         arguments: ast.arguments,
+        *,
+        defining: bool = False,
     ) -> dict[str, _DefaultArgumentBinding]:
         # Rebinding f with a default such as f() can revisit that same default.
         if arguments in self._resolving_arguments:
@@ -3728,11 +3735,34 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return {}
         self._resolving_arguments.add(arguments)
         try:
-            return self._resolve_defaults(arguments)
+            return self._resolve_defaults(arguments, defining=defining)
         finally:
             self._resolving_arguments.remove(arguments)
 
-    def _resolve_defaults(self, arguments: ast.arguments) -> dict[str, _DefaultArgumentBinding]:
+    def _resolve_defaults(self, arguments: ast.arguments, *, defining: bool) -> dict[str, _DefaultArgumentBinding]:
+        def bind(default: ast.expr) -> _DefaultArgumentBinding:
+            if not defining and (saved := self._sequence_defaults.get(default)) is not None:
+                return saved
+            if defining:
+                self.visit(default)
+            binding = self._binding_from_expression(default)
+            identity = self._container_expression_identity(default)
+            if defining:
+                self._sequence_defaults.pop(default, None)
+                if (
+                    identity in self.mutable_sequence_identities
+                    or self._sequence_container_length(binding[2]) is not None
+                ):
+                    # Rebinding the source name does not change a function's default.
+                    # Keep bounded snapshots; list writes publish updates keyed by identity.
+                    aliases = self._retain_derived_entries(binding[2])
+                    functions = self._retain_derived_entries(binding[3])
+                    saved = ((*binding[:2], aliases, functions, *binding[4:]), identity)
+                    self._sequence_defaults[default] = saved
+                    if identity in self.mutable_sequence_identities:
+                        self._referenced_lists.add(identity)
+            return binding, identity
+
         bindings: dict[str, _DefaultArgumentBinding] = {}
         positional_arguments = [*arguments.posonlyargs, *arguments.args]
         if arguments.defaults:
@@ -3741,16 +3771,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 arguments.defaults,
                 strict=True,
             ):
-                bindings[argument.arg] = (
-                    self._binding_from_expression(default),
-                    self._container_expression_identity(default),
-                )
+                bindings[argument.arg] = bind(default)
         for argument, kw_default in zip(arguments.kwonlyargs, arguments.kw_defaults, strict=True):
             if kw_default is not None:
-                bindings[argument.arg] = (
-                    self._binding_from_expression(kw_default),
-                    self._container_expression_identity(kw_default),
-                )
+                bindings[argument.arg] = bind(kw_default)
         return bindings
 
     def _finish_definition(self) -> None:
@@ -3768,8 +3792,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.visit(decorator)
         for _name, annotation in _function_annotations(node):
             self.visit(annotation)
-        default_bindings = self._argument_default_bindings(node.args)
-        _visit_callable_defaults(self, node)
+        default_bindings = self._argument_default_bindings(node.args, defining=True)
         self._bind_name(node.name, None)
         nonlocal_names = self._push_function_scope(node, default_bindings)
         self._definition_scopes.append((self.next_container_identity, None))
@@ -4190,11 +4213,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         call.returned_sequence = result
                     if function_id not in self._ambiguous_returns:
                         self._capture_sequence_return(call, returned)
-                    if call.return_identity in self.mutable_sequence_identities and any(
-                        identity == call.return_identity for _, identity in default_bindings.values()
-                    ):
-                        # Separate calls can alias the same Python default.
-                        self._report_work_limit()
             finally:
                 self._pop_scope()
                 if class_name is not None:
@@ -4213,8 +4231,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     visit_AsyncFunctionDef = visit_FunctionDef
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
-        default_bindings = self._argument_default_bindings(node.args)
-        _visit_callable_defaults(self, node)
+        default_bindings = self._argument_default_bindings(node.args, defining=True)
         self._push_function_scope(node, default_bindings)
         self._definition_scopes.append((self.next_container_identity, None))
         self.visit(node.body)

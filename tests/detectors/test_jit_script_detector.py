@@ -8827,6 +8827,36 @@ class TestJITScriptDetector:
         assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == expected
         assert not limits
 
+    @pytest.mark.parametrize(
+        "definition",
+        ["def saved(x=q): return x", "def saved(*, x=q): return x", "saved = lambda x=q: x"],
+    )
+    def test_rebinding_a_default_sequence_name_preserves_the_original_object(self, definition: str) -> None:
+        prefix = f"q = [len, eval]\n{definition}\nq = [eval, len]\n"
+        for call, expected in (("saved()", set()), ("saved(x=q)", {"eval"})):
+            limits: set[str] = set()
+            tree = ast.parse(prefix + f"p = {call}\np[0]('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == expected
+            assert not limits
+
+    @pytest.mark.parametrize("entries, expected", [("len, eval", {"eval"}), ("eval, len", set())])
+    def test_repeated_calls_return_the_same_mutable_default(self, entries: str, expected: set[str]) -> None:
+        source = f"def saved(x=[{entries}]): return x\np = saved(); p.reverse()\nq = saved(); q[0]('0')"
+        limits: set[str] = set()
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == expected
+        assert not limits
+
+    def test_default_sequence_snapshots_share_the_work_budget(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 16)
+        visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+        definitions = "\n".join(f"def saved{i}(x=[len, len, len, len]): pass" for i in range(12))
+        visitor.visit(ast.parse(definitions + "\neval('0')"))
+        assert sum(len(binding[2]) for binding, _ in visitor._sequence_defaults.values()) <= 16
+        assert visitor.limits == {"jit_sequence_work_limit"}
+        assert visitor.findings == {"eval"}
+
     def test_returning_list_copies_charges_retained_slots(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
 
