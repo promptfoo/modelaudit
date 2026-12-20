@@ -968,9 +968,12 @@ def test_pytorch_load_budget_ignores_incidental_eocd_in_legacy_file(
         raise AssertionError("legacy non-ZIP files must not enter ZIP parsing")
 
     monkeypatch.setattr(zipfile, "ZipFile", fail_zipfile_open)
-    scanner = WeightDistributionScanner()
+    loaded: list[bytes] = []
+    _install_fake_torch(monkeypatch, lambda handle, **_kwargs: loaded.append(handle.read()), version=None)
+    scanner = WeightDistributionScanner({"enable_unsafe_torch_load": True})
 
-    assert scanner._pytorch_load_within_budget(str(path)) is True
+    scanner._extract_pytorch_weights(str(path))
+    assert loaded == [path.read_bytes()]
     assert scanner.extraction_incomplete is False
 
 

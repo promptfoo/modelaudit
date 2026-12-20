@@ -475,12 +475,6 @@ class WeightDistributionScanner(BaseScanner):
         )
         return None
 
-    def _pytorch_load_within_budget(self, path: str) -> bool:
-        from .zip_scanner import _open_preflighted_zip_handle
-
-        with _open_preflighted_zip_handle(path, self.config, require_zip=False) as (archive_handle, entry_count):
-            return self._pytorch_load_handle_within_budget(path, archive_handle, is_zip=entry_count is not None)
-
     def _pytorch_load_handle_within_budget(self, path: str, archive_handle: BinaryIO, *, is_zip: bool) -> bool:
         max_tensor_bytes = self._max_tensor_bytes()
 
