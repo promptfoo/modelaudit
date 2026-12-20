@@ -1196,8 +1196,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 children.pop(key, None)
             elif isinstance(value, ast.Starred):
                 return identity
-            if not isinstance(value, (ast.Name, ast.List, ast.Tuple, ast.Dict)):
-                continue
+            # Use the same identity as an ordinary assignment, including
+            # saved return values such as a shallow copy or helper result.
             child = self._container_expression_identity(value)
             if child is not None:
                 children[key] = child

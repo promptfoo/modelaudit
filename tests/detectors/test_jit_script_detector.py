@@ -8798,6 +8798,14 @@ class TestJITScriptDetector:
         )
         assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source)) == expected
 
+    @pytest.mark.parametrize("entries, expected", [("len, eval", {"eval"}), ("eval, len", set())])
+    @pytest.mark.parametrize("wrapper", ["[p.copy()]", "(p.copy(),)", "{0: clone(p)}"])
+    def test_copied_list_in_literal_keeps_its_identity(self, wrapper: str, entries: str, expected: set[str]) -> None:
+        source = f"def clone(arg): return arg.copy()\np = [{entries}]\nq = {wrapper}\nq[0].reverse()\nq[0][0]('0')"
+        limits: set[str] = set()
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == expected
+        assert not limits
+
     def test_returning_list_copies_charges_retained_slots(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
 
