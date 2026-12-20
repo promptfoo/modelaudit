@@ -1,35 +1,49 @@
-# Release compatibility for the ModelAudit and PickleScan split
+# Release compatibility for ModelAudit and PickleScan
 
-The installed [release PR head](https://github.com/promptfoo/modelaudit/commit/c6206d1fc953af580ee2c9ac10feef7e49523a69) preserved both critical references when two pickle streams shared an opcode offset. [Main](https://github.com/promptfoo/modelaudit/commit/e0d6852122f3060d81808cb4dba168ee1109f5d7) lost one reference while still returning exit 1 and two critical findings. **Check the symbols and coverage as well as the number of findings.**
+With PickleScan 0.3.0, both [#2355 at `ef4a8d6e`](https://github.com/promptfoo/modelaudit/commit/ef4a8d6e8802cbd277bc5c844ddef7ca48fa19fd) and the [combined branch at `9a4b1078`](https://github.com/promptfoo/modelaudit/commit/9a4b10785219878aada42de86a9b5294d064dda4) preserved two distinct critical references at the same opcode offset. [Main at `e0d68521`](https://github.com/promptfoo/modelaudit/commit/e0d6852122f3060d81808cb4dba168ee1109f5d7) with PickleScan 0.2.1 lost one symbol despite reporting two critical findings. **Verify the symbols and coverage as well as the finding count.**
 
-Both local ModelAudit wheels identify themselves as 0.3.3. Keep the revision and wheel digest with the evidence. Release automation must assign a new ModelAudit version and publish and verify PickleScan before uploading its dependent ModelAudit wheel. Nothing was published.
+## Release order
+
+1. Preserve the breaking change in #2355 when merging. All three local ModelAudit wheels still identify themselves as 0.3.3. Release automation must assign ModelAudit a new version.
+2. Publish and verify the PickleScan 0.3.0 wheels and source distribution before uploading ModelAudit with its `>=0.3.0,<0.4.0` requirement.
+3. Upgrade ModelAudit with its dependencies, update conflicting PickleScan pins, run `python -m pip check` and rescan affected archives.
+
+These checks used local wheels. Nothing was published.
 
 ## Installed wheel matrix
 
-The fixtures contain references to `os.system` and `os.popen`. One uses two ZIP members named `data.pkl`. The other has two streams in one hex-encoded literal. Both use a five-opcode budget and a fresh scan with caching disabled. They exercise partial analysis. Each scan exited 1.
+The two streams were `b"\x80\x04N0N0cos\nsystem\n)R."` and `b"\x80\x04N0N0cos\npopen\n)R."`. The ZIP fixture stored them as two PyTorch members named `data.pkl`. The nested fixture concatenated them and pickled their hex encoding using protocol 4. Each scan used `max_opcodes=5` with caching disabled. All returned exit code 1 and marked coverage incomplete in SARIF.
 
-| ModelAudit build | Declared PickleScan range | Installed PickleScan | Offline dependency check | Duplicate ZIP members       | Two decoded streams |
-| ---------------- | ------------------------- | -------------------- | ------------------------ | --------------------------- | ------------------- |
-| Main             | `>=0.2.1,<0.3.0`          | 0.2.1                | Pass                     | Only `os.system`            | Only `os.system`    |
-| Main             | `>=0.2.1,<0.3.0`          | 0.3.0                | Reject                   | Both symbols                | Both symbols        |
-| Release PR       | `>=0.3.0,<0.4.0`          | 0.2.1                | Reject                   | Both symbols, four findings | Only `os.system`    |
-| Release PR       | `>=0.3.0,<0.4.0`          | 0.3.0                | Pass                     | Both symbols                | Both symbols        |
+| ModelAudit build | PickleScan | Offline dependency check | Duplicate ZIP members       | Two decoded streams |
+| ---------------- | ---------- | ------------------------ | --------------------------- | ------------------- |
+| Main             | 0.2.1      | Pass                     | Only `os.system`            | Only `os.system`    |
+| Main             | 0.3.0      | Reject                   | Both symbols                | Both symbols        |
+| #2355            | 0.2.1      | Reject                   | Both symbols, four findings | Only `os.system`    |
+| #2355            | 0.3.0      | Pass                     | Both symbols                | Both symbols        |
+| Combined         | 0.2.1      | Reject                   | Both symbols, four findings | Only `os.system`    |
+| Combined         | 0.3.0      | Pass                     | Both symbols                | Both symbols        |
 
-Except for the four-finding case, every cell had two critical findings and two SARIF fingerprints. The cross-version combinations were deliberately installed without dependency resolution for diagnosis. Each failed `uv pip check` solely on the ModelAudit dependency range. Both remain unsupported.
+Main requires PickleScan `>=0.2.1,<0.3.0`. We installed all six pairs with `uv pip install --offline --no-deps` and ran `uv pip check --offline` in each environment. Each rejection was solely for the PickleScan version. Those combinations remain unsupported. Each four-finding run produced four distinct fingerprints. All other runs produced two critical `POST_BUDGET_GLOBAL` findings and two distinct SARIF fingerprints.
 
-## Release pair controls
+## Additional checks
 
-- The installed CLI scanned an alert fixture with two critical S201 findings and exit 1. A benign dictionary yielded no issues and exit 0. Both runs used `--no-cache --no-triage` and wrote new JSON reports.
-- A duplicate-member PyTorch archive containing `copyreg.extension.code_1` and `os.system` retained both critical symbols with two distinct SARIF fingerprints and exit 1. The result held for both raw and hex-encoded streams. This fixture alone also passes on main, which is why the two-symbol comparison above matters.
-- Offline `uv lock --check` passed for both packages on both revisions. The two matched wheel pairs each passed `uv pip check` with 175 distributions.
+- With PickleScan 0.3.0, the installed CLIs for #2355 and the combined branch each reported two critical S201 findings and exit 1 for the alert fixture, then no issues and exit 0 for a benign dictionary. Fresh JSON reports from `--no-cache --no-triage` marked both scans complete.
+- Both builds produced distinct bounded SARIF labels for two different 257-character identifiers.
+- On all three supported pairs, duplicate PyTorch members containing `copyreg.extension.code_1` and `os.system` retained both critical symbols and two SARIF fingerprints for raw and hex-encoded streams.
+- `uv lock --check --offline` passed for both packages on all three revisions.
 
-## Reproduction and scope
+## Build evidence and limits
 
-Built exact Git archives on Linux x86-64 with Python 3.12.14, Hatchling 1.33.0 and Maturin 1.13.3. Native builds used `--offline --locked --release`. All packaged Python files matched the respective source archives byte for byte, including all 251 ModelAudit and six PickleScan files on the release head. Each PickleScan wheel contained a single ABI3 native extension.
+The new wheels used exact Git archives on Linux x86-64 with Python 3.12.14, Hatchling 1.33.0 and Maturin 1.13.3. The native build used `--offline --locked --release`. The PickleScan directory had the same Git tree on #2355 and the combined branch, so both used the same wheel. The two main wheels were reused from the earlier build.
 
-Four disposable virtual environments installed the local wheels and reused third-party dependency files from the prepared environment. The shared environment was unchanged. Runs started outside the repository and verified both Python packages and the native extension resolved inside the respective virtual environment. No public index, other platform, or publication workflow was tested.
+All packaged Python files matched their source archives byte for byte. ModelAudit contained 250 files on main, 251 on #2355 and 238 on the combined branch. Each PickleScan wheel contained six Python files and one ABI3 extension. In each of six disposable environments, installed Python and native files matched the wheels. Both packages and the extension imported from that environment outside the checkout.
 
-| Release wheel                                                      | SHA-256                                                            |
-| ------------------------------------------------------------------ | ------------------------------------------------------------------ |
-| `modelaudit-0.3.3-py3-none-any.whl`                                | `1b5f04efd8712485e63d36b62cb054bfc71624dcd03e4f496578b3333248be9d` |
-| `modelaudit_picklescan-0.3.0-cp310-abi3-manylinux_2_34_x86_64.whl` | `454096cd621641b66e2a345a0795320327381e664893276332960832e3b5fd27` |
+The environments reused third-party files from the prepared environment. Its contents were unchanged. The checks did not exercise a public index, fresh dependency resolution, other platforms or the publication workflow.
+
+| Build              | Wheel                                                              | SHA-256                                                            |
+| ------------------ | ------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| Main               | `modelaudit-0.3.3-py3-none-any.whl`                                | `2b69f141aa91f5fa00ebe2e18c340ec7ae16287e54ea44120808acc952769ab8` |
+| Main               | `modelaudit_picklescan-0.2.1-cp310-abi3-manylinux_2_34_x86_64.whl` | `56e457f9e20db0fe906f26d6a86eddeebca64853563979c5bc82d434754c1b6e` |
+| #2355              | `modelaudit-0.3.3-py3-none-any.whl`                                | `2ec77a5ec11f6b6f19acc01405145f16968a74078c251d2261c4a36b348fc159` |
+| #2355 and combined | `modelaudit_picklescan-0.3.0-cp310-abi3-manylinux_2_34_x86_64.whl` | `a75ec91320c2bcc1f751279a9e6123bd3dea6bbe54516857a3ff102b0f909790` |
+| Combined           | `modelaudit-0.3.3-py3-none-any.whl`                                | `f5069366b8adf419115536a59e6b836143ba8d8f47d5ba12320265ef444391ea` |

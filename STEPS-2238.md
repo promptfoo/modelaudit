@@ -1,6 +1,6 @@
 # Historical commit index
 
-The [current PR guide](REVIEW-2238.md) replaces the earlier staging plan. Every numbered step below now belongs to a draft pull request. Use the current guide for review order and branch dependencies.
+The [current PR guide](REVIEW-2238.md) replaces the earlier staging plan. Every numbered step below now belongs to a pull request. Use the current guide for review order and branch dependencies.
 
 ## Individual diffs
 
