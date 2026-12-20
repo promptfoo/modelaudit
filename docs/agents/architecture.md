@@ -95,6 +95,14 @@ result.add_check(
 )
 ```
 
+Scanners collect issues and checks in lists. For a single-use stream, set
+`issues` or `checks` in the report passed to `merge_scan_result` to the iterator.
+The aggregator snapshots iterators to preserve record order and repeated
+findings. Other iterables must support repeated reads because resolving
+metadata can reveal a later page. A wrapper exposing only `__iter__` over
+a shared cursor can lose records during that pass. Return the cursor itself
+for these streams and keep deferred pages re-iterable.
+
 ### Source Identity and Evidence
 
 Oversized source identifiers use bounded previews with SHA-256 identifiers shared across keys and references within each report;

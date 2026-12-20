@@ -179,7 +179,7 @@ def _snapshot_evidence(fields: dict[str, Any]) -> dict[str, Any]:
     return snapshot
 
 
-def _snapshot_findings(records: Iterator[Any]) -> list[Any]:
+def _snapshot_findings(records: Iterator[Any], *, legacy: bool = False) -> list[Any]:
     """Keep one-shot findings available for status checks and the final merge."""
     snapshot = []
     for record in records:
@@ -191,6 +191,8 @@ def _snapshot_findings(records: Iterator[Any]) -> list[Any]:
             record = record.model_copy(update=_snapshot_evidence(fields))
         elif isinstance(record, dict):
             record = _snapshot_evidence(record)
+        elif legacy and hasattr(record, "to_dict"):
+            record = _snapshot_evidence(record.to_dict())
         snapshot.append(record)
     return snapshot
 
@@ -672,8 +674,10 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
 
         issue_source = results_dict.get("issues", [])
         check_source = results_dict.get("checks", [])
-        incoming_issues = _snapshot_findings(issue_source) if isinstance(issue_source, Iterator) else issue_source
-        incoming_checks = _snapshot_findings(check_source) if isinstance(check_source, Iterator) else check_source
+        issue_page = _snapshot_findings(issue_source, legacy=True) if isinstance(issue_source, Iterator) else None
+        incoming_issues = issue_page if issue_page is not None else issue_source
+        check_page = _snapshot_findings(check_source, legacy=True) if isinstance(check_source, Iterator) else None
+        incoming_checks = check_page if check_page is not None else check_source
         # Incoming issue records contain security findings at WARNING/CRITICAL severity.
         incoming_has_security_findings = (
             any(_record_has_security_severity(record) for record in incoming_issues)
@@ -703,11 +707,10 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
 
         # A legacy getter or serializer can finish populating the next batch or
         # replace an aggregate list. Resolve each batch before selecting its destination.
-        current_issues = results_dict.get("issues", [])
-        issues = convert_issues_to_models(incoming_issues if current_issues is issue_source else current_issues)
+        # A consumed iterator may have a fresh wrapper on every lookup. Its snapshot is authoritative.
+        issues = convert_issues_to_models(issue_page or results_dict.get("issues", []))
         self.issues.extend(issues)
-        current_checks = results_dict.get("checks", [])
-        checks = convert_checks_to_models(incoming_checks if current_checks is check_source else current_checks)
+        checks = convert_checks_to_models(check_page or results_dict.get("checks", []))
         self.checks.extend(checks)
         assets = convert_assets_to_models(results_dict.get("assets", []))
         self.assets.extend(assets)
