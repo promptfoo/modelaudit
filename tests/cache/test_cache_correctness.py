@@ -4462,6 +4462,20 @@ def test_scan_cache_validates_private_fingerprints_without_public_metadata(tmp_p
     assert cache.get_cached_result(str(file_path), version_context=version_context) is None
 
 
+def test_cache_by_key_rejects_a_different_source_path(tmp_path: Path) -> None:
+    path = _make_cacheable_file(tmp_path, "model.txt")
+    cache = ScanResultsCache(str(tmp_path / "cache"))
+    expected = {"checks": [], "issues": [], "metadata": {}, "scanner": "test", "success": True}
+    assert cache.store_result(str(path), expected, **_identity_kwargs(cache, str(path)))
+    key = cache.generate_cache_key(str(path))
+    assert key is not None
+
+    renamed = path.rename(path.with_suffix(".pt"))
+    assert cache.get_cached_result_by_key(key, file_path=str(renamed)) is None
+    renamed.rename(path)
+    assert cache.get_cached_result_by_key(key, file_path=str(path)) == expected
+
+
 @pytest.mark.parametrize("with_path", [True, False])
 def test_cache_by_key_rejects_previous_schema(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_path: bool) -> None:
     path = str(_make_cacheable_file(tmp_path))
@@ -4478,6 +4492,34 @@ def test_cache_by_key_rejects_previous_schema(tmp_path: Path, monkeypatch: pytes
 
     assert cache.get_cached_result(path, version_context=context) is None
     assert cache.get_cached_result_by_key(key, file_path=source, version_context=context) is None
+
+
+@pytest.mark.parametrize("with_path", [True, False])
+@pytest.mark.parametrize(
+    "changed", ["modelaudit", "picklescan", "nemo", "jinja2_template", "keras_h5", "weight_distribution"]
+)
+def test_cache_by_key_rejects_previous_scanner_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_path: bool, changed: str
+) -> None:
+    path = str(_make_cacheable_file(tmp_path))
+    cache = ScanResultsCache(str(tmp_path / "cache"))
+    context = {"plugin": "custom"}
+    expected = {"checks": [], "issues": [], "metadata": {}, "scanner": "test", "success": True}
+    key = cache.generate_cache_key(path, version_context=context)
+    assert key is not None
+    assert cache.store_result(path, expected, version_context=context, **_identity_kwargs(cache, path))
+    source = path if with_path else None
+    assert cache.get_cached_result_by_key(key, file_path=source) == expected
+    if changed == "modelaudit":
+        monkeypatch.setattr("modelaudit.__version__", "updated")
+    elif changed == "picklescan":
+        monkeypatch.setattr(scan_results_cache_module, "_picklescan_version", lambda: "updated")
+    else:
+        versions = cache._get_scanner_versions()
+        versions[changed] = "updated"
+        monkeypatch.setattr(cache, "_get_scanner_versions", lambda: versions)
+    assert cache.get_cached_result(path, version_context=context) is None
+    assert cache.get_cached_result_by_key(key, file_path=source) is None
 
 
 def test_scan_cache_by_key_invalidates_private_call_graph_source_fingerprint_change(tmp_path: Path) -> None:
@@ -5873,6 +5915,13 @@ def test_cache_declines_dynamic_metadata_without_reading_it() -> None:
         def __iter__(self) -> Iterator[dict[str, Any]]:
             raise AssertionError("A plugin iterator may be unbounded")
 
+    assert not should_cache_scan_result(Snapshot())
+    for field in ("checks", "issues"):
+        assert not should_cache_scan_result({field: Findings()})
+        assert not should_cache_scan_result({field: [Snapshot()]})
+        assert not should_cache_scan_result({field: [{"details": Snapshot()}]})
+        assert not should_cache_scan_result({field: ({"details": {"analysis_incomplete": True}},)})
+        assert should_cache_scan_result({field: ({},)})
     assert not should_cache_scan_result({"metadata": Snapshot()})
     assert not should_cache_scan_result({"metadata": {"details": Snapshot()}})
     assert not should_cache_scan_result({"metadata": {"findings": Findings()}})

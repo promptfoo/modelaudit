@@ -7546,6 +7546,12 @@ def _assert_skipped_runtime_check_clean_output(
     assert "NO ISSUES FOUND" in clean_output
 
 
+@pytest.mark.parametrize(("size", "expected"), [(0, "0 bytes"), (1023, "1023 bytes"), (1024, "1.00 KB")])
+def test_text_output_scanned_size(size: int, expected: str) -> None:
+    output = format_text_output({"bytes_scanned": size, "files_scanned": 1})
+    assert f"Size: {expected}" in strip_ansi(output)
+
+
 def _assert_short_scan_duration_output(
     case_file_count: int,
     case_byte_count: int,

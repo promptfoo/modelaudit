@@ -1030,11 +1030,6 @@ class TextScanner(BaseScanner):
         return None
 
     @classmethod
-    def _documentation_markdown_link_context_prefix(cls, payload: bytes, position: int) -> bytes | None:
-        context = cls._documentation_markdown_link_context(payload, position)
-        return context[0] if context is not None else None
-
-    @classmethod
     def _documentation_markdown_link_xml_config_context_status(cls, payload: bytes, link_start: int) -> bool | None:
         line_start = payload.rfind(b"\n", 0, link_start) + 1
         context_start = max(line_start, link_start - MAX_TEXT_TRUNCATED_XML_CONTEXT_BYTES)

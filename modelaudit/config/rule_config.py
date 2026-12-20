@@ -31,6 +31,8 @@ def _expand_rule_codes(codes: list[str]) -> list[str]:
             if end_num < start_num:
                 logger.warning("Invalid rule range %s (end before start); skipping", code)
                 continue
+            if len(expanded) + end_num - start_num + 1 > 10_000:
+                raise ValueError("Rule ranges expand to too many codes")
             expanded.extend(f"S{num}" for num in range(start_num, end_num + 1))
         else:
             expanded.append(code)
@@ -83,6 +85,8 @@ class ModelAuditConfig:
                     config._parse_config(data)
             except Exception as exc:
                 logger.debug("Failed to load config from %s: %s", candidate, exc)
+                # Never return suppressions that were set before a parse failure.
+                return cls()
             # A malformed higher-priority config must not enable local fallback.
             break
         return config

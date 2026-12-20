@@ -47,7 +47,7 @@ _PRIVATE_EVIDENCE_METADATA_KEYS = (
 
 def should_cache_scan_result(scan_result: dict[str, Any]) -> bool:
     """Return True when a scan result is stable enough to cache safely."""
-    if scan_result.get("success") is False:
+    if type(scan_result) is not dict or scan_result.get("success") is False:
         return False
 
     if _metadata_disqualifies_cache(scan_result.get("metadata")):
@@ -60,13 +60,16 @@ def should_cache_scan_result(scan_result: dict[str, Any]) -> bool:
     from modelaudit.utils.tokenizer_audit import TOKENIZER_AUDIT_CHECK
 
     for collection_name in ("issues", "checks"):
-        collection = scan_result.get(collection_name)
-        if not isinstance(collection, list):
-            continue
+        collection = scan_result.get(collection_name, ())
+        if type(collection) is not list and type(collection) is not tuple:
+            return False
 
         for entry in collection:
-            if not isinstance(entry, dict):
-                continue
+            if type(entry) is not dict:
+                return False
+            details = entry.get("details")
+            if details is not None and type(details) is not dict:
+                return False
 
             # A reference can change without changing the tokenizer or its enclosing archive.
             if entry.get("name") == TOKENIZER_AUDIT_CHECK:
@@ -74,14 +77,14 @@ def should_cache_scan_result(scan_result: dict[str, Any]) -> bool:
 
             if not (
                 collection_name == "checks" and _record_is_clean_runtime_version_skip(entry)
-            ) and _metadata_disqualifies_cache(entry.get("details")):
+            ) and _metadata_disqualifies_cache(details):
                 return False
 
             message = entry.get("message")
-            if isinstance(message, str) and any(
-                indicator in message.lower() for indicator in _OPERATIONAL_ERROR_INDICATORS
-            ):
-                return False
+            if isinstance(message, str):
+                lowered = message.lower()
+                if any(indicator in lowered for indicator in _OPERATIONAL_ERROR_INDICATORS):
+                    return False
 
     return True
 

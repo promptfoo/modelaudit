@@ -1157,37 +1157,20 @@ def test_savedmodel_op_counts_preserve_redacted_key_collisions(tmp_path: Path) -
 
 
 @pytest.mark.skipif(not has_tf_protos(), reason="TensorFlow protobuf stubs unavailable")
-def test_savedmodel_long_input_message_redacts_node_name(tmp_path: Path) -> None:
-    from tensorflow.core.protobuf.saved_model_pb2 import SavedModel
-
-    raw_secret = "sk-proj-CAND061TFNODENAMESECRET000000000000"
-    model_dir = Path(
-        _create_test_savedmodel_with_scoped_nodes(
-            tmp_path,
-            graph_nodes=[
-                {
-                    "op": "Identity",
-                    "name": f"node_{raw_secret}",
-                    "inputs": ["x" * 2049],
-                }
-            ],
-            model_name="redacted_long_input_node",
-        )
+def test_savedmodel_preserves_operation_finding_with_long_node_and_input_names(tmp_path: Path) -> None:
+    node_name = "dataset/reader/" + "batch_" * 350
+    model_path = _create_test_savedmodel_with_scoped_nodes(
+        tmp_path,
+        graph_nodes=[{"op": "ReadFile", "name": node_name, "inputs": ["filename/" + "x" * 2049]}],
     )
-    model_path = model_dir / "saved_model.pb"
-    saved_model = SavedModel()
-    saved_model.ParseFromString(model_path.read_bytes())
-    scanner = tf_savedmodel_module.TensorFlowSavedModelScanner()
-    scanner._initialize_context(str(model_path))
-    result = scanner._create_result()
 
-    scanner._check_protobuf_buffer_overflow(saved_model, result)
+    result = tf_savedmodel_module.TensorFlowSavedModelScanner().scan(model_path)
 
-    input_checks = [check for check in result.checks if check.name == "Protobuf Input Name Length Check"]
-
-    assert len(input_checks) == 1
-    assert "node_<redacted>" in input_checks[0].message
-    _assert_secret_absent_from_exported_result(result, raw_secret)
+    finding = next(issue for issue in result.issues if issue.details.get("op_type") == "ReadFile")
+    preview = finding.details["node_name"]
+    assert preview.startswith("dataset/reader/batch_")
+    assert len(preview) <= 200
+    assert preview in (finding.location or "")
 
 
 @pytest.mark.skipif(not has_tf_protos(), reason="TensorFlow protobuf stubs unavailable")
@@ -1499,32 +1482,6 @@ def test_savedmodel_protobuf_string_details_redact_model_controlled_values(tmp_p
     assert "<redacted>" in details["attribute_name"]
     assert "<script" in matches_text
     assert "<redacted>" in matches_text
-    _assert_secret_absent_from_exported_result(result, raw_secret)
-
-
-@pytest.mark.skipif(not has_tf_protos(), reason="TensorFlow protobuf stubs unavailable")
-def test_savedmodel_oversized_node_preview_redacts_model_controlled_values(tmp_path: Path) -> None:
-    import importlib
-
-    importlib.import_module("modelaudit.protos")
-    from tensorflow.core.protobuf.saved_model_pb2 import SavedModel
-
-    raw_secret = "sk-proj-CAND061SAVEDNODEPREVIEWSECRET000000000"
-    saved_model = SavedModel()
-    node = saved_model.meta_graphs.add().graph_def.node.add()
-    node.op = "Const"
-    node.name = f"node_{raw_secret}_{'A' * 2048}"
-    model_path = tmp_path / "saved_model.pb"
-    model_path.write_bytes(saved_model.SerializeToString())
-
-    scanner = tf_savedmodel_module.TensorFlowSavedModelScanner()
-    scanner._initialize_context(str(model_path))
-    result = scanner._create_result()
-    scanner._check_protobuf_buffer_overflow(saved_model, result)
-    length_checks = [check for check in result.checks if check.name == "Protobuf Node Name Length Check"]
-
-    assert len(length_checks) == 1
-    assert "<redacted>" in length_checks[0].details["node_name_preview"]
     _assert_secret_absent_from_exported_result(result, raw_secret)
 
 

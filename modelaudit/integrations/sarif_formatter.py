@@ -345,9 +345,12 @@ def _create_results(
 
 def _symbol_label(value: str) -> str:
     """Exclude arbitrary paths and credentials from SARIF identity, retaining raw evidence in the report."""
-    if len(value) <= 256 and all(part.isidentifier() for part in value.split(".")):
+    # PickleScan limits post-budget symbol evidence to 256 KiB per severity.
+    if len(value) > 256 * 1024 or not all(part.isidentifier() for part in value.split(".")):
+        return "<unclassified>"
+    if len(value) <= 256:
         return value
-    return "<unclassified>"
+    return f"<sha256:{hashlib.sha256(value.encode()).hexdigest()}>"
 
 
 def _fingerprint(issue: Issue, identity: Issue, severity: IssueSeverity) -> str:

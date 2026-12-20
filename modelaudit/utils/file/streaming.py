@@ -215,6 +215,13 @@ def stream_analyze_file(
             content = stream.read(read_size)
             if not isinstance(content, bytes):
                 raise TypeError("cloud filesystem returned non-bytes content")
+            if len(content) > limit:
+                # A provider can ignore read(n). Keep only the admitted prefix and
+                # leave coverage incomplete even if the advertised size matched.
+                if known_size is not None and len(content) > known_size:
+                    size_disproven = True
+                    known_size = None
+                content = content[:limit]
             bytes_read = len(content)
             bytes_complete = False
             if can_verify_eof and bytes_read == known_size:

@@ -186,6 +186,43 @@ class TestModelAuditResultModel:
         (issue,) = result.issues
         assert (issue.location, issue.message) == ("a.pkl", "read failed")
 
+    def test_aggregate_keeps_findings_from_fresh_views_of_the_same_cursor(self) -> None:
+        class CursorReport(dict[str, Any]):
+            def get(self, key: str, default: Any = None) -> Any:
+                if key in ("issues", "checks"):
+                    return (item for item in self[key])
+                return super().get(key, default)
+
+        issue = {"severity": "critical", "message": "unsafe call"}
+        report = CursorReport(
+            files_scanned=1,
+            issues=iter([issue]),
+            checks=iter([{"name": "call", "status": "failed", **issue}]),
+        )
+        result = create_initial_audit_result()
+        result.aggregate_scan_result(report)
+        result.finalize_statistics()
+
+        assert determine_exit_code(result) == 1
+        assert len(result.issues) == result.failed_checks == 1
+
+    def test_aggregate_snapshots_legacy_records_before_advancing_a_cursor(self) -> None:
+        class LegacyIssue:
+            severity = "critical"
+
+            def to_dict(self) -> dict[str, Any]:
+                return {"message": "unsafe call", "severity": self.severity, "timestamp": 1.0}
+
+        def issues() -> Iterator[LegacyIssue]:
+            issue = LegacyIssue()
+            yield issue
+            issue.severity = "debug"
+
+        result = create_initial_audit_result()
+        result.aggregate_scan_result({"files_scanned": 1, "issues": issues()})
+        assert result.issues[0].severity is IssueSeverity.CRITICAL
+        assert determine_exit_code(result) == 1
+
     def test_aggregate_keeps_findings_materialized_when_resolving_success(self) -> None:
         class DeferredReport(dict[str, Any]):
             def get(self, key: str, default: Any = None) -> Any:

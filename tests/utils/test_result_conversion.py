@@ -54,6 +54,12 @@ def test_cache_preserves_failed_checks_and_rule_identity() -> None:
     assert cached["checks"][0]["status"] == "failed"
     assert cached["checks"][0]["rule_code"] == "S201"
 
+    # Cached extras cannot establish a producer's authority to override the rule or location.
+    for entry in (cached["issues"][0], cached["checks"][0]):
+        entry["finding_identity"] = {
+            "producer": "directory_owner",
+            "fields": {"location": "elsewhere", "rule_code": "S101"},
+        }
     restored = scan_result_from_dict(cached)
     assert restored.scanner_name == "pickle"
     assert restored.bytes_scanned == 400

@@ -1760,9 +1760,11 @@ def test_text_scanner_markdown_link_context_prefix_remains_bounded() -> None:
     payload = b"intro\n" + (b"a" * (MAX_TEXT_FINDING_CONTEXT_BYTES * 4)) + b"\n[API docs](https://docs.example.com)\n"
     position = payload.index(b"https://")
 
-    context_prefix = TextScanner._documentation_markdown_link_context_prefix(payload, position)
+    context = TextScanner._documentation_markdown_link_context(payload, position)
 
-    assert context_prefix is not None
+    assert context is not None
+    context_prefix, link_start = context
+    assert link_start == payload.index(b"[API docs]")
     assert len(context_prefix) <= MAX_TEXT_FINDING_CONTEXT_BYTES
 
 

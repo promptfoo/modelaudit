@@ -1837,7 +1837,9 @@ def _r_receiver_is_non_callable(
     if cursor < 0 or text[cursor] not in "$@:":
         return False
     if text[cursor] in "$@":
-        return _r_expression_before_position_is_obviously_non_callable(source, cursor, delimiter_pairs)
+        # Each member walks a single prefix. Bypass the cache wrapper to
+        # avoid spending two recursion frames on every selection.
+        return _r_receiver_is_non_callable(source, cursor, delimiter_pairs)
 
     operator_end = cursor + 1
     while cursor >= 0 and text[cursor] == ":":

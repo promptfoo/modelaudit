@@ -613,9 +613,7 @@ class ManifestScanner(BaseScanner):
             self._check_timeout()
             return
 
-        collection = self._collect_jinja_template_fields_with_budget(
-            content, include_inline=path.lower().endswith(_YAML_EXTENSIONS)
-        )
+        collection = self._collect_jinja_templates(content, include_inline=path.lower().endswith(_YAML_EXTENSIONS))
         templates = collection.templates
         if collection.budget_exceeded:
             if os.path.basename(path).lower() == "model.safetensors.index.json":
@@ -638,12 +636,7 @@ class ManifestScanner(BaseScanner):
         result.merge(embedded)
         self._check_timeout()
 
-    def _collect_jinja_template_fields(self, value: Any, path: str = "") -> dict[str, str]:
-        return self._collect_jinja_template_fields_with_budget(value, path).templates
-
-    def _collect_jinja_template_fields_with_budget(
-        self, value: Any, path: str = "", *, include_inline: bool = False
-    ) -> _JinjaTemplateCollection:
+    def _collect_jinja_templates(self, value: Any, *, include_inline: bool = False) -> _JinjaTemplateCollection:
         collection = _JinjaTemplateCollection(
             templates={},
             max_depth=self._get_positive_int_config(
@@ -654,7 +647,7 @@ class ManifestScanner(BaseScanner):
             ),
         )
         # Each iterator lazily supplies one level, even for very wide or deeply nested YAML.
-        stack: list[Iterator[_JinjaNode]] = [iter([_JinjaNode(value, path)])]
+        stack: list[Iterator[_JinjaNode]] = [iter([_JinjaNode(value, "")])]
         expanded: dict[tuple[bool, bool, int], int] = {}
         while stack:
             self._check_timeout()

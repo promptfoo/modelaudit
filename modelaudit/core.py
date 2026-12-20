@@ -3503,12 +3503,8 @@ class _ScanRun:
                 if not dvc_roots or not entry.is_symlink():
                     return None
                 target = dvc_link_target(entry)
-                if target is not None:
-                    absolute = Path(os.path.abspath(entry))
-                    for roots in dvc_roots.values():
-                        declared = any(absolute.is_relative_to(root) for root in roots)
-                        if dvc_covers(roots, target) and declared:
-                            return target
+                if target is not None and any(dvc_covers(roots, target) for _, roots in dvc_owners(entry)):
+                    return target
                 return None
 
             def check_dvc_link(pointer: str, roots: set[Path], entry: Path, target: Path | None) -> None:

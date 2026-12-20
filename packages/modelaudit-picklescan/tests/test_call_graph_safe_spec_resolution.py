@@ -48,7 +48,7 @@ from modelaudit_picklescan import PickleReport, SafetyVerdict, ScanStatus, Sever
 def test_inherited_members_resolve_without_binding_or_testing_their_owner() -> None:
     class Owner(type):
         def __bool__(cls) -> bool:
-            raise AssertionError("must not truth-test the defining class")
+            pytest.fail("must not truth-test the defining class")
 
     class Base(metaclass=Owner):
         empty = None

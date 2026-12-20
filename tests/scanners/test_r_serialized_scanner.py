@@ -800,6 +800,17 @@ def test_chained_calls_visit_each_receiver_a_bounded_number_of_times(tmp_path: P
     assert _single_check_status(result, "Credential-like String Detection") == CheckStatus.PASSED
 
 
+@pytest.mark.parametrize("operator", ["$", "@"])
+def test_long_member_chain_keeps_named_arguments_distinct_from_assignments(tmp_path: Path, operator: str) -> None:
+    path = tmp_path / "members.rds"
+    expression = ("x" + operator) * 600 + 'f(token="standard")'
+    _assert_r_credential_control(path, expression)
+
+    _write_raw_r_serialized(path, expression + '; token <- "CREDENTIAL_VALUE"')
+    result = RSerializedScanner().scan(str(path))
+    assert _single_check_status(result, "Credential-like String Detection") == CheckStatus.FAILED
+
+
 def test_grouped_call_with_comment_before_continuation(tmp_path: Path) -> None:
     path = tmp_path / "grouped-continuation.rds"
     _assert_r_credential_control(path, '(x)(# note\n token="standard")')

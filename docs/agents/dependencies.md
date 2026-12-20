@@ -22,15 +22,15 @@ ModelAudit uses optional dependencies to keep the base installation lightweight:
 | `flax`        | no extra package (uses base `msgpack`) | Flax/JAX msgpack checkpoint support                                              |
 | `tflite`      | `tflite`                               | TensorFlow Lite parsing                                                          |
 | `tensorflow`  | `tensorflow`                           | Optional TF runtime-dependent paths on Python 3.11-3.12                          |
-| `xgboost`     | `xgboost` 3.2/3.4, `py-ubjson`         | Static UBJSON decoding and XGBoost test fixture generation                       |
+| `xgboost`     | `py-ubjson`                            | Static UBJSON decoding                                                           |
 | `mlflow`      | `mlflow-skinny` + SQL dependencies     | MLflow registry source support, including SQL-backed registries                  |
 | `sevenzip`    | `py7zr`                                | 7z archive scanner                                                               |
-| `all-ci`      | most portable extras except TensorFlow | CI profile                                                                       |
+| `all-ci`      | `all` plus native `xgboost`            | CI profile with XGBoost model generation                                         |
 | `all`         | broad portable extras                  | Broad local scanner coverage; excludes TensorFlow and platform-specific TensorRT |
 
 `pyyaml`, `msgpack`, and cloud storage dependencies (`fsspec`, `s3fs`, `gcsfs`) are core dependencies in the base install.
 
-Python 3.11 uses NumPy 2.4 and XGBoost 3.2. Python 3.12 and later use NumPy 2.5 and XGBoost 3.4. The `numpy1` extra keeps its historical name for compatibility and uses the same NumPy version as the base install.
+Python 3.11 uses NumPy 2.4. Later versions use NumPy 2.5. The `all-ci` extra installs native XGBoost 3.2 on Python 3.11 and 3.4 on later versions. The `numpy1` extra keeps its historical name for compatibility and uses the same NumPy version as the base install.
 
 Standard CPython 3.11, 3.14 and 3.15 use the broad root test profile. Python 3.12 and 3.13 use the reduced profiles. See the [workflow matrix](../../.github/workflows/README.md) for native smoke tests.
 

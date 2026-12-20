@@ -181,7 +181,6 @@ class KerasH5Scanner(BaseKerasScanner):
         {"__import__", "attrgetter", "compile", "eval", "exec", "open", "popen", "spawn", "system"}
     )
     _KERAS_WEIGHT_ROOT_GROUPS: ClassVar[frozenset[str]] = frozenset({"model_weights", "optimizer_weights"})
-    _KERAS_WEIGHT_ROOT_ATTRS: ClassVar[frozenset[str]] = frozenset({"layer_names", "weight_names"})
     _MAX_HDF5_LAYOUT_PROBE_ITEMS: ClassVar[int] = 4096
     _MAX_HDF5_LINK_VISITS: ClassVar[int] = 4096
     _MAX_HDF5_EXTERNAL_REFERENCE_REPORTS: ClassVar[int] = 20

@@ -1058,6 +1058,33 @@ class TestSevenZipScannerHardening:
         assert scanner._preflight_member_symlink_state(record) == ("symlink" if link else "regular")
         archive.getinfo.assert_not_called()
 
+    def test_partial_metadata_cannot_clear_a_junction_or_duplicate(self, scanner: SevenZipScanner) -> None:
+        class BadRow:
+            @property
+            def filename(self) -> str:
+                raise OSError("inaccessible row")
+
+        class Archive:
+            @property
+            def files(self) -> list[object]:
+                duplicate = MagicMock(filename="dup.pkl", is_symlink=False)
+                return [
+                    MagicMock(filename="link.pkl", is_symlink=False, is_junction=True),
+                    duplicate,
+                    duplicate,
+                    BadRow(),
+                ]
+
+            def list(self) -> list[MagicMock]:
+                return [MagicMock(filename=name, is_symlink=False) for name in ("link.pkl", "dup.pkl", "other.pkl")]
+
+        archive = Archive()
+        result = ScanResult("sevenzip")
+        for member in ("link.pkl", "dup.pkl"):
+            assert scanner._check_member_metadata(archive, result, "model.7z", member) == "unsafe"
+        assert scanner._check_member_metadata(archive, result, "model.7z", "other.pkl") == "regular"
+        assert any(check.details.get("checked_before_extraction") for check in result.checks)
+
     def test_module_prefix_does_not_prove_files_have_link_flags(self, scanner: SevenZipScanner) -> None:
         class Adapter:
             __module__ = "py7zr_compat"

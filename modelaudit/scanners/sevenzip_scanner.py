@@ -2,12 +2,10 @@
 
 import io
 import os
-import sys
 import tempfile
 from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import dataclass
-from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -424,32 +422,37 @@ class SevenZipScanner(BaseScanner):
         """Read the bounded metadata view after enumerating names."""
         # The public listing lacks junction flags. Slots and properties can expose
         # richer files than the names or cached listing in the instance dictionary.
-        index = self._index_records(getattr(archive, "files", ()))
+        blocked = {name: row for name, row in (records or {}).items() if row is None or row.is_symlink}
+        index = self._index_records(getattr(archive, "files", ()), blocked)
         if not index:
             listed = ()
             with suppress(Exception):
                 listed = archive.list()
-            index = self._index_records(listed)
-
-        # A names-only view cannot establish safety, but a link or duplicate
-        # seen during enumeration must not be cleared by a later lookup.
-        for name, row in (records or {}).items():
-            if row is None or row.is_symlink:
-                index[name] = row
+            index = self._index_records(listed, blocked)
+        index.update(blocked)
         return index
 
-    def _index_records(self, records: Iterable[Any]) -> dict[str, _MemberMetadata | None]:
-        stop = min(self.max_entries + 1, sys.maxsize)
-        rows = []
-        with suppress(Exception):
-            rows = [(getattr(row, "filename", None), self._snapshot_member(row)) for row in islice(records, stop)]
-        if len(rows) > self.max_entries:
-            raise ValueError("7z metadata exceeds the entry limit")
+    def _index_records(
+        self, records: Iterable[Any], blocked: dict[str, _MemberMetadata | None]
+    ) -> dict[str, _MemberMetadata | None]:
         index: dict[str, _MemberMetadata | None] = {}
-        for name, record in rows:
-            if isinstance(name, str):
-                index[name] = None if name in index else record
-        return index
+        try:
+            for count, row in enumerate(records, 1):
+                if count > self.max_entries:
+                    break
+                name = getattr(row, "filename", None)
+                if isinstance(name, str):
+                    index[name] = None if name in index else self._snapshot_member(row)
+            else:
+                return index
+        except Exception:
+            # A fallback may omit link flags or collapse duplicate names.
+            # A partial view can rule out extraction but cannot authorize it.
+            for name, record in index.items():
+                if record is None or record.is_symlink:
+                    blocked.setdefault(name, record)
+            return {}
+        raise ValueError("7z metadata exceeds the entry limit")
 
     @tokenizer_audit_scope()
     def scan(self, path: str) -> ScanResult:
