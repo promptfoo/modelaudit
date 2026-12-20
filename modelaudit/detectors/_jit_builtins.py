@@ -1319,6 +1319,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return node
 
     def _container_expression_identity(self, node: ast.AST) -> int | None:
+        if (identity := self._slot_identity(node)) is not None:
+            return identity
         if isinstance(node, ast.Name):
             return self._lookup_container_identity(node.id)
         if (saved := self._evaluated_calls[-1].get(node)) is not None and saved.returned_sequence is not None:
@@ -2053,9 +2055,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return binding[2]
         if return_binding := self._function_return_binding(node):
             return return_binding[2]
+        if (identity := self._slot_identity(node)) is not None:
+            return self._argument_contents[identity][0]
         if isinstance(node, ast.Name):
-            if (identity := self._slot_identity(node)) is not None:
-                return self._argument_contents[identity][0]
             return self._lookup_container_alias(node.id)
         if isinstance(node, ast.Attribute):
             if isinstance(node.value, ast.Call):
@@ -2165,9 +2167,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return self._resolve_function_container(node.value)
         if (cached_functions := self.comprehension_function_containers.get(id(node))) is not None:
             return cached_functions
+        if (identity := self._slot_identity(node)) is not None:
+            return self._argument_contents[identity][1]
         if isinstance(node, ast.Name):
-            if (identity := self._slot_identity(node)) is not None:
-                return self._argument_contents[identity][1]
             return self._lookup_container_functions(node.id)
         if isinstance(node, ast.NamedExpr):
             return self._resolve_function_container(node.value)
@@ -2558,7 +2560,24 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             )
 
     def _snapshot_literal_entry(self, node: ast.expr) -> None:
-        if (isinstance(node, ast.Call) and self._is_builtin_helper(node.func, "list")) or (
+        # Save references using the same live contents as call arguments.
+        # Later entries may rebind the name or mutate the original object.
+        entry = node.target if isinstance(node, ast.NamedExpr) else node
+        if isinstance(entry, ast.Name) or (
+            isinstance(entry, (ast.Subscript, ast.Attribute))
+            and isinstance(entry.value, ast.Name)
+            and not (isinstance(entry, ast.Subscript) and isinstance(entry.slice, ast.Slice))
+        ):
+            identity = self._container_expression_identity(entry)
+            if identity is not None and self._slot_identity(node) is None and self._reserve_index_work(1):
+                self._argument_contents[identity] = (
+                    self._resolve_builtin_container(entry),
+                    self._resolve_function_container(entry),
+                )
+                self._evaluated_callables[-1][node] = _EvaluatedCallable(
+                    self._resolve_builtin(entry), self._function_summary_for_node(entry), identity
+                )
+        elif (isinstance(node, ast.Call) and self._is_builtin_helper(node.func, "list")) or (
             isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mult))
         ):
             self._snapshot_list_copy(node)
@@ -5297,11 +5316,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             iterables.append(elements)
         return [list(items) for items in zip(*iterables, strict=False)]
 
-    def _slot_identity(self, node: ast.Name, *, capture: bool = False) -> int | None:
+    def _slot_identity(self, node: ast.AST, *, capture: bool = False) -> int | None:
         saved = self._evaluated_callables[-1].get(node)
         if saved is not None:
             return saved.identity if saved.identity in self._argument_contents else None
-        if capture and (identity := self._lookup_container_identity(node.id)) is not None:
+        if (
+            capture
+            and isinstance(node, ast.Name)
+            and (identity := self._lookup_container_identity(node.id)) is not None
+        ):
             self._argument_contents[identity] = (
                 self._lookup_container_alias(node.id),
                 self._lookup_container_functions(node.id),

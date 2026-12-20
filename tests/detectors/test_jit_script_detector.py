@@ -9708,6 +9708,26 @@ class TestJITScriptDetector:
             assert found == ({"eval"} if slot else set())
             assert not limits
 
+    @pytest.mark.parametrize(
+        "literal",
+        [
+            "[p, (p := [eval, len])]",
+            "((x := p), (p := new))",
+            "{0: p, 1: (p := new)}",
+            "[box[0], (box := new)]",
+            "[obj.child, (obj := new)]",
+        ],
+    )
+    def test_literal_captures_child_before_later_rebinding(self, literal: str) -> None:
+        prefix = "class C: pass\np = [len, eval]; new = [eval, len]; box = [p]; obj = C(); obj.child = p; "
+        prefix += f"q = {literal}; q[0].reverse(); "
+        for expression, dangerous in (("q[0][0]", True), ("q[0][1]", False), ("p[0]", True)):
+            limits: set[str] = set()
+            tree = ast.parse(f"{prefix}{expression}('0')")
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+            assert found == ({"eval"} if dangerous else set())
+            assert not limits
+
     @pytest.mark.parametrize("expression", ["(r := p)", "select(p)", "p if True else []"])
     def test_unpacked_references_follow_writes_even_when_the_name_is_rebound(self, expression: str) -> None:
         setup = f"def select(x): return x\n    p = [len]\n    p[0], p, q = eval, [], {expression}\n    "
