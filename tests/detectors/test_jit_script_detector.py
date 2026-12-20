@@ -9469,6 +9469,26 @@ class TestJITScriptDetector:
             assert found == ({"eval"} if i else set())
             assert not limits
 
+    @pytest.mark.parametrize(
+        "select",
+        ["[] or p", "True and p", "p or p.reverse()", "empty or p", "flag and p", "flag or p"],
+    )
+    def test_boolean_choice_keeps_the_selected_list_identity(self, select: str) -> None:
+        for callback in ("eval", "len"):
+            tree = ast.parse(
+                f"empty = []; p = [{callback}, len]; q = {select}; q.insert(0, len); del p[:1]; p[0](payload)"
+            )
+            limits: set[str] = set()
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+            assert found == ({"eval"} if callback == "eval" else set())
+            assert not limits
+
+    def test_multiple_boolean_choices_report_incomplete(self) -> None:
+        limits: set[str] = set()
+        tree = ast.parse("p = [len]; q = first and second and p; q.append(eval); p[-1](payload)")
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == {"eval"}
+        assert limits == {"jit_sequence_work_limit"}
+
     def test_mixed_choice_with_unknown_sequence_length_reports_incomplete(self) -> None:
         limits: set[str] = set()
         tree = ast.parse("q = list(items); p = None if flag else q; q.append(eval); p[-1](payload)")

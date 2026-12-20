@@ -1315,7 +1315,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _named_list(self, node: ast.expr) -> ast.expr:
         # Route projected or rebound receivers through their saved identity.
-        if isinstance(node, (ast.Subscript, ast.Attribute)) or (
+        if isinstance(node, (ast.Subscript, ast.Attribute, ast.BoolOp)) or (
             isinstance(node, ast.Name)
             and (saved := self._slot_identity(node)) is not None
             and saved != self._lookup_container_identity(node.id)
@@ -3364,14 +3364,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._bind_target(target, None)
 
     def _assignment_items(self, target: ast.AST, value: ast.AST) -> Iterator[tuple[ast.AST, ast.AST]]:
-        if isinstance(value, ast.BoolOp) and isinstance(first := value.values[0], ast.Name):
-            # With only aliases of one list, every short-circuit path returns that list.
-            identity = self._lookup_container_identity(first.id)
-            if identity in self.mutable_sequence_identities and all(
-                isinstance(item, ast.Name) and self._lookup_container_identity(item.id) == identity
-                for item in value.values
-            ):
-                value = first
         if (
             not isinstance(target, (ast.Tuple, ast.List))
             or not isinstance(value, (ast.Tuple, ast.List))
@@ -4268,7 +4260,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             node = node.body if truth else node.orelse
         if isinstance(node, ast.NamedExpr):
             node = node.target
-        if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript, ast.List, ast.Tuple, ast.Dict)):
+        if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript, ast.List, ast.Tuple, ast.Dict, ast.BoolOp)):
             identity = self._container_expression_identity(node)
         else:
             call = self._evaluated_calls[-1].get(node)
@@ -4789,17 +4781,53 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._visit_optional(node.orelse)
 
     def visit_BoolOp(self, node: ast.BoolOp) -> None:
+        self._evaluated_callables[-1].pop(node, None)
         optional = False
+        # Inspect the alternatives without evaluating later operands early.
+        sequence = any(
+            isinstance(item, (ast.List, ast.ListComp))
+            or (
+                isinstance(item, ast.Name)
+                and self._lookup_container_identity(item.id) in self.mutable_sequence_identities
+            )
+            for item in node.values
+        )
         for value in node.values:
             if optional:
                 self._visit_optional(value)
+                truth = self._constant_truth(value)
             else:
-                self.visit(value)
-            truth = self._constant_truth(value)
+                truth = self._visit_condition(value)
+            identity = self._container_expression_identity(value)
+            mutable = identity in self.mutable_sequence_identities
+            last = value is node.values[-1]
+            if truth is None and not last:
+                if mutable:
+                    length = self._sequence_expression_length(value)
+                    if length is not None:
+                        truth = bool(length)
+                    else:
+                        self._report_work_limit()
+                elif sequence and isinstance(value, ast.Name):
+                    truth = self._known_truth(value)
+                elif sequence and isinstance(value, (ast.Tuple, ast.Set)) and not _starred_sequence(value):
+                    truth = bool(value.elts)
+                if truth is None and (mutable or sequence):
+                    truth = self._choose_sequence_branch(value)
+            if last or truth == isinstance(node.op, ast.Or):
+                if mutable and identity is not None and self._reserve_index_work(1):
+                    if optional:
+                        self._report_work_limit()
+                    # and/or returns the selected object itself. Follow later
+                    # writes using the same live slots as argument captures.
+                    self._argument_contents[identity] = (
+                        self._resolve_builtin_container(value),
+                        self._resolve_function_container(value),
+                    )
+                    self._evaluated_callables[-1][node] = _EvaluatedCallable(None, None, identity)
+                break
             if truth is None:
                 optional = True
-            elif truth == isinstance(node.op, ast.Or):
-                break
 
     def visit_If(self, node: ast.If) -> ast.stmt | None:
         truth = self._visit_condition(node.test)
