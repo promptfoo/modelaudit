@@ -9111,6 +9111,31 @@ class TestJITScriptDetector:
             assert found == ({"eval"} if index == 0 else set())
             assert not limits
 
+    @pytest.mark.parametrize(
+        "setup",
+        [
+            "q = [eval] + [len]; q[0:1] = [len, eval]; q.pop(0)",
+            "q = [len]; s = q; s[-1:-1] = (eval,)",
+            "q = [len, eval, len]; del q[:1]",
+            "r = [[len, len]]; q = r[0]; r[0][:1] = [eval]",
+            "p = [len, eval]; r = [None, None]; r[1:0] = [p]; p.reverse(); del r[:1]; q = r[0]",
+        ],
+    )
+    def test_slice_writes_preserve_list_aliases_and_offsets(self, setup: str) -> None:
+        for index in (0, 1):
+            tree = ast.parse(f"{setup}; q[{index}](payload)")
+            limits: set[str] = set()
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+            assert found == ({"eval"} if index == 0 else set())
+            assert not limits
+
+    @pytest.mark.parametrize("write", ["q[:n] = [len]", "q[::2] = [len]", "del q[::-1]", "r[i][:] = [len]"])
+    def test_unresolved_list_slice_mutations_report_incomplete(self, write: str) -> None:
+        limits: set[str] = set()
+        tree = ast.parse(f"q = [eval, len]; r = [q]; {write}")
+        JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+        assert limits == {"jit_sequence_work_limit"}
+
     def test_popped_list_keeps_its_live_identity(self) -> None:
         for index in (0, 1):
             tree = ast.parse(f"p = [len, eval]; r = [p] + []; p.reverse(); q = r.pop(); q.reverse(); p[{index}](v)")

@@ -1276,7 +1276,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # Route indexed list writes through the ordinary identity/alias path.
         if isinstance(node, (ast.Subscript, ast.Attribute)):
             identity = self._container_expression_identity(node)
-            if identity is None and self._sequence_container_length(self._resolve_builtin_container(node)) is not None:
+            if identity is None and (
+                self._sequence_container_length(self._resolve_builtin_container(node)) is not None
+                or (
+                    isinstance(node, ast.Subscript)
+                    and self._container_expression_identity(node.value) in self._literal_children
+                )
+            ):
                 self._report_work_limit()
             if identity is not None and (
                 identity in self.mutable_sequence_identities or identity in self._literal_children
@@ -2812,7 +2818,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             attribute_key = self._attribute_alias_key(target)
             if attribute_key is not None:
                 self._bind_attribute_key(attribute_key, None)
-        elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+        elif isinstance(target, ast.Subscript):
+            if isinstance(target.slice, ast.Slice):
+                self._splice_sequence(target.value, target.slice)
+                return
+            if (
+                not self._constant_container_key(target.slice)[0]
+                and self._container_expression_identity(target.value) in self.mutable_sequence_identities
+            ):
+                self._report_work_limit()
+                return
             self._bind_container_mutation_call(
                 ast.Call(
                     func=ast.Attribute(value=target.value, attr="pop", ctx=ast.Load()),
@@ -2944,6 +2959,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         break
             elif isinstance(target.value, ast.Name):
                 parent = self._lookup_container_identity(target.value.id)
+                if parent in self.mutable_sequence_identities:
+                    self._report_work_limit()
                 if parent in self._literal_children and self._track_nested_write(parent):
                     self.container_identity_scopes[0][f"<children:{parent}>"] = None
         elif isinstance(target, (ast.Tuple, ast.List)):
@@ -3269,18 +3286,56 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 resolved = resolved._replace(binding=(*binding[:2], aliases, functions, *binding[4:]))
             self._assign_value(item, resolved, scope_index)
 
+    def _splice_sequence(self, owner: ast.expr, bounds: ast.Slice, value: _AssignmentValue | None = None) -> None:
+        receiver = self._named_list(owner)
+        if not isinstance(receiver, ast.Name):
+            return
+        identity = self._mutation_identity(receiver.id)
+        if identity not in self.mutable_sequence_identities:
+            return
+        original = self._lookup_container_alias(receiver.id), self._lookup_container_functions(receiver.id)
+        insertion = (value.binding[2], value.binding[3]) if value is not None else (_UntrackedSequence(), {})
+        length = self._sequence_container_length(original[0])
+        width = self._sequence_container_length(insertion[0])
+        if length is None and bounds.lower is bounds.upper is bounds.step is None:
+            length = 0  # Full replacement needs no source offsets.
+        selected = self._slice_indexes(length, bounds) if length is not None else None
+        if length is None or width is None or selected is None or selected.step != 1:
+            self._report_work_limit()
+            return
+        total = length - len(selected) + width
+        if total > sys.maxsize:
+            self._report_work_limit()
+            return
+        # An empty slice inserts at start even when stop precedes start.
+        start, end = selected.start, selected.start + len(selected)
+        children = self._child_ids(identity, read=True)
+        added = self._child_ids(value.identity, read=True) if value is not None else {}
+        spans = [
+            (original, range(start), children),
+            (insertion, range(width), added),
+            (original, range(end, length), children),
+        ]
+        aliases: _ContainerAliases = {}
+        functions: _ContainerFunctions = {}
+        offset = 0
+        for (entries, callbacks), indexes, _ in spans:
+            if indexes:
+                if not self._reserve_index_work(len(entries) + len(callbacks)):
+                    return
+                aliases.update(self._reindex_sequence_container(entries, indexes, total, offset))
+                functions.update(self._reindex_sequence_container(callbacks, indexes, total, offset))
+                offset += len(indexes)
+        self._replace_container_identity_contents(identity, aliases or _UntrackedSequence(total), functions)
+        if (children or added) and self._track_nested_write(identity):
+            positions = self._indexed_identity([(refs, indexes, 1) for _, indexes, refs in spans])
+            self._literal_children.setdefault(identity, {})
+            self.container_identity_scopes[0][f"<children:{identity}>"] = positions
+
     def _assign_value(self, target: ast.AST, resolved: _AssignmentValue, scope_index: int) -> None:
         binding = resolved.binding
-        if (
-            isinstance(target, ast.Subscript)
-            and isinstance(target.value, ast.Name)
-            and isinstance(target.slice, ast.Slice)
-            and target.slice.lower is target.slice.upper is target.slice.step is None
-            and resolved.identity in self.mutable_sequence_identities
-            and (identity := self._mutation_identity(target.value.id)) is not None
-            and identity in self.mutable_sequence_identities
-        ):
-            self._replace_container_identity_contents(identity, binding[2], binding[3])
+        if isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Slice):
+            self._splice_sequence(target.value, target.slice, resolved)
             return
         if isinstance(target, (ast.Tuple, ast.List)):
             self._bind_destructured_target_from_container(
@@ -3738,6 +3793,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
         self.visit(node.value)
+        if isinstance(node.target, ast.Subscript) and isinstance(node.target.slice, ast.Slice):
+            if self._container_expression_identity(node.target.value) in self.mutable_sequence_identities:
+                self._report_work_limit()
+            return
         target = self._named_list(node.target)
         if isinstance(node.op, ast.Add) and self._bind_sequence_augassign(target, node.value):
             return
