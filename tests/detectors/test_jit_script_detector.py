@@ -93,6 +93,41 @@ def test_class_methods_share_call_expansions(monkeypatch: pytest.MonkeyPatch) ->
     assert not limits
 
 
+def test_class_methods_share_repetition_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+    monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
+    repeat = _DangerousBuiltinCallVisitor._repeat_sequence_container
+    copied = 0
+
+    def measured(
+        visitor: _DangerousBuiltinCallVisitor, container: Mapping[tuple[object, ...], Any], count: int
+    ) -> dict[tuple[object, ...], Any]:
+        nonlocal copied
+        entries = repeat(visitor, container, count)
+        copied += len(entries)
+        return entries
+
+    monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_repeat_sequence_container", measured)
+    source = "class A:\n" + "".join(f"    def m{i}(self): q=[len]*16\n" for i in range(12))
+    source += "class B:\n    def set(self): self.run = eval\n    def call(self): self.run('0')"
+    limits: set[str] = set()
+    assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == {"eval"}
+    assert limits == {"jit_sequence_work_limit"}
+    assert 0 < copied <= 32
+
+    # Repeated source-window probes must neither reset the allowance nor consume
+    # entries reserved for reporting findings. Reusing a detector starts fresh.
+    detector = JITScriptDetector()
+    source = "".join(f"q{i}=[len]*32\n" for i in range(10)) + "eval('0')"
+    for _ in range(2):
+        copied = 0
+        findings = detector.scan_model(source.encode(), "pytorch")
+        assert 0 < copied <= 2 * 32
+        assert any(f.details.get("reason") == "jit_sequence_work_limit" for f in findings)
+        assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in findings)
+
+
 @pytest.mark.parametrize("condition", ["enabled", "True", "False"])
 @pytest.mark.parametrize("mutation", ["maybe(p)", "{flag} and p.reverse()", "p.reverse() if {flag} else None"])
 @pytest.mark.parametrize("alias", ["p", "q"])
@@ -107,6 +142,43 @@ def test_call_argument_refresh_respects_conditional_mutation(condition: str, mut
     )
     findings = JITScriptDetector().scan_model(source.encode(), "pytorch", "payload.bin")
     assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in findings) == (condition != "True")
+
+
+@pytest.mark.parametrize(
+    ("items", "read", "invoke"),
+    [
+        ("[len, eval] * 16384", "cb = q[:][0]\ncb(value)", "q[-1](value)"),
+        ("[[len, eval]] * 128", "q[0][0](value)", "q[-1][-1](value)"),
+        ("[" + "safe," * 127 + "call]", "q[0](eval)", "q[-1](eval)"),
+    ],
+)
+def test_scalar_lookups_share_indexed_sequence_snapshots(items: str, read: str, invoke: str) -> None:
+    from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+    class Meter(dict[tuple[object, ...], Any]):
+        visited = 0
+
+        def __iter__(self) -> Iterator[tuple[object, ...]]:
+            self.visited += len(self)
+            return super().__iter__()
+
+        def items(self) -> Any:
+            self.visited += len(self)
+            return super().items()
+
+    visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+    visitor.visit(ast.parse(f"def safe(fn): pass\ndef call(fn): fn('0')\nq = {items}"))
+    aliases = Meter(visitor._lookup_container_alias("q"))
+    functions = Meter(visitor._lookup_container_functions("q"))
+    visitor.container_alias_scopes[0]["q"] = aliases
+    visitor.container_function_scopes[0]["q"] = functions
+    visitor.visit(ast.parse((read + "\n") * 40))
+    assert not visitor.findings
+    visitor.visit(ast.parse(invoke))
+    assert visitor.findings == {"eval"}
+    assert not visitor.limits
+    assert aliases.visited <= len(aliases)
+    assert functions.visited <= len(functions)
 
 
 def test_call_argument_refresh_bounds_repeated_child_paths(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -8686,10 +8758,184 @@ class TestJITScriptDetector:
     def test_scan_model_avoids_stale_tracked_sequence_state(self, body: str) -> None:
         _assert_benign_body_no_builtin(body)
 
+    @pytest.mark.parametrize(
+        "short, long, index",
+        [
+            ("[]", "[len]", -1),
+            ("[len]", "[len, len]", -2),
+            ("list(range(0))", "[len]", -1),
+            ("list('')", "list(range(1, 0, -1))", -1),
+        ],
+    )
+    @pytest.mark.parametrize("statement", [True, False])
+    def test_conditional_sequence_lengths_survive_mutation(
+        self, short: str, long: str, index: int, statement: bool
+    ) -> None:
+        setup = (
+            f"if value:\n        q = {long}\n    else:\n        q = {short}"
+            if statement
+            else f"q = {short} if value else {long}"
+        )
+        body = setup + "\n    q = q + [eval, len]; q.reverse()\n    "
+        _assert_eval_body_detected(body + f"return q[{index}](value)")
+        _assert_benign_body_no_builtin(body + "return q[0](value)")
+
+    @pytest.mark.parametrize(
+        "setup",
+        [
+            "if flag: q = list(values)\nelse: q = [len]",
+            "values = list(values)\nq = [len] if flag else values",
+            "q = list(range(n)) if flag else [len]",
+            "range = unknown\nq = [len] if flag else list(range(0))",
+            "if flag: p = []; q = [len]\nelse: p = [len]; q = list(values)",
+        ],
+    )
+    def test_unknown_sequence_choice_preserves_known_offsets_and_reports_limit(self, setup: str) -> None:
+        for index, expected in ((1, {"eval"}), (0, set())):
+            limits: set[str] = set()
+            tree = ast.parse(f"{setup}\nq = q + [eval, len]; q.reverse(); q[{index}]('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == expected
+            assert limits == {"jit_sequence_work_limit"}
+
+    def test_scalar_choice_does_not_report_unknown_sequence_length(self) -> None:
+        limits: set[str] = set()
+        JITScriptDetector._dangerous_builtin_calls_in_tree(
+            ast.parse("p = [len] if a else None\nif b: q = []\nelse: q = 0"), limits=limits
+        )
+        assert not limits
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "p = [] if a else [len]\nq = [len] if b else []\nr = p + q + [eval]\nr[0]('0')",
+            "def f(flag): return list(values) if flag else [len]\np = f(a)\nq = f(b)",
+            "def f(flag): return [] if flag else [len]\np = f(a)\nq = f(b)\nr = p + q + [eval]\nr[1]('0')",
+        ],
+    )
+    def test_independent_sequence_choices_report_unexplored_combinations(self, source: str) -> None:
+        limits: set[str] = set()
+        JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+        assert limits == {"jit_sequence_work_limit"}
+
+    @pytest.mark.parametrize(
+        "empty",
+        ["[]", "list()", "[len][:0]", "[len] * 0", "[] + []", "[len]; q.clear()", "[len]; q.pop()"],
+    )
+    @pytest.mark.parametrize("join", ["q + [len]", "(q + list([len])) * 1"])
+    def test_empty_sequence_alias_preserves_concatenation_offsets(self, empty: str, join: str) -> None:
+        prefix = f"q = {empty}\n    q = {join}\n    q.append(eval)\n    "
+        _assert_benign_body_no_builtin(prefix + "return q[0](value)")
+        _assert_eval_body_detected(prefix + "return q[1](value)")
+
+    @pytest.mark.parametrize("write", ["q.append(eval)", "q += [eval]"])
+    @pytest.mark.parametrize("prefix_expr", ["list(value) + [len]", "(list(value) + [len]) * 1"])
+    def test_unknown_sequence_prefix_does_not_place_later_callback_at_zero(self, write: str, prefix_expr: str) -> None:
+        prefix = f"q = {prefix_expr}\n    "
+        _assert_benign_body_no_builtin(prefix + write + "\n    return q[0](value)")
+
+    def test_materialized_reversal_preserves_empty_and_nonempty_branches(self) -> None:
+        prefix = "q = list(reversed([])) if value else [len]\n    q = q + [eval]\n    q.reverse()\n    "
+        _assert_eval_body_detected(prefix + "return q[-1](value)")
+        prefix = "p = [eval, len]\n    q = list(reversed(p)) * 2\n    q.append(eval)\n    "
+        _assert_benign_body_no_builtin(prefix + "return q[0](value)")
+        _assert_eval_body_detected(prefix + "return q[-1](value)")
+        prefix = "p = [len, len]\n    q = tuple(reversed([eval, *p]))\n    "
+        _assert_benign_body_no_builtin(prefix + "return q[1](value)")
+        _assert_eval_body_detected(prefix + "return q[2](value)")
+
+    def test_starred_prefix_in_concatenation_keeps_its_length(self) -> None:
+        prefix = "p = [len, len]\n    q = [len, *p] + [len]\n    q.append(eval)\n    "
+        _assert_benign_body_no_builtin(prefix + "return q[3](value)")
+        _assert_eval_body_detected(prefix + "return q[4](value)")
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "q.append(eval)",
+            "q.insert(-1, eval)",
+            "q.reverse(); q.append(eval)",
+            "q.extend([eval])",
+            "q += [eval]",
+            "p = []; p.extend(q); q = p; q.append(eval)",
+            "_, *q = q; q.append(eval)",
+            "def run(cb, *rest): cb('0')\nrun(*q, eval)",
+        ],
+    )
+    def test_unindexed_sequences_do_not_shift_later_callbacks(self, body: str) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        # Insufficient to index 17 slots, but enough to index a later small write.
+        visitor = _DangerousBuiltinCallVisitor({"eval", "exec"}, limits=set())
+        visitor.work.index_entries = 4
+        source = f"q = [{'len,' * 17}]\n{body}\nq[0]('0')\nexec('0')"
+        visitor.visit(ast.parse(source))
+        assert visitor.limits == {"jit_sequence_work_limit"}
+        assert visitor.findings == {"exec"}
+
+    def test_clear_reestablishes_an_empty_sequence_after_a_declined_read(self) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+        visitor.work.index_entries = 0
+        source = f"q = [{'len,' * 17}]\nq.reverse()\nq.clear()\nq.append(eval)\nq[0]('0')"
+        visitor.visit(ast.parse(source))
+        assert visitor.limits == {"jit_sequence_work_limit"}
+        assert visitor.findings == {"eval"}
+
+    def test_unreadable_slots_preserve_a_known_length_across_reversal(self) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        for index in (0, -1):
+            visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+            visitor.work.index_entries = 0
+            # Small snapshots still establish the length without a cached index.
+            visitor.visit(ast.parse(f"q = [len, len]\nq.reverse()\nq.append(eval)\nq[{index}]('0')"))
+            assert visitor.limits == {"jit_sequence_work_limit"}
+            assert visitor.findings == ({"eval"} if index == -1 else set())
+
+    def test_append_to_list_constructor_preserves_known_tail(self) -> None:
+        _assert_eval_body_detected("q = list(range(0))\n    q.append(eval)\n    return q[-1](value)")
+        _assert_benign_body_no_builtin("q = list(range(0))\n    q.append(len)\n    return q[-1](value)")
+
+    def test_sparse_concatenation_tracks_callbacks_through_reverse(self) -> None:
+        prefix = "callbacks = ([len] * 4096 + ([eval] + [len]))[::-1]\n    "
+        _assert_eval_body_detected(prefix + "return callbacks[1](value)")
+        _assert_benign_body_no_builtin(prefix + "return callbacks[0](value)")
+
     def test_conditional_callback_write_and_definite_replacement(self) -> None:
         prefix = "callbacks = [len]\n    if flag:\n        callbacks[0] = eval\n    "
         _assert_eval_body_detected(prefix + "return callbacks[0](value)")
         _assert_benign_body_no_builtin(prefix + "callbacks[0] = len\n    return callbacks[0](value)")
+
+    @pytest.mark.parametrize(
+        "expression",
+        [
+            "list([(p.reverse(),len)[1]]) + [] + []",
+            "list([(p.reverse(),len)[1]])[1:][:] + [] + []",
+            "([(p.reverse(),len)[1]] + [])[0:0][::1] + [] + []",
+            "([(p.reverse(),len)[1]] + [] + [])[1:1]" + " + []" * 6,
+            "list([(p.reverse(),len)[1]]) * 1 + []",
+            "[] + list([(p.reverse(),len)[1]]) + []",
+            "list([(p.reverse(),len)[1]])" + " + []" * 16,
+            "list([(p.reverse(),len)[1]])" + " + []" * 64,
+            "dict([('x', list([(p.reverse(), len)[1]]))])['x'] + [] + [] + [] + []",
+            "[(p.reverse(),len)[1]] * 0 + [] + [] + []",
+            "dict([('x',list([(p.reverse(),len)[1]]) + [] + [])])",
+        ],
+    )
+    def test_sequence_binding_preserves_operand_order(self, expression: str) -> None:
+        setup = f"p = [len, eval]\n    x = {expression}\n    "
+        _assert_eval_body_detected(setup + "return p[0](value)")
+        _assert_benign_body_no_builtin(setup + "return p[1](value)")
+
+    def test_comprehension_target_and_method_rotate_the_same_list(self) -> None:
+        setup = (
+            "p = [len, eval, len]\n    "
+            "x = [([len for p[0], p[1], p[2] in [(p[1], p[2], p[0])]], len)[1]] + [] + []\n    "
+            "y = list([(p.append(p.pop(0)), len)[1]]) + [] + []\n    "
+        )
+        _assert_eval_body_detected(setup + "return p[2](value)")
+        _assert_benign_body_no_builtin(setup + "return p[1](value)")
 
     def test_grouping_accounts_for_calls_with_indexed_defaults(self) -> None:
         setup = (
@@ -8709,6 +8955,89 @@ class TestJITScriptDetector:
         control = detector.scan_model(source.replace("p[0]", "p[1]").encode(), "pytorch", "payload.bin")
         assert not any(f.builtin == "eval" for f in control)
         assert any(f.type == "analysis_incomplete" for f in control)
+
+    def test_plain_forward_sum_keeps_complete_coverage(self) -> None:
+        total = " + ".join(f"self.w{i}(x)" for i in range(32))
+        source = f"def forward(self, x):\n    z = {total}\n    return z\n"
+        findings = JITScriptDetector().scan_model(source.encode(), "pytorch", "payload.bin")
+        assert not any(f.type == "analysis_incomplete" for f in findings)
+
+    def test_inert_literal_does_not_force_flattening(self) -> None:
+        padding = "def pad():\n    a = [(0,len)[1]][:0]" + " + []" * 18 + "\n"
+        payload = "def f(v):\n    p = [len, eval]\n    x = list([(p.reverse(),len)[1]]) + [] + []\n    return p[0](v)\n"
+        for source in (padding + payload, payload + padding):
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source)) == {"eval"}
+            benign = source.replace("p[0]", "p[1]")
+            assert not JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(benign))
+
+    @pytest.mark.parametrize("prefix", [b"", b"\x00\xff"])
+    def test_sequence_work_limit_marks_analysis_incomplete(
+        self, prefix: bytes, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
+        payload = b"def payload(v):\n    p=[len,eval]\n    x=list([(p.reverse(),len)[1]])+[]+[]\n    return p[0](v)\n"
+        padding = b"q=[len]*16\nz=q+q+q\n"
+        detector = JITScriptDetector()
+        for source in (payload + padding, padding + payload):
+            findings = detector.scan_model(prefix + source, "pytorch", "payload.bin")
+            assert sum(f.details.get("reason") == "jit_sequence_work_limit" for f in findings) == 1
+            assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in findings)
+            control = detector.scan_model(prefix + source.replace(b"p[0]", b"p[1]"), "pytorch", "payload.bin")
+            assert not any(f.builtin == "eval" for f in control)
+            assert any(f.type == "analysis_incomplete" for f in control)
+        simple = detector.scan_model(prefix + payload, "pytorch", "payload.bin")
+        assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in simple)
+        assert not any(f.type == "analysis_incomplete" for f in simple)
+
+    def test_marker_free_code_keeps_incomplete_sequence_analysis(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
+        source = (
+            b"pass;apply=lambda cb: cb(v);p=[len,apply];q=[len]*16;y=list([len])"
+            + b"+q" * 10
+            + b";x=list([(p.reverse(),len)[1]])+[]+[];p[0](eval)\n"
+        )
+        findings = JITScriptDetector().scan_model(source, "pytorch", "payload.bin")
+        assert any(f.details.get("reason") == "jit_sequence_work_limit" for f in findings)
+
+    @pytest.mark.parametrize("suffix", ["[:0][:0]", "[:0]", "*0", "[1:1]"])
+    def test_sliced_sequence_visits_mutation_only_once(self, suffix: str) -> None:
+        body = "p=[len,eval]\n    x=[(p.reverse(),len)[1]]" + suffix + "+[]" * 8
+        detector = JITScriptDetector()
+        for index in (0, 1):
+            source = f"def f(v):\n    {body}\n    return p[{index}](v)\n"
+            findings = detector.scan_model(source.encode(), "pytorch", "payload.bin")
+            assert not any(f.type == "analysis_incomplete" for f in findings)
+            assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in findings) == (index == 0)
+
+    def test_expensive_unknown_lengths_do_not_replay_writes(self) -> None:
+        first = "x = list([(p.reverse(), len)[1]]) + [] + []"
+        second = "y = [(p.reverse(), len)[1]] * 0" + " + []" * 12
+        for a, b in ((first, second), (second, first)):
+            source = f"p = [eval, len]\n{a}\n{b}\np[0](value)"
+            limits: set[str] = set()
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == {"eval"}
+            assert not limits
+            benign = source.replace("p[0]", "p[1]")
+            assert not JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(benign))
+
+    @pytest.mark.parametrize("expression,index", [("[eval]+p+p", 0), ("p+p+[eval]", -1)])
+    def test_repeated_aliased_operands_limit_reindexing(
+        self, monkeypatch: pytest.MonkeyPatch, expression: str, index: int
+    ) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
+        source = f"p = [len] * 16\nitems = {expression}\nitems[{index}](v)"
+        limits: set[str] = set()
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == {"eval"}
+        assert limits == {"jit_sequence_work_limit"}
+        assert not JITScriptDetector._dangerous_builtin_calls_in_tree(
+            ast.parse(source.replace(f"items[{index}]", "items[3]"))
+        )
 
     @pytest.mark.parametrize(
         "body",
@@ -8887,6 +9216,68 @@ class TestJITScriptDetector:
             assert found == ({"eval"} if callback == "eval" else set())
             assert limits == {"jit_sequence_work_limit"}
 
+    @pytest.mark.parametrize(
+        "prefix",
+        [
+            "def f(f): return f\nx=f(f(f(0)))",
+            "q = [eval] * 8\nq = [q] * 8",
+            "q = [eval] * 9999999999999999999999999\nx = q[:]",
+        ],
+    )
+    def test_alias_budget_preserves_later_calls(self, prefix: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_CALL_EXPANSIONS", 2)
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
+        for callback in ("eval", "len"):
+            limits: set[str] = set()
+            tree = ast.parse(f"{prefix}\n{callback}(v)")
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+            assert found == ({"eval"} if callback == "eval" else set())
+            assert limits == {"jit_sequence_work_limit"}
+
+    def test_repeated_callbacks_track_past_the_string_candidate_limit(self) -> None:
+        _assert_eval_body_detected("q = [eval, len] * 17\n    return q[-2](value)")
+        _assert_benign_body_no_builtin("q = [eval, len] * 17\n    return q[-1](value)")
+
+    def test_repeated_list_aliases_share_one_snapshot(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
+        names = [f"a{i}" for i in range(12)]
+        aliases = " = ".join(names)
+        prefix = f"q = [eval, len] * 16\n{aliases} = q\nobj.x = obj.y = q\nif flag: pass\n"
+        for index in (0, 1):
+            limits: set[str] = set()
+            visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=limits)
+            visitor.visit(ast.parse(prefix + f"a11[{index}](v)"))
+            shared = visitor._lookup_container_alias("q")
+            assert len(shared) == 32
+            assert all(visitor._lookup_container_alias(name) is shared for name in names)
+            assert visitor._lookup_attribute_container(("obj", "y")) is shared
+            assert visitor._snapshot_alias_state().containers[0]["q"] is shared
+            assert visitor.findings == ({"eval"} if index == 0 else set())
+            assert not limits
+
+    def test_repeated_arguments_and_function_returns_share_aliases(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
+        source = (
+            "q = [eval] * 32\ndef get(): return q\na = b = get\ndef select(p, q, r): return r\nselect(q, q, q)[0](v)"
+        )
+        visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+        visitor.visit(ast.parse(source))
+        shared = visitor._lookup_container_alias("q")
+        summary = visitor._lookup_function_summary("a")[1]
+        assert summary is not None and summary is visitor._lookup_function_summary("b")[1]
+        assert summary[1] is not None and summary[1][2] is shared
+        arguments = next(call.arguments for call in visitor._evaluated_calls[0].values() if call.arguments)
+        assert len(arguments[0]) == 3
+        assert all(arg[2] is shared for arg in arguments[0])
+        assert visitor.findings == {"eval"}
+        assert not visitor.limits
+
     @pytest.mark.parametrize("write", ["a.reverse()", "a[0] = eval", "if flag: a.reverse()"])
     def test_alias_writes_share_new_snapshot_only_with_same_list(self, write: str) -> None:
         from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
@@ -8900,6 +9291,28 @@ class TestJITScriptDetector:
             assert visitor.findings == ({"eval"} if name == "b" else set())
             assert not visitor.limits
 
+    @pytest.mark.parametrize(
+        "copies",
+        [
+            "".join(f"a{i} = q[1:]\n" for i in range(8)),
+            "p = [q]\na = p[0]\nb = p[0]\n",
+            "def collect(*args): pass\ncollect(*q, *q, *q)\n",
+        ],
+        ids=["slices", "indexed", "starred"],
+    )
+    def test_derived_alias_copies_consume_shared_budget(self, monkeypatch: pytest.MonkeyPatch, copies: str) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
+        prefix = "q = [eval] * 16\n" + copies
+        for callback in ("eval", "len"):
+            limits: set[str] = set()
+            visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=limits)
+            visitor.visit(ast.parse(prefix + f"{callback}(v)"))
+            assert sum(map(len, visitor.container_alias_scopes[0].values())) <= 33  # Includes the literal outer slot.
+            assert limits == {"jit_sequence_work_limit"}
+            assert visitor.findings == ({"eval"} if callback == "eval" else set())
+
     def test_function_container_aliases_share_one_snapshot(self) -> None:
         from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
 
@@ -8908,6 +9321,237 @@ class TestJITScriptDetector:
         assert visitor._lookup_container_functions("a") is visitor._lookup_container_functions("c")
         assert visitor.findings == {"eval"}
         assert not visitor.limits
+
+    @pytest.mark.parametrize("expression", ["[eval] * 0x10000000000000000", "[len] * 0x10000000000000000 + [eval]"])
+    def test_unrepresentable_repetitions_do_not_expand_indexes(
+        self, monkeypatch: pytest.MonkeyPatch, expression: str
+    ) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 8)
+        visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+        visitor.visit(ast.parse(f"q = {expression}\neval(v)"))
+        assert not visitor._lookup_container_alias("q")
+        assert visitor.limits == {"jit_sequence_work_limit"}
+        assert visitor.findings == {"eval"}
+
+    @pytest.mark.parametrize(
+        ("mutation", "safe", "risky"),
+        [
+            ("q.reverse()", 0, 1),
+            ("q.insert(1, len)", 2, 3),
+            ("q.append(len)", 1, 2),
+            ("q.pop(1)", 2, 1),
+            ("q.__setitem__(0, len)", 1, 2),
+            ("q[0] = len", 1, 2),
+            ("q = q.copy(); q.reverse()", 0, 1),
+            ("q += [len]", 1, 2),
+            ("p = [len]; p.extend(q); q = p", 2, 3),
+            ("q = [len] + q", 2, 3),
+        ],
+    )
+    def test_sampled_sequence_mutations_keep_original_positions(
+        self, monkeypatch: pytest.MonkeyPatch, mutation: str, safe: int, risky: int
+    ) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
+        for index in (safe, risky):
+            source = f"q = [eval, len] * 20\n{mutation}\nq[{index}](v)"
+            limits: set[str] = set()
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+            assert found == ({"eval"} if index == risky else set())
+            assert limits == {"jit_sequence_work_limit"}
+
+    @pytest.mark.parametrize(
+        "use",
+        [
+            "cb = eval\ncb, *rest = q\ncb('0')",
+            "def run(cb, *rest): cb('0')\nrun(*q, eval)",
+        ],
+    )
+    def test_unpacking_sampled_slots_does_not_shift_callbacks(self, use: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
+        for pair in ("len, eval", "eval, len"):
+            limits: set[str] = set()
+            source = f"q = [{pair}] * 20\n{use}"
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+            assert found == ({"eval"} if pair.startswith("eval") else set())
+            assert limits == {"jit_sequence_work_limit"}
+
+    @pytest.mark.parametrize("write", ["q.append(eval)", "q[-1] = eval", "q.__setitem__(-1, eval)"])
+    def test_untracked_repetition_retains_length_for_later_writes(self, write: str) -> None:
+        for index in (0, -1):
+            limits: set[str] = set()
+            source = f"q = [len] * 100000000\n{write}\nq[{index}](v)"
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+            assert found == ({"eval"} if index == -1 else set())
+            assert limits == {"jit_sequence_work_limit"}
+
+    @pytest.mark.parametrize(
+        "transform",
+        [
+            "q = q[1:]",
+            "q = q[1:]; q = q[::-2]; q.reverse()",
+            "q = q[1:]; q *= 2",
+            "q = q[1:]; q = q + q",
+            "q = q[1:]; q = q.copy(); q.pop()",
+            "q = [eval, len] * 12; q = q[1::2]",
+        ],
+    )
+    def test_slices_without_sampled_paths_keep_their_length(
+        self, monkeypatch: pytest.MonkeyPatch, transform: str
+    ) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 16)
+        for index in (0, -1):
+            limits: set[str] = set()
+            source = f"q = [len, len]\nq *= 20\n{transform}\nq.append(eval)\nq[{index}]('0')"
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+            assert found == ({"eval"} if index == -1 else set())
+            assert limits == {"jit_sequence_work_limit"}
+
+    def test_starred_copies_share_the_expansion_budget(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 128)
+        visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+        unpack = "\n".join(f"a, *rest{i} = q" for i in range(8))
+        visitor.visit(ast.parse("q = [len] * 120\n" + unpack))
+        assert sum(len(visitor._lookup_container_alias(f"rest{i}")) for i in range(8)) <= 8
+        assert visitor.limits == {"jit_sequence_work_limit"}
+
+    def test_read_only_or_invalid_list_calls_do_not_rebuild_bindings(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        visitor = _DangerousBuiltinCallVisitor({"eval"})
+        visitor.visit(ast.parse("q = [len, eval] * 32"))
+
+        def unexpected(*args: object, **kwargs: object) -> None:
+            pytest.fail("read-only or invalid call rebuilt the sequence")
+
+        monkeypatch.setattr(visitor, "_sequence_slots", unexpected)
+        visitor.visit(ast.parse("q.count(len)\nq.__getitem__(0)\nq.pop(64)\nq[1](v)"))
+        assert visitor.findings == {"eval"}
+
+    def test_nested_repetitions_include_tracked_children_in_limit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 64)
+        for index in (0, -1):
+            limits: set[str] = set()
+            tree = ast.parse(f"q = [eval, len] * 8\nq = [q] * 8\nq[-1][{index}](v)")
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+            assert found == ({"eval"} if index == 0 else set())
+            assert limits == {"jit_sequence_work_limit"}
+
+    @pytest.mark.parametrize("overwrite", ["'run': {last}", "**{{'padding': q, 'run': {last}}}", "**replacement"])
+    @pytest.mark.parametrize("functions", [False, True])
+    def test_dictionary_overwrite_survives_expansion_limit(
+        self, monkeypatch: pytest.MonkeyPatch, overwrite: str, functions: bool
+    ) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 16)
+        danger, safe = ("call", "skip") if functions else ("eval", "len")
+        for first, last in ((danger, safe), (safe, danger)):
+            visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+            source = (
+                "def call(cb): cb('0')\ndef skip(cb): pass\n"
+                f"q = [{(safe + ',') * 16}]\n"
+                f"replacement = {{'run': {last}}}\n"
+                f"d = {{'run': {first}, 'padding': q, {overwrite.format(last=last)}}}\n"
+                + ("d['run'](eval)" if functions else "d['run']('0')")
+            )
+            visitor.visit(ast.parse(source))
+            assert visitor.findings == ({"eval"} if last == danger else set())
+            assert visitor.limits == {"jit_sequence_work_limit"}
+            assert len(visitor._lookup_container_alias("d")) <= 16
+
+    def test_capped_mapping_spread_cannot_keep_a_stale_callback(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 16)
+        source = f"other = {{'pad': [{'len,' * 15}], 'run': len}}\nd = {{'run': eval, **other}}\nd['run']('0')"
+        limits: set[str] = set()
+        assert not JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+        assert limits == {"jit_sequence_work_limit"}
+
+    def test_dict_keyword_replaces_nested_paths_at_expansion_limit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 16)
+        for first, last in (("eval", "len"), ("len", "eval")):
+            source = (
+                f"q = [{'len,' * 16}]\nd = dict({{'run': [{first}], 'padding': q}}, run=[{last}])\nd['run'][0]('0')"
+            )
+            limits: set[str] = set()
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+            assert found == ({"eval"} if last == "eval" else set())
+            assert limits == {"jit_sequence_work_limit"}
+
+    @pytest.mark.parametrize("seed", ["[eval] * 32", "[helper, helper]"])
+    def test_nested_literal_expansion_shares_one_budget(self, seed: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
+        prefix = f"def helper(x): return x\nq = {seed}\n" + "q = [q, q]\n" * 8
+        for callback in ("eval", "len"):
+            limits: set[str] = set()
+            visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=limits)
+            visitor.visit(ast.parse(prefix + f"{callback}(v)"))
+            assert visitor.findings == ({"eval"} if callback == "eval" else set())
+            assert limits == {"jit_sequence_work_limit"}
+            assert len(visitor._lookup_container_alias("q")) <= 32
+            assert len(visitor._lookup_container_functions("q")) <= 32
+
+    def test_dense_concatenation_keeps_the_first_known_callback(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
+        for callback in ("eval", "len"):
+            limits: set[str] = set()
+            source = f"q = [{callback}] * 16\n" + "q = q + q\n" * 8 + "q[0](v)"
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+            assert found == ({"eval"} if callback == "eval" else set())
+            assert limits == {"jit_sequence_work_limit"}
+
+    def test_sequence_mutation_does_not_rescan_each_prefix(self) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        class CountingVisitor(_DangerousBuiltinCallVisitor):
+            comparisons = 0
+
+            @classmethod
+            def _container_path_element_matches(cls, element: object, key: object) -> bool:
+                cls.comparisons += 1
+                return super()._container_path_element_matches(element, key)
+
+        visitor = CountingVisitor({"eval"})
+        size = 32
+        source = "p = [" + "len," * (size - 1) + "eval]\np.reverse()\np[0](value)"
+        visitor.visit(ast.parse(source))
+        assert visitor.findings == {"eval"}
+        assert visitor.comparisons <= 4 * size
+
+    def test_arithmetic_chain_does_not_revisit_every_prefix(self) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        class CountingVisitor(_DangerousBuiltinCallVisitor):
+            resolutions = 0
+
+            def _resolve_builtin_container(self, node: ast.AST) -> dict[tuple[object, ...], str | None]:
+                self.resolutions += 1
+                return super()._resolve_builtin_container(node)
+
+        visitor = CountingVisitor({"eval"})
+        terms = 12
+        expression = ast.parse(" + ".join(["1"] * terms), mode="eval").body
+        assert visitor._resolve_builtin_container(expression) == {}
+        assert visitor.resolutions <= 2 * terms
 
     @pytest.mark.parametrize(
         "body",
@@ -10598,3 +11242,15 @@ def _assert_late_prefix_typed_alias(case_alias_source: bytes) -> None:
 
     assert typed_aliases["wb"] == "webbrowser"
     assert aliases["alias"] == frozenset({("webbrowser", "open", False)})
+
+
+@pytest.mark.parametrize("later", [b"eval", b"len"])
+def test_incomplete_framed_snippet_keeps_later_findings(monkeypatch: pytest.MonkeyPatch, later: bytes) -> None:
+    from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+    monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
+    first = b"\x00def first():\n    q=[len]*16\n    return q+q+q\n"
+    second = b"\x00def second(v): return [" + later + b"][0](v)\n"
+    findings = JITScriptDetector().scan_model(first + second, "onnx")
+    assert any(f.details.get("reason") == "jit_sequence_work_limit" for f in findings)
+    assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in findings) == (later == b"eval")
