@@ -9,10 +9,12 @@ import os
 import tempfile
 import zlib
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from functools import partial
 from itertools import chain
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import IO, Any, ClassVar, Literal
 
 from .. import core
 from ..scanner_results import INCONCLUSIVE_SCAN_OUTCOME, mark_inconclusive_scan_result
@@ -21,6 +23,7 @@ from ..utils.file.detection import (
     _is_malformed_sentencepiece_model_proto_candidate_file,
     is_sentencepiece_model_proto_file,
 )
+from ..utils.file.handlers import private_scan_directory
 from ..utils.tokenizer_audit import tokenizer_audit_scope
 from ._archive_config import get_archive_depth
 from ._archive_locations import rewrite_extracted_member_location
@@ -48,26 +51,6 @@ class _CompressedMemberLimitExceeded(_DecompressionLimitExceeded):
 
 class _CompressedPaddingLimitExceeded(_DecompressionLimitExceeded):
     """Raised when accepted wrapper padding exceeds the bounded scan budget."""
-
-
-class _PreservedCompressedScanLimit(_DecompressionLimitExceeded):
-    """Carry bounded decompressed output so reachable findings survive a wrapper failure."""
-
-    def __init__(
-        self,
-        cause: Exception,
-        *,
-        aggregate_path: str,
-        member_paths: list[str],
-        decompressed_bytes: int,
-        compressed_size: int,
-    ) -> None:
-        super().__init__(str(cause))
-        self.cause = cause
-        self.aggregate_path = aggregate_path
-        self.member_paths = member_paths
-        self.decompressed_bytes = decompressed_bytes
-        self.compressed_size = compressed_size
 
 
 class _CorruptStreamError(ValueError):
@@ -124,43 +107,46 @@ class _Lz4ChunkDecoder:
         return output
 
 
+@dataclass
+class _Payload:
+    paths: list[str]
+    decompressed_bytes: int
+    compressed_size: int
+    failure: _DecompressionLimitExceeded | _CorruptStreamError | None = None
+
+
 class _DecompressedOutputSink:
-    """Write aggregate and per-member decompressed payloads to temp files."""
+    """Write the aggregate and current member inside a private scan directory."""
 
-    def __init__(self, suffix: str, max_members: int):
-        aggregate_fd, self.aggregate_path = tempfile.mkstemp(suffix=suffix)
-        self.aggregate_file = os.fdopen(aggregate_fd, "w+b")
-        self.member_paths: list[str] = []
+    def __init__(self, files: ExitStack, directory: str, suffix: str, max_members: int):
+        self.directory = directory
+        self.suffix = suffix
         self.max_members = max_members
-        self.current_member_file = self._open_member_file(suffix)
+        self.aggregate_file = files.enter_context(self._new_file())
+        self.paths = [self.aggregate_file.name]
+        self.current_member_file = self._open_member()
+        files.callback(lambda: self.current_member_file.close())
 
-    def _open_member_file(self, suffix: str) -> Any:
-        next_member_count = len(self.member_paths) + 1
-        if next_member_count > self.max_members:
-            raise _CompressedMemberLimitExceeded(
-                f"Compressed member count exceeded limit ({next_member_count} > {self.max_members})",
-            )
-        member_fd, member_path = tempfile.mkstemp(suffix=suffix)
-        self.member_paths.append(member_path)
-        return os.fdopen(member_fd, "w+b")
+    def _new_file(self) -> IO[bytes]:
+        return tempfile.NamedTemporaryFile(dir=self.directory, suffix=self.suffix, delete=False)
 
     def write(self, output: bytes) -> int:
         self.aggregate_file.write(output)
         return self.current_member_file.write(output)
 
-    def start_new_member(self, suffix: str) -> None:
-        self.current_member_file.close()
-        self.current_member_file = self._open_member_file(suffix)
+    def _open_member(self) -> IO[bytes]:
+        # The first path is the aggregate, so the next member number equals len(paths).
+        if len(self.paths) > self.max_members:
+            raise _CompressedMemberLimitExceeded(
+                f"Compressed member count exceeded limit ({len(self.paths)} > {self.max_members})",
+            )
+        member = self._new_file()
+        self.paths.append(member.name)
+        return member
 
-    def close(self) -> None:
+    def start_new_member(self) -> None:
         self.current_member_file.close()
-        self.aggregate_file.close()
-
-    def cleanup(self) -> None:
-        self.close()
-        for temp_path in [self.aggregate_path, *self.member_paths]:
-            if os.path.exists(temp_path):
-                os.unlink(temp_path)
+        self.current_member_file = self._open_member()
 
 
 class CompressedScanner(BaseScanner):
@@ -289,14 +275,6 @@ class CompressedScanner(BaseScanner):
             },
         )
 
-    def _check_source_size_limit(self, path: str, source_size: int) -> ScanResult | None:
-        if not self._source_size_limit_exceeded(source_size):
-            return None
-        result = self._create_result()
-        self._record_source_size_limit_failure(result, path, source_size)
-        result.finish(success=False)
-        return result
-
     @staticmethod
     def _accept_zero_padding(pending: bytes, source: Any, chunk_size: int) -> bool:
         """Consume a bounded all-zero trailer after a complete compressed stream."""
@@ -329,22 +307,11 @@ class CompressedScanner(BaseScanner):
         return cls._EXTENSION_TO_CODEC.get(extension)
 
     @classmethod
-    def _has_declared_wrapper_extension(cls, path: str) -> bool:
-        return Path(path).suffix.lower() in cls._EXTENSION_TO_CODEC
-
-    @classmethod
     def _detect_codec_from_header(cls, header: bytes) -> str | None:
-        if header.startswith(cls._CODEC_MAGIC_PREFIXES["gzip"]):
-            return "gzip"
-        if header.startswith(cls._CODEC_MAGIC_PREFIXES["bzip2"]):
-            return "bzip2"
-        if header.startswith(cls._CODEC_MAGIC_PREFIXES["xz"]):
-            return "xz"
-        if header.startswith(cls._CODEC_MAGIC_PREFIXES["lz4"]):
-            return "lz4"
-        if is_zlib_header(header[:2]):
-            return "zlib"
-        return None
+        for codec, magic in cls._CODEC_MAGIC_PREFIXES.items():
+            if header.startswith(magic):
+                return codec
+        return "zlib" if is_zlib_header(header[:2]) else None
 
     @classmethod
     def can_handle(cls, path: str) -> bool:
@@ -363,68 +330,29 @@ class CompressedScanner(BaseScanner):
             return detected_codec is not None
         return detected_codec == expected_codec
 
-    @staticmethod
-    def _derive_inner_suffix(path: str) -> str:
-        wrapper_path = Path(path)
-        if not CompressedScanner._has_declared_wrapper_extension(path):
-            return wrapper_path.suffix or ".bin"
-
-        stem_without_wrapper = (
-            wrapper_path.name[: -len(wrapper_path.suffix)] if wrapper_path.suffix else wrapper_path.name
-        )
-        inferred_suffix = Path(stem_without_wrapper).suffix
-        if inferred_suffix:
-            return inferred_suffix
-        if stem_without_wrapper.lower() in {"tokenizer", "spiece", "sentencepiece"}:
+    @classmethod
+    def _derive_inner_suffix(cls, path: str) -> str:
+        wrapper = Path(path)
+        if cls._expected_codec_for_path(path) is None:
+            return wrapper.suffix or ".bin"
+        if wrapper.stem.lower() in {"tokenizer", "spiece", "sentencepiece"}:
             return ""
-        return ".bin"
-
-    @staticmethod
-    def _uses_tokenizer_extensionless_inner(path: str) -> bool:
-        wrapper_path = Path(path)
-        if not wrapper_path.suffix or not CompressedScanner._has_declared_wrapper_extension(path):
-            return False
-        stem_without_wrapper = wrapper_path.name[: -len(wrapper_path.suffix)]
-        return not Path(stem_without_wrapper).suffix and stem_without_wrapper.lower() in {
-            "tokenizer",
-            "spiece",
-            "sentencepiece",
-        }
+        return Path(wrapper.stem).suffix or ".bin"
 
     @staticmethod
     def _is_sentencepiece_candidate(path: str) -> bool:
         return is_sentencepiece_model_proto_file(path) or _is_malformed_sentencepiece_model_proto_candidate_file(path)
 
-    @staticmethod
-    def _replace_temp_suffix(path: str, suffix: str) -> str:
-        fd, replacement_path = tempfile.mkstemp(suffix=suffix)
-        os.close(fd)
-        os.unlink(replacement_path)
-        os.replace(path, replacement_path)
-        return replacement_path
-
     @classmethod
     def _route_tokenizer_extensionless_or_bin(cls, wrapper_path: str, temp_paths: list[str]) -> list[str]:
-        if not cls._uses_tokenizer_extensionless_inner(wrapper_path):
+        if cls._derive_inner_suffix(wrapper_path):
             return temp_paths
-        return [
-            temp_path if cls._is_sentencepiece_candidate(temp_path) else cls._replace_temp_suffix(temp_path, ".bin")
-            for temp_path in temp_paths
-        ]
-
-    @staticmethod
-    def _derive_inner_display_name(path: str) -> str:
-        wrapper_path = Path(path)
-        if wrapper_path.suffix and CompressedScanner._has_declared_wrapper_extension(path):
-            return wrapper_path.name[: -len(wrapper_path.suffix)]
-        return f"{wrapper_path.name}.inner"
-
-    @staticmethod
-    def _derive_inner_security_name(path: str) -> str:
-        wrapper_path = Path(path)
-        if wrapper_path.suffix and CompressedScanner._has_declared_wrapper_extension(path):
-            return wrapper_path.name[: -len(wrapper_path.suffix)]
-        return wrapper_path.name
+        # These extensionless files are in our own private directory.
+        for i, path in enumerate(temp_paths):
+            if not cls._is_sentencepiece_candidate(path):
+                os.replace(path, path + ".bin")
+                temp_paths[i] = path + ".bin"
+        return temp_paths
 
     @staticmethod
     def _write_decompressed_output_with_limits(
@@ -450,10 +378,6 @@ class CompressedScanner(BaseScanner):
 
         destination.write(output)
         return total_out
-
-    @staticmethod
-    def _remaining_decompressed_budget(total_out: int, max_decompressed_bytes: int) -> int:
-        return max(max_decompressed_bytes - total_out, 0)
 
     @staticmethod
     def _probe_limit(total_out: int, max_decompressed_bytes: int, chunk_size: int) -> int:
@@ -612,93 +536,68 @@ class CompressedScanner(BaseScanner):
             allow_zero_padding_trailing=allow_zero_padding_trailing,
         )
 
-    def _decompress_to_tempfiles(
+    @contextmanager
+    def _decompressed_payload(
         self,
         path: str,
         codec: str,
         *,
         source_size_override: int | None = None,
-    ) -> tuple[str, list[str], int, int]:
+    ) -> Iterator[_Payload]:
+        """Close writers before scanning, then discard all outputs, even partial or renamed files."""
         source_size = source_size_override if source_size_override is not None else self._source_size(path)
-        projected_compressed_size = self._projected_compressed_payload_size(path, source_size)
+        projected_size = self._projected_compressed_payload_size(path, source_size)
         suffix = self._derive_inner_suffix(path)
-        outputs = _DecompressedOutputSink(suffix, self.max_members)
-        allow_zero_padding = bool(self.config.get(ALLOW_ZERO_PADDING_TRAILING_CONFIG_KEY))
-        bounded_source: _BoundedCompressedSource | None = None
-        try:
-            with open(path, "rb") as raw_source:
-                bounded_source = _BoundedCompressedSource(
-                    raw_source,
-                    source_size,
-                    self.max_zero_padding_bytes,
-                )
-                source = bounded_source
-                # Pin the source before resolving a deferred policy or loading a codec.
-                reader = self._stream_reader(
-                    codec,
-                    allow_nonmember_trailing=codec == "gzip"
-                    and bool(self.config.get(ALLOW_SAFETENSORS_NONMEMBER_TRAILING_CONFIG_KEY)),
-                )
-                total_out = reader(
-                    source=source,
-                    destination=outputs,
-                    max_decompressed_bytes=self.max_decompressed_bytes,
-                    max_ratio=self.max_decompression_ratio,
-                    compressed_size=projected_compressed_size,
-                    chunk_size=self.chunk_size,
-                    on_new_member=lambda: outputs.start_new_member(suffix),
-                    allow_zero_padding_trailing=allow_zero_padding,
-                )
-        except (_DecompressionLimitExceeded, _CorruptStreamError) as exc:
-            if self.config.get(PRESERVE_LIMITED_PREFIX_PAYLOAD_CONFIG_KEY):
-                outputs.close()
-                decompressed_bytes = os.path.getsize(outputs.aggregate_path)
-                if decompressed_bytes > 0:
-                    raise _PreservedCompressedScanLimit(
-                        exc,
-                        aggregate_path=outputs.aggregate_path,
-                        member_paths=outputs.member_paths,
-                        decompressed_bytes=decompressed_bytes,
-                        compressed_size=max(projected_compressed_size, 1),
-                    ) from exc
-                for temp_path in [outputs.aggregate_path, *outputs.member_paths]:
-                    if os.path.exists(temp_path):
-                        os.unlink(temp_path)
+        with private_scan_directory() as directory:
+            outputs = None
+            try:
+                with ExitStack() as files:
+                    outputs = _DecompressedOutputSink(files, directory, suffix, self.max_members)
+                    allow_zero_padding = bool(self.config.get(ALLOW_ZERO_PADDING_TRAILING_CONFIG_KEY))
+                    with open(path, "rb") as raw_source:
+                        source = _BoundedCompressedSource(raw_source, source_size, self.max_zero_padding_bytes)
+                        # Pin the source before resolving a deferred policy or loading a codec.
+                        reader = self._stream_reader(
+                            codec,
+                            allow_nonmember_trailing=codec == "gzip"
+                            and bool(self.config.get(ALLOW_SAFETENSORS_NONMEMBER_TRAILING_CONFIG_KEY)),
+                        )
+                        total_out = reader(
+                            source=source,
+                            destination=outputs,
+                            max_decompressed_bytes=self.max_decompressed_bytes,
+                            max_ratio=self.max_decompression_ratio,
+                            compressed_size=projected_size,
+                            chunk_size=self.chunk_size,
+                            on_new_member=outputs.start_new_member,
+                            allow_zero_padding_trailing=allow_zero_padding,
+                        )
+            except (_DecompressionLimitExceeded, _CorruptStreamError) as exc:
+                if outputs is None or not self.config.get(PRESERVE_LIMITED_PREFIX_PAYLOAD_CONFIG_KEY):
+                    raise
+                retained = os.path.getsize(outputs.paths[0])
+                if not retained:
+                    raise
+                payload = _Payload(outputs.paths, retained, max(projected_size, 1), exc.with_traceback(None))
             else:
-                outputs.cleanup()
-            raise
-        except Exception:
-            outputs.cleanup()
-            raise
-
-        outputs.close()
-        assert bounded_source is not None
-        compressed_payload_size = source_size - bounded_source.accepted_zero_padding_bytes
-        if compressed_payload_size <= 0:
-            outputs.cleanup()
-            raise _CorruptStreamError("Invalid compressed stream: payload contains only zero padding")
-        actual_ratio = total_out / compressed_payload_size
-        if actual_ratio > self.max_decompression_ratio:
-            outputs.cleanup()
-            raise _DecompressionLimitExceeded(
-                f"Decompression ratio exceeded limit ({actual_ratio:.1f}x > {self.max_decompression_ratio:.1f}x)",
-            )
-        return outputs.aggregate_path, outputs.member_paths, total_out, compressed_payload_size
-
-    @staticmethod
-    def _rewrite_wrapper_location(location: str | None, temp_path: str, provenance: str) -> str:
-        return rewrite_extracted_member_location(
-            location,
-            temp_path,
-            provenance,
-            preserve_non_delimited_suffix=False,
-        )
+                compressed_size = source_size - source.accepted_zero_padding_bytes
+                if compressed_size <= 0:
+                    raise _CorruptStreamError("Invalid compressed stream: payload contains only zero padding")
+                ratio = total_out / compressed_size
+                if ratio > self.max_decompression_ratio:
+                    raise _DecompressionLimitExceeded(
+                        f"Decompression ratio exceeded limit ({ratio:.1f}x > {self.max_decompression_ratio:.1f}x)",
+                    )
+                payload = _Payload(outputs.paths, total_out, compressed_size)
+            yield payload
 
     @staticmethod
     def _rewrite_inner_locations(inner_result: ScanResult, temp_path: str, provenance: str) -> None:
         findings: Iterator[Issue | Check] = chain(inner_result.issues, inner_result.checks)
         for finding in findings:
-            finding.location = CompressedScanner._rewrite_wrapper_location(finding.location, temp_path, provenance)
+            finding.location = rewrite_extracted_member_location(
+                finding.location, temp_path, provenance, preserve_non_delimited_suffix=False
+            )
 
             if finding.details:
                 finding.details["compressed_wrapper"] = provenance
@@ -716,21 +615,6 @@ class CompressedScanner(BaseScanner):
             and not any(issue.severity == IssueSeverity.CRITICAL for issue in member_result.issues)
         )
 
-    @staticmethod
-    def _set_compressed_provenance(
-        result: ScanResult,
-        *,
-        first_issue: int,
-        first_check: int,
-        provenance: str,
-    ) -> None:
-        for issue in result.issues[first_issue:]:
-            issue.location = provenance
-            issue.details["compressed_wrapper"] = provenance
-        for check in result.checks[first_check:]:
-            check.location = provenance
-            check.details["compressed_wrapper"] = provenance
-
     def _scan_decompressed_payload_security(
         self,
         *,
@@ -744,64 +628,42 @@ class CompressedScanner(BaseScanner):
         sniff_python_source: bool,
         result: ScanResult,
     ) -> None:
-        first_issue = len(result.issues)
-        first_check = len(result.checks)
-        scan_archive_member_for_known_risks(
-            archive_kind="compressed",
-            archive_path=path,
-            member_name=security_name,
-            tmp_path=temp_path,
-            total_size=decompressed_bytes,
-            result=result,
-            max_python_analysis_bytes=self.MAX_PYTHON_PAYLOAD_ANALYSIS_BYTES,
-            python_analysis_incomplete_reason=self._PYTHON_PAYLOAD_INCONCLUSIVE_REASON,
-            executable_analysis_incomplete_reason=self._EXECUTABLE_PAYLOAD_INCONCLUSIVE_REASON,
-            analyze_executable_content=not inner_owns_executable_content,
-            sniff_python_source=sniff_python_source,
-        )
-        self._set_compressed_provenance(
-            result,
-            first_issue=first_issue,
-            first_check=first_check,
-            provenance=provenance,
-        )
-
-        scan_outcome_reasons = result.metadata.get("scan_outcome_reasons")
-        aggregate_python_incomplete = (
-            isinstance(scan_outcome_reasons, list) and self._PYTHON_PAYLOAD_INCONCLUSIVE_REASON in scan_outcome_reasons
-        )
-        aggregate_executable_detected = any(
-            check.name == "Executable Archive Member Detection" for check in result.checks[first_check:]
-        )
-        if len(member_temp_paths) <= 1 or (aggregate_executable_detected and not aggregate_python_incomplete):
-            return
-
-        for member_index, member_temp_path in enumerate(member_temp_paths, start=1):
-            member_provenance = f"{provenance}#member-{member_index}"
-            member_first_issue = len(result.issues)
-            member_first_check = len(result.checks)
+        # Inspect the complete payload first. Only retry Python analysis per
+        # member when the aggregate could not be analyzed within its budget.
+        analyze_python = True
+        for index, current in enumerate(chain((temp_path,), member_temp_paths)):
+            aggregate = index == 0
+            first_issue, first_check = len(result.issues), len(result.checks)
             scan_archive_member_for_known_risks(
                 archive_kind="compressed",
                 archive_path=path,
                 member_name=security_name,
-                tmp_path=member_temp_path,
-                total_size=self.get_file_size(member_temp_path),
+                tmp_path=current,
+                total_size=decompressed_bytes if aggregate else self.get_file_size(current),
                 result=result,
                 max_python_analysis_bytes=self.MAX_PYTHON_PAYLOAD_ANALYSIS_BYTES,
                 python_analysis_incomplete_reason=self._PYTHON_PAYLOAD_INCONCLUSIVE_REASON,
                 executable_analysis_incomplete_reason=self._EXECUTABLE_PAYLOAD_INCONCLUSIVE_REASON,
-                analyze_python_source=aggregate_python_incomplete,
+                analyze_python_source=analyze_python,
+                analyze_executable_content=not (aggregate and inner_owns_executable_content),
                 sniff_python_source=sniff_python_source,
             )
-            self._set_compressed_provenance(
-                result,
-                first_issue=member_first_issue,
-                first_check=member_first_check,
-                provenance=member_provenance,
-            )
-            if not aggregate_python_incomplete and any(
-                check.name == "Executable Archive Member Detection" for check in result.checks[member_first_check:]
-            ):
+            location = provenance if aggregate else f"{provenance}#member-{index}"
+            # Reading the new issues can finish populating the matching checks.
+            for issue in result.issues[first_issue:]:
+                issue.location = location
+                issue.details["compressed_wrapper"] = location
+            checks = result.checks[first_check:]
+            for check in checks:
+                check.location = location
+                check.details["compressed_wrapper"] = location
+
+            if aggregate:
+                if len(member_temp_paths) <= 1:
+                    return
+                reasons = result.metadata.get("scan_outcome_reasons")
+                analyze_python = isinstance(reasons, list) and self._PYTHON_PAYLOAD_INCONCLUSIVE_REASON in reasons
+            if not analyze_python and any(check.name == "Executable Archive Member Detection" for check in checks):
                 return
 
     @classmethod
@@ -877,10 +739,14 @@ class CompressedScanner(BaseScanner):
         # Extracted temp paths are removed after this scan and cannot yield reusable cache entries.
         nested_config["cache_enabled"] = False
         wrapper_name = compressed_wrapper_name(path, self.config)
-        security_name = self._derive_inner_security_name(wrapper_name)
+        wrapper = Path(wrapper_name)
+        if self._expected_codec_for_path(wrapper_name):
+            security_name = inner_display = wrapper.stem
+        else:
+            security_name = wrapper.name
+            inner_display = f"{security_name}.inner"
         inner_result = self._scan_decompressed_file(temp_path, security_name, nested_config)
 
-        inner_display = self._derive_inner_display_name(wrapper_name)
         provenance = f"{path} -> {inner_display}"
         self._rewrite_inner_locations(inner_result, temp_path, provenance)
         self._scan_decompressed_payload_security(
@@ -928,78 +794,46 @@ class CompressedScanner(BaseScanner):
                 )
                 result.merge_member_result(member_result, member_identity)
 
-    def _record_decompression_limit_failure(
+    def _record_decode_failure(
         self,
         result: ScanResult,
         path: str,
         codec: str,
-        exc: _DecompressionLimitExceeded,
+        exc: _DecompressionLimitExceeded | _CorruptStreamError | _MissingOptionalDependencyError,
     ) -> None:
-        """Record the precise fail-closed reason after retaining reachable findings."""
-        if isinstance(exc, _CompressedMemberLimitExceeded):
-            reason = self._MEMBER_LIMIT_INCONCLUSIVE_REASON
-            severity = IssueSeverity.INFO
-            check_name = "Compressed Wrapper Decompression Limits"
-            details = {
-                "codec": codec,
-                "max_decompressed_bytes": self.max_decompressed_bytes,
-                "max_decompression_ratio": self.max_decompression_ratio,
-                "max_compressed_members": self.max_members,
-            }
+        """Keep decoding failures distinct while marking partial results inconclusive."""
+        severity = IssueSeverity.INFO
+        details: dict[str, Any] = {"codec": codec}
+        if isinstance(exc, _MissingOptionalDependencyError):
+            name, reason = "Optional Dependency", self._OPTIONAL_DEPENDENCY_INCONCLUSIVE_REASON
+            details["missing_dependency"] = "lz4"
+        elif isinstance(exc, _CorruptStreamError):
+            name, reason = "Stream Decode", self._STREAM_DECODE_INCONCLUSIVE_REASON
+            if not self.config.get(COMPRESSED_PREFIX_OWNERSHIP_CONFIG_KEY):
+                severity = IssueSeverity.WARNING
         elif isinstance(exc, _CompressedPaddingLimitExceeded):
-            reason = self._PADDING_LIMIT_INCONCLUSIVE_REASON
-            severity = IssueSeverity.INFO
-            check_name = "Compressed Wrapper Padding Limit"
-            details = {
-                "codec": codec,
-                "max_zero_padding_bytes": self.max_zero_padding_bytes,
-            }
+            name, reason = "Padding Limit", self._PADDING_LIMIT_INCONCLUSIVE_REASON
+            details["max_zero_padding_bytes"] = self.max_zero_padding_bytes
         else:
-            reason = self._DECOMPRESSION_LIMIT_INCONCLUSIVE_REASON
-            severity = IssueSeverity.WARNING
-            check_name = "Compressed Wrapper Decompression Limits"
-            details = {
-                "codec": codec,
-                "max_decompressed_bytes": self.max_decompressed_bytes,
-                "max_decompression_ratio": self.max_decompression_ratio,
-                "max_compressed_members": self.max_members,
-            }
+            name = "Decompression Limits"
+            details.update(
+                max_decompressed_bytes=self.max_decompressed_bytes,
+                max_decompression_ratio=self.max_decompression_ratio,
+                max_compressed_members=self.max_members,
+            )
+            if isinstance(exc, _CompressedMemberLimitExceeded):
+                reason = self._MEMBER_LIMIT_INCONCLUSIVE_REASON
+            else:
+                reason = self._DECOMPRESSION_LIMIT_INCONCLUSIVE_REASON
+                severity = IssueSeverity.WARNING
         mark_inconclusive_scan_result(result, reason)
         result.add_check(
-            name=check_name,
+            name=f"Compressed Wrapper {name}",
             passed=False,
             message=f"{exc}; analysis incomplete",
             severity=severity,
             location=path,
-            details={
-                **details,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": reason,
-            },
-        )
-
-    def _record_stream_decode_failure(
-        self,
-        result: ScanResult,
-        path: str,
-        codec: str,
-        exc: _CorruptStreamError,
-    ) -> None:
-        """Record a wrapper decode failure after retaining reachable findings."""
-        mark_inconclusive_scan_result(result, self._STREAM_DECODE_INCONCLUSIVE_REASON)
-        result.add_check(
-            name="Compressed Wrapper Stream Decode",
-            passed=False,
-            message=f"{exc}; analysis incomplete",
-            severity=(
-                IssueSeverity.INFO if self.config.get(COMPRESSED_PREFIX_OWNERSHIP_CONFIG_KEY) else IssueSeverity.WARNING
-            ),
-            location=path,
-            details={
-                "codec": codec,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": self._STREAM_DECODE_INCONCLUSIVE_REASON,
-            },
+            details={**details, "analysis_incomplete": True, "scan_outcome_reason": reason},
         )
 
     @tokenizer_audit_scope()
@@ -1105,120 +939,54 @@ class CompressedScanner(BaseScanner):
             details={"codec": expected_codec},
         )
 
-        temp_paths: list[str] = []
-        decompressed_bytes = 0
         try:
-            temp_path, member_temp_paths, decompressed_bytes, compressed_size = self._decompress_to_tempfiles(
-                path,
-                expected_codec,
-                source_size_override=scan_source_size,
-            )
-            routed_temp_paths = self._route_tokenizer_extensionless_or_bin(path, [temp_path, *member_temp_paths])
-            temp_path = routed_temp_paths[0]
-            member_temp_paths = routed_temp_paths[1:]
-            temp_paths = [temp_path, *member_temp_paths]
-            result.metadata["decompressed_bytes"] = decompressed_bytes
-            result.metadata["compressed_member_count"] = len(member_temp_paths)
-            compressed_size = max(1, compressed_size)
-            ratio = decompressed_bytes / compressed_size
-            result.add_check(
-                name="Compressed Wrapper Decompression Limits",
-                passed=True,
-                message="Compressed payload decompressed within configured limits",
-                location=path,
-                details={
-                    "compressed_bytes": compressed_size,
-                    "decompressed_bytes": decompressed_bytes,
-                    "decompression_ratio": ratio,
-                    "max_decompressed_bytes": self.max_decompressed_bytes,
-                    "max_decompression_ratio": self.max_decompression_ratio,
-                },
-            )
-
-            self._merge_decompressed_payload_results(
-                path=path,
-                temp_path=temp_path,
-                member_temp_paths=member_temp_paths,
-                decompressed_bytes=decompressed_bytes,
-                depth=depth,
-                result=result,
-            )
-            result.bytes_scanned += scan_source_size
-            if source_size_limited:
-                self._record_source_size_limit_failure(result, path, source_size)
+            with self._decompressed_payload(path, expected_codec, source_size_override=scan_source_size) as payload:
+                result.metadata["decompressed_bytes"] = payload.decompressed_bytes
+                result.metadata["compressed_member_count"] = len(payload.paths) - 1
+                if payload.failure is not None:
+                    result.metadata["compressed_bytes_before_limit"] = payload.compressed_size
+                else:
+                    result.add_check(
+                        name="Compressed Wrapper Decompression Limits",
+                        passed=True,
+                        message="Compressed payload decompressed within configured limits",
+                        location=path,
+                        details={
+                            "compressed_bytes": payload.compressed_size,
+                            "decompressed_bytes": payload.decompressed_bytes,
+                            "decompression_ratio": payload.decompressed_bytes / payload.compressed_size,
+                            "max_decompressed_bytes": self.max_decompressed_bytes,
+                            "max_decompression_ratio": self.max_decompression_ratio,
+                        },
+                    )
+                try:
+                    temp_path, *member_paths = self._route_tokenizer_extensionless_or_bin(path, payload.paths)
+                    self._merge_decompressed_payload_results(
+                        path=path,
+                        temp_path=temp_path,
+                        member_temp_paths=member_paths,
+                        decompressed_bytes=payload.decompressed_bytes,
+                        depth=depth,
+                        result=result,
+                    )
+                except Exception as payload_exc:
+                    if payload.failure is None:
+                        raise
+                    result.add_check(
+                        name="Compressed Wrapper Limited Payload Scan",
+                        passed=False,
+                        message=f"Error scanning bounded payload retained before wrapper limit: {payload_exc}",
+                        severity=IssueSeverity.INFO,
+                        location=path,
+                        details={"exception_type": type(payload_exc).__name__, "analysis_incomplete": True},
+                    )
+                failure = payload.failure
         except _MissingOptionalDependencyError as exc:
-            mark_inconclusive_scan_result(result, self._OPTIONAL_DEPENDENCY_INCONCLUSIVE_REASON)
-            result.add_check(
-                name="Compressed Wrapper Optional Dependency",
-                passed=False,
-                message=f"{exc}; analysis incomplete",
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "codec": expected_codec,
-                    "missing_dependency": "lz4",
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": self._OPTIONAL_DEPENDENCY_INCONCLUSIVE_REASON,
-                },
-            )
+            self._record_decode_failure(result, path, expected_codec, exc)
             result.finish(success=False)
             return result
-        except _PreservedCompressedScanLimit as exc:
-            routed_temp_paths = self._route_tokenizer_extensionless_or_bin(
-                path,
-                [exc.aggregate_path, *exc.member_paths],
-            )
-            temp_path = routed_temp_paths[0]
-            member_temp_paths = routed_temp_paths[1:]
-            temp_paths = routed_temp_paths
-            result.metadata["decompressed_bytes"] = exc.decompressed_bytes
-            result.metadata["compressed_member_count"] = len(member_temp_paths)
-            result.metadata["compressed_bytes_before_limit"] = exc.compressed_size
-            try:
-                self._merge_decompressed_payload_results(
-                    path=path,
-                    temp_path=temp_path,
-                    member_temp_paths=member_temp_paths,
-                    decompressed_bytes=exc.decompressed_bytes,
-                    depth=depth,
-                    result=result,
-                )
-            except Exception as payload_exc:
-                result.add_check(
-                    name="Compressed Wrapper Limited Payload Scan",
-                    passed=False,
-                    message=f"Error scanning bounded payload retained before wrapper limit: {payload_exc}",
-                    severity=IssueSeverity.INFO,
-                    location=path,
-                    details={
-                        "exception_type": type(payload_exc).__name__,
-                        "analysis_incomplete": True,
-                    },
-                )
-            if isinstance(exc.cause, _DecompressionLimitExceeded):
-                self._record_decompression_limit_failure(result, path, expected_codec, exc.cause)
-            elif isinstance(exc.cause, _CorruptStreamError) and not source_size_limited:
-                self._record_stream_decode_failure(result, path, expected_codec, exc.cause)
-            if source_size_limited:
-                self._record_source_size_limit_failure(result, path, source_size)
-            result.bytes_scanned += scan_source_size
-            result.finish(success=False)
-            return result
-        except _DecompressionLimitExceeded as exc:
-            self._record_decompression_limit_failure(result, path, expected_codec, exc)
-            if source_size_limited:
-                self._record_source_size_limit_failure(result, path, source_size)
-            result.bytes_scanned += scan_source_size
-            result.finish(success=False)
-            return result
-        except _CorruptStreamError as exc:
-            if not source_size_limited:
-                self._record_stream_decode_failure(result, path, expected_codec, exc)
-            if source_size_limited:
-                self._record_source_size_limit_failure(result, path, source_size)
-            result.bytes_scanned += scan_source_size
-            result.finish(success=False)
-            return result
+        except (_DecompressionLimitExceeded, _CorruptStreamError) as exc:
+            failure = exc.with_traceback(None)
         except Exception as exc:
             result.add_check(
                 name="Compressed Wrapper Scan",
@@ -1230,11 +998,13 @@ class CompressedScanner(BaseScanner):
             )
             result.finish(success=False)
             return result
-        finally:
-            for temp_path in temp_paths:
-                if os.path.exists(temp_path):
-                    os.unlink(temp_path)
 
+        # A prefix deliberately cut at the read budget can look corrupt.
+        if failure is not None and not (source_size_limited and isinstance(failure, _CorruptStreamError)):
+            self._record_decode_failure(result, path, expected_codec, failure)
+        result.bytes_scanned += scan_source_size
+        if source_size_limited:
+            self._record_source_size_limit_failure(result, path, source_size)
         result.finish(success=not member_scan_incomplete(result) and not result.has_errors)
         return result
 
@@ -1258,25 +1028,19 @@ def classify_compressed_prefix_ownership(
     scanner_config["compressed_max_decompression_ratio"] = float("inf")
     scanner = CompressedScanner(scanner_config)
     source_size = scanner._source_size(path)
-    if scanner._check_source_size_limit(path, source_size) is not None:
+    if scanner._source_size_limit_exceeded(source_size):
         return "scan_limit"
 
-    aggregate_path: str | None = None
-    member_paths: list[str] = []
     try:
         with open(path, "rb") as source:
             codec = scanner._detect_codec_from_header(source.read(8))
         if codec is None:
             return "incomplete"
-        aggregate_path, member_paths, _, _ = scanner._decompress_to_tempfiles(path, codec)
-        return "complete"
-    except (_CompressedMemberLimitExceeded, _CompressedPaddingLimitExceeded, _DecompressionLimitExceeded):
+        with scanner._decompressed_payload(path, codec) as payload:
+            return "complete" if payload.failure is None else "scan_limit"
+    except _DecompressionLimitExceeded:
         return "scan_limit"
     except _CorruptStreamError:
         return "incomplete"
     except (_MissingOptionalDependencyError, OSError, ValueError):
         return "inconclusive"
-    finally:
-        for temp_path in [aggregate_path, *member_paths]:
-            if temp_path is not None and os.path.exists(temp_path):
-                os.unlink(temp_path)
