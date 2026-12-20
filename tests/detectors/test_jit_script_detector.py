@@ -9087,6 +9087,30 @@ class TestJITScriptDetector:
         assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == {"eval"}
         assert limits == {"jit_sequence_work_limit"}
 
+    @pytest.mark.parametrize(
+        "choice",
+        [
+            "q if flag else (q.reverse(), [len])[1]",
+            "(q.reverse(), [len])[1] if flag else q",
+            "[q if flag else (q.reverse(), [len])[1]][0]",
+            "q if flag else change(q)",
+        ],
+    )
+    def test_mutating_conditional_arm_does_not_change_the_other_arm(self, choice: str) -> None:
+        for entries in ("len, eval", "eval, len"):
+            source = f"def change(items): items.reverse(); return [len]\nq = [{entries}]; p = {choice}"
+            tree = ast.parse(f"{source}; p.reverse(); p[0]('0')")
+            limits: set[str] = set()
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+            assert found == ({"eval"} if entries == "len, eval" else set())
+            assert not limits
+
+    def test_early_sequence_choice_still_reports_unknown_length(self) -> None:
+        tree = ast.parse("q = [len, eval]; p = q.copy() if flag else list(items); p.reverse(); p[0]('0')")
+        limits: set[str] = set()
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == {"eval"}
+        assert limits == {"jit_sequence_work_limit"}
+
     def test_equal_length_choices_share_one_alternate_pass(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
 

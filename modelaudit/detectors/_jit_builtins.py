@@ -2018,10 +2018,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         return self._repeat_sequence_container(sequence, count)
         if isinstance(node, ast.IfExp):
             truth = self._constant_truth(node.test)
-            if truth is True:
-                return self._resolve_builtin_container(node.body)
-            if truth is False:
-                return self._resolve_builtin_container(node.orelse)
+            if truth is not None:
+                arm = node.body if truth else node.orelse
+                entries = self._resolve_builtin_container(arm)
+                if (
+                    node.test in self._sequence_conditions
+                    and self._sequence_container_length(entries) is None
+                    and self._container_expression_identity(arm) in self.mutable_sequence_identities
+                ):
+                    self._report_work_limit()
+                return entries
             left = self._resolve_builtin_container(node.orelse)
             right = self._resolve_builtin_container(node.body)
             if self._needs_sequence_replay(left, right, node.orelse, node.body):
@@ -2431,7 +2437,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if element is not selected:
                     self.visit(element)
                     continue
-                if isinstance(element, ast.Name):
+                if isinstance(element, (ast.Name, ast.IfExp)):
                     self._visit_argument_slot(element)
                     slots[node] = slots[element]
                 else:
@@ -4436,8 +4442,27 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._report_work_limit()
         return self._constant_truth(test)
 
+    def _arm_can_write(self, node: ast.AST) -> bool:
+        # Inspect syntax only: resolving an indexed tuple or a helper here
+        # could run its effects before the conditional arm has been selected.
+        if not self._reserve_index_work(1) or isinstance(node, ast.NamedExpr):
+            return True
+        if isinstance(node, ast.Call) and (
+            not isinstance(node.func, ast.Name) or not self._is_unshadowed_name(node.func.id)
+        ):
+            return True
+        return any(self._arm_can_write(child) for child in ast.iter_child_nodes(node))
+
     def visit_IfExp(self, node: ast.IfExp) -> None:
         truth = self._visit_condition(node.test)
+        if (
+            truth is None
+            and self.mutable_sequence_identities
+            and (self._arm_can_write(node.body) or self._arm_can_write(node.orelse))
+        ):
+            # Visit only the selected arm. The single alternate pass starts
+            # with fresh aliases, so neither arm sees writes from the other.
+            truth = self._choose_sequence_branch(node.test)
         if truth is not None:
             self.visit(node.body if truth else node.orelse)
         else:
