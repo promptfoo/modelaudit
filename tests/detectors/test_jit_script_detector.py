@@ -8819,6 +8819,19 @@ class TestJITScriptDetector:
         assert visitor.findings == {"eval"}
         assert not visitor.limits
 
+    @pytest.mark.parametrize("expression", ["[eval] * 0x10000000000000000", "[len] * 0x10000000000000000 + [eval]"])
+    def test_unrepresentable_repetitions_do_not_expand_indexes(
+        self, monkeypatch: pytest.MonkeyPatch, expression: str
+    ) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 8)
+        visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+        visitor.visit(ast.parse(f"q = {expression}\neval(v)"))
+        assert not visitor._lookup_container_alias("q")
+        assert visitor.limits == {"jit_sequence_work_limit"}
+        assert visitor.findings == {"eval"}
+
     def test_nested_repetitions_include_tracked_children_in_limit(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
 

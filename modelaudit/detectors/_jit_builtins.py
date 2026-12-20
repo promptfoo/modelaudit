@@ -2,6 +2,7 @@
 
 import ast
 import builtins
+import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from itertools import islice
@@ -1170,7 +1171,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if count_resolved and isinstance(count, int):
                     sequence_length = self._sequence_expression_length(sequence_node)
                     if sequence_length is not None:
-                        return max(0, count) * sequence_length
+                        return self._repeated_sequence_length(sequence_length, count)
         return None
 
     def _builtin_sequence_part(self, node: ast.AST) -> tuple[dict[tuple[object, ...], str | None], int | None]:
@@ -1247,6 +1248,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             result.update(self._reindex_sequence_container(container, indexes, total, offset))
         return result
 
+    def _repeated_sequence_length(self, length: int, count: int) -> int | None:
+        # Python cannot represent longer sequences. Sampling their tail or
+        # offsetting a concatenation would copy an unbounded integer per entry.
+        if length and count > sys.maxsize // length:
+            self._report_work_limit()
+            return None
+        return length * max(0, count)
+
     def _repeat_sequence_container(
         self,
         container: Mapping[tuple[object, ...], _ContainerValue],
@@ -1255,7 +1264,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         length = self._sequence_container_length(container)
         if not length or count <= 0:
             return {}
-        new_length = length * count
+        new_length = self._repeated_sequence_length(length, count)
+        if new_length is None:
+            return {}
         # A single outer element can contain thousands of tracked children.
         # Budget the expanded paths before constructing any copies.
         copies = count
