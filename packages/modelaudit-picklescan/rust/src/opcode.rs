@@ -133,84 +133,43 @@ pub(crate) fn parse_opcode(
     index: usize,
     limit: usize,
 ) -> Result<ParsedOpcode, ParseError> {
-    if index >= limit {
-        return Err(ParseError::new("unexpected end of pickle stream"));
-    }
-    let op = payload[index];
-    let mut cursor = index + 1;
-
+    use LengthPrefix::*;
+    let payload = &payload[..limit.min(payload.len())];
+    let op = *payload
+        .get(index)
+        .ok_or_else(|| ParseError::new("unexpected end of pickle stream"))?;
+    let mut reader = OperandReader {
+        payload,
+        cursor: index + 1,
+        index,
+    };
     let (name, arg) = match op {
-        b'I' => (
-            "INT",
-            ArgValue::Text(read_line_text(payload, &mut cursor, limit)?),
-        ),
+        b'I' => ("INT", reader.text()?),
         b'J' => (
             "BININT",
-            ArgValue::Int(read_i32_le(payload, &mut cursor, limit)? as i64),
+            ArgValue::Int(i32::from_le_bytes(reader.fixed("int4")?).into()),
         ),
-        b'K' => (
-            "BININT1",
-            ArgValue::Int(read_u8(payload, &mut cursor, limit)? as i64),
-        ),
-        b'M' => (
-            "BININT2",
-            ArgValue::Int(read_u16_le(payload, &mut cursor, limit)? as i64),
-        ),
-        b'L' => (
-            "LONG",
-            ArgValue::Text(read_line_text(payload, &mut cursor, limit)?),
-        ),
-        0x8a => {
-            let len = read_u8(payload, &mut cursor, limit)? as usize;
-            let (start, end) = read_fixed_width_span(payload, &mut cursor, limit, len, "long1")?;
-            ("LONG1", ArgValue::Bytes { start, end })
-        }
-        0x8b => {
-            let len = read_u32_le(payload, &mut cursor, limit)? as usize;
-            let (start, end) = read_fixed_width_span(payload, &mut cursor, limit, len, "long4")?;
-            ("LONG4", ArgValue::Bytes { start, end })
-        }
+        b'K' => ("BININT1", reader.uint1()?),
+        b'M' => ("BININT2", reader.uint2()?),
+        b'L' => ("LONG", reader.text()?),
+        0x8a => ("LONG1", reader.long(U8, "long1")?),
+        0x8b => ("LONG4", reader.long(U32, "long4")?),
         b'S' => {
-            let literal = read_line_bytes(payload, &mut cursor, limit)?;
-            let bytes = parse_pickle_string_literal_bytes(&literal);
+            let bytes = parse_pickle_string_literal_bytes(reader.line("stringnl")?);
             (
                 "STRING",
                 ArgValue::DecodedString {
-                    text: String::from_utf8_lossy(&bytes).to_string(),
+                    text: String::from_utf8_lossy(&bytes).into_owned(),
                     bytes,
                 },
             )
         }
-        b'T' => {
-            let len = read_u32_le(payload, &mut cursor, limit)? as usize;
-            let (start, end) = read_variable_span(payload, &mut cursor, limit, len, "string4")?;
-            ("BINSTRING", ArgValue::Bytes { start, end })
-        }
-        b'U' => {
-            let len = read_u8(payload, &mut cursor, limit)? as usize;
-            let (start, end) = read_variable_span(payload, &mut cursor, limit, len, "string1")?;
-            ("SHORT_BINSTRING", ArgValue::Bytes { start, end })
-        }
-        b'B' => {
-            let len = read_u32_le(payload, &mut cursor, limit)? as usize;
-            let (start, end) = read_variable_span(payload, &mut cursor, limit, len, "bytes4")?;
-            ("BINBYTES", ArgValue::Bytes { start, end })
-        }
-        b'C' => {
-            let len = read_u8(payload, &mut cursor, limit)? as usize;
-            let (start, end) = read_variable_span(payload, &mut cursor, limit, len, "bytes1")?;
-            ("SHORT_BINBYTES", ArgValue::Bytes { start, end })
-        }
-        0x8e => {
-            let len = read_u64_len(payload, &mut cursor, limit, index, "bytes8")?;
-            let (start, end) = read_variable_span(payload, &mut cursor, limit, len, "bytes8")?;
-            ("BINBYTES8", ArgValue::Bytes { start, end })
-        }
-        0x96 => {
-            let len = read_u64_len(payload, &mut cursor, limit, index, "bytearray8")?;
-            let (start, end) = read_variable_span(payload, &mut cursor, limit, len, "bytearray8")?;
-            ("BYTEARRAY8", ArgValue::Bytes { start, end })
-        }
+        b'T' => ("BINSTRING", reader.bytes(U32, "string4")?),
+        b'U' => ("SHORT_BINSTRING", reader.bytes(U8, "string1")?),
+        b'B' => ("BINBYTES", reader.bytes(U32, "bytes4")?),
+        b'C' => ("SHORT_BINBYTES", reader.bytes(U8, "bytes1")?),
+        0x8e => ("BINBYTES8", reader.bytes(U64, "bytes8")?),
+        0x96 => ("BYTEARRAY8", reader.bytes(U64, "bytearray8")?),
         0x97 => ("NEXT_BUFFER", ArgValue::None),
         0x98 => ("READONLY_BUFFER", ArgValue::None),
         b'N' => ("NONE", ArgValue::None),
@@ -218,34 +177,13 @@ pub(crate) fn parse_opcode(
         0x89 => ("NEWFALSE", ArgValue::None),
         b'V' => (
             "UNICODE",
-            ArgValue::Text(read_line_raw_unicode(payload, &mut cursor, limit)?),
+            ArgValue::Text(decode_raw_unicode_escape(reader.line("unicodestringnl")?)),
         ),
-        0x8c => {
-            let len = read_u8(payload, &mut cursor, limit)? as usize;
-            let (start, end) =
-                read_variable_span(payload, &mut cursor, limit, len, "unicodestring1")?;
-            ("SHORT_BINUNICODE", ArgValue::TextSpan { start, end })
-        }
-        b'X' => {
-            let len = read_u32_le(payload, &mut cursor, limit)? as usize;
-            let (start, end) =
-                read_variable_span(payload, &mut cursor, limit, len, "unicodestring4")?;
-            ("BINUNICODE", ArgValue::TextSpan { start, end })
-        }
-        0x8d => {
-            let len = read_u64_len(payload, &mut cursor, limit, index, "unicodestring8")?;
-            let (start, end) =
-                read_variable_span(payload, &mut cursor, limit, len, "unicodestring8")?;
-            ("BINUNICODE8", ArgValue::TextSpan { start, end })
-        }
-        b'F' => (
-            "FLOAT",
-            ArgValue::Text(read_line_text(payload, &mut cursor, limit)?),
-        ),
-        b'G' => ("BINFLOAT", {
-            let (start, end) = read_fixed_width_span(payload, &mut cursor, limit, 8, "float8")?;
-            ArgValue::Bytes { start, end }
-        }),
+        0x8c => ("SHORT_BINUNICODE", reader.unicode(U8, "unicodestring1")?),
+        b'X' => ("BINUNICODE", reader.unicode(U32, "unicodestring4")?),
+        0x8d => ("BINUNICODE8", reader.unicode(U64, "unicodestring8")?),
+        b'F' => ("FLOAT", reader.text()?),
+        b'G' => ("BINFLOAT", reader.fixed_bytes(8, "float8")?),
         b']' => ("EMPTY_LIST", ArgValue::None),
         b'a' => ("APPEND", ArgValue::None),
         b'e' => ("APPENDS", ArgValue::None),
@@ -266,72 +204,28 @@ pub(crate) fn parse_opcode(
         b'2' => ("DUP", ArgValue::None),
         b'(' => ("MARK", ArgValue::None),
         b'1' => ("POP_MARK", ArgValue::None),
-        b'g' => (
-            "GET",
-            ArgValue::Text(read_line_text(payload, &mut cursor, limit)?),
-        ),
-        b'h' => (
-            "BINGET",
-            ArgValue::Int(read_u8(payload, &mut cursor, limit)? as i64),
-        ),
-        b'j' => (
-            "LONG_BINGET",
-            ArgValue::Int(read_u32_le(payload, &mut cursor, limit)? as i64),
-        ),
-        b'p' => (
-            "PUT",
-            ArgValue::Text(read_line_text(payload, &mut cursor, limit)?),
-        ),
-        b'q' => (
-            "BINPUT",
-            ArgValue::Int(read_u8(payload, &mut cursor, limit)? as i64),
-        ),
-        b'r' => (
-            "LONG_BINPUT",
-            ArgValue::Int(read_u32_le(payload, &mut cursor, limit)? as i64),
-        ),
+        b'g' => ("GET", reader.text()?),
+        b'h' => ("BINGET", reader.uint1()?),
+        b'j' => ("LONG_BINGET", reader.uint4()?),
+        b'p' => ("PUT", reader.text()?),
+        b'q' => ("BINPUT", reader.uint1()?),
+        b'r' => ("LONG_BINPUT", reader.uint4()?),
         0x94 => ("MEMOIZE", ArgValue::None),
-        0x82 => (
-            "EXT1",
-            ArgValue::Int(read_u8(payload, &mut cursor, limit)? as i64),
-        ),
-        0x83 => (
-            "EXT2",
-            ArgValue::Int(read_u16_le(payload, &mut cursor, limit)? as i64),
-        ),
-        0x84 => (
-            "EXT4",
-            ArgValue::Int(read_u32_le(payload, &mut cursor, limit)? as i64),
-        ),
-        b'c' => {
-            let module = read_line_text(payload, &mut cursor, limit)?;
-            let name = read_line_text(payload, &mut cursor, limit)?;
-            ("GLOBAL", ArgValue::Global { module, name })
-        }
+        0x82 => ("EXT1", reader.uint1()?),
+        0x83 => ("EXT2", reader.uint2()?),
+        0x84 => ("EXT4", reader.uint4()?),
+        b'c' => ("GLOBAL", reader.global()?),
         0x93 => ("STACK_GLOBAL", ArgValue::None),
         b'R' => ("REDUCE", ArgValue::None),
         b'b' => ("BUILD", ArgValue::None),
-        b'i' => {
-            let module = read_line_text(payload, &mut cursor, limit)?;
-            let name = read_line_text(payload, &mut cursor, limit)?;
-            ("INST", ArgValue::Global { module, name })
-        }
+        b'i' => ("INST", reader.global()?),
         b'o' => ("OBJ", ArgValue::None),
         0x81 => ("NEWOBJ", ArgValue::None),
         0x92 => ("NEWOBJ_EX", ArgValue::None),
-        0x80 => (
-            "PROTO",
-            ArgValue::Int(read_u8(payload, &mut cursor, limit)? as i64),
-        ),
+        0x80 => ("PROTO", reader.uint1()?),
         b'.' => ("STOP", ArgValue::None),
-        0x95 => {
-            let frame_len = read_u64_len(payload, &mut cursor, limit, index, "frame")?;
-            ("FRAME", ArgValue::UInt(frame_len))
-        }
-        b'P' => (
-            "PERSID",
-            ArgValue::Text(read_line_text(payload, &mut cursor, limit)?),
-        ),
+        0x95 => ("FRAME", ArgValue::UInt(reader.length(U64, "frame")?)),
+        b'P' => ("PERSID", reader.text()?),
         b'Q' => ("BINPERSID", ArgValue::None),
         _ => {
             return Err(ParseError::new(format!(
@@ -345,7 +239,7 @@ pub(crate) fn parse_opcode(
         name,
         arg,
         pos: index,
-        next: cursor,
+        next: reader.cursor,
     })
 }
 
@@ -358,148 +252,139 @@ fn python_byte_literal(byte: u8) -> String {
     }
 }
 
-fn read_u8(payload: &[u8], cursor: &mut usize, limit: usize) -> Result<u8, ParseError> {
-    let (start, end) = read_fixed_width_span(payload, cursor, limit, 1, "uint1")?;
-    Ok(payload[start..end][0])
+enum LengthPrefix {
+    U8,
+    U32,
+    U64,
 }
 
-fn read_u16_le(payload: &[u8], cursor: &mut usize, limit: usize) -> Result<u16, ParseError> {
-    let (start, end) = read_fixed_width_span(payload, cursor, limit, 2, "uint2")?;
-    let bytes = &payload[start..end];
-    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
-}
-
-fn read_i32_le(payload: &[u8], cursor: &mut usize, limit: usize) -> Result<i32, ParseError> {
-    let (start, end) = read_fixed_width_span(payload, cursor, limit, 4, "int4")?;
-    let bytes = &payload[start..end];
-    Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-}
-
-fn read_u32_le(payload: &[u8], cursor: &mut usize, limit: usize) -> Result<u32, ParseError> {
-    let (start, end) = read_fixed_width_span(payload, cursor, limit, 4, "uint4")?;
-    let bytes = &payload[start..end];
-    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-}
-
-fn read_u64_le(payload: &[u8], cursor: &mut usize, limit: usize) -> Result<u64, ParseError> {
-    let (start, end) = read_fixed_width_span(payload, cursor, limit, 8, "uint8")?;
-    let bytes = &payload[start..end];
-    Ok(u64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]))
-}
-
-fn read_u64_len(
-    payload: &[u8],
-    cursor: &mut usize,
-    limit: usize,
+// The slice ends at the scan limit. Keep absolute cursors for evidence offsets.
+struct OperandReader<'a> {
+    payload: &'a [u8],
+    cursor: usize,
     index: usize,
-    read_kind: &'static str,
-) -> Result<usize, ParseError> {
-    usize::try_from(read_u64_le(payload, cursor, limit)?).map_err(|_| {
-        ParseError::new(format!("pickle opcode {read_kind} length overflow")).at(index)
-    })
 }
 
-fn read_fixed_width_span(
-    payload: &[u8],
-    cursor: &mut usize,
-    limit: usize,
-    len: usize,
-    read_kind: &'static str,
-) -> Result<(usize, usize), ParseError> {
-    let end = cursor
-        .checked_add(len)
-        .ok_or_else(|| ParseError::new("pickle opcode length overflow").at(*cursor))?;
-    if end > limit || end > payload.len() {
-        return Err(
-            ParseError::new(format!("not enough data in stream to read {read_kind}"))
-                .at(limit.min(payload.len())),
-        );
+impl<'a> OperandReader<'a> {
+    fn take(
+        &mut self,
+        len: usize,
+        short_read: impl FnOnce(usize) -> String,
+    ) -> Result<(usize, usize), ParseError> {
+        let start = self.cursor;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| ParseError::new("pickle opcode length overflow").at(start))?;
+        if end > self.payload.len() {
+            return Err(
+                ParseError::new(short_read(self.payload.len() - start)).at(self.payload.len())
+            );
+        }
+        self.cursor = end;
+        Ok((start, end))
     }
-    let start = *cursor;
-    *cursor = end;
-    Ok((start, end))
-}
 
-fn read_variable_span(
-    payload: &[u8],
-    cursor: &mut usize,
-    limit: usize,
-    len: usize,
-    read_kind: &'static str,
-) -> Result<(usize, usize), ParseError> {
-    let end = cursor
-        .checked_add(len)
-        .ok_or_else(|| ParseError::new("pickle opcode length overflow").at(*cursor))?;
-    if end > limit || end > payload.len() {
-        let available = limit.min(payload.len()).saturating_sub(*cursor);
-        return Err(ParseError::new(format!(
-            "expected {len} bytes in a {read_kind}, but only {available} remain"
+    fn fixed_span(&mut self, len: usize, kind: &str) -> Result<(usize, usize), ParseError> {
+        self.take(len, |_| format!("not enough data in stream to read {kind}"))
+    }
+
+    fn fixed<const N: usize>(&mut self, kind: &str) -> Result<[u8; N], ParseError> {
+        let (start, end) = self.fixed_span(N, kind)?;
+        let mut bytes = [0; N];
+        bytes.copy_from_slice(&self.payload[start..end]);
+        Ok(bytes)
+    }
+
+    fn uint1(&mut self) -> Result<ArgValue, ParseError> {
+        Ok(ArgValue::Int(
+            u8::from_le_bytes(self.fixed("uint1")?).into(),
         ))
-        .at(limit.min(payload.len())));
     }
-    let start = *cursor;
-    *cursor = end;
-    Ok((start, end))
-}
 
-fn read_line_bytes(
-    payload: &[u8],
-    cursor: &mut usize,
-    limit: usize,
-) -> Result<Vec<u8>, ParseError> {
-    read_line_bytes_kind(payload, cursor, limit, "stringnl")
-}
-
-fn read_line_bytes_kind(
-    payload: &[u8],
-    cursor: &mut usize,
-    limit: usize,
-    read_kind: &'static str,
-) -> Result<Vec<u8>, ParseError> {
-    let report_index = limit.min(payload.len());
-    if *cursor >= limit {
-        return Err(
-            ParseError::new(format!("no newline found when trying to read {read_kind}"))
-                .at(report_index),
-        );
+    fn uint2(&mut self) -> Result<ArgValue, ParseError> {
+        Ok(ArgValue::Int(
+            u16::from_le_bytes(self.fixed("uint2")?).into(),
+        ))
     }
-    let payload_end = limit.min(payload.len());
-    let search_end =
-        payload_end.min((*cursor).saturating_add(MAX_PROTOCOL0_LINE_OPERAND_BYTES + 1));
-    let line_end = payload[*cursor..search_end]
-        .iter()
-        .position(|byte| *byte == b'\n')
-        .map(|offset| *cursor + offset)
-        .ok_or_else(|| {
-            if payload_end.saturating_sub(*cursor) > MAX_PROTOCOL0_LINE_OPERAND_BYTES {
-                ParseError::protocol0_line_operand_limit(read_kind, search_end)
-            } else {
-                ParseError::new(format!("no newline found when trying to read {read_kind}"))
-                    .at(report_index)
+
+    fn uint4(&mut self) -> Result<ArgValue, ParseError> {
+        Ok(ArgValue::Int(
+            u32::from_le_bytes(self.fixed("uint4")?).into(),
+        ))
+    }
+
+    fn length(&mut self, prefix: LengthPrefix, kind: &str) -> Result<usize, ParseError> {
+        match prefix {
+            LengthPrefix::U8 => Ok(u8::from_le_bytes(self.fixed("uint1")?) as usize),
+            LengthPrefix::U32 => Ok(u32::from_le_bytes(self.fixed("uint4")?) as usize),
+            LengthPrefix::U64 => {
+                usize::try_from(u64::from_le_bytes(self.fixed("uint8")?)).map_err(|_| {
+                    ParseError::new(format!("pickle opcode {kind} length overflow")).at(self.index)
+                })
             }
-        })?;
-    let value = payload[*cursor..line_end].to_vec();
-    *cursor = line_end + 1;
-    Ok(value)
-}
+        }
+    }
 
-fn read_line_text(payload: &[u8], cursor: &mut usize, limit: usize) -> Result<String, ParseError> {
-    Ok(String::from_utf8_lossy(&read_line_bytes(payload, cursor, limit)?).to_string())
-}
+    fn fixed_bytes(&mut self, len: usize, kind: &str) -> Result<ArgValue, ParseError> {
+        let (start, end) = self.fixed_span(len, kind)?;
+        Ok(ArgValue::Bytes { start, end })
+    }
 
-fn read_line_raw_unicode(
-    payload: &[u8],
-    cursor: &mut usize,
-    limit: usize,
-) -> Result<String, ParseError> {
-    Ok(decode_raw_unicode_escape(&read_line_bytes_kind(
-        payload,
-        cursor,
-        limit,
-        "unicodestringnl",
-    )?))
+    fn long(&mut self, prefix: LengthPrefix, kind: &str) -> Result<ArgValue, ParseError> {
+        let len = self.length(prefix, kind)?;
+        self.fixed_bytes(len, kind)
+    }
+
+    fn variable_span(
+        &mut self,
+        prefix: LengthPrefix,
+        kind: &str,
+    ) -> Result<(usize, usize), ParseError> {
+        let len = self.length(prefix, kind)?;
+        self.take(len, |available| {
+            format!("expected {len} bytes in a {kind}, but only {available} remain")
+        })
+    }
+
+    fn bytes(&mut self, prefix: LengthPrefix, kind: &str) -> Result<ArgValue, ParseError> {
+        let (start, end) = self.variable_span(prefix, kind)?;
+        Ok(ArgValue::Bytes { start, end })
+    }
+
+    fn unicode(&mut self, prefix: LengthPrefix, kind: &str) -> Result<ArgValue, ParseError> {
+        let (start, end) = self.variable_span(prefix, kind)?;
+        Ok(ArgValue::TextSpan { start, end })
+    }
+
+    fn line(&mut self, kind: &'static str) -> Result<&'a [u8], ParseError> {
+        let rest = &self.payload[self.cursor..];
+        let search_len = rest.len().min(MAX_PROTOCOL0_LINE_OPERAND_BYTES + 1);
+        let Some(len) = rest[..search_len].iter().position(|&byte| byte == b'\n') else {
+            return Err(if rest.len() > MAX_PROTOCOL0_LINE_OPERAND_BYTES {
+                ParseError::protocol0_line_operand_limit(kind, self.cursor + search_len)
+            } else {
+                ParseError::new(format!("no newline found when trying to read {kind}"))
+                    .at(self.payload.len())
+            });
+        };
+        self.cursor += len + 1;
+        Ok(&rest[..len])
+    }
+
+    fn line_text(&mut self) -> Result<String, ParseError> {
+        Ok(String::from_utf8_lossy(self.line("stringnl")?).into_owned())
+    }
+
+    fn text(&mut self) -> Result<ArgValue, ParseError> {
+        Ok(ArgValue::Text(self.line_text()?))
+    }
+
+    fn global(&mut self) -> Result<ArgValue, ParseError> {
+        Ok(ArgValue::Global {
+            module: self.line_text()?,
+            name: self.line_text()?,
+        })
+    }
 }
 
 pub(crate) fn parse_pickle_string_literal_bytes(value: &[u8]) -> Vec<u8> {
@@ -708,6 +593,32 @@ mod tests {
                 (*name, 2, data.len() + 2)
             );
             assert_eq!(&opcode.arg, arg, "{name}");
+        }
+    }
+
+    #[test]
+    fn length_prefixed_operands_respect_every_shorter_scan_limit() {
+        for data in [
+            b"U\x02xy".as_slice(),
+            b"T\x02\0\0\0xy",
+            b"C\x02xy",
+            b"B\x02\0\0\0xy",
+            b"\x8e\x02\0\0\0\0\0\0\0xy",
+            b"\x96\x02\0\0\0\0\0\0\0xy",
+            b"\x8c\x02xy",
+            b"X\x02\0\0\0xy",
+            b"\x8d\x02\0\0\0\0\0\0\0xy",
+            b"\x8a\x02xy",
+            b"\x8b\x02\0\0\0xy",
+        ] {
+            let payload = [b"_", data, b"."].concat();
+            let end = data.len() + 1;
+            for limit in 2..end {
+                let err = parse_opcode(&payload, 1, limit).err().expect("short read");
+                assert_eq!(err.report_index, Some(limit));
+            }
+            let opcode = parse_opcode(&payload, 1, end).expect("full operand");
+            assert_eq!(opcode.next, end);
         }
     }
 
