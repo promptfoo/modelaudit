@@ -5557,11 +5557,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         target = ast.Subscript(value=container_node, slice=arguments[0], ctx=ast.Store())
         self._assign_value(target, self._assignment_value(arguments[1]), -1)
 
-    def _bind_container_mutation_call(self, node: ast.Call) -> None:
-        if not isinstance(node.func, ast.Attribute):
-            return
-        method = node.func.attr
-        writes = method in {
+    _LIST_WRITES = frozenset(
+        {
             "append",
             "clear",
             "extend",
@@ -5574,7 +5571,32 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             "__iadd__",
             "__imul__",
             "__init__",
+            "__setitem__",
         }
+    )
+
+    def _escaped_list_write(self, owner: ast.expr) -> None:
+        identity = self._container_expression_identity(owner)
+        if (
+            identity in self.mutable_sequence_identities
+            or self._is_builtin_helper(owner, "list")
+            or (
+                identity is None and self._sequence_container_length(self._resolve_builtin_container(owner)) is not None
+            )
+        ):
+            # A later indirect call can invalidate every position in the snapshot.
+            self._report_work_limit()
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        self.visit(node.value)
+        if isinstance(node.ctx, ast.Load) and node.attr in self._LIST_WRITES:
+            self._escaped_list_write(node.value)
+
+    def _bind_container_mutation_call(self, node: ast.Call) -> None:
+        if not isinstance(node.func, ast.Attribute):
+            return
+        method = node.func.attr
+        writes = method in self._LIST_WRITES and method != "__setitem__"
         owner, args = node.func.value, node.args
         if writes:
             if args and self._is_builtin_helper(owner, "list"):
@@ -5847,7 +5869,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         invoker = self._resolve_callback_invoker(node.func)
         self.findings.update(self._dangerous_callback_builtins(node, invoker))
         if not visit_first:
-            self.visit(node.func)
+            # Direct attribute calls are modeled below. Only a method used
+            # as a value escapes the supported mutation paths.
+            self.visit(node.func.value if isinstance(node.func, ast.Attribute) else node.func)
         if node not in self._evaluated_calls[-1]:
             self._list_copy(node)
         self._analyze_function_call(node)
@@ -5862,6 +5886,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             visit = self._visit_argument_slot if capture and self._is_builtin_helper(node.func, "dict") else self.visit
             for keyword in node.keywords:
                 visit(keyword.value)
+        if (
+            len(node.args) >= 2
+            and self._is_builtin_helper(node.func, "getattr")
+            and self._constant_strings(node.args[1]) & self._LIST_WRITES
+        ):
+            self._escaped_list_write(node.args[0])
         self._apply_function_effects(node.func)
         self._bind_attribute_setter_call(node)
         self._bind_container_setitem_call(node)

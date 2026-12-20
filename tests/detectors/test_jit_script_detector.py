@@ -9233,6 +9233,22 @@ class TestJITScriptDetector:
         JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
         assert limits == {"jit_sequence_work_limit"}
 
+    @pytest.mark.parametrize(
+        "write",
+        ["r = q.insert; r(0, len)", "r = list.insert; r(q, 0, len)", "getattr(q, 'insert')(0, len)"],
+    )
+    def test_escaped_list_write_cannot_silently_hide_a_callback(self, write: str) -> None:
+        source = f"q = [len, eval, len]; q = q + [len]; {write}; q[:1] = []; q[1](payload)"
+        limits: set[str] = set()
+        JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+        assert limits == {"jit_sequence_work_limit"}
+
+    def test_direct_list_write_and_read_only_reference_stay_precise(self) -> None:
+        limits: set[str] = set()
+        tree = ast.parse("q = [len, eval]; r = q.copy; q.insert(0, len); q[:1] = []; q[1](payload)")
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == {"eval"}
+        assert not limits
+
     def test_unknown_removal_does_not_attribute_a_stale_callback(self) -> None:
         source = "q = [len, eval, len]; q.remove(len); q[1](payload)"
         limits: set[str] = set()
