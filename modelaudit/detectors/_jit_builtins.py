@@ -53,17 +53,23 @@ class _EmptySequence(dict[_ArgumentPath, _ContainerValue]):
 
 @dataclass
 class _SequenceSlots:
-    """Logical length and tracked indices. Sampling can leave gaps of any size."""
+    """Sparse positions. A declined read can leave even the logical length unknown."""
 
-    length: int
+    length: int | None
     slots: dict[int, _BuiltinAliasBinding]
 
     def extend(self, other: "_SequenceSlots") -> None:
-        self.slots.update((self.length + i, value) for i, value in other.slots.items())
-        self.length += other.length
+        length = self.length
+        if length is None or other.length is None:
+            self.length = None
+            self.slots.clear()
+            return
+        self.slots.update((length + i, value) for i, value in other.slots.items())
+        self.length = length + other.length
 
     def reverse(self) -> None:
-        self.slots = {self.length - 1 - i: value for i, value in reversed(self.slots.items())}
+        if self.length is not None:
+            self.slots = {self.length - 1 - i: value for i, value in reversed(self.slots.items())}
 
 
 class _EvaluatedCallable(NamedTuple):
@@ -267,6 +273,7 @@ class _BuiltinWork:
     expansions: int
     sequence_entries: int
     index_entries: int
+    index_limited: bool = False
 
 
 class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
@@ -1118,6 +1125,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _reserve_index_work(self, size: int) -> bool:
         if size > self.work.index_entries:
+            self.work.index_limited = True
             self._report_work_limit()
             return False
         self.work.index_entries -= size
@@ -2556,6 +2564,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         )
         if starred_index is not None:
             sequence = self._sequence_slots(container, function_container)
+            if sequence.length is None:
+                for element in target.elts:
+                    self._bind_target(
+                        element.value if isinstance(element, ast.Starred) else element, None, scope_index=scope_index
+                    )
+                return
             end = max(starred_index, sequence.length - (len(target.elts) - starred_index - 1))
             for index, element in enumerate(target.elts):
                 if isinstance(element, ast.Starred):
@@ -2642,13 +2656,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         *,
         unordered: bool = False,
     ) -> _SequenceSlots:
-        length = (
-            None
-            if unordered
-            else self._sequence_container_length(container) or self._sequence_container_length(function_container or {})
-        )
+        length = None
+        if not unordered:
+            source = function_container if not container and function_container else container
+            length = self._sequence_container_length(source)
+            # After a declined read, even an empty snapshot can stand for
+            # unresolved positions. Only _EmptySequence proves a zero length.
+            if length is None and self.work.index_limited:
+                return _SequenceSlots(None, {})
         if not self._reserve_index_work(len(container) + len(function_container or {})):
-            return _SequenceSlots(length or 0, {})
+            return _SequenceSlots(length, {})
         aliases = self._indexed_entries(container, unordered)
         functions = self._indexed_entries(function_container or {}, unordered)
         slots: dict[int, _BuiltinAliasBinding] = {}
@@ -2659,7 +2676,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             )
             if binding is not None:
                 slots[index] = binding
-        return _SequenceSlots(length or max(slots, default=-1) + 1, slots)
+        return _SequenceSlots(length if length is not None else max(slots, default=-1) + 1, slots)
 
     def _sequence_container_element_bindings(
         self,
@@ -2679,10 +2696,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return list(sequence.slots.values())
 
     def _slot_binding(self, sequence: _SequenceSlots) -> _BuiltinAliasBinding:
-        if sequence.length == 0:
+        length = sequence.length
+        if length is None:
+            return self._container_binding(())
+        if length == 0:
             return self._sequence_binding([])
+        if not sequence.slots:
+            # Preserve the known offset through subsequent writes without
+            # allocating any of the unobserved positions.
+            return None, False, {(self._sequence_index_element(0, length),): None}, {}, set(), {}, None, None, ()
         return self._container_binding(
-            (self._sequence_index_element(index, sequence.length), binding) for index, binding in sequence.slots.items()
+            (self._sequence_index_element(index, length), binding) for index, binding in sequence.slots.items()
         )
 
     def _mapping_container_value_bindings(
@@ -3213,7 +3237,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._lookup_container_functions(target.id),
         )
         additions = self._iterator_slots(value)
-        if not additions.length:
+        if additions.length == 0:
             return False
         bindings.extend(additions)
         sequence_binding = self._slot_binding(bindings)
@@ -3560,7 +3584,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             sequence = self._sequence_slots(
                 self._retain_derived_entries(aliases), self._retain_derived_entries(functions)
             )
-            if length and len(sequence.slots) < length:
+            if sequence.length is None or (length and len(sequence.slots) < length):
                 self._report_work_limit()
                 # Only project a bounded prefix. A later argument belongs
                 # after the full logical sequence, not after the sample.
@@ -4826,20 +4850,23 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 popped[0] if popped else None, ([], None, popped[8]) if popped and popped[8] else None
             )
             bindings.slots = {i - (i > index): value for i, value in bindings.slots.items()}
-            bindings.length -= 1
+            if bindings.length is not None:
+                bindings.length -= 1
         elif method == "insert" and len(args) == 2:
             known, key = self._constant_container_key(args[0])
             if not known or not isinstance(key, int):
                 return
             bindings = self._sequence_slots(container, functions)
-            index = max(0, bindings.length + key) if key < 0 else min(key, bindings.length)
-            bindings.slots = {i + (i >= index): value for i, value in bindings.slots.items()}
-            bindings.slots[index] = self._binding_from_expression(args[1])
-            bindings.length += 1
+            if bindings.length is not None:
+                index = max(0, bindings.length + key) if key < 0 else min(key, bindings.length)
+                bindings.slots = {i + (i >= index): value for i, value in bindings.slots.items()}
+                bindings.slots[index] = self._binding_from_expression(args[1])
+                bindings.length += 1
         elif method == "append" and len(args) == 1:
             bindings = self._sequence_slots(container, functions)
-            bindings.slots[bindings.length] = self._binding_from_expression(args[0])
-            bindings.length += 1
+            if bindings.length is not None:
+                bindings.slots[bindings.length] = self._binding_from_expression(args[0])
+                bindings.length += 1
         elif method == "extend" and len(args) == 1:
             bindings = self._sequence_slots(container, functions)
             bindings.extend(self._iterator_slots(args[0]))
