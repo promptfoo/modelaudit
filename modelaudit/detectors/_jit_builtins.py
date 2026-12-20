@@ -6,7 +6,7 @@ import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from itertools import islice
-from typing import NamedTuple, TypeVar, cast
+from typing import NamedTuple, TypeGuard, TypeVar, cast
 
 _ContainerAliases = dict[tuple[object, ...], str | None]
 _ContainerFunctions = dict[tuple[object, ...], tuple[tuple[str, int], ...]]
@@ -166,11 +166,15 @@ def _add_operands(node: ast.BinOp) -> Iterator[ast.expr]:
             yield operand
 
 
-def _sequence_operands(node: ast.BinOp) -> Iterator[ast.expr]:
+def _starred_sequence(node: ast.AST) -> TypeGuard[ast.List | ast.Tuple]:
+    return isinstance(node, (ast.List, ast.Tuple)) and any(isinstance(item, ast.Starred) for item in node.elts)
+
+
+def _sequence_operands(node: ast.BinOp | ast.List | ast.Tuple) -> Iterator[ast.expr]:
     # [a, *items, b] contributes three sequences of lengths 1, len(items), 1.
     # Resolve the starred operand through the same bounded path as a named list.
-    for part in _add_operands(node):
-        if isinstance(part, (ast.List, ast.Tuple)) and any(isinstance(item, ast.Starred) for item in part.elts):
+    for part in _add_operands(node) if isinstance(node, ast.BinOp) else (node,):
+        if _starred_sequence(part):
             for item in part.elts:
                 yield item.value if isinstance(item, ast.Starred) else ast.List(elts=[item], ctx=ast.Load())
         else:
@@ -1206,8 +1210,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if not known:
                     return identity
                 children.pop(key, None)
-            elif isinstance(value, ast.Starred):
-                return identity
             # Use the same identity as an ordinary assignment, including
             # saved return values such as a shallow copy or helper result.
             child = self._container_expression_identity(value)
@@ -1310,6 +1312,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return None
         if isinstance(node, ast.Subscript):
             return self._projected_identity(node)
+        if _starred_sequence(node):
+            return self._combined_identity(node)
         if isinstance(node, (ast.List, ast.Tuple, ast.Dict)):
             return self._literal_identity(node)
         if isinstance(node, ast.Attribute) and (key := self._attribute_alias_key(node)):
@@ -1508,7 +1512,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if container is not None and (length := self._sequence_container_length(container)) is not None:
             return length
         if isinstance(node, (ast.List, ast.Tuple)):
-            return len(node.elts)
+            return None if _starred_sequence(node) else len(node.elts)
         if (
             isinstance(node, ast.Call)
             and len(node.args) == 1
@@ -1937,10 +1941,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._literal_children[identity] = positions
         return identity
 
-    def _combined_identity(self, node: ast.BinOp) -> int | None:
+    def _combined_identity(self, node: ast.BinOp | ast.List | ast.Tuple) -> int | None:
         operands = _sequence_operands(node)
         count = 1
-        if isinstance(node.op, ast.Mult):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
             for operand, multiplier in ((node.left, node.right), (node.right, node.left)):
                 known, value = self._constant_container_key(multiplier)
                 if known and isinstance(value, int):
@@ -1954,14 +1958,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if not self._reserve_index_work(1):
                 break
             sources.append((part, self._container_expression_identity(part)))
-        mutable = any(parent in self.mutable_sequence_identities for _, parent in sources)
+        mutable = isinstance(node, ast.List) or (
+            isinstance(node, ast.BinOp) and any(parent in self.mutable_sequence_identities for _, parent in sources)
+        )
         if count and any(parent in self._literal_children for _, parent in sources):
             parts = []
             for part, parent in sources:
                 # Addition already expanded ordinary starred operands. Avoid
                 # rebuilding literal slots just to measure a segment.
-                if isinstance(part, (ast.List, ast.Tuple)):
-                    width = None if any(isinstance(item, ast.Starred) for item in part.elts) else len(part.elts)
+                if isinstance(part, (ast.List, ast.Tuple)) and not _starred_sequence(part):
+                    width: int | None = len(part.elts)
                 else:
                     width = self._sequence_expression_length(part)
                 if width is None or width > sys.maxsize:
@@ -1976,9 +1982,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         items = self._reversed_operand(source)
         if items is not None and not self._is_builtin_helper(node.func, "set"):
             # list/tuple(reversed(xs)) has the same positions as xs[::-1].
-            if isinstance(items, (ast.List, ast.Tuple)) and any(isinstance(i, ast.Starred) for i in items.elts):
-                # Use the concatenation path to expand starred operands at their actual offsets.
-                items = ast.BinOp(left=items, op=ast.Add(), right=type(items)(elts=[], ctx=ast.Load()))
             return ast.Subscript(value=items, slice=ast.Slice(step=ast.Constant(-1)), ctx=ast.Load())
         return source
 
@@ -2008,6 +2011,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if isinstance(node, ast.DictComp):
             binding = self._dict_comprehension_binding(node)
             return binding[2] if binding is not None else {}
+        if (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add)) or _starred_sequence(node):
+            joined = self._concatenate_sequence_containers(
+                self._builtin_sequence_part(part) for part in _sequence_operands(node)
+            )
+            if isinstance(node, (ast.List, ast.Tuple)) and not joined and not isinstance(joined, _UntrackedSequence):
+                self._report_work_limit()  # An unknown spread has no reliable offsets.
+            return joined
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
             if not node.elts and not isinstance(node, ast.Set):
                 return _UntrackedSequence()
@@ -2060,10 +2070,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             container = self._resolve_builtin_container(node.value)
             _, nested = self._container_children(container, key, sequence_only=False)
             return self._merge_container_aliases(*nested)
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            return self._concatenate_sequence_containers(
-                self._builtin_sequence_part(part) for part in _sequence_operands(node)
-            )
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
             for sequence_node, count_node in ((node.left, node.right), (node.right, node.left)):
                 count_resolved, count = self._constant_container_key(count_node)
@@ -2112,6 +2118,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if isinstance(node, ast.DictComp):
             binding = self._dict_comprehension_binding(node)
             return binding[3] if binding is not None else {}
+        if (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add)) or _starred_sequence(node):
+            return self._concatenate_sequence_containers(
+                (self._resolve_function_container(part), self._sequence_expression_length(part))
+                for part in _sequence_operands(node)
+            )
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
             resolved: dict[tuple[object, ...], tuple[tuple[str, int], ...]] = {}
             for index, element in enumerate(node.elts):
@@ -2161,11 +2172,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             container = self._resolve_function_container(node.value)
             _, nested = self._container_children(container, key, sequence_only=False)
             return self._merge_container_functions(*nested)
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            return self._concatenate_sequence_containers(
-                (self._resolve_function_container(part), self._sequence_expression_length(part))
-                for part in _sequence_operands(node)
-            )
         if isinstance(node, ast.IfExp):
             truth = self._constant_truth(node.test)
             if truth is True:
@@ -2465,7 +2471,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return self._sequence_binding([key_binding, value_binding])
 
     def visit_Subscript(self, node: ast.Subscript) -> None:
-        if isinstance(node.value, (ast.List, ast.Tuple)):
+        if isinstance(node.value, (ast.List, ast.Tuple)) and not _starred_sequence(node.value):
             _, key = self._constant_container_key(node.slice)
             if isinstance(key, int) and -len(node.value.elts) <= key < len(node.value.elts):
                 self._literal_slot(node, node.value.elts, key)
@@ -2555,6 +2561,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if key_resolved:
                 if (
                     isinstance(node.value, (ast.List, ast.Tuple))
+                    and not _starred_sequence(node.value)
                     and isinstance(key, int)
                     and -len(node.value.elts) <= key < len(node.value.elts)
                 ):
@@ -3200,7 +3207,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 for item in value.values
             ):
                 value = first
-        if not isinstance(target, (ast.Tuple, ast.List)) or not isinstance(value, (ast.Tuple, ast.List)):
+        if (
+            not isinstance(target, (ast.Tuple, ast.List))
+            or not isinstance(value, (ast.Tuple, ast.List))
+            or _starred_sequence(value)
+        ):
             yield target, value
             return
         values = value.elts
@@ -3427,6 +3438,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _literal_iterable_elements(self, node: ast.AST, limit: int | None = None) -> list[ast.expr] | None:
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            if _starred_sequence(node):
+                return None
             return node.elts if limit is None else node.elts[:limit]
         if isinstance(node, ast.Dict):
             return list(islice((key for key in node.keys if key is not None), limit))

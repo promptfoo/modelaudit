@@ -9236,6 +9236,22 @@ class TestJITScriptDetector:
         _assert_benign_body_no_builtin(prefix + f"return q[{position}][0](value)")
         _assert_eval_body_detected(prefix + "return p[0][1](value)")
 
+    def test_starred_list_write_keeps_expanded_child_positions(self) -> None:
+        prefix = "p = [[len, len], [len, len]]; q = [*p]; q[0] = [len, eval]; q[0].reverse(); "
+        for index in (-1, -2):
+            limits: set[str] = set()
+            tree = ast.parse(f"{prefix}q[{index}][0]('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
+                {"eval"} if index == -2 else set()
+            )
+            assert not limits
+
+    def test_unknown_starred_list_does_not_invent_a_last_position(self) -> None:
+        limits: set[str] = set()
+        tree = ast.parse("q = [*unknown]; q[0] = [len, eval]; q[0].reverse(); q[-1][0]('0')")
+        assert not JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+        assert "jit_sequence_work_limit" in limits
+
     def test_starred_prefix_in_concatenation_keeps_its_length(self) -> None:
         prefix = "p = [len, len]\n    q = [len, *p] + [len]\n    q.append(eval)\n    "
         _assert_benign_body_no_builtin(prefix + "return q[3](value)")
