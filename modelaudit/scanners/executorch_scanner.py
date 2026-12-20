@@ -4,15 +4,21 @@ import io
 import os
 import pickle
 import pickletools
+import re
 import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any, BinaryIO, ClassVar, Final, cast
 
-from ..scanner_results import INCONCLUSIVE_SCAN_OUTCOME, mark_inconclusive_scan_result
+from ..scanner_results import (
+    _add_inconclusive_format_check,
+    mark_inconclusive_scan_result,
+    scan_result_has_inconclusive_outcome,
+)
 from ..scanner_selection import add_scanner_selection_skip_check, embedded_pickle_scanner
 from ..utils import sanitize_archive_path
 from ..utils.file.detection import (
+    _RENAMED_BINARY_CONTENT_ROUTE_BLOCKED_EXTENSIONS,
     PROTO0_1_START_BYTES,
     _is_executorch_binary_signature,
     _is_valid_executorch_binary,
@@ -22,12 +28,9 @@ from ..utils.file.detection import (
 )
 from .base import BaseScanner, IssueSeverity, ScanResult, _scanner_stat_identity
 from .pickle_scanner import PickleScanner
-from .picklescan_adapter import (
-    apply_pickle_member_context,
-)
+from .picklescan_adapter import apply_pickle_member_context
 from .pytorch_binary_scanner import PyTorchBinaryScanner
 
-CONTENT_ROUTE_BLOCKED_EXTENSIONS = frozenset({".bin", ".meta", ".pb"})
 _PICKLE_PROTOCOLLESS_BINARY_START_BYTES = frozenset(
     ord(opcode.code) for opcode in pickletools.opcodes if opcode.proto >= 1 and opcode.name != "PROTO"
 )
@@ -105,7 +108,7 @@ class ExecuTorchScanner(BaseScanner):
             self.config.get("max_executorch_zip_central_directory_size"),
             self.DEFAULT_MAX_CENTRAL_DIRECTORY_SIZE,
         )
-        self.max_total_uncompressed_size = self._get_max_total_uncompressed_size()
+        self.max_total_uncompressed_size = self._get_max_total_uncompressed_size_from_config(self.config)
         self.min_compression_bomb_uncompressed_size = self._normalize_positive_int_config(
             self.config.get("zip_min_compression_bomb_uncompressed_size"),
             self.MIN_COMPRESSION_BOMB_UNCOMPRESSED_SIZE,
@@ -118,7 +121,7 @@ class ExecuTorchScanner(BaseScanner):
         ext = os.path.splitext(path)[1].lower()
         if ext in cls.supported_extensions:
             return True
-        if ext in CONTENT_ROUTE_BLOCKED_EXTENSIONS:
+        if ext in _RENAMED_BINARY_CONTENT_ROUTE_BLOCKED_EXTENSIONS:
             return False
         try:
             header = cls._read_header(path, length=8)
@@ -136,63 +139,19 @@ class ExecuTorchScanner(BaseScanner):
     @classmethod
     def _get_max_total_uncompressed_size_from_config(cls, config: dict[str, Any]) -> int:
         """Return the configured aggregate ExecuTorch ZIP budget."""
-        positive_limits: list[int] = []
-        configured_limit = config.get("max_executorch_zip_total_uncompressed_size")
-        if configured_limit is None:
-            configured_limit = config.get("max_zip_total_uncompressed_size")
+        archive_limit = config.get("max_executorch_zip_total_uncompressed_size")
+        if archive_limit is None:
+            archive_limit = config.get("max_zip_total_uncompressed_size")
+        if archive_limit is None:
+            archive_limit = cls.DEFAULT_MAX_TOTAL_UNCOMPRESSED_SIZE
 
-        if configured_limit is not None:
-            is_unlimited = (
-                isinstance(configured_limit, int) and not isinstance(configured_limit, bool) and configured_limit == 0
-            )
-            if not is_unlimited:
-                positive_limits.append(
-                    cls._normalize_positive_int_config(configured_limit, cls.DEFAULT_MAX_TOTAL_UNCOMPRESSED_SIZE)
-                )
-        else:
-            positive_limits.append(cls.DEFAULT_MAX_TOTAL_UNCOMPRESSED_SIZE)
-
-        for config_key in ("max_total_size", "max_file_size"):
-            configured_public_limit = config.get(config_key)
-            if configured_public_limit is None or (
-                isinstance(configured_public_limit, int)
-                and not isinstance(configured_public_limit, bool)
-                and configured_public_limit == 0
-            ):
+        limits = []
+        for value in (archive_limit, config.get("max_total_size"), config.get("max_file_size")):
+            # Only an explicit integer zero disables a limit. False and 0.0 must fail closed.
+            if value is None or (isinstance(value, int) and not isinstance(value, bool) and value == 0):
                 continue
-            positive_limits.append(
-                cls._normalize_positive_int_config(configured_public_limit, cls.DEFAULT_MAX_TOTAL_UNCOMPRESSED_SIZE)
-            )
-
-        return min(positive_limits) if positive_limits else cls.UNLIMITED_ARCHIVE_SIZE
-
-    def _get_max_total_uncompressed_size(self) -> int:
-        return self._get_max_total_uncompressed_size_from_config(self.config)
-
-    @staticmethod
-    def _find_zip_eocd_index(tail: bytes) -> tuple[int, bool, tuple[int, ...]] | None:
-        candidate_indexes: list[int] = []
-        search_start = 0
-        while True:
-            candidate_index = tail.find(_ZIP_EOCD_SIGNATURE, search_start)
-            if candidate_index < 0:
-                break
-            if candidate_index + _ZIP_EOCD_MIN_SIZE <= len(tail):
-                candidate_indexes.append(candidate_index)
-            search_start = candidate_index + 1
-
-        if not candidate_indexes:
-            return None
-
-        exact_candidates = []
-        for candidate_index in candidate_indexes:
-            comment_length = int.from_bytes(tail[candidate_index + 20 : candidate_index + 22], "little")
-            if candidate_index + _ZIP_EOCD_MIN_SIZE + comment_length == len(tail):
-                exact_candidates.append(candidate_index)
-
-        selected_index = candidate_indexes[-1]
-        ambiguous = len(exact_candidates) > 1 or (len(exact_candidates) == 1 and exact_candidates[0] != selected_index)
-        return selected_index, ambiguous, tuple(candidate_indexes)
+            limits.append(cls._normalize_positive_int_config(value, cls.DEFAULT_MAX_TOTAL_UNCOMPRESSED_SIZE))
+        return min(limits, default=cls.UNLIMITED_ARCHIVE_SIZE)
 
     @staticmethod
     def _count_central_directory_entries(
@@ -253,13 +212,25 @@ class ExecuTorchScanner(BaseScanner):
         return entry_count, True
 
     @classmethod
+    def _has_prior_directory(
+        cls, handle: BinaryIO, end: int, size: int, entry_limit: int, central_directory_size_limit: int
+    ) -> bool:
+        """Check a potential hidden directory. Fail closed on credible over-budget records."""
+        start = end - size
+        if not size or start < 0:
+            return False
+        if size > central_directory_size_limit:
+            handle.seek(start)
+            return handle.read(4) == _ZIP_CENTRAL_DIRECTORY_SIGNATURE
+
+        count, complete = cls._count_central_directory_entries(
+            handle, directory_start=start, directory_size=size, entry_limit=entry_limit
+        )
+        return count > entry_limit or (complete and count > 0)
+
+    @classmethod
     def _has_prior_valid_zip_in_preamble(
-        cls,
-        handle: BinaryIO,
-        *,
-        preamble_end: int,
-        entry_limit: int,
-        central_directory_size_limit: int,
+        cls, handle: BinaryIO, preamble_end: int, entry_limit: int, central_directory_size_limit: int
     ) -> bool:
         """Detect a complete ZIP hidden before the selected archive's first member."""
         if preamble_end < _ZIP_EOCD_MIN_SIZE:
@@ -267,7 +238,6 @@ class ExecuTorchScanner(BaseScanner):
 
         overlap = b""
         position = 0
-        last_candidate_offset = -1
         candidate_count = 0
         while position < preamble_end:
             handle.seek(position)
@@ -275,61 +245,31 @@ class ExecuTorchScanner(BaseScanner):
             if not chunk:
                 break
             window = overlap + chunk
-            window_start = position - len(overlap)
-            search_start = 0
-            while True:
-                candidate_index = window.find(_ZIP_EOCD_SIGNATURE, search_start)
-                if candidate_index < 0:
-                    break
-                search_start = candidate_index + 1
-                candidate_offset = window_start + candidate_index
-                if candidate_offset <= last_candidate_offset:
-                    continue
-                last_candidate_offset = candidate_offset
+            for match in re.finditer(_ZIP_EOCD_SIGNATURE, window):
                 candidate_count += 1
                 if candidate_count > _ZIP_MAX_PREAMBLE_EOCD_CANDIDATES:
                     return True
 
-                handle.seek(candidate_offset)
+                offset = position - len(overlap) + match.start()
+                handle.seek(offset)
                 eocd = handle.read(_ZIP_EOCD_MIN_SIZE)
                 if len(eocd) != _ZIP_EOCD_MIN_SIZE:
                     continue
                 comment_length = int.from_bytes(eocd[20:22], "little")
-                if candidate_offset + _ZIP_EOCD_MIN_SIZE + comment_length > preamble_end:
+                if offset + _ZIP_EOCD_MIN_SIZE + comment_length > preamble_end:
                     continue
 
+                if cls._has_valid_prior_zip64_directory(handle, offset, entry_limit, central_directory_size_limit):
+                    return True
                 entry_count = int.from_bytes(eocd[10:12], "little")
-                directory_size = int.from_bytes(eocd[12:16], "little")
-                if cls._has_valid_prior_zip64_directory(
-                    handle,
-                    eocd_offset=candidate_offset,
-                    entry_limit=entry_limit,
-                    central_directory_size_limit=central_directory_size_limit,
+                size = int.from_bytes(eocd[12:16], "little")
+                if entry_count != _ZIP64_SENTINEL_ENTRY_COUNT and cls._has_prior_directory(
+                    handle, offset, size, entry_limit, central_directory_size_limit
                 ):
                     return True
-                if entry_count == _ZIP64_SENTINEL_ENTRY_COUNT:
-                    continue
-                if directory_size == 0:
-                    continue
 
-                directory_start = candidate_offset - directory_size
-                if directory_start < 0:
-                    continue
-                if directory_size > central_directory_size_limit:
-                    handle.seek(directory_start)
-                    if handle.read(4) == _ZIP_CENTRAL_DIRECTORY_SIGNATURE:
-                        return True
-                    continue
-                parsed_count, parsed_completely = cls._count_central_directory_entries(
-                    handle,
-                    directory_start=directory_start,
-                    directory_size=directory_size,
-                    entry_limit=entry_limit,
-                )
-                if parsed_count > entry_limit or (parsed_completely and parsed_count > 0):
-                    return True
-
-            overlap = window[-(_ZIP_EOCD_MIN_SIZE - 1) :]
+            # Carry only a partial signature so each candidate is inspected exactly once.
+            overlap = window[1 - len(_ZIP_EOCD_SIGNATURE) :]
             position += len(chunk)
         return False
 
@@ -337,7 +277,6 @@ class ExecuTorchScanner(BaseScanner):
     def _has_valid_prior_zip64_directory(
         cls,
         handle: BinaryIO,
-        *,
         eocd_offset: int,
         entry_limit: int,
         central_directory_size_limit: int,
@@ -357,14 +296,9 @@ class ExecuTorchScanner(BaseScanner):
         handle.seek(search_start)
         record_window = handle.read(locator_offset - search_start)
         candidate_offsets = [stored_record_offset]
-        search_index = 0
-        while True:
-            record_index = record_window.find(_ZIP64_EOCD_SIGNATURE, search_index)
-            if record_index < 0:
-                break
-            candidate_offsets.append(search_start + record_index)
-            search_index = record_index + 1
-
+        candidate_offsets.extend(
+            search_start + match.start() for match in re.finditer(_ZIP64_EOCD_SIGNATURE, record_window)
+        )
         for record_offset in dict.fromkeys(candidate_offsets):
             if record_offset < 0 or record_offset >= locator_offset:
                 continue
@@ -378,23 +312,9 @@ class ExecuTorchScanner(BaseScanner):
             if int.from_bytes(record[16:20], "little") != 0 or int.from_bytes(record[20:24], "little") != 0:
                 continue
             directory_size = int.from_bytes(record[40:48], "little")
-            if directory_size == 0:
-                continue
-            directory_start = record_offset - directory_size
-            if directory_start < 0:
-                continue
-            if directory_size > central_directory_size_limit:
-                handle.seek(directory_start)
-                if handle.read(4) == _ZIP_CENTRAL_DIRECTORY_SIGNATURE:
-                    return True
-                continue
-            parsed_count, parsed_completely = cls._count_central_directory_entries(
-                handle,
-                directory_start=directory_start,
-                directory_size=directory_size,
-                entry_limit=entry_limit,
-            )
-            if parsed_count > entry_limit or (parsed_completely and parsed_count > 0):
+            if cls._has_prior_directory(
+                handle, record_offset, directory_size, entry_limit, central_directory_size_limit
+            ):
                 return True
         return False
 
@@ -402,52 +322,38 @@ class ExecuTorchScanner(BaseScanner):
     def _has_prior_valid_eocd_overlay(
         cls,
         handle: BinaryIO,
-        *,
         tail: bytes,
         tail_start: int,
-        selected_index: int,
-        candidate_indexes: tuple[int, ...],
+        indexes: list[int],
         entry_limit: int,
         central_directory_size_limit: int,
     ) -> bool:
         """Detect a complete ZIP archive hidden before a trailing EOCD overlay."""
-        for candidate_index in candidate_indexes:
-            if candidate_index >= selected_index:
-                continue
-            comment_length = int.from_bytes(tail[candidate_index + 20 : candidate_index + 22], "little")
-            if candidate_index + _ZIP_EOCD_MIN_SIZE + comment_length > selected_index:
+
+        def record_end(index: int) -> int:
+            return index + _ZIP_EOCD_MIN_SIZE + int.from_bytes(tail[index + 20 : index + 22], "little")
+
+        # A prior EOCD ending at EOF can hide the selected EOCD in its comment.
+        # Reject that ambiguity before probing any candidate directories.
+        prior = indexes[:-1]
+        if any(record_end(index) == len(tail) for index in prior):
+            return True
+        for index in prior:
+            if record_end(index) > indexes[-1]:
                 continue
 
-            entry_count = int.from_bytes(tail[candidate_index + 10 : candidate_index + 12], "little")
-            directory_size = int.from_bytes(tail[candidate_index + 12 : candidate_index + 16], "little")
-            if entry_count == 0 and directory_size == 0:
-                continue
-
-            candidate_absolute_index = tail_start + candidate_index
+            offset = tail_start + index
+            entry_count = int.from_bytes(tail[index + 10 : index + 12], "little")
             if entry_count == _ZIP64_SENTINEL_ENTRY_COUNT:
-                locator_offset = candidate_absolute_index - _ZIP64_EOCD_LOCATOR_SIZE
+                locator_offset = offset - _ZIP64_EOCD_LOCATOR_SIZE
                 if locator_offset >= 0:
                     handle.seek(locator_offset)
                     if handle.read(4) == _ZIP64_EOCD_LOCATOR_SIGNATURE:
                         return True
                 continue
 
-            directory_start = candidate_absolute_index - directory_size
-            if directory_size == 0 or directory_start < 0:
-                continue
-            if directory_size > central_directory_size_limit:
-                handle.seek(directory_start)
-                if handle.read(4) == _ZIP_CENTRAL_DIRECTORY_SIGNATURE:
-                    return True
-                continue
-
-            parsed_count, parsed_completely = cls._count_central_directory_entries(
-                handle,
-                directory_start=directory_start,
-                directory_size=directory_size,
-                entry_limit=entry_limit,
-            )
-            if parsed_count > entry_limit or (parsed_completely and parsed_count > 0):
+            size = int.from_bytes(tail[index + 12 : index + 16], "little")
+            if cls._has_prior_directory(handle, offset, size, entry_limit, central_directory_size_limit):
                 return True
         return False
 
@@ -466,23 +372,21 @@ class ExecuTorchScanner(BaseScanner):
         tail_size = min(file_size, _ZIP_EOCD_MIN_SIZE + _ZIP_MAX_COMMENT_SIZE)
         handle.seek(file_size - tail_size)
         tail = handle.read(tail_size)
-        eocd_match = cls._find_zip_eocd_index(tail)
-        if eocd_match is None:
+        indexes = [
+            match.start()
+            for match in re.finditer(_ZIP_EOCD_SIGNATURE, tail)
+            if match.start() + _ZIP_EOCD_MIN_SIZE <= len(tail)
+        ]
+        if not indexes:
             return None
-        eocd_index, eocd_ambiguous, candidate_indexes = eocd_match
+        eocd_index = indexes[-1]
 
         entry_count = int.from_bytes(tail[eocd_index + 10 : eocd_index + 12], "little")
         central_directory_size = int.from_bytes(tail[eocd_index + 12 : eocd_index + 16], "little")
         central_directory_offset = int.from_bytes(tail[eocd_index + 16 : eocd_index + 20], "little")
         tail_start = file_size - tail_size
-        if eocd_ambiguous or cls._has_prior_valid_eocd_overlay(
-            handle,
-            tail=tail,
-            tail_start=tail_start,
-            selected_index=eocd_index,
-            candidate_indexes=candidate_indexes,
-            entry_limit=entry_limit,
-            central_directory_size_limit=central_directory_size_limit,
+        if cls._has_prior_valid_eocd_overlay(
+            handle, tail, tail_start, indexes, entry_limit, central_directory_size_limit
         ):
             return entry_count, central_directory_size, False
 
@@ -537,13 +441,8 @@ class ExecuTorchScanner(BaseScanner):
         archive_prefix_size = central_directory_start - central_directory_offset
         finite_local_offsets = [offset for offset in local_header_offsets if offset != 0xFFFFFFFF]
         preamble_end = archive_prefix_size + min(finite_local_offsets, default=0)
-        if preamble_end < 0 or preamble_end > central_directory_start:
-            return max(entry_count, parsed_entry_count), central_directory_size, False
-        if cls._has_prior_valid_zip_in_preamble(
-            handle,
-            preamble_end=preamble_end,
-            entry_limit=entry_limit,
-            central_directory_size_limit=central_directory_size_limit,
+        if not 0 <= preamble_end <= central_directory_start or cls._has_prior_valid_zip_in_preamble(
+            handle, preamble_end, entry_limit, central_directory_size_limit
         ):
             return max(entry_count, parsed_entry_count), central_directory_size, False
         return (
@@ -689,6 +588,18 @@ class ExecuTorchScanner(BaseScanner):
             raise _PickleDiscoveryBudgetExceeded("hidden-pickle structure exceeds aggregate probe byte budget")
         return False
 
+    def _sample_member_failure(self, failures: list[dict[str, Any]], path: str, name: str, exc: Exception) -> None:
+        if len(failures) < _PICKLE_DISCOVERY_MAX_FAILURE_SAMPLES:
+            safe_name = self._bounded_discovery_text(name)
+            failures.append(
+                {
+                    "zip_entry": safe_name,
+                    "exception": self._bounded_discovery_text(exc),
+                    "exception_type": type(exc).__name__,
+                    "location": self._bounded_discovery_text(f"{path}:{safe_name}"),
+                }
+            )
+
     def _discover_pickle_entries(
         self,
         zip_file: zipfile.ZipFile,
@@ -721,16 +632,7 @@ class ExecuTorchScanner(BaseScanner):
                     entries_by_id[id(entry)] = entry
             except Exception as exc:
                 failed_count += 1
-                if len(probe_failures) < _PICKLE_DISCOVERY_MAX_FAILURE_SAMPLES:
-                    safe_name = self._bounded_discovery_text(entry.filename)
-                    probe_failures.append(
-                        {
-                            "zip_entry": safe_name,
-                            "exception": self._bounded_discovery_text(exc),
-                            "exception_type": type(exc).__name__,
-                            "location": self._bounded_discovery_text(f"{self.current_file_path}:{safe_name}"),
-                        }
-                    )
+                self._sample_member_failure(probe_failures, self.current_file_path, entry.filename, exc)
 
         if failed_count:
             mark_inconclusive_scan_result(result, _PICKLE_DISCOVERY_INCOMPLETE_REASON)
@@ -756,20 +658,13 @@ class ExecuTorchScanner(BaseScanner):
 
     @staticmethod
     def _finish_read_failure(result: ScanResult, path: str, exc: OSError) -> ScanResult:
-        mark_inconclusive_scan_result(result, "executorch_read_failed")
-        result.add_check(
+        _add_inconclusive_format_check(
+            result,
+            path,
+            reason="executorch_read_failed",
             name="ExecuTorch File Read",
-            passed=False,
             message=f"Unable to read ExecuTorch content: {exc!s}",
-            severity=IssueSeverity.INFO,
-            location=path,
-            details={
-                "exception": str(exc),
-                "exception_type": type(exc).__name__,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": "executorch_read_failed",
-            },
-            rule_code="S902",
+            context={"exception": str(exc), "exception_type": type(exc).__name__},
         )
         result.finish(success=False)
         return result
@@ -794,11 +689,8 @@ class ExecuTorchScanner(BaseScanner):
             self._record_size_limit_pass(result, path, opened_file_size)
         return opened_stat
 
-    _stable_stat_identity = staticmethod(_scanner_stat_identity)
-
-    @classmethod
+    @staticmethod
     def _snapshot_archive(
-        cls,
         source_handle: BinaryIO,
         opened_stat: os.stat_result,
     ) -> BinaryIO:
@@ -820,7 +712,7 @@ class ExecuTorchScanner(BaseScanner):
             if source_handle.read(1):
                 raise OSError("ExecuTorch archive grew while creating a private snapshot")
             final_stat = os.fstat(source_handle.fileno())
-            if cls._stable_stat_identity(final_stat) != cls._stable_stat_identity(opened_stat):
+            if _scanner_stat_identity(final_stat) != _scanner_stat_identity(opened_stat):
                 raise OSError("ExecuTorch archive changed while creating a private snapshot")
             snapshot.seek(0)
             return snapshot
@@ -828,9 +720,8 @@ class ExecuTorchScanner(BaseScanner):
             snapshot.close()
             raise
 
-    @classmethod
+    @staticmethod
     def _source_changed_after_snapshot(
-        cls,
         source_handle: BinaryIO,
         opened_stat: os.stat_result,
         path: str,
@@ -840,31 +731,11 @@ class ExecuTorchScanner(BaseScanner):
             path_stat = os.stat(path)
         except OSError:
             return True
-        expected = cls._stable_stat_identity(opened_stat)
-        return (
-            cls._stable_stat_identity(descriptor_stat) != expected or cls._stable_stat_identity(path_stat) != expected
-        )
+        expected = _scanner_stat_identity(opened_stat)
+        return _scanner_stat_identity(descriptor_stat) != expected or _scanner_stat_identity(path_stat) != expected
 
     @staticmethod
-    def _add_source_changed_failure(result: ScanResult, path: str) -> None:
-        reason = "executorch_file_changed_during_scan"
-        mark_inconclusive_scan_result(result, reason)
-        result.add_check(
-            name="ExecuTorch File Stability",
-            passed=False,
-            message="ExecuTorch archive changed while it was being scanned; refusing a stale success result",
-            severity=IssueSeverity.WARNING,
-            location=path,
-            details={
-                "analysis_incomplete": True,
-                "scan_outcome_reason": reason,
-            },
-            rule_code="S902",
-        )
-
-    @classmethod
-    def _add_zip_budget_failure(
-        cls,
+    def _record_archive_failure(
         result: ScanResult,
         path: str,
         *,
@@ -889,30 +760,6 @@ class ExecuTorchScanner(BaseScanner):
             rule_code=rule_code,
         )
 
-    @classmethod
-    def _finish_zip_budget_failure(
-        cls,
-        result: ScanResult,
-        path: str,
-        *,
-        check_name: str,
-        message: str,
-        details: dict[str, Any],
-        reason: str,
-        rule_code: str = "S410",
-    ) -> ScanResult:
-        cls._add_zip_budget_failure(
-            result,
-            path,
-            check_name=check_name,
-            message=message,
-            details=details,
-            reason=reason,
-            rule_code=rule_code,
-        )
-        result.finish(success=False)
-        return result
-
     def _check_zip_entry_count_preflight(
         self,
         result: ScanResult,
@@ -930,30 +777,12 @@ class ExecuTorchScanner(BaseScanner):
             return None
         entry_count, central_directory_size, central_directory_valid = preflight
 
-        result.metadata["executorch_zip_entry_count"] = entry_count
-        result.metadata["max_executorch_zip_entries"] = self.max_archive_entries
         result.metadata["executorch_zip_central_directory_size"] = central_directory_size
         result.metadata["max_executorch_zip_central_directory_size"] = self.max_central_directory_size
-
-        if entry_count > self.max_archive_entries:
-            return self._finish_zip_budget_failure(
-                result,
-                path,
-                check_name="ExecuTorch ZIP Entry Count Preflight",
-                message=(
-                    f"ExecuTorch ZIP contains too many entries before archive open "
-                    f"({entry_count} > {self.max_archive_entries})"
-                ),
-                details={
-                    "entry_count": entry_count,
-                    "max_entries": self.max_archive_entries,
-                    "phase": "pre_open",
-                },
-                reason=self.ZIP_ENTRY_LIMIT_INCONCLUSIVE_REASON,
-            )
-
+        if not self._check_zip_entry_count(result, path, entry_count, pre_open=True):
+            return result
         if central_directory_size > self.max_central_directory_size:
-            return self._finish_zip_budget_failure(
+            self._record_archive_failure(
                 result,
                 path,
                 check_name="ExecuTorch ZIP Central Directory Size Preflight",
@@ -968,54 +797,51 @@ class ExecuTorchScanner(BaseScanner):
                 },
                 reason=self.ZIP_CENTRAL_DIRECTORY_SIZE_LIMIT_INCONCLUSIVE_REASON,
             )
-
-        if central_directory_valid:
-            return None
-        return self._finish_zip_budget_failure(
-            result,
-            path,
-            check_name="ExecuTorch ZIP Central Directory Preflight",
-            message="ExecuTorch ZIP central-directory metadata is inconsistent; refusing incomplete analysis",
-            details={
-                "entry_count": entry_count,
-                "central_directory_size": central_directory_size,
-                "phase": "pre_open",
-            },
-            reason=self.ZIP_CENTRAL_DIRECTORY_INVALID_REASON,
-            rule_code="S902",
-        )
-
-    def _check_zip_entry_count(
-        self, result: ScanResult, path: str, entries: list[zipfile.ZipInfo]
-    ) -> ScanResult | None:
-        entry_count = len(entries)
-        result.metadata["executorch_zip_entry_count"] = entry_count
-        result.metadata["max_executorch_zip_entries"] = self.max_archive_entries
-        if entry_count > self.max_archive_entries:
-            return self._finish_zip_budget_failure(
+        elif not central_directory_valid:
+            self._record_archive_failure(
                 result,
                 path,
-                check_name="ExecuTorch ZIP Entry Count Limit",
-                message=f"ExecuTorch ZIP contains too many entries ({entry_count} > {self.max_archive_entries})",
+                check_name="ExecuTorch ZIP Central Directory Preflight",
+                message="ExecuTorch ZIP central-directory metadata is inconsistent; refusing incomplete analysis",
                 details={
                     "entry_count": entry_count,
-                    "max_entries": self.max_archive_entries,
-                    "phase": "post_open",
+                    "central_directory_size": central_directory_size,
+                    "phase": "pre_open",
                 },
+                reason=self.ZIP_CENTRAL_DIRECTORY_INVALID_REASON,
+                rule_code="S902",
+            )
+        else:
+            return None
+        result.finish(success=False)
+        return result
+
+    def _check_zip_entry_count(self, result: ScanResult, path: str, entry_count: int, *, pre_open: bool) -> bool:
+        result.metadata["executorch_zip_entry_count"] = entry_count
+        result.metadata["max_executorch_zip_entries"] = self.max_archive_entries
+        details = {"entry_count": entry_count, "max_entries": self.max_archive_entries}
+        if entry_count > self.max_archive_entries:
+            when = " before archive open" if pre_open else ""
+            self._record_archive_failure(
+                result,
+                path,
+                check_name="ExecuTorch ZIP Entry Count Preflight" if pre_open else "ExecuTorch ZIP Entry Count Limit",
+                message=f"ExecuTorch ZIP contains too many entries{when} ({entry_count} > {self.max_archive_entries})",
+                details={**details, "phase": "pre_open" if pre_open else "post_open"},
                 reason=self.ZIP_ENTRY_LIMIT_INCONCLUSIVE_REASON,
             )
+            result.finish(success=False)
+            return False
 
-        result.add_check(
-            name="ExecuTorch ZIP Entry Count Limit",
-            passed=True,
-            message=f"ExecuTorch ZIP entry count ({entry_count}) is within limits",
-            location=path,
-            details={
-                "entry_count": entry_count,
-                "max_entries": self.max_archive_entries,
-            },
-        )
-        return None
+        if not pre_open:
+            result.add_check(
+                name="ExecuTorch ZIP Entry Count Limit",
+                passed=True,
+                message=f"ExecuTorch ZIP entry count ({entry_count}) is within limits",
+                location=path,
+                details=details,
+            )
+        return True
 
     def _check_pickle_member_budgets(
         self,
@@ -1029,13 +855,11 @@ class ExecuTorchScanner(BaseScanner):
         oversized_entries: list[zipfile.ZipInfo] = []
         large_high_ratio_entries: list[tuple[zipfile.ZipInfo, float | None]] = []
         blocked_entry_ids: set[int] = set()
-        analysis_incomplete = False
         pickle_member_limit = self.pickle_scanner.max_file_read_size if self.pickle_scanner is not None else 0
         for entry in pickle_entries:
             if pickle_member_limit > 0 and entry.file_size > pickle_member_limit:
                 oversized_entries.append(entry)
                 blocked_entry_ids.add(id(entry))
-                analysis_incomplete = True
                 continue
 
             compression_ratio = entry.file_size / entry.compress_size if entry.compress_size > 0 else None
@@ -1051,11 +875,10 @@ class ExecuTorchScanner(BaseScanner):
 
             large_high_ratio_entries.append((entry, compression_ratio))
             blocked_entry_ids.add(id(entry))
-            analysis_incomplete = True
 
         if oversized_entries:
             first_entry = oversized_entries[0]
-            self._add_zip_budget_failure(
+            self._record_archive_failure(
                 result,
                 path,
                 check_name="ExecuTorch ZIP Pickle Member Size Limit",
@@ -1076,7 +899,7 @@ class ExecuTorchScanner(BaseScanner):
         if large_high_ratio_entries:
             first_entry, first_ratio = large_high_ratio_entries[0]
             ratio_text = "infinite" if first_ratio is None else f"{first_ratio:.1f}x"
-            self._add_zip_budget_failure(
+            self._record_archive_failure(
                 result,
                 path,
                 check_name="ExecuTorch ZIP Pickle Compression Ratio Limit",
@@ -1103,7 +926,7 @@ class ExecuTorchScanner(BaseScanner):
                 else None
             )
             ratio_text = "infinite" if aggregate_ratio is None else f"{aggregate_ratio:.1f}x"
-            self._add_zip_budget_failure(
+            self._record_archive_failure(
                 result,
                 path,
                 check_name="ExecuTorch ZIP Pickle Compression Ratio Limit",
@@ -1123,10 +946,9 @@ class ExecuTorchScanner(BaseScanner):
                 reason=self.ZIP_COMPRESSION_RATIO_INCONCLUSIVE_REASON,
             )
             blocked_entry_ids.update(id(entry) for entry in small_high_ratio_entries)
-            analysis_incomplete = True
 
         scannable_entries = [entry for entry in pickle_entries if id(entry) not in blocked_entry_ids]
-        return scannable_entries, analysis_incomplete
+        return scannable_entries, bool(blocked_entry_ids)
 
     def _check_zip_aggregate_size(
         self,
@@ -1135,14 +957,19 @@ class ExecuTorchScanner(BaseScanner):
         *,
         all_entries: list[zipfile.ZipInfo],
         safe_entries: list[zipfile.ZipInfo],
-    ) -> bool:
+    ) -> None:
         declared_uncompressed_size = sum(entry.file_size for entry in all_entries if not entry.is_dir())
         safe_uncompressed_size = sum(entry.file_size for entry in safe_entries if not entry.is_dir())
         result.metadata["executorch_zip_declared_uncompressed_size"] = declared_uncompressed_size
         result.metadata["executorch_zip_uncompressed_size"] = safe_uncompressed_size
         result.metadata["max_executorch_zip_total_uncompressed_size"] = self.max_total_uncompressed_size
+        details = {
+            "archive_uncompressed_size": safe_uncompressed_size,
+            "archive_declared_uncompressed_size": declared_uncompressed_size,
+            "max_total_uncompressed_size": self.max_total_uncompressed_size,
+        }
         if safe_uncompressed_size > self.max_total_uncompressed_size:
-            self._add_zip_budget_failure(
+            self._record_archive_failure(
                 result,
                 path,
                 check_name="ExecuTorch ZIP Aggregate Size Limit",
@@ -1151,14 +978,10 @@ class ExecuTorchScanner(BaseScanner):
                     f"({safe_uncompressed_size} > {self.max_total_uncompressed_size} bytes); "
                     "continuing only bounded pickle member scans"
                 ),
-                details={
-                    "archive_uncompressed_size": safe_uncompressed_size,
-                    "archive_declared_uncompressed_size": declared_uncompressed_size,
-                    "max_total_uncompressed_size": self.max_total_uncompressed_size,
-                },
+                details=details,
                 reason=self.ZIP_AGGREGATE_LIMIT_INCONCLUSIVE_REASON,
             )
-            return True
+            return
 
         result.add_check(
             name="ExecuTorch ZIP Aggregate Size Limit",
@@ -1168,13 +991,8 @@ class ExecuTorchScanner(BaseScanner):
                 f"limit ({self.max_total_uncompressed_size})"
             ),
             location=path,
-            details={
-                "archive_uncompressed_size": safe_uncompressed_size,
-                "archive_declared_uncompressed_size": declared_uncompressed_size,
-                "max_total_uncompressed_size": self.max_total_uncompressed_size,
-            },
+            details=details,
         )
-        return False
 
     def _limit_pickle_entries_to_aggregate_budget(
         self,
@@ -1235,14 +1053,9 @@ class ExecuTorchScanner(BaseScanner):
             result.bytes_scanned = max(result.bytes_scanned, file_size)
             return
 
-        if not self.scanner_selection.allows("pytorch_binary"):
-            add_scanner_selection_skip_check(
-                result,
-                path,
-                "pytorch_binary",
-                self.scanner_selection,
-                context="supplemental ExecuTorch binary raw payload analysis",
-            )
+        if not self.scanner_selection.allows_embedded(
+            "pytorch_binary", result, path, context="supplemental ExecuTorch binary raw payload analysis"
+        ):
             result.bytes_scanned = max(result.bytes_scanned, file_size)
             return
 
@@ -1254,6 +1067,42 @@ class ExecuTorchScanner(BaseScanner):
         if isinstance(supplemental_scanners, list):
             supplemental_scanners.append("pytorch_binary")
 
+    def _safe_members(
+        self, result: ScanResult, path: str, archive_entries: list[zipfile.ZipInfo]
+    ) -> list[zipfile.ZipInfo]:
+        """Filter archive members before opening any pickle streams."""
+        safe_entries: list[zipfile.ZipInfo] = []
+        temp_base = os.path.join(tempfile.gettempdir(), "extract")
+        for entry in archive_entries:
+            name = entry.filename
+            _, is_safe = sanitize_archive_path(name, temp_base)
+            if not is_safe:
+                result.add_check(
+                    name="Path Traversal Protection",
+                    passed=False,
+                    message=f"Archive entry {name} attempted path traversal outside the archive",
+                    severity=IssueSeverity.CRITICAL,
+                    location=f"{path}:{name}",
+                    details={"entry": name},
+                    rule_code="S405",
+                )
+                continue
+            safe_entries.append(entry)
+
+        self._add_python_entry_checks(result, path, safe_entries)
+        self._check_zip_aggregate_size(result, path, all_entries=archive_entries, safe_entries=safe_entries)
+        return safe_entries
+
+    def _apply_pickle_budgets(
+        self, result: ScanResult, path: str, pickle_entries: list[zipfile.ZipInfo]
+    ) -> tuple[list[zipfile.ZipInfo], bool]:
+        result.metadata["pickle_files"] = [entry.filename for entry in pickle_entries]
+        pickle_entries, member_skipped = self._check_pickle_member_budgets(result, path, pickle_entries)
+        pickle_entries, aggregate_skipped = self._limit_pickle_entries_to_aggregate_budget(result, pickle_entries)
+        # Preserve discovery and archive budget failures before merging child metadata.
+        pickle_coverage_incomplete = member_skipped or aggregate_skipped or scan_result_has_inconclusive_outcome(result)
+        return pickle_entries, pickle_coverage_incomplete
+
     def scan(self, path: str) -> ScanResult:
         result = self._run_preflight_checks(path)
         if not result.success or result.has_errors:
@@ -1261,7 +1110,6 @@ class ExecuTorchScanner(BaseScanner):
 
         file_size = self.get_file_size(path)
         result.metadata["file_size"] = file_size
-        pickle_coverage_incomplete = False
 
         try:
             header = self._read_header(path, length=8)
@@ -1306,138 +1154,91 @@ class ExecuTorchScanner(BaseScanner):
             result.finish(success=False)
             return result
 
-        source_handle: BinaryIO | None = None
-        archive_handle: BinaryIO | None = None
-        opened_stat: os.stat_result | None = None
         try:
-            source_handle = Path(path).open("rb")  # noqa: SIM115
-            opened_stat = self._check_opened_file_size_limit(result, path, source_handle)
-            if opened_stat is None:
-                return result
-            file_size = opened_stat.st_size
-            archive_handle = self._snapshot_archive(source_handle, opened_stat)
-            preflight_result = self._check_zip_entry_count_preflight(result, path, archive_handle, file_size)
-            if preflight_result:
-                return preflight_result
+            with Path(path).open("rb") as source_handle:
+                opened_stat = self._check_opened_file_size_limit(result, path, source_handle)
+                if opened_stat is None:
+                    return result
+                file_size = opened_stat.st_size
+                with self._snapshot_archive(source_handle, opened_stat) as archive_handle:
+                    preflight_result = self._check_zip_entry_count_preflight(result, path, archive_handle, file_size)
+                    if preflight_result:
+                        return preflight_result
 
-            archive_handle.seek(0)
-            self.current_file_path = path
-            with zipfile.ZipFile(archive_handle, "r") as z:
-                archive_entries = z.infolist()
-                entry_limit_result = self._check_zip_entry_count(result, path, archive_entries)
-                if entry_limit_result:
-                    return entry_limit_result
+                    archive_handle.seek(0)
+                    self.current_file_path = path
+                    with zipfile.ZipFile(archive_handle, "r") as z:
+                        archive_entries = z.infolist()
+                        if not self._check_zip_entry_count(result, path, len(archive_entries), pre_open=False):
+                            return result
 
-                safe_entries: list[zipfile.ZipInfo] = []
-                for entry in archive_entries:
-                    name = entry.filename
-                    temp_base = os.path.join(tempfile.gettempdir(), "extract")
-                    _, is_safe = sanitize_archive_path(name, temp_base)
-                    if not is_safe:
-                        result.add_check(
-                            name="Path Traversal Protection",
-                            passed=False,
-                            message=f"Archive entry {name} attempted path traversal outside the archive",
-                            severity=IssueSeverity.CRITICAL,
-                            location=f"{path}:{name}",
-                            details={"entry": name},
-                            rule_code="S405",
+                        safe_entries = self._safe_members(result, path, archive_entries)
+                        # Keep discovery and scan_stream at their original depth for recursion-limited analysis.
+                        pickle_entries = self._discover_pickle_entries(z, safe_entries, result)
+                        pickle_entries, pickle_coverage_incomplete = self._apply_pickle_budgets(
+                            result, path, pickle_entries
                         )
-                        continue
-                    safe_entries.append(entry)
+                        bytes_scanned = 0
+                        failed_count = 0
+                        pickle_member_failures: list[dict[str, Any]] = []
 
-                self._add_python_entry_checks(result, path, safe_entries)
-                aggregate_coverage_incomplete = self._check_zip_aggregate_size(
-                    result,
-                    path,
-                    all_entries=archive_entries,
-                    safe_entries=safe_entries,
-                )
+                        for member_info in pickle_entries:
+                            name = member_info.filename
+                            if self.pickle_scanner is None:
+                                add_scanner_selection_skip_check(
+                                    result,
+                                    f"{path}:{name}",
+                                    "pickle",
+                                    self.scanner_selection,
+                                    context="embedded ExecuTorch pickle analysis",
+                                )
+                                continue
 
-                pickle_entries = self._discover_pickle_entries(z, safe_entries, result)
-                discovery_coverage_incomplete = _PICKLE_DISCOVERY_INCOMPLETE_REASON in result.metadata.get(
-                    "scan_outcome_reasons", ()
-                )
-                pickle_files = [entry.filename for entry in pickle_entries]
-                result.metadata["pickle_files"] = pickle_files
-                pickle_entries, member_budget_incomplete = self._check_pickle_member_budgets(
-                    result,
-                    path,
-                    pickle_entries,
-                )
-                pickle_entries, aggregate_pickle_budget_incomplete = self._limit_pickle_entries_to_aggregate_budget(
-                    result,
-                    pickle_entries,
-                )
-                pickle_coverage_incomplete = (
-                    aggregate_coverage_incomplete
-                    or discovery_coverage_incomplete
-                    or member_budget_incomplete
-                    or aggregate_pickle_budget_incomplete
-                )
-                bytes_scanned = 0
-                pickle_member_failure_count = 0
-                pickle_member_failures: list[dict[str, Any]] = []
+                            try:
+                                with z.open(member_info, "r") as file_like:
+                                    sub_result = self.pickle_scanner.scan_stream(
+                                        cast(BinaryIO, file_like),
+                                        member_info.file_size,
+                                        source=f"{path}:{name}",
+                                    )
+                            except Exception as exc:
+                                failed_count += 1
+                                self._sample_member_failure(pickle_member_failures, path, name, exc)
+                                continue
+                            bytes_scanned += member_info.file_size
+                            apply_pickle_member_context(sub_result, archive_path=path, member_name=name)
+                            result.merge_member_result(sub_result, name)
 
-                for member_info in pickle_entries:
-                    name = member_info.filename
-                    if self.pickle_scanner is None:
-                        add_scanner_selection_skip_check(
-                            result,
-                            f"{path}:{name}",
-                            "pickle",
-                            self.scanner_selection,
-                            context="embedded ExecuTorch pickle analysis",
-                        )
-                        continue
-
-                    try:
-                        with z.open(member_info, "r") as file_like:
-                            sub_result = self.pickle_scanner.scan_stream(
-                                cast(BinaryIO, file_like),
-                                member_info.file_size,
-                                source=f"{path}:{name}",
+                        if failed_count:
+                            pickle_coverage_incomplete = True
+                            noun = "member" if failed_count == 1 else "members"
+                            self._record_archive_failure(
+                                result,
+                                path,
+                                check_name="ExecuTorch ZIP Pickle Member Read",
+                                message=f"Unable to scan {failed_count} embedded ExecuTorch pickle {noun}",
+                                details={
+                                    "entries": pickle_member_failures,
+                                    "failed_count": failed_count,
+                                    "reported_failure_count": len(pickle_member_failures),
+                                },
+                                reason=self.ZIP_PICKLE_MEMBER_READ_INCONCLUSIVE_REASON,
+                                rule_code="S902",
                             )
-                    except Exception as exc:
-                        pickle_member_failure_count += 1
-                        if len(pickle_member_failures) < _PICKLE_DISCOVERY_MAX_FAILURE_SAMPLES:
-                            safe_name = self._bounded_discovery_text(name)
-                            pickle_member_failures.append(
-                                {
-                                    "zip_entry": safe_name,
-                                    "exception": self._bounded_discovery_text(exc),
-                                    "exception_type": type(exc).__name__,
-                                    "location": self._bounded_discovery_text(f"{path}:{safe_name}"),
-                                }
-                            )
-                        continue
-                    bytes_scanned += member_info.file_size
-                    apply_pickle_member_context(sub_result, archive_path=path, member_name=name)
-                    result.merge_member_result(sub_result, name)
-
-                if pickle_member_failure_count:
-                    mark_inconclusive_scan_result(result, self.ZIP_PICKLE_MEMBER_READ_INCONCLUSIVE_REASON)
-                    pickle_coverage_incomplete = True
-                    noun = "member" if pickle_member_failure_count == 1 else "members"
-                    result.add_check(
-                        name="ExecuTorch ZIP Pickle Member Read",
-                        passed=False,
-                        message=(f"Unable to scan {pickle_member_failure_count} embedded ExecuTorch pickle {noun}"),
-                        severity=IssueSeverity.WARNING,
-                        location=path,
-                        details={
-                            "entries": pickle_member_failures,
-                            "failed_count": pickle_member_failure_count,
-                            "reported_failure_count": len(pickle_member_failures),
-                            "analysis_incomplete": True,
-                            "scan_outcome_reason": self.ZIP_PICKLE_MEMBER_READ_INCONCLUSIVE_REASON,
-                        },
+                        result.bytes_scanned = bytes_scanned
+                if self._source_changed_after_snapshot(source_handle, opened_stat, path):
+                    self._record_archive_failure(
+                        result,
+                        path,
+                        check_name="ExecuTorch File Stability",
+                        message=(
+                            "ExecuTorch archive changed while it was being scanned; refusing a stale success result"
+                        ),
+                        reason="executorch_file_changed_during_scan",
+                        details={},
                         rule_code="S902",
                     )
-                result.bytes_scanned = bytes_scanned
-            if self._source_changed_after_snapshot(source_handle, opened_stat, path):
-                self._add_source_changed_failure(result, path)
-                pickle_coverage_incomplete = True
+                    pickle_coverage_incomplete = True
         except zipfile.BadZipFile:
             result.add_check(
                 name="ZIP File Format Validation",
@@ -1467,17 +1268,8 @@ class ExecuTorchScanner(BaseScanner):
             )
             result.finish(success=False)
             return result
-        finally:
-            if archive_handle is not None:
-                archive_handle.close()
-            if source_handle is not None:
-                source_handle.close()
 
         if valid_binary_program or not header.startswith(b"PK"):
             self._merge_raw_binary_analysis(path, result, file_size)
-        result.finish(
-            success=(
-                not pickle_coverage_incomplete and result.metadata.get("scan_outcome") != INCONCLUSIVE_SCAN_OUTCOME
-            )
-        )
+        result.finish(success=not pickle_coverage_incomplete and not scan_result_has_inconclusive_outcome(result))
         return result
