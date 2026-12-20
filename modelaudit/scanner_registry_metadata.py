@@ -296,6 +296,7 @@ SCANNER_REGISTRY_METADATA: dict[str, dict[str, Any]] = _with_scanner_defaults(
             "priority": 12,
         },
         "weight_distribution": {
+            "version": "1.1",
             "class": "WeightDistributionScanner",
             "description": "Analyzes weight distributions for anomalies",
             "extensions": [
