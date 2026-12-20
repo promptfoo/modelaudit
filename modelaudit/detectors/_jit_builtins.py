@@ -1247,6 +1247,20 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         parent = self._container_expression_identity(node.value)
         return self._child_ids(parent, read=True).get(key)
 
+    def _sequence_constructor(self, func: ast.expr) -> bool:
+        return self._is_builtin_helper(func, "list") or self._is_builtin_helper(func, "tuple")
+
+    def _live_child(self, node: ast.Subscript, scope: Mapping[str, _ContainerValue]) -> _ContainerValue | None:
+        if not self._referenced_lists or isinstance(node.slice, ast.Slice):
+            return None
+        if isinstance(owner := node.value, ast.Call):
+            # Use a captured helper return without replaying its arguments.
+            call = self._evaluated_calls[-1].get(owner)
+            if (call is None or call.returned_sequence is None) and not self._sequence_constructor(owner.func):
+                return None
+        identity = self._projected_identity(node)
+        return scope.get(f"<list:{identity}>") if identity is not None else None
+
     def _track_nested_write(self, identity: int) -> bool:
         # These entries also take part in scope scans and branch snapshots.
         if identity not in self._nested_writes and len(self._nested_writes) >= 128:
@@ -1532,7 +1546,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             isinstance(node, ast.Call)
             and len(node.args) == 1
             and not node.keywords
-            and any(self._is_builtin_helper(node.func, name) for name in ("list", "tuple"))
+            and self._sequence_constructor(node.func)
         ):
             return self._sequence_expression_length(node.args[0], container)
         if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
@@ -2081,10 +2095,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     return self._sequence_binding([self._binding_from_expression(element) for element in elements])[2]
                 return self._resolve_builtin_container(self._materialized_source(node))
         if isinstance(node, ast.Subscript):
-            if self._referenced_lists and isinstance(node.value, (ast.Name, ast.Attribute, ast.Subscript, ast.BinOp)):
-                updated = self.container_alias_scopes[0].get(f"<list:{self._projected_identity(node)}>")
-                if updated is not None:
-                    return updated
+            if (updated := self._live_child(node, self.container_alias_scopes[0])) is not None:
+                return updated
             if isinstance(node.slice, ast.Slice):
                 return self._slice_sequence_container(
                     self._resolve_builtin_container(node.value),
@@ -2183,10 +2195,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     return self._sequence_binding([self._binding_from_expression(element) for element in elements])[3]
                 return self._resolve_function_container(self._materialized_source(node))
         if isinstance(node, ast.Subscript):
-            if self._referenced_lists and isinstance(node.value, (ast.Name, ast.Attribute, ast.Subscript, ast.BinOp)):
-                updated = self.container_function_scopes[0].get(f"<list:{self._projected_identity(node)}>")
-                if updated is not None:
-                    return updated
+            if (updated := self._live_child(node, self.container_function_scopes[0])) is not None:
+                return updated
             if isinstance(node.slice, ast.Slice):
                 return self._slice_sequence_container(
                     self._resolve_function_container(node.value),
@@ -5712,10 +5722,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         receiver = node.func
         while isinstance(receiver, (ast.Subscript, ast.Await)):
             receiver = receiver.value
+            while (
+                isinstance(receiver, ast.Call) and len(receiver.args) == 1 and self._sequence_constructor(receiver.func)
+            ):
+                receiver = receiver.args[0]
         visit_first = isinstance(node.func, ast.Lambda) or (
             receiver is not node.func
             and isinstance(receiver, ast.Call)
-            and self._function_summary_for_node(receiver.func) is not None
+            and (
+                (isinstance(receiver.func, ast.Attribute) and receiver.func.attr == "copy")
+                or self._function_summary_for_node(receiver.func) is not None
+            )
         )
         if visit_first:
             self.visit(node.func)

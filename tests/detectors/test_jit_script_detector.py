@@ -9017,6 +9017,16 @@ class TestJITScriptDetector:
         assert found == ({"eval"} if index else set())
         assert not limits
 
+    @pytest.mark.parametrize("copy", ["p.copy()", "clone(p)", "clone(p).copy()", "list(clone(p))", "tuple(p)"])
+    def test_inline_shallow_copies_read_current_child_slots(self, copy: str) -> None:
+        source = "def clone(x): return x.copy()\np = [[eval, len]]; p[0].reverse(); "
+        for index in (0, 1):
+            limits: set[str] = set()
+            tree = ast.parse(f"{source}{copy}[0][{index}]('0')")
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+            assert found == ({"eval"} if index else set())
+            assert not limits
+
     @pytest.mark.parametrize(
         "setup",
         [
