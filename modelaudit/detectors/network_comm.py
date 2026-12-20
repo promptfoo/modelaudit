@@ -1361,11 +1361,6 @@ def _uri_text_bounds_containing_offset(
     return None
 
 
-def _url_text_containing_offset(data: bytes, offset: int) -> str | None:
-    url_context = _uri_text_bounds_containing_offset(data, offset, _URL_IN_BYTES_PATTERN)
-    return url_context[0] if url_context is not None else None
-
-
 def _bounded_url_lookup_starts_mid_token(data: bytes, offset: int) -> bool:
     """Return whether a bounded lookup may have begun inside one long URL token."""
     scan_start = max(0, offset - _MAX_URL_TEXT_LOOKUP_BYTES)

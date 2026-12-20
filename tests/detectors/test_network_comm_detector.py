@@ -1107,7 +1107,8 @@ class TestNetworkCommDetector:
             + f"/{path_token}/model.bin".encode()
         )
 
-        assert network_comm._url_text_containing_offset(data, data.index(path_token.encode())) is None
+        offset = data.index(path_token.encode())
+        assert network_comm._uri_text_bounds_containing_offset(data, offset, network_comm._URL_IN_BYTES_PATTERN) is None
 
     def test_long_url_credentials_do_not_reappear_as_domain_findings(self) -> None:
         """Indexed URL spans should protect credentials beyond the bounded fallback window."""
