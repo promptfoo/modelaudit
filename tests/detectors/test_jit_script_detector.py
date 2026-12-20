@@ -15,6 +15,40 @@ from modelaudit.detectors.jit_script import JITScriptDetector, detect_jit_script
 _PRIORITY_USAGE_STRESS_LINES = 10
 
 
+@pytest.mark.parametrize("condition", ["enabled", "True", "False"])
+@pytest.mark.parametrize("mutation", ["maybe(p)", "{flag} and p.reverse()", "p.reverse() if {flag} else None"])
+@pytest.mark.parametrize("alias", ["p", "q"])
+def test_call_argument_refresh_respects_conditional_mutation(condition: str, mutation: str, alias: str) -> None:
+    source = (
+        "def select(a, b): return a\n"
+        "def maybe(x):\n"
+        f"    if {condition}: x.reverse()\n"
+        "p = [eval, len]\n"
+        f"q = select(p, {mutation.format(flag=condition)})\n"
+        f"{alias}[0]('0')"
+    )
+    findings = JITScriptDetector().scan_model(source.encode(), "pytorch", "payload.bin")
+    assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in findings) == (condition != "True")
+
+
+def test_call_argument_refresh_bounds_repeated_child_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+    monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 128)
+    visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+    program = (
+        "def take(a, b): return a\n"
+        "p = [len]\n"
+        f"values = [eval, {'len, ' * 16}]\n"
+        f"q = take([{'p, ' * 16}], p.extend(values))\n"
+        "q[0][1]('0')"
+    )
+    visitor.visit(ast.parse(program))
+    assert visitor.limits == {"jit_sequence_work_limit"}
+    assert visitor.findings == {"eval"}
+    assert len(visitor._lookup_container_alias("q")) <= 128
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -35,6 +69,43 @@ def test_indexed_callback_transfers(body: str, control: bool) -> None:
     )
     found = JITScriptDetector().scan_model(source.encode(), "pytorch", "payload.bin")
     assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in found) is not control
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "q = select([p][0], p.reverse())\nq[0]('0')",
+        "q = select([p, p[:]], p.reverse())[1]\nq[1]('0')",
+        "q = select(select([p], None), p.reverse())[0]\nq[0]('0')",
+        "q = select({'x': [p]}, p.reverse())['x'][0]\nq[0]('0')",
+        "q = select({'x': p}['x'], p.reverse())\nq[0]('0')",
+        "q = select(p if True else [], p.reverse())\nq[0]('0')",
+        "q = select([p], p.reverse())[0]\nq[0]('0')",
+        "q = select({'x': p}, p.reverse())['x']\nq[0]('0')",
+        "q = select((alias := p), alias.reverse())\nq[0]('0')",
+        "q = select(p[:], p.reverse())\nq[1]('0')",
+        "def run(cb): cb('0')\ndef skip(cb): pass\np = [skip, run]\nq = select(p, p.reverse())\nq[0](eval)",
+        "q = select(p, p.reverse())\nq[0]('0')",
+        "q = select(a=p, b=p.reverse())\nq[0]('0')",
+        "q = select(*(p, p.reverse()))\nq[0]('0')",
+        "q = select(**{'a': p, 'b': p.reverse()})\nq[0]('0')",
+        "q = select(p, (p.reverse(), (p := [])))\nq[0]('0')",
+        "q = select(p, None)\np.reverse()\nq[0]('0')",
+        "q = select(select(p, None), p.reverse())\nq[0]('0')",
+        "fn = select(p[1], p.reverse())\nfn('0')",
+        "d = {'cb': p[0]}\nq = select(d, d.update(cb=p[1]))\nq['cb']('0')",
+        "def run(a, b): a[0]('0')\nrun(p, p.reverse())",
+        "def run(a, b): a.reverse(); b[0]('0')\nrun(p, p)",
+    ],
+)
+@pytest.mark.parametrize("dangerous", [True, False])
+def test_call_arguments_keep_mutable_references_and_scalar_selections(body: str, dangerous: bool) -> None:
+    order = "len, eval" if dangerous else "eval, len"
+    if not dangerous:
+        body = body.replace("[skip, run]", "[run, skip]")
+    source = f"def select(a, b): return a\np = [{order}]\n{body}\n"
+    found = JITScriptDetector().scan_model(source.encode(), "pytorch", "payload.bin")
+    assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in found) is dangerous
 
 
 @pytest.mark.parametrize("order", ["run, bool", "bool, run"])
