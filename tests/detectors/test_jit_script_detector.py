@@ -31,6 +31,43 @@ def test_call_argument_refresh_respects_conditional_mutation(condition: str, mut
     assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in findings) == (condition != "True")
 
 
+@pytest.mark.parametrize(
+    ("items", "read", "invoke"),
+    [
+        ("[len, eval] * 16384", "cb = q[:][0]\ncb(value)", "q[-1](value)"),
+        ("[[len, eval]] * 128", "q[0][0](value)", "q[-1][-1](value)"),
+        ("[" + "safe," * 127 + "call]", "q[0](eval)", "q[-1](eval)"),
+    ],
+)
+def test_scalar_lookups_share_indexed_sequence_snapshots(items: str, read: str, invoke: str) -> None:
+    from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+    class Meter(dict[tuple[object, ...], Any]):
+        visited = 0
+
+        def __iter__(self) -> Iterator[tuple[object, ...]]:
+            self.visited += len(self)
+            return super().__iter__()
+
+        def items(self) -> Any:
+            self.visited += len(self)
+            return super().items()
+
+    visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+    visitor.visit(ast.parse(f"def safe(fn): pass\ndef call(fn): fn('0')\nq = {items}"))
+    aliases = Meter(visitor._lookup_container_alias("q"))
+    functions = Meter(visitor._lookup_container_functions("q"))
+    visitor.container_alias_scopes[0]["q"] = aliases
+    visitor.container_function_scopes[0]["q"] = functions
+    visitor.visit(ast.parse((read + "\n") * 40))
+    assert not visitor.findings
+    visitor.visit(ast.parse(invoke))
+    assert visitor.findings == {"eval"}
+    assert not visitor.limits
+    assert aliases.visited <= len(aliases)
+    assert functions.visited <= len(functions)
+
+
 def test_call_argument_refresh_bounds_repeated_child_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
 
@@ -8901,6 +8938,84 @@ class TestJITScriptDetector:
         visitor.visit(ast.parse(f"q = {expression}\neval(v)"))
         assert not visitor._lookup_container_alias("q")
         assert visitor.limits == {"jit_sequence_work_limit"}
+        assert visitor.findings == {"eval"}
+
+    @pytest.mark.parametrize(
+        ("mutation", "safe", "risky"),
+        [
+            ("q.reverse()", 0, 1),
+            ("q.insert(1, len)", 2, 3),
+            ("q.append(len)", 1, 2),
+            ("q.pop(1)", 2, 1),
+            ("q.__setitem__(0, len)", 1, 2),
+            ("q[0] = len", 1, 2),
+            ("q = q.copy(); q.reverse()", 0, 1),
+            ("q += [len]", 1, 2),
+            ("p = [len]; p.extend(q); q = p", 2, 3),
+            ("q = [len] + q", 2, 3),
+        ],
+    )
+    def test_sampled_sequence_mutations_keep_original_positions(
+        self, monkeypatch: pytest.MonkeyPatch, mutation: str, safe: int, risky: int
+    ) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
+        for index in (safe, risky):
+            source = f"q = [eval, len] * 20\n{mutation}\nq[{index}](v)"
+            limits: set[str] = set()
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+            assert found == ({"eval"} if index == risky else set())
+            assert limits == {"jit_sequence_work_limit"}
+
+    @pytest.mark.parametrize(
+        "use",
+        [
+            "cb = eval\ncb, *rest = q\ncb('0')",
+            "def run(cb, *rest): cb('0')\nrun(*q, eval)",
+        ],
+    )
+    def test_unpacking_sampled_slots_does_not_shift_callbacks(self, use: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
+        for pair in ("len, eval", "eval, len"):
+            limits: set[str] = set()
+            source = f"q = [{pair}] * 20\n{use}"
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+            assert found == ({"eval"} if pair.startswith("eval") else set())
+            assert limits == {"jit_sequence_work_limit"}
+
+    @pytest.mark.parametrize("write", ["q.append(eval)", "q[-1] = eval", "q.__setitem__(-1, eval)"])
+    def test_untracked_repetition_retains_length_for_later_writes(self, write: str) -> None:
+        for index in (0, -1):
+            limits: set[str] = set()
+            source = f"q = [len] * 100000000\n{write}\nq[{index}](v)"
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+            assert found == ({"eval"} if index == -1 else set())
+            assert limits == {"jit_sequence_work_limit"}
+
+    def test_starred_copies_share_the_expansion_budget(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 128)
+        visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+        unpack = "\n".join(f"a, *rest{i} = q" for i in range(8))
+        visitor.visit(ast.parse("q = [len] * 120\n" + unpack))
+        assert sum(len(visitor._lookup_container_alias(f"rest{i}")) for i in range(8)) <= 8
+        assert visitor.limits == {"jit_sequence_work_limit"}
+
+    def test_read_only_or_invalid_list_calls_do_not_rebuild_bindings(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        visitor = _DangerousBuiltinCallVisitor({"eval"})
+        visitor.visit(ast.parse("q = [len, eval] * 32"))
+
+        def unexpected(*args: object, **kwargs: object) -> None:
+            pytest.fail("read-only or invalid call rebuilt the sequence")
+
+        monkeypatch.setattr(visitor, "_sequence_slots", unexpected)
+        visitor.visit(ast.parse("q.count(len)\nq.__getitem__(0)\nq.pop(64)\nq[1](v)"))
         assert visitor.findings == {"eval"}
 
     def test_nested_repetitions_include_tracked_children_in_limit(self, monkeypatch: pytest.MonkeyPatch) -> None:
