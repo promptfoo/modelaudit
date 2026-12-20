@@ -1959,6 +1959,17 @@ def _add_coverage_gap(
     )
 
 
+def _report_recursion_limit(result: ScanResult, path: str, error: RecursionError) -> None:
+    _add_coverage_gap(
+        result,
+        path,
+        name="ONNX Graph Traversal",
+        message="ONNX graph inspection reached the recursion limit",
+        severity=IssueSeverity.CRITICAL,
+        details={"analysis_incomplete": True, "exception_type": type(error).__name__, "exception": str(error)},
+    )
+
+
 def _mark_onnx_result_reporting_incomplete(
     result: ScanResult,
     path: str,
@@ -2113,6 +2124,10 @@ class OnnxScanner(BaseScanner):
                 message=f"ONNX tentative candidate parsing failed; analysis incomplete: {error}",
                 details={**details, "analysis_incomplete": True},
             )
+            return True
+
+        if isinstance(error, RecursionError):
+            _report_recursion_limit(result, path, error)
             return True
 
         exhausted = reason.endswith(("_limit_exceeded", "_budget_exceeded"))
@@ -2394,15 +2409,8 @@ class OnnxScanner(BaseScanner):
             self._check_custom_ops(model, path, result)
             self._check_external_data(model, path, result)
             self._check_tensor_sizes(model, path, result)
-        except RecursionError:
-            _add_coverage_gap(
-                result,
-                path,
-                name="ONNX Graph Traversal",
-                message="ONNX graph inspection reached the recursion limit",
-                severity=IssueSeverity.CRITICAL,
-                details={"analysis_incomplete": True, "exception_type": "RecursionError"},
-            )
+        except RecursionError as error:
+            _report_recursion_limit(result, path, error)
         if _onnx_format_integrity_validated(result):
             result.metadata[VALIDATED_FORMAT_METADATA_KEY] = self.name
 

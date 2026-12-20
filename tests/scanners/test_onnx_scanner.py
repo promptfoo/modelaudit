@@ -5990,9 +5990,13 @@ def test_inline_tensors_require_exact_payload_sizes(tmp_path: Path, location: st
 
 
 @pytest.mark.parametrize("valid_version", [True, False])
-def test_file_backed_tensor_traversal_stack_exhaustion_fails_closed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, valid_version: bool
+@pytest.mark.parametrize("file_backed", [False, True])
+def test_tensor_traversal_stack_exhaustion_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, valid_version: bool, file_backed: bool
 ) -> None:
+    from modelaudit.cache.cache_policy import should_cache_scan_result
+    from modelaudit.core_results import results_have_inconclusive_outcome
+    from modelaudit.models import create_initial_audit_result
     from tests.helpers.file_creators import create_mock_onnx
 
     path = create_mock_onnx(tmp_path / "bounded.onnx", op_type="PythonOp", domain="custom")
@@ -6006,12 +6010,19 @@ def test_file_backed_tensor_traversal_stack_exhaustion_fails_closed(
         raise RecursionError("insufficient stack during tensor traversal")
 
     monkeypatch.setattr(onnx_scanner_module, "_iter_model_external_data_tensor_groups", exhaust_stack)
-    result = OnnxScanner(config={"onnx_raw_detector_max_bytes": 1}).scan(str(path))
+    result = OnnxScanner(config={"onnx_raw_detector_max_bytes": 1} if file_backed else {}).scan(str(path))
 
+    aggregate = create_initial_audit_result()
+    aggregate.aggregate_scan_result_direct(result)
+    assert results_have_inconclusive_outcome(aggregate)
+    assert determine_exit_code(aggregate) == 1
+    assert not should_cache_scan_result(result.to_dict())
     assert not result.success
     assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
     failure = next(issue for issue in result.issues if issue.details.get("exception_type") == "RecursionError")
     assert failure.severity == IssueSeverity.CRITICAL
+    assert failure.rule_code == "S902"
+    assert "recursion limit" in failure.message
+    assert failure.details["scan_outcome_reason"] == ONNX_STRUCTURE_INCONCLUSIVE_REASON
     if not valid_version:
-        assert failure.rule_code == "S902"
         assert any(issue.details.get("op_type") == "PythonOp" for issue in result.issues)
