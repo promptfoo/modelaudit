@@ -8352,10 +8352,22 @@ def test_scan_stream_resolves_size_before_reading_payload() -> None:
     stream = io.BytesIO(payload)
 
     class InitialSize(int):
-        def __gt__(self, other: int) -> bool:
+        def _before_read(self) -> int:
             if stream.tell():
-                raise ValueError("Size only available before streaming starts")
-            return super().__gt__(other)
+                raise TypeError("Size only available before streaming starts")
+            return int(self)
+
+        def __lt__(self, other: int) -> bool:
+            return self._before_read() < other
+
+        def __le__(self, other: int) -> bool:
+            return self._before_read() <= other
+
+        def __gt__(self, other: int) -> bool:
+            return self._before_read() > other
+
+        def __ge__(self, other: int) -> bool:
+            return self._before_read() >= other
 
     scanner = PickleScanner(ScanOptions(max_known_stream_read_bytes=len(payload)))
     report = scanner.scan_stream(stream, size=InitialSize(len(payload) + 1), enrich_call_graph=False)
@@ -16715,6 +16727,21 @@ def test_scan_file_deferred_probe_budget_retains_exact_skipped_order(
 def _assert_report_state(report: PickleReport, status: ScanStatus, verdict: SafetyVerdict) -> None:
     assert report.status == status, report.errors
     assert report.verdict == verdict
+
+
+def test_concatenated_storage_streams_are_split_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = package_api._complete_pickle_stream_payloads
+    sizes: list[int] = []
+
+    def split(payload: bytes) -> list[tuple[int, bytes]] | None:
+        sizes.append(len(payload))
+        return original(payload)
+
+    monkeypatch.setattr(package_api, "_complete_pickle_stream_payloads", split)
+    budget = [16]
+    parsed = package_api._pytorch_storage_keys_from_pickle_bytes(b"N." * 8, opcode_budget_remaining=budget)
+    assert parsed.parse_complete and budget == [0]
+    assert sizes == [16]
 
 
 @pytest.mark.parametrize("conflict", [False, True])
