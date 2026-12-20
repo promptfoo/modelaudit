@@ -1,6 +1,6 @@
 # Release compatibility for ModelAudit and PickleScan
 
-With PickleScan 0.3.0, both [#2355 at `bf6bf623`](https://github.com/promptfoo/modelaudit/commit/bf6bf62302c2141eff9bc7b1f5ef08780e8112b6) and the [combined branch at `2aa1a595`](https://github.com/promptfoo/modelaudit/commit/2aa1a5957f4140997d4d7cd9d1047de16199b8c7) preserved two distinct critical references at the same opcode offset. [Main at `e0d68521`](https://github.com/promptfoo/modelaudit/commit/e0d6852122f3060d81808cb4dba168ee1109f5d7) with PickleScan 0.2.1 lost one symbol despite reporting two critical findings. **Verify the symbols and coverage as well as the finding count.**
+With PickleScan 0.3.0, both [#2355 at `7f2054c9`](https://github.com/promptfoo/modelaudit/commit/7f2054c9949fd44b88a61f6f390ad6d4704b6c92) and the [combined branch at `9f46a1b5`](https://github.com/promptfoo/modelaudit/commit/9f46a1b50fd08095cfd7cacfc277c65c28aad670) preserved two distinct critical references at the same opcode offset. [Main at `e0d68521`](https://github.com/promptfoo/modelaudit/commit/e0d6852122f3060d81808cb4dba168ee1109f5d7) with PickleScan 0.2.1 lost one symbol despite reporting two critical findings. **Verify the symbols and coverage as well as the finding count.**
 
 ## Release order
 
@@ -29,6 +29,7 @@ Main requires PickleScan `>=0.2.1,<0.3.0`. We installed all six pairs with `uv p
 
 - With PickleScan 0.3.0, the installed CLIs for #2355 and the combined branch each reported two critical S201 findings and exit 1 for the alert fixture, then no issues and exit 0 for a benign dictionary. Fresh JSON reports from `--no-cache --no-triage` marked both scans complete.
 - On both new pairs, the installed JIT detector flagged an `eval` callback selected inside `tuple([cb, (cb := other)])` before its name was rebound to `len`. Reversing the bindings produced no findings.
+- Both JIT detectors tracked callback positions after list concatenation and reversal. They preserved `self.run` across equal-length branches and distinguished `eval` from `len`. For an unknown `range(n)` length, both reported `jit_sequence_work_limit` and retained the known `eval` target at index 1.
 - With a test limit of 64 sequence entries, both PyTorch ZIP scanners reported incomplete coverage and retained a critical S510 finding after 12 earlier code members exhausted the shared allowance. A second archive scanned on the same instance had full coverage and retained its S510 finding.
 - Both builds produced distinct bounded SARIF labels for two different 257-character identifiers.
 - On all three supported pairs, duplicate PyTorch members containing `copyreg.extension.code_1` and `os.system` retained both critical symbols and two SARIF fingerprints for raw and hex-encoded streams.
@@ -46,6 +47,6 @@ The environments reused third-party files from the prepared environment. Its con
 | ------------------ | ------------------------------------------------------------------ | ------------------------------------------------------------------ |
 | Main               | `modelaudit-0.3.3-py3-none-any.whl`                                | `2b69f141aa91f5fa00ebe2e18c340ec7ae16287e54ea44120808acc952769ab8` |
 | Main               | `modelaudit_picklescan-0.2.1-cp310-abi3-manylinux_2_34_x86_64.whl` | `56e457f9e20db0fe906f26d6a86eddeebca64853563979c5bc82d434754c1b6e` |
-| #2355              | `modelaudit-0.3.3-py3-none-any.whl`                                | `ee66d215764af5222e2a106b788acdc2dbe408b4b1c41abf1191be2f39dc4060` |
+| #2355              | `modelaudit-0.3.3-py3-none-any.whl`                                | `3f94c884b14c87488e23e84519c5d504f5fd96e07ccf36413473ebe7b7f8af36` |
 | #2355 and combined | `modelaudit_picklescan-0.3.0-cp310-abi3-manylinux_2_34_x86_64.whl` | `a75ec91320c2bcc1f751279a9e6123bd3dea6bbe54516857a3ff102b0f909790` |
-| Combined           | `modelaudit-0.3.3-py3-none-any.whl`                                | `686ae0294623ea4e787e94219f6b28f132057fafc5ae0e7a7d4dc0b39b13f566` |
+| Combined           | `modelaudit-0.3.3-py3-none-any.whl`                                | `c13abc6fd7334c96b8e347d143c70a3e96c9973b34e6c95d2dce1dad64dbcfb4` |
