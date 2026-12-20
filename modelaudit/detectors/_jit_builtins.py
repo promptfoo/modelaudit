@@ -1223,33 +1223,27 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.mutable_sequence_identities.add(identity)
         return identity
 
-    def _literal_identity(self, node: ast.List | ast.Tuple | ast.Dict) -> int:
-        identity = self._new_container_identity(
-            mutable_sequence=isinstance(node, ast.List), mutable_mapping=isinstance(node, ast.Dict)
-        )
+    def _mapping_identity(self, changes: Mapping[object, int | None]) -> int:
+        identity = self._new_container_identity(mutable_mapping=True)
+        children = {key: child for key, child in changes.items() if child is not None}
+        if children:
+            self._literal_children[identity] = children
+            self._referenced_lists.update(
+                child for child in children.values() if child in self.mutable_sequence_identities
+            )
+        return identity
+
+    def _literal_identity(self, node: ast.List | ast.Tuple) -> int:
+        identity = self._new_container_identity(mutable_sequence=isinstance(node, ast.List))
         children: dict[object, int] = {}
-        values = node.values if isinstance(node, ast.Dict) else node.elts
-        if not self._reserve_index_work(len(values)):
+        if not self._reserve_index_work(len(node.elts)):
             return identity
-        for i, value in enumerate(values):
-            key: object = i
-            if isinstance(node, ast.Dict):
-                raw = node.keys[i]
-                if raw is None:
-                    return identity
-                known, key = self._constant_container_key(raw)
-                if not known:
-                    return identity
-                children.pop(key, None)
-            # Use the same identity as an ordinary assignment, including
-            # saved return values such as a shallow copy or helper result.
+        for i, value in enumerate(node.elts):
             child = self._container_expression_identity(value)
             if child is not None:
-                children[key] = child
+                children[i] = children[i - len(node.elts)] = child
                 if child in self.mutable_sequence_identities:
                     self._referenced_lists.add(child)
-                if not isinstance(node, ast.Dict):
-                    children[i - len(values)] = child
         if children:
             self._literal_children[identity] = children
         return identity
@@ -1369,8 +1363,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return self._projected_identity(node)
         if _starred_sequence(node):
             return self._combined_identity(node)
-        if isinstance(node, (ast.List, ast.Tuple, ast.Dict)):
+        if isinstance(node, (ast.List, ast.Tuple)):
             return self._literal_identity(node)
+        if isinstance(node, ast.Dict):
+            return self._mapping_identity(self._mapping_changes(node)[0])
         if isinstance(node, ast.Attribute) and (key := self._attribute_alias_key(node)):
             for scope in self._visible_scope_indexes(key[0]):
                 return self.container_identity_scopes[scope].get(self._attribute_container_name(key))
@@ -1386,7 +1382,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return self._new_container_identity() if return_binding[2] or return_binding[3] else None
         if isinstance(node, ast.NamedExpr):
             return self._container_expression_identity(node.value)
-        if isinstance(node, (ast.ListComp, ast.GeneratorExp)) and node in self._comprehension_ids:
+        if node in self._comprehension_ids:
             return self._comprehension_ids[node]
         if isinstance(node, ast.ListComp):
             return self._new_container_identity(mutable_sequence=True)
@@ -1414,7 +1410,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         parent = None
                 return self._new_container_identity(mutable_sequence=mutable, copied_from=parent)
             if self._is_builtin_helper(node.func, "dict"):
-                return self._new_container_identity(mutable_mapping=True)
+                return self._mapping_identity(self._mapping_changes(node)[0])
             if self._is_builtin_helper(node.func, "set"):
                 return self._new_container_identity()
         if isinstance(node, ast.IfExp):
@@ -1914,7 +1910,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         summary = self._function_summary_for_node(value)
         return summary[2] if summary is not None else ()
 
-    def _mapping_changes(self, node: ast.Call) -> tuple[dict[object, int | None], bool]:
+    def _mapping_changes(self, node: ast.Dict | ast.Call) -> tuple[dict[object, int | None], bool]:
         # Only writes following an unknown key can establish a live child.
         changes: dict[object, int | None] = {}
         complete = True
@@ -1962,6 +1958,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         for key_node, value in self._mapping_writes(node):
             if key_node is not None:
                 known, key = self._constant_container_key(key_node)
+                if not known and pending:
+                    self._report_work_limit()
+                    pending.clear()
                 if known and (key in pending or not self._container_full(pending)):
                     pending[key] = value
                 continue
@@ -1972,6 +1971,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 return {}
             # A named spread at capacity can hide a later key that
             # overwrites any previous entry. Only trust subsequent writes.
+            if pending and not keys:
+                empty = (
+                    isinstance(value, ast.Name)
+                    and self._lookup_container_identity(value.id) in self.mutable_mapping_identities
+                )
+                if not empty and not (
+                    isinstance(value, ast.Call) and not value.args and self._is_builtin_helper(value.func, "dict")
+                ):
+                    self._report_work_limit()
+                    pending.clear()
             if pending and self._container_full(keys):
                 pending.clear()
             index = self._path_index(source)
@@ -5292,10 +5301,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         first_generator, *remaining_generators = generators
         self.visit(first_generator.iter)
         size = self._primitive_iterable_length(first_generator.iter)
-        if isinstance(owner, (ast.ListComp, ast.GeneratorExp)):
+        if isinstance(owner, (ast.DictComp, ast.ListComp, ast.GeneratorExp)):
             # An empty source or a false filter exits before evaluating the result.
             self._comprehension_ids.pop(owner, None)
-            self.comprehension_bindings[id(owner)] = self._sequence_binding([])
+            self.comprehension_bindings[id(owner)] = (
+                self._container_binding(()) if isinstance(owner, ast.DictComp) else self._sequence_binding([])
+            )
             self.comprehension_function_containers[id(owner)] = {}
         if size == 0 or self._constant_iterable_truth(first_generator.iter) is False:
             return
@@ -5325,30 +5336,36 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if len(generators) == 1 and not first_generator.ifs
                 else None
             )
-            if isinstance(owner, ast.DictComp) and exact_elements is not None:
+            if isinstance(owner, ast.DictComp):
                 mapping_bindings: dict[object, _BuiltinAliasBinding] = {}
-                functions: dict[tuple[object, ...], tuple[tuple[str, int], ...]] = {}
-                for element in exact_elements:
-                    self._restore_alias_state(initial_comprehension_state)
-                    self._bind_targets_from_value((first_generator.target,), element)
-                    key_resolved, key = self._constant_container_key(owner.key)
-                    if not key_resolved:
-                        mapping_bindings = {}
-                        functions = {}
+                children: dict[object, int | None] = {}
+                for element in exact_elements if exact_elements is not None else (None,):
+                    if element is not None:
+                        self._restore_alias_state(initial_comprehension_state)
+                        self._bind_targets_from_value((first_generator.target,), element)
+                    known, key = self._constant_container_key(owner.key)
+                    cost = 1 + (len(key) if isinstance(key, str) else 0)
+                    if (
+                        not known
+                        or not self._reserve_index_work(cost)
+                        or (key not in children and self._container_full(children))
+                    ):
+                        if mapping_bindings or self._container_expression_identity(owner.value) is not None:
+                            self._report_work_limit()
+                        mapping_bindings.clear()
+                        children.clear()
                         break
-                    binding = self._binding_from_expression(owner.value)
-                    mapping_bindings[key] = binding
-                    if binding[8]:
-                        functions[(key,)] = binding[8]
-                    self._copy_container_entries(functions, (key,), self._resolve_function_container(owner.value))
-                if mapping_bindings:
-                    self.comprehension_bindings[id(owner)] = self._container_binding(mapping_bindings.items())
-                    self.comprehension_function_containers[id(owner)] = functions
-            elif isinstance(owner, ast.DictComp):
-                key_resolved, key = self._constant_container_key(owner.key)
-                if key_resolved:
-                    binding = self._binding_from_expression(owner.value)
-                    self.comprehension_bindings[id(owner)] = self._container_binding([(key, binding)])
+                    mapping_bindings[key] = self._binding_from_expression(owner.value)
+                    child = self._container_expression_identity(owner.value)
+                    call = self._evaluated_calls[-1].get(owner.value)
+                    if children and child is not None and call is not None and call.list_copy:
+                        # A repeated copy is fresh at each key. Named lists stay shared.
+                        child = self._new_container_identity(mutable_sequence=True, copied_from=child)
+                    children[key] = child
+                result = self._container_binding(mapping_bindings.items())
+                self.comprehension_bindings[id(owner)] = result
+                self.comprehension_function_containers[id(owner)] = result[3]
+                self._comprehension_ids[owner] = self._mapping_identity(children)
             elif exact_elements is not None and isinstance(owner, (ast.ListComp, ast.GeneratorExp)):
                 sequence_bindings: list[_BuiltinAliasBinding] = []
                 nested_function_containers = []
@@ -5818,6 +5835,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if node.func.attr == "pop" and 1 <= len(node.args) <= 2:
             key_resolved, key = self._constant_container_key(node.args[0])
             if not key_resolved:
+                if container_identity in self._literal_children:
+                    self._report_work_limit()
+                    self._replace_container_identity_contents(container_identity, {}, {})
                 return
         elif node.func.attr == "popitem" and not node.args:
             keys = list(
@@ -5837,7 +5857,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         function_container = dict(function_container)
         self._replace_mapping_container_entries(container, {}, {key})
         self._replace_mapping_container_entries(function_container, {}, {key})
-        self._replace_container_identity_contents(container_identity, container, function_container)
+        self._replace_container_identity_contents(
+            container_identity, container, function_container, replacement={key: None}
+        )
 
     def _removal_index(self, value: ast.expr, identity: int, container: _ContainerAliases, length: int) -> int | None:
         builtin = self._resolve_builtin(value)

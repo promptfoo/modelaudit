@@ -9205,6 +9205,49 @@ class TestJITScriptDetector:
             )
             assert not limits
 
+    @pytest.mark.parametrize(
+        "setup",
+        [
+            "q = {'run': p.copy(), 'pad': len}; k = 'pad'; q.pop(k)",
+            "q = {'run': p.copy(), 'pad': p}; q.popitem()",
+            "q = {'run': p.copy(), 'pad': len}; del q['pad']",
+            "q = dict(run=p.copy())",
+            "d = {'run': p.copy()}; q = dict(d)",
+            "q = {k: p.copy() for k in ['run']}",
+            "q = {'run': p.copy() for _ in range(3)}",
+            "q = {k: p.copy() for k in ['run', 'pad']}; q['pad'].reverse()",
+        ],
+    )
+    def test_constructed_and_surviving_mapping_children_remain_live(self, setup: str) -> None:
+        source = f"p = [eval, len]; {setup}; q['run'].reverse()"
+        for target, expected in (("q['run'][0]", set()), ("q['run'][1]", {"eval"}), ("p[0]", {"eval"})):
+            limits: set[str] = set()
+            tree = ast.parse(f"{source}; {target}('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == expected
+            assert not limits
+
+    @pytest.mark.parametrize("setup", ["q = dict(run=p)", "q = {k: p for k in ['run', 'pad']}"])
+    def test_constructed_mappings_share_named_lists(self, setup: str) -> None:
+        source = f"p = [eval, len]; {setup}; q['run'].reverse()"
+        for index in (0, 1):
+            tree = ast.parse(f"{source}; p[{index}]('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree) == ({"eval"} if index else set())
+
+    @pytest.mark.parametrize(
+        "setup",
+        [
+            "q = {'run': p.copy()}; q.pop(key)",
+            "q = dict({'run': p.copy(), key: None})",
+            "q = dict({'run': p.copy()}, **unknown)",
+            "q = {k: p.copy() for k in ['run', key]}",
+        ],
+    )
+    def test_uncertain_mapping_children_do_not_keep_stale_positions(self, setup: str) -> None:
+        tree = ast.parse(f"p = [eval, len]; {setup}; q['run'].reverse(); q['run'][0]('0')")
+        limits: set[str] = set()
+        assert not JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+        assert limits == {"jit_sequence_work_limit"}
+
     @pytest.mark.parametrize("update", ["q.update(unknown)", "q.update({k: p})"])
     def test_unresolved_mapping_update_drops_stale_positions(self, update: str) -> None:
         tree = ast.parse(f"p = [eval, len]; q = {{'x': p.copy()}}; {update}; q['x'].reverse(); q['x'][0]('0')")
