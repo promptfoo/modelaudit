@@ -1291,27 +1291,23 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._nested_writes.add(identity)
         return True
 
-    def _write_child(self, parent: int, key: object, child: int | None) -> None:
-        # Sequence positions have two spellings. Mapping keys are literal.
-        keys: tuple[object, ...] = (key,)
-        if isinstance(key, tuple) and len(key) == 3 and key[0] == self._SEQUENCE_INDEX_MARKER:
-            keys = (key[1], key[1] - key[2])
+    def _write_children(self, parent: int, changes: dict[object, int | None]) -> None:
         children = self._child_ids(parent, read=True)
-        if children.get(keys[0]) == child:
+        if all(children.get(key) == child for key, child in changes.items()):
             return
         if self._optional_mutation:
             self._report_work_limit()
-        if not self._track_nested_write(parent) or not self._reserve_index_work(len(children) + len(keys)):
+        if not self._track_nested_write(parent) or not self._reserve_index_work(len(children) + len(changes)):
             return
-        # Do not change positions retained by a shallow copy or another branch.
+        # Copy positions once, preserving shallow copies and branch snapshots.
         updated = children.copy()
-        for index in keys:
+        for index, child in changes.items():
             if child is None:
                 updated.pop(index, None)
             else:
                 updated[index] = child
-        if child in self.mutable_sequence_identities:
-            self._referenced_lists.add(child)
+                if child in self.mutable_sequence_identities:
+                    self._referenced_lists.add(child)
         self._literal_children.setdefault(parent, {})
         positions = self._new_container_identity()
         self._literal_children[positions] = updated
@@ -1928,6 +1924,38 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             else:
                 yield ast.Constant(keyword.arg) if keyword.arg is not None else None, keyword.value
 
+    def _mapping_targets(self, value: ast.AST) -> tuple[tuple[str, int], ...]:
+        summary = self._function_summary_for_node(value)
+        return summary[2] if summary is not None else ()
+
+    def _mapping_changes(self, node: ast.Call) -> tuple[dict[object, int | None], bool]:
+        # Only writes following an unknown key can establish a live child.
+        changes: dict[object, int | None] = {}
+        complete = True
+        for raw, value in self._mapping_writes(node):
+            if raw is not None:
+                known, key = self._constant_container_key(raw)
+                if not known:
+                    changes.clear()
+                    complete = False
+                    continue
+                cost = len(key) if isinstance(key, str) and not isinstance(raw, ast.Constant) else 0
+                if not self._reserve_index_work(1 + cost):
+                    return {}, False
+                changes[key] = self._container_expression_identity(value)
+            else:
+                identity = self._container_expression_identity(value)
+                if identity not in self.mutable_mapping_identities:
+                    complete = False
+                    changes.clear()
+                    continue
+                entries = self._resolve_builtin_container(value)
+                children = self._child_ids(identity, read=True)
+                if self._container_full(entries) or not self._reserve_index_work(len(entries)):
+                    return {}, False
+                changes.update((path[0], children.get(path[0])) for path in entries if path)
+        return changes, complete
+
     def _literal_mapping(
         self,
         node: ast.Dict | ast.Call,
@@ -2234,12 +2262,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._copy_container_entries(resolved, (item,), self._resolve_function_container(element))
             return resolved
         if isinstance(node, ast.Dict) or (isinstance(node, ast.Call) and self._is_builtin_helper(node.func, "dict")):
-
-            def targets(value: ast.AST) -> tuple[tuple[str, int], ...]:
-                summary = self._function_summary_for_node(value)
-                return summary[2] if summary is not None else ()
-
-            return self._literal_mapping(node, targets, self._resolve_function_container, functions=True)
+            return self._literal_mapping(node, self._mapping_targets, self._resolve_function_container, functions=True)
         if isinstance(node, ast.Call):
             if popitem_binding := self._mapping_popitem_binding(node):
                 return popitem_binding[3]
@@ -3073,7 +3096,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         function_container[prefix] = function_summary[2]
                     self._copy_container_entries(function_container, prefix, container_functions or {})
                 if container_identity is not None:
-                    replacement = (prefixes[0][0], child) if len(prefixes) == len(raw_prefix) == 1 else None
+                    replacement = None
+                    if len(prefixes) == len(raw_prefix) == 1:
+                        key = prefixes[0][0]
+                        replacement = {key: child}
+                        if isinstance(key, tuple) and len(key) == 3 and key[0] == self._SEQUENCE_INDEX_MARKER:
+                            replacement = {key[1]: child, key[1] - key[2]: child}
                     self._replace_container_identity_contents(
                         container_identity, container, function_container, replacement=replacement
                     )
@@ -5584,7 +5612,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         container: dict[tuple[object, ...], str | None],
         function_container: dict[tuple[object, ...], tuple[tuple[str, int], ...]],
         *,
-        replacement: tuple[object, int | None] | None = None,
+        replacement: dict[object, int | None] | None = None,
     ) -> None:
         if self._definition_scopes:
             first_local, snapshot = self._definition_scopes[-1]
@@ -5617,7 +5645,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._literal_children.pop(container_identity, None)
             return
         if replacement is not None:
-            self._write_child(container_identity, *replacement)
+            self._write_children(container_identity, replacement)
         elif container_identity in self._literal_children:
             # A reshape can invalidate earlier child positions. Warn on
             # later reads unless the operation installs a new position map.
@@ -5753,24 +5781,24 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if node.func.attr == "update":
             if len(node.args) > 1:
                 return
-            updates = dict(self._resolve_builtin_container(node.args[0])) if node.args else {}
-            function_updates = dict(self._resolve_function_container(node.args[0])) if node.args else {}
-            for keyword in node.keywords:
-                if keyword.arg is None:
-                    updates = self._merge_container_aliases(
-                        updates,
-                        self._resolve_builtin_container(keyword.value),
-                    )
-                    function_updates.update(self._resolve_function_container(keyword.value))
-                    continue
-                updates[(keyword.arg,)] = self._resolve_builtin(keyword.value)
-                self._copy_container_entries(updates, (keyword.arg,), self._resolve_nested_aliases(keyword.value))
-                if summary := self._function_summary_for_node(keyword.value):
-                    function_updates[(keyword.arg,)] = summary[2]
-                self._copy_container_entries(
-                    function_updates, (keyword.arg,), self._resolve_function_container(keyword.value)
-                )
-            updated_roots = {path[0] for path in updates if path}
+            changes, complete = self._mapping_changes(node)
+            if complete and not changes:
+                return
+            updates = self._literal_mapping(node, self._resolve_builtin, self._resolve_nested_aliases)
+            function_updates = self._literal_mapping(
+                node, self._mapping_targets, self._resolve_function_container, functions=True
+            )
+            if not complete and container_identity in self._literal_children:
+                # An unknown key can overwrite any child. Discard stale slots
+                # while keeping writes known to follow the unknown source.
+                self._report_work_limit()
+                self._replace_container_identity_contents(container_identity, {}, {})
+                container, function_container = {}, {}
+                updates = {path: value for path, value in updates.items() if path and path[0] in changes}
+                function_updates = {
+                    path: value for path, value in function_updates.items() if path and path[0] in changes
+                }
+            updated_roots = changes.keys() | {path[0] for path in updates if path}
             container = {
                 path: builtin for path, builtin in container.items() if not path or path[0] not in updated_roots
             }
@@ -5781,7 +5809,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             }
             self._copy_container_entries(container, (), updates)
             self._copy_container_entries(function_container, (), function_updates)
-            self._replace_container_identity_contents(container_identity, container, function_container)
+            self._replace_container_identity_contents(
+                container_identity, container, function_container, replacement=changes
+            )
             return
         if node.keywords:
             return

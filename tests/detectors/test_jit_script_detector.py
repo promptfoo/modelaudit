@@ -9181,7 +9181,45 @@ class TestJITScriptDetector:
             assert found == (set() if index else {"eval"})
             assert not limits
 
-    @pytest.mark.parametrize("write", ["q[k] = p", "q.__setitem__(k, p)", "q.update({'x': p})"])
+    @pytest.mark.parametrize(
+        ("update", "child"),
+        [
+            ("q.update({})", "q['run']"),
+            ("q.update(other=p)", "q['run']"),
+            ("q.update({'run': p})", "p"),
+            ("q.update(run=p)", "p"),
+            ("d = {'run': p}; q.update(**d)", "p"),
+            ("q.update({'run': p}, run=p.copy())", "q['run']"),
+        ],
+    )
+    def test_mapping_updates_keep_live_child_identity(self, update: str, child: str) -> None:
+        source = f"p = [eval, len]; q = {{'run': p.copy()}}; {update}; {child}.reverse()"
+        for index in (0, 1):
+            limits: set[str] = set()
+            tree = ast.parse(f"{source}; q['run'][{index}]('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
+                {"eval"} if index else set()
+            )
+            assert not limits
+
+    @pytest.mark.parametrize("update", ["q.update(unknown)", "q.update({k: p})"])
+    def test_unresolved_mapping_update_drops_stale_positions(self, update: str) -> None:
+        tree = ast.parse(f"p = [eval, len]; q = {{'x': p.copy()}}; {update}; q['x'].reverse(); q['x'][0]('0')")
+        limits: set[str] = set()
+        assert not JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+        assert limits == {"jit_sequence_work_limit"}
+
+    def test_known_update_after_unknown_source_tracks_final_child(self) -> None:
+        source = "p = [eval, len]; q = {'run': [len]}; q.update(unknown, run=p); p.reverse()"
+        for index in (0, 1):
+            limits: set[str] = set()
+            tree = ast.parse(f"{source}; q['run'][{index}]('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
+                {"eval"} if index else set()
+            )
+            assert limits == {"jit_sequence_work_limit"}
+
+    @pytest.mark.parametrize("write", ["q[k] = p", "q.__setitem__(k, p)"])
     def test_projection_after_unresolved_mapping_write_reports_incomplete(self, write: str) -> None:
         tree = ast.parse(f"p = [eval, len]; q = {{'x': p}}; {write}; q['x'].reverse()")
         limits: set[str] = set()
