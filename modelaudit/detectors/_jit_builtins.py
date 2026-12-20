@@ -2733,20 +2733,20 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # swaps. Projecting through a sequence would lose helpers and identities.
         items = [pair for target in targets for pair in self._assignment_items(target, value)]
         values: dict[ast.AST, _AssignmentValue] = {}
-        for _, expr in items:
+        for index, (_, expr) in enumerate(items):
             if expr not in values:
                 values[expr] = self._assignment_value(expr)
+            saved = values[expr]
+            if index and saved.identity is not None:
+                self._argument_contents.setdefault(saved.identity, (saved.binding[2], saved.binding[3]))
         for index, (item, expr) in enumerate(items):
             resolved = values[expr]
-            # In p[0], q = cb, p the saved value is a reference to the list.
-            # A write to that list is visible through q, a rebinding of p isn't.
-            if (
-                index
-                and isinstance(expr, ast.Name)
-                and resolved.identity is not None
-                and self._lookup_container_identity(expr.id) == resolved.identity
-            ):
-                resolved = self._assignment_value(expr)
+            # Follow writes to the saved object, even after a name is rebound.
+            # Detached copies have their own identities. Never re-evaluate the RHS.
+            if index and resolved.identity is not None:
+                aliases, functions = self._current_argument_contents(resolved.identity)
+                binding = resolved.binding
+                resolved = resolved._replace(binding=(*binding[:2], aliases, functions, *binding[4:]))
             self._assign_value(item, resolved, scope_index)
 
     def _assign_value(self, target: ast.AST, resolved: _AssignmentValue, scope_index: int) -> None:
@@ -2989,9 +2989,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.container_identity_scopes,
         ).copy()
 
-    def _restore_alias_state(self, state: _BuiltinAliasState) -> None:
-        self._evaluated_callables[-1].clear()
-        self._evaluated_calls[-1].clear()
+    def _restore_alias_state(self, state: _BuiltinAliasState, *, same_call: bool = False) -> None:
+        if not same_call:
+            self._evaluated_callables[-1].clear()
+            self._evaluated_calls[-1].clear()
         (
             self.alias_scopes,
             self.builtins_module_aliases,
@@ -3605,8 +3606,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 scope_index=-1,
             )
 
-    def _analyze_function_call(self, node: ast.Call) -> None:
-        summary = self._function_summary_for_node(node.func)
+    def _analyze_function_call(self, node: ast.Call, *, summary: _FunctionAliasSummary | None = None) -> None:
+        if summary is None:
+            summary = self._function_summary_for_node(node.func)
         if summary is None:
             return
         class_name: str | None = None
@@ -3624,6 +3626,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             ):
                 class_name = self.active_class_calls[-1]
         _effects, _return_binding, functions = summary
+        original = None
+        variants: list[_BuiltinAliasState] = []
+        if len(functions) > 1:
+            # All possible callees start after the same argument effects.
+            self._call_arguments(node)
+            original = self._snapshot_alias_state()
+            size = sum(len(scope) for scopes in original for scope in scopes)
+            if size * len(functions) > self._MAX_SEQUENCE_ENTRIES:
+                self._report_work_limit()
+                return
         for function_id, positional_offset in functions:
             if function_id in self.active_function_calls:
                 continue
@@ -3633,6 +3645,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
             if not self._reserve_call_expansion():
                 break
+            if original is not None and variants:
+                self._restore_alias_state(original, same_call=True)
             default_bindings = self._argument_default_bindings(function_node.args)
             effective_offset = (
                 0
@@ -3659,6 +3673,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if class_name is not None:
                     self.active_class_calls.pop()
                 self.active_function_calls.discard(function_id)
+            if original is not None:
+                variants.append(self._snapshot_alias_state())
+        if original is not None and variants:
+            if len(variants) < len(functions):
+                variants.append(original)
+            self._merge_alias_state_variants(original, variants)
 
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         self._visit_function_node(node)
@@ -4363,14 +4383,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def visit_DictComp(self, node: ast.DictComp) -> None:
         self._visit_comprehension(node, node.generators, (node.key, node.value))
 
-    def _dangerous_callback_builtins(self, node: ast.Call) -> set[str]:
+    def _dangerous_callback_builtins(self, node: ast.Call, callback_invoker: str | None) -> set[str]:
         callbacks: list[ast.AST] = []
-        callback_invoker = self._resolve_callback_invoker(node.func)
-        if callback_invoker in {"filter", "map"} and node.args:
-            callbacks.append(node.args[0])
-        if callback_invoker == "operator.call" and node.args:
-            callbacks.append(node.args[0])
-        if callback_invoker == "functools.reduce" and node.args:
+        if callback_invoker in {"filter", "map", "operator.call", "functools.reduce"} and node.args:
             callbacks.append(node.args[0])
         if callback_invoker in {"max", "min", "sorted"}:
             callbacks.extend(keyword.value for keyword in node.keywords if keyword.arg == "key")
@@ -4393,47 +4408,59 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             callbacks.append(node.func.args[0])
         return {builtin for callback in callbacks if (builtin := self._resolve_builtin(callback)) is not None}
 
-    def _analyze_eager_callback_calls(self, node: ast.Call) -> None:
-        callback_invoker = self._resolve_callback_invoker(node.func)
-        if callback_invoker in {"filter", "map"} and len(node.args) >= 2:
-            callback = node.args[0]
-            iterable_elements = [self._literal_iterable_elements(iterable) for iterable in node.args[1:]]
-            if any(elements is None for elements in iterable_elements):
-                return
-            concrete_elements = [elements for elements in iterable_elements if elements is not None]
-            invocation_count = min((len(elements) for elements in concrete_elements), default=0)
-            calls = [
-                ast.Call(
-                    func=callback,
-                    args=[elements[index] for elements in concrete_elements],
-                    keywords=[],
-                )
-                for index in range(min(invocation_count, self._MAX_CONSTANT_STRING_CANDIDATES))
-            ]
-        elif callback_invoker == "functools.reduce" and len(node.args) >= 2:
-            callback = node.args[0]
+    def _callback_arguments(self, node: ast.Call, invoker: str) -> list[list[ast.expr]]:
+        limit = self._MAX_CONSTANT_STRING_CANDIDATES
+        if invoker == "functools.reduce":
             elements = self._literal_iterable_elements(node.args[1])
-            if elements is None:
-                return
-            if len(node.args) >= 3:
-                accumulator: ast.expr = node.args[2]
-                remaining = elements
-            elif elements:
-                accumulator = elements[0]
-                remaining = elements[1:]
-            else:
-                return
-            calls = []
-            for element in remaining[: self._MAX_CONSTANT_STRING_CANDIDATES]:
-                calls.append(ast.Call(func=callback, args=[accumulator, element], keywords=[]))
-                accumulator = ast.Constant(value=None)
-        else:
-            return
+            if not elements:
+                return []
+            start = 0 if len(node.args) >= 3 else 1
+            initial = node.args[2] if start == 0 else elements[0]
+            return [
+                [initial if index == start else ast.Constant(value=None), elements[index]]
+                for index in range(start, min(start + limit, len(elements)))
+            ]
+        iterables = []
+        for iterable in node.args[1:]:
+            elements = self._literal_iterable_elements(iterable)
+            if not elements:
+                return []
+            iterables.append(elements[:limit])
+        return [list(items) for items in zip(*iterables, strict=False)]
 
-        if isinstance(callback, ast.Lambda) and id(callback) not in self.lambda_summaries:
-            self.visit(callback)
-        for callback_call in calls:
-            self._analyze_function_call(callback_call)
+    def _analyze_eager_callback_calls(self, node: ast.Call, invoker: str) -> None:
+        callback = node.args[0]
+        self.visit(callback)
+        summary = self._function_summary_for_node(callback)
+        calls = self._callback_arguments(node, invoker) if summary is not None else []
+        needed = {item for args in calls for item in args}
+        bindings: dict[ast.expr, _BuiltinAliasBinding] = {}
+        references: dict[int | str, int] = {}
+        # Capture literal slots as they are evaluated. Scalar selections stay
+        # fixed, but _call_arguments refreshes live references at invocation.
+        for argument in node.args[1:]:
+            items = (
+                argument.elts if isinstance(argument, (ast.List, ast.Tuple)) and argument not in needed else [argument]
+            )
+            for item in items:
+                self.visit(item)
+                if item in needed:
+                    bindings[item] = self._argument_binding(item, references, id(item))
+        for keyword in node.keywords:
+            self.visit(keyword.value)
+        for args in calls:
+            values = []
+            for item in args:
+                if item not in bindings:
+                    # Wrapped iterables can supply synthetic tuple elements.
+                    bindings[item] = self._argument_binding(item, references, id(item))
+                values.append(bindings[item])
+            refs: dict[int | str, int] = {
+                index: references[id(item)] for index, item in enumerate(args) if id(item) in references
+            }
+            call = ast.Call(func=callback, args=args, keywords=[])
+            self._evaluated_calls[-1][call] = _CallBindings(refs, (values, {}))
+            self._analyze_function_call(call, summary=summary)
 
     def _function_type_descriptor_builtin(self, node: ast.Call) -> str | None:
         if (
@@ -4752,13 +4779,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.findings.add(descriptor_builtin)
         if wrapper_builtin := self._operator_wrapper_builtin(node):
             self.findings.add(wrapper_builtin)
-        self.findings.update(self._dangerous_callback_builtins(node))
-        self._analyze_eager_callback_calls(node)
+        invoker = self._resolve_callback_invoker(node.func)
+        self.findings.update(self._dangerous_callback_builtins(node, invoker))
         if not inline_lambda:
             self.visit(node.func)
         self._analyze_function_call(node)
         if self._is_class_name(node.func) and len(self._resolving_arguments) < self._MAX_CALL_DEPTH:
             self._call_arguments(node)
+        elif invoker in {"map", "filter", "functools.reduce"} and len(node.args) >= 2:
+            self._analyze_eager_callback_calls(node, invoker)
         elif node not in self._evaluated_calls[-1]:
             for argument in node.args:
                 self.visit(argument)
