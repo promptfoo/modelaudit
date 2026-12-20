@@ -8365,6 +8365,22 @@ def test_pytorch_zip_timeout_marks_inconclusive(tmp_path: Path) -> None:
     assert timeout_checks[0].severity == IssueSeverity.INFO
 
 
+@pytest.mark.parametrize(("index", "exit_code"), [(0, 1), (1, 0)])
+def test_pytorch_zip_jit_nested_slices_keep_callback_order(tmp_path: Path, index: int, exit_code: int) -> None:
+    path = create_mock_pytorch_zip(tmp_path / "callbacks.pt", prefix="archive")
+    expression = "[(p.reverse(),len)[1]][:0][:0]" + "+[]" * 8
+    source = f"def f(v):\n    p=[len,eval]\n    x={expression}\n    return p[{index}](v)\n"
+    with zipfile.ZipFile(path, "a") as archive:
+        archive.writestr("archive/source.txt", source)
+
+    result = scan_model_directory_or_file(str(path), cache_enabled=False)
+    assert result.success
+    assert determine_exit_code(result) == exit_code
+    assert any(issue.rule_code == "S510" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues) == (
+        index == 0
+    )
+
+
 def test_pytorch_zip_jit_scan_size_limit_marks_inconclusive(tmp_path: Path) -> None:
     model_path = tmp_path / "large_jit_member.pt"
     leaked_member_secret = "OVERSIZE-MEMBER-SECRET-123456"
