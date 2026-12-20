@@ -1297,15 +1297,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _container_expression_identity(self, node: ast.AST) -> int | None:
         if isinstance(node, ast.Name):
             return self._lookup_container_identity(node.id)
-        if (
-            isinstance(node, ast.Subscript)
-            and isinstance(node.slice, ast.Slice)
-            and isinstance(node.value, ast.Name)
-            and self._lookup_container_identity(node.value.id) in self.mutable_sequence_identities
-            # Validate the bounds without allocating another sequence.
-            and self._slice_indexes(0, node.slice) is not None
-        ):
-            return self._new_container_identity(mutable_sequence=True)
+        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
+            origin = self._container_expression_identity(node.value)
+            mutable = origin in self.mutable_sequence_identities
+            if children := self._child_ids(origin, read=True):
+                length = self._sequence_expression_length(node.value)
+                if length is not None and (indexes := self._slice_indexes(length, node.slice)) is not None:
+                    return self._indexed_identity([(children, indexes, 1)], mutable=mutable)
+                self._report_work_limit()
+            if mutable and self._slice_indexes(0, node.slice) is not None:
+                return self._new_container_identity(mutable_sequence=True)
+            return None
         if isinstance(node, ast.Subscript):
             return self._projected_identity(node)
         if isinstance(node, (ast.List, ast.Tuple, ast.Dict)):
@@ -1328,20 +1330,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if isinstance(node, ast.ListComp):
             return self._new_container_identity(mutable_sequence=True)
         if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mult)):
-            pending = [node.left, node.right]
-            while pending:
-                operand = pending.pop()
-                if isinstance(operand, ast.BinOp) and isinstance(operand.op, (ast.Add, ast.Mult)):
-                    pending.extend((operand.left, operand.right))
-                elif (
-                    isinstance(operand, ast.List)
-                    or (isinstance(operand, ast.Call) and self._is_builtin_helper(operand.func, "list"))
-                    or (
-                        isinstance(operand, ast.Name)
-                        and self._lookup_container_identity(operand.id) in self.mutable_sequence_identities
-                    )
-                ):
-                    return self._new_container_identity(mutable_sequence=True)
+            return self._combined_identity(node)
         if isinstance(node, ast.DictComp):
             return self._new_container_identity(mutable_mapping=True)
         if isinstance(node, (ast.Set, ast.SetComp, ast.GeneratorExp)):
@@ -1356,8 +1345,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     parent = self._container_expression_identity(items if items is not None else source)
                     if parent in self.mutable_mapping_identities:
                         parent = None  # Iterating a mapping yields its keys.
-                    if items is not None and parent is not None:
-                        return self._reversed_identity(self._child_ids(parent, read=True), mutable=mutable)
+                    if items is not None and (children := self._child_ids(parent, read=True)):
+                        length = self._sequence_expression_length(items)
+                        if length is not None and length <= sys.maxsize:
+                            return self._indexed_identity([(children, range(length)[::-1], 1)], mutable=mutable)
+                        self._report_work_limit()
+                        parent = None
                 return self._new_container_identity(mutable_sequence=mutable, copied_from=parent)
             if self._is_builtin_helper(node.func, "dict"):
                 return self._new_container_identity(mutable_mapping=True)
@@ -1920,12 +1913,63 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return node.args[0]
         return None
 
-    def _reversed_identity(self, children: dict[object, int], *, mutable: bool = False) -> int:
+    def _indexed_identity(self, parts: list[tuple[dict[object, int], range, int]], *, mutable: bool = False) -> int:
+        """Build new outer positions without copying children or walking empty slots."""
         identity = self._new_container_identity(mutable_sequence=mutable)
-        if children and self._reserve_index_work(len(children)):
-            # Positive and negative positions exchange roles in a reversal.
-            self._literal_children[identity] = {-1 - k: child for k, child in children.items() if isinstance(k, int)}
+        total = sum(len(indexes) * count for _, indexes, count in parts)
+        if total > sys.maxsize:
+            self._report_work_limit()
+            return identity
+        positions: dict[object, int] = {}
+        offset = 0
+        for children, indexes, count in parts:
+            if children and indexes and count:
+                if not self._reserve_index_work(len(children) * count):
+                    return identity
+                for key, child in children.items():
+                    if isinstance(key, int) and key >= 0 and key in indexes:
+                        start = offset + indexes.index(key)
+                        for i in range(count):
+                            index = start + i * len(indexes)
+                            positions[index] = positions[index - total] = child
+            offset += len(indexes) * count
+        if positions:
+            self._literal_children[identity] = positions
         return identity
+
+    def _combined_identity(self, node: ast.BinOp) -> int | None:
+        operands = _sequence_operands(node)
+        count = 1
+        if isinstance(node.op, ast.Mult):
+            for operand, multiplier in ((node.left, node.right), (node.right, node.left)):
+                known, value = self._constant_container_key(multiplier)
+                if known and isinstance(value, int):
+                    count = max(0, value)
+                    operands = iter((operand,))
+                    break
+            else:
+                return None
+        sources = []
+        for part in operands:
+            if not self._reserve_index_work(1):
+                break
+            sources.append((part, self._container_expression_identity(part)))
+        mutable = any(parent in self.mutable_sequence_identities for _, parent in sources)
+        if count and any(parent in self._literal_children for _, parent in sources):
+            parts = []
+            for part, parent in sources:
+                # Addition already expanded ordinary starred operands. Avoid
+                # rebuilding literal slots just to measure a segment.
+                if isinstance(part, (ast.List, ast.Tuple)):
+                    width = None if any(isinstance(item, ast.Starred) for item in part.elts) else len(part.elts)
+                else:
+                    width = self._sequence_expression_length(part)
+                if width is None or width > sys.maxsize:
+                    self._report_work_limit()
+                    return None
+                parts.append((self._child_ids(parent, read=True), range(width), count))
+            return self._indexed_identity(parts, mutable=mutable)
+        return self._new_container_identity(mutable_sequence=True) if mutable else None
 
     def _materialized_source(self, node: ast.Call) -> ast.expr:
         source = node.args[0]
@@ -2001,7 +2045,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     return self._sequence_binding([self._binding_from_expression(element) for element in elements])[2]
                 return self._resolve_builtin_container(self._materialized_source(node))
         if isinstance(node, ast.Subscript):
-            if self._referenced_lists and isinstance(node.value, (ast.Name, ast.Attribute, ast.Subscript)):
+            if self._referenced_lists and isinstance(node.value, (ast.Name, ast.Attribute, ast.Subscript, ast.BinOp)):
                 updated = self.container_alias_scopes[0].get(f"<list:{self._projected_identity(node)}>")
                 if updated is not None:
                     return updated
@@ -2102,7 +2146,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     return self._sequence_binding([self._binding_from_expression(element) for element in elements])[3]
                 return self._resolve_function_container(self._materialized_source(node))
         if isinstance(node, ast.Subscript):
-            if self._referenced_lists and isinstance(node.value, (ast.Name, ast.Attribute, ast.Subscript)):
+            if self._referenced_lists and isinstance(node.value, (ast.Name, ast.Attribute, ast.Subscript, ast.BinOp)):
                 updated = self.container_function_scopes[0].get(f"<list:{self._projected_identity(node)}>")
                 if updated is not None:
                     return updated
@@ -5400,6 +5444,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             index = key % length
             bindings = self._sequence_slots(container, functions)
             popped = bindings.slots.pop(index, None)
+            if popped is not None and (child := self._child_ids(identity, read=True).get(index)) is not None:
+                self._evaluated_calls[-1][node] = _CallBindings(
+                    {}, return_identity=child, returned_sequence=self._live_list_binding(popped, child)
+                )
             self._evaluated_callables[-1][node] = _EvaluatedCallable(
                 popped[0] if popped else None, ([], None, popped[8]) if popped and popped[8] else None
             )
@@ -5432,8 +5480,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         updated = self._slot_binding(bindings)
         children = self._child_ids(identity)
         self._replace_container_identity_contents(identity, updated[2], updated[3])
-        if children and identity in self._nested_writes and method == "reverse":
-            self.container_identity_scopes[0][f"<children:{identity}>"] = self._reversed_identity(children)
+        if children and identity in self._nested_writes and bindings.length is not None:
+            if bindings.length > sys.maxsize:
+                self._report_work_limit()
+                return
+            if method == "reverse":
+                ranges = [range(bindings.length)[::-1]]
+            elif method == "pop":
+                ranges = [range(index), range(index + 1, bindings.length + 1)]
+            else:
+                return
+            positions = self._indexed_identity([(children, span, 1) for span in ranges])
+            self.container_identity_scopes[0][f"<children:{identity}>"] = positions
 
     def _bind_runtime_namespace_update_call(self, node: ast.Call) -> None:
         if (

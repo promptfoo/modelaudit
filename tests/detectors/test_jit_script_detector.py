@@ -9092,6 +9092,34 @@ class TestJITScriptDetector:
         JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
         assert limits == {"jit_sequence_work_limit"}
 
+    @pytest.mark.parametrize(
+        ("derive", "remove"),
+        [
+            ("r + []", "r.pop(0)"),
+            ("[None] + r + []", "r.pop(0); r.pop(-2)"),
+            ("r * 2", "r.pop(0)"),
+            ("[*r] + []", "r.pop(0)"),
+            ("r[::-1]", "r.pop()"),
+        ],
+    )
+    def test_sequence_reshapes_keep_live_child_positions(self, derive: str, remove: str) -> None:
+        for index in (0, 1):
+            source = f"r = [[eval, len], [len, eval]]; q = r[-1]; q.reverse(); r = {derive}; {remove}"
+            tree = ast.parse(f"{source}; r[0][{index}](payload)")
+            limits: set[str] = set()
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+            assert found == ({"eval"} if index == 0 else set())
+            assert not limits
+
+    def test_popped_list_keeps_its_live_identity(self) -> None:
+        for index in (0, 1):
+            tree = ast.parse(f"p = [len, eval]; r = [p] + []; p.reverse(); q = r.pop(); q.reverse(); p[{index}](v)")
+            limits: set[str] = set()
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
+                {"eval"} if index else set()
+            )
+            assert not limits
+
     def test_repeated_nested_parent_writes_bound_snapshot_names(self) -> None:
         from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
 
