@@ -3384,8 +3384,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 functions.update(self._reindex_sequence_container(callbacks, indexes, total, offset))
                 offset += len(indexes)
         self._replace_container_identity_contents(identity, aliases or _UntrackedSequence(total), functions)
-        if (children or added) and self._track_nested_write(identity):
-            positions = self._indexed_identity([(refs, indexes, 1) for _, indexes, refs in spans])
+        self._reposition_children(identity, [(refs, indexes, 1) for _, indexes, refs in spans])
+
+    def _reposition_children(self, identity: int, parts: list[tuple[dict[object, int], range, int]]) -> None:
+        if any(children for children, _, _ in parts) and self._track_nested_write(identity):
+            positions = self._indexed_identity(parts)
             self._literal_children.setdefault(identity, {})
             self.container_identity_scopes[0][f"<children:{identity}>"] = positions
 
@@ -3811,16 +3814,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         else:
             self._bind_target(node.target, None)
 
-    def _bind_sequence_augassign(self, target: ast.AST, value: ast.AST) -> bool:
+    def _extend_sequence(self, target: ast.AST, value: ast.AST) -> bool:
         if not isinstance(target, ast.Name):
             return False
         container_identity = self._mutation_identity(target.id, list_only=isinstance(value, ast.List))
         if container_identity is None:
             return False
-        bindings = self._sequence_slots(
-            self._lookup_container_alias(target.id),
-            self._lookup_container_functions(target.id),
-        )
         additions = self._iterator_slots(value)
         if additions.length == 0:
             if self._sequence_expression_length(value) == 0:
@@ -3828,23 +3827,44 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if container_identity in self.mutable_sequence_identities:
                 self._report_work_limit()
             return False
+        bindings = self._sequence_slots(
+            self._lookup_container_alias(target.id),
+            self._lookup_container_functions(target.id),
+        )
+        length = bindings.length
+        children = self._child_ids(container_identity)
+        added = self._child_ids(self._container_expression_identity(value), read=True)
         bindings.extend(additions)
+        if bindings.length is not None and bindings.length > sys.maxsize:
+            self._report_work_limit()
+            return True
         sequence_binding = self._slot_binding(bindings)
-        self._write_augmented_sequence(target, container_identity, sequence_binding[2], sequence_binding[3])
+        parts = (
+            [(children, range(length), 1), (added, range(additions.length), 1)]
+            if length is not None and additions.length is not None
+            else []
+        )
+        self._write_augmented_sequence(target, container_identity, sequence_binding[2], sequence_binding[3], parts)
         return True
 
     def _write_augmented_sequence(
-        self, target: ast.Name, identity: int, aliases: _ContainerAliases, functions: _ContainerFunctions
+        self,
+        target: ast.Name,
+        identity: int,
+        aliases: _ContainerAliases,
+        functions: _ContainerFunctions,
+        parts: list[tuple[dict[object, int], range, int]],
     ) -> None:
         if identity in self.mutable_sequence_identities:
             self._replace_container_identity_contents(identity, aliases, functions)
+            self._reposition_children(identity, parts)
         else:
             # Tuple operators rebind only the target.
             self._bind_target(
                 target,
                 None,
                 container_aliases=aliases,
-                container_identity=self._new_container_identity(),
+                container_identity=self._indexed_identity(parts),
                 container_functions=functions,
             )
 
@@ -3855,7 +3875,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._report_work_limit()
             return
         target = self._named_list(node.target)
-        if isinstance(node.op, ast.Add) and self._bind_sequence_augassign(target, node.value):
+        if isinstance(node.op, ast.Add) and self._extend_sequence(target, node.value):
             return
         if (
             isinstance(node.op, ast.Mult)
@@ -3872,7 +3892,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 functions = self._repeat_sequence_container(self._lookup_container_functions(target.id), count)
                 # Keep known callbacks if expansion hit the analysis limit.
                 if aliases or functions or isinstance(aliases, _UntrackedSequence):
-                    self._write_augmented_sequence(target, identity, aliases, functions)
+                    children = self._child_ids(identity)
+                    length = (
+                        self._sequence_container_length(self._lookup_container_alias(target.id)) if children else None
+                    )
+                    parts = [(children, range(length), max(count, 0))] if length is not None else []
+                    self._write_augmented_sequence(target, identity, aliases, functions, parts)
                 return
             self._report_work_limit()
         self._bind_target(target, None)
@@ -5548,6 +5573,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         container = self._lookup_container_alias(container_name)
         function_container = self._lookup_container_functions(container_name)
         if container_identity in self.mutable_sequence_identities:
+            if method == "extend" and len(args) == 1 and not node.keywords and not isinstance(args[0], ast.Starred):
+                self._extend_sequence(owner, args[0])
+                return
             if writes and not self._mutate_sequence(
                 node, method, args, container_identity, container, function_container
             ):
@@ -5642,6 +5670,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     ) -> bool:
         if node.keywords or any(isinstance(arg, ast.Starred) for arg in args):
             return False
+        children = self._child_ids(identity)
+        parts = []
         # Reject read-only calls and invalid indices before walking the slots.
         if (method == "pop" and len(args) <= 1) or (method in {"remove", "__delitem__"} and len(args) == 1):
             length = self._sequence_container_length(container)
@@ -5676,46 +5706,40 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             bindings.slots = {i - (i > index): value for i, value in bindings.slots.items()}
             if bindings.length is not None:
                 bindings.length -= 1
-        elif method == "insert" and len(args) == 2:
-            known, key = self._constant_container_key(args[0])
-            if not known or not isinstance(key, int):
-                return False
+            parts = [(children, range(index), 1), (children, range(index + 1, length), 1)]
+        elif (method == "insert" and len(args) == 2) or (method == "append" and len(args) == 1):
             bindings = self._sequence_slots(container, functions)
             if bindings.length is not None:
-                index = max(0, bindings.length + key) if key < 0 else min(key, bindings.length)
-                bindings.slots = {i + (i >= index): value for i, value in bindings.slots.items()}
-                bindings.slots[index] = self._binding_from_expression(args[1])
+                index = bindings.length
+                if method == "insert":
+                    known, key = self._constant_container_key(args[0])
+                    if not known or not isinstance(key, int):
+                        return False
+                    index = max(0, index + key) if key < 0 else min(key, index)
+                    bindings.slots = {i + (i >= index): value for i, value in bindings.slots.items()}
+                bindings.slots[index] = self._binding_from_expression(args[-1])
+                child = self._container_expression_identity(args[-1])
+                added: dict[object, int] = {0: child} if child is not None else {}
+                if child in self.mutable_sequence_identities:
+                    self._referenced_lists.add(child)
+                parts = [
+                    (children, range(index), 1),
+                    (added, range(1), 1),
+                    (children, range(index, bindings.length), 1),
+                ]
                 bindings.length += 1
-        elif method == "append" and len(args) == 1:
-            bindings = self._sequence_slots(container, functions)
-            if bindings.length is not None:
-                bindings.slots[bindings.length] = self._binding_from_expression(args[0])
-                bindings.length += 1
-        elif method == "extend" and len(args) == 1:
-            bindings = self._sequence_slots(container, functions)
-            additions = self._iterator_slots(args[0])
-            if additions.length == 0 and self._sequence_expression_length(args[0]) != 0:
-                return False
-            bindings.extend(additions)
         elif method == "reverse" and not args:
             bindings = self._sequence_slots(container, functions)
             bindings.reverse()
+            if bindings.length is not None:
+                parts = [(children, range(bindings.length)[::-1], 1)]
         else:
             return False
+        if bindings.length is not None and bindings.length > sys.maxsize:
+            return False
         updated = self._slot_binding(bindings)
-        children = self._child_ids(identity)
         self._replace_container_identity_contents(identity, updated[2], updated[3])
-        if children and identity in self._nested_writes and bindings.length is not None:
-            if bindings.length > sys.maxsize:
-                return False
-            if method == "reverse":
-                ranges = [range(bindings.length)[::-1]]
-            elif method in {"pop", "remove", "__delitem__"}:
-                ranges = [range(index), range(index + 1, bindings.length + 1)]
-            else:
-                return True
-            positions = self._indexed_identity([(children, span, 1) for span in ranges])
-            self.container_identity_scopes[0][f"<children:{identity}>"] = positions
+        self._reposition_children(identity, parts)
         return True
 
     def _bind_runtime_namespace_update_call(self, node: ast.Call) -> None:

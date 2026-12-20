@@ -9076,13 +9076,12 @@ class TestJITScriptDetector:
             assert not limits
 
     @pytest.mark.parametrize("reshape", ["r.append([len])", "r *= 2"])
-    def test_projection_after_unsupported_parent_reshape_warns_on_read(self, reshape: str) -> None:
+    def test_projection_after_parent_reshape_sees_alias_writes(self, reshape: str) -> None:
         limits: set[str] = set()
         setup = f"r = [[len, eval]]; q = r[0]; {reshape}; q.reverse()"
-        JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(setup), limits=limits)
+        found = JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(setup + "; r[0][0]('0')"), limits=limits)
+        assert found == {"eval"}
         assert not limits
-        JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(setup + "; r[0][0]('0')"), limits=limits)
-        assert limits == {"jit_sequence_work_limit"}
 
     @pytest.mark.parametrize(
         ("parent", "write", "key"),
@@ -9102,6 +9101,17 @@ class TestJITScriptDetector:
             found = JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
             assert found == ({"eval"} if index == -2 else set())
             assert not limits
+
+    @pytest.mark.parametrize("write", ["q.extend([])", "q.extend([p])", "q += [p]", "q.append(p)", "q.insert(-1, p)"])
+    def test_growing_a_list_preserves_child_positions(self, write: str) -> None:
+        for child in (0, -1):
+            prefix = f"p = [eval, len]; q = [p.copy()]; {write}; q[{child}].reverse()"
+            for index in (0, 1):
+                limits: set[str] = set()
+                tree = ast.parse(f"{prefix}; q[{child}][{index}](payload)")
+                found = JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+                assert found == ({"eval"} if index else set())
+                assert not limits
 
     def test_indexed_replacement_keeps_other_children_and_shallow_copy(self) -> None:
         source = "p = [len, eval]; r = [p, p]; old = r.copy(); r[-1] = [len, len]; old[1].reverse()"
