@@ -69,6 +69,8 @@ class _SequenceSlots:
 class _EvaluatedCallable(NamedTuple):
     builtin: str | None
     summary: _FunctionAliasSummary | None
+    identity: int | None = None
+    strings: set[str] | None = None
 
 
 class _AssignmentValue(NamedTuple):
@@ -283,6 +285,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     _CLASS_MARKER = "__modelaudit_class__:"
     _GLOBAL_DELETE_MARKER = "__modelaudit_global_delete__:"
     _MAX_CONSTANT_STRING_CANDIDATES = 16
+    _MAX_CAPTURED_KEY_CHARS = 256
     _MAX_SEQUENCE_ENTRIES = 32768
     _MAX_CALL_EXPANSIONS = 4096
     _MAX_CALL_DEPTH = 64
@@ -1578,6 +1581,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if return_binding := self._function_return_binding(node):
             return return_binding[2]
         if isinstance(node, ast.Name):
+            if (identity := self._slot_identity(node)) is not None:
+                return self._argument_contents[identity][0]
             return self._lookup_container_alias(node.id)
         if isinstance(node, ast.Attribute):
             if isinstance(node.value, ast.Call):
@@ -1670,6 +1675,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if (cached_functions := self.comprehension_function_containers.get(id(node))) is not None:
             return cached_functions
         if isinstance(node, ast.Name):
+            if (identity := self._slot_identity(node)) is not None:
+                return self._argument_contents[identity][1]
             return self._lookup_container_functions(node.id)
         if isinstance(node, ast.NamedExpr):
             return self._resolve_function_container(node.value)
@@ -1898,6 +1905,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         )
 
     def _constant_strings(self, node: ast.AST) -> set[str]:
+        saved = self._evaluated_callables[-1].get(node)
+        if saved is not None and saved.strings is not None:
+            return saved.strings
         if isinstance(node, ast.Await):
             return self._constant_strings(node.value)
         if return_binding := self._function_return_binding(node):
@@ -2052,9 +2062,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if element is not selected:
                     self.visit(element)
                     continue
-                builtin = self._resolve_builtin(element)
-                self.visit(element)
-                slots[node] = _EvaluatedCallable(builtin, self._function_summary_for_node(element))
+                if isinstance(element, ast.Name):
+                    self._visit_argument_slot(element)
+                    slots[node] = slots[element]
+                else:
+                    builtin = self._resolve_builtin(element)
+                    self.visit(element)
+                    slots[node] = _EvaluatedCallable(builtin, self._function_summary_for_node(element))
             self.visit(node.slice)
         return slots[node].builtin
 
@@ -3514,17 +3528,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     self._report_work_limit()
                     continue
                 children.update(self._literal_argument_references(value, path))
-            if not isinstance(value, ast.Name):
-                continue
-            child = self._lookup_container_identity(value.id)
-            if child is not None and (
-                child in self.mutable_sequence_identities or child in self.mutable_mapping_identities
-            ):
+            elif isinstance(value, ast.Name) and (child := self._slot_identity(value, capture=True)) is not None:
                 children[path] = child
-                self._argument_contents[child] = (
-                    self._lookup_container_alias(value.id),
-                    self._lookup_container_functions(value.id),
-                )
         return children
 
     def _expanded_positional_bindings(self, node: ast.Call) -> list[_BuiltinAliasBinding]:
@@ -3575,11 +3580,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         for keyword in node.keywords:
             if keyword.arg is None and isinstance(keyword.value, ast.Dict):
                 for key_node, value_node in zip(keyword.value.keys, keyword.value.values, strict=True):
+                    if evaluate and key_node is not None:
+                        self._visit_argument_key(key_node)
+                    key = self._constant_string(key_node) if key_node is not None else None
                     if evaluate:
-                        if key_node is not None:
-                            self.visit(key_node)
                         self.visit(value_node)
-                    if key_node is not None and (key := self._constant_string(key_node)) is not None:
+                    if key is not None:
                         bindings[key] = self._argument_binding(value_node, references, key)
                 continue
             if evaluate:
@@ -4480,18 +4486,54 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             iterables.append(elements)
         return [list(items) for items in zip(*iterables, strict=False)]
 
+    def _slot_identity(self, node: ast.Name, *, capture: bool = False) -> int | None:
+        saved = self._evaluated_callables[-1].get(node)
+        if saved is not None:
+            return saved.identity if saved.identity in self._argument_contents else None
+        if capture and (identity := self._lookup_container_identity(node.id)) is not None:
+            self._argument_contents[identity] = (
+                self._lookup_container_alias(node.id),
+                self._lookup_container_functions(node.id),
+            )
+            return identity
+        return None
+
+    def _visit_argument_slot(self, item: ast.expr) -> None:
+        (self._capture_callback_slot or self.visit)(item)
+        slots = self._evaluated_callables[-1]
+        if item in slots or isinstance(item, (ast.Constant, ast.List, ast.Tuple, ast.Set, ast.Dict)):
+            return
+        # Scalar selections freeze now. Mutable names keep the original object
+        # even if a later entry rebinds the name or writes through another alias.
+        identity = self._slot_identity(item, capture=True) if isinstance(item, ast.Name) else None
+        slots[item] = _EvaluatedCallable(self._resolve_builtin(item), self._function_summary_for_node(item), identity)
+
+    def _visit_argument_key(self, key: ast.expr) -> None:
+        self._visit_argument_slot(key)
+        slots = self._evaluated_callables[-1]
+        if key in slots:
+            # A short expression can resolve to a long string at every slot.
+            # Save an empty result on overflow to prevent lookup after rebinding.
+            strings = self._constant_strings(key)
+            if (
+                len(strings) > self._MAX_CONSTANT_STRING_CANDIDATES
+                or sum(map(len, strings)) > self._MAX_CAPTURED_KEY_CHARS
+            ):
+                self._report_work_limit()
+                strings = set()
+            slots[key] = slots[key]._replace(strings=strings)
+
     def visit_List(self, node: ast.List | ast.Tuple | ast.Set | ast.Dict) -> None:
-        capture = self._capture_callback_slot
-        if capture is None:
+        if self._capture_callback_slot is None and not self._resolving_arguments:
             self.generic_visit(node)
         elif isinstance(node, ast.Dict):
             for key, value in zip(node.keys, node.values, strict=True):
                 if key is not None:
-                    capture(key)
-                self.visit(value)
+                    self._visit_argument_key(key)
+                self._visit_argument_slot(value)
         else:
             for item in node.elts:
-                capture(item)
+                self._visit_argument_slot(item)
 
     visit_Tuple = visit_Set = visit_Dict = visit_List
 
@@ -4879,8 +4921,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         elif node not in self._evaluated_calls[-1]:
             for argument in node.args:
                 self.visit(argument)
+            capture = bool(self._resolving_arguments or self._capture_callback_slot)
+            visit = self._visit_argument_slot if capture and self._is_builtin_helper(node.func, "dict") else self.visit
             for keyword in node.keywords:
-                self.visit(keyword.value)
+                visit(keyword.value)
         self._apply_function_effects(node.func)
         self._bind_attribute_setter_call(node)
         self._bind_container_setitem_call(node)
