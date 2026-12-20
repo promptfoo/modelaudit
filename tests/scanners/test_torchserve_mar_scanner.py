@@ -896,6 +896,23 @@ def test_dynamic_import_handler_analysis_replaces_stale_aliases_on_conditional_b
     assert "os.system" not in _risky_calls(handler_source)
 
 
+@pytest.mark.parametrize(
+    ("statement", "reaches_call"),
+    [("break", True), ("continue", False), ("raise ValueError", False), ("return None", False)],
+)
+def test_loop_exit_distinguishes_skipping_else_from_leaving_handler(statement: str, reaches_call: bool) -> None:
+    handler_source = _handler(
+        "active = True",
+        "for module in [__import__('os')]:",
+        "    if active or context:",
+        f"        {statement}",
+        "else:",
+        "    module = __import__('math')",
+        "return module.system('id')",
+    )
+    assert ("os.system" in _risky_calls(handler_source)) is reaches_call
+
+
 def test_dynamic_import_handler_analysis_applies_finally_before_break_exit() -> None:
     handler_source = _handler(
         "module = __import__('math')",
@@ -3686,6 +3703,37 @@ def test_scan_detects_nested_zip_payloads(tmp_path: Path) -> None:
 
     result = TorchServeMarScanner().scan(str(mar_path))
     assert any(".mar:nested.zip" in (issue.location or "") for issue in result.issues)
+
+
+def test_scan_annotates_late_member_checks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from collections.abc import Iterator
+
+    from modelaudit.scanner_results import Issue
+
+    archive = _create_mar_archive(
+        tmp_path,
+        manifest={"model": {"handler": "handler.py", "serializedFile": "weights.pkl"}},
+        entries={"handler.py": b"def handle(data, context): return data", "weights.pkl": b"N."},
+    )
+
+    def nested(path: str, config: dict[str, Any]) -> ScanResult:
+        child = ScanResult("nested")
+        child.add_check("Late check", False, "Dangerous call", IssueSeverity.CRITICAL, location=f"{path}:4")
+        checks, child.checks = child.checks, []
+
+        class DeferredIssues(list[Issue]):
+            def __iter__(self) -> Iterator[Issue]:
+                yield from super().__iter__()
+                child.checks = checks
+
+        child.issues = DeferredIssues(child.issues)
+        child.finish()
+        return child
+
+    monkeypatch.setattr(core, "scan_file", nested)
+    result = TorchServeMarScanner().scan(str(archive))
+    checks = [check for check in result.checks if check.name == "Late check"]
+    assert any(c.location == f"{archive}:weights.pkl:4" and c.details.get("mar_entry") == "weights.pkl" for c in checks)
 
 
 def test_scan_does_not_cache_temporary_nested_archive_members(tmp_path: Path) -> None:
