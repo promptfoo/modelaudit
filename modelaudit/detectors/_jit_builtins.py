@@ -1318,8 +1318,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.container_identity_scopes[0][f"<children:{parent}>"] = positions
 
     def _named_list(self, node: ast.expr) -> ast.expr:
-        # Route indexed list writes through the ordinary identity/alias path.
-        if isinstance(node, (ast.Subscript, ast.Attribute)):
+        # Route projected or rebound receivers through their saved identity.
+        if isinstance(node, (ast.Subscript, ast.Attribute)) or (
+            isinstance(node, ast.Name)
+            and (saved := self._slot_identity(node)) is not None
+            and saved != self._lookup_container_identity(node.id)
+        ):
             identity = self._container_expression_identity(node)
             if identity is None and (
                 self._sequence_container_length(self._resolve_builtin_container(node)) is not None
@@ -2596,7 +2600,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         entry = node.target if isinstance(node, ast.NamedExpr) else node
         if isinstance(entry, ast.Name) or (
             isinstance(entry, (ast.Subscript, ast.Attribute))
-            and isinstance(entry.value, ast.Name)
+            and isinstance(entry.value, (ast.Name, ast.Attribute, ast.Subscript))
             and not (isinstance(entry, ast.Subscript) and isinstance(entry.slice, ast.Slice))
         ):
             identity = self._container_expression_identity(entry)
@@ -5963,6 +5967,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             # Direct attribute calls are modeled below. Only a method used
             # as a value escapes the supported mutation paths.
             self.visit(node.func.value if isinstance(node.func, ast.Attribute) else node.func)
+        # Bound methods select their object before any argument effects.
+        # For list.insert(q, ...), capture q when the first argument is read.
+        owner_argument = None
+        if node.args and isinstance(node.func, ast.Attribute) and node.func.attr in self._LIST_WRITES:
+            owner = node.func.value
+            if self._is_builtin_helper(owner, "list") or self._is_builtin_helper(owner, "dict"):
+                owner_argument = node.args[0]
+            else:
+                self._snapshot_literal_entry(owner)
         if node not in self._evaluated_calls[-1]:
             self._list_copy(node)
         self._analyze_function_call(node)
@@ -5973,6 +5986,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         elif node not in self._evaluated_calls[-1]:
             for argument in node.args:
                 self.visit(argument)
+                if argument is owner_argument:
+                    self._snapshot_literal_entry(argument)
             capture = bool(self._resolving_arguments or self._capture_callback_slot)
             visit = self._visit_argument_slot if capture and self._is_builtin_helper(node.func, "dict") else self.visit
             for keyword in node.keywords:

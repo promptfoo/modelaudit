@@ -9794,6 +9794,25 @@ class TestJITScriptDetector:
             assert found == ({"eval"} if dangerous else set())
             assert not limits
 
+    @pytest.mark.parametrize(
+        "write",
+        [
+            "q[0].insert(0, (q := replacement))",
+            "list.insert(q[0], 0, (q := replacement))",
+            "q[0].__setitem__(0, (q := replacement))",
+        ],
+    )
+    def test_mutation_selects_child_before_argument_rebinds_parent(self, write: str) -> None:
+        for callback in ("len", "eval"):
+            prefix = f"q = [[len]]; original = q[0]; replacement = [[{callback}, len]]; {write}; "
+            for lookup in ("q[0][0]", "original[0][0][0]"):
+                limits: set[str] = set()
+                found = JITScriptDetector._dangerous_builtin_calls_in_tree(
+                    ast.parse(f"{prefix}{lookup}('0')"), limits=limits
+                )
+                assert found == ({"eval"} if callback == "eval" else set())
+                assert not limits
+
     @pytest.mark.parametrize("expression", ["(r := p)", "select(p)", "p if True else []"])
     def test_unpacked_references_follow_writes_even_when_the_name_is_rebound(self, expression: str) -> None:
         setup = f"def select(x): return x\n    p = [len]\n    p[0], p, q = eval, [], {expression}\n    "
