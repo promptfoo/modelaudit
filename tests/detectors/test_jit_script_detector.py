@@ -8775,6 +8775,60 @@ class TestJITScriptDetector:
         _assert_benign_body_no_builtin(body)
 
     @pytest.mark.parametrize(
+        "setup",
+        [
+            "p = [eval, len]\nq = p.copy() if flag else p.copy()",
+            "def make():\n    p = [eval, len]\n    return p.copy()\nq = make()",
+            "def make(): return [eval, len].copy()\nq = make()",
+            "p = [eval, len]\nq = p.copy().copy()",
+            "def make(): return [eval, len]\nq = make().copy()",
+            "def clone(p): return p.copy()\nq = clone([eval, len])",
+        ],
+    )
+    def test_inline_list_copy_retains_mutable_callback_slots(self, setup: str) -> None:
+        for callback, expected in (("eval", {"eval"}), ("len", set())):
+            source = f"{setup}\nq.append({callback}); q = [] + q; q.append(len); q[-2]('0')"
+            limits: set[str] = set()
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == expected
+            assert not limits
+
+    @pytest.mark.parametrize("entries, expected", [("eval, len", {"eval"}), ("len, eval", set())])
+    def test_list_copy_argument_freezes_outer_slots(self, entries: str, expected: set[str]) -> None:
+        source = f"def select(p, other): return p\np = [{entries}]\nq = select(p.copy(), p.reverse())\nq[0]('0')"
+        limits: set[str] = set()
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == expected
+        assert not limits
+
+    @pytest.mark.parametrize("entries, expected", [("len, eval", {"eval"}), ("eval, len", set())])
+    def test_shallow_list_copy_argument_shares_nested_slots(self, entries: str, expected: set[str]) -> None:
+        source = (
+            "def select(p, other): return p\ndef clone(p): return p.copy()\n"
+            f"p = [{entries}]\nq = select(clone([p]), p.reverse())\nq[0][0]('0')"
+        )
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source)) == expected
+
+    @pytest.mark.parametrize("entries, expected", [("len, eval", {"eval"}), ("eval, len", set())])
+    def test_copy_of_projected_child_detaches_its_slots(self, entries: str, expected: set[str]) -> None:
+        source = (
+            f"rows = [[{entries}]]\nc = rows.copy()\nt = rows[0]\nt.reverse()\np = c[0].copy()\nt.reverse()\np[0]('0')"
+        )
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source)) == expected
+
+    def test_returning_list_copies_charges_retained_slots(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
+        visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+        source = "def make(): p = [len, len, len, len]; return p.copy()\n"
+        source += "\n".join(f"q{i} = make()" for i in range(32))
+        visitor.visit(ast.parse(source))
+        retained = {
+            id(slots): len(slots) for name, slots in visitor.container_alias_scopes[0].items() if name.startswith("q")
+        }
+        assert sum(retained.values()) <= 32 + 4  # Plus one shared definition snapshot.
+        assert visitor.limits == {"jit_sequence_work_limit"}
+
+    @pytest.mark.parametrize(
         "short, long, index",
         [
             ("[]", "[len]", -1),
@@ -8888,10 +8942,67 @@ class TestJITScriptDetector:
         "setup",
         [
             "q = [[eval, len]][0]",
-            "def make():\n    if flag: return [eval, len]\n    return [len, len]\nq = make()",
+            "p = [[eval, len]]; q = p[0]",
+            "p = [[eval, len]]; q = p[-1]",
+            "p = [{'x': [eval, len]}]; q = p[0]['x']",
+            "p = [{0: [eval, len]}]; q = p[0][0]",
+            "class A: pass\na = A(); a.p = [eval, len]; q = a.p",
+            "def make(): return [[eval, len]]\nq = make()[0]",
+            "def make(): return [[eval, len]][0]\nq = make()",
+            "p = [eval, len]; q = [p][0]",
+            "p = [eval, len]; r = [p]; q = r[0]",
+            "p = ([eval, len],); q, = p",
         ],
     )
-    def test_sequence_write_without_identity_keeps_local_slots_and_warns(self, setup: str) -> None:
+    @pytest.mark.parametrize(
+        "write", ["t.append({cb}); q = [] + q; q.append(len); q[-2]", "t *= 2; q += [eval]; t[{i}]"]
+    )
+    def test_projected_sequence_aliases_share_writes(self, setup: str, write: str) -> None:
+        for callback, index in (("len", -2), ("eval", -1)):
+            source = f"{setup}\nt = q; {write.format(cb=callback, i=index)}('0')"
+            limits: set[str] = set()
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+            assert found == ({"eval"} if callback == "eval" else set())
+            assert not limits
+
+    @pytest.mark.parametrize(
+        "setup",
+        [
+            "r = [[eval, len], [len, eval]]; t = r[-1]; r.reverse(); t.reverse(); q = r[0]",
+            "r = [[eval, len]]; t = r[0]; r[0] = [eval, len]; t.reverse(); q = r[0]",
+            "r = [(eval, len)]; t = r[0]; t *= 2; q = t",
+            "p = [len, eval]; r = [p]; r[0].reverse(); q, = r",
+            "p = [len, len]; r = [p]; r[0][0] = eval; q = p",
+        ],
+    )
+    def test_nested_alias_reads_follow_current_slots(self, setup: str) -> None:
+        for index in (0, 1):
+            limits: set[str] = set()
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(
+                ast.parse(f"{setup}; q[{index}]('0')"), limits=limits
+            )
+            assert found == ({"eval"} if index == 0 else set())
+            assert not limits
+
+    @pytest.mark.parametrize("reshape", ["r.append([len])", "r *= 2"])
+    def test_projection_after_unsupported_parent_reshape_warns_on_read(self, reshape: str) -> None:
+        limits: set[str] = set()
+        setup = f"r = [[len, eval]]; q = r[0]; {reshape}; q.reverse()"
+        JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(setup), limits=limits)
+        assert not limits
+        JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(setup + "; r[0][0]('0')"), limits=limits)
+        assert limits == {"jit_sequence_work_limit"}
+
+    def test_repeated_nested_parent_writes_bound_snapshot_names(self) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+        visitor.visit(ast.parse("r = [[len]]; r.reverse()\n" * 256))
+        assert visitor.limits == {"jit_sequence_work_limit"}
+        assert len(visitor.container_identity_scopes[0]) <= 129
+
+    def test_sequence_write_without_identity_keeps_local_slots_and_warns(self) -> None:
+        setup = "def make():\n    if flag: return [eval, len]\n    return [len, len]\nq = make()"
         limits: set[str] = set()
         tree = ast.parse(f"{setup}\nq.reverse(); q[-1]('0')")
         assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == {"eval"}
