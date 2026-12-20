@@ -3111,7 +3111,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 parent = self._lookup_container_identity(target.value.id)
                 if parent in self.mutable_sequence_identities:
                     self._report_work_limit()
-                if parent in self._literal_children and self._track_nested_write(parent):
+                if parent in self.mutable_mapping_identities and parent in self._literal_children:
+                    self._invalidate_mapping(parent)
+                elif parent in self._literal_children and self._track_nested_write(parent):
                     self.container_identity_scopes[0][f"<children:{parent}>"] = None
         elif isinstance(target, (ast.Tuple, ast.List)):
             for element in target.elts:
@@ -5754,6 +5756,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if isinstance(node.ctx, ast.Load) and node.attr in self._LIST_WRITES:
             self._escaped_list_write(node.value)
 
+    def _invalidate_mapping(self, identity: int) -> None:
+        self._report_work_limit()
+        self._replace_container_identity_contents(identity, {}, {})
+
     def _bind_container_mutation_call(self, node: ast.Call) -> None:
         if not isinstance(node.func, ast.Attribute):
             return
@@ -5808,8 +5814,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if not complete and container_identity in self._literal_children:
                 # An unknown key can overwrite any child. Discard stale slots
                 # while keeping writes known to follow the unknown source.
-                self._report_work_limit()
-                self._replace_container_identity_contents(container_identity, {}, {})
+                self._invalidate_mapping(container_identity)
                 container, function_container = {}, {}
                 updates = {path: value for path, value in updates.items() if path and path[0] in changes}
                 function_updates = {
@@ -5836,8 +5841,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             key_resolved, key = self._constant_container_key(node.args[0])
             if not key_resolved:
                 if container_identity in self._literal_children:
-                    self._report_work_limit()
-                    self._replace_container_identity_contents(container_identity, {}, {})
+                    self._invalidate_mapping(container_identity)
                 return
         elif node.func.attr == "popitem" and not node.args:
             keys = list(

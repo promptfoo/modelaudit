@@ -9267,9 +9267,9 @@ class TestJITScriptDetector:
 
     @pytest.mark.parametrize("write", ["q[k] = p", "q.__setitem__(k, p)"])
     def test_projection_after_unresolved_mapping_write_reports_incomplete(self, write: str) -> None:
-        tree = ast.parse(f"p = [eval, len]; q = {{'x': p}}; {write}; q['x'].reverse()")
+        tree = ast.parse(f"p = [eval, len]; q = {{'x': p}}; {write}; q['x'].reverse(); q['x'][0]('0')")
         limits: set[str] = set()
-        JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+        assert not JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
         assert limits == {"jit_sequence_work_limit"}
 
     @pytest.mark.parametrize(
