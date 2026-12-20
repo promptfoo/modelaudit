@@ -9654,6 +9654,24 @@ class TestJITScriptDetector:
         _assert_eval_body_detected(setup + "return p[0](value)")
         _assert_benign_body_no_builtin(setup + "return p[1](value)")
 
+    @pytest.mark.parametrize(
+        ("expr", "dangerous"),
+        [
+            ("list(p) + [p.reverse()]", 1),
+            ("p * 2 + [p.reverse()]", 1),
+            ("(p + []) + [p.reverse()]", 1),
+            ("p + ([] + [p.reverse()])", 2),
+            ("p + [(p := [])]", 1),
+        ],
+    )
+    def test_arithmetic_freezes_slots_when_the_copy_occurs(self, expr: str, dangerous: int) -> None:
+        for index in (1, 2):
+            tree = ast.parse(f"p = [eval, len]; q = {expr}; q.insert(0, len); q[{index}](payload)")
+            limits: set[str] = set()
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+            assert found == ({"eval"} if index == dangerous else set())
+            assert not limits
+
     @pytest.mark.parametrize("source", ["range(3)", "range(9, 3, -2)", "'abc'", "range(1000000000)"])
     def test_comprehension_splice_preserves_real_offsets(self, source: str) -> None:
         setup = f"q = [len for _ in {source}]\n    q[2:] = [eval]\n    "
@@ -10345,6 +10363,12 @@ class TestJITScriptDetector:
         expression = ast.parse(" + ".join(["1"] * terms), mode="eval").body
         assert visitor._resolve_builtin_container(expression) == {}
         assert visitor.resolutions <= 2 * terms
+
+        visitor = CountingVisitor({"eval"})
+        chain = " + ".join(["p"] * 100)
+        visitor.visit(ast.parse(f"p = [eval, len]; q = {chain} + [p.reverse()]; q[0](payload)"))
+        assert visitor.findings == {"eval"}
+        assert visitor.resolutions < 400
 
     @pytest.mark.parametrize(
         "body",

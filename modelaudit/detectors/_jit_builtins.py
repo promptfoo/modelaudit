@@ -6065,13 +6065,27 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._bind_runtime_namespace_update_call(node)
 
     def visit_BinOp(self, node: ast.BinOp) -> None:
-        pending: list[ast.AST] = [node]
+        pending: list[tuple[ast.expr, bool]] = [(node, False)]
         while pending:
-            operand = pending.pop()
-            if isinstance(operand, ast.BinOp):
-                pending.extend((operand.right, operand.left))
-            else:
+            operand, complete = pending.pop()
+            if not isinstance(operand, ast.BinOp):
                 self.visit(operand)
+                self._snapshot_literal_entry(operand)
+            elif not complete:
+                if isinstance(operand.op, (ast.Add, ast.Mult)):
+                    pending.append((operand, True))
+                pending.extend(((operand.right, False), (operand.left, False)))
+            else:
+                # A bare list stays live while the other operand runs. Once
+                # + or * copies it, save the immutable slots, not the entire
+                # growing prefix. Nested children still share their identities.
+                for part in (operand.left, operand.right):
+                    source = self._slot_identity(part)
+                    if source in self.mutable_sequence_identities and self._reserve_index_work(1):
+                        copy = self._new_container_identity(mutable_sequence=True, copied_from=source)
+                        self._argument_contents[copy] = self._argument_contents[source]
+                        slots = self._evaluated_callables[-1]
+                        slots[part] = slots[part]._replace(identity=copy)
 
 
 class _ClassInstanceBuiltinVisitor(ast.NodeVisitor):
