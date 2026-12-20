@@ -8082,10 +8082,22 @@ def test_scan_stream_resolves_size_before_reading_payload() -> None:
     stream = io.BytesIO(payload)
 
     class InitialSize(int):
-        def __gt__(self, other: int) -> bool:
+        def _before_read(self) -> int:
             if stream.tell():
-                raise ValueError("Size only available before streaming starts")
-            return super().__gt__(other)
+                raise TypeError("Size only available before streaming starts")
+            return int(self)
+
+        def __lt__(self, other: int) -> bool:
+            return self._before_read() < other
+
+        def __le__(self, other: int) -> bool:
+            return self._before_read() <= other
+
+        def __gt__(self, other: int) -> bool:
+            return self._before_read() > other
+
+        def __ge__(self, other: int) -> bool:
+            return self._before_read() >= other
 
     scanner = PickleScanner(ScanOptions(max_known_stream_read_bytes=len(payload)))
     report = scanner.scan_stream(stream, size=InitialSize(len(payload) + 1), enrich_call_graph=False)
