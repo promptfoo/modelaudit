@@ -13,6 +13,8 @@ import ast
 import builtins
 import codecs
 import codeop
+import contextlib
+import contextvars
 import re
 import textwrap
 from bisect import bisect_left, bisect_right
@@ -24,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
 from modelaudit.detectors._jit_builtins import (
     _BUILTINS_MODULE_NAMES,
     _SEQUENCE_LIMIT_REASON,
+    _BuiltinWork,
     _ClassInstanceBuiltinVisitor,
     _DangerousBuiltinCallVisitor,
     _visit_callable_defaults,
@@ -36,6 +39,30 @@ if TYPE_CHECKING:
 _ContainerValue = TypeVar("_ContainerValue")
 _TypedMemberCallableValue = frozenset[tuple[str, str, bool]]
 _RunpyMutatorOwner = Literal["mapping", "dict", "builtins.dict", "inactive"]
+
+
+class _BuiltinBudgets(NamedTuple):
+    analysis: _BuiltinWork
+    probes: _BuiltinWork
+
+
+_BUILTIN_BUDGETS: contextvars.ContextVar[_BuiltinBudgets | None] = contextvars.ContextVar(
+    "jit_builtin_budgets", default=None
+)
+
+
+@contextlib.contextmanager
+def _builtin_work_scope(*, new_scan: bool = False) -> Iterator[None]:
+    """Share work across source windows without letting selection probes starve analysis."""
+    if not new_scan and _BUILTIN_BUDGETS.get() is not None:
+        yield
+        return
+    budgets = _BuiltinBudgets(_DangerousBuiltinCallVisitor.new_work(), _DangerousBuiltinCallVisitor.new_work())
+    token = _BUILTIN_BUDGETS.set(budgets)
+    try:
+        yield
+    finally:
+        _BUILTIN_BUDGETS.reset(token)
 
 
 def create_jit_finding(**kwargs: Any) -> "JITScriptFinding":
@@ -8450,9 +8477,11 @@ def _is_priority_assignment_context(context: bytes, statement: bytes, statement_
     except (RecursionError, SyntaxError, ValueError):
         return False
     try:
+        limits: set[str] = set()
         return bool(
             _resolve_alias_aware_high_risk_calls(probe_tree)
-            or JITScriptDetector._dangerous_builtin_calls_in_tree(probe_tree)
+            or JITScriptDetector._dangerous_builtin_calls_in_tree(probe_tree, limits=limits, probe=True)
+            or limits
         )
     except RecursionError:
         return True
@@ -13731,7 +13760,7 @@ class JITScriptDetector:
             return True
         # Retain source without a marker when the alias pass needs to report a limit.
         limits: set[str] = set()
-        if JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) or limits:
+        if JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits, probe=True) or limits:
             return True
 
         for node in ast.walk(tree):
@@ -13762,10 +13791,13 @@ class JITScriptDetector:
         return import_pattern.search(source) is not None or from_pattern.search(source) is not None
 
     @staticmethod
-    def _dangerous_builtin_calls_in_tree(tree: ast.AST, *, limits: set[str] | None = None) -> set[str]:
-        dangerous_builtins = set(DANGEROUS_BUILTINS)
-        visitor = _DangerousBuiltinCallVisitor(dangerous_builtins, limits=limits)
-        class_visitor = _ClassInstanceBuiltinVisitor(dangerous_builtins, limits=limits)
+    def _dangerous_builtin_calls_in_tree(
+        tree: ast.AST, *, limits: set[str] | None = None, probe: bool = False
+    ) -> set[str]:
+        budgets = _BUILTIN_BUDGETS.get()
+        work = None if budgets is None else budgets.probes if probe else budgets.analysis
+        visitor = _DangerousBuiltinCallVisitor(set(DANGEROUS_BUILTINS), limits=limits, work=work)
+        class_visitor = _ClassInstanceBuiltinVisitor(visitor)
         for analysis in (visitor, class_visitor):
             try:
                 analysis.visit(tree)
@@ -13989,6 +14021,7 @@ class JITScriptDetector:
 
         return findings
 
+    @_builtin_work_scope()
     def _extract_and_check_python_code(
         self,
         data: bytes,
@@ -14246,6 +14279,11 @@ class JITScriptDetector:
             except Exception:
                 # Failed to process this code snippet
                 continue
+
+        # Snippet replay can run out of work after the whole-source pass proved a call.
+        if builtin_limits and bounded_builtin_calls:
+            for builtin in bounded_builtin_calls:
+                contextual_builtin_sources.setdefault(builtin, bounded_source)
 
         reported_builtins = {
             finding.builtin
@@ -14547,6 +14585,7 @@ class JITScriptDetector:
         )
         return findings
 
+    @_builtin_work_scope(new_scan=True)
     def scan_model(self, data: bytes, model_type: str = "unknown", context: str = "") -> list["JITScriptFinding"]:
         """Main entry point to scan a model for JIT/Script code execution risks.
 
