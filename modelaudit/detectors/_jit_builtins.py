@@ -1559,6 +1559,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._report_work_limit()
         return True
 
+    def _nested_aliases(self, entries: _ContainerAliases | None) -> _ContainerAliases:
+        # Only paths survive flattening. One unknown slot carries
+        # the entire logical length through the usual bounded copy.
+        if isinstance(entries, _UntrackedSequence) and entries.length:
+            return {(self._sequence_index_element(0, entries.length),): None}
+        return entries if entries is not None else {}
+
+    def _resolve_nested_aliases(self, node: ast.AST) -> _ContainerAliases:
+        return self._nested_aliases(self._resolve_builtin_container(node))
+
     def _copy_container_entries(
         self,
         target: dict[tuple[object, ...], _ContainerValue],
@@ -2037,10 +2047,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     else self._sequence_index_element(index, len(node.elts))
                 )
                 resolved[(item,)] = self._resolve_builtin(element)
-                self._copy_container_entries(resolved, (item,), self._resolve_builtin_container(element))
+                self._copy_container_entries(resolved, (item,), self._resolve_nested_aliases(element))
             return resolved
         if isinstance(node, ast.Dict) or (isinstance(node, ast.Call) and self._is_builtin_helper(node.func, "dict")):
-            return self._literal_mapping(node, self._resolve_builtin, self._resolve_builtin_container)
+            return self._literal_mapping(node, self._resolve_builtin, self._resolve_nested_aliases)
         if isinstance(node, ast.Call):
             if popitem_binding := self._mapping_popitem_binding(node):
                 return popitem_binding[2]
@@ -2934,7 +2944,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 }
                 for prefix in prefixes:
                     container[prefix] = builtin
-                    self._copy_container_entries(container, prefix, container_aliases or {})
+                    self._copy_container_entries(container, prefix, self._nested_aliases(container_aliases))
                 function_prefixes = self._container_access_prefixes(function_container, raw_prefix) or prefixes
                 function_container = {
                     path: functions
@@ -4014,7 +4024,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if self._container_full(container) or self._container_full(function_container):
                 break
             container[(key,)] = binding[0]
-            self._copy_container_entries(container, (key,), binding[2])
+            self._copy_container_entries(container, (key,), self._nested_aliases(binding[2]))
             if binding[8]:
                 function_container[(key,)] = binding[8]
             self._copy_container_entries(function_container, (key,), binding[3])
@@ -5479,7 +5489,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     function_updates.update(self._resolve_function_container(keyword.value))
                     continue
                 updates[(keyword.arg,)] = self._resolve_builtin(keyword.value)
-                self._copy_container_entries(updates, (keyword.arg,), self._resolve_builtin_container(keyword.value))
+                self._copy_container_entries(updates, (keyword.arg,), self._resolve_nested_aliases(keyword.value))
                 if summary := self._function_summary_for_node(keyword.value):
                     function_updates[(keyword.arg,)] = summary[2]
                 self._copy_container_entries(

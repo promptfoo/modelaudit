@@ -9385,6 +9385,20 @@ class TestJITScriptDetector:
         assert result == ({"eval"} if dangerous else set())
         assert not limits
 
+    @pytest.mark.parametrize("size", [0, 3, 1_000_000])
+    @pytest.mark.parametrize("nested", ["q = [items]", "q = {0: items}", "q = [None]; q[0] = items"])
+    def test_nested_sequence_keeps_shape_before_first_tracked_slot(self, size: int, nested: str) -> None:
+        prefix = f"items = list(range({size})); {nested}; "
+        if size:
+            prefix += "q[0][0] = len; "
+        prefix += "q[0].append(eval); "
+        for index in (0, size, -1):
+            limits: set[str] = set()
+            tree = ast.parse(f"{prefix}q[0][{index}]('0')")
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+            assert found == ({"eval"} if index in (size, -1) else set())
+            assert not limits
+
     def test_append_to_list_constructor_preserves_known_tail(self) -> None:
         _assert_eval_body_detected("q = list(range(0))\n    q.append(eval)\n    return q[-1](value)")
         _assert_benign_body_no_builtin("q = list(range(0))\n    q.append(len)\n    return q[-1](value)")
