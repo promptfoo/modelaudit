@@ -8981,6 +8981,14 @@ class TestJITScriptDetector:
             tree = ast.parse(f"{source}\n{name}[{index}]('0')")
             assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree) == ({"eval"} if index else set())
 
+    @pytest.mark.parametrize("index", [0, 1])
+    def test_inline_callback_uses_the_copy_returned_at_call_time(self, index: int) -> None:
+        source = f"p = [eval, len]\ndef make(): return p.copy()\np.reverse(); make()[{index}]('0')"
+        limits: set[str] = set()
+        found = JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+        assert found == ({"eval"} if index else set())
+        assert not limits
+
     @pytest.mark.parametrize(
         "setup",
         [

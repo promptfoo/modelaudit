@@ -5463,8 +5463,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 )
 
     def visit_Call(self, node: ast.Call) -> None:
-        inline_lambda = isinstance(node.func, ast.Lambda)
-        if inline_lambda:
+        # Resolve callbacks from a helper's live return, before visiting
+        # arguments. Builtin accessors like popitem still read before removal.
+        receiver = node.func
+        while isinstance(receiver, (ast.Subscript, ast.Await)):
+            receiver = receiver.value
+        visit_first = isinstance(node.func, ast.Lambda) or (
+            receiver is not node.func
+            and isinstance(receiver, ast.Call)
+            and self._function_summary_for_node(receiver.func) is not None
+        )
+        if visit_first:
             self.visit(node.func)
         if builtin := self._resolve_builtin(node.func):
             self.findings.add(builtin)
@@ -5474,7 +5483,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.findings.add(wrapper_builtin)
         invoker = self._resolve_callback_invoker(node.func)
         self.findings.update(self._dangerous_callback_builtins(node, invoker))
-        if not inline_lambda:
+        if not visit_first:
             self.visit(node.func)
         if node not in self._evaluated_calls[-1]:
             self._list_copy(node)
