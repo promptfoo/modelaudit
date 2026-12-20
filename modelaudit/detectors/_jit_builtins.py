@@ -45,6 +45,7 @@ class _CallBindings:
     arguments: _CallArguments | None = None
     instance: _InstanceBindings | None = None
     return_identity: int | None = None
+    returned_sequence: _BuiltinAliasBinding | None = None
 
 
 class _UntrackedSequence(dict[_ArgumentPath, _ContainerValue]):
@@ -358,6 +359,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             int,
             dict[tuple[object, ...], tuple[tuple[str, int], ...]],
         ] = {}
+        self._ambiguous_returns: set[str] = set()
         self.return_binding_stack: list[list[_BuiltinAliasBinding]] = []
         self.yield_binding_stack: list[list[_BuiltinAliasBinding]] = []
         self.active_function_calls: set[str] = set()
@@ -741,9 +743,32 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._report_work_limit()
         return False
 
+    def _capture_sequence_return(self, call: _CallBindings, returned: ast.expr, summary: _BuiltinAliasBinding) -> None:
+        # Charge new snapshots, but reuse nested calls already accounted for.
+        inner = self._evaluated_calls[-1].get(returned) if isinstance(returned, ast.Call) else None
+        if inner is not None and inner.returned_sequence is not None:
+            call.returned_sequence = inner.returned_sequence
+            call.return_identity = inner.return_identity
+            return
+        if not isinstance(returned, ast.Name) and len(summary[2]) + len(summary[3]) > self.work.sequence_entries:
+            self._report_work_limit()
+            return
+        binding = self._binding_from_expression(returned)
+        size = 0 if binding[2] is summary[2] else len(binding[2])
+        if binding[3] is not summary[3]:
+            size += len(binding[3])
+        if size > self.work.sequence_entries or self._sequence_container_length(binding[2]) is None:
+            self._report_work_limit()
+            return
+        self.work.sequence_entries -= size
+        call.returned_sequence = binding
+        call.return_identity = self._container_expression_identity(returned)
+
     def _function_return_binding(self, node: ast.AST) -> _BuiltinAliasBinding | None:
         if not isinstance(node, ast.Call):
             return None
+        if (call := self._evaluated_calls[-1].get(node)) is not None and call.returned_sequence is not None:
+            return call.returned_sequence
         if self._is_class_name(node.func):
             allocator = ast.Attribute(value=node.func, attr="__new__", ctx=ast.Load())
             if (summary := self._function_summary_for_node(allocator)) is not None:
@@ -1070,6 +1095,25 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.mutable_mapping_identities.add(identity)
         return identity
 
+    def _mutation_identity(self, name: str, *, list_only: bool = True) -> int | None:
+        identity = self._lookup_container_identity(name)
+        if identity is not None and (
+            not list_only or identity in self.mutable_sequence_identities or identity in self.mutable_mapping_identities
+        ):
+            return identity
+        # A list-only write to ordered slots establishes mutability, even
+        # when the summary that supplied them lost the receiver type.
+        if self._sequence_container_length(self._lookup_container_alias(name)) is not None:
+            if identity is None:
+                # Track the local write, but not every reference to a
+                # projected value is known (e.g. q = nested[0]).
+                self._report_work_limit()
+                identity = self._new_container_identity()
+                scope = next(self._visible_scope_indexes(name))
+                self.container_identity_scopes[scope][name] = identity
+            self.mutable_sequence_identities.add(identity)
+        return identity
+
     def _container_expression_identity(self, node: ast.AST) -> int | None:
         if isinstance(node, ast.Name):
             return self._lookup_container_identity(node.id)
@@ -1088,7 +1132,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if (
                 isinstance(node, ast.Call)
                 and (call := self._evaluated_calls[-1].get(node)) is not None
-                and call.return_identity is not None
+                and (call.returned_sequence is not None or call.return_identity is not None)
             ):
                 return call.return_identity
             return self._new_container_identity() if return_binding[2] or return_binding[3] else None
@@ -2938,9 +2982,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             and isinstance(target.value, ast.Name)
             and isinstance(target.slice, ast.Slice)
             and target.slice.lower is target.slice.upper is target.slice.step is None
-            and (identity := self._lookup_container_identity(target.value.id)) is not None
-            and identity in self.mutable_sequence_identities
             and resolved.identity in self.mutable_sequence_identities
+            and (identity := self._mutation_identity(target.value.id)) is not None
+            and identity in self.mutable_sequence_identities
         ):
             self._replace_container_identity_contents(identity, binding[2], binding[3])
             return
@@ -3356,7 +3400,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _bind_sequence_augassign(self, target: ast.AST, value: ast.AST) -> bool:
         if not isinstance(target, ast.Name):
             return False
-        container_identity = self._lookup_container_identity(target.id)
+        container_identity = self._mutation_identity(target.id, list_only=isinstance(value, ast.List))
         if container_identity is None:
             return False
         bindings = self._sequence_slots(
@@ -3365,6 +3409,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         )
         additions = self._iterator_slots(value)
         if additions.length == 0:
+            if self._sequence_expression_length(value) == 0:
+                return True
+            if container_identity in self.mutable_sequence_identities:
+                self._report_work_limit()
             return False
         bindings.extend(additions)
         sequence_binding = self._slot_binding(bindings)
@@ -3389,7 +3437,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if (
             isinstance(node.op, ast.Mult)
             and isinstance(node.target, ast.Name)
-            and (identity := self._lookup_container_identity(node.target.id)) is not None
+            and (identity := self._mutation_identity(node.target.id, list_only=False)) is not None
             and identity in self.mutable_sequence_identities
         ):
             known, count = self._constant_container_key(node.value)
@@ -3400,6 +3448,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if aliases or functions or isinstance(aliases, _UntrackedSequence):
                     self._replace_container_identity_contents(identity, aliases, functions)
                 return
+            self._report_work_limit()
         self._bind_target(node.target, None)
 
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
@@ -3479,6 +3528,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.yield_binding_stack.append([])
         self._visit_statements(node.body)
         return_bindings = self.return_binding_stack.pop()
+        if len(return_bindings) > 1 and not (len(node.body) == 1 and isinstance(node.body[0], ast.Return)):
+            self._ambiguous_returns.add(str(id(node)))
         yield_bindings = self.yield_binding_stack.pop()
         return_binding = (
             self._iterable_binding(yield_bindings) if yield_bindings else self._merge_bindings(return_bindings)
@@ -3821,7 +3872,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 or (isinstance(receiver, ast.Call) and self._is_builtin_helper(receiver.func, "super"))
             ):
                 class_name = self.active_class_calls[-1]
-        _effects, _return_binding, functions = summary
+        _effects, result, functions = summary
         original = None
         variants: list[_BuiltinAliasState] = []
         if len(functions) > 1:
@@ -3874,9 +3925,28 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self.active_class_calls.append(class_name)
             try:
                 if isinstance(function_node, ast.Lambda):
+                    returned: ast.expr | None = function_node.body
                     self.visit(function_node.body)
                 else:
-                    self._visit_statements(function_node.body)
+                    terminal = self._visit_statements(function_node.body)
+                    returned = terminal.value if isinstance(terminal, ast.Return) else None
+                # Retain a fresh list or a live alias before the callee scope
+                # disappears. Return summaries alone store only the slots.
+                if (
+                    len(functions) == 1
+                    and returned is not None
+                    and result is not None
+                    and self._sequence_container_length(result[2]) is not None
+                    and (call := self._evaluated_calls[-2].get(node)) is not None
+                ):
+                    call.returned_sequence = result
+                    if function_id not in self._ambiguous_returns:
+                        self._capture_sequence_return(call, returned, result)
+                    if call.return_identity in self.mutable_sequence_identities and any(
+                        identity == call.return_identity for _, identity in default_bindings.values()
+                    ):
+                        # Separate calls can alias the same Python default.
+                        self._report_work_limit()
             finally:
                 self._pop_scope()
                 if class_name is not None:
@@ -4867,7 +4937,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             container_node = owner
         if not isinstance(container_node, ast.Name):
             return
-        container_identity = self._lookup_container_identity(container_node.id)
+        container_identity = self._mutation_identity(container_node.id)
         if container_identity is None:
             return
         key_resolved, key = self._constant_container_key(arguments[0])
@@ -4898,7 +4968,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if not isinstance(node.func, ast.Attribute) or not isinstance(node.func.value, ast.Name):
             return
         container_name = node.func.value.id
-        container_identity = self._lookup_container_identity(container_name)
+        container_identity = (
+            self._mutation_identity(container_name)
+            if node.func.attr in {"append", "clear", "extend", "insert", "pop", "reverse"}
+            else self._lookup_container_identity(container_name)
+        )
         if container_identity is None:
             return
         if node.func.attr == "clear" and not node.args and not node.keywords:
