@@ -672,7 +672,14 @@ class ScanResultsCache:
         elif source is None:
             valid = self._call_graph_source_fingerprints_are_valid(entry)
         else:
-            valid = self._cache_entry_matches_identity(entry, source[1])
+            file_path, identity = source
+            if precomputed_key and cache_key != self._generate_cache_key(
+                file_path, file_stat=identity[0], content_hash=identity[1], version_info=version
+            ):
+                # The entry can still be valid at its original path.
+                self._record_lookup("cache_misses")
+                return None
+            valid = self._cache_entry_matches_identity(entry, identity)
         if not valid:
             path.unlink()
             self._record_lookup("cache_misses")

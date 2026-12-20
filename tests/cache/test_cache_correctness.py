@@ -4462,6 +4462,20 @@ def test_scan_cache_validates_private_fingerprints_without_public_metadata(tmp_p
     assert cache.get_cached_result(str(file_path), version_context=version_context) is None
 
 
+def test_cache_by_key_rejects_a_different_source_path(tmp_path: Path) -> None:
+    path = _make_cacheable_file(tmp_path, "model.txt")
+    cache = ScanResultsCache(str(tmp_path / "cache"))
+    expected = {"checks": [], "issues": [], "metadata": {}, "scanner": "test", "success": True}
+    assert cache.store_result(str(path), expected, **_identity_kwargs(cache, str(path)))
+    key = cache.generate_cache_key(str(path))
+    assert key is not None
+
+    renamed = path.rename(path.with_suffix(".pt"))
+    assert cache.get_cached_result_by_key(key, file_path=str(renamed)) is None
+    renamed.rename(path)
+    assert cache.get_cached_result_by_key(key, file_path=str(path)) == expected
+
+
 @pytest.mark.parametrize("with_path", [True, False])
 def test_cache_by_key_rejects_previous_schema(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_path: bool) -> None:
     path = str(_make_cacheable_file(tmp_path))
