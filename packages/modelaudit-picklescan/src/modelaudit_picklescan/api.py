@@ -15,8 +15,9 @@ import tempfile
 import time
 import zipfile
 from _collections import OrderedDict as _CANONICAL_COLLECTIONS_ORDERED_DICT
-from collections.abc import Mapping
-from contextlib import suppress
+from collections import Counter
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from importlib import import_module
@@ -4452,7 +4453,7 @@ def _combine_call_graph_source_fingerprint_private_metadata(
             continue
         combined = _merge_call_graph_source_fingerprint_metadata(combined, fingerprint_metadata)
     if missing_member_fingerprints:
-        combined = dict(combined or {})
+        combined = combined or {}
         combined.pop("source_independent", None)
         combined.pop("critical_references_covered", None)
         combined["reusable"] = False
@@ -4470,70 +4471,48 @@ _CALL_GRAPH_FINGERPRINT_MAPPING_KEYS = (
 )
 
 
-def _merge_call_graph_fingerprint_mapping(
-    existing: Mapping[str, Any] | None,
-    incoming: Mapping[str, Any],
-    key: str,
-) -> tuple[dict[str, Any], bool]:
-    existing_value = existing.get(key) if existing is not None else None
-    incoming_value = incoming.get(key)
-    merged = dict(existing_value) if isinstance(existing_value, Mapping) else {}
-    conflict = False
-    if isinstance(incoming_value, Mapping):
-        for item_key, value in incoming_value.items():
-            if item_key in merged and merged[item_key] != value:
-                conflict = True
-            else:
-                merged[item_key] = value
-    return merged, conflict
-
-
 def _merge_call_graph_source_fingerprint_metadata(
-    existing: Mapping[str, Any] | None,
+    combined: dict[str, Any] | None,
     incoming: Mapping[str, Any],
 ) -> dict[str, Any]:
-    incoming_is_source_independent = _is_source_independent_call_graph_fingerprint_metadata(incoming)
-    existing_is_source_independent = existing is not None and _is_source_independent_call_graph_fingerprint_metadata(
-        existing
-    )
-    if incoming_is_source_independent and existing_is_source_independent:
-        return _source_independent_call_graph_fingerprint_metadata(
-            critical_references=(
-                incoming.get("critical_references_covered") is True
-                or (existing or {}).get("critical_references_covered") is True
+    """Extend the archive's own bindings without copying prior members on every merge."""
+    if _is_source_independent_call_graph_fingerprint_metadata(incoming):
+        if combined is None:
+            return dict(incoming)
+        if _is_source_independent_call_graph_fingerprint_metadata(combined):
+            return _source_independent_call_graph_fingerprint_metadata(
+                critical_references=(
+                    incoming.get("critical_references_covered") is True
+                    or combined.get("critical_references_covered") is True
+                )
             )
-        )
-    if incoming_is_source_independent:
-        return dict(existing) if existing is not None else dict(incoming)
-    if existing_is_source_independent:
-        return dict(incoming)
+        return combined
 
-    merged = dict(existing or {})
-    mapping_conflict = False
+    if combined is not None and _is_source_independent_call_graph_fingerprint_metadata(combined):
+        # A source-sensitive snapshot supersedes an independent proof. Own its mutable tables.
+        return {key: dict(value) if isinstance(value, Mapping) else value for key, value in incoming.items()}
+
+    contexts = {key: incoming.get(key) for key in ("search_context", "resolution_context")}
+    compatible = combined is None or not any(combined.get(key) != value for key, value in contexts.items())
+    reusable = incoming.get("reusable") is True and (combined is None or combined.get("reusable") is True)
+    if combined is None:
+        combined = {}
     for key in _CALL_GRAPH_FINGERPRINT_MAPPING_KEYS:
-        merged[key], conflict = _merge_call_graph_fingerprint_mapping(existing, incoming, key)
-        mapping_conflict = mapping_conflict or conflict
+        if not isinstance(combined.get(key), dict):
+            combined[key] = {}
+        bindings = combined[key]
+        additions = incoming.get(key)
+        if isinstance(additions, Mapping):
+            for name, value in additions.items():
+                if name in bindings and bindings[name] != value:
+                    reusable = False
+                else:
+                    bindings[name] = value
 
-    existing_search_context = existing.get("search_context") if existing is not None else incoming.get("search_context")
-    incoming_search_context = incoming.get("search_context")
-    existing_resolution_context = (
-        existing.get("resolution_context") if existing is not None else incoming.get("resolution_context")
-    )
-    incoming_resolution_context = incoming.get("resolution_context")
-    context_conflict = existing is not None and (
-        existing_search_context != incoming_search_context or existing_resolution_context != incoming_resolution_context
-    )
-    if context_conflict:
-        merged["reusable"] = False
-    else:
-        merged["search_context"] = incoming_search_context
-        merged["resolution_context"] = incoming_resolution_context
-        merged["reusable"] = incoming.get("reusable") is True and not mapping_conflict
-        if existing is not None:
-            merged["reusable"] = merged["reusable"] and existing.get("reusable") is True
-    if mapping_conflict:
-        merged["reusable"] = False
-    return merged
+    if compatible:
+        combined.update(contexts)
+    combined["reusable"] = reusable and compatible
+    return combined
 
 
 def _combine_status(member_reports: list[PickleReport], notices: tuple[Notice, ...]) -> ScanStatus:
@@ -4990,38 +4969,49 @@ def _is_source_independent_call_graph_fingerprint_metadata(metadata: Mapping[str
     )
 
 
+@dataclass(kw_only=True)
+class _ImportProofs:
+    """Evidence local to one report. Each set starts empty until its analysis supplies proof."""
+
+    safe_numpy_reconstruct: bool = False
+    invoked_positions: frozenset[int] = frozenset()
+    analyzed_positions: frozenset[int] = frozenset()
+    reconstruction_positions: frozenset[int] = frozenset()
+    trusted_invocation_positions: frozenset[int] = frozenset()
+    load_safe_modules: frozenset[str] = frozenset()
+    inert_modules: frozenset[str] = frozenset()
+    trusted_references: frozenset[tuple[str, str]] = frozenset()
+
+
 def _with_call_graph_findings(report: PickleReport, *, payload: bytes | None = None) -> PickleReport:
     import_references = report.metadata.get("import_references")
     callable_invocations = report.metadata.get("callable_invocations", ())
-    suppress_safe_numpy_reconstruct = _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload)
+    proofs = _ImportProofs(safe_numpy_reconstruct=_pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload))
     enrichment_errors: list[tuple[str, Exception]] = []
-    source_fingerprints: Mapping[str, Any] | None = None
-    inert_initialization_modules: frozenset[str] = frozenset()
-    trusted_import_references: frozenset[tuple[str, str]] = frozenset()
-    trusted_invocation_global_positions: frozenset[int] = frozenset()
-    analyzed_invocation_global_positions: frozenset[int] = frozenset()
-    invocation_load_safe_modules: frozenset[str] = frozenset()
+
+    @contextmanager
+    def analysis(name: str) -> Iterator[None]:
+        """Keep independent checks running, recording failures for the incomplete report."""
+        try:
+            yield
+        except Exception as error:
+            enrichment_errors.append((name, error))
+
     safe_getattr_reconstruction_keys: frozenset[tuple[int, int]] = frozenset()
     source_snapshot_stable = True
     ordinary_checkpoint_positions: frozenset[tuple[int, str, str]] = frozenset()
     callable_invocations_complete = not bool(report.metadata.get("callable_invocations_truncated"))
     non_allowlisted_global_imports_complete = not bool(report.metadata.get("non_allowlisted_global_imports_truncated"))
     try:
-        invoked_global_positions, trusted_reconstruction_global_positions = _classify_invocation_positions(
-            callable_invocations
-        )
+        proofs.invoked_positions, proofs.reconstruction_positions = _classify_invocation_positions(callable_invocations)
     except Exception as error:
-        invoked_global_positions = frozenset()
-        trusted_reconstruction_global_positions = frozenset()
         callable_invocations_complete = False
         enrichment_errors.append(("python_import_invocation_classification", error))
     with shared_source_sensitive_caches():
         report_generation = _begin_shared_source_report()
         call_graph_limit_exceeded = has_unanalyzed_call_graph_import_references(import_references)
-        try:
+        with analysis("python_import_allowlist_origin"):
             report = _with_untrusted_allowlisted_import_findings(report, import_references)
-        except Exception as error:
-            enrichment_errors.append(("python_import_allowlist_origin", error))
         try:
             call_graph_findings = find_dangerous_call_graphs(import_references, callable_invocations)
         except _CallGraphAnalysisLimitError as error:
@@ -5047,59 +5037,29 @@ def _with_call_graph_findings(report: PickleReport, *, payload: bytes | None = N
         except Exception as error:
             unanalyzed_references = ()
             enrichment_errors.append(("python_call_graph_source_unavailable", error))
-        try:
-            analyzed_invocation_global_positions = find_analyzed_callable_call_graph_global_positions(
-                callable_invocations
-            )
+        with analysis("python_import_invocation_analysis"):
+            proofs.analyzed_positions = find_analyzed_callable_call_graph_global_positions(callable_invocations)
             # Analysis deduplicates call shapes. Check positions even on records it skipped.
             for raw_invocation in _sequence(callable_invocations):
                 _optional_int(_mapping(raw_invocation).get("global_position"))
-        except Exception as error:
-            enrichment_errors.append(("python_import_invocation_analysis", error))
-        try:
-            trusted_invocation_global_positions = _proven_trusted_invocation_global_positions(callable_invocations)
-        except Exception as error:
-            enrichment_errors.append(("python_import_invocation_loaded_identity", error))
-        try:
-            invocation_load_safe_modules = _invocation_load_safe_modules(
-                callable_invocations,
-                invoked_global_positions,
-            )
-        except Exception as error:
-            enrichment_errors.append(("python_import_invocation_initialization", error))
-        try:
-            report = _with_untrusted_invoked_allowlisted_import_findings(
-                report,
-                import_references,
-                invoked_global_positions,
-                analyzed_invocation_global_positions,
-                invocation_load_safe_modules,
-                trusted_reconstruction_global_positions,
-                trusted_invocation_global_positions,
-                suppress_safe_numpy_reconstruct=suppress_safe_numpy_reconstruct,
-            )
-        except Exception as error:
-            enrichment_errors.append(("python_import_allowlist_loaded_identity", error))
-        try:
+        with analysis("python_import_invocation_loaded_identity"):
+            proofs.trusted_invocation_positions = _proven_trusted_invocation_global_positions(callable_invocations)
+        with analysis("python_import_invocation_initialization"):
+            proofs.load_safe_modules = _invocation_load_safe_modules(callable_invocations, proofs.invoked_positions)
+        with analysis("python_import_allowlist_loaded_identity"):
+            report = _with_untrusted_allowlisted_import_findings(report, import_references, proofs)
+        with analysis("python_getattr_reconstruction_analysis"):
             if callable_invocations_complete:
                 safe_getattr_reconstruction_keys = _proven_safe_getattr_reconstruction_keys(callable_invocations)
-        except Exception as error:
-            enrichment_errors.append(("python_getattr_reconstruction_analysis", error))
-        try:
-            inert_initialization_modules = _proven_inert_initialization_modules(report)
-        except Exception as error:
-            enrichment_errors.append(("python_import_initialization", error))
-        try:
-            trusted_import_references = _proven_trusted_import_references(report)
-        except Exception as error:
-            enrichment_errors.append(("python_import_reference_trust", error))
-        try:
+        with analysis("python_import_initialization"):
+            proofs.inert_modules = _proven_inert_initialization_modules(report)
+        with analysis("python_import_reference_trust"):
+            proofs.trusted_references = _proven_trusted_import_references(report)
+        with analysis("python_checkpoint_reconstruction"):
             if callable_invocations_complete and non_allowlisted_global_imports_complete:
                 ordinary_checkpoint_positions = _ordinary_checkpoint_positions(
-                    report, payload, suppress_safe_numpy_reconstruct
+                    report, payload, proofs.safe_numpy_reconstruct
                 )
-        except Exception as error:
-            enrichment_errors.append(("python_checkpoint_reconstruction", error))
         try:
             _ensure_shared_source_snapshot_stable(report_generation)
         except _CallGraphAnalysisLimitError as error:
@@ -5129,25 +5089,12 @@ def _with_call_graph_findings(report: PickleReport, *, payload: bytes | None = N
         source_snapshot_stable
         and callable_invocations_complete
         and non_allowlisted_global_imports_complete
-        and (inert_initialization_modules or trusted_import_references or trusted_invocation_global_positions)
+        and (proofs.inert_modules or proofs.trusted_references or proofs.trusted_invocation_positions)
     ):
-        report = _without_proven_safe_import_findings(
-            report,
-            inert_initialization_modules,
-            trusted_import_references,
-            invoked_global_positions,
-            analyzed_invocation_global_positions,
-            invocation_load_safe_modules,
-            trusted_reconstruction_global_positions,
-            trusted_invocation_global_positions,
-            suppress_safe_numpy_reconstruct=suppress_safe_numpy_reconstruct,
-        )
+        report = _without_proven_safe_import_findings(report, proofs)
     updated_report = _with_call_graph_source_fingerprint_metadata(report, source_fingerprints)
-    updated_report = (
-        _with_unanalyzed_call_graph_notices(updated_report, unanalyzed_references)
-        if unanalyzed_references
-        else updated_report
-    )
+    if unanalyzed_references:
+        updated_report = _with_unanalyzed_call_graph_notices(updated_report, unanalyzed_references)
     if (
         not call_graph_findings
         and not startup_hook_write_findings
@@ -5193,7 +5140,7 @@ def _with_call_graph_findings(report: PickleReport, *, payload: bytes | None = N
         if (finding.module, finding.name) not in existing_critical_globals
         and not _call_graph_finding_is_safe_numpy_reconstruction_noise(
             finding,
-            suppress_safe_numpy_reconstruct=suppress_safe_numpy_reconstruct,
+            suppress_safe_numpy_reconstruct=proofs.safe_numpy_reconstruct,
         )
     )
     startup_findings = tuple(
@@ -5288,15 +5235,19 @@ def _with_import_origin_findings(report: PickleReport) -> PickleReport:
     )
 
 
+def _is_getattr_reduce(details: Mapping[str, object]) -> bool:
+    return (
+        str(details.get("opcode", "")) == "REDUCE"
+        and str(details.get("module", "")) in {"builtins", "__builtin__", "__builtins__"}
+        and str(details.get("name", "")) == "getattr"
+    )
+
+
 def _proven_safe_getattr_reconstruction_keys(callable_invocations: object) -> frozenset[tuple[int, int]]:
     keys: set[tuple[int, int]] = set()
     for raw_invocation in _sequence(callable_invocations):
         invocation = _mapping(raw_invocation)
-        if not _trusted_static_getattr_reconstruction(invocation):
-            continue
-        if not _getattr_reconstruction_has_source_backed_proof(invocation):
-            continue
-        if _getattr_reconstruction_reaches_dangerous_call_graph(invocation):
+        if not _is_getattr_reduce(invocation) or not _getattr_target_is_proven_safe(invocation):
             continue
         global_position = _optional_int(invocation.get("global_position"))
         opcode_position = _optional_int(invocation.get("opcode_position"))
@@ -5306,20 +5257,13 @@ def _proven_safe_getattr_reconstruction_keys(callable_invocations: object) -> fr
     return frozenset(keys)
 
 
-def _trusted_static_getattr_reconstruction(invocation: Mapping[str, object]) -> bool:
-    if str(invocation.get("opcode", "")) != "REDUCE":
-        return False
-    module = str(invocation.get("module", ""))
-    name = str(invocation.get("name", ""))
-    if module not in {"builtins", "__builtin__", "__builtins__"} or name != "getattr":
-        return False
-    if invocation.get("getattr_reconstruction") is not True:
-        return False
-    if invocation.get("getattr_attribute_is_safe_identifier") is not True:
-        return False
-    if invocation.get("getattr_callable_is_direct") is not True:
-        return False
-    if invocation.get("getattr_target_is_direct") is not True:
+def _getattr_target_is_proven_safe(invocation: Mapping[str, object]) -> bool:
+    if (
+        invocation.get("getattr_reconstruction") is not True
+        or invocation.get("getattr_attribute_is_safe_identifier") is not True
+        or invocation.get("getattr_callable_is_direct") is not True
+        or invocation.get("getattr_target_is_direct") is not True
+    ):
         return False
     target_module = str(invocation.get("getattr_target_module", ""))
     target_name = str(invocation.get("getattr_target_name", ""))
@@ -5328,120 +5272,58 @@ def _trusted_static_getattr_reconstruction(invocation: Mapping[str, object]) -> 
     resolved_name = str(invocation.get("getattr_resolved_name", ""))
     if (target_module, target_name, attribute_name) not in _TRUSTED_STATIC_GETATTR_RECONSTRUCTIONS:
         return False
-    return resolved_module == target_module and resolved_name == f"{target_name}.{attribute_name}"
-
-
-def _getattr_reconstruction_has_source_backed_proof(invocation: Mapping[str, object]) -> bool:
-    target_module = str(invocation.get("getattr_target_module", ""))
-    target_name = str(invocation.get("getattr_target_name", ""))
-    attribute_name = str(invocation.get("getattr_attribute_name", ""))
+    if resolved_module != target_module or resolved_name != f"{target_name}.{attribute_name}":
+        return False
     if not module_initialization_is_proven_inert(target_module):
         return False
     if not class_static_attribute_lookup_is_proven_source_backed(target_module, target_name, attribute_name):
         return False
-    resolved_invocation = _getattr_reconstruction_resolved_source_proof_invocation(invocation)
-    analyzed_positions = find_analyzed_callable_call_graph_global_positions((resolved_invocation,))
-    return _GETATTR_RESOLVED_SOURCE_PROOF_POSITION in analyzed_positions
 
-
-def _getattr_reconstruction_reaches_dangerous_call_graph(invocation: Mapping[str, object]) -> bool:
-    resolved_invocation = _getattr_reconstruction_resolved_source_proof_invocation(invocation)
-    return bool(find_dangerous_call_graphs((), (resolved_invocation,)))
-
-
-def _getattr_reconstruction_resolved_source_proof_invocation(
-    invocation: Mapping[str, object],
-) -> dict[str, object]:
-    resolved_module = str(invocation.get("getattr_resolved_module", ""))
-    resolved_name = str(invocation.get("getattr_resolved_name", ""))
-    return {
-        "opcode": "REDUCE",
-        "module": resolved_module,
-        "name": resolved_name,
-        "import_reference": f"{resolved_module}.{resolved_name}",
-        "positional_arg_count": 0,
-        "global_position": _GETATTR_RESOLVED_SOURCE_PROOF_POSITION,
-        "opcode_position": invocation.get("opcode_position"),
-    }
+    # Both analyses must cover the same resolved method before dropping evidence.
+    resolved = (
+        {
+            "opcode": "REDUCE",
+            "module": resolved_module,
+            "name": resolved_name,
+            "import_reference": f"{resolved_module}.{resolved_name}",
+            "positional_arg_count": 0,
+            "global_position": _GETATTR_RESOLVED_SOURCE_PROOF_POSITION,
+            "opcode_position": invocation.get("opcode_position"),
+        },
+    )
+    analyzed = find_analyzed_callable_call_graph_global_positions(resolved)
+    return _GETATTR_RESOLVED_SOURCE_PROOF_POSITION in analyzed and not find_dangerous_call_graphs((), resolved)
 
 
 def _without_proven_safe_getattr_reconstruction_findings(
     report: PickleReport,
     safe_getattr_reconstruction_keys: frozenset[tuple[int, int]],
 ) -> PickleReport:
-    fallback_global_positions = _safe_getattr_global_position_fallbacks(
-        report.findings,
-        safe_getattr_reconstruction_keys,
-    )
-    findings = tuple(
-        finding
-        for finding in report.findings
-        if not _dangerous_getattr_call_is_proven_safe(
-            finding,
-            safe_getattr_reconstruction_keys,
-            fallback_global_positions,
-        )
-    )
-    if len(findings) == len(report.findings):
-        return report
-    return replace(
-        report,
-        verdict=_verdict_for_findings(report.status, findings),
-        findings=findings,
-    )
-
-
-def _safe_getattr_global_position_fallbacks(
-    findings: tuple[Finding, ...],
-    safe_getattr_reconstruction_keys: frozenset[tuple[int, int]],
-) -> frozenset[int]:
-    safe_counts: dict[int, int] = {}
-    missing_opcode_counts: dict[int, int] = {}
-    for global_position, _opcode_position in safe_getattr_reconstruction_keys:
-        safe_counts[global_position] = safe_counts.get(global_position, 0) + 1
-    for finding in findings:
-        if _optional_int(finding.details.get("opcode_position")) is not None:
+    """Drop exact matches and unambiguous legacy matches, preserving finding order."""
+    proof_counts = Counter(position for position, _ in safe_getattr_reconstruction_keys)
+    legacy: dict[int, int | None] = {}
+    remove: set[int] = set()
+    for index, finding in enumerate(report.findings):
+        details = finding.details
+        opcode = _optional_int(details.get("opcode_position"))
+        if finding.rule_code != "DANGEROUS_CALL" or not _is_getattr_reduce(details):
             continue
-        missing_opcode_global_position = _dangerous_getattr_call_global_position(finding)
-        if missing_opcode_global_position is not None:
-            missing_opcode_counts[missing_opcode_global_position] = (
-                missing_opcode_counts.get(missing_opcode_global_position, 0) + 1
-            )
-    return frozenset(
-        global_position
-        for global_position, count in missing_opcode_counts.items()
-        if count == 1 and safe_counts.get(global_position) == 1
-    )
+        position = _optional_int(details.get("global_position"))
+        if position is None:
+            continue
+        if opcode is not None:
+            if (position, opcode) in safe_getattr_reconstruction_keys:
+                remove.add(index)
+        elif proof_counts[position] == 1:
+            # Older records lack an opcode position. A second candidate makes
+            # the match ambiguous, so keep all such findings at this position.
+            legacy[position] = None if position in legacy else index
 
-
-def _dangerous_getattr_call_is_proven_safe(
-    finding: Finding,
-    safe_getattr_reconstruction_keys: frozenset[tuple[int, int]],
-    fallback_global_positions: frozenset[int],
-) -> bool:
-    key = _dangerous_getattr_call_key(finding)
-    if key is not None:
-        return key in safe_getattr_reconstruction_keys
-    global_position = _dangerous_getattr_call_global_position(finding)
-    return global_position is not None and global_position in fallback_global_positions
-
-
-def _dangerous_getattr_call_global_position(finding: Finding) -> int | None:
-    if finding.rule_code != "DANGEROUS_CALL" or str(finding.details.get("opcode", "")) != "REDUCE":
-        return None
-    module = str(finding.details.get("module", ""))
-    name = str(finding.details.get("name", ""))
-    if module not in {"builtins", "__builtin__", "__builtins__"} or name != "getattr":
-        return None
-    return _optional_int(finding.details.get("global_position"))
-
-
-def _dangerous_getattr_call_key(finding: Finding) -> tuple[int, int] | None:
-    global_position = _dangerous_getattr_call_global_position(finding)
-    opcode_position = _optional_int(finding.details.get("opcode_position"))
-    if global_position is None or opcode_position is None:
-        return None
-    return (global_position, opcode_position)
+    remove.update(index for index in legacy.values() if index is not None)
+    if not remove:
+        return report
+    findings = tuple(finding for index, finding in enumerate(report.findings) if index not in remove)
+    return replace(report, findings=findings, verdict=_verdict_for_findings(report.status, findings))
 
 
 def _verdict_for_findings(status: ScanStatus, findings: tuple[Finding, ...]) -> SafetyVerdict:
@@ -5453,16 +5335,13 @@ def _verdict_for_findings(status: ScanStatus, findings: tuple[Finding, ...]) -> 
 
 
 def _proven_inert_initialization_modules(report: PickleReport) -> frozenset[str]:
-    modules: list[str] = []
-    seen: set[str] = set()
+    modules: dict[str, None] = {}
     for finding in report.findings:
         if finding.rule_code != "NON_ALLOWLISTED_GLOBAL":
             continue
         module = str(finding.details.get("module", ""))
-        if not module or module in seen:
-            continue
-        seen.add(module)
-        modules.append(module)
+        if module:
+            modules[module] = None
         if len(modules) >= _MAX_INERT_INITIALIZATION_MODULES:
             break
     return frozenset(module for module in modules if module_initialization_is_proven_inert(module))
@@ -5471,12 +5350,13 @@ def _proven_inert_initialization_modules(report: PickleReport) -> frozenset[str]
 def _with_untrusted_allowlisted_import_findings(
     report: PickleReport,
     import_references: object,
+    proofs: _ImportProofs | None = None,
 ) -> PickleReport:
+    """Check origins first, then loaded implementations once invocation proofs are available."""
+    if proofs is not None and not proofs.invoked_positions:
+        return report
     existing_references = {
-        (
-            str(finding.details.get("import_reference", "")),
-            finding.details.get("position"),
-        )
+        (str(finding.details.get("import_reference", "")), finding.details.get("position"))
         for finding in report.findings
     }
     additional_findings: list[Finding] = []
@@ -5486,15 +5366,19 @@ def _with_untrusted_allowlisted_import_findings(
         name = str(reference.get("name", ""))
         import_reference = str(reference.get("import_reference", ""))
         raw_position = reference.get("position")
-        position = raw_position if type(raw_position) is int else None
+        if proofs is None:
+            position = raw_position if type(raw_position) is int else None
+            if _is_skippable_pytorch_storage_persistent_id_reference(reference):
+                continue
+            # Observe initialization before deduplication for source fingerprinting.
+            initialization_untrusted = (
+                _source_backed_import_requires_initialization_proof((module, name))
+                and not module_is_loaded_without_import_hooks(module)
+                and not module_initialization_is_proven_inert(module)
+            )
+        else:
+            position = _optional_int(raw_position)
         key = (import_reference, position)
-        if _is_skippable_pytorch_storage_persistent_id_reference(reference):
-            continue
-        source_backed_import_initialization_untrusted = (
-            _source_backed_import_requires_initialization_proof((module, name))
-            and not module_is_loaded_without_import_hooks(module)
-            and not module_initialization_is_proven_inert(module)
-        )
         if (
             not module
             or not name
@@ -5502,27 +5386,42 @@ def _with_untrusted_allowlisted_import_findings(
             or bool(reference.get("is_dangerous"))
             or not bool(reference.get("requires_origin_verification"))
             or key in existing_references
-            or (
-                not _allowlisted_import_requires_origin_finding(module, name)
-                and not source_backed_import_initialization_untrusted
-            )
         ):
             continue
-        if source_backed_import_initialization_untrusted:
-            message = (
-                f"Found source-backed allowlisted global without inert import initialization proof: {import_reference}"
-            )
+        if proofs is not None:
+            if (
+                position is None
+                or position not in proofs.invoked_positions
+                or (module, name) not in _SOURCE_BACKED_FRAMEWORK_IDENTITY_REFERENCES
+                or _invoked_allowlisted_import_reference_is_proven_safe(module, name, position, proofs)
+            ):
+                continue
+            extra = {"invoked": True}
+            message = f"Found invoked allowlisted global without trusted loaded implementation: {import_reference}"
             why = (
-                "Source-backed framework metadata can execute module-level code when pickle resolves an unloaded "
-                "GLOBAL; suppress it only when the module is already loaded or import-time initialization is "
-                "proven inert."
+                "Allowlisted callable globals are suppressible only when the loaded implementation can be "
+                "tied back to trusted inspected source or an approved extension owner."
             )
         else:
-            message = f"Found allowlisted global reference from an untrusted module origin: {import_reference}"
-            why = (
-                "Allowlisted modules are safe only when they resolve from the standard library or installed "
-                "site-packages; a project-local shadow module can execute arbitrary import-time code."
-            )
+            if not _allowlisted_import_requires_origin_finding(module, name) and not initialization_untrusted:
+                continue
+            extra = {"source_backed_import_initialization_untrusted": initialization_untrusted}
+            if initialization_untrusted:
+                message = (
+                    "Found source-backed allowlisted global without inert import initialization proof: "
+                    f"{import_reference}"
+                )
+                why = (
+                    "Source-backed framework metadata can execute module-level code when pickle resolves an unloaded "
+                    "GLOBAL; suppress it only when the module is already loaded or import-time initialization is "
+                    "proven inert."
+                )
+            else:
+                message = f"Found allowlisted global reference from an untrusted module origin: {import_reference}"
+                why = (
+                    "Allowlisted modules are safe only when they resolve from the standard library or installed "
+                    "site-packages; a project-local shadow module can execute arbitrary import-time code."
+                )
         additional_findings.append(
             Finding(
                 message=message,
@@ -5535,83 +5434,9 @@ def _with_untrusted_allowlisted_import_findings(
                     "name": name,
                     "import_reference": import_reference,
                     "position": position,
-                    "source_backed_import_initialization_untrusted": source_backed_import_initialization_untrusted,
+                    **extra,
                 },
                 why=why,
-            )
-        )
-        existing_references.add(key)
-    return _append_untrusted_import_findings(report, additional_findings)
-
-
-def _with_untrusted_invoked_allowlisted_import_findings(
-    report: PickleReport,
-    import_references: object,
-    invoked_global_positions: frozenset[int],
-    analyzed_invocation_global_positions: frozenset[int],
-    invocation_load_safe_modules: frozenset[str],
-    trusted_reconstruction_global_positions: frozenset[int],
-    trusted_invocation_global_positions: frozenset[int],
-    *,
-    suppress_safe_numpy_reconstruct: bool,
-) -> PickleReport:
-    if not invoked_global_positions:
-        return report
-    existing_references = {
-        (
-            str(finding.details.get("import_reference", "")),
-            finding.details.get("position"),
-        )
-        for finding in report.findings
-    }
-    additional_findings: list[Finding] = []
-    for raw_reference in _sequence(import_references):
-        reference = _mapping(raw_reference)
-        module = str(reference.get("module", ""))
-        name = str(reference.get("name", ""))
-        import_reference = str(reference.get("import_reference", ""))
-        position = _optional_int(reference.get("position"))
-        key = (import_reference, position)
-        if (
-            not module
-            or not name
-            or not import_reference
-            or position is None
-            or position not in invoked_global_positions
-            or bool(reference.get("is_dangerous"))
-            or not bool(reference.get("requires_origin_verification"))
-            or (module, name) not in _SOURCE_BACKED_FRAMEWORK_IDENTITY_REFERENCES
-            or key in existing_references
-            or _invoked_allowlisted_import_reference_is_proven_safe(
-                module,
-                name,
-                position,
-                analyzed_invocation_global_positions,
-                invocation_load_safe_modules,
-                trusted_reconstruction_global_positions,
-                trusted_invocation_global_positions,
-                suppress_safe_numpy_reconstruct=suppress_safe_numpy_reconstruct,
-            )
-        ):
-            continue
-        additional_findings.append(
-            Finding(
-                message=f"Found invoked allowlisted global without trusted loaded implementation: {import_reference}",
-                severity=Severity.WARNING,
-                location=f"{report.source} (pos {position})",
-                rule_code="NON_ALLOWLISTED_GLOBAL",
-                details={
-                    "opcode": str(reference.get("opcode", "")),
-                    "module": module,
-                    "name": name,
-                    "import_reference": import_reference,
-                    "position": position,
-                    "invoked": True,
-                },
-                why=(
-                    "Allowlisted callable globals are suppressible only when the loaded implementation can be "
-                    "tied back to trusted inspected source or an approved extension owner."
-                ),
             )
         )
         existing_references.add(key)
@@ -5622,31 +5447,26 @@ def _invoked_allowlisted_import_reference_is_proven_safe(
     module: str,
     name: str,
     position: int,
-    analyzed_invocation_global_positions: frozenset[int],
-    invocation_load_safe_modules: frozenset[str],
-    trusted_reconstruction_global_positions: frozenset[int],
-    trusted_invocation_global_positions: frozenset[int],
-    *,
-    suppress_safe_numpy_reconstruct: bool,
+    proofs: _ImportProofs,
 ) -> bool:
     reference = (module, name)
     if (
         not import_only_reference_is_proven_trusted(module, name)
-        and position not in trusted_invocation_global_positions
+        and position not in proofs.trusted_invocation_positions
     ):
         return False
-    if (module, name) in _NUMPY_RECONSTRUCT_REFERENCES and not suppress_safe_numpy_reconstruct:
+    if (module, name) in _NUMPY_RECONSTRUCT_REFERENCES and not proofs.safe_numpy_reconstruct:
         return False
-    if position in trusted_reconstruction_global_positions:
+    if position in proofs.reconstruction_positions:
         return True
-    if position in trusted_invocation_global_positions:
-        return module in invocation_load_safe_modules
+    if position in proofs.trusted_invocation_positions:
+        return module in proofs.load_safe_modules
     if _source_backed_import_requires_initialization_proof(
         reference,
-        suppress_safe_numpy_reconstruct=suppress_safe_numpy_reconstruct,
+        suppress_safe_numpy_reconstruct=proofs.safe_numpy_reconstruct,
     ):
         return False
-    return position in analyzed_invocation_global_positions and module in invocation_load_safe_modules
+    return position in proofs.analyzed_positions and module in proofs.load_safe_modules
 
 
 def _source_backed_framework_identity_requires_contextual_invocation(module: str, name: str) -> bool:
@@ -5852,9 +5672,7 @@ def _proven_trusted_invocation_global_positions(callable_invocations: object) ->
         name = str(invocation.get("name", ""))
         if position is None or not module or not name:
             continue
-        if module == "numpy" or module.startswith("numpy."):
-            continue
-        if (module, name) not in _SOURCE_BACKED_FRAMEWORK_IDENTITY_REFERENCES:
+        if not _source_backed_framework_identity_requires_contextual_invocation(module, name):
             continue
         grouped.setdefault(position, []).append(invocation)
     trusted_positions: list[int] = []
@@ -5904,33 +5722,12 @@ def _proven_trusted_import_references(report: PickleReport) -> frozenset[tuple[s
     return frozenset(references)
 
 
-def _without_proven_safe_import_findings(
-    report: PickleReport,
-    inert_initialization_modules: frozenset[str],
-    trusted_import_references: frozenset[tuple[str, str]],
-    invoked_global_positions: frozenset[int],
-    analyzed_invocation_global_positions: frozenset[int],
-    invocation_load_safe_modules: frozenset[str],
-    trusted_reconstruction_global_positions: frozenset[int],
-    trusted_invocation_global_positions: frozenset[int],
-    *,
-    suppress_safe_numpy_reconstruct: bool,
-) -> PickleReport:
+def _without_proven_safe_import_findings(report: PickleReport, proofs: _ImportProofs) -> PickleReport:
     findings = tuple(
         finding
         for finding in report.findings
         if finding.rule_code != "NON_ALLOWLISTED_GLOBAL"
-        or not _non_allowlisted_import_finding_is_proven_safe(
-            finding,
-            inert_initialization_modules,
-            trusted_import_references,
-            invoked_global_positions,
-            analyzed_invocation_global_positions,
-            invocation_load_safe_modules,
-            trusted_reconstruction_global_positions,
-            trusted_invocation_global_positions,
-            suppress_safe_numpy_reconstruct=suppress_safe_numpy_reconstruct,
-        )
+        or not _non_allowlisted_import_finding_is_proven_safe(finding, proofs)
     )
     if len(findings) == len(report.findings):
         return report
@@ -5945,51 +5742,38 @@ def _without_proven_safe_import_findings(
     )
 
 
-def _non_allowlisted_import_finding_is_proven_safe(
-    finding: Finding,
-    inert_initialization_modules: frozenset[str],
-    trusted_import_references: frozenset[tuple[str, str]],
-    invoked_global_positions: frozenset[int],
-    analyzed_invocation_global_positions: frozenset[int],
-    invocation_load_safe_modules: frozenset[str],
-    trusted_reconstruction_global_positions: frozenset[int],
-    trusted_invocation_global_positions: frozenset[int] = frozenset(),
-    *,
-    suppress_safe_numpy_reconstruct: bool = False,
-) -> bool:
+def _non_allowlisted_import_finding_is_proven_safe(finding: Finding, proofs: _ImportProofs) -> bool:
     module = str(finding.details.get("module", ""))
     name = str(finding.details.get("name", ""))
     raw_position = finding.details.get("position")
     position = raw_position if type(raw_position) is int else None
     reference = (module, name)
-    invoked = position is not None and (finding.details.get("invoked") is True or position in invoked_global_positions)
+    invoked = position is not None and (finding.details.get("invoked") is True or position in proofs.invoked_positions)
     requires_initialization_proof = _source_backed_import_requires_initialization_proof(
         reference,
-        suppress_safe_numpy_reconstruct=suppress_safe_numpy_reconstruct,
+        suppress_safe_numpy_reconstruct=proofs.safe_numpy_reconstruct,
     )
     # Observe the loaded module even when a nested finding lacks an outer pickle position.
     safe_import_only = not invoked and (
         not requires_initialization_proof
-        or module in inert_initialization_modules
+        or module in proofs.inert_modules
         or module_is_loaded_without_import_hooks(module)
     )
     if position is None:
         return False
-    if position in trusted_invocation_global_positions and module in invocation_load_safe_modules:
+    if position in proofs.trusted_invocation_positions and module in proofs.load_safe_modules:
         return True
-    if not invoked and module in inert_initialization_modules:
+    if not invoked and module in proofs.inert_modules:
         return True
-    if reference not in trusted_import_references or (invoked and requires_initialization_proof):
+    if reference not in proofs.trusted_references or (invoked and requires_initialization_proof):
         return False
     return (
         safe_import_only
-        or position in trusted_reconstruction_global_positions
+        or position in proofs.reconstruction_positions
         or (
-            position in analyzed_invocation_global_positions
+            position in proofs.analyzed_positions
             and not _source_backed_framework_identity_requires_contextual_invocation(module, name)
-            and (
-                reference not in _SOURCE_BACKED_FRAMEWORK_IDENTITY_REFERENCES or module in invocation_load_safe_modules
-            )
+            and (reference not in _SOURCE_BACKED_FRAMEWORK_IDENTITY_REFERENCES or module in proofs.load_safe_modules)
         )
     )
 
@@ -6017,31 +5801,30 @@ def _invocation_load_safe_modules(
 
 def _classify_invocation_positions(callable_invocations: object) -> tuple[frozenset[int], frozenset[int]]:
     """Return all invoked positions and those used only for trusted reconstruction."""
-    opcodes_by_position: dict[int, set[str]] = {}
-    references_by_position: dict[int, set[tuple[str, str]]] = {}
+    invoked: set[int] = set()
+    named: set[int] = set()
+    invalid_reductions: set[int] = set()
+    invalid_reconstructions: set[int] = set()
     for raw_invocation in _sequence(callable_invocations):
         invocation = _mapping(raw_invocation)
         position = _optional_int(invocation.get("global_position"))
         if position is None:
             continue
-        opcodes_by_position.setdefault(position, set()).add(str(invocation.get("opcode", "")))
+        invoked.add(position)
+        opcode = str(invocation.get("opcode", ""))
         module = str(invocation.get("module", ""))
         name = str(invocation.get("name", ""))
-        if module and name:
-            references_by_position.setdefault(position, set()).add((module, name))
-    trusted_reconstructions = frozenset(
-        position
-        for position, references in references_by_position.items()
-        if (
-            opcodes_by_position[position] <= _TRUSTED_REFERENCE_RECONSTRUCTION_OPCODES
-            and references <= _TRUSTED_RECONSTRUCTION_WITHOUT_SOURCE_ANALYSIS_REFERENCES
-        )
-        or (
-            opcodes_by_position[position] <= {"REDUCE"}
-            and references <= _TRUSTED_REDUCE_WITHOUT_SOURCE_ANALYSIS_REFERENCES
-        )
-    )
-    return frozenset(opcodes_by_position), trusted_reconstructions
+        reference = (module, name) if module and name else None
+        if reference:
+            named.add(position)
+        if opcode != "REDUCE" or (reference and reference not in _TRUSTED_REDUCE_WITHOUT_SOURCE_ANALYSIS_REFERENCES):
+            invalid_reductions.add(position)
+        if opcode not in _TRUSTED_REFERENCE_RECONSTRUCTION_OPCODES or (
+            reference and reference not in _TRUSTED_RECONSTRUCTION_WITHOUT_SOURCE_ANALYSIS_REFERENCES
+        ):
+            invalid_reconstructions.add(position)
+    # At least one named reference is required, and one policy must cover the entire group.
+    return frozenset(invoked), frozenset(named - (invalid_reductions & invalid_reconstructions))
 
 
 def _call_graph_finding_is_safe_numpy_reconstruction_noise(
@@ -6073,7 +5856,6 @@ def _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload: bytes | 
         return False
 
     saw_numpy_reconstruct = False
-    unsafe_numpy_reconstruct = False
     stack: list[object] = []
     memo: dict[int, object] = {}
 
@@ -6228,44 +6010,29 @@ def _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload: bytes | 
                     function = pop_value()
                     if _abstract_global_is(function, _CODECS_ENCODE_REFERENCES):
                         if not _codecs_encode_args_are_safe(args):
-                            unsafe_numpy_reconstruct = True
-                        stack.append(
-                            _AbstractValue.BYTES
-                            if _codecs_encode_args_are_safe(args)
-                            else _AbstractCallResult(function, args)
-                        )
+                            return False
+                        stack.append(_AbstractValue.BYTES)
                     elif _abstract_global_is(function, _NUMPY_DTYPE_REFERENCES):
                         if not _numpy_dtype_reduce_args_are_safe(args):
-                            unsafe_numpy_reconstruct = True
-                        stack.append(
-                            _AbstractValue.NUMPY_DTYPE
-                            if _numpy_dtype_reduce_args_are_safe(args)
-                            else _AbstractCallResult(function, args)
-                        )
+                            return False
+                        stack.append(_AbstractValue.NUMPY_DTYPE)
                     elif _abstract_global_is(function, _NUMPY_RECONSTRUCT_REFERENCES):
+                        if not _numpy_reconstruct_args_are_safe(args):
+                            return False
                         saw_numpy_reconstruct = True
-                        if _numpy_reconstruct_args_are_safe(args):
-                            stack.append(_AbstractValue.NUMPY_ARRAY_SEED)
-                        else:
-                            unsafe_numpy_reconstruct = True
-                            stack.append(_AbstractCallResult(function, args))
+                        stack.append(_AbstractValue.NUMPY_ARRAY_SEED)
                     else:
                         stack.append(_AbstractCallResult(function, args))
                 elif opcode_name == "BUILD":
                     state = pop_value()
                     obj = pop_value()
                     if obj is _AbstractValue.NUMPY_ARRAY_SEED:
-                        if _numpy_ndarray_build_state_is_safe(state):
-                            stack.append(_AbstractValue.NUMPY_ARRAY)
-                        else:
-                            unsafe_numpy_reconstruct = True
-                            stack.append(_ABSTRACT_UNKNOWN)
-                    elif obj is _AbstractValue.NUMPY_DTYPE:
-                        if not _abstract_value_is_inert(state):
-                            unsafe_numpy_reconstruct = True
-                        stack.append(obj if _abstract_value_is_inert(state) else _ABSTRACT_UNKNOWN)
-                    else:
-                        stack.append(obj)
+                        if not _numpy_ndarray_build_state_is_safe(state):
+                            return False
+                        obj = _AbstractValue.NUMPY_ARRAY
+                    elif obj is _AbstractValue.NUMPY_DTYPE and not _abstract_value_is_inert(state):
+                        return False
+                    stack.append(obj)
                 elif opcode_name == "POP":
                     if stack:
                         stack.pop()
@@ -6280,7 +6047,7 @@ def _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload: bytes | 
     except Exception:
         return False
 
-    return saw_numpy_reconstruct and not unsafe_numpy_reconstruct
+    return saw_numpy_reconstruct
 
 
 def _pickle_global_arg_parts(arg: object) -> tuple[str, str]:
@@ -6393,34 +6160,38 @@ def _call_graph_enrichment_error_details(analysis: str, error: Exception) -> dic
     return details
 
 
+def _with_incomplete_call_graph(
+    report: PickleReport,
+    *,
+    errors: tuple[ScanError, ...] = (),
+    notices: tuple[Notice, ...] = (),
+) -> PickleReport:
+    """Downgrade clean reports without losing security findings or prior errors."""
+    return replace(
+        report,
+        status=ScanStatus.INCONCLUSIVE if report.status == ScanStatus.COMPLETE else report.status,
+        verdict=SafetyVerdict.UNKNOWN if report.verdict == SafetyVerdict.CLEAN else report.verdict,
+        notices=report.notices + notices,
+        errors=report.errors + errors,
+        metadata={**report.metadata, "analysis_incomplete": True},
+    )
+
+
 def _with_call_graph_enrichment_errors(
     report: PickleReport,
     enrichment_errors: tuple[tuple[str, Exception], ...],
 ) -> PickleReport:
-    errors = (
-        *report.errors,
-        *(
-            ScanError(
-                message=f"Python call-graph analysis could not complete: {error!s}",
-                category="call_graph_analysis_error",
-                location=report.source,
-                exception_type=type(error).__name__,
-                details=_call_graph_enrichment_error_details(analysis, error),
-            )
-            for analysis, error in enrichment_errors
-        ),
+    errors = tuple(
+        ScanError(
+            message=f"Python call-graph analysis could not complete: {error!s}",
+            category="call_graph_analysis_error",
+            location=report.source,
+            exception_type=type(error).__name__,
+            details=_call_graph_enrichment_error_details(analysis, error),
+        )
+        for analysis, error in enrichment_errors
     )
-    return replace(
-        report,
-        status=ScanStatus.INCONCLUSIVE if report.status == ScanStatus.COMPLETE else report.status,
-        verdict=(
-            report.verdict
-            if report.verdict in {SafetyVerdict.SUSPICIOUS, SafetyVerdict.MALICIOUS}
-            else SafetyVerdict.UNKNOWN
-        ),
-        errors=errors,
-        metadata={**report.metadata, "analysis_incomplete": True},
-    )
+    return _with_incomplete_call_graph(report, errors=errors)
 
 
 def _with_call_graph_source_fingerprint_metadata(
@@ -6438,63 +6209,40 @@ def _with_unanalyzed_call_graph_notices(
     report: PickleReport,
     references: tuple[UnanalyzedCallGraphReference, ...],
 ) -> PickleReport:
-    uncovered_references = tuple(
-        reference
-        for reference in references
-        if not _direct_critical_call_finding_covers_unanalyzed_reference(report, reference)
-    )
-    if not uncovered_references:
-        return report
-    notices = (
-        *report.notices,
-        *(
-            Notice(
-                message="Python call-graph analysis could not inspect invoked callable source",
-                severity=Severity.INFO,
-                location=report.source,
-                code="call_graph_source_unavailable",
-                details={
-                    "module": reference.module,
-                    "name": reference.name,
-                    "import_reference": reference.import_reference,
-                    "reason": reference.reason,
-                    "analysis_incomplete": True,
-                    "complete_before_source_check": (
-                        report.status == ScanStatus.COMPLETE and not report.metadata.get("analysis_incomplete")
-                    ),
-                },
-            )
-            for reference in uncovered_references
-        ),
-    )
-    return replace(
-        report,
-        status=ScanStatus.INCONCLUSIVE if report.status == ScanStatus.COMPLETE else report.status,
-        verdict=(
-            report.verdict
-            if report.verdict in {SafetyVerdict.SUSPICIOUS, SafetyVerdict.MALICIOUS}
-            else SafetyVerdict.UNKNOWN
-        ),
-        notices=notices,
-        metadata={**report.metadata, "analysis_incomplete": True},
-    )
-
-
-def _direct_critical_call_finding_covers_unanalyzed_reference(
-    report: PickleReport,
-    reference: UnanalyzedCallGraphReference,
-) -> bool:
+    # Only direct critical calls cover references that could not be inspected.
+    covered_names: set[tuple[str, str]] = set()
+    covered_imports: set[str] = set()
     for finding in report.findings:
         if finding.severity != Severity.CRITICAL or finding.rule_code != "DANGEROUS_CALL":
             continue
         module = finding.details.get("module")
         name = finding.details.get("name")
-        if module == reference.module and name == reference.name:
-            return True
-        import_reference = finding.details.get("import_reference")
-        if import_reference == reference.import_reference:
-            return True
-    return False
+        if isinstance(module, str) and isinstance(name, str):
+            covered_names.add((module, name))
+        imported = finding.details.get("import_reference")
+        if isinstance(imported, str):
+            covered_imports.add(imported)
+
+    notices = tuple(
+        Notice(
+            message="Python call-graph analysis could not inspect invoked callable source",
+            location=report.source,
+            code="call_graph_source_unavailable",
+            details={
+                "module": reference.module,
+                "name": reference.name,
+                "import_reference": reference.import_reference,
+                "reason": reference.reason,
+                "analysis_incomplete": True,
+                "complete_before_source_check": (
+                    report.status == ScanStatus.COMPLETE and not report.metadata.get("analysis_incomplete")
+                ),
+            },
+        )
+        for reference in references
+        if (reference.module, reference.name) not in covered_names and reference.import_reference not in covered_imports
+    )
+    return _with_incomplete_call_graph(report, notices=notices) if notices else report
 
 
 def _finding_from_native_dict(raw_finding: Mapping[str, Any]) -> Finding:
