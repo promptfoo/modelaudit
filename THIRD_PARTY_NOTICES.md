@@ -48,7 +48,6 @@ fixture comes from RecursiveSI's Apache-2.0 licensed Flint GGUF release.
 | requests             | Apache-2.0   | <https://requests.readthedocs.io>                   |
 | s3fs                 | BSD-3-Clause | <https://github.com/fsspec/s3fs/>                   |
 | scipy                | BSD-3-Clause | <https://scipy.org/>                                |
-| yaspin               | MIT          | <https://github.com/pavdmyt/yaspin>                 |
 
 ## Optional Dependencies
 
