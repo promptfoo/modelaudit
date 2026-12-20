@@ -9136,6 +9136,56 @@ class TestJITScriptDetector:
         JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
         assert limits == {"jit_sequence_work_limit"}
 
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "q = [eval, eval, len]; q.remove(eval)",
+            "q = [eval, eval, len]; list.remove(q, eval)",
+            "p = [len]; r = [p, [eval, len]]; r.remove(p); q = r[0]",
+            "q = [len, eval, len]; list.__delitem__(q, 0)",
+            "q = [len, eval]; list.reverse(q)",
+        ],
+    )
+    def test_known_list_writes_preserve_first_match_and_offsets(self, source: str) -> None:
+        for index in (0, 1):
+            tree = ast.parse(f"{source}; q[{index}](payload)")
+            limits: set[str] = set()
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+            assert found == ({"eval"} if index == 0 else set())
+            assert not limits
+
+    @pytest.mark.parametrize(
+        "write",
+        [
+            "q.remove(len)",
+            "q.remove(eval)",
+            "list.remove(q, item)",
+            "q.sort(key=key)",
+            "q.pop(i)",
+            "list.insert(q, i, len)",
+            "q.extend(values)",
+            "q.__setitem__(*args)",
+            "q.__delitem__(slice(1))",
+            "q.__iadd__(values)",
+            "q.__imul__(n)",
+        ],
+    )
+    def test_unresolved_list_write_reports_incomplete(self, write: str) -> None:
+        # A slot with no tracked callback could match before the known eval slot.
+        tree = ast.parse(f"q = [eval, len]; q[0:1] = [len, eval]; {write}; q[0](payload)")
+        limits: set[str] = set()
+        JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+        assert limits == {"jit_sequence_work_limit"}
+
+    def test_unknown_removal_does_not_attribute_a_stale_callback(self) -> None:
+        source = "q = [len, eval, len]; q.remove(len); q[1](payload)"
+        limits: set[str] = set()
+        assert not JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+        assert limits == {"jit_sequence_work_limit"}
+        # Keep prior evidence and the new length for subsequent writes.
+        source = "exec(data); " + source + "; q.append(eval); q[2](payload)"
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source)) == {"exec", "eval"}
+
     def test_popped_list_keeps_its_live_identity(self) -> None:
         for index in (0, 1):
             tree = ast.parse(f"p = [len, eval]; r = [p] + []; p.reverse(); q = r.pop(); q.reverse(); p[{index}](v)")
