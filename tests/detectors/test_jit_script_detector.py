@@ -8846,6 +8846,18 @@ class TestJITScriptDetector:
         assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == expected
         assert not limits
 
+    @pytest.mark.parametrize("first, second", [("len", "eval"), ("eval", "len")])
+    def test_conflicting_factory_defaults_do_not_exchange_slots(self, first: str, second: str) -> None:
+        prefix = (
+            "def factory(x):\n    def saved(q=x): return q\n    return saved\n"
+            f"a = factory([{first}]); b = factory([{second}])\n"
+        )
+        for expression, expected in (("a()", set()), ("b()", set()), ("a([eval])", {"eval"}), ("b(q=[len])", set())):
+            limits: set[str] = set()
+            tree = ast.parse(prefix + f"p = {expression}; p[0]('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == expected
+            assert limits == ({"jit_sequence_work_limit"} if expression in ("a()", "b()") else set())
+
     def test_default_sequence_snapshots_share_the_work_budget(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
 

@@ -340,6 +340,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._evaluated_calls: list[dict[ast.Call, _CallBindings]] = [{}]
         self.work = work or self.new_work()
         self._sequence_defaults: dict[ast.expr, _DefaultArgumentBinding] = {}
+        self._conflicting_defaults: set[ast.expr] = set()
         self._resolving_arguments: set[ast.Call | ast.arguments] = set()
         self._path_indexes: dict[int, _PathIndex] = {}
         self.alias_scopes: list[dict[str, str | None]] = [{}]
@@ -393,7 +394,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _push_function_scope(
         self,
         node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
-        default_bindings: dict[str, _DefaultArgumentBinding],
+        default_bindings: dict[str, _DefaultArgumentBinding | None],
         *,
         call: ast.Call | None = None,
         positional_offset: int = 0,
@@ -413,7 +414,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._bind_name(arguments.vararg.arg, None)
         if arguments.kwarg is not None:
             self._bind_name(arguments.kwarg.arg, None)
-        for name, (binding, container_identity) in default_bindings.items():
+        unresolved = set()
+        for name, default in default_bindings.items():
+            if default is None:
+                unresolved.add(name)
+                self.defined_names[-1].discard(name)
+                continue
+            binding, container_identity = default
             self._apply_binding(
                 name,
                 self._live_list_binding(binding, container_identity),
@@ -425,6 +432,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._bind_call_arguments(
                 arguments, *evaluated.arguments, evaluated.references, positional_offset=positional_offset
             )
+        if unresolved and not unresolved <= self.defined_names[-1]:
+            # Explicit arguments override the default and need no fallback.
+            self._report_work_limit()
+            self.defined_names[-1].update(unresolved)
         return bindings.nonlocal_names
 
     def _pop_scope(self) -> None:
@@ -3736,7 +3747,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         arguments: ast.arguments,
         *,
         defining: bool = False,
-    ) -> dict[str, _DefaultArgumentBinding]:
+    ) -> dict[str, _DefaultArgumentBinding | None]:
         # Rebinding f with a default such as f() can revisit that same default.
         if arguments in self._resolving_arguments:
             self._report_work_limit()
@@ -3747,16 +3758,26 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         finally:
             self._resolving_arguments.remove(arguments)
 
-    def _resolve_defaults(self, arguments: ast.arguments, *, defining: bool) -> dict[str, _DefaultArgumentBinding]:
-        def bind(default: ast.expr) -> _DefaultArgumentBinding:
+    def _resolve_defaults(
+        self, arguments: ast.arguments, *, defining: bool
+    ) -> dict[str, _DefaultArgumentBinding | None]:
+        def bind(default: ast.expr) -> _DefaultArgumentBinding | None:
+            if not defining and default in self._conflicting_defaults:
+                return None
             if not defining and (saved := self._sequence_defaults.get(default)) is not None:
                 return saved
             if defining:
                 self.visit(default)
             binding = self._binding_from_expression(default)
             identity = self._container_expression_identity(default)
-            if defining:
-                self._sequence_defaults.pop(default, None)
+            if defining and default not in self._conflicting_defaults:
+                previous = self._sequence_defaults.pop(default, None)
+                if previous is not None and (identity is None or previous[1] != identity):
+                    # Callable summaries identify a declaration, not a particular
+                    # factory invocation. Never attribute a later default to an
+                    # earlier callable that may still be in scope.
+                    self._conflicting_defaults.add(default)
+                    return binding, identity
                 if (
                     identity in self.mutable_sequence_identities
                     or self._sequence_container_length(binding[2]) is not None
@@ -3771,7 +3792,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         self._referenced_lists.add(identity)
             return binding, identity
 
-        bindings: dict[str, _DefaultArgumentBinding] = {}
+        bindings: dict[str, _DefaultArgumentBinding | None] = {}
         positional_arguments = [*arguments.posonlyargs, *arguments.args]
         if arguments.defaults:
             for argument, default in zip(
