@@ -1105,7 +1105,7 @@ class FlaxMsgpackScanner(BaseScanner):
         self,
         pattern: str,
         lowered_pattern: str,
-        sample_value: Any,
+        sample: str,
         full_length: int,
         location: str,
         result: ScanResult,
@@ -1118,7 +1118,7 @@ class FlaxMsgpackScanner(BaseScanner):
             location=_redact_evidence_fragment(location, _EVIDENCE_LOCATION_CHARS),
             details={
                 "pattern": pattern,
-                "sample": _redact_evidence_fragment(sample_value, _EVIDENCE_SAMPLE_CHARS),
+                "sample": sample,
                 "full_length": full_length,
             },
             rule_code=self._suspicious_pattern_rule_code(lowered_pattern),
@@ -1511,10 +1511,8 @@ class FlaxMsgpackScanner(BaseScanner):
                 else:
                     search = compiled_pattern.search
 
-                if search(raw_window):
-                    matched_patterns[pattern] = (lowered_pattern, raw_window)
-                elif r"\s" in pattern and search(normalized_window):
-                    matched_patterns[pattern] = (lowered_pattern, normalized_window)
+                if search(raw_window) or (r"\s" in pattern and search(normalized_window)):
+                    matched_patterns[pattern] = (lowered_pattern, raw_window[:_EVIDENCE_SAMPLE_CHARS])
 
         for chunk in chunks:
             decoded_chars += len(chunk)
@@ -1536,7 +1534,9 @@ class FlaxMsgpackScanner(BaseScanner):
             self._add_suspicious_string_check(
                 pattern,
                 lowered_pattern,
-                sample if evidence_sample is None else evidence_sample,
+                sample
+                if evidence_sample is None
+                else _redact_evidence_fragment(evidence_sample, _EVIDENCE_SAMPLE_CHARS),
                 decoded_chars,
                 finding_location,
                 result,

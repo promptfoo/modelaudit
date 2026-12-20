@@ -27,6 +27,7 @@ from modelaudit.integrations.sarif_formatter import _create_results
 from modelaudit.scanner_results import INCONCLUSIVE_SCAN_OUTCOME
 from modelaudit.scanners.base import Check, CheckStatus, IssueSeverity, ScanResult
 from modelaudit.scanners.flax_msgpack_scanner import (
+    _EVIDENCE_SAMPLE_CHARS,
     _STREAM_TEXT_CHUNK_BYTES,
     _STREAM_TEXT_OVERLAP_CHARS,
     _UNBOUNDED_GETATTR_PATTERN,
@@ -2053,7 +2054,7 @@ def test_flax_msgpack_reports_code_in_nested_jax_metadata(tmp_path: Path) -> Non
     )
 
 
-def test_flax_msgpack_redacts_suspicious_string_evidence(tmp_path: Path) -> None:
+def test_flax_msgpack_preserves_suspicious_string_evidence(tmp_path: Path) -> None:
     path = tmp_path / "leaky_code.msgpack"
     secret = "CLIENTSECRET123456789"
     url_token = "HFSECRETTOKEN123"
@@ -2069,12 +2070,10 @@ def test_flax_msgpack_redacts_suspicious_string_evidence(tmp_path: Path) -> None
     sample = next(check.details["sample"] for check in result.checks if check.name == "Code Pattern Security Check")
     serialized = result.to_json()
 
-    assert "eval('payload')" in sample
-    assert "client_secret='<redacted>'" in sample
-    assert "https://<credentials-redacted>@example.com/model?token=<redacted>&ok=1" in sample
-    assert secret not in serialized
-    assert url_token not in serialized
-    assert "user:pass" not in serialized
+    assert sample == data["code"]
+    assert secret in serialized
+    assert url_token in serialized
+    assert "user:pass" in serialized
 
 
 def test_flax_msgpack_redacts_jax_transform_context(tmp_path: Path) -> None:
@@ -2133,7 +2132,7 @@ def test_flax_msgpack_redacts_bytes_keys_without_breaking_tensor_analysis(tmp_pa
     assert secret not in serialized
 
 
-def test_flax_msgpack_redacts_url_path_capability_token_sample(tmp_path: Path) -> None:
+def test_flax_msgpack_preserves_url_path_capability_token_sample(tmp_path: Path) -> None:
     path = tmp_path / "url_capability_token.msgpack"
     token = "AbCdEfGhIjKlMnOpQrStUvWxYz012345"
     create_msgpack_file(
@@ -2147,8 +2146,7 @@ def test_flax_msgpack_redacts_url_path_capability_token_sample(tmp_path: Path) -
     result = FlaxMsgpackScanner().scan(str(path))
     serialized = result.to_json()
 
-    assert token not in serialized
-    assert "https://example.com/path/<redacted>/model.bin" in serialized
+    assert f"https://example.com/path/{token}/model.bin" in serialized
 
 
 def test_flax_msgpack_redacts_standalone_secret_shaped_metadata_key(tmp_path: Path) -> None:
@@ -2447,22 +2445,22 @@ def test_flax_msgpack_redaction_preserves_non_secret_suspicious_evidence(tmp_pat
     assert "mode=test" in sample
 
 
-def test_flax_msgpack_fails_closed_for_oversized_evidence_sample(tmp_path: Path) -> None:
+def test_flax_msgpack_bounds_oversized_evidence_sample(tmp_path: Path) -> None:
     path = tmp_path / "oversized_evidence.msgpack"
-    secret = "OVERSIZED_EVIDENCE_SECRET"
+    code = "eval('sample_marker')" + "x" * 5000
     create_msgpack_file(
         path,
         {
             "params": {"w": [1, 2, 3]},
-            "code": f"eval('{secret}')" + "x" * 5000,
+            "code": code,
         },
     )
 
     result = FlaxMsgpackScanner().scan(str(path))
     samples = [check.details["sample"] for check in result.checks if check.name == "Code Pattern Security Check"]
 
-    assert samples == ["<redacted>"]
-    assert secret not in result.to_json()
+    assert samples == [code[:_EVIDENCE_SAMPLE_CHARS]]
+    assert code not in result.to_json()
 
 
 def test_flax_msgpack_redacts_function_metadata_value_sample(tmp_path: Path) -> None:
@@ -2750,8 +2748,9 @@ def test_streamed_partial_utf8_preserves_the_pattern_window(tmp_path: Path, suff
 
     (finding,) = [check for check in result.checks if check.name == "Code Pattern Security Check"]
     assert finding.severity == IssueSeverity.CRITICAL
-    assert finding.details["sample"] == "<redacted>"
-    assert "sample_marker" not in result.to_json()
+    assert finding.details["sample"] == sample[:_EVIDENCE_SAMPLE_CHARS].decode()
+    assert finding.details["full_length"] == len(prefix.decode()) + len(sample) + 1
+    assert "sample_marker" in result.to_json()
 
 
 @pytest.mark.parametrize("streamed", [True, False])
