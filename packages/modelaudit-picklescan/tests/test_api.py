@@ -3440,6 +3440,38 @@ def test_scan_file_preserves_short_probe_budget_before_expanding_trusted_storage
     _assert_critical_system_finding(report)
 
 
+def test_storage_probe_preserves_frame_before_protocol_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "model.pt"
+    payload = b"\x80\x04cos\nsystem\n)R."
+    control = _pytorch_storage_persistent_id_payload(
+        "0", storage_name="ByteStorage", size_opcode=b"K" + bytes([len(payload)])
+    )
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("a/data.pkl", control)
+        archive.writestr("a/version", "3\n")
+        archive.writestr("a/data/0", payload)
+
+    pending = True
+
+    class DeferredHeader(bytes):
+        def startswith(self, prefix: Any, *args: Any, **kwargs: Any) -> bool:
+            nonlocal pending
+            if pending:
+                pending = False
+                return False
+            return super().startswith(prefix, *args, **kwargs)
+
+    read = zipfile.ZipExtFile.read
+
+    def paged_read(member: zipfile.ZipExtFile, *args: Any, **kwargs: Any) -> bytes:
+        data = read(member, *args, **kwargs)
+        return DeferredHeader(data) if member.name == "a/data/0" else data
+
+    monkeypatch.setattr(zipfile.ZipExtFile, "read", paged_read)
+    assert scan_file(path, enrich_call_graph=False).verdict == SafetyVerdict.MALICIOUS
+    assert not pending
+
+
 def test_expanded_trusted_storage_probe_does_not_short_circuit_partial_frame(tmp_path: Path) -> None:
     frame_size = 20
     storage_size = package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES
@@ -3453,7 +3485,7 @@ def test_expanded_trusted_storage_probe_does_not_short_circuit_partial_frame(tmp
     probe_bytes_remaining = [probe_budget]
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             probe_bytes_remaining,
@@ -3478,14 +3510,14 @@ def test_expanded_trusted_storage_probe_preserves_short_frame_probe(tmp_path: Pa
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
         short_probe_budget = [package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES]
-        short_probe_result = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        short_probe_result = package_api._probe_zip_entry(
             archive,
             entry,
             short_probe_budget,
             float("inf"),
         )
         expanded_probe_budget = [2 * package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES]
-        expanded_probe_result = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        expanded_probe_result = package_api._probe_zip_entry(
             archive,
             entry,
             expanded_probe_budget,
@@ -3507,6 +3539,31 @@ def test_expanded_trusted_storage_probe_preserves_short_frame_probe(tmp_path: Pa
     ]
 
 
+@pytest.mark.parametrize("tail", [b"\0", b"cos\nsystem\n(S'inert'\ntR."])
+def test_trusted_storage_probe_charges_nonzero_tail_after_whole_nul_chunk(tmp_path: Path, tail: bytes) -> None:
+    prefix = b"N.".ljust(package_api._PICKLE_DISCOVERY_PADDING_PROBE_BYTES, b"\0")
+    remaining = bytes(package_api._PICKLE_DISCOVERY_NUL_PADDING_VERIFY_CHUNK_BYTES) + tail
+    archive_path = tmp_path / "padded.pt"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("archive/data/0", prefix + remaining)
+
+    probe_budget = [package_api._PICKLE_DISCOVERY_SHORT_PROBE_BYTES + len(prefix) + len(remaining)]
+    verify_budget = [len(remaining)]
+    with zipfile.ZipFile(archive_path) as archive:
+        discovered = package_api._probe_zip_entry(
+            archive,
+            archive.getinfo("archive/data/0"),
+            probe_budget,
+            float("inf"),
+            nul_padding_verify_bytes_remaining=verify_budget,
+            max_probe_bytes=package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES,
+        )
+
+    assert discovered == (tail != b"\0")
+    assert verify_budget == [0]
+    assert probe_budget == ([0] if discovered else [len(remaining)])
+
+
 def test_expanded_trusted_storage_probe_fails_closed_for_unread_headerless_padding(tmp_path: Path) -> None:
     storage = b"C\x01x." + (b" " * (package_api._PICKLE_DISCOVERY_PADDING_PROBE_BYTES + 1))
     archive_path = tmp_path / "headerless-padding-storage.pt"
@@ -3516,7 +3573,7 @@ def test_expanded_trusted_storage_probe_fails_closed_for_unread_headerless_paddi
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
         with pytest.raises(ValueError, match="trusted PyTorch storage padding probe limit reached"):
-            package_api._trusted_storage_zip_entry_looks_like_pickle(
+            package_api._probe_zip_entry(
                 archive,
                 entry,
                 [2 * package_api._PICKLE_DISCOVERY_PADDING_PROBE_BYTES],
@@ -3533,7 +3590,7 @@ def test_trusted_storage_probe_routes_headerless_binary_stream_at_entry_gate(tmp
 
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             [package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES],
@@ -3565,7 +3622,7 @@ def test_trusted_storage_probe_routes_encoded_extension_callable_after_pop(
 
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             [package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES],
@@ -3584,7 +3641,7 @@ def test_trusted_storage_probe_routes_truncated_encoded_extension_removed_by_pop
 
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             [package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES],
@@ -3602,7 +3659,7 @@ def test_trusted_storage_probe_skips_raw_extension_bytes_in_nonpickle_storage(tm
 
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             [package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES],
@@ -3702,7 +3759,7 @@ def test_trusted_storage_probe_bounds_nested_byte_literal_discovery(tmp_path: Pa
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
         started = time.monotonic()
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             [package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES],
@@ -3722,7 +3779,7 @@ def test_trusted_storage_probe_bounds_trailing_literal_discovery(tmp_path: Path)
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
         started = time.monotonic()
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             [package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES],
@@ -3762,7 +3819,7 @@ def test_expanded_trusted_storage_probe_checks_long_window_before_padding_budget
     probe_bytes_remaining = [probe_budget]
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             probe_bytes_remaining,
@@ -3783,7 +3840,7 @@ def test_expanded_trusted_storage_probe_charges_actual_small_member_bytes(tmp_pa
     probe_bytes_remaining = [64]
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             probe_bytes_remaining,
@@ -3819,7 +3876,7 @@ def test_expanded_trusted_storage_probe_does_not_short_circuit_partial_proto0_st
     probe_bytes_remaining = [probe_budget]
     with zipfile.ZipFile(archive_path) as archive:
         entry = archive.getinfo("archive/data/0")
-        looks_like_pickle = package_api._trusted_storage_zip_entry_looks_like_pickle(
+        looks_like_pickle = package_api._probe_zip_entry(
             archive,
             entry,
             probe_bytes_remaining,
@@ -6079,7 +6136,8 @@ def test_trailing_candidate_raw_scan_bounds_invalid_marker_attempts(monkeypatch:
     )
 
     assert (
-        package_api._trailing_candidate_has_raw_nested_security_pickle(b"c" * 100_000, sample_is_prefix=False) is False
+        package_api._literal_value_has_raw_nested_security_pickle(b"c" * 100_000, trailing_sample_is_prefix=False)
+        is False
     )
     assert counted_has_security_relevant_pickle_opcode.call_count <= package_api._MAX_RAW_NESTED_PICKLE_CANDIDATES
 
@@ -6091,13 +6149,29 @@ def test_trailing_candidate_raw_scan_fails_closed_after_candidate_budget() -> No
         + b"cos\nremove\n(S'/tmp/test'\ntR."
     )
 
-    assert package_api._trailing_candidate_has_raw_nested_security_pickle(value, sample_is_prefix=False) is True
+    assert package_api._literal_value_has_raw_nested_security_pickle(value, trailing_sample_is_prefix=False) is True
+
+
+def test_trailing_probe_does_not_recover_literal_extension_context() -> None:
+    sample = b"\x82\x01\xff"
+    assert package_api._literal_value_has_raw_nested_security_pickle(sample)
+    assert not package_api._literal_value_has_raw_nested_security_pickle(sample, trailing_sample_is_prefix=True)
+    assert not package_api._literal_value_has_raw_nested_security_pickle(sample, trailing_sample_is_prefix=False)
+
+
+@pytest.mark.parametrize("sample", [b"cos\nsystem\n", b"\x95" + (40).to_bytes(8, "little") + b"cos\nsystem\n."])
+def test_storage_probe_preserves_security_opcode_before_completion(sample: bytes) -> None:
+    assert package_api._has_security_relevant_pickle_opcode(sample)
+    assert not package_api._has_complete_pickle_stream_without_frame_stop_overrun(sample)
 
 
 def test_trailing_candidate_raw_scan_preserves_outer_prefix_state() -> None:
-    assert package_api._trailing_candidate_has_raw_nested_security_pickle(b"!\x80\x04N", sample_is_prefix=True) is True
     assert (
-        package_api._trailing_candidate_has_raw_nested_security_pickle(b"!\x80\x04N", sample_is_prefix=False) is False
+        package_api._literal_value_has_raw_nested_security_pickle(b"!\x80\x04N", trailing_sample_is_prefix=True) is True
+    )
+    assert (
+        package_api._literal_value_has_raw_nested_security_pickle(b"!\x80\x04N", trailing_sample_is_prefix=False)
+        is False
     )
 
 
@@ -6140,6 +6214,17 @@ def test_storage_literal_text_normalization_bounds_fragment_memory(unit: str) ->
     finally:
         tracemalloc.stop()
     assert peak < 8 * len(text)
+
+
+def test_encoded_nested_pickle_route_bounds_dense_separator_memory() -> None:
+    payload = b"A " * 65536
+    tracemalloc.start()
+    try:
+        assert not package_api._literal_value_has_encoded_nested_security_pickle(payload)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 12 * len(payload)
 
 
 def test_encoded_nested_pickle_route_normalizes_wrapped_tokens() -> None:
@@ -6511,6 +6596,24 @@ def test_raw_nested_literal_routes_extension_before_unknown_opcode() -> None:
 
 def test_raw_nested_literal_preserves_text_marker_after_budget_exhaustion() -> None:
     assert package_api._literal_value_has_raw_nested_security_pickle(_budget_exhausted_truncated_inst_literal())
+
+
+@pytest.mark.parametrize(
+    ("suffix", "raw", "decoded"),
+    [
+        (b"c \x82", False, True),  # Only decoded text skips leading 'c' markers.
+        (b"\x80\x04N.", False, False),
+        (b"\x80\x04ca\nb\n.", True, True),
+        (b"c !ca\nb\n.", True, True),  # No leading candidate. Check the rest of the suffix.
+    ],
+)
+def test_nested_candidate_fallback_preserves_origin(suffix: bytes, raw: bool, decoded: bool) -> None:
+    value = b"c" * package_api._MAX_RAW_NESTED_PICKLE_CANDIDATES + suffix
+    assert package_api._literal_value_has_raw_nested_security_pickle(value) is raw
+    assert (
+        package_api._literal_value_has_raw_nested_security_pickle(value, fail_closed_on_candidate_budget=False)
+        is decoded
+    )
 
 
 def test_raw_nested_structural_fallback_bounds_binary_opcode_candidates(
@@ -15959,6 +16062,40 @@ def test_raw_nested_extension_reduce_candidate_skips_removed_or_shadowed_callabl
         benign_candidate,
         [package_api._MAX_RAW_NESTED_PICKLE_CANDIDATES],
     )
+
+
+@pytest.mark.parametrize("operation", [b"e", b"u", b"\x90"])
+def test_extension_batch_uses_receiver_below_innermost_mark(operation: bytes) -> None:
+    prefix = b"N" * 1024 + b"(e" * 512 + b"\x82\x01q\x000"
+    live = prefix + b"h\x00(N" + operation + b"."
+    shadowed = prefix + b"h\x00(N(N" + operation + b"."
+    assert package_api._has_executable_extension_opcode_before_stop(live)
+    assert not package_api._has_executable_extension_opcode_before_stop(shadowed)
+
+
+def test_nested_extension_search_preserves_candidate_order_and_budget() -> None:
+    unknown = b"\x82\x01\xff"
+    live = b"\x84\x01\x00\x00\x00)R."
+    budget = [64]
+    assert package_api._raw_nested_extension_opcode_candidate_has_structural_signal(
+        unknown * 5 + live + unknown, budget
+    )
+    assert budget == [58]
+    budget = [64]
+    assert not package_api._raw_nested_extension_opcode_candidate_has_structural_signal(unknown * 64, budget)
+    assert budget == [0]
+    assert package_api._raw_nested_extension_opcode_candidate_has_structural_signal(unknown * 65, [64])
+
+
+def test_nested_protocol_search_requires_both_bytes_in_probe() -> None:
+    limit = package_api._PICKLE_DISCOVERY_LONG_PROBE_BYTES
+    prefix = b"!" * (limit - 2)
+    signal = b"\x80\x02cos\nsystem\n."
+    budget = [1]
+    assert not package_api._raw_nested_binary_protocol_candidate_has_structural_signal(b"!" + prefix + signal, budget)
+    assert budget == [1]
+    assert package_api._raw_nested_binary_protocol_candidate_has_structural_signal(prefix + signal, budget)
+    assert budget == [0]
 
 
 def test_raw_nested_extension_routes_unknown_opcode_when_fail_closed_requested() -> None:
