@@ -3075,9 +3075,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             (index for index, element in enumerate(target.elts) if isinstance(element, ast.Starred)),
             None,
         )
+        children = self._child_ids(identity, read=True)
         if starred_index is not None:
             sequence = self._sequence_slots(container, function_container)
-            if sequence.length is None:
+            if sequence.length is None or sequence.length > sys.maxsize:
+                self._report_work_limit()
                 for element in target.elts:
                     self._bind_target(
                         element.value if isinstance(element, ast.Starred) else element, None, scope_index=scope_index
@@ -3096,7 +3098,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         None,
                         container_aliases=self._retain_derived_entries(remainder[2]),
                         container_functions=self._retain_derived_entries(remainder[3]),
-                        container_identity=self._new_container_identity(mutable_sequence=True),
+                        container_identity=self._indexed_identity(
+                            [(children, range(starred_index, end), 1)], mutable=True
+                        ),
                         scope_index=scope_index,
                     )
                     continue
@@ -3104,9 +3108,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if (item := sequence.slots.get(position)) is None:
                     self._bind_target(element, None, scope_index=scope_index)
                 else:
-                    self._apply_binding_to_target(element, item, scope_index=scope_index)
+                    self._apply_binding_to_target(
+                        element, item, scope_index=scope_index, identity=children.get(position)
+                    )
             return
-        children = self._child_ids(identity, read=True)
         for index, element in enumerate(target.elts):
             binding = self._container_child_binding(container, function_container or {}, index, sequence_only=True)
             if binding is None:

@@ -9675,6 +9675,16 @@ class TestJITScriptDetector:
         _assert_eval_body_detected(setup + body)
         _assert_benign_body_no_builtin(setup + body.replace("eval", "len"))
 
+    @pytest.mark.parametrize(("target", "index"), [("first", 0), ("middle[-1]", 1), ("last", 2)])
+    def test_starred_unpacking_preserves_child_aliases(self, target: str, index: int) -> None:
+        setup = "p = [eval, len]; q = [p.copy(), p.copy(), p.copy()]; first, *middle, last = q; "
+        for slot, callback in ((0, "len"), (1, "eval")):
+            limits: set[str] = set()
+            tree = ast.parse(f"{setup}{target}[{slot}] = {callback}; q[{index}][{slot}]('0')")
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+            assert found == ({"eval"} if slot else set())
+            assert not limits
+
     @pytest.mark.parametrize("expression", ["(r := p)", "select(p)", "p if True else []"])
     def test_unpacked_references_follow_writes_even_when_the_name_is_rebound(self, expression: str) -> None:
         setup = f"def select(x): return x\n    p = [len]\n    p[0], p, q = eval, [], {expression}\n    "
