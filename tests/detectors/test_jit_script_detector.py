@@ -8790,6 +8790,32 @@ class TestJITScriptDetector:
     def test_scan_model_avoids_stale_tracked_sequence_state(self, body: str) -> None:
         _assert_benign_body_no_builtin(body)
 
+    @pytest.mark.parametrize("short, long, index", [("[]", "[len]", -1), ("[len]", "[len, len]", -2)])
+    @pytest.mark.parametrize("statement", [True, False])
+    def test_conditional_sequence_lengths_survive_mutation(
+        self, short: str, long: str, index: int, statement: bool
+    ) -> None:
+        setup = (
+            f"if value:\n        q = {long}\n    else:\n        q = {short}"
+            if statement
+            else f"q = {short} if value else {long}"
+        )
+        body = setup + "\n    q = q + [eval, len]; q.reverse()\n    "
+        _assert_eval_body_detected(body + f"return q[{index}](value)")
+        _assert_benign_body_no_builtin(body + "return q[0](value)")
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "p = [] if a else [len]\nq = [len] if b else []\nr = p + q + [eval]\nr[0]('0')",
+            "def f(flag): return [] if flag else [len]\np = f(a)\nq = f(b)\nr = p + q + [eval]\nr[1]('0')",
+        ],
+    )
+    def test_independent_sequence_choices_report_unexplored_combinations(self, source: str) -> None:
+        limits: set[str] = set()
+        JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+        assert limits == {"jit_sequence_work_limit"}
+
     @pytest.mark.parametrize(
         "empty",
         ["[]", "list()", "[len][:0]", "[len] * 0", "[] + []", "[len]; q.clear()", "[len]; q.pop()"],
@@ -8805,6 +8831,21 @@ class TestJITScriptDetector:
     def test_unknown_sequence_prefix_does_not_place_later_callback_at_zero(self, write: str, prefix_expr: str) -> None:
         prefix = f"q = {prefix_expr}\n    "
         _assert_benign_body_no_builtin(prefix + write + "\n    return q[0](value)")
+
+    def test_materialized_reversal_preserves_empty_and_nonempty_branches(self) -> None:
+        prefix = "q = list(reversed([])) if value else [len]\n    q = q + [eval]\n    q.reverse()\n    "
+        _assert_eval_body_detected(prefix + "return q[-1](value)")
+        prefix = "p = [eval, len]\n    q = list(reversed(p)) * 2\n    q.append(eval)\n    "
+        _assert_benign_body_no_builtin(prefix + "return q[0](value)")
+        _assert_eval_body_detected(prefix + "return q[-1](value)")
+        prefix = "p = [len, len]\n    q = tuple(reversed([eval, *p]))\n    "
+        _assert_benign_body_no_builtin(prefix + "return q[1](value)")
+        _assert_eval_body_detected(prefix + "return q[2](value)")
+
+    def test_starred_prefix_in_concatenation_keeps_its_length(self) -> None:
+        prefix = "p = [len, len]\n    q = [len, *p] + [len]\n    q.append(eval)\n    "
+        _assert_benign_body_no_builtin(prefix + "return q[3](value)")
+        _assert_eval_body_detected(prefix + "return q[4](value)")
 
     @pytest.mark.parametrize(
         "body",
@@ -9344,6 +9385,30 @@ class TestJITScriptDetector:
         for index in (0, -1):
             limits: set[str] = set()
             source = f"q = [len] * 100000000\n{write}\nq[{index}](v)"
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+            assert found == ({"eval"} if index == -1 else set())
+            assert limits == {"jit_sequence_work_limit"}
+
+    @pytest.mark.parametrize(
+        "transform",
+        [
+            "q = q[1:]",
+            "q = q[1:]; q = q[::-2]; q.reverse()",
+            "q = q[1:]; q *= 2",
+            "q = q[1:]; q = q + q",
+            "q = q[1:]; q = q.copy(); q.pop()",
+            "q = [eval, len] * 12; q = q[1::2]",
+        ],
+    )
+    def test_slices_without_sampled_paths_keep_their_length(
+        self, monkeypatch: pytest.MonkeyPatch, transform: str
+    ) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 16)
+        for index in (0, -1):
+            limits: set[str] = set()
+            source = f"q = [len, len]\nq *= 20\n{transform}\nq.append(eval)\nq[{index}]('0')"
             found = JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
             assert found == ({"eval"} if index == -1 else set())
             assert limits == {"jit_sequence_work_limit"}
