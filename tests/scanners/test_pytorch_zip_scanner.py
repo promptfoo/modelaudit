@@ -11713,19 +11713,6 @@ def test_pytorch_zip_scanner_combined_security_controls(tmp_path: Path) -> None:
     assert symlink_issues[0].severity == IssueSeverity.CRITICAL
 
 
-def test_pytorch_zip_version_extraction_returns_metadata_when_present(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The raw extractor should preserve metadata when both sources are present."""
-    scanner = PyTorchZipScanner()
-    monkeypatch.setattr(scanner, "_get_installed_pytorch_version", lambda: "2.5.1")
-
-    detected_version, source = scanner._get_detected_pytorch_version(
-        {"pytorch_framework_version": "2.10.0", "pytorch_version_source": "metadata:config.json:pytorch_version"}
-    )
-
-    assert detected_version == "2.10.0"
-    assert source == "metadata:config.json:pytorch_version"
-
-
 def test_pytorch_zip_scan_bounds_archive_version_metadata(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -11855,54 +11842,37 @@ def test_pytorch_zip_version_probe_rejects_invalid_overrides(invalid_probe_limit
     assert scanner.max_version_probe_bytes == scanner.DEFAULT_VERSION_PICKLE_PROBE_BYTES
 
 
-def test_pytorch_zip_version_selection_prefers_local_vulnerable_version(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("cve_id", "installed", "producer", "expected"),
+    [
+        ("CVE-2025-32434", "2.5.1", "2.10.0", "vulnerable"),
+        ("CVE-2025-32434", "2.5.1", None, "vulnerable"),
+        ("CVE-2025-32434", "2.6.0a0", "2.10.0", "vulnerable"),
+        ("CVE-2025-32434", "2.6.0", "2.5.1", None),
+        ("CVE-2025-32434", "2.6.1a1", "2.5.1", None),
+        ("CVE-2025-32434", None, "2.5.1", "unknown"),
+        ("CVE-2026-24747", "2.10.0a0", "2.10.0", "vulnerable"),
+        ("CVE-2026-24747", "2.10.0", "2.9.0", "not_vulnerable"),
+        ("CVE-2026-24747", "2.10.1a1", "2.9.0", "not_vulnerable"),
+    ],
+)
+def test_pytorch_zip_version_selection_for_runtime_cve(
+    monkeypatch: pytest.MonkeyPatch, cve_id: str, installed: str | None, producer: str | None, expected: str | None
 ) -> None:
-    """A vulnerable local runtime must override fixed artifact metadata."""
     scanner = PyTorchZipScanner()
-
-    monkeypatch.setattr(scanner, "_get_installed_pytorch_version", lambda: "2.5.1")
-
-    detected_version, source = scanner._select_pytorch_version_for_check(
-        {"pytorch_framework_version": "2.10.0", "pytorch_version_source": "metadata:config.json:pytorch_version"},
-        scanner._is_vulnerable_pytorch_version,
-    )
-
-    assert detected_version == "2.5.1"
-    assert source == "local_environment"
-
-
-def test_pytorch_zip_version_selection_uses_local_runtime_when_metadata_is_vulnerable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Producer metadata must not override the active local runtime."""
-    scanner = PyTorchZipScanner()
-
-    monkeypatch.setattr(scanner, "_get_installed_pytorch_version", lambda: "2.10.0")
-
-    detected_version, source = scanner._select_pytorch_version_for_check(
-        {"pytorch_framework_version": "2.9.0", "pytorch_version_source": "metadata:config.json:pytorch_version"},
-        scanner._is_vulnerable_pytorch_version_2026,
-    )
-
-    assert detected_version == "2.10.0"
-    assert source == "local_environment"
-
-
-def test_pytorch_zip_version_selection_ignores_metadata_when_torch_unavailable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Producer metadata is provenance, not active runtime evidence."""
-    scanner = PyTorchZipScanner()
-    monkeypatch.setattr(scanner, "_get_installed_pytorch_version", lambda: None)
-
-    detected_version, source = scanner._select_pytorch_version_for_check(
-        {"pytorch_framework_version": "2.5.1", "pytorch_version_source": "metadata:config.json:pytorch_version"},
-        scanner._is_vulnerable_pytorch_version,
-    )
-
-    assert detected_version is None
-    assert source is None
+    monkeypatch.setattr(scanner, "_get_installed_pytorch_version", lambda: installed)
+    cve = next(entry for entry in scanner._PYTORCH_VERSION_CVE_METADATA if entry.cve_id == cve_id)
+    result = scanner._create_result()
+    metadata = {"pytorch_framework_version": producer, "pytorch_version_source": "metadata:config.json:pytorch_version"}
+    scanner._check_pytorch_runtime_cve(metadata if producer else {}, result, "model.pt", cve)
+    if expected is None:  # The legacy TAR advisory suppresses fixed-runtime checks.
+        assert not result.checks
+        return
+    (check,) = result.checks
+    assert check.details["runtime_cve_applicability"] == expected
+    assert check.details["installed_pytorch_version"] == installed
+    assert check.details.get("pytorch_version_source") == ("local_environment" if installed else None)
+    assert (check.severity == IssueSeverity.CRITICAL) == (expected == "vulnerable")
 
 
 def test_pytorch_zip_unknown_runtime_emits_skipped_cve_applicability_checks(
@@ -12064,7 +12034,10 @@ def test_get_installed_pytorch_version_uses_malformed_metadata_conservatively(
 
     assert installed_version is not None
     assert installed_version == "not-a-version"
-    assert scanner._is_vulnerable_pytorch_version(installed_version) is True
+    result = scanner._create_result()
+    cve = next(entry for entry in scanner._PYTORCH_VERSION_CVE_METADATA if entry.cve_id == "CVE-2025-32434")
+    scanner._check_pytorch_runtime_cve({}, result, "model.pt", cve)
+    assert result.checks[0].details["runtime_cve_applicability"] == "vulnerable"
     assert not any(name == "torch" or name.startswith("torch.") for name in import_calls)
 
 
@@ -12150,19 +12123,6 @@ def test_get_installed_pytorch_version_ignores_metadata_when_import_origin_untru
     assert scanner._get_installed_pytorch_version() is None
     assert scanner._get_installed_pytorch_metadata_path() is None
     assert not any(name == "torch" or name.startswith("torch.") for name in import_calls)
-
-
-def test_pytorch_zip_version_detection_uses_local_torch_when_metadata_missing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Local torch version should be used only as a fallback when metadata is absent."""
-    scanner = PyTorchZipScanner()
-    monkeypatch.setattr(scanner, "_get_installed_pytorch_version", lambda: "2.5.1")
-
-    detected_version, source = scanner._get_detected_pytorch_version({})
-
-    assert detected_version == "2.5.1"
-    assert source == "local_environment"
 
 
 # CVE-2026-24747 Tests
@@ -13326,13 +13286,6 @@ def test_version_suffix_handling_for_cve_checks() -> None:
     # Short prereleases above the fix release should not become false positives
     assert scanner._is_vulnerable_pytorch_version_for("2.5.1a1", 2, 2, 3) is False
     assert scanner._is_vulnerable_pytorch_version_for("2.5.1b1", 2, 2, 3) is False
-    assert scanner._is_vulnerable_pytorch_version("2.6.1a1") is False
-    assert scanner._is_vulnerable_pytorch_version_2026("2.10.1a1") is False
-
-    # Prereleases of each fixed version remain vulnerable.
-    assert scanner._is_vulnerable_pytorch_version("2.6.0a0") is True
-    assert scanner._is_vulnerable_pytorch_version_2026("2.10.0a0") is True
-
     # Unknown suffix semantics -> conservative vulnerable
     assert scanner._is_vulnerable_pytorch_version_for("2.2.3foobar", 2, 2, 3) is True
 
