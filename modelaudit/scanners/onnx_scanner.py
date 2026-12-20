@@ -6,8 +6,10 @@ import ntpath
 import os
 import re
 import stat
+from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from io import BytesIO
 from itertools import chain
 from pathlib import Path
 from typing import Any, BinaryIO, ClassVar
@@ -234,10 +236,21 @@ class _OnnxNetworkDetectorSection:
     field_count: int
     metadata_owned: bool
 
+    def annotate(self, finding: dict[str, Any], path: str) -> dict[str, Any]:
+        annotated = {
+            **finding,
+            "onnx_detector_input": self.name,
+            "onnx_detector_context": path,
+            "onnx_detector_field_count": self.field_count,
+            "onnx_metadata_owned": self.metadata_owned,
+        }
+        if self.metadata_owned:
+            annotated["context"] = f"{path}:metadata_props"
+        return annotated
+
 
 @dataclass(frozen=True)
 class _OnnxNetworkDetectorInput:
-    data: bytes
     sections: tuple[_OnnxNetworkDetectorSection, ...]
     field_count: int
     metadata_field_count: int
@@ -246,79 +259,62 @@ class _OnnxNetworkDetectorInput:
     truncation_reason: str | None
 
 
+@dataclass(kw_only=True)
 class _OnnxNetworkTextCollector:
-    def __init__(
-        self,
-        *,
-        max_bytes: int,
-        max_fields: int,
-        check_interrupted: Callable[[], None],
-    ) -> None:
-        self._chunks: list[bytes] = []
-        self._metadata_chunks: list[bytes] = []
-        self._structural_chunks: list[bytes] = []
-        self._max_bytes = max_bytes
-        self._max_fields = max_fields
-        self._check_interrupted = check_interrupted
-        self._byte_count = 0
-        self._visited_field_count = 0
-        self._field_count = 0
-        self._metadata_field_count = 0
-        self._structural_field_count = 0
-        self._metadata_chunk_entries: list[tuple[str, bytes]] = []
-        self._omitted_field_count = 0
-        self._truncated = False
-        self._truncation_reason: str | None = None
-        self._metadata_props: dict[tuple[str, int], dict[str, str]] = {}
+    max_bytes: int
+    max_fields: int
+    check_interrupted: Callable[[], None]
+    _structural: BytesIO = field(default_factory=BytesIO, init=False)
+    _structural_fields: int = field(default=0, init=False)
+    _metadata_chunk_entries: list[tuple[str, bytes]] = field(default_factory=list, init=False)
+    _metadata_props: dict[tuple[str, int], dict[str, str]] = field(default_factory=dict, init=False)
+    _byte_count: int = field(default=0, init=False)
+    _visited_field_count: int = field(default=0, init=False)
+    _omitted_field_count: int = field(default=0, init=False)
+    _truncation_reason: str | None = field(default=None, init=False)
 
     def is_truncated(self) -> bool:
-        return self._truncated
-
-    def check_interrupted(self) -> None:
-        self._check_interrupted()
+        return self._truncation_reason is not None
 
     def visit_field(self) -> bool:
         self.check_interrupted()
-        if self._visited_field_count >= self._max_fields:
+        if self._visited_field_count >= self.max_fields:
             self.omit()
             return False
         self._visited_field_count += 1
         return True
 
-    def visit_message(self) -> bool:
-        return self.visit_field()
-
     def add(self, label: str, value: Any, *, field_visited: bool = False) -> None:
         self.check_interrupted()
-        if value is None:
-            return
-        if isinstance(value, (str, bytes)) and not value:
+        if value is None or (isinstance(value, (str, bytes)) and not value):
             return
         if not field_visited and not self.visit_field():
             return
-        label_bytes = label.encode("utf-8", errors="surrogatepass")
-        entry_overhead = len(label_bytes) + len(b": \n")
-        remaining_bytes = self._max_bytes - self._byte_count - entry_overhead
-        value_bytes = _onnx_network_text_value_bytes(value, max_bytes=remaining_bytes)
-        if value_bytes is None:
-            self._truncated = True
-            self._truncation_reason = self._truncation_reason or "text_field_budget_exceeded"
-            self._omitted_field_count += 1
+
+        prefix = label.encode("utf-8", errors="surrogatepass") + b": "
+        remaining = self.max_bytes - self._byte_count - len(prefix) - 1  # newline
+        if remaining <= 0 or (isinstance(value, (str, bytes)) and len(value) > remaining):
+            self.omit()
+            return
+        if isinstance(value, str):
+            value_bytes = value.encode("utf-8", errors="surrogatepass")
+        elif isinstance(value, bytes):
+            value_bytes = value
+        else:
+            return
+        if len(value_bytes) > remaining:
+            self.omit()
             return
         if not value_bytes:
             return
-        entry = label_bytes + b": " + value_bytes + b"\n"
-        self._chunks.append(entry)
-        if _is_onnx_metadata_text_label(label):
-            self._metadata_chunks.append(entry)
+        entry = prefix + value_bytes + b"\n"
+        if ".metadata_props[" in label:
             self._metadata_chunk_entries.append((label, entry))
-            self._metadata_field_count += 1
             self._record_metadata_prop(label, value)
         else:
-            self._structural_chunks.append(entry)
-            self._structural_field_count += 1
+            self._structural.write(entry)
+            self._structural_fields += 1
         self._byte_count += len(entry)
-        self._field_count += 1
 
     def _record_metadata_prop(self, label: str, value: Any) -> None:
         if not isinstance(value, str):
@@ -329,18 +325,13 @@ class _OnnxNetworkTextCollector:
         entry_key = (match.group("prefix"), int(match.group("index")))
         self._metadata_props.setdefault(entry_key, {})[match.group("field")] = value
 
-    def metadata_prop_entries(self) -> list[tuple[str, int, str, str]]:
-        entries: list[tuple[str, int, str, str]] = []
+    def metadata_prop_entries(self) -> Iterable[tuple[str, int, str, str]]:
         for prefix, index in sorted(self._metadata_props):
-            fields = self._metadata_props[(prefix, index)]
-            key = fields.get("key")
-            value = fields.get("value")
-            if key is not None and value is not None:
-                entries.append((prefix, index, key, value))
-        return entries
+            fields = self._metadata_props[prefix, index]
+            if "key" in fields and "value" in fields:
+                yield prefix, index, fields["key"], fields["value"]
 
     def omit(self, reason: str = "text_field_budget_exceeded") -> None:
-        self._truncated = True
         self._truncation_reason = self._truncation_reason or reason
         self._omitted_field_count += 1
 
@@ -350,73 +341,29 @@ class _OnnxNetworkTextCollector:
         metadata_data_sections: tuple[tuple[frozenset[str], bytes], ...] = (),
     ) -> _OnnxNetworkDetectorInput:
         sections: list[_OnnxNetworkDetectorSection] = []
-        if self._structural_chunks:
+        if self._structural_fields:
             sections.append(
                 _OnnxNetworkDetectorSection(
-                    name="structured_text_fields",
-                    data=b"".join(self._structural_chunks),
-                    field_count=self._structural_field_count,
-                    metadata_owned=False,
+                    "structured_text_fields", self._structural.getvalue(), self._structural_fields, metadata_owned=False
                 )
             )
-        if self._metadata_chunks:
-            metadata_data_labels: set[str] = set()
-            for labels, metadata_data in metadata_data_sections:
-                metadata_data_labels.update(labels)
-                sections.append(
-                    _OnnxNetworkDetectorSection(
-                        name="metadata_props",
-                        data=metadata_data,
-                        field_count=len(labels),
-                        metadata_owned=True,
-                    )
-                )
-            metadata_text_chunks = [
-                entry for label, entry in self._metadata_chunk_entries if label not in metadata_data_labels
-            ]
-            if metadata_data_sections and not metadata_text_chunks:
-                metadata_text_data = b""
-            else:
-                metadata_text_data = b"".join(metadata_text_chunks or self._metadata_chunks)
-            if metadata_text_data:
-                section_name = "metadata_text_fields" if metadata_data_sections else "metadata_props"
-                field_count = len(metadata_text_chunks) if metadata_data_sections else self._metadata_field_count
-                sections.append(
-                    _OnnxNetworkDetectorSection(
-                        name=section_name,
-                        data=metadata_text_data,
-                        field_count=field_count,
-                        metadata_owned=True,
-                    )
-                )
+        # Complete key/value pairs use protobuf-owned sections. Keep any remaining metadata as text.
+        covered: set[str] = set()
+        for labels, data in metadata_data_sections:
+            covered.update(labels)
+            sections.append(_OnnxNetworkDetectorSection("metadata_props", data, len(labels), metadata_owned=True))
+        remaining = [entry for label, entry in self._metadata_chunk_entries if label not in covered]
+        if remaining:
+            name = "metadata_text_fields" if metadata_data_sections else "metadata_props"
+            sections.append(_OnnxNetworkDetectorSection(name, b"".join(remaining), len(remaining), metadata_owned=True))
         return _OnnxNetworkDetectorInput(
-            data=b"".join(self._chunks),
             sections=tuple(sections),
-            field_count=self._field_count,
-            metadata_field_count=self._metadata_field_count,
+            field_count=self._structural_fields + len(self._metadata_chunk_entries),
+            metadata_field_count=len(self._metadata_chunk_entries),
             omitted_field_count=self._omitted_field_count,
-            truncated=self._truncated,
+            truncated=self.is_truncated(),
             truncation_reason=self._truncation_reason,
         )
-
-
-def _onnx_network_text_value_bytes(value: Any, *, max_bytes: int) -> bytes | None:
-    if max_bytes <= 0:
-        return None
-    if value is None:
-        return b""
-    if isinstance(value, bytes):
-        if len(value) > max_bytes:
-            return None
-        return value
-    if isinstance(value, str):
-        if len(value) > max_bytes:
-            return None
-        value_bytes = value.encode("utf-8", errors="surrogatepass")
-        if len(value_bytes) > max_bytes:
-            return None
-        return value_bytes
-    return b""
 
 
 def _network_communication_max_findings(config: dict[str, Any] | None) -> int | None:
@@ -462,10 +409,6 @@ def _network_finding_limit_payload(
     }
 
 
-def _is_onnx_metadata_text_label(label: str) -> bool:
-    return ".metadata_props[" in label
-
-
 def _onnx_proto_field_is_repeated(proto_field: Any) -> bool:
     is_repeated = getattr(proto_field, "is_repeated", None)
     if is_repeated is not None:
@@ -484,15 +427,10 @@ def _collect_onnx_network_detector_input(
         check_interrupted=check_interrupted,
     )
     _collect_onnx_proto_text_fields(collector, model, "model")
-    metadata_props = collector.metadata_prop_entries()
-    metadata_data_sections = _onnx_metadata_props_detector_sections(
-        model,
-        metadata_props,
-        max_bytes=_ONNX_NETWORK_TEXT_MAX_BYTES,
+    sections = _onnx_metadata_props_detector_sections(
+        model, collector.metadata_prop_entries(), max_bytes=collector.max_bytes
     )
-    return collector.finish(
-        metadata_data_sections=metadata_data_sections,
-    )
+    return collector.finish(metadata_data_sections=sections)
 
 
 def _onnx_metadata_props_detector_sections(
@@ -501,12 +439,9 @@ def _onnx_metadata_props_detector_sections(
     *,
     max_bytes: int,
 ) -> tuple[tuple[frozenset[str], bytes], ...]:
-    metadata_entries = list(metadata_props)
-    if not metadata_entries:
-        return ()
     candidate_entries: list[tuple[str, int, str, str]] = []
     estimated_bytes = 0
-    for prefix, index, key, value in metadata_entries:
+    for prefix, index, key, value in metadata_props:
         value_with_boundary = value + "\n"
         entry_bytes = len(key.encode("utf-8", errors="surrogatepass")) + len(
             value_with_boundary.encode("utf-8", errors="surrogatepass")
@@ -604,13 +539,11 @@ def _collect_onnx_proto_text_fields(
         if repeated_field:
             for index, item in enumerate(value):
                 item_label = f"{field_label}[{index}]"
+                if not collector.visit_field():
+                    return
                 if proto_field.type == proto_field.TYPE_MESSAGE:
-                    if not collector.visit_message():
-                        return
                     _collect_onnx_proto_text_fields(collector, item, item_label, depth=depth + 1)
-                elif proto_field.type in {proto_field.TYPE_BYTES, proto_field.TYPE_STRING}:
-                    if not collector.visit_field():
-                        return
+                else:
                     collector.add(item_label, item, field_visited=True)
                 if collector.is_truncated():
                     return
@@ -618,7 +551,7 @@ def _collect_onnx_proto_text_fields(
         if proto_field.type == proto_field.TYPE_MESSAGE:
             if not _onnx_has_singular_field(message, proto_field.name):
                 continue
-            if not collector.visit_message():
+            if not collector.visit_field():
                 return
             _collect_onnx_proto_text_fields(collector, value, field_label, depth=depth + 1)
         elif proto_field.type in {proto_field.TYPE_BYTES, proto_field.TYPE_STRING}:
@@ -716,55 +649,42 @@ def _custom_operator_values_hash(*values: str) -> str:
 @dataclass
 class _CustomOperatorAggregate:
     occurrence_count: int = 0
-    operator_samples: list[str] = field(default_factory=list)
-    operator_identities: list[dict[str, str]] = field(default_factory=list)
+    # Preserve insertion order for display while deduplicating by the appropriate key.
+    operator_samples: dict[str, None] = field(default_factory=dict)
+    operator_identities: dict[tuple[str, str, str], dict[str, str]] = field(default_factory=dict)
     representative_nodes: list[dict[str, str]] = field(default_factory=list)
     operator_samples_truncated: bool = False
     operator_identities_truncated: bool = False
-    _operator_sample_seen: set[str] = field(default_factory=set)
-    _operator_identity_seen: set[tuple[str, str, str]] = field(default_factory=set)
 
     def add_node(self, node: Any) -> None:
         self.occurrence_count += 1
-        raw_op_type = str(getattr(node, "op_type", "") or "")
-        raw_domain = str(getattr(node, "domain", "") or "")
-        raw_overload = str(getattr(node, "overload", "") or "")
-        op_type = _bounded_custom_operator_value(raw_op_type)
-        domain = _bounded_custom_operator_value(raw_domain)
-        overload = _bounded_custom_operator_value(raw_overload)
-        if op_type not in self._operator_sample_seen:
+        # Some protobuf backends expose invalid UTF-8 strings as bytes.
+        identity = (
+            str(getattr(node, "domain", "") or ""),
+            str(getattr(node, "op_type", "") or ""),
+            str(getattr(node, "overload", "") or ""),
+        )
+        domain, op_type, overload = map(_bounded_custom_operator_value, identity)
+        if op_type not in self.operator_samples:
             if len(self.operator_samples) < _ONNX_CUSTOM_OPERATOR_SAMPLE_LIMIT:
-                self.operator_samples.append(op_type)
-                self._operator_sample_seen.add(op_type)
+                self.operator_samples[op_type] = None
             else:
                 self.operator_samples_truncated = True
-
-        operator_identity = (raw_domain, raw_op_type, raw_overload)
-        if operator_identity not in self._operator_identity_seen:
+        if identity not in self.operator_identities:
             if len(self.operator_identities) < _ONNX_CUSTOM_OPERATOR_SAMPLE_LIMIT:
-                self._operator_identity_seen.add(operator_identity)
-                self.operator_identities.append(
-                    {
-                        "domain": domain,
-                        "op_type": op_type,
-                        "overload": overload,
-                        "operator_identity_hash": _custom_operator_values_hash(
-                            raw_domain,
-                            raw_op_type,
-                            raw_overload,
-                        ),
-                    }
-                )
+                self.operator_identities[identity] = {
+                    "domain": domain,
+                    "op_type": op_type,
+                    "overload": overload,
+                    "operator_identity_hash": _custom_operator_values_hash(*identity),
+                }
             else:
                 self.operator_identities_truncated = True
 
         if len(self.representative_nodes) >= _ONNX_CUSTOM_OPERATOR_REPRESENTATIVE_LIMIT:
             return
 
-        node_summary = {
-            "op_type": op_type,
-            "domain": domain,
-        }
+        node_summary = {"op_type": op_type, "domain": domain}
         node_name = _bounded_custom_operator_value(getattr(node, "name", ""))
         if node_name:
             node_summary["name"] = node_name
@@ -772,24 +692,40 @@ class _CustomOperatorAggregate:
             node_summary["overload"] = overload
         self.representative_nodes.append(node_summary)
 
-    def details(self, *, domain: str, security_note: str, check_consolidation_key: str | None = None) -> dict[str, Any]:
+    def details(self, key: tuple[str, ...]) -> dict[str, Any]:
+        domain = key[0]
+        digest = _custom_operator_values_hash(*key)
+        kind = "domain" if len(key) == 1 else "identity"
         details: dict[str, Any] = {
             "domain": domain,
             "occurrence_count": self.occurrence_count,
-            "operator_samples": self.operator_samples,
+            "operator_samples": list(self.operator_samples),
             "operator_samples_truncated": self.operator_samples_truncated,
-            "operator_identities": self.operator_identities,
+            "operator_identities": list(self.operator_identities.values()),
             "operator_identities_truncated": self.operator_identities_truncated,
-            "distinct_operator_identity_count": len(self._operator_identity_seen),
+            "distinct_operator_identity_count": len(self.operator_identities),
             "distinct_operator_identity_count_truncated": self.operator_identities_truncated,
             "representative_nodes": self.representative_nodes,
             "representative_nodes_truncated": self.occurrence_count > len(self.representative_nodes),
-            "security_note": security_note,
+            "security_note": (
+                "Custom operators may depend on external operator implementations. "
+                "ONNX files cannot execute code - risk is in runtime environment if malicious "
+                "operators are installed. Verify operator packages before installation."
+            ),
+            "check_consolidation_key": f"onnx_custom_operator_{kind}:{digest}",
         }
-        if check_consolidation_key:
-            details["check_consolidation_key"] = check_consolidation_key
-        if self.operator_samples:
-            details["op_type"] = self.operator_samples[0]
+        if len(key) == 1:
+            if self.operator_samples:
+                details["op_type"] = next(iter(self.operator_samples))
+            details["domain_hash"] = digest
+        else:
+            _, op_type, overload = key
+            details.update(
+                op_type=op_type,
+                overload=overload,
+                operator_identity_hash=digest,
+                operator_identity={"domain": domain, "op_type": op_type, "overload": overload},
+            )
         return details
 
 
@@ -802,6 +738,12 @@ class _OnnxExternalLocationAggregate:
         self.occurrence_count += 1
         if len(self.tensor_samples) < 5:
             self.tensor_samples.append(tensor_name)
+
+    def counts(self) -> dict[str, Any]:
+        return {"affected_tensor_count": self.occurrence_count, "sample_tensors": self.tensor_samples}
+
+    def reference(self, location: str) -> dict[str, Any]:
+        return {"tensor": self.tensor_samples[0], "file": location, **self.counts()}
 
 
 @dataclass(frozen=True)
@@ -961,18 +903,6 @@ def _iter_model_external_data_tensor_groups(
         for attribute in getattr(function, "attribute_proto", []):
             _check_onnx_traversal_interrupted(interrupt_check)
             yield _iter_attribute_external_data_tensors(attribute, interrupt_check)
-
-
-def _model_has_external_data(
-    model: Any,
-    interrupt_check: Callable[[], None] | None = None,
-) -> bool:
-    """Return True when an ONNX model declares tensors stored in external_data."""
-    for tensors in _iter_model_external_data_tensor_groups(model, interrupt_check):
-        for tensor in tensors:
-            if int(getattr(tensor, "data_location", 0)) == 1:
-                return True
-    return False
 
 
 def _jit_finding_type(finding: Any) -> Any:
@@ -2006,25 +1936,37 @@ def _suppressed_onnx_format_integrity_failure(result: ScanResult) -> bool:
     )
 
 
-def _mark_onnx_schema_incomplete(
+def _add_coverage_gap(
     result: ScanResult,
     path: str,
     *,
+    name: str,
     message: str,
     details: dict[str, Any],
+    reason: str = ONNX_STRUCTURE_INCONCLUSIVE_REASON,
+    severity: IssueSeverity = IssueSeverity.INFO,
 ) -> None:
-    _mark_inconclusive_scan_result(result, ONNX_SCHEMA_INCONCLUSIVE_REASON)
+    """Pair an incomplete-coverage check with its fail-closed scan outcome."""
+    _mark_inconclusive_scan_result(result, reason)
     result.add_check(
-        name="ONNX Schema Validation",
+        name=name,
         passed=False,
         message=message,
-        severity=IssueSeverity.INFO,
+        severity=severity,
         location=path,
         rule_code="S902",
-        details={
-            "schema_validation_reason": ONNX_SCHEMA_INCONCLUSIVE_REASON,
-            **details,
-        },
+        details={"scan_outcome_reason": reason, **details},
+    )
+
+
+def _report_recursion_limit(result: ScanResult, path: str, error: RecursionError) -> None:
+    _add_coverage_gap(
+        result,
+        path,
+        name="ONNX Graph Traversal",
+        message="ONNX graph inspection reached the recursion limit",
+        severity=IssueSeverity.CRITICAL,
+        details={"analysis_incomplete": True, "exception_type": type(error).__name__, "exception": str(error)},
     )
 
 
@@ -2038,16 +1980,13 @@ def _mark_onnx_result_reporting_incomplete(
     """Fail closed when bounded result aggregation omits attacker-controlled groups."""
     if omitted_count <= 0:
         return
-    _mark_inconclusive_scan_result(result, ONNX_RESULT_REPORTING_INCONCLUSIVE_REASON)
-    result.add_check(
+    _add_coverage_gap(
+        result,
+        path,
+        reason=ONNX_RESULT_REPORTING_INCONCLUSIVE_REASON,
         name="ONNX Result Reporting Coverage",
-        passed=False,
         message=f"ONNX {section} results exceeded the bounded reporting budget; analysis incomplete",
-        severity=IssueSeverity.INFO,
-        location=path,
-        rule_code="S902",
         details={
-            "scan_outcome_reason": ONNX_RESULT_REPORTING_INCONCLUSIVE_REASON,
             "section": section,
             "omitted_count": omitted_count,
             "max_distinct_groups": _ONNX_RESULT_MAX_DISTINCT_GROUPS,
@@ -2105,9 +2044,7 @@ class OnnxScanner(BaseScanner):
             severity=IssueSeverity.INFO,
             location=path,
             details={
-                "md5": None,
-                "sha256": None,
-                "sha512": None,
+                **hashes,
                 "file_size": file_size,
                 "hash_calculation_skipped": True,
                 "max_hash_bytes": max_hash_bytes,
@@ -2117,53 +2054,103 @@ class OnnxScanner(BaseScanner):
         result.metadata["file_hashes"] = hashes
         result.metadata["file_size"] = file_size
 
-    def _mark_structure_parse_coverage_gaps(
+    def _validate_schema(
         self,
-        result: ScanResult,
+        model: Any,
         path: str,
+        result: ScanResult,
         *,
-        state: _OnnxStructureParseState,
+        file_backed: bool,
+        check_model: Any,
+        external_data_present: bool,
     ) -> None:
-        if not state.coverage_gaps:
-            return
-        _mark_inconclusive_scan_result(result, ONNX_STRUCTURE_INCONCLUSIVE_REASON)
+        """Only invoke the ONNX checker on a complete in-memory model without external data."""
+        details: dict[str, Any] = {
+            "schema_validation_reason": ONNX_SCHEMA_INCONCLUSIVE_REASON,
+            "checker_available": callable(check_model),
+        }
+        if not callable(check_model):
+            message = "ONNX schema checker is unavailable; analysis incomplete"
+        elif file_backed:
+            message = "ONNX schema validation unavailable for bounded file-backed structure; analysis incomplete"
+            details.update(
+                file_backed_structure=True,
+                parse_mode="file_backed_structure",
+                external_data_present=external_data_present,
+                reason="file_backed_structure_not_full_model_proto",
+            )
+        elif external_data_present:
+            message = "ONNX schema validation skipped for external-data model; analysis incomplete"
+            details["external_data_present"] = True
+        else:
+            try:
+                self.check_interrupted()
+                check_model(model)
+                self.check_interrupted()
+            except Exception as e:
+                error = redact_untrusted_error_message(e)
+                message = f"ONNX schema validation failed; analysis incomplete: {error}"
+                details.update(exception=error, exception_type=type(e).__name__)
+            else:
+                result.add_check(
+                    name="ONNX Schema Validation", passed=True, message="ONNX schema validation passed", location=path
+                )
+                return
+
+        _mark_inconclusive_scan_result(result, ONNX_SCHEMA_INCONCLUSIVE_REASON)
         result.add_check(
-            name="ONNX Structure Parse Coverage",
+            name="ONNX Schema Validation",
             passed=False,
-            message="ONNX structural parser skipped or encountered protobuf fields outside complete coverage",
+            message=message,
             severity=IssueSeverity.INFO,
             location=path,
             rule_code="S902",
-            details={
-                "scan_outcome_reason": ONNX_STRUCTURE_INCONCLUSIVE_REASON,
-                **state.metadata(),
-            },
+            details=details,
         )
 
-    def _mark_in_memory_unknown_fields(
-        self,
-        result: ScanResult,
-        path: str,
-        *,
-        unknown_field_bytes_discarded: int,
-    ) -> None:
-        _mark_inconclusive_scan_result(result, ONNX_STRUCTURE_INCONCLUSIVE_REASON)
-        result.add_check(
-            name="ONNX Structure Parse Coverage",
-            passed=False,
-            message="ONNX protobuf contains fields outside the installed schema; analysis incomplete",
-            severity=IssueSeverity.INFO,
-            location=path,
-            rule_code="S902",
-            details={
-                "scan_outcome_reason": ONNX_STRUCTURE_INCONCLUSIVE_REASON,
-                "parse_mode": "in_memory_model_proto",
-                "coverage_gaps": {"unknown_protobuf_fields": 1},
-                "unknown_field_count": 1,
-                "unknown_field_bytes_discarded": unknown_field_bytes_discarded,
-                "unknown_field_detection": "discard_unknown_fields_byte_size",
-            },
-        )
+    def _report_parse_gap(self, result: ScanResult, path: str, error: Exception, details: dict[str, Any]) -> bool:
+        reason = error.reason if isinstance(error, _OnnxStructureParseError) else ""
+        if reason:
+            details["coverage_gap"] = reason
+
+        if self._is_tentative_protobuf_route():
+            result.scanner_name = "unknown"
+            result.metadata["tentative_protobuf_candidate_unanalyzed"] = "onnx_parse_failed"
+            _add_coverage_gap(
+                result,
+                path,
+                reason=ONNX_TENTATIVE_CANDIDATE_PARSE_INCOMPLETE_REASON,
+                name="ONNX Candidate Analysis",
+                message=f"ONNX tentative candidate parsing failed; analysis incomplete: {error}",
+                details={**details, "analysis_incomplete": True},
+            )
+            return True
+
+        if isinstance(error, RecursionError):
+            _report_recursion_limit(result, path, error)
+            return True
+
+        exhausted = reason.endswith(("_limit_exceeded", "_budget_exceeded"))
+        if exhausted or reason in {
+            "source_changed_before_parse",
+            "source_changed_during_parse",
+            "source_identity_unavailable",
+        }:
+            _add_coverage_gap(
+                result,
+                path,
+                name="ONNX Structure Parse Coverage",
+                message=f"ONNX structural parsing stopped before completion; analysis incomplete: {error}",
+                details={
+                    **details,
+                    "analysis_incomplete": True,
+                    "safety_budget_exhausted": exhausted,
+                    "source_changed": reason.startswith("source_changed_"),
+                },
+            )
+            return True
+
+        return False
 
     def scan(self, path: str) -> ScanResult:
         result = self._run_preflight_checks(path)
@@ -2173,17 +2160,13 @@ class OnnxScanner(BaseScanner):
         try:
             source_stat = os.stat(path)
         except OSError as e:
-            _mark_inconclusive_scan_result(result, ONNX_STRUCTURE_INCONCLUSIVE_REASON)
-            result.add_check(
+            _add_coverage_gap(
+                result,
+                path,
                 name="ONNX File Stability",
-                passed=False,
                 message=f"Unable to stat ONNX source before scanning; analysis incomplete: {e}",
-                severity=IssueSeverity.INFO,
-                location=path,
-                rule_code="S902",
                 details={
                     "analysis_incomplete": True,
-                    "scan_outcome_reason": ONNX_STRUCTURE_INCONCLUSIVE_REASON,
                     "coverage_gap": "source_identity_unavailable",
                     "exception": str(e),
                     "exception_type": type(e).__name__,
@@ -2209,19 +2192,13 @@ class OnnxScanner(BaseScanner):
                 result.bytes_scanned = file_size
                 result.scanner_name = "unknown"
                 result.metadata["tentative_protobuf_candidate_unanalyzed"] = "onnx_dependency_unavailable"
-                _mark_inconclusive_scan_result(result, ONNX_TENTATIVE_CANDIDATE_UNAVAILABLE_REASON)
-                result.add_check(
+                _add_coverage_gap(
+                    result,
+                    path,
+                    reason=ONNX_TENTATIVE_CANDIDATE_UNAVAILABLE_REASON,
                     name="ONNX Candidate Analysis",
-                    passed=False,
                     message="ONNX analysis dependency is unavailable for an ambiguous protobuf model candidate",
-                    severity=IssueSeverity.INFO,
-                    location=path,
-                    details={
-                        "required_package": "onnx",
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": ONNX_TENTATIVE_CANDIDATE_UNAVAILABLE_REASON,
-                    },
-                    rule_code="S902",
+                    details={"required_package": "onnx", "analysis_incomplete": True},
                 )
                 _finish_scan_result(result)
                 return result
@@ -2296,8 +2273,7 @@ class OnnxScanner(BaseScanner):
 
             # Check for interrupts before starting the potentially long-running load.
             self.check_interrupted()
-            file_backed_parse_state: _OnnxStructureParseState | None = None
-            in_memory_unknown_field_bytes_discarded = 0
+            discarded_unknown_bytes = 0
             model: Any
             if model_data is None:
                 model, file_backed_parse_state = _load_onnx_structure_file_backed(
@@ -2310,188 +2286,85 @@ class OnnxScanner(BaseScanner):
             else:
                 model = onnx.load_model_from_string(model_data)
                 result.metadata["onnx_structure_parse"] = {"parse_mode": "in_memory_model_proto"}
-                in_memory_unknown_field_bytes_discarded = _discard_onnx_unknown_field_bytes(model)
+                discarded_unknown_bytes = _discard_onnx_unknown_field_bytes(model)
             # Check for interrupts after loading completes.
             self.check_interrupted()
             result.bytes_scanned = file_size
-        except KeyboardInterrupt:
-            # Re-raise keyboard interrupt for graceful shutdown
-            raise
-        except Exception as e:  # pragma: no cover - unexpected parse errors
+            has_graph = _onnx_has_singular_field(model, "graph")
+            check_model = getattr(getattr(onnx, "checker", None), "check_model", None)
+            # Traverse tensors within the parsing guard. The bounded parser can
+            # finish even when too little Python stack remains for graph traversal.
+            external_data_present = (
+                has_graph
+                and model.ir_version > 0
+                and callable(check_model)
+                and any(
+                    int(getattr(tensor, "data_location", 0)) == 1
+                    for tensors in _iter_model_external_data_tensor_groups(model, self.check_interrupted)
+                    for tensor in tensors
+                )
+            )
+        except Exception as error:
             result.bytes_scanned = file_size
-            parse_error_details = {"exception": str(e), "exception_type": type(e).__name__}
-            if isinstance(e, _OnnxStructureParseError):
-                parse_error_details["coverage_gap"] = e.reason
-            if self._is_tentative_protobuf_route():
-                result.scanner_name = "unknown"
-                result.metadata["tentative_protobuf_candidate_unanalyzed"] = "onnx_parse_failed"
-                _mark_inconclusive_scan_result(result, ONNX_TENTATIVE_CANDIDATE_PARSE_INCOMPLETE_REASON)
+            details: dict[str, Any] = {"exception": str(error), "exception_type": type(error).__name__}
+            if not self._report_parse_gap(result, path, error, details):
                 result.add_check(
-                    name="ONNX Candidate Analysis",
+                    name="ONNX Model Parsing",
                     passed=False,
-                    message=f"ONNX tentative candidate parsing failed; analysis incomplete: {e}",
-                    severity=IssueSeverity.INFO,
+                    message=f"Error parsing ONNX model: {error}",
+                    severity=IssueSeverity.CRITICAL,
                     location=path,
-                    details={
-                        **parse_error_details,
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": ONNX_TENTATIVE_CANDIDATE_PARSE_INCOMPLETE_REASON,
-                    },
-                    rule_code="S902",
+                    details=details,
                 )
-                _finish_scan_result(result)
-                return result
-            parse_error_reason = e.reason if isinstance(e, _OnnxStructureParseError) else None
-            # Return whether a parser failure is an implementation resource bound.
-            safety_budget_exhausted = parse_error_reason is not None and parse_error_reason.endswith(
-                ("_limit_exceeded", "_budget_exceeded")
-            )
-            source_identity_incomplete = parse_error_reason in {
-                "source_changed_before_parse",
-                "source_changed_during_parse",
-                "source_identity_unavailable",
-            }
-            if safety_budget_exhausted or source_identity_incomplete:
-                _mark_inconclusive_scan_result(result, ONNX_STRUCTURE_INCONCLUSIVE_REASON)
-                result.add_check(
-                    name="ONNX Structure Parse Coverage",
-                    passed=False,
-                    message=f"ONNX structural parsing stopped before completion; analysis incomplete: {e}",
-                    severity=IssueSeverity.INFO,
-                    location=path,
-                    rule_code="S902",
-                    details={
-                        **parse_error_details,
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": ONNX_STRUCTURE_INCONCLUSIVE_REASON,
-                        "safety_budget_exhausted": safety_budget_exhausted,
-                        "source_changed": (parse_error_reason or "").startswith("source_changed_"),
-                    },
-                )
-                _finish_scan_result(result)
-                return result
-            result.add_check(
-                name="ONNX Model Parsing",
-                passed=False,
-                message=f"Error parsing ONNX model: {e}",
-                severity=IssueSeverity.CRITICAL,
-                location=path,
-                details=parse_error_details,
-            )
             result.finish(success=False)
             return result
 
-        has_graph = _onnx_has_singular_field(model, "graph")
-        if model.ir_version <= 0 or not has_graph:
-            if self._is_tentative_protobuf_route() and not has_graph:
-                result.scanner_name = "unknown"
-                result.metadata["tentative_protobuf_candidate_rejected"] = True
-                result.finish(success=True)
-                return result
-            if file_backed_parse_state is not None:
-                self._mark_structure_parse_coverage_gaps(result, path, state=file_backed_parse_state)
-            elif in_memory_unknown_field_bytes_discarded:
-                result.metadata["onnx_structure_parse"] = {
-                    "parse_mode": "in_memory_model_proto",
+        if not has_graph and self._is_tentative_protobuf_route():
+            result.scanner_name = "unknown"
+            result.metadata["tentative_protobuf_candidate_rejected"] = True
+            result.finish(success=True)
+            return result
+
+        parse_metadata = result.metadata["onnx_structure_parse"]
+        if discarded_unknown_bytes:
+            parse_metadata.update(
+                {
                     "coverage_gaps": {"unknown_protobuf_fields": 1},
                     "unknown_field_count": 1,
-                    "unknown_field_bytes_discarded": in_memory_unknown_field_bytes_discarded,
+                    "unknown_field_bytes_discarded": discarded_unknown_bytes,
                     "unknown_field_detection": "discard_unknown_fields_byte_size",
                 }
-                self._mark_in_memory_unknown_fields(
-                    result,
-                    path,
-                    unknown_field_bytes_discarded=in_memory_unknown_field_bytes_discarded,
-                )
-            _mark_inconclusive_scan_result(result, ONNX_STRUCTURE_INCONCLUSIVE_REASON)
-            result.add_check(
-                name="ONNX Structure Validation",
-                passed=False,
-                message="Parsed ONNX payload is missing required model structure; analysis incomplete",
-                severity=IssueSeverity.INFO,
-                location=path,
-                rule_code="S902",
-                details={
-                    "scan_outcome_reason": ONNX_STRUCTURE_INCONCLUSIVE_REASON,
-                    "ir_version": model.ir_version,
-                    "has_graph": has_graph,
-                },
             )
-        elif file_backed_parse_state is not None:
-            self._mark_structure_parse_coverage_gaps(result, path, state=file_backed_parse_state)
-        elif in_memory_unknown_field_bytes_discarded:
-            result.metadata["onnx_structure_parse"] = {
-                "parse_mode": "in_memory_model_proto",
-                "coverage_gaps": {"unknown_protobuf_fields": 1},
-                "unknown_field_count": 1,
-                "unknown_field_bytes_discarded": in_memory_unknown_field_bytes_discarded,
-                "unknown_field_detection": "discard_unknown_fields_byte_size",
-            }
-            self._mark_in_memory_unknown_fields(
+        if parse_metadata.get("coverage_gaps"):
+            _add_coverage_gap(
                 result,
                 path,
-                unknown_field_bytes_discarded=in_memory_unknown_field_bytes_discarded,
+                name="ONNX Structure Parse Coverage",
+                message=(
+                    "ONNX protobuf contains fields outside the installed schema; analysis incomplete"
+                    if discarded_unknown_bytes
+                    else "ONNX structural parser skipped or encountered protobuf fields outside complete coverage"
+                ),
+                details=parse_metadata,
             )
 
-        if model.ir_version > 0 and has_graph:
-            checker = getattr(onnx, "checker", None)
-            check_model = getattr(checker, "check_model", None)
-            if not callable(check_model):
-                _mark_onnx_schema_incomplete(
-                    result,
-                    path,
-                    message="ONNX schema checker is unavailable; analysis incomplete",
-                    details={"checker_available": False},
-                )
-            elif model_data is None:
-                _mark_onnx_schema_incomplete(
-                    result,
-                    path,
-                    message="ONNX schema validation unavailable for bounded file-backed structure; analysis incomplete",
-                    details={
-                        "checker_available": True,
-                        "file_backed_structure": True,
-                        "parse_mode": "file_backed_structure",
-                        "external_data_present": _model_has_external_data(model, self.check_interrupted),
-                        "reason": "file_backed_structure_not_full_model_proto",
-                    },
-                )
-            elif _model_has_external_data(model, self.check_interrupted):
-                _mark_onnx_schema_incomplete(
-                    result,
-                    path,
-                    message="ONNX schema validation skipped for external-data model; analysis incomplete",
-                    details={
-                        "checker_available": True,
-                        "external_data_present": True,
-                    },
-                )
-            else:
-                try:
-                    self.check_interrupted()
-                    check_model(model)
-                    self.check_interrupted()
-                except KeyboardInterrupt:
-                    raise
-                except Exception as e:
-                    redacted_error = redact_untrusted_error_message(e)
-                    _mark_onnx_schema_incomplete(
-                        result,
-                        path,
-                        message=f"ONNX schema validation failed; analysis incomplete: {redacted_error}",
-                        details={
-                            "checker_available": True,
-                            "exception": redacted_error,
-                            "exception_type": type(e).__name__,
-                        },
-                    )
-                else:
-                    result.add_check(
-                        name="ONNX Schema Validation",
-                        passed=True,
-                        message="ONNX schema validation passed",
-                        location=path,
-                    )
+        if model.ir_version <= 0 or not has_graph:
+            _add_coverage_gap(
+                result,
+                path,
+                name="ONNX Structure Validation",
+                message="Parsed ONNX payload is missing required model structure; analysis incomplete",
+                details={"ir_version": model.ir_version, "has_graph": has_graph},
+            )
+        else:
+            self._validate_schema(
+                model,
+                path,
+                result,
+                file_backed=model_data is None,
+                check_model=check_model,
+                external_data_present=external_data_present,
+            )
 
         result.metadata.update(
             {
@@ -2501,205 +2374,119 @@ class OnnxScanner(BaseScanner):
             },
         )
 
-        if model_data is not None:
-            if check_jit:
-                try:
-                    jit_findings = self.collect_jit_script_findings(
-                        model_data,
-                        model_type="onnx",
-                        context=path,
-                        raise_on_error=True,
-                    )
-                except Exception as e:
-                    redacted_error = redact_untrusted_error_message(e)
-                    logger.warning("ONNX JIT/script detector analysis failed: %s", redacted_error)
-                    self._mark_raw_detection_incomplete(
-                        result,
-                        path,
-                        detector="jit_script",
-                        reason="analysis_failed",
-                        message=f"ONNX JIT/script detector analysis failed: {redacted_error}",
-                        details={"exception": redacted_error, "exception_type": type(e).__name__},
-                    )
-                else:
-                    self.add_jit_script_findings(
-                        _confirmed_onnx_operator_findings(jit_findings, model),
-                        result,
-                        model_type="onnx",
-                        context=path,
-                    )
-
-            if check_net:
-                network_findings: list[dict[str, Any]] = []
-                network_detector_input: _OnnxNetworkDetectorInput | None = None
-                network_detector_failed = False
-                try:
-                    network_detector_input = _collect_onnx_network_detector_input(
-                        model,
-                        check_interrupted=self.check_interrupted,
-                    )
-                    result.metadata["onnx_network_detector_input"] = _onnx_network_detector_input_metadata(
-                        network_detector_input
-                    )
-                    if network_detector_input.truncated:
-                        self._mark_network_text_input_incomplete(result, path, network_detector_input)
-                    max_network_findings = _network_communication_max_findings(self.config)
-                    emitted_network_findings = 0
-                    for section_index, section in enumerate(network_detector_input.sections):
-                        detector_context = path
-                        limit_already_reached = (
-                            max_network_findings is not None and emitted_network_findings >= max_network_findings
-                        )
-                        remaining_findings = None
-                        if max_network_findings is not None:
-                            remaining_findings = (
-                                1 if limit_already_reached else max_network_findings - emitted_network_findings
-                            )
-                        section_findings = self.collect_network_communication_findings(
-                            section.data,
-                            context=detector_context,
-                            raise_on_error=True,
-                            max_findings=remaining_findings,
-                            onnx_metadata_context=section.metadata_owned,
-                        )
-                        if limit_already_reached:
-                            assert max_network_findings is not None
-                            limit_findings = [
-                                finding
-                                for finding in section_findings
-                                if finding.get("type") == "detector_finding_limit"
-                            ]
-                            if limit_findings:
-                                self._mark_network_finding_limit(
-                                    result, path, section, section_index, network_detector_input
-                                )
-                                for finding in limit_findings:
-                                    annotated_finding = dict(finding)
-                                    annotated_finding.update(
-                                        {
-                                            "onnx_detector_input": section.name,
-                                            "onnx_detector_context": detector_context,
-                                            "onnx_detector_field_count": section.field_count,
-                                            "onnx_metadata_owned": section.metadata_owned,
-                                        }
-                                    )
-                                    if section.metadata_owned:
-                                        annotated_finding["context"] = f"{path}:metadata_props"
-                                    network_findings.append(annotated_finding)
-                                break
-                            if section_findings:
-                                self._mark_network_finding_limit(
-                                    result, path, section, section_index, network_detector_input
-                                )
-                                network_findings.append(
-                                    _network_finding_limit_payload(
-                                        section,
-                                        detector_context,
-                                        max_findings=max_network_findings,
-                                    )
-                                )
-                                break
-                            continue
-                        section_truncated = False
-                        section_redaction_work_limited = False
-                        section_finding_limited = False
-                        section_redaction_work_limit: dict[str, Any] | None = None
-                        for finding in section_findings:
-                            annotated_finding = dict(finding)
-                            if annotated_finding.get("type") == "detector_finding_limit":
-                                section_truncated = True
-                                if _is_network_redaction_work_limit(annotated_finding):
-                                    section_redaction_work_limited = True
-                                    section_redaction_work_limit = annotated_finding
-                                else:
-                                    section_finding_limited = True
-                            else:
-                                emitted_network_findings += 1
-                            annotated_finding.update(
-                                {
-                                    "onnx_detector_input": section.name,
-                                    "onnx_detector_context": detector_context,
-                                    "onnx_detector_field_count": section.field_count,
-                                    "onnx_metadata_owned": section.metadata_owned,
-                                }
-                            )
-                            if section.metadata_owned:
-                                annotated_finding["context"] = f"{path}:metadata_props"
-                            network_findings.append(annotated_finding)
-                        if section_truncated:
-                            if section_redaction_work_limited:
-                                self._mark_network_redaction_work_limit(
-                                    result,
-                                    path,
-                                    section,
-                                    section_redaction_work_limit,
-                                )
-                            if section_finding_limited:
-                                self._mark_network_finding_limit(
-                                    result, path, section, section_index, network_detector_input
-                                )
-                                break
-                except Exception as e:
-                    network_detector_failed = True
-                    redacted_error = redact_untrusted_error_message(e)
-                    logger.warning("ONNX network detector analysis failed: %s", redacted_error)
-                    self._mark_raw_detection_incomplete(
-                        result,
-                        path,
-                        detector="network_communication",
-                        reason="analysis_failed",
-                        message=f"ONNX network detector analysis failed: {redacted_error}",
-                        details={"exception": redacted_error, "exception_type": type(e).__name__},
-                    )
-                if network_findings or (
-                    network_detector_input is not None
-                    and not network_detector_input.truncated
-                    and not network_detector_failed
-                ):
-                    self.add_network_communication_findings(
-                        network_findings,
-                        result,
-                        context=path,
-                    )
-
-        if model_data is None and check_net:
+        if model_data is not None and check_jit:
             try:
-                network_detector_input = _collect_onnx_network_detector_input(
-                    model,
-                    check_interrupted=self.check_interrupted,
+                jit_findings = self.collect_jit_script_findings(
+                    model_data, model_type="onnx", context=path, raise_on_error=True
                 )
-                result.metadata["onnx_network_detector_input"] = _onnx_network_detector_input_metadata(
-                    network_detector_input
-                )
-                if network_detector_input.truncated:
-                    self._mark_network_text_input_incomplete(result, path, network_detector_input)
             except Exception as e:
-                redacted_error = redact_untrusted_error_message(e)
-                logger.warning("ONNX network detector analysis failed: %s", redacted_error)
-                self._mark_raw_detection_incomplete(
+                self._mark_detector_failure(result, path, "jit_script", "JIT/script", e)
+            else:
+                self.add_jit_script_findings(
+                    _confirmed_onnx_operator_findings(jit_findings, model),
                     result,
-                    path,
-                    detector="network_communication",
-                    reason="analysis_failed",
-                    message=f"ONNX network detector analysis failed: {redacted_error}",
-                    details={"exception": redacted_error, "exception_type": type(e).__name__},
+                    model_type="onnx",
+                    context=path,
                 )
+        if check_net:
+            # Keep detector dispatch in this frame so deeply nested calls can still report evidence.
+            network_findings: list[dict[str, Any]] = []
+            network_complete = False
+            try:
+                detector_input = _collect_onnx_network_detector_input(model, check_interrupted=self.check_interrupted)
+                result.metadata["onnx_network_detector_input"] = _onnx_network_detector_input_metadata(detector_input)
+                if detector_input.truncated:
+                    self._mark_network_text_input_incomplete(result, path, detector_input)
+                if model_data is not None:
+                    self._scan_network_sections(detector_input, path, result, network_findings)
+                    network_complete = not detector_input.truncated
+            except Exception as e:
+                self._mark_detector_failure(result, path, "network_communication", "network", e)
+            if network_complete or network_findings:
+                self.add_network_communication_findings(network_findings, result, context=path)
 
-        self._check_custom_ops(model, path, result)
-        self._check_external_data(model, path, result)
-        self._check_tensor_sizes(model, path, result)
+        try:
+            self._check_custom_ops(model, path, result)
+            self._check_external_data(model, path, result)
+            self._check_tensor_sizes(model, path, result)
+        except RecursionError as error:
+            _report_recursion_limit(result, path, error)
         if _onnx_format_integrity_validated(result):
             result.metadata[VALIDATED_FORMAT_METADATA_KEY] = self.name
 
         _finish_scan_result(result)
         return result
 
+    def _mark_detector_failure(
+        self, result: ScanResult, path: str, detector: str, label: str, error: Exception
+    ) -> None:
+        redacted_error = redact_untrusted_error_message(error)
+        message = f"ONNX {label} detector analysis failed: {redacted_error}"
+        logger.warning("%s", message)
+        self._mark_raw_detection_incomplete(
+            result,
+            path,
+            detector=detector,
+            reason="analysis_failed",
+            message=message,
+            details={"exception": redacted_error, "exception_type": type(error).__name__},
+        )
+
+    def _scan_network_sections(
+        self,
+        detector_input: _OnnxNetworkDetectorInput,
+        path: str,
+        result: ScanResult,
+        findings: list[dict[str, Any]],
+    ) -> None:
+        """Accumulate in place so a later detector failure preserves earlier evidence."""
+        limit = _network_communication_max_findings(self.config)
+        emitted = 0
+        for index, section in enumerate(detector_input.sections):
+            # Probe one finding beyond the cap. Harmless later sections don't imply truncation.
+            remaining = None if limit is None else limit - emitted
+            batch = self.collect_network_communication_findings(
+                section.data,
+                context=path,
+                raise_on_error=True,
+                max_findings=None if remaining is None else max(1, remaining),
+                onnx_metadata_context=section.metadata_owned,
+            )
+            if not batch:
+                continue
+            if limit is not None and emitted >= limit:
+                self._mark_network_finding_limit(result, path, section, index, detector_input)
+                markers = [item for item in batch if item.get("type") == "detector_finding_limit"]
+                if markers:
+                    findings.extend(section.annotate(item, path) for item in markers)
+                else:
+                    findings.append(_network_finding_limit_payload(section, path, max_findings=limit))
+                return
+
+            redaction_limit = None
+            finding_limit = False
+            for item in batch:
+                finding = section.annotate(item, path)
+                findings.append(finding)
+                if finding.get("type") != "detector_finding_limit":
+                    emitted += 1
+                elif _is_network_redaction_work_limit(finding):
+                    redaction_limit = finding
+                else:
+                    finding_limit = True
+            # Redaction work is bounded per section. Only the reporting cap stops the scan.
+            if redaction_limit is not None:
+                self._mark_network_redaction_work_limit(result, path, section, redaction_limit)
+            if finding_limit:
+                self._mark_network_finding_limit(result, path, section, index, detector_input)
+                return
+
     def _mark_network_redaction_work_limit(
         self,
         result: ScanResult,
         path: str,
         section: _OnnxNetworkDetectorSection,
-        finding: dict[str, Any] | None,
+        finding: dict[str, Any],
     ) -> None:
         self._mark_raw_detection_incomplete(
             result,
@@ -2708,7 +2495,7 @@ class OnnxScanner(BaseScanner):
             reason="detector_finding_limit",
             message="ONNX network detector redaction work limit reached; analysis incomplete",
             details={
-                "max_classifications": (finding or {}).get("max_classifications"),
+                "max_classifications": finding.get("max_classifications"),
                 "truncated_section": section.name,
                 "truncated_section_metadata_owned": section.metadata_owned,
             },
@@ -2775,16 +2562,13 @@ class OnnxScanner(BaseScanner):
         message: str,
         details: dict[str, Any] | None = None,
     ) -> None:
-        _mark_inconclusive_scan_result(result, ONNX_RAW_DETECTION_INCONCLUSIVE_REASON)
-        result.add_check(
+        _add_coverage_gap(
+            result,
+            path,
+            reason=ONNX_RAW_DETECTION_INCONCLUSIVE_REASON,
             name="Raw Detector Analysis Coverage",
-            passed=False,
             message=message,
-            severity=IssueSeverity.INFO,
-            location=path,
-            rule_code="S902",
             details={
-                "scan_outcome_reason": ONNX_RAW_DETECTION_INCONCLUSIVE_REASON,
                 "coverage_gap": reason,
                 "detector": detector,
                 **(details or {}),
@@ -2793,74 +2577,45 @@ class OnnxScanner(BaseScanner):
 
     def _check_custom_ops(self, model: Any, path: str, result: ScanResult) -> None:
         local_function_identifiers = _model_local_function_identifiers(model)
-        custom_domain_findings: dict[str, _CustomOperatorAggregate] = {}
-        explicit_custom_operator_findings: dict[tuple[str, str, str], _CustomOperatorAggregate] = {}
-        python_operator_finding = _CustomOperatorAggregate()
-        omitted_custom_groups = 0
-        custom_operators_found = 0
-        python_ops_found = False
-        safe_nodes = 0
-        nodes_checked = 0
-        custom_operator_security_note = (
-            "Custom operators may depend on external operator implementations. "
-            "ONNX files cannot execute code - risk is in runtime environment if malicious "
-            "operators are installed. Verify operator packages before installation."
-        )
-
+        # One shared limit. Domain-only keys precede full identities in the report.
+        custom: dict[tuple[str, ...], _CustomOperatorAggregate] = {}
+        python_ops = _CustomOperatorAggregate()
+        omitted = safe_nodes = nodes_checked = 0
         for graph, opset_versions in _iter_model_graphs_with_opsets(model):
             for node in _iter_graph_nodes(graph):
                 nodes_checked += 1
-                # Check for interrupts periodically during node processing.
                 self.check_interrupted()
-                is_python_operator = _is_python_operator(node.op_type or "")
-                is_external_custom_operator = _is_external_custom_operator(
-                    node,
-                    local_function_identifiers,
-                    opset_versions,
-                )
-                # Return whether an actual graph node carries the raw custom-op marker.
-                is_explicit_custom_operator = bool(
+                is_python = _is_python_operator(node.op_type or "")
+                if is_python:
+                    python_ops.add_node(node)
+
+                key: tuple[str, ...]
+                if _is_external_custom_operator(node, local_function_identifiers, opset_versions):
+                    key = (str(node.domain or ""),)
+                elif (
                     "custom_op" in (node.op_type or "").casefold()
                     and _operator_identifier(node) not in local_function_identifiers
-                )
-                if is_external_custom_operator or is_explicit_custom_operator:
-                    custom_operators_found += 1
-                    retained_group_count = len(custom_domain_findings) + len(explicit_custom_operator_findings)
-                    if is_external_custom_operator:
-                        domain = str(node.domain or "")
-                        finding = custom_domain_findings.get(domain)
-                        if finding is None and retained_group_count < _ONNX_RESULT_MAX_DISTINCT_GROUPS:
-                            finding = _CustomOperatorAggregate()
-                            custom_domain_findings[domain] = finding
-                        if finding is None:
-                            omitted_custom_groups += 1
-                        else:
-                            finding.add_node(node)
-                    else:
-                        identifier = _operator_identifier(node)
-                        finding = explicit_custom_operator_findings.get(identifier)
-                        if finding is None and retained_group_count < _ONNX_RESULT_MAX_DISTINCT_GROUPS:
-                            finding = _CustomOperatorAggregate()
-                            explicit_custom_operator_findings[identifier] = finding
-                        if finding is None:
-                            omitted_custom_groups += 1
-                        else:
-                            finding.add_node(node)
+                ):
+                    key = _operator_identifier(node)
+                else:
+                    if not is_python:
+                        safe_nodes += 1
+                    continue
 
-                if is_python_operator:
-                    python_ops_found = True
-                    python_operator_finding.add_node(node)
-                elif not is_external_custom_operator and not is_explicit_custom_operator:
-                    safe_nodes += 1
+                if key not in custom:
+                    if len(custom) >= _ONNX_RESULT_MAX_DISTINCT_GROUPS:
+                        omitted += 1
+                        continue
+                    custom[key] = _CustomOperatorAggregate()
+                custom[key].add_node(node)
 
-        if python_ops_found:
-            representative = python_operator_finding.representative_nodes[0]
+        if python_ops.occurrence_count:
+            representative = python_ops.representative_nodes[0]
             result.add_check(
                 name="Python Operator Detection",
                 passed=False,
                 message=(
-                    f"Model uses Python operator '{representative['op_type']}' "
-                    f"in {python_operator_finding.occurrence_count} node(s)"
+                    f"Model uses Python operator '{representative['op_type']}' in {python_ops.occurrence_count} node(s)"
                 ),
                 severity=IssueSeverity.CRITICAL,
                 location=path,
@@ -2868,74 +2623,39 @@ class OnnxScanner(BaseScanner):
                 details={
                     "op_type": representative["op_type"],
                     "domain": representative["domain"],
-                    "occurrence_count": python_operator_finding.occurrence_count,
-                    "representative_nodes": python_operator_finding.representative_nodes,
-                    "representative_nodes_truncated": (
-                        python_operator_finding.occurrence_count > len(python_operator_finding.representative_nodes)
-                    ),
+                    "occurrence_count": python_ops.occurrence_count,
+                    "representative_nodes": python_ops.representative_nodes,
+                    "representative_nodes_truncated": python_ops.occurrence_count
+                    > len(python_ops.representative_nodes),
                 },
             )
 
-        # All custom operators are INFO - they're metadata, not executable code.
-        # Security risk is in runtime environment (installing malicious operators)
-        # not in the ONNX file itself. Emit one bounded aggregate per domain/file.
-        for domain, finding in sorted(custom_domain_findings.items()):
-            domain_display = _bounded_custom_operator_value(domain)
-            domain_hash = _custom_operator_values_hash(domain)
-            check_consolidation_key = f"onnx_custom_operator_domain:{domain_hash}"
-            details = finding.details(
-                domain=domain,
-                security_note=custom_operator_security_note,
-                check_consolidation_key=check_consolidation_key,
-            )
-            details["domain_hash"] = domain_hash
-            result.add_check(
-                name="Custom Operator Domain Check",
-                passed=False,
-                message=(
-                    f"Model references custom operator domain '{domain_display}' "
-                    f"(domain identity {domain_hash}) in "
+        domains = []
+        for key in sorted(custom, key=lambda parts: (len(parts), parts)):
+            finding = custom[key]
+            details = finding.details(key)
+            if len(key) == 1:
+                domains.append(key[0])
+                message = (
+                    f"Model references custom operator domain '{_bounded_custom_operator_value(key[0])}' "
+                    f"(domain identity {details['domain_hash']}) in "
                     f"{finding.occurrence_count} node(s). This is metadata only - ensure operators are "
                     "from trusted sources before installation."
-                ),
-                severity=IssueSeverity.INFO,
-                location=path,
-                rule_code="S1111",
-                details=details,
-            )
-
-        for (domain, op_type, overload), finding in sorted(explicit_custom_operator_findings.items()):
-            domain_display = _custom_operator_identity_display(domain)
-            op_type_display = _bounded_custom_operator_value(op_type)
-            overload_display = _custom_operator_identity_display(overload)
-            identity_hash = _custom_operator_values_hash(domain, op_type, overload)
-            check_consolidation_key = f"onnx_custom_operator_identity:{identity_hash}"
-            details = finding.details(
-                domain=domain,
-                security_note=custom_operator_security_note,
-                check_consolidation_key=check_consolidation_key,
-            )
-            details.update(
-                {
-                    "op_type": op_type,
-                    "overload": overload,
-                    "operator_identity_hash": identity_hash,
-                    "operator_identity": {
-                        "domain": domain,
-                        "op_type": op_type,
-                        "overload": overload,
-                    },
-                }
-            )
+                )
+            else:
+                domain, op_type, overload = key
+                message = (
+                    f"Model references custom operator '{_bounded_custom_operator_value(op_type)}' "
+                    f"in ONNX domain '{_custom_operator_identity_display(domain)}' "
+                    f"with overload '{_custom_operator_identity_display(overload)}' "
+                    f"(identity {details['operator_identity_hash']}) in "
+                    f"{finding.occurrence_count} node(s). Ensure its implementation is from a trusted source "
+                    "before installation."
+                )
             result.add_check(
                 name="Custom Operator Domain Check",
                 passed=False,
-                message=(
-                    f"Model references custom operator '{op_type_display}' in ONNX domain '{domain_display}' "
-                    f"with overload '{overload_display}' (identity {identity_hash}) in "
-                    f"{finding.occurrence_count} node(s). Ensure its implementation is from a trusted source "
-                    "before installation."
-                ),
+                message=message,
                 severity=IssueSeverity.INFO,
                 location=path,
                 rule_code="S1111",
@@ -2943,7 +2663,7 @@ class OnnxScanner(BaseScanner):
             )
 
         # Record successful checks for safe operators
-        if safe_nodes > 0 and custom_operators_found == 0:
+        if safe_nodes and not custom and not omitted:
             result.add_check(
                 name="Custom Operator Domain Check",
                 passed=True,
@@ -2953,10 +2673,10 @@ class OnnxScanner(BaseScanner):
                 ),
                 location=path,
                 details={"safe_nodes": safe_nodes},
-                rule_code=None,  # Passing check
+                rule_code=None,
             )
 
-        if not python_ops_found:
+        if not python_ops.occurrence_count:
             result.add_check(
                 name="Python Operator Detection",
                 passed=True,
@@ -2965,13 +2685,13 @@ class OnnxScanner(BaseScanner):
                 details={"nodes_checked": nodes_checked},
             )
 
-        if custom_domain_findings:
-            result.metadata["custom_domains"] = sorted(custom_domain_findings)
+        if domains:
+            result.metadata["custom_domains"] = domains
         _mark_onnx_result_reporting_incomplete(
             result,
             path,
             section="custom operator",
-            omitted_count=omitted_custom_groups,
+            omitted_count=omitted,
         )
 
     def _check_external_data(self, model: Any, path: str, result: ScanResult) -> None:
@@ -2985,9 +2705,9 @@ class OnnxScanner(BaseScanner):
 
         # Track per-file status to avoid flooding the result with one check
         # per tensor when many tensors share the same external data file.
-        missing_files: dict[str, _OnnxExternalLocationAggregate] = {}
-        traversal_files: dict[str, _OnnxExternalLocationAggregate] = {}
-        symlink_traversal_files: dict[str, _OnnxExternalLocationAggregate] = {}
+        missing_files: dict[str, _OnnxExternalLocationAggregate] = defaultdict(_OnnxExternalLocationAggregate)
+        traversal_files: dict[str, _OnnxExternalLocationAggregate] = defaultdict(_OnnxExternalLocationAggregate)
+        symlink_traversal_files: dict[str, _OnnxExternalLocationAggregate] = defaultdict(_OnnxExternalLocationAggregate)
         safe_files: set[str] = set()
         tracked_locations: set[str] = set()
         tracked_unsafe_locations: set[str] = set()
@@ -2998,25 +2718,15 @@ class OnnxScanner(BaseScanner):
         ] = {}
         missing_location = _OnnxExternalLocationAggregate()
 
-        def aggregate_location(
-            groups: dict[str, _OnnxExternalLocationAggregate],
-            location: str,
-            tensor_name: str,
-            *,
-            preserve_security_finding: bool = False,
-        ) -> None:
+        def reserve(location: str, *, unsafe: bool = False) -> bool:
+            # Benign references must never consume the traversal finding budget.
             nonlocal omitted_external_results
-            aggregate = groups.get(location)
-            if aggregate is None:
-                tracked_group = tracked_unsafe_locations if preserve_security_finding else tracked_locations
-                if location not in tracked_group:
-                    if len(tracked_group) >= _ONNX_RESULT_MAX_DISTINCT_GROUPS:
-                        omitted_external_results += 1
-                        return
-                    tracked_group.add(location)
-                aggregate = _OnnxExternalLocationAggregate()
-                groups[location] = aggregate
-            aggregate.add(tensor_name)
+            locations = tracked_unsafe_locations if unsafe else tracked_locations
+            if location not in locations and len(locations) >= _ONNX_RESULT_MAX_DISTINCT_GROUPS:
+                omitted_external_results += 1
+                return False
+            locations.add(location)
+            return True
 
         for tensors in _iter_model_external_data_tensor_groups(model, self.check_interrupted):
             for tensor in tensors:
@@ -3027,71 +2737,38 @@ class OnnxScanner(BaseScanner):
                 if not location:
                     missing_location.add(tensor.name)
                     continue
-                has_windows_absolute_path = _is_windows_absolute_path(location)
-                lexical_external_path = _resolve_external_location_lexically(model_dir, location)
+                absolute = _is_windows_absolute_path(location)
+                lexical = _resolve_external_location_lexically(model_dir, location)
                 external_path = _resolve_external_location(model_dir, location)
-                # Return True when child resolves under parent directory.
-                lexical_in_model_dir = not has_windows_absolute_path and lexical_external_path.is_relative_to(
-                    model_dir,
+                symlink = (
+                    not absolute and lexical.is_relative_to(model_dir) and _has_symlink_component(lexical, model_dir)
                 )
-                has_symlink_component = lexical_in_model_dir and _has_symlink_component(
-                    lexical_external_path,
-                    model_dir,
-                )
-                trusted_hf_cache_alias = has_symlink_component and _is_trusted_huggingface_cache_external_alias(
-                    model_path,
-                    lexical_external_path,
-                    external_path,
-                )
-                symlink_escapes_model_dir = (
-                    has_symlink_component
-                    and not trusted_hf_cache_alias
-                    and not external_path.is_relative_to(resolved_model_dir)
-                )
-                escapes_model_dir = has_windows_absolute_path or (
-                    not trusted_hf_cache_alias and not external_path.is_relative_to(resolved_model_dir)
-                )
-                if symlink_escapes_model_dir:
-                    aggregate_location(
-                        symlink_traversal_files,
-                        location,
-                        tensor.name,
-                        preserve_security_finding=True,
+                trusted = symlink and _is_trusted_huggingface_cache_external_alias(model_path, lexical, external_path)
+                if absolute or (not trusted and not external_path.is_relative_to(resolved_model_dir)):
+                    groups = symlink_traversal_files if symlink else traversal_files
+                    if reserve(location, unsafe=True):
+                        groups[location].add(tensor.name)
+                    continue
+                if not external_path.exists():
+                    if reserve(location):
+                        missing_files[location].add(tensor.name)
+                    continue
+                if location not in safe_files and reserve(location):
+                    safe_files.add(location)
+                    result.add_check(
+                        name="External Data Reference Check",
+                        passed=True,
+                        message=f"External data reference resolved successfully: {location}",
+                        severity=IssueSeverity.INFO,
+                        location=str(external_path),
+                        details={"file": location},
                     )
-                elif has_symlink_component and not external_path.exists():
-                    aggregate_location(missing_files, location, tensor.name)
-                elif escapes_model_dir:
-                    # Track for per-file CVE-2025-51480 (write direction) reporting
-                    aggregate_location(
-                        traversal_files,
-                        location,
-                        tensor.name,
-                        preserve_security_finding=True,
-                    )
-                elif not external_path.exists():
-                    aggregate_location(missing_files, location, tensor.name)
-                else:
-                    if location not in safe_files and location not in tracked_locations:
-                        if len(tracked_locations) >= _ONNX_RESULT_MAX_DISTINCT_GROUPS:
-                            omitted_external_results += 1
-                        else:
-                            tracked_locations.add(location)
-                    if location in tracked_locations and location not in safe_files:
-                        safe_files.add(location)
-                        result.add_check(
-                            name="External Data Reference Check",
-                            passed=True,
-                            message=f"External data reference resolved successfully: {location}",
-                            severity=IssueSeverity.INFO,
-                            location=str(external_path),
-                            details={"file": location},
-                        )
-                    validation = self._validate_external_size(tensor, info, external_path, result)
-                    validation_group = external_size_validations.get(validation.category)
-                    if validation_group is None:
-                        validation_group = (validation, _OnnxExternalLocationAggregate())
-                        external_size_validations[validation.category] = validation_group
-                    validation_group[1].add(tensor.name)
+                validation = self._validate_external_size(tensor, info, external_path, result)
+                validation_group = external_size_validations.get(validation.category)
+                if validation_group is None:
+                    validation_group = (validation, _OnnxExternalLocationAggregate())
+                    external_size_validations[validation.category] = validation_group
+                validation_group[1].add(tensor.name)
 
         for validation, aggregate in external_size_validations.values():
             result.add_check(
@@ -3103,8 +2780,7 @@ class OnnxScanner(BaseScanner):
                 rule_code=validation.rule_code,
                 details={
                     **validation.details,
-                    "affected_tensor_count": aggregate.occurrence_count,
-                    "sample_tensors": aggregate.tensor_samples,
+                    **aggregate.counts(),
                 },
             )
 
@@ -3115,10 +2791,7 @@ class OnnxScanner(BaseScanner):
                 message=(f"{missing_location.occurrence_count} tensor(s) use external data without a location"),
                 severity=IssueSeverity.WARNING,
                 location=path,
-                details={
-                    "affected_tensor_count": missing_location.occurrence_count,
-                    "sample_tensors": missing_location.tensor_samples,
-                },
+                details=missing_location.counts(),
                 rule_code="S703",
             )
 
@@ -3135,10 +2808,7 @@ class OnnxScanner(BaseScanner):
                 severity=IssueSeverity.CRITICAL,
                 location=str(lexical_external_path),
                 details={
-                    "tensor": aggregate.tensor_samples[0],
-                    "file": location,
-                    "affected_tensor_count": aggregate.occurrence_count,
-                    "sample_tensors": aggregate.tensor_samples,
+                    **aggregate.reference(location),
                     "symlink_path": str(lexical_external_path),
                     "resolved_path": str(external_path),
                     "cve_id": "CVE-2026-34447",
@@ -3173,21 +2843,14 @@ class OnnxScanner(BaseScanner):
                 ),
                 severity=IssueSeverity.WARNING,
                 location=str(external_path),
-                details={
-                    "tensor": aggregate.tensor_samples[0],
-                    "file": location,
-                    "affected_tensor_count": aggregate.occurrence_count,
-                    "sample_tensors": aggregate.tensor_samples,
-                },
+                details=aggregate.reference(location),
             )
 
         # Path traversal is a genuine security issue -- keep CRITICAL
         for location, aggregate in traversal_files.items():
             external_path = _resolve_external_location(model_dir, location)
             normalized_parts = [part for part in location.replace("\\", "/").split("/") if part]
-            starts_with_parent = bool(normalized_parts and normalized_parts[0] == "..")
-            has_traversal_raw = ".." in normalized_parts
-            if has_traversal_raw and not starts_with_parent:
+            if ".." in normalized_parts and normalized_parts[0] != "..":
                 cve_id = "CVE-2024-27318"
                 cve_desc = (
                     "ONNX external_data path contains nested traversal sequences that bypass naive "
@@ -3206,10 +2869,7 @@ class OnnxScanner(BaseScanner):
                 severity=IssueSeverity.CRITICAL,
                 location=str(external_path),
                 details={
-                    "tensor": aggregate.tensor_samples[0],
-                    "file": location,
-                    "affected_tensor_count": aggregate.occurrence_count,
-                    "sample_tensors": aggregate.tensor_samples,
+                    **aggregate.reference(location),
                     "cve_id": cve_id,
                     "cvss": 7.5,
                     "cwe": "CWE-22",
@@ -3237,8 +2897,7 @@ class OnnxScanner(BaseScanner):
                 location=str(external_path),
                 details={
                     "file": location,
-                    "affected_tensor_count": aggregate.occurrence_count,
-                    "sample_tensors": aggregate.tensor_samples,
+                    **aggregate.counts(),
                     "cve_id": "CVE-2025-51480",
                     "cvss": 8.8,
                     "cwe": "CWE-22",
