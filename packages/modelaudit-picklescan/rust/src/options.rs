@@ -26,30 +26,36 @@ impl ScanOptions {
             Some(value) => value.extract::<f64>()?,
             None => DEFAULT_TIMEOUT_S,
         };
+        let timeout_s = normalized_timeout_s(timeout_s).ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "timeout_s must be greater than 0 and finite, got {timeout_s:?}"
+            ))
+        })?;
+        let limit = |key: &str, default| match options.get_item(key)? {
+            Some(value) => value.extract::<usize>(),
+            None => Ok(default),
+        };
+        let max_opcodes = limit("max_opcodes", DEFAULT_MAX_OPCODES)?;
+        let post_budget_scan_bytes =
+            limit("post_budget_scan_bytes", DEFAULT_POST_BUDGET_SCAN_BYTES)?;
+        let max_string_literal_scan_chars = limit(
+            "max_string_literal_scan_chars",
+            DEFAULT_MAX_STRING_LITERAL_SCAN_CHARS,
+        )?;
+        let max_nested_pickle_bytes =
+            limit("max_nested_pickle_bytes", DEFAULT_MAX_NESTED_PICKLE_BYTES)?;
+        if max_nested_pickle_bytes < 2 {
+            return Err(PyValueError::new_err(
+                "max_nested_pickle_bytes must be at least 2",
+            ));
+        }
         Ok(Self {
-            timeout_s: normalized_timeout_s(timeout_s).ok_or_else(|| {
-                PyValueError::new_err(format!(
-                    "timeout_s must be greater than 0 and finite, got {timeout_s:?}"
-                ))
-            })?,
-            max_opcodes: option_usize(options, "max_opcodes", DEFAULT_MAX_OPCODES)?,
-            post_budget_scan_bytes: option_usize(
-                options,
-                "post_budget_scan_bytes",
-                DEFAULT_POST_BUDGET_SCAN_BYTES,
-            )?,
-            max_string_literal_scan_chars: option_usize(
-                options,
-                "max_string_literal_scan_chars",
-                DEFAULT_MAX_STRING_LITERAL_SCAN_CHARS,
-            )?,
-            max_nested_pickle_bytes: option_usize(
-                options,
-                "max_nested_pickle_bytes",
-                DEFAULT_MAX_NESTED_PICKLE_BYTES,
-            )
-            .and_then(|value| require_minimum_usize(value, "max_nested_pickle_bytes", 2))?,
-            max_nested_depth: option_usize(options, "max_nested_depth", DEFAULT_MAX_NESTED_DEPTH)?,
+            timeout_s,
+            max_opcodes,
+            post_budget_scan_bytes,
+            max_string_literal_scan_chars,
+            max_nested_pickle_bytes,
+            max_nested_depth: limit("max_nested_depth", DEFAULT_MAX_NESTED_DEPTH)?,
         })
     }
 }
@@ -69,22 +75,6 @@ pub(crate) fn deadline_from_timeout(timeout_s: f64) -> Instant {
         now.checked_add(Duration::from_secs_f64(DEFAULT_TIMEOUT_S))
             .unwrap_or_else(|| now + Duration::from_secs(1))
     })
-}
-
-fn option_usize(options: &Bound<'_, PyDict>, key: &str, default: usize) -> PyResult<usize> {
-    match options.get_item(key)? {
-        Some(value) => value.extract::<usize>(),
-        None => Ok(default),
-    }
-}
-
-fn require_minimum_usize(value: usize, key: &str, minimum: usize) -> PyResult<usize> {
-    if value < minimum {
-        return Err(PyValueError::new_err(format!(
-            "{key} must be at least {minimum}"
-        )));
-    }
-    Ok(value)
 }
 
 #[cfg(test)]
