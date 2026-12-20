@@ -9485,6 +9485,24 @@ class TestJITScriptDetector:
         _assert_eval_body_detected(setup + "return p[0](value)")
         _assert_benign_body_no_builtin(setup + "return p[1](value)")
 
+    @pytest.mark.parametrize("source", ["range(3)", "range(9, 3, -2)", "'abc'", "range(1000000000)"])
+    def test_comprehension_splice_preserves_real_offsets(self, source: str) -> None:
+        setup = f"q = [len for _ in {source}]\n    q[2:] = [eval]\n    "
+        _assert_eval_body_detected(setup + "return q[2](value)")
+        _assert_benign_body_no_builtin(setup + "return q[1](value)")
+
+    @pytest.mark.parametrize(
+        "source", ["[len for _ in values]", "[len for _ in range(3) if flag]", "[[len for _ in values]][0]"]
+    )
+    def test_sampled_comprehension_does_not_supply_splice_bounds(self, source: str) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        limits: set[str] = set()
+        visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=limits)
+        visitor.visit(ast.parse(f"q = {source}; q[2:] = [eval]; q[1](value)"))
+        assert not visitor.findings
+        assert limits == {"jit_sequence_work_limit"}
+
     def test_comprehension_target_and_method_rotate_the_same_list(self) -> None:
         setup = (
             "p = [len, eval, len]\n    "

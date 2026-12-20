@@ -298,6 +298,7 @@ class _BuiltinWork:
 
 
 class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
+    _SAMPLED_LENGTH = -1  # Preserve unknown shape even when paths are nested or merged.
     _SEQUENCE_INDEX_MARKER = "__modelaudit_sequence_index__"
     _UNORDERED_ELEMENT_MARKER = "__modelaudit_unordered_element__"
     # Store import identities with scoped aliases so branch snapshots preserve them.
@@ -1451,6 +1452,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if isinstance(container, _UntrackedSequence):
             return container.length
         lengths = self._path_index(container).lengths
+        if self._SAMPLED_LENGTH in lengths:
+            self._report_work_limit()
+            return None
         return next(iter(lengths)) if len(lengths) == 1 else None
 
     @classmethod
@@ -1718,6 +1722,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if isinstance(key, int):
             if len(index.lengths) > 16 and not self._reserve_index_work(len(index.lengths)):
                 return []
+            if self._SAMPLED_LENGTH in index.lengths:
+                self._report_work_limit()
+                roots.append(self._sequence_index_element(0, self._SAMPLED_LENGTH))
             roots.extend(
                 self._sequence_index_element(key if key >= 0 else length + key, length)
                 for length in index.lengths
@@ -2047,7 +2054,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return self._resolve_builtin_container(node.value)
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
             binding = self._comprehension_result_binding(node.generators, node.elt)
-            return self._sequence_binding([binding])[2] if binding is not None else {}
+            return binding[2] if binding is not None else _UntrackedSequence()
         if isinstance(node, ast.DictComp):
             binding = self._dict_comprehension_binding(node)
             return binding[2] if binding is not None else {}
@@ -2152,7 +2159,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return self._resolve_function_container(node.value)
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
             binding = self._comprehension_result_binding(node.generators, node.elt)
-            return self._sequence_binding([binding])[3] if binding is not None else {}
+            return binding[3] if binding is not None else {}
         if isinstance(node, ast.DictComp):
             binding = self._dict_comprehension_binding(node)
             return binding[3] if binding is not None else {}
@@ -3168,7 +3175,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             length = self._sequence_container_length(source)
             # After a declined read, even an empty snapshot can stand for
             # unresolved positions. A snapshot with a known length is safe.
-            if length is None and self.work.index_limited:
+            if length is None and (
+                self.work.index_limited or (self._sequence_index_element(0, self._SAMPLED_LENGTH),) in source
+            ):
                 return _SequenceSlots(None, {})
         if not self._reserve_index_work(len(container) + len(function_container or {})):
             return _SequenceSlots(length, {})
@@ -5017,12 +5026,31 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return body_terminal
         return None
 
+    def _comprehension_sequence(self, binding: _BuiltinAliasBinding, width: int | None) -> _BuiltinAliasBinding:
+        if width is None:
+            return self._container_binding([(self._sequence_index_element(0, self._SAMPLED_LENGTH), binding)])
+        sample = self._sequence_binding([binding])
+        if width == 1:
+            return sample
+        aliases, functions = sample[2], sample[3]
+        if len(aliases) == 1 and binding[0] is None and not functions:
+            aliases = _UntrackedSequence(width)
+        else:
+            aliases = self._repeat_sequence_container(aliases, width)
+            if functions:
+                functions = self._repeat_sequence_container(functions, width)
+        return None, False, aliases, functions, set(), {}, None, None, ()
+
     def _comprehension_result_binding(
         self,
         generators: list[ast.comprehension],
         result_node: ast.AST,
     ) -> _BuiltinAliasBinding | None:
         if not generators:
+            return None
+        first = generators[0]
+        width = self._primitive_iterable_length(first.iter) if len(generators) == 1 and not first.ifs else None
+        if width == 0:
             return None
         self._push_scope(kind="comprehension")
         try:
@@ -5032,7 +5060,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._bind_loop_target_from_iterable(generator.target, generator.iter)
                 if any(self._constant_truth(condition) is False for condition in generator.ifs):
                     return None
-            return self._binding_from_expression(result_node)
+            return self._comprehension_sequence(self._binding_from_expression(result_node), width)
         finally:
             self._pop_scope()
 
@@ -5064,7 +5092,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
         first_generator, *remaining_generators = generators
         self.visit(first_generator.iter)
-        if self._constant_iterable_truth(first_generator.iter) is False:
+        size = self._primitive_iterable_length(first_generator.iter)
+        if isinstance(owner, (ast.ListComp, ast.GeneratorExp)):
+            # An empty source or a false filter exits before evaluating the result.
+            self.comprehension_bindings[id(owner)] = self._sequence_binding([])
+            self.comprehension_function_containers[id(owner)] = {}
+        if size == 0 or self._constant_iterable_truth(first_generator.iter) is False:
             return
 
         self._push_scope(kind="comprehension")
@@ -5132,11 +5165,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self.comprehension_function_containers[id(owner)] = functions
             else:
                 binding = self._binding_from_expression(result_nodes[0])
-                self.comprehension_bindings[id(owner)] = self._sequence_binding([binding])
-                functions = dict(self.comprehension_bindings[id(owner)][3])
-                item = self._sequence_index_element(0, 1)
-                self._copy_container_entries(functions, (item,), self._resolve_function_container(result_nodes[0]))
-                self.comprehension_function_containers[id(owner)] = functions
+                width = size if not remaining_generators and not first_generator.ifs else None
+                result = self._comprehension_sequence(binding, 1 if isinstance(owner, ast.SetComp) else width)
+                self.comprehension_bindings[id(owner)] = result
+                self.comprehension_function_containers[id(owner)] = result[3]
             self._restore_alias_state(post_comprehension_state)
         finally:
             self._pop_scope()
