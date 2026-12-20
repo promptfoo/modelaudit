@@ -8899,6 +8899,27 @@ class TestJITScriptDetector:
             assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == expected
             assert not limits
 
+    @pytest.mark.parametrize("iterable", ["range(1)", "range(2)", "[0, 1]"])
+    def test_copied_comprehension_children_have_independent_mutable_slots(self, iterable: str) -> None:
+        source = f"p = [eval, len]; q = [p.copy() for _ in {iterable}]; q[0].reverse()"
+        for target, expected in (("q[0][0]", set()), ("q[0][1]", {"eval"}), ("p[0]", {"eval"})):
+            limits: set[str] = set()
+            tree = ast.parse(f"{source}\n{target}('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == expected
+            assert not limits
+        if iterable != "range(1)":
+            tree = ast.parse(f"{source}\nq[-1][0]('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree) == {"eval"}
+
+    def test_large_copy_comprehension_keeps_bounded_child_identities(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 16)
+        visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+        visitor.visit(ast.parse("p = [eval, len]; q = [p.copy() for _ in range(1000000000)]"))
+        assert len(visitor._child_ids(visitor._lookup_container_identity("q"))) <= 32
+        assert visitor.limits == {"jit_sequence_work_limit"}
+
     def test_multiple_live_parameter_returns_report_uncertain_identity(self) -> None:
         source = "def f(x, y):\n    if flag: return x\n    return y\np = f([len], [eval]); p[0]('0')"
         limits: set[str] = set()

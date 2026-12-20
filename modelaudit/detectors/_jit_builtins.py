@@ -366,6 +366,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._referenced_lists: set[int] = set()
         self._nested_writes: set[int] = set()
         self.mutable_mapping_identities: set[int] = set()
+        self._comprehension_ids: dict[ast.AST, int] = {}
         self.comprehension_bindings: dict[int, _BuiltinAliasBinding] = {}
         self.comprehension_function_containers: dict[
             int,
@@ -1357,6 +1358,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return self._new_container_identity() if return_binding[2] or return_binding[3] else None
         if isinstance(node, ast.NamedExpr):
             return self._container_expression_identity(node.value)
+        if isinstance(node, (ast.ListComp, ast.GeneratorExp)) and node in self._comprehension_ids:
+            return self._comprehension_ids[node]
         if isinstance(node, ast.ListComp):
             return self._new_container_identity(mutable_sequence=True)
         if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mult)):
@@ -5169,6 +5172,36 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         finally:
             self._pop_scope()
 
+    def _comprehension_copies(
+        self, owner: ast.ListComp | ast.GeneratorExp, width: int | None, index: int | None = None
+    ) -> None:
+        if not isinstance(owner.elt, ast.Call):
+            return
+        call = self._evaluated_calls[-1].get(owner.elt)
+        if call is None or not call.list_copy or call.return_identity is None:
+            return
+        # Literal sources evaluate each slot separately. A range has one
+        # representative result, but each iteration makes a distinct copy.
+        positions: range | tuple[int, ...] = (index,) if index is not None else range(width or 1)
+        if len(positions) > self._MAX_SEQUENCE_ENTRIES:
+            self._report_work_limit()
+            positions = (positions[0], positions[-1])
+        if not self._reserve_index_work(len(positions)):
+            return
+        if owner not in self._comprehension_ids:
+            self._comprehension_ids[owner] = self._new_container_identity(
+                mutable_sequence=isinstance(owner, ast.ListComp)
+            )
+        children = self._literal_children.setdefault(self._comprehension_ids[owner], {})
+        for position in positions:
+            child = call.return_identity
+            if position != positions[0]:
+                child = self._new_container_identity(mutable_sequence=True, copied_from=child)
+            self._referenced_lists.add(child)
+            children[position] = child
+            if width is not None:
+                children[position - width] = child
+
     def _visit_comprehension(
         self,
         owner: ast.AST,
@@ -5183,6 +5216,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         size = self._primitive_iterable_length(first_generator.iter)
         if isinstance(owner, (ast.ListComp, ast.GeneratorExp)):
             # An empty source or a false filter exits before evaluating the result.
+            self._comprehension_ids.pop(owner, None)
             self.comprehension_bindings[id(owner)] = self._sequence_binding([])
             self.comprehension_function_containers[id(owner)] = {}
         if size == 0 or self._constant_iterable_truth(first_generator.iter) is False:
@@ -5244,6 +5278,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     self._restore_alias_state(initial_comprehension_state)
                     self._bind_targets_from_value((first_generator.target,), element)
                     sequence_bindings.append(self._binding_from_expression(result_nodes[0]))
+                    self._comprehension_copies(owner, len(exact_elements), len(sequence_bindings) - 1)
                     nested_function_containers.append(self._resolve_function_container(result_nodes[0]))
                 self.comprehension_bindings[id(owner)] = self._sequence_binding(sequence_bindings)
                 functions = dict(self.comprehension_bindings[id(owner)][3])
@@ -5255,6 +5290,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 binding = self._binding_from_expression(result_nodes[0])
                 width = size if not remaining_generators and not first_generator.ifs else None
                 result = self._comprehension_sequence(binding, 1 if isinstance(owner, ast.SetComp) else width)
+                if isinstance(owner, (ast.ListComp, ast.GeneratorExp)):
+                    self._comprehension_copies(owner, width)
                 self.comprehension_bindings[id(owner)] = result
                 self.comprehension_function_containers[id(owner)] = result[3]
             self._restore_alias_state(post_comprehension_state)
