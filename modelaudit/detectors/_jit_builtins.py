@@ -4,6 +4,7 @@ import ast
 import builtins
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from itertools import islice
 from typing import NamedTuple, TypeVar
 
 _ContainerAliases = dict[tuple[object, ...], str | None]
@@ -219,6 +220,14 @@ class _ScopeBindings(ast.NodeVisitor):
         self._visit_comprehension(node.generators, (node.key, node.value))
 
 
+@dataclass
+class _BuiltinWork:
+    """Remaining work shared by alias visitors across classes and source windows."""
+
+    expansions: int
+    sequence_entries: int
+
+
 class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     _SEQUENCE_INDEX_MARKER = "__modelaudit_sequence_index__"
     _UNORDERED_ELEMENT_MARKER = "__modelaudit_unordered_element__"
@@ -239,18 +248,27 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     _MAX_CALL_EXPANSIONS = 4096
     _MAX_CALL_DEPTH = 64
 
-    def __init__(self, dangerous_builtins: set[str], *, limits: set[str] | None = None) -> None:
+    @classmethod
+    def new_work(cls) -> _BuiltinWork:
+        return _BuiltinWork(
+            expansions=cls._MAX_CALL_EXPANSIONS,
+            sequence_entries=cls._MAX_SEQUENCE_ENTRIES,
+        )
+
+    def __init__(
+        self, dangerous_builtins: set[str], *, limits: set[str] | None = None, work: _BuiltinWork | None = None
+    ) -> None:
         self.dangerous_builtins = dangerous_builtins
         self.limits = limits
         self.findings: set[str] = set()
+        self._capture_callback_slot: Callable[[ast.expr], None] | None = None
         self._evaluated_callables: list[dict[ast.AST, _EvaluatedCallable]] = [{}]
         self._optional_mutation = False
         self._argument_children: dict[int, dict[_ArgumentPath, tuple[int, _ContainerAliases, _ContainerFunctions]]] = {}
         self._argument_contents: dict[int, tuple[_ContainerAliases, _ContainerFunctions]] = {}
         self._evaluated_calls: list[dict[ast.Call, _CallBindings]] = [{}]
-        self._remaining_expansions = self._MAX_CALL_EXPANSIONS
+        self.work = work or self.new_work()
         self._resolving_arguments: set[ast.Call | ast.arguments] = set()
-        self._remaining_sequence_entries = self._MAX_SEQUENCE_ENTRIES
         self.alias_scopes: list[dict[str, str | None]] = [{}]
         self.builtins_module_aliases: list[set[str]] = [set()]
         self.defined_names: list[set[str]] = [set()]
@@ -648,8 +666,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.limits.add(_SEQUENCE_LIMIT_REASON)
 
     def _reserve_call_expansion(self) -> bool:
-        if self._remaining_expansions and len(self._resolving_arguments) < self._MAX_CALL_DEPTH:
-            self._remaining_expansions -= 1
+        if self.work.expansions and len(self._resolving_arguments) < self._MAX_CALL_DEPTH:
+            self.work.expansions -= 1
             return True
         self._report_work_limit()
         return False
@@ -2466,53 +2484,39 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             scope_index=scope_index,
         )
 
+    def _indexed_entries(
+        self, container: dict[tuple[object, ...], _ContainerValue], unordered: bool
+    ) -> dict[int, dict[tuple[object, ...], _ContainerValue]]:
+        # Keep full paths so a branch merge can still distinguish lengths and
+        # nested values. Each lookup need only inspect entries at its own index.
+        marker, size = (self._UNORDERED_ELEMENT_MARKER, 2) if unordered else (self._SEQUENCE_INDEX_MARKER, 3)
+        entries: dict[int, dict[tuple[object, ...], _ContainerValue]] = {}
+        for path, value in container.items():
+            if (
+                path
+                and isinstance(element := path[0], tuple)
+                and len(element) == size
+                and element[0] == marker
+                and isinstance(element[1], int)
+            ):
+                entries.setdefault(element[1], {})[path] = value
+        return entries
+
     def _sequence_container_element_bindings(
         self,
         container: dict[tuple[object, ...], str | None],
         function_container: dict[tuple[object, ...], tuple[tuple[str, int], ...]] | None = None,
+        *,
+        unordered: bool = False,
     ) -> list[_BuiltinAliasBinding]:
-        function_container = function_container or {}
-        sequence_indexes = sorted(
-            {
-                element[1]
-                for source_container in (container, function_container)
-                for path in source_container
-                if path
-                and isinstance((element := path[0]), tuple)
-                and len(element) == 3
-                and element[0] == self._SEQUENCE_INDEX_MARKER
-                and isinstance(element[1], int)
-            }
-        )
+        aliases = self._indexed_entries(container, unordered)
+        functions = self._indexed_entries(function_container or {}, unordered)
         bindings: list[_BuiltinAliasBinding] = []
-        for index in sequence_indexes:
-            binding = self._container_child_binding(container, function_container, index, sequence_only=True)
-            if binding is not None:
-                bindings.append(binding)
-        return bindings
-
-    def _unordered_container_element_bindings(
-        self,
-        container: dict[tuple[object, ...], str | None],
-        function_container: dict[tuple[object, ...], tuple[tuple[str, int], ...]] | None = None,
-    ) -> list[_BuiltinAliasBinding]:
-        function_container = function_container or {}
-        markers = sorted(
-            {
-                element
-                for source_container in (container, function_container)
-                for path in source_container
-                if path
-                and isinstance((element := path[0]), tuple)
-                and len(element) == 2
-                and element[0] == self._UNORDERED_ELEMENT_MARKER
-                and isinstance(element[1], int)
-            },
-            key=lambda element: element[1],
-        )
-        bindings: list[_BuiltinAliasBinding] = []
-        for marker in markers:
-            binding = self._container_child_binding(container, function_container, marker)
+        for index in sorted(aliases.keys() | functions.keys()):
+            key = self._unordered_element(index) if unordered else index
+            binding = self._container_child_binding(
+                aliases.get(index, {}), functions.get(index, {}), key, sequence_only=not unordered
+            )
             if binding is not None:
                 bindings.append(binding)
         return bindings
@@ -2726,7 +2730,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 function_container = self._resolve_function_container(iterable)
                 candidates = [
                     *self._sequence_container_element_bindings(container, function_container),
-                    *self._unordered_container_element_bindings(container, function_container),
+                    *self._sequence_container_element_bindings(container, function_container, unordered=True),
                 ]
             if candidates:
                 self._bind_target_from_container_candidates(target, candidates)
@@ -2773,25 +2777,25 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._resolve_function_container(iterable),
         )
 
-    def _literal_iterable_elements(self, node: ast.AST) -> list[ast.expr] | None:
+    def _literal_iterable_elements(self, node: ast.AST, limit: int | None = None) -> list[ast.expr] | None:
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-            return node.elts
+            return node.elts if limit is None else node.elts[:limit]
         if isinstance(node, ast.Dict):
-            return [key for key in node.keys if key is not None]
+            return list(islice((key for key in node.keys if key is not None), limit))
         if isinstance(node, ast.Call):
             if (
                 len(node.args) == 1
                 and not node.keywords
                 and any(self._is_builtin_helper(node.func, name) for name in ("iter", "list", "tuple"))
             ):
-                return self._literal_iterable_elements(node.args[0])
+                return self._literal_iterable_elements(node.args[0], limit)
             if (
                 node.args
                 and len(node.args) <= 2
                 and not node.keywords
                 and self._is_builtin_helper(node.func, "enumerate")
             ):
-                elements = self._literal_iterable_elements(node.args[0])
+                elements = self._literal_iterable_elements(node.args[0], limit)
                 if elements is None:
                     return None
                 start = 0
@@ -2807,7 +2811,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     for index, element in enumerate(elements)
                 ]
             if node.args and not node.keywords and self._is_builtin_helper(node.func, "zip"):
-                iterables = [self._literal_iterable_elements(argument) for argument in node.args]
+                iterables = [self._literal_iterable_elements(argument, limit) for argument in node.args]
                 if any(elements is None for elements in iterables):
                     return None
                 concrete = [elements for elements in iterables if elements is not None]
@@ -3188,10 +3192,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._apply_binding(node.name, decorator_binding, scope_index=-1)
 
     def _sequence_binding(self, bindings: list[_BuiltinAliasBinding]) -> _BuiltinAliasBinding:
-        # Reject oversized expansions before copying nested paths. Reading
-        # the result later walks both complete maps once per outer slot.
+        # Reject oversized expansions before copying nested paths.
         cost = sum(1 + len(b[2]) + len(b[3]) + bool(b[8]) for b in bindings)
-        if cost > self._remaining_sequence_entries or len(bindings) * cost > 4 * self._MAX_SEQUENCE_ENTRIES:
+        if cost > self.work.sequence_entries:
             self._report_work_limit()
             return self._container_binding(())
         return self._container_binding(
@@ -3236,20 +3239,23 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         positional, keywords = call.arguments
         for key, identity in call.references.items():
             saved = positional[key] if isinstance(key, int) else keywords[key]
-            aliases, functions = self._current_argument_contents(identity)
-            current: _BuiltinAliasBinding = (*saved[:2], aliases, functions, *saved[4:])
+            current = self._refresh_argument(saved, identity)
             if isinstance(key, int):
                 positional[key] = current
             else:
                 keywords[key] = current
         return call
 
+    def _refresh_argument(self, saved: _BuiltinAliasBinding, identity: int) -> _BuiltinAliasBinding:
+        aliases, functions = self._current_argument_contents(identity)
+        return (*saved[:2], aliases, functions, *saved[4:])
+
     def _current_argument_contents(self, identity: int) -> tuple[_ContainerAliases, _ContainerFunctions]:
         # A single mutation can expand every occurrence of a child in a literal.
         # Charge both the original snapshot and the new paths before copying.
         original = self._argument_contents[identity]
         children = self._argument_children.get(identity, {})
-        room = self._remaining_sequence_entries - len(original[0]) - len(original[1])
+        room = self.work.sequence_entries - len(original[0]) - len(original[1])
         changed = {}
         for path, (child, old_aliases, old_functions) in children.items():
             aliases, functions = self._argument_contents[child]
@@ -3263,7 +3269,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             changed[path] = child, aliases, functions
         if not changed:
             return original
-        self._remaining_sequence_entries = room
+        self.work.sequence_entries = room
         children.update(changed)
         depths = {len(path) for path in changed}
 
@@ -3485,12 +3491,25 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         variants: list[_BuiltinAliasState] = []
         if len(functions) > 1:
             # All possible callees start after the same argument effects.
-            self._call_arguments(node)
-            original = self._snapshot_alias_state()
-            size = sum(len(scope) for scopes in original for scope in scopes)
-            if size * len(functions) > self._MAX_SEQUENCE_ENTRIES:
+            arguments = self._call_arguments(node).arguments
+            if not self.work.sequence_entries:
                 self._report_work_limit()
                 return
+            original = self._snapshot_alias_state()
+            size = sum(len(scope) for scopes in original for scope in scopes)
+            # Slots are shared by snapshots but each callee can traverse or replace them.
+            size += sum(len(slots) for scope in original.containers for slots in scope.values())
+            size += sum(len(slots) for scope in original.container_functions for slots in scope.values())
+            if arguments is not None:
+                positional, keywords = arguments
+                size += sum(len(b[2]) + len(b[3]) for b in positional)
+                size += sum(len(b[2]) + len(b[3]) for b in keywords.values())
+            work = size * len(functions)
+            if work > self.work.sequence_entries:
+                self.work.sequence_entries = 0
+                self._report_work_limit()
+                return
+            self.work.sequence_entries -= work
         for function_id, positional_offset in functions:
             if function_id in self.active_function_calls:
                 continue
@@ -4272,7 +4291,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _callback_arguments(self, node: ast.Call, invoker: str) -> list[list[ast.expr]]:
         limit = self._MAX_CONSTANT_STRING_CANDIDATES
         if invoker == "functools.reduce":
-            elements = self._literal_iterable_elements(node.args[1])
+            elements = self._literal_iterable_elements(node.args[1], limit + 1)
             if not elements:
                 return []
             start = 0 if len(node.args) >= 3 else 1
@@ -4283,39 +4302,72 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             ]
         iterables = []
         for iterable in node.args[1:]:
-            elements = self._literal_iterable_elements(iterable)
+            elements = self._literal_iterable_elements(iterable, limit)
             if not elements:
                 return []
-            iterables.append(elements[:limit])
+            iterables.append(elements)
         return [list(items) for items in zip(*iterables, strict=False)]
+
+    def visit_List(self, node: ast.List | ast.Tuple | ast.Set | ast.Dict) -> None:
+        capture = self._capture_callback_slot
+        if capture is None:
+            self.generic_visit(node)
+        elif isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values, strict=True):
+                if key is not None:
+                    capture(key)
+                self.visit(value)
+        else:
+            for item in node.elts:
+                capture(item)
+
+    visit_Tuple = visit_Set = visit_Dict = visit_List
 
     def _analyze_eager_callback_calls(self, node: ast.Call, invoker: str) -> None:
         callback = node.args[0]
         self.visit(callback)
         summary = self._function_summary_for_node(callback)
         calls = self._callback_arguments(node, invoker) if summary is not None else []
-        needed = {item for args in calls for item in args}
+        # enumerate and zip return synthetic tuples. Watch their source
+        # slots while the ordinary visitor evaluates each wrapper exactly once.
+        needed = set()
+        pending = [item for args in calls for item in args]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, ast.Tuple) and not hasattr(item, "lineno"):
+                pending.extend(item.elts)
+            else:
+                needed.add(item)
         bindings: dict[ast.expr, _BuiltinAliasBinding] = {}
         references: dict[int | str, int] = {}
-        # Capture literal slots as they are evaluated. Scalar selections stay
-        # fixed, but _call_arguments refreshes live references at invocation.
-        for argument in node.args[1:]:
-            items = (
-                argument.elts if isinstance(argument, (ast.List, ast.Tuple)) and argument not in needed else [argument]
-            )
-            for item in items:
-                self.visit(item)
-                if item in needed:
-                    bindings[item] = self._argument_binding(item, references, id(item))
+
+        def capture(item: ast.expr) -> None:
+            self.visit(item)
+            if item in needed:
+                bindings[item] = self._argument_binding(item, references, id(item))
+
+        previous = self._capture_callback_slot
+        self._capture_callback_slot = capture if calls else previous
+        try:
+            for argument in node.args[1:]:
+                capture(argument)
+        finally:
+            self._capture_callback_slot = previous
         for keyword in node.keywords:
             self.visit(keyword.value)
+
+        def value(item: ast.expr) -> _BuiltinAliasBinding:
+            if item in bindings:
+                saved = bindings[item]
+                if (identity := references.get(id(item))) is not None:
+                    return self._refresh_argument(saved, identity)
+                return saved
+            if isinstance(item, ast.Tuple):
+                return self._sequence_binding([value(child) for child in item.elts])
+            return self._binding_from_expression(item)
+
         for args in calls:
-            values = []
-            for item in args:
-                if item not in bindings:
-                    # Wrapped iterables can supply synthetic tuple elements.
-                    bindings[item] = self._argument_binding(item, references, id(item))
-                values.append(bindings[item])
+            values = [value(item) for item in args]
             refs: dict[int | str, int] = {
                 index: references[id(item)] for index, item in enumerate(args) if id(item) in references
             }
@@ -4392,21 +4444,21 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if self._optional_mutation:
                 aliases, functions = self._argument_contents[container_identity]
                 cost = len(aliases) + len(functions) + len(container) + len(function_container)
-                if cost > self._remaining_sequence_entries:
+                if cost > self.work.sequence_entries:
                     self._report_work_limit()
                     return
-                room = self._remaining_sequence_entries - cost
+                room = self.work.sequence_entries - cost
                 container = self._merge_container_aliases(aliases, container)
                 function_container = self._merge_container_functions(functions, function_container)
-                self._remaining_sequence_entries = room
+                self.work.sequence_entries = room
             else:
                 # Item writes and mapping updates can also grow live aliases.
                 cost = len(container) + len(function_container)
-                if cost > self._remaining_sequence_entries:
+                if cost > self.work.sequence_entries:
                     self._report_work_limit()
                     container, function_container = {}, {}
                 else:
-                    self._remaining_sequence_entries -= cost
+                    self.work.sequence_entries -= cost
             self._argument_children.pop(container_identity, None)
             self._argument_contents[container_identity] = container, function_container
 
@@ -4719,10 +4771,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 class _ClassInstanceBuiltinVisitor(ast.NodeVisitor):
     """Find calls to builtin aliases stored by a different method on the same receiver."""
 
-    def __init__(self, dangerous_builtins: set[str], *, limits: set[str] | None = None) -> None:
-        self.dangerous_builtins = dangerous_builtins
-        self.limits = limits
+    def __init__(self, primary: _DangerousBuiltinCallVisitor) -> None:
+        self.primary = primary
         self.findings: set[str] = set()
+
+    def _new_visitor(self) -> _DangerousBuiltinCallVisitor:
+        return _DangerousBuiltinCallVisitor(
+            self.primary.dangerous_builtins, limits=self.primary.limits, work=self.primary.work
+        )
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         self.findings.update(self._class_instance_builtin_findings(node))
@@ -4733,7 +4789,7 @@ class _ClassInstanceBuiltinVisitor(ast.NodeVisitor):
         node: ast.FunctionDef | ast.AsyncFunctionDef,
         instance_aliases: dict[tuple[str, ...], str] | None = None,
     ) -> tuple[_DangerousBuiltinCallVisitor, str | None]:
-        method_analysis = _DangerousBuiltinCallVisitor(self.dangerous_builtins, limits=self.limits)
+        method_analysis = self._new_visitor()
         positional = [*node.args.posonlyargs, *node.args.args]
         receiver_name = (
             positional[0].arg if positional and not method_analysis._has_named_decorator(node, "staticmethod") else None
@@ -4749,7 +4805,7 @@ class _ClassInstanceBuiltinVisitor(ast.NodeVisitor):
 
     def _class_instance_builtin_findings(self, node: ast.ClassDef) -> set[str]:
         instance_aliases: dict[tuple[str, ...], str] = {}
-        class_analysis = _DangerousBuiltinCallVisitor(self.dangerous_builtins, limits=self.limits)
+        class_analysis = self._new_visitor()
         class_analysis._push_scope(kind="class")
         class_analysis._visit_statements(
             [statement for statement in node.body if not isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef))]
@@ -4761,13 +4817,18 @@ class _ClassInstanceBuiltinVisitor(ast.NodeVisitor):
         methods = [
             statement for statement in node.body if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef))
         ]
+        initial_findings: set[str] = set()
         for method in methods:
             method_analysis, receiver_name = self._method_visitor(method)
+            initial_findings.update(method_analysis.findings)
             if receiver_name is None:
                 continue
             for key, builtin in method_analysis.attribute_alias_scopes[-1].items():
                 if key[0] == receiver_name and builtin is not None:
                     instance_aliases[key[1:]] = builtin
+
+        if not instance_aliases:
+            return initial_findings
 
         findings: set[str] = set()
         for method in methods:
