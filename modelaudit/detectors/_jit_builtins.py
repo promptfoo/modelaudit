@@ -42,6 +42,11 @@ class _CallBindings:
     instance: _InstanceBindings | None = None
 
 
+class _EvaluatedCallable(NamedTuple):
+    builtin: str | None
+    summary: _FunctionAliasSummary | None
+
+
 class _AssignmentValue(NamedTuple):
     binding: _BuiltinAliasBinding
     identity: int | None
@@ -234,7 +239,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.dangerous_builtins = dangerous_builtins
         self.limits = limits
         self.findings: set[str] = set()
-        self._evaluated_builtins: list[dict[ast.AST, str | None]] = [{}]
+        self._evaluated_callables: list[dict[ast.AST, _EvaluatedCallable]] = [{}]
         self._evaluated_calls: list[dict[ast.Call, _CallBindings]] = [{}]
         self._remaining_expansions = self._MAX_CALL_EXPANSIONS
         self._resolving_arguments: set[ast.Call | ast.arguments] = set()
@@ -267,7 +272,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.lambda_summaries: dict[int, _FunctionAliasSummary] = {}
 
     def _push_scope(self, kind: str) -> None:
-        self._evaluated_builtins.append({})
+        self._evaluated_callables.append({})
         self._evaluated_calls.append({})
         self.alias_scopes.append({})
         self.builtins_module_aliases.append(set())
@@ -318,7 +323,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return bindings.nonlocal_names
 
     def _pop_scope(self) -> None:
-        self._evaluated_builtins.pop()
+        self._evaluated_callables.pop()
         self._evaluated_calls.pop()
         self.alias_scopes.pop()
         self.builtins_module_aliases.pop()
@@ -562,6 +567,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return effects, self._merge_bindings(return_bindings), tuple(sorted(functions))
 
     def _function_summary_for_node(self, node: ast.AST) -> _FunctionAliasSummary | None:
+        if (selected := self._evaluated_callables[-1].get(node)) is not None:
+            return selected.summary
         if isinstance(node, ast.Await):
             return self._function_summary_for_node(node.value)
         if isinstance(node, ast.Name):
@@ -963,6 +970,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _container_expression_identity(self, node: ast.AST) -> int | None:
         if isinstance(node, ast.Name):
             return self._lookup_container_identity(node.id)
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.slice, ast.Slice)
+            and isinstance(node.value, ast.Name)
+            and self._lookup_container_identity(node.value.id) in self.mutable_sequence_identities
+            # Validate the bounds without allocating another sequence.
+            and self._slice_indexes(0, node.slice) is not None
+        ):
+            return self._new_container_identity(mutable_sequence=True)
         if isinstance(node, ast.Await):
             return self._container_expression_identity(node.value)
         if return_binding := self._function_return_binding(node):
@@ -1871,23 +1887,36 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._literal_slot(node, node.value.elts, key)
                 return
         self.generic_visit(node)
+        if (
+            isinstance(node.ctx, ast.Load)
+            and isinstance(node.value, ast.Name)
+            and not isinstance(node.slice, ast.Slice)
+        ):
+            # Later operands can change the list or dict after this read.
+            slots = self._evaluated_callables[-1]
+            slots.pop(node, None)
+            if self._lookup_container_identity(node.value.id) is not None:
+                slots[node] = _EvaluatedCallable(self._resolve_builtin(node), self._function_summary_for_node(node))
 
     def _literal_slot(self, node: ast.Subscript, elements: list[ast.expr], index: int) -> str | None:
         # Calls may request a binding before the normal AST visit. Evaluate
         # each element once, keeping the selected value before later writes.
-        slots = self._evaluated_builtins[-1]
+        slots = self._evaluated_callables[-1]
         if node not in slots:
             selected = elements[index]
             for element in elements:
-                if element is selected:
-                    slots[node] = self._resolve_builtin(element)
+                if element is not selected:
+                    self.visit(element)
+                    continue
+                builtin = self._resolve_builtin(element)
                 self.visit(element)
+                slots[node] = _EvaluatedCallable(builtin, self._function_summary_for_node(element))
             self.visit(node.slice)
-        return slots[node]
+        return slots[node].builtin
 
     def _resolve_builtin(self, node: ast.AST) -> str | None:
-        if node in self._evaluated_builtins[-1]:
-            return self._evaluated_builtins[-1][node]
+        if (selected := self._evaluated_callables[-1].get(node)) is not None:
+            return selected.builtin
         if isinstance(node, ast.Name):
             return self._lookup_alias(node.id)
         if isinstance(node, ast.Await):
@@ -2505,6 +2534,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._bind_target(target, None)
 
     def _assignment_items(self, target: ast.AST, value: ast.AST) -> Iterator[tuple[ast.AST, ast.AST]]:
+        if isinstance(value, ast.BoolOp) and isinstance(first := value.values[0], ast.Name):
+            # With only aliases of one list, every short-circuit path returns that list.
+            identity = self._lookup_container_identity(first.id)
+            if identity in self.mutable_sequence_identities and all(
+                isinstance(item, ast.Name) and self._lookup_container_identity(item.id) == identity
+                for item in value.values
+            ):
+                value = first
         if not isinstance(target, (ast.Tuple, ast.List)) or not isinstance(value, (ast.Tuple, ast.List)):
             yield target, value
             return
@@ -2521,6 +2558,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 yield from self._assignment_items(item, element)
 
     def _assignment_value(self, value: ast.AST) -> _AssignmentValue:
+        if (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Attribute)
+            and value.func.attr == "copy"
+            and isinstance(value.func.value, ast.Name)
+            and self._lookup_container_identity(value.func.value.id) in self.mutable_sequence_identities
+            and not value.args
+            and not value.keywords
+        ):
+            source = self._assignment_value(value.func.value)
+            return source._replace(identity=self._new_container_identity(mutable_sequence=True))
         return _AssignmentValue(
             self._binding_from_expression(value),
             self._container_expression_identity(value),
@@ -2553,6 +2601,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _assign_value(self, target: ast.AST, resolved: _AssignmentValue, scope_index: int) -> None:
         binding = resolved.binding
+        if (
+            isinstance(target, ast.Subscript)
+            and isinstance(target.value, ast.Name)
+            and isinstance(target.slice, ast.Slice)
+            and target.slice.lower is target.slice.upper is target.slice.step is None
+            and (identity := self._lookup_container_identity(target.value.id)) is not None
+            and identity in self.mutable_sequence_identities
+            and resolved.identity in self.mutable_sequence_identities
+        ):
+            self._replace_container_identity_contents(identity, binding[2], binding[3])
+            return
         if isinstance(target, (ast.Tuple, ast.List)):
             self._bind_destructured_target_from_container(target, binding[2], binding[3], scope_index=scope_index)
             return
@@ -2773,7 +2832,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         ).copy()
 
     def _restore_alias_state(self, state: _BuiltinAliasState) -> None:
-        self._evaluated_builtins[-1].clear()
+        self._evaluated_callables[-1].clear()
         self._evaluated_calls[-1].clear()
         (
             self.alias_scopes,
@@ -2951,6 +3010,20 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.visit(node.value)
         if isinstance(node.op, ast.Add) and self._bind_sequence_augassign(node.target, node.value):
             return
+        if (
+            isinstance(node.op, ast.Mult)
+            and isinstance(node.target, ast.Name)
+            and (identity := self._lookup_container_identity(node.target.id)) is not None
+            and identity in self.mutable_sequence_identities
+        ):
+            known, count = self._constant_container_key(node.value)
+            if known and isinstance(count, int):
+                aliases = self._repeat_sequence_container(self._lookup_container_alias(node.target.id), count)
+                functions = self._repeat_sequence_container(self._lookup_container_functions(node.target.id), count)
+                # Keep known callbacks if expansion hit the analysis limit.
+                if aliases or functions or count <= 0:
+                    self._replace_container_identity_contents(identity, aliases, functions)
+                return
         self._bind_target(node.target, None)
 
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
@@ -4297,7 +4370,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             index = key if key >= 0 else len(bindings) + key
             if not 0 <= index < len(bindings):
                 return
-            self._evaluated_builtins[-1][node] = bindings.pop(index)[0]
+            popped = bindings.pop(index)
+            self._evaluated_callables[-1][node] = _EvaluatedCallable(
+                popped[0], ([], None, popped[8]) if popped[8] else None
+            )
             sequence_mutation = True
         else:
             return

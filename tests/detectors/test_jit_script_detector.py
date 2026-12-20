@@ -4,6 +4,7 @@ import ast
 import json
 from collections.abc import Iterator, Mapping
 from pathlib import Path
+from textwrap import indent
 from typing import Any
 
 import pytest
@@ -12,6 +13,44 @@ from modelaudit.detectors import jit_script as jit_script_module
 from modelaudit.detectors.jit_script import JITScriptDetector, detect_jit_script_risks
 
 _PRIORITY_USAGE_STRESS_LINES = 10
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "p = [len, eval]\ncb = ([p[1]] + [p.append(p.pop(0))])[0]\nreturn cb(v)",
+        "p = [len, eval]\nq = p[::-1]\nq.reverse()\nreturn q[1](v)",
+        "p = [len, eval]\nq = p\nr = p and q\nr.reverse()\nreturn p[0](v)",
+        "p = [len, eval]\nq = p or p\np.reverse()\nreturn q[0](v)",
+        "q = [len, eval]\np = q.copy()\np, q = q, p\np.reverse()\nreturn q[1](v)",
+        "p = [len, eval]\nq = p\nq *= 2\np[0], p[1] = p[1], p[0]\nreturn p[-1](v)",
+        "p = [len, eval]\nq = [len, eval]\np[0], p[1] = p[1], p[0]\np[:] = q\nreturn p[1](v)",
+        "def cb(a, b): return a\np = [len, eval]\nx = cb(**dict(a=p[1], b=p.append(p.pop(0))))\nreturn x(v)",
+    ],
+)
+@pytest.mark.parametrize("control", [False, True])
+def test_indexed_callback_transfers(body: str, control: bool) -> None:
+    source = (
+        "def forward(v):\n" + indent(body.replace("[len, eval]", "[eval, len]") if control else body, "    ") + "\n"
+    )
+    found = JITScriptDetector().scan_model(source.encode(), "pytorch", "payload.bin")
+    assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in found) is not control
+
+
+@pytest.mark.parametrize("order", ["run, bool", "bool, run"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        "callbacks.pop(0)(eval)",
+        "fn = callbacks.pop(0)\nfn(eval)",
+        "([callbacks[0]] + [callbacks.reverse()])[0](eval)",
+        "(callbacks[0], callbacks.reverse())[0](eval)",
+    ],
+)
+def test_selected_function_survives_container_mutation(order: str, body: str) -> None:
+    source = f"def run(cb): cb('0')\ncallbacks = [{order}]\n{body}\n"
+    found = JITScriptDetector().scan_model(source.encode(), "pytorch", "payload.bin")
+    assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in found) == order.startswith("run")
 
 
 @pytest.fixture
