@@ -8911,6 +8911,25 @@ class TestJITScriptDetector:
             tree = ast.parse(f"{source}\nq[-1][0]('0')")
             assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree) == {"eval"}
 
+    @pytest.mark.parametrize("entries", ["eval, len", "len, eval"])
+    @pytest.mark.parametrize(
+        "create", ["g=(p.copy() for _ in range(1))", "def make(): return (x.copy() for x in (p,p))\ng=make()"]
+    )
+    def test_deferred_generator_copies_do_not_publish_stale_callbacks(self, entries: str, create: str) -> None:
+        source = f"p=[{entries}]\n{create}\np.reverse(); q=list(g); q[0][0]('0')"
+        limits: set[str] = set()
+        assert not JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+        assert limits == {"jit_sequence_work_limit"}
+
+    @pytest.mark.parametrize("constructor", ["list", "tuple"])
+    def test_immediately_materialized_generator_copies_keep_their_slots(self, constructor: str) -> None:
+        source = f"p=[eval,len]; q={constructor}(p.copy() for _ in range(1)); p.reverse()"
+        for index, expected in ((0, {"eval"}), (1, set())):
+            limits: set[str] = set()
+            tree = ast.parse(f"{source}; q[0][{index}]('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == expected
+            assert not limits
+
     def test_large_copy_comprehension_keeps_bounded_child_identities(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
 
