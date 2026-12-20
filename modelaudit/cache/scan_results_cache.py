@@ -15,6 +15,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
+from functools import cache
 from importlib.machinery import (
     SOURCE_SUFFIXES,
     ModuleSpec,
@@ -434,6 +435,14 @@ class CacheEntry:
     cache_metadata: dict[str, Any]
 
 
+@cache
+def _picklescan_version() -> str:
+    """The installed scanner distribution can upgrade independently of ModelAudit."""
+    from importlib.metadata import version
+
+    return version("modelaudit-picklescan")
+
+
 class ScanResultsCache:
     """
     File-based scan results cache using content hash + version for cache keys.
@@ -656,6 +665,7 @@ class ScanResultsCache:
         if (
             not isinstance(version, dict)
             or version.get("cache_schema_version") != CACHE_SCHEMA_VERSION
+            or (precomputed_key and any(version.get(k) != v for k, v in self._policy_versions().items()))
             or (precomputed_key and _is_sampled_hash(entry.get("file_info", {}).get("hash")))
         ):
             valid = False
@@ -1497,31 +1507,23 @@ class ScanResultsCache:
         that caching must be skipped to avoid key collisions.
         """
         try:
-            from modelaudit import __version__ as modelaudit_version
-        except ImportError:
-            modelaudit_version = "dev"
+            return {**self._policy_versions(), "config_hash": self._get_config_hash(version_context)}
         except Exception as e:
-            logger.debug(f"Failed to resolve modelaudit version: {e}")
-            modelaudit_version = "unknown"
-
-        try:
-            config_hash = self._get_config_hash(version_context)
-        except Exception as e:
-            logger.debug(f"Failed to compute cache config hash, disabling cache for this key: {e}")
+            logger.debug(f"Failed to resolve cache versions or configuration, disabling cache for this key: {e}")
             return None
 
-        try:
-            scanner_versions = self._get_scanner_versions()
-        except Exception as e:
-            logger.debug(f"Failed to resolve scanner versions, disabling cache for this key: {e}")
-            return None
+    def _policy_versions(self) -> dict[str, Any]:
+        """Policy fields that apply even to saved keys and custom configuration contexts."""
+        from modelaudit import __version__
 
+        picklescan_version = _picklescan_version()
+        if not __version__ or __version__ == "unknown" or not picklescan_version:
+            raise ValueError("Scanner package versions are unavailable")
         return {
-            # A caller-supplied config context can omit the current schema.
             "cache_schema_version": CACHE_SCHEMA_VERSION,
-            "modelaudit_version": modelaudit_version,
-            "scanner_versions": scanner_versions,
-            "config_hash": config_hash,
+            "modelaudit_version": __version__,
+            "picklescan_version": picklescan_version,
+            "scanner_versions": self._get_scanner_versions(),
         }
 
     def _get_scanner_versions(self) -> dict[str, str]:
