@@ -499,16 +499,16 @@ class PyTorchZipScanner(BaseScanner):
 
     # CVE-2025-32434 constants
     CVE_2025_32434_ID: ClassVar[str] = "CVE-2025-32434"
-    CVE_2025_32434_FIX_VERSION: ClassVar[str] = "2.6.0"
     CVE_2025_32434_FIX_VERSION_PARTS: ClassVar[tuple[int, int, int]] = (2, 6, 0)
+    CVE_2025_32434_FIX_VERSION: ClassVar[str] = ".".join(map(str, CVE_2025_32434_FIX_VERSION_PARTS))
     CVE_2025_32434_DESCRIPTION: ClassVar[str] = (
         "RCE when torch.load(weights_only=True) opens a legacy PyTorch TAR archive"
     )
 
     # CVE-2026-24747 constants
     CVE_2026_24747_ID: ClassVar[str] = "CVE-2026-24747"
-    CVE_2026_24747_FIX_VERSION: ClassVar[str] = "2.10.0"
     CVE_2026_24747_FIX_VERSION_PARTS: ClassVar[tuple[int, int, int]] = (2, 10, 0)
+    CVE_2026_24747_FIX_VERSION: ClassVar[str] = ".".join(map(str, CVE_2026_24747_FIX_VERSION_PARTS))
     CVE_2026_24747_DESCRIPTION: ClassVar[str] = (
         "weights_only=True bypass via SETITEM abuse and tensor metadata mismatch"
     )
@@ -8835,29 +8835,6 @@ class PyTorchZipScanner(BaseScanner):
         # PyTorch versions typically start with 1.x or 2.x
         return text.strip().startswith(("1.", "2."))
 
-    def _get_detected_pytorch_version(
-        self,
-        version_info: dict[str, Any],
-        *,
-        installed_version: str | object | None = _INSTALLED_PYTORCH_VERSION_UNSET,
-    ) -> tuple[str | None, str | None]:
-        """Return raw PyTorch version evidence, preferring artifact metadata when present.
-
-        Security-sensitive CVE gating should use _select_pytorch_version_for_check(),
-        which flags any vulnerable source conservatively.
-        """
-        version = version_info.get("pytorch_framework_version")
-        source = version_info.get("pytorch_version_source")
-        if isinstance(version, str) and version.strip():
-            return version.strip(), source if isinstance(source, str) else None
-
-        if installed_version is _INSTALLED_PYTORCH_VERSION_UNSET:
-            installed_version = self._get_installed_pytorch_version()
-        if isinstance(installed_version, str) and installed_version:
-            return installed_version, "local_environment"
-
-        return None, source if isinstance(source, str) else None
-
     def _get_installed_pytorch_version(self) -> str | None:
         """Get installed PyTorch version without importing torch."""
         cached = self._installed_pytorch_version_cache
@@ -9077,25 +9054,6 @@ class PyTorchZipScanner(BaseScanner):
             return fallback_distribution
         return None, None
 
-    def _select_pytorch_version_for_check(
-        self,
-        version_info: dict[str, Any],
-        is_vulnerable: Callable[[str], bool],
-    ) -> tuple[str | None, str | None]:
-        """Select active runtime version evidence for package/runtime CVE gating."""
-        del version_info, is_vulnerable
-        installed_version = self._get_installed_pytorch_version()
-        if installed_version:
-            return installed_version, "local_environment"
-        return None, None
-
-    @staticmethod
-    def _format_pytorch_version_source(version_source: str | None) -> str:
-        """Return human-readable wording for the selected PyTorch version source."""
-        if version_source == "local_environment":
-            return "Local PyTorch"
-        return "Artifact metadata indicates PyTorch"
-
     def _add_unknown_pytorch_runtime_version_check(
         self,
         result: ScanResult,
@@ -9209,14 +9167,6 @@ class PyTorchZipScanner(BaseScanner):
             },
         )
 
-    def _is_vulnerable_pytorch_version(self, version: str) -> bool:
-        """Check if a PyTorch version is vulnerable to CVE-2025-32434 (≤2.5.1)"""
-        return self._is_vulnerable_pytorch_version_for(version, *self.CVE_2025_32434_FIX_VERSION_PARTS)
-
-    def _is_vulnerable_pytorch_version_2026(self, version: str) -> bool:
-        """Check if a PyTorch version is vulnerable to CVE-2026-24747 (< 2.10.0)."""
-        return self._is_vulnerable_pytorch_version_for(version, *self.CVE_2026_24747_FIX_VERSION_PARTS)
-
     @staticmethod
     def _is_vulnerable_pytorch_version_for(version: str, fix_major: int, fix_minor: int, fix_patch: int) -> bool:
         """Check if a PyTorch version is vulnerable (< fix_major.fix_minor.fix_patch).
@@ -9264,25 +9214,21 @@ class PyTorchZipScanner(BaseScanner):
         cve: _PyTorchVersionCveMetadata,
     ) -> None:
         """Gate runtime findings only on installed PyTorch, never checkpoint provenance."""
-        major, minor, patch = map(int, cve.fix_version.split("."))
-
-        def is_vulnerable(version: str) -> bool:
-            return self._is_vulnerable_pytorch_version_for(version, major, minor, patch)
-
-        version, source = self._select_pytorch_version_for_check(version_info, is_vulnerable)
+        version = self._get_installed_pytorch_version()
         if not version:
             self._add_unknown_pytorch_runtime_version_check(result, path, cve, version_info)
             return
 
-        vulnerable = is_vulnerable(version)
+        major, minor, patch = map(int, cve.fix_version.split("."))
+        vulnerable = self._is_vulnerable_pytorch_version_for(version, major, minor, patch)
         if not vulnerable and (not cve.report_fixed or self._version_metadata_analysis_incomplete(result)):
             return
 
-        prefix = f"{self._format_pytorch_version_source(source)} {version}"
+        prefix = f"Local PyTorch {version}"
         details = {
             "cve_id": cve.cve_id,
             "detected_pytorch_version": version,
-            "pytorch_version_source": source,
+            "pytorch_version_source": "local_environment",
             "installed_pytorch_version": version,
             "installed_pytorch_metadata_path": self._get_installed_pytorch_metadata_path(),
             "runtime_version_known": True,
