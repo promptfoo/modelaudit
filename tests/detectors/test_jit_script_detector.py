@@ -8796,6 +8796,13 @@ class TestJITScriptDetector:
     @pytest.mark.parametrize(
         ("setup", "target", "dangerous_index"),
         [
+            ("q = [list(p), p.reverse()][0]; q.reverse()", "q", 1),
+            ("q = [p + [], p.reverse()]; q[0].reverse()", "q[0]", 1),
+            ("q = {0: p * 1, 1: p.reverse()}; q[0].reverse()", "q[0]", 1),
+            ("q = [p[:], p.reverse()][0]; q.reverse()", "q", 1),
+            ("q = [(t := p[:]), t.reverse()][0]; q.reverse()", "q", 0),
+            ("q = (p[::-1], p.pop()); q[0].reverse()", "q[0]", 0),
+            ("q = {0: p[:], 1: p.reverse()}; q[0].reverse()", "q[0]", 1),
             ("q = [(t := p.copy()), t.reverse()]; p.reverse()", "q[0]", 1),
             ("q = [(t := p.copy()), t.reverse()]; q[0].reverse()", "q[0]", 0),
             ("def g(): p.reverse(); return p.copy()\nq = [g()]; q[0].reverse()", "q[0]", 0),

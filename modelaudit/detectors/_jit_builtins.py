@@ -342,7 +342,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._sequence_branch = True
         self._argument_children: dict[int, dict[_ArgumentPath, tuple[int, _ContainerAliases, _ContainerFunctions]]] = {}
         self._argument_contents: dict[int, tuple[_ContainerAliases, _ContainerFunctions]] = {}
-        self._evaluated_calls: list[dict[ast.Call, _CallBindings]] = [{}]
+        self._evaluated_calls: list[dict[ast.AST, _CallBindings]] = [{}]
         self.work = work or self.new_work()
         self._sequence_defaults: dict[ast.expr, _DefaultArgumentBinding] = {}
         self._conflicting_defaults: set[ast.expr] = set()
@@ -836,10 +836,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return binding
 
     def _function_return_binding(self, node: ast.AST) -> _BuiltinAliasBinding | None:
-        if not isinstance(node, ast.Call):
-            return None
         if (call := self._evaluated_calls[-1].get(node)) is not None and call.returned_sequence is not None:
             return call.returned_sequence
+        if not isinstance(node, ast.Call):
+            return None
         if copied := self._list_copy(node):
             return copied
         if self._is_class_name(node.func):
@@ -1321,6 +1321,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _container_expression_identity(self, node: ast.AST) -> int | None:
         if isinstance(node, ast.Name):
             return self._lookup_container_identity(node.id)
+        if (saved := self._evaluated_calls[-1].get(node)) is not None and saved.returned_sequence is not None:
+            return saved.return_identity
         if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
             origin = self._container_expression_identity(node.value)
             mutable = origin in self.mutable_sequence_identities
@@ -1550,6 +1552,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # Resolving a concatenation already asks for operand lengths. Rebuilding
         # the containers here doubles the work at each level of a chain.
         is_slice = isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice)
+        if (is_slice or isinstance(node, ast.BinOp)) and (saved := self._function_return_binding(node)) is not None:
+            return self._sequence_container_length(saved[2])
         if container is None and not (is_slice or isinstance(node, ast.BinOp)):
             container = self._resolve_builtin_container(node)
         if container is not None and (length := self._sequence_container_length(container)) is not None:
@@ -2530,16 +2534,34 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._literal_slot(node, node.value.elts, key)
                 return
         self.generic_visit(node)
-        if (
-            isinstance(node.ctx, ast.Load)
-            and isinstance(node.value, ast.Name)
-            and not isinstance(node.slice, ast.Slice)
-        ):
+        if not isinstance(node.ctx, ast.Load):
+            return
+        if isinstance(node.slice, ast.Slice):
+            self._snapshot_list_copy(node)
+        elif isinstance(node.value, ast.Name):
             # Later operands can change the list or dict after this read.
             slots = self._evaluated_callables[-1]
             slots.pop(node, None)
             if self._lookup_container_identity(node.value.id) is not None:
                 slots[node] = _EvaluatedCallable(self._resolve_builtin(node), self._function_summary_for_node(node))
+
+    def _snapshot_list_copy(self, node: ast.expr) -> None:
+        # Save implicit copies like copy(): later expressions can change the source.
+        identity = self._container_expression_identity(node)
+        if (
+            identity is not None
+            and (isinstance(node, ast.Subscript) or identity in self.mutable_sequence_identities)
+            and self._reserve_index_work(1)
+        ):
+            self._evaluated_calls[-1][node] = _CallBindings(
+                {}, return_identity=identity, returned_sequence=self._binding_from_expression(node), list_copy=True
+            )
+
+    def _snapshot_literal_entry(self, node: ast.expr) -> None:
+        if (isinstance(node, ast.Call) and self._is_builtin_helper(node.func, "list")) or (
+            isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mult))
+        ):
+            self._snapshot_list_copy(node)
 
     def _literal_slot(self, node: ast.Subscript, elements: list[ast.expr], index: int) -> str | None:
         # Calls may request a binding before the normal AST visit. Evaluate
@@ -2557,6 +2579,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 else:
                     builtin = self._resolve_builtin(element)
                     self.visit(element)
+                    self._snapshot_literal_entry(element)
                     slots[node] = _EvaluatedCallable(builtin, self._function_summary_for_node(element))
             self.visit(node.slice)
         return slots[node].builtin
@@ -3908,8 +3931,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # A later literal element can mutate a named copy before the
         # enclosing container has recorded references to its children.
         if (
-            isinstance(node.value, ast.Call)
-            and (call := self._evaluated_calls[-1].get(node.value)) is not None
+            (call := self._evaluated_calls[-1].get(node.value)) is not None
             and call.return_identity in self.mutable_sequence_identities
             and self._reserve_index_work(1)
         ):
@@ -4181,6 +4203,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._argument_children[identity] = {
                     slot: (child, *self._argument_contents[child]) for slot, child in children.items()
                 }
+        elif (call := self._evaluated_calls[-1].get(node)) is not None:
+            identity = call.return_identity
         elif isinstance(node, ast.Subscript) and isinstance(node.value, (ast.List, ast.Tuple, ast.Dict)):
             known, index = self._constant_container_key(node.slice)
             identity = next(
@@ -4191,8 +4215,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 ),
                 None,
             )
-        elif isinstance(node, ast.Call) and (call := self._evaluated_calls[-1].get(node)) is not None:
-            identity = call.return_identity
         else:
             identity = None
         if identity is not None:
@@ -5313,16 +5335,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             slots[key] = slots[key]._replace(strings=strings)
 
     def visit_List(self, node: ast.List | ast.Tuple | ast.Set | ast.Dict) -> None:
-        if self._capture_callback_slot is None and not self._resolving_arguments:
-            self.generic_visit(node)
-        elif isinstance(node, ast.Dict):
+        capture = self._capture_callback_slot is not None or bool(self._resolving_arguments)
+        visit = self._visit_argument_slot if capture else self.visit
+        if isinstance(node, ast.Dict):
             for key, value in zip(node.keys, node.values, strict=True):
                 if key is not None:
-                    self._visit_argument_key(key)
-                self._visit_argument_slot(value)
+                    (self._visit_argument_key if capture else self.visit)(key)
+                visit(value)
+                self._snapshot_literal_entry(value)
         else:
             for item in node.elts:
-                self._visit_argument_slot(item)
+                visit(item)
+                self._snapshot_literal_entry(item)
 
     visit_Tuple = visit_Set = visit_Dict = visit_List
 
