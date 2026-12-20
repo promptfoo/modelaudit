@@ -16399,6 +16399,21 @@ def _assert_report_state(report: PickleReport, status: ScanStatus, verdict: Safe
     assert report.verdict == verdict
 
 
+def test_concatenated_storage_streams_are_split_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = package_api._complete_pickle_stream_payloads
+    sizes: list[int] = []
+
+    def split(payload: bytes) -> list[tuple[int, bytes]] | None:
+        sizes.append(len(payload))
+        return original(payload)
+
+    monkeypatch.setattr(package_api, "_complete_pickle_stream_payloads", split)
+    budget = [16]
+    parsed = package_api._pytorch_storage_keys_from_pickle_bytes(b"N." * 8, opcode_budget_remaining=budget)
+    assert parsed.parse_complete and budget == [0]
+    assert sizes == [16]
+
+
 @pytest.mark.parametrize("conflict", [False, True])
 def test_pytorch_storage_stream_merge_keeps_charging_after_conflicting_ids(conflict: bool) -> None:
     first = _pytorch_storage_persistent_id_payload("0")
