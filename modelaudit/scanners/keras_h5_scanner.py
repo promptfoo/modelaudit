@@ -18,14 +18,12 @@ from modelaudit.utils.helpers.code_validation import (
 )
 
 from ..config.explanations import (
-    get_cve_2024_3660_explanation,
     get_cve_2025_9905_explanation,
     get_cve_2026_1669_explanation,
     get_pattern_explanation,
 )
 from ..utils.file.hdf5 import find_hdf5_signature_offset
 from ._evidence_redaction import (
-    redact_evidence_mapping_key,
     redact_evidence_string,
     redact_evidence_value,
     redact_untrusted_error_message,
@@ -35,9 +33,9 @@ from .base import DEFAULT_MAX_FILE_READ_SIZE, IssueSeverity, ScanResult
 from .keras_utils import (
     BaseKerasScanner,
     KerasConfigScope,
+    LayerCounts,
     check_lambda_dict_function,
     check_lambda_list_function,
-    check_subclassed_model,
     is_known_safe_keras_layer_class,
 )
 
@@ -252,6 +250,7 @@ class KerasH5Scanner(BaseKerasScanner):
     """Scanner for Keras H5 model files"""
 
     name = "keras_h5"
+    _is_h5 = True
     description = "Scans Keras H5 model files for suspicious layer configurations"
     supported_extensions: ClassVar[list[str]] = [".h5", ".hdf5", ".keras"]
     # HDF5 inspection is file-backed through h5py and uses bounded metadata/link
@@ -434,8 +433,6 @@ class KerasH5Scanner(BaseKerasScanner):
     _HDF5_ATTRIBUTE_WORKER_MEMORY_BYTES: ClassVar[int] = 256 * 1024 * 1024
     _HDF5_ATTRIBUTE_WORKER_TIMEOUT_SECONDS: ClassVar[float] = 15.0
     _MAX_SERIALIZED_CONFIG_NODES: ClassVar[int] = 10_000
-    _MODEL_CONTAINER_CLASSES: ClassVar[frozenset[str]] = frozenset({"Model", "Functional", "Sequential"})
-    _WRAPPED_LAYER_SCAN_MODEL: ClassVar[dict[str, Any]] = {"class_name": "Sequential", "config": {"layers": []}}
 
     def __init__(self, config: dict[str, Any] | None = None):
         super().__init__(config)
@@ -2122,15 +2119,13 @@ class KerasH5Scanner(BaseKerasScanner):
     def _scan_training_config(self, training_config: Any, result: ScanResult) -> None:
         """Inspect training_config for custom metrics and losses."""
         if not isinstance(training_config, dict):
-            self._mark_inconclusive_scan_result(result, "keras_h5_training_config_invalid_type")
-            result.add_check(
-                name="Training Config Type Validation",
-                passed=False,
-                message=f"Invalid training config type: expected dict, got {type(training_config).__name__}",
-                severity=IssueSeverity.INFO,
+            self._invalid_config_type(
+                result,
+                "training_config_invalid_type",
+                "training config",
+                training_config,
+                dict,
                 location=f"{self.current_file_path} (training_config)",
-                details={"actual_type": type(training_config).__name__, "expected_type": "dict"},
-                rule_code="S902",
             )
             return
 
@@ -2143,110 +2138,13 @@ class KerasH5Scanner(BaseKerasScanner):
     ) -> None:
         """Scan the model configuration for suspicious elements"""
 
-        # Check model class name
-        model_class = model_config.get("class_name", "")
-        model_class_is_string = isinstance(model_class, str)
-        redacted_model_class = (
-            redact_evidence_string(model_class) if model_class_is_string else f"<invalid:{type(model_class).__name__}>"
-        )
-        result.metadata["model_class"] = redacted_model_class
-
-        # Check for subclassed models (custom class names)
-        if model_class_is_string:
-            check_subclassed_model(model_class, result, self.current_file_path)
-        else:
-            self._mark_inconclusive_scan_result(result, "keras_h5_model_class_invalid_type")
-            result.add_check(
-                name="Model Class Type Validation",
-                passed=False,
-                message=f"Invalid model class type: expected str, got {type(model_class).__name__}",
-                rule_code="S902",
-                severity=IssueSeverity.WARNING,
-                location=self.current_file_path,
-                details={"actual_type": type(model_class).__name__, "expected_type": "str"},
-            )
-        self._check_layer_module_references(model_config, result, "model_config", scope=None)
-
-        # Collect all layers
-        layers = []
-        config_value = model_config.get("config")
-        if config_value is None:
-            if model_class_is_string and model_class in self._MODEL_CONTAINER_CLASSES:
-                self._mark_inconclusive_scan_result(result, "keras_h5_model_layers_missing")
-                result.add_check(
-                    name="Layers Presence Validation",
-                    passed=False,
-                    message=f"Model config for {redacted_model_class} is missing required layers list",
-                    rule_code="S902",
-                    severity=IssueSeverity.INFO,
-                    location=self.current_file_path,
-                    details={"model_class": redacted_model_class, "expected_key": "config.layers"},
-                )
-            else:
-                result.add_check(
-                    name="Model Config Structure Validation",
-                    passed=True,
-                    message="Keras model config has no layer configuration",
-                    location=self.current_file_path,
-                    details={"model_class": redacted_model_class},
-                )
-        elif not isinstance(config_value, dict):
-            self._mark_inconclusive_scan_result(result, "keras_h5_model_config_structure_invalid")
-            result.add_check(
-                name="Model Config Structure Validation",
-                passed=False,
-                message=f"Invalid model config.config type: expected dict, got {type(config_value).__name__}",
-                rule_code="S902",
-                severity=IssueSeverity.INFO,
-                location=self.current_file_path,
-                details={"actual_type": type(config_value).__name__, "expected_type": "dict"},
-            )
-        elif "layers" in config_value:
-            layers_value = config_value["layers"]
-            if isinstance(layers_value, list):
-                layers = layers_value
-            else:
-                self._mark_inconclusive_scan_result(result, "keras_h5_model_layers_invalid_type")
-                result.add_check(
-                    name="Layers Type Validation",
-                    passed=False,
-                    message=f"Invalid layers type: expected list, got {type(layers_value).__name__}",
-                    rule_code="S902",
-                    severity=IssueSeverity.INFO,
-                    location=self.current_file_path,
-                    details={"actual_type": type(layers_value).__name__, "expected_type": "list"},
-                )
-        elif model_class_is_string and model_class in self._MODEL_CONTAINER_CLASSES:
-            self._mark_inconclusive_scan_result(result, "keras_h5_model_layers_missing")
-            result.add_check(
-                name="Layers Presence Validation",
-                passed=False,
-                message=f"Model config for {redacted_model_class} is missing required layers list",
-                rule_code="S902",
-                severity=IssueSeverity.INFO,
-                location=self.current_file_path,
-                details={"model_class": redacted_model_class, "expected_key": "config.layers"},
-            )
-
-        # Count of each layer type
-        layer_counts: dict[str, int] = {}
-        layer_count_display_keys: dict[str, str] = {}
-        layer_count_next_occurrences: dict[str, int] = {}
+        model_class = self._check_model_class(model_config, result)
+        layers = self._model_layers(model_config, result, model_class)
+        layer_counts = LayerCounts()
         lambda_layer_count = 0
-
-        # Check each layer
         for index, layer in enumerate(layers):
             if not isinstance(layer, dict):
-                self._mark_inconclusive_scan_result(result, "keras_h5_model_layer_invalid_type")
-                result.add_check(
-                    name="Layer Type Validation",
-                    passed=False,
-                    message=f"Invalid layer type: expected dict, got {type(layer).__name__}",
-                    rule_code="S902",
-                    severity=IssueSeverity.INFO,
-                    location=self.current_file_path,
-                    details={"actual_type": type(layer).__name__, "expected_type": "dict"},
-                )
+                self._invalid_config_type(result, "model_layer_invalid_type", "layer", layer, dict)
                 continue
             layer_class = layer.get("class_name", "")
             layer_class_is_string = isinstance(layer_class, str)
@@ -2256,34 +2154,16 @@ class KerasH5Scanner(BaseKerasScanner):
                 else f"<invalid:{type(layer_class).__name__}>"
             )
             if not layer_class_is_string:
-                self._mark_inconclusive_scan_result(result, "keras_h5_layer_class_invalid_type")
-                result.add_check(
-                    name="Layer Class Type Validation",
-                    passed=False,
-                    message=f"Invalid layer class type: expected str, got {type(layer_class).__name__}",
-                    rule_code="S902",
-                    severity=IssueSeverity.WARNING,
-                    location=self.current_file_path,
-                    details={"actual_type": type(layer_class).__name__, "expected_type": "str"},
-                )
+                self._invalid_config_type(result, "layer_class_invalid_type", "layer class", layer_class, str)
             layer_config = layer.get("config", {})
             is_lambda_layer = layer_class_is_string and self._is_lambda_layer_class(layer_class)
-            layer_count_key = "Lambda" if is_lambda_layer else layer_class
             if not isinstance(layer_config, dict):
-                self._mark_inconclusive_scan_result(result, "keras_h5_layer_config_invalid_type")
-                result.add_check(
-                    name="Layer Config Type Validation",
-                    passed=False,
-                    message=f"Invalid layer config type: expected dict, got {type(layer_config).__name__}",
-                    rule_code="S902",
-                    severity=IssueSeverity.INFO,
-                    location=self.current_file_path,
-                    details={"actual_type": type(layer_config).__name__, "expected_type": "dict"},
-                )
+                self._invalid_config_type(result, "layer_config_invalid_type", "layer config", layer_config, dict)
                 layer_config = {}
 
             if is_lambda_layer:
-                layer_reference_name = f"lambda_{lambda_layer_count + 1}"
+                lambda_layer_count += 1
+                layer_reference_name = f"lambda_{lambda_layer_count}"
             else:
                 serialized_layer_name = layer.get("name")
                 config_layer_name = layer_config.get("name")
@@ -2302,180 +2182,25 @@ class KerasH5Scanner(BaseKerasScanner):
                 scope=KerasConfigScope.LEGACY_LAMBDA if is_lambda_layer else KerasConfigScope.CONFIG,
             )
 
-            # Update layer count
-            layer_count_identity = (
-                f"str:{layer_count_key}"
-                if isinstance(layer_count_key, str)
-                else f"invalid:{type(layer_count_key).__name__}"
-            )
-            redacted_layer_count_key = layer_count_display_keys.get(layer_count_identity)
-            if redacted_layer_count_key is None:
-                display_key = (
-                    layer_count_key
-                    if isinstance(layer_count_key, str)
-                    else f"<invalid:{type(layer_count_key).__name__}>"
+            layer_counts.add("Lambda" if is_lambda_layer else layer_class)
+
+            if is_lambda_layer:
+                self._check_lambda_layer(layer_config, result, layer_reference_name)
+                self._check_lambda_version(result, layer_reference_name)
+            elif layer_class_is_string and layer_class in self.suspicious_layer_types:
+                result.add_check(
+                    name="Suspicious Layer Type Detection",
+                    passed=False,
+                    message=f"Suspicious layer type found: {redacted_layer_class}",
+                    severity=IssueSeverity.CRITICAL,
+                    location=self.current_file_path,
+                    details={
+                        "layer_class": redacted_layer_class,
+                        "description": self.suspicious_layer_types[layer_class],
+                        "layer_config": redact_evidence_value(layer_config, max_string_chars=200),
+                    },
+                    rule_code="S902",
                 )
-                redacted_layer_count_key = redact_evidence_mapping_key(
-                    display_key,
-                    layer_counts,
-                    next_occurrences=layer_count_next_occurrences,
-                )
-                layer_count_display_keys[layer_count_identity] = redacted_layer_count_key
-            layer_counts[redacted_layer_count_key] = layer_counts.get(redacted_layer_count_key, 0) + 1
-
-            # Check for suspicious layer types
-            if (layer_class_is_string and layer_class in self.suspicious_layer_types) or is_lambda_layer:
-                # Special handling for Lambda layers - validate Python code
-                if is_lambda_layer:
-                    lambda_layer_count += 1
-                    layer_name = f"lambda_{lambda_layer_count}"
-                    self._check_lambda_layer(layer_config, result, layer_name)
-                    keras_version = result.metadata.get("keras_version")
-                    classification_keras_version = self._current_h5_keras_version
-
-                    # CVE-2024-3660: Lambda layers enable arbitrary code injection
-                    cve_2024_3660_status = (
-                        self._is_vulnerable_to_cve_2024_3660(classification_keras_version)
-                        if isinstance(classification_keras_version, str)
-                        else None
-                    )
-                    if cve_2024_3660_status is True:
-                        result.add_check(
-                            name="CVE-2024-3660: Lambda Layer Code Injection",
-                            passed=False,
-                            message=(
-                                f"CVE-2024-3660: Lambda layer '{layer_name}' in Keras {keras_version} enables "
-                                "arbitrary code injection during model loading"
-                            ),
-                            severity=IssueSeverity.CRITICAL,
-                            location=f"{self.current_file_path} (layer: {layer_name})",
-                            details={
-                                "layer_name": layer_name,
-                                "layer_class": "Lambda",
-                                "keras_version": keras_version,
-                                "cve_id": "CVE-2024-3660",
-                                "cvss": 9.8,
-                                "cwe": "CWE-94",
-                                "description": "Lambda layer deserialization can enable arbitrary code injection.",
-                                "remediation": "Remove Lambda layers or upgrade Keras to >= 2.13",
-                            },
-                            why=get_cve_2024_3660_explanation("lambda_code_injection"),
-                        )
-                    elif cve_2024_3660_status is None:
-                        result.add_check(
-                            name="Lambda Layer Code Injection Risk (Version Unknown)",
-                            passed=False,
-                            message=(
-                                f"Lambda layer '{layer_name}' detected in H5 model but "
-                                f"{self._format_keras_version_context(keras_version)}; cannot confidently "
-                                "attribute CVE-2024-3660 without reliable version context"
-                            ),
-                            severity=IssueSeverity.WARNING,
-                            location=f"{self.current_file_path} (layer: {layer_name})",
-                            details={
-                                "layer_name": layer_name,
-                                "layer_class": "Lambda",
-                                "keras_version": keras_version,
-                                "parse_status": "unknown",
-                                "cve_id": "CVE-2024-3660",
-                                "cvss": 9.8,
-                                "cwe": "CWE-94",
-                                "description": "Lambda layer deserialization can enable arbitrary code injection.",
-                                "affected_versions": "Keras < 2.13",
-                                "remediation": "Remove Lambda layers or upgrade Keras to >= 2.13",
-                            },
-                        )
-
-                    # CVE-2025-9905: safe_mode=True is silently ignored for H5 format
-                    vuln_status = (
-                        self._is_vulnerable_to_cve_2025_9905(classification_keras_version)
-                        if isinstance(classification_keras_version, str)
-                        else None
-                    )
-                    if vuln_status is True:
-                        result.add_check(
-                            name="CVE-2025-9905: H5 safe_mode Bypass",
-                            passed=False,
-                            message=(
-                                f"CVE-2025-9905: Lambda layer '{layer_name}' in H5 format with Keras {keras_version} - "
-                                "safe_mode=True is silently ignored for .h5/.hdf5 files"
-                            ),
-                            severity=IssueSeverity.CRITICAL,
-                            location=f"{self.current_file_path} (layer: {layer_name})",
-                            details={
-                                "layer_class": "Lambda",
-                                "layer_name": layer_name,
-                                "keras_version": keras_version,
-                                "cve_id": "CVE-2025-9905",
-                                "cvss": 7.3,
-                                "cwe": "CWE-693",
-                                "description": (
-                                    "Keras H5 format can ignore safe_mode=True for Lambda layers, "
-                                    "allowing arbitrary code execution during model load."
-                                ),
-                                "affected_versions": "Keras >= 3.0.0, < 3.11.3",
-                                "remediation": "Upgrade Keras to >= 3.11.3 or convert to .keras format",
-                            },
-                            why=get_cve_2025_9905_explanation("h5_safe_mode_bypass"),
-                        )
-                    elif vuln_status is False:
-                        result.add_check(
-                            name="H5 Lambda Version Risk Check",
-                            passed=True,
-                            message=(
-                                f"Lambda layer '{layer_name}' detected with Keras {keras_version}; "
-                                "outside known CVE-2025-9905 vulnerable range (>=3.0.0, <3.11.3)"
-                            ),
-                            location=f"{self.current_file_path} (layer: {layer_name})",
-                            details={"layer_class": "Lambda", "layer_name": layer_name, "keras_version": keras_version},
-                        )
-                    elif vuln_status is None:
-                        version_context = (
-                            self._format_keras_version_context(keras_version)
-                            if isinstance(keras_version, str)
-                            else "keras_version is unavailable"
-                        )
-                        result.add_check(
-                            name="H5 Lambda Risk (Version Unknown)",
-                            passed=False,
-                            message=(
-                                f"Lambda layer '{layer_name}' detected in H5 model but "
-                                f"{version_context}; cannot confidently attribute "
-                                "CVE-2025-9905 without reliable version context"
-                            ),
-                            severity=IssueSeverity.WARNING,
-                            location=f"{self.current_file_path} (layer: {layer_name})",
-                            details={
-                                "layer_class": "Lambda",
-                                "layer_name": layer_name,
-                                "keras_version": keras_version,
-                                "parse_status": "unknown",
-                                "cve_id": "CVE-2025-9905",
-                                "cvss": 7.3,
-                                "cwe": "CWE-693",
-                                "description": (
-                                    "Keras H5 format can ignore safe_mode=True for Lambda layers; "
-                                    "version context could not be parsed confidently."
-                                ),
-                                "affected_versions": "Keras >= 3.0.0, < 3.11.3",
-                                "remediation": "Upgrade Keras to >= 3.11.3 or convert to .keras format",
-                            },
-                        )
-                else:
-                    result.add_check(
-                        name="Suspicious Layer Type Detection",
-                        passed=False,
-                        message=f"Suspicious layer type found: {redacted_layer_class}",
-                        severity=IssueSeverity.CRITICAL,
-                        location=self.current_file_path,
-                        details={
-                            "layer_class": redacted_layer_class,
-                            "description": self.suspicious_layer_types[layer_class],
-                            "layer_config": redact_evidence_value(layer_config, max_string_chars=200),
-                        },
-                        why=get_pattern_explanation("lambda_layer") if is_lambda_layer else None,
-                        rule_code="S902",
-                    )
 
             # Detect unknown/custom layer classes not in the standard Keras set
             elif layer_class_is_string and layer_class and not is_known_safe_keras_layer_class(layer_class):
@@ -2519,36 +2244,87 @@ class KerasH5Scanner(BaseKerasScanner):
                         details={"layer_class": redacted_layer_class, "expected_key": "config.layers"},
                     )
 
-            if not is_lambda_layer:
-                self._scan_wrapped_layer_config(layer_config, result)
+            # Recurse directly so wrapper chains use one frame per layer.
+            if not is_lambda_layer and "layer" in layer_config:
+                nested_layer = layer_config["layer"]
+                if isinstance(nested_layer, dict):
+                    self._scan_model_config({"class_name": "Sequential", "config": {"layers": [nested_layer]}}, result)
+                else:
+                    self._invalid_config_type(result, "wrapped_layer_invalid_type", "wrapped layer", nested_layer, dict)
 
         # Add layer counts to metadata
-        result.metadata["layer_counts"] = layer_counts
+        result.metadata["layer_counts"] = layer_counts.counts
 
-    def _scan_wrapped_layer_config(self, layer_config: Any, result: ScanResult) -> None:
-        """Scan wrapper-owned nested layer payloads such as `TimeDistributed.config.layer`."""
-        if not isinstance(layer_config, dict) or "layer" not in layer_config:
-            return
-
-        nested_layer = layer_config.get("layer")
-        if isinstance(nested_layer, dict):
-            synthetic_model_config = {
-                "class_name": self._WRAPPED_LAYER_SCAN_MODEL["class_name"],
-                "config": {"layers": [nested_layer]},
-            }
-            self._scan_model_config(synthetic_model_config, result)
-            return
-
-        self._mark_inconclusive_scan_result(result, "keras_h5_wrapped_layer_invalid_type")
-        result.add_check(
-            name="Wrapped Layer Type Validation",
-            passed=False,
-            message=f"Invalid wrapped layer type: expected dict, got {type(nested_layer).__name__}",
-            rule_code="S902",
-            severity=IssueSeverity.INFO,
-            location=self.current_file_path,
-            details={"actual_type": type(nested_layer).__name__, "expected_type": "dict"},
+    def _check_lambda_version(self, result: ScanResult, layer_name: str) -> None:
+        version = self._current_h5_keras_version
+        self._report_lambda_injection(
+            result,
+            layer_name,
+            self._is_vulnerable_to_cve_2024_3660(version) if isinstance(version, str) else None,
         )
+
+        # CVE-2025-9905: H5 deserialization can silently ignore safe_mode=True.
+        vulnerable = self._is_vulnerable_to_cve_2025_9905(version) if isinstance(version, str) else None
+        keras_version = result.metadata.get("keras_version")
+        location = f"{self.current_file_path} (layer: {layer_name})"
+        details = {"layer_class": "Lambda", "layer_name": layer_name, "keras_version": keras_version}
+        if vulnerable is False:
+            result.add_check(
+                name="H5 Lambda Version Risk Check",
+                passed=True,
+                message=(
+                    f"Lambda layer '{layer_name}' detected with Keras {keras_version}; "
+                    "outside known CVE-2025-9905 vulnerable range (>=3.0.0, <3.11.3)"
+                ),
+                location=location,
+                details=details,
+            )
+            return
+
+        if vulnerable is None:
+            details["parse_status"] = "unknown"
+        details.update(
+            {
+                "cve_id": "CVE-2025-9905",
+                "cvss": 7.3,
+                "cwe": "CWE-693",
+                "description": (
+                    "Keras H5 format can ignore safe_mode=True for Lambda layers, "
+                    "allowing arbitrary code execution during model load."
+                    if vulnerable
+                    else "Keras H5 format can ignore safe_mode=True for Lambda layers; "
+                    "version context could not be parsed confidently."
+                ),
+                "affected_versions": "Keras >= 3.0.0, < 3.11.3",
+                "remediation": "Upgrade Keras to >= 3.11.3 or convert to .keras format",
+            }
+        )
+        if vulnerable:
+            result.add_check(
+                name="CVE-2025-9905: H5 safe_mode Bypass",
+                passed=False,
+                message=(
+                    f"CVE-2025-9905: Lambda layer '{layer_name}' in H5 format with Keras {keras_version} - "
+                    "safe_mode=True is silently ignored for .h5/.hdf5 files"
+                ),
+                severity=IssueSeverity.CRITICAL,
+                location=location,
+                details=details,
+                why=get_cve_2025_9905_explanation("h5_safe_mode_bypass"),
+            )
+        else:
+            result.add_check(
+                name="H5 Lambda Risk (Version Unknown)",
+                passed=False,
+                message=(
+                    f"Lambda layer '{layer_name}' detected in H5 model but "
+                    f"{self._format_keras_version_context(keras_version)}; cannot confidently attribute "
+                    "CVE-2025-9905 without reliable version context"
+                ),
+                severity=IssueSeverity.WARNING,
+                location=location,
+                details=details,
+            )
 
     _CONFIG_SYMBOL_FIELDS = ("config", "registered_name", "function", "function_name")
 
@@ -2651,257 +2427,140 @@ class KerasH5Scanner(BaseKerasScanner):
         callback_field: str = "function",
     ) -> None:
         """Check Lambda layer for executable Python code with validation"""
-        # Lambda layers can contain Python code in several forms:
-        # 1. As a string in 'function' field (serialized Python code)
-        # 2. As a module + function reference
-        # 3. As inline code
-
-        # Extract potential Python code from Lambda config
-        function_str = layer_config.get(callback_field)
-        function_type = layer_config.get(f"{callback_field}_type")
-        module_key = "module" if callback_field == "function" else f"{callback_field}_module"
-        module_name = layer_config.get(module_key)
-        function_name = layer_config.get("function_name") if callback_field == "function" else None
-
-        # Legacy Keras H5 stores named callables in `function` and distinguishes
-        # them from serialized Lambda code with `function_type="function"`.
-        is_named_function_reference = (
-            function_type == "function"
+        function = layer_config.get(callback_field)
+        primary = callback_field == "function"
+        module_name = layer_config.get("module" if primary else f"{callback_field}_module")
+        function_name = layer_config.get("function_name") if primary else None
+        # Only an explicit legacy marker plus a dotted identifier denotes a named callable.
+        named = (
+            layer_config.get(f"{callback_field}_type") == "function"
             and function_name is None
-            and isinstance(function_str, str)
-            and re.fullmatch(
-                r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*",
-                function_str.strip(),
-            )
-            is not None
+            and isinstance(function, str)
+            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", function.strip()) is not None
         )
-        reference_function_name = function_name
-        if reference_function_name is None and is_named_function_reference:
-            reference_function_name = function_str
+        if named:
+            function_name = function
 
-        callback_layer_name = layer_name if callback_field == "function" else f"{layer_name}.{callback_field}"
-        callback_details = {"layer_class": "Lambda", "callback_field": callback_field}
-        encoded_function_handled = False
-        function_requires_review = False
-        nested_callable_references: list[tuple[Any, Any]] = []
-        if isinstance(function_str, dict):
-            encoded_function_handled = check_lambda_dict_function(
-                function_str,
-                result,
-                self.current_file_path,
-                callback_layer_name,
-            )
-            nested_callable_references = self._lambda_callable_dict_references(function_str)
-            if not encoded_function_handled and not nested_callable_references:
-                function_requires_review = True
-                result.add_check(
-                    name="Lambda Layer Code Analysis",
-                    passed=False,
-                    message="Lambda layer contains unrecognized dict-format function metadata",
-                    severity=IssueSeverity.WARNING,
-                    location=self.current_file_path,
-                    details={
-                        **callback_details,
-                        "function_format": "dict",
-                        "parse_status": "unrecognized",
-                    },
-                    why="Unrecognized Lambda function metadata cannot be safely classified.",
-                    rule_code="S507",
+        callback_layer = layer_name if primary else f"{layer_name}.{callback_field}"
+        callback = {"layer_class": "Lambda", "callback_field": callback_field}
+        nested: list[tuple[Any, Any]] = []
+        requires_review = False
+        message: str | None = None
+        why: str | None = None
+        severity: IssueSeverity | None = IssueSeverity.WARNING
+        details = callback.copy()
+
+        if isinstance(function, dict):
+            requires_review = check_lambda_dict_function(function, result, self.current_file_path, callback_layer)
+            nested = self._lambda_callable_dict_references(function)
+            if not requires_review and not nested:
+                message = "Lambda layer contains unrecognized dict-format function metadata"
+                details.update(function_format="dict", parse_status="unrecognized")
+                why = "Unrecognized Lambda function metadata cannot be safely classified."
+        elif isinstance(function, list):
+            requires_review = check_lambda_list_function(function, result, self.current_file_path, callback_layer)
+        elif isinstance(function, str) and not named:
+            source = function.strip()
+            valid = bool(source) and validate_python_syntax(source)[0]
+            if not valid:
+                message = "Lambda layer contains malformed Python source"
+                details.update(
+                    validation_status="invalid_python",
+                    validation_error_omitted="lambda_code_may_contain_sensitive_literals",
                 )
-        elif isinstance(function_str, list):
-            encoded_function_handled = check_lambda_list_function(
-                function_str,
-                result,
-                self.current_file_path,
-                callback_layer_name,
-            )
-        # Check if there's actual Python code to validate
-        if isinstance(function_str, str) and not is_named_function_reference:
-            normalized_function_source = function_str.strip()
-            if normalized_function_source:
-                is_valid, _ = validate_python_syntax(normalized_function_source)
+                why = "Malformed Lambda source cannot be safely classified."
+            elif self._is_lambda_source_allowlisted(source):
+                message = "Lambda layer contains safe normalization pattern"
+                severity = None
+                details["pattern_type"] = "safe_normalization"
             else:
-                is_valid = False
-            is_safe_pattern = is_valid and self._is_lambda_source_allowlisted(normalized_function_source)
-
-            if is_safe_pattern:
-                result.add_check(
-                    name="Lambda Layer Code Analysis",
-                    passed=True,
-                    message="Lambda layer contains safe normalization pattern",
-                    location=self.current_file_path,
-                    details={
-                        **callback_details,
-                        "pattern_type": "safe_normalization",
-                    },
-                    rule_code=None,  # Passing check
+                details.update(
+                    code_analysis_omitted="lambda_code_analysis_may_contain_sensitive_identifiers",
+                    code_preview_omitted="lambda_code_may_contain_sensitive_literals",
                 )
-            else:
-                if is_valid:
-                    # It's valid Python! Check if it's dangerous
-                    is_dangerous, _ = is_code_potentially_dangerous(normalized_function_source, "low")
-
-                    # Check if code is dangerous
-                    if is_dangerous:
-                        result.add_check(
-                            name="Lambda Layer Code Analysis",
-                            passed=False,
-                            message="Lambda layer contains dangerous Python code",
-                            severity=IssueSeverity.CRITICAL,
-                            location=self.current_file_path,
-                            details={
-                                **callback_details,
-                                "code_analysis_omitted": "lambda_code_analysis_may_contain_sensitive_identifiers",
-                                "code_preview_omitted": "lambda_code_may_contain_sensitive_literals",
-                            },
-                            rule_code="S507",  # Python embedded code
-                        )
-                        function_requires_review = True
-                    else:
-                        # Valid Python outside the narrow allowlist is still attacker-controlled executable code.
-                        result.add_check(
-                            name="Lambda Layer Code Analysis",
-                            passed=False,
-                            message="Lambda layer contains non-allowlisted Python code",
-                            severity=IssueSeverity.WARNING,
-                            location=self.current_file_path,
-                            details={
-                                **callback_details,
-                                "validation_status": "valid_python",
-                                "code_analysis_omitted": "lambda_code_analysis_may_contain_sensitive_identifiers",
-                                "code_preview_omitted": "lambda_code_may_contain_sensitive_literals",
-                                "allowlist_status": "not_allowlisted",
-                            },
-                            rule_code="S507",  # Python embedded code
-                        )
-                        function_requires_review = True
+                if is_code_potentially_dangerous(source, "low")[0]:
+                    message = "Lambda layer contains dangerous Python code"
+                    severity = IssueSeverity.CRITICAL
                 else:
-                    result.add_check(
-                        name="Lambda Layer Code Analysis",
-                        passed=False,
-                        message="Lambda layer contains malformed Python source",
-                        severity=IssueSeverity.WARNING,
-                        location=self.current_file_path,
-                        details={
-                            **callback_details,
-                            "validation_status": "invalid_python",
-                            "validation_error_omitted": "lambda_code_may_contain_sensitive_literals",
-                        },
-                        why="Malformed Lambda source cannot be safely classified.",
-                        rule_code="S507",
-                    )
-                    function_requires_review = True
-        elif (
-            function_str is not None
-            and not isinstance(function_str, (dict, list))
-            and not (is_named_function_reference and isinstance(function_str, str))
-        ):
+                    message = "Lambda layer contains non-allowlisted Python code"
+                    details.update(validation_status="valid_python", allowlist_status="not_allowlisted")
+        elif function is not None and not named:
+            message = "Lambda layer uses malformed function metadata"
+            details.update(
+                function_type=type(function).__name__,
+                function_payload_omitted="malformed_lambda_function_may_contain_sensitive_payload",
+            )
+            why = "Lambda function metadata must be source text or a recognized serialized function structure."
+
+        if message is not None:
+            requires_review = severity is not None
             result.add_check(
                 name="Lambda Layer Code Analysis",
-                passed=False,
-                message="Lambda layer uses malformed function metadata",
-                severity=IssueSeverity.WARNING,
+                passed=not requires_review,
+                message=message,
+                severity=severity,
                 location=self.current_file_path,
-                details={
-                    **callback_details,
-                    "function_type": type(function_str).__name__,
-                    "function_payload_omitted": "malformed_lambda_function_may_contain_sensitive_payload",
-                },
-                why="Lambda function metadata must be source text or a recognized serialized function structure.",
-                rule_code="S507",
+                details=details,
+                why=why,
+                rule_code="S507" if requires_review else None,
             )
-            function_requires_review = True
 
-        module_references: list[tuple[Any, Any, str]] = []
-        if module_name is not None or reference_function_name is not None:
-            module_references.append((module_name, reference_function_name, "layer_config"))
-        module_references.extend((*reference, "function_dict") for reference in nested_callable_references)
-
-        allowlisted_references: list[tuple[str, str, str]] = []
-        reference_requires_review = encoded_function_handled or function_requires_review
-        for reference_module, reference_function, reference_source in module_references:
-            module_reference_values = (reference_module, reference_function)
-            has_invalid_module_reference = any(
-                value is not None and not isinstance(value, str) for value in module_reference_values
-            )
-            has_module_reference = any(
-                isinstance(value, str) and bool(value.strip()) for value in module_reference_values
-            )
-            if not has_module_reference and not has_invalid_module_reference:
+        references: list[tuple[Any, Any, str]] = []
+        if module_name is not None or function_name is not None:
+            references.append((module_name, function_name, "layer_config"))
+        references.extend((module, symbol, "function_dict") for module, symbol in nested)
+        allowed_sources: list[str] = []
+        omitted = {
+            "module_omitted": "artifact_controlled_lambda_reference",
+            "function_omitted": "artifact_controlled_lambda_reference",
+        }
+        for module, symbol, origin in references:
+            values = (module, symbol)
+            invalid = any(value is not None and not isinstance(value, str) for value in values)
+            if not invalid and not any(isinstance(value, str) and value.strip() for value in values):
                 continue
 
-            if self._is_lambda_module_reference_dangerous(reference_module, reference_function):
-                result.add_check(
-                    name="Lambda Layer Module Reference Check",
-                    passed=False,
-                    message="Lambda layer references a potentially dangerous module or function",
-                    severity=IssueSeverity.CRITICAL,
-                    location=self.current_file_path,
-                    details={
-                        **callback_details,
-                        "module_omitted": "artifact_controlled_lambda_reference",
-                        "function_omitted": "artifact_controlled_lambda_reference",
-                        "reference_source": reference_source,
-                    },
-                    why=get_pattern_explanation("lambda_layer"),
-                    rule_code="S1103",
-                )
-                reference_requires_review = True
-            elif has_invalid_module_reference:
-                result.add_check(
-                    name="Lambda Layer Module Reference Check",
-                    passed=False,
-                    message="Lambda layer uses malformed module/function reference metadata",
-                    severity=IssueSeverity.WARNING,
-                    location=self.current_file_path,
-                    details={
-                        **callback_details,
-                        "module_type": type(reference_module).__name__,
-                        "function_type": type(reference_function).__name__,
-                        "reference_source": reference_source,
-                    },
-                    why="Malformed Lambda module references cannot be safely classified.",
-                    rule_code="S1103",
-                )
-                reference_requires_review = True
-            elif self._is_lambda_module_reference_allowlisted(reference_module, reference_function):
-                allowlisted_references.append((reference_module, reference_function, reference_source))
+            details = {**callback, "reference_source": origin}
+            severity = IssueSeverity.WARNING
+            if self._is_lambda_module_reference_dangerous(module, symbol):
+                message = "Lambda layer references a potentially dangerous module or function"
+                severity = IssueSeverity.CRITICAL
+                details.update(omitted)
+                why = get_pattern_explanation("lambda_layer")
+            elif invalid:
+                message = "Lambda layer uses malformed module/function reference metadata"
+                details.update(module_type=type(module).__name__, function_type=type(symbol).__name__)
+                why = "Malformed Lambda module references cannot be safely classified."
+            elif self._is_lambda_module_reference_allowlisted(module, symbol):
+                allowed_sources.append(origin)
+                continue
             else:
-                result.add_check(
-                    name="Lambda Layer Module Reference Check",
-                    passed=False,
-                    message="Lambda layer contains non-allowlisted module reference",
-                    severity=IssueSeverity.WARNING,
-                    location=self.current_file_path,
-                    details={
-                        **callback_details,
-                        "module_omitted": "artifact_controlled_lambda_reference",
-                        "function_omitted": "artifact_controlled_lambda_reference",
-                        "reference_source": reference_source,
-                        "allowlist_status": "not_allowlisted",
-                    },
-                    why=get_pattern_explanation("lambda_layer"),
-                    rule_code="S1103",
-                )
-                reference_requires_review = True
+                message = "Lambda layer contains non-allowlisted module reference"
+                details.update(omitted, allowlist_status="not_allowlisted")
+                why = get_pattern_explanation("lambda_layer")
+            requires_review = True
+            result.add_check(
+                name="Lambda Layer Module Reference Check",
+                passed=False,
+                message=message,
+                severity=severity,
+                location=self.current_file_path,
+                details=details,
+                why=why,
+                rule_code="S1103",
+            )
 
-        if not reference_requires_review:
-            for _reference_module, _reference_function, reference_source in allowlisted_references:
+        # An allowlisted reference cannot vouch for a separately suspicious payload.
+        if not requires_review:
+            for origin in allowed_sources:
                 result.add_check(
                     name="Lambda Layer Module Reference Check",
                     passed=True,
                     message="Lambda layer module reference is allowlisted",
                     location=self.current_file_path,
-                    details={
-                        **callback_details,
-                        "module_omitted": "artifact_controlled_lambda_reference",
-                        "function_omitted": "artifact_controlled_lambda_reference",
-                        "reference_source": reference_source,
-                        "allowlist_status": "allowlisted",
-                    },
-                    rule_code=None,
+                    details={**callback, **omitted, "reference_source": origin, "allowlist_status": "allowlisted"},
                 )
-        if callback_field == "function":
+        if primary:
             for auxiliary_field in ("output_shape", "mask"):
                 auxiliary_value = layer_config.get(auxiliary_field)
                 is_serialized_lambda = (
@@ -2914,7 +2573,6 @@ class KerasH5Scanner(BaseKerasScanner):
                         layer_name,
                         callback_field=auxiliary_field,
                     )
-        # Don't flag Lambda layers without code - they might just be placeholders
 
     @staticmethod
     def _is_lambda_layer_class(layer_class: Any) -> bool:
@@ -2968,12 +2626,6 @@ class KerasH5Scanner(BaseKerasScanner):
             or (3, 13, 0) <= version_tuple < (3, 13, 2)
             or (version_tuple == (3, 13, 2) and is_prerelease)
         )
-
-    @staticmethod
-    def _format_keras_version_context(keras_version: Any) -> str:
-        if isinstance(keras_version, str):
-            return f"keras_version '{keras_version}' is non-canonical"
-        return "keras_version is unavailable"
 
     @staticmethod
     def _is_vulnerable_to_cve_2025_9905(version: str) -> bool | None:

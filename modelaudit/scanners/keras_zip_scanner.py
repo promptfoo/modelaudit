@@ -17,7 +17,6 @@ from typing import Any, ClassVar, TypeVar, cast
 from modelaudit.detectors.network_comm import redact_url_for_finding
 
 from ..config.explanations import (
-    get_cve_2024_3660_explanation,
     get_cve_2025_8747_explanation,
     get_cve_2025_9906_explanation,
     get_cve_2025_12058_explanation,
@@ -36,7 +35,6 @@ from ..utils.file.hdf5 import (
 )
 from ._archive_config import get_archive_depth
 from ._evidence_redaction import (
-    redact_evidence_mapping_key,
     redact_evidence_string,
     redact_evidence_value,
     redact_untrusted_error_message,
@@ -52,9 +50,9 @@ from .keras_utils import (
     _SAFE_KERAS_MODULE_ROOTS,
     BaseKerasScanner,
     KerasConfigScope,
+    LayerCounts,
     check_lambda_dict_function,
     check_lambda_list_function,
-    check_subclassed_model,
     is_known_safe_keras_layer_class,
     normalize_keras_layer_class,
 )
@@ -346,7 +344,6 @@ class KerasZipScanner(BaseKerasScanner):
             "weighted_metrics",
         }
     )
-    _MODEL_CONTAINER_CLASSES: ClassVar[frozenset[str]] = frozenset({"Model", "Functional", "Sequential"})
     _NESTED_LAYER_CONFIG_KEYS: ClassVar[tuple[str, ...]] = ("layer", "backward_layer", "cell", "cells")
     _NESTED_LAYER_LIST_CONFIG_KEYS: ClassVar[frozenset[str]] = frozenset({"cell", "cells"})
     _OPTIONAL_NESTED_LAYER_CONFIG_KEYS: ClassVar[frozenset[str]] = frozenset({"backward_layer"})
@@ -1271,34 +1268,9 @@ class KerasZipScanner(BaseKerasScanner):
             )
             return
 
-        # Check model class name
-        model_class = model_config.get("class_name", "")
-        model_class_is_string = isinstance(model_class, str)
-        redacted_model_class = (
-            redact_evidence_string(model_class) if model_class_is_string else f"<invalid:{type(model_class).__name__}>"
-        )
-        result.metadata["model_class"] = redacted_model_class
-
-        # Check for subclassed models (custom class names)
-        if model_class_is_string:
-            check_subclassed_model(model_class, result, self.current_file_path)
-        else:
-            self._mark_inconclusive_scan_result(result, "keras_zip_model_class_invalid_type")
-            result.add_check(
-                name="Model Class Type Validation",
-                passed=False,
-                message=f"Invalid model class type: expected str, got {type(model_class).__name__}",
-                rule_code="S902",
-                severity=IssueSeverity.WARNING,
-                location=f"{self.current_file_path}/config.json",
-                details={"actual_type": type(model_class).__name__, "expected_type": "str"},
-            )
-
-        # Root configs can themselves be serialized callables rather than model containers.
-        self._check_layer_module_references(model_config, result, "model_config", scope=None)
-
-        # Check for suspicious model types (Lambda, etc.)
-        if model_class_is_string and model_class in self.suspicious_layer_types:
+        model_class = self._check_model_class(model_config, result)
+        if model_class is not None and model_class in self.suspicious_layer_types:
+            redacted_model_class = result.metadata["model_class"]
             result.add_check(
                 name="Model Type Security Check",
                 passed=False,
@@ -1314,108 +1286,30 @@ class KerasZipScanner(BaseKerasScanner):
         if "compile_config" in model_config:
             self._scan_compile_config(model_config.get("compile_config"), result)
 
-        # Get layers from config
-        layers = []
-        config_value = model_config.get("config")
-        if "config" in model_config and not isinstance(config_value, dict):
-            self._mark_inconclusive_scan_result(result, "keras_zip_model_config_structure_invalid")
-            result.add_check(
-                name="Model Config Structure Validation",
-                passed=False,
-                message=f"Invalid model config type: expected dict, got {type(config_value).__name__}",
-                rule_code="S902",
-                severity=IssueSeverity.INFO,
-                location=f"{self.current_file_path}/config.json",
-                details={"actual_type": type(config_value).__name__, "expected_type": "dict"},
-            )
-        elif isinstance(config_value, dict):
-            if "layers" in config_value:
-                layers_value = config_value["layers"]
-                if isinstance(layers_value, list):
-                    layers = layers_value
-                else:
-                    self._mark_inconclusive_scan_result(result, "keras_zip_model_layers_invalid_type")
-                    result.add_check(
-                        name="Layers Type Validation",
-                        passed=False,
-                        message=f"Invalid layers type: expected list, got {type(layers_value).__name__}",
-                        rule_code="S902",
-                        severity=IssueSeverity.INFO,
-                        location=f"{self.current_file_path}/config.json",
-                        details={"actual_type": type(layers_value).__name__, "expected_type": "list"},
-                    )
-            elif "layer" in config_value:
-                # Single layer model
-                layer_value = config_value["layer"]
-                if isinstance(layer_value, dict):
-                    layers = [layer_value]
-                else:
-                    self._mark_inconclusive_scan_result(result, "keras_zip_model_layer_invalid_type")
-                    result.add_check(
-                        name="Single Layer Type Validation",
-                        passed=False,
-                        message=f"Invalid layer type: expected dict, got {type(layer_value).__name__}",
-                        rule_code="S902",
-                        severity=IssueSeverity.INFO,
-                        location=f"{self.current_file_path}/config.json",
-                        details={"actual_type": type(layer_value).__name__, "expected_type": "dict"},
-                    )
-
-        # Count of each layer type
-        layer_counts: dict[str, int] = {}
-        layer_count_display_keys: dict[str, str] = {}
-        layer_count_next_occurrences: dict[str, int] = {}
-
-        # Check each layer
+        layers = self._model_layers(model_config, result, model_class)
+        layer_counts = LayerCounts()
         for i, layer in enumerate(layers):
             if not isinstance(layer, dict):
-                self._mark_inconclusive_scan_result(result, "keras_zip_model_layer_invalid_type")
-                result.add_check(
-                    name="Layer Type Validation",
-                    passed=False,
-                    message=f"Invalid layer type: expected dict, got {type(layer).__name__}",
-                    rule_code="S902",
-                    severity=IssueSeverity.INFO,
-                    location=f"{self.current_file_path}/config.json",
-                    details={"actual_type": type(layer).__name__, "expected_type": "dict", "index": i},
-                )
+                self._invalid_config_type(result, "model_layer_invalid_type", "layer", layer, dict, index=i)
                 continue
 
             layer_class = layer.get("class_name", "")
             layer_name = layer.get("name", f"layer_{i}")
             redacted_layer_name = redact_evidence_string(str(layer_name))
 
+            layer_location = f"{self.current_file_path} (layer: {redacted_layer_name})"
             layer_config = layer.get("config")
             if "config" in layer and not isinstance(layer_config, dict):
-                self._mark_inconclusive_scan_result(result, "keras_zip_layer_config_invalid_type")
-                result.add_check(
-                    name="Layer Config Type Validation",
-                    passed=False,
-                    message=f"Invalid layer config type: expected dict, got {type(layer_config).__name__}",
-                    rule_code="S902",
-                    severity=IssueSeverity.INFO,
-                    location=f"{self.current_file_path} (layer: {redacted_layer_name})",
-                    details={
-                        "layer_name": redacted_layer_name,
-                        "actual_type": type(layer_config).__name__,
-                        "expected_type": "dict",
-                    },
+                self._invalid_config_type(
+                    result,
+                    "layer_config_invalid_type",
+                    "layer config",
+                    layer_config,
+                    dict,
+                    location=layer_location,
+                    layer_name=redacted_layer_name,
                 )
-
-            # Update layer count
-            layer_count_identity = (
-                f"str:{layer_class}" if isinstance(layer_class, str) else f"invalid:{type(layer_class).__name__}"
-            )
-            layer_count_key = layer_count_display_keys.get(layer_count_identity)
-            if layer_count_key is None:
-                display_key = layer_class if isinstance(layer_class, str) else f"<invalid:{type(layer_class).__name__}>"
-                layer_count_key = redact_evidence_mapping_key(
-                    display_key,
-                    layer_counts,
-                    next_occurrences=layer_count_next_occurrences,
-                )
-                layer_count_display_keys[layer_count_identity] = layer_count_key
-            layer_counts[layer_count_key] = layer_counts.get(layer_count_key, 0) + 1
+            layer_counts.add(layer_class)
 
             # CVE-2025-49655: TorchModuleWrapper uses torch.load(weights_only=False)
             if layer_class == "TorchModuleWrapper":
@@ -1431,93 +1325,22 @@ class KerasZipScanner(BaseKerasScanner):
             # Check for Lambda layers
             if is_lambda_layer:
                 self._check_lambda_layer(layer, result, layer_name)
-                keras_version = result.metadata.get("keras_version")
                 classification_keras_version = self._current_keras_version
                 cve_2024_3660_status = (
                     self._is_vulnerable_to_cve_2024_3660(classification_keras_version)
                     if isinstance(classification_keras_version, str)
                     else None
                 )
-                if cve_2024_3660_status is True:
-                    # CVE-2024-3660: Lambda layers enable arbitrary code injection
-                    result.add_check(
-                        name="CVE-2024-3660: Lambda Layer Code Injection",
-                        passed=False,
-                        message=(
-                            f"CVE-2024-3660: Lambda layer '{redacted_layer_name}' in Keras {keras_version} enables "
-                            "arbitrary code injection during model loading"
-                        ),
-                        severity=IssueSeverity.CRITICAL,
-                        location=f"{self.current_file_path} (layer: {redacted_layer_name})",
-                        details={
-                            "layer_name": redacted_layer_name,
-                            "layer_class": "Lambda",
-                            "keras_version": keras_version,
-                            "cve_id": "CVE-2024-3660",
-                            "cvss": 9.8,
-                            "cwe": "CWE-94",
-                            "description": "Lambda layer deserialization can enable arbitrary code injection.",
-                            "remediation": "Remove Lambda layers or upgrade Keras to >= 2.13",
-                        },
-                        why=get_cve_2024_3660_explanation("lambda_code_injection"),
-                    )
-                elif cve_2024_3660_status is False:
-                    result.add_check(
-                        name="Lambda Version Risk Check",
-                        passed=True,
-                        message=(
-                            f"Lambda layer '{redacted_layer_name}' detected with Keras {keras_version}; "
-                            "outside known CVE-2024-3660 vulnerable range (<2.13.0)"
-                        ),
-                        location=f"{self.current_file_path} (layer: {redacted_layer_name})",
-                        details={
-                            "layer_name": redacted_layer_name,
-                            "layer_class": "Lambda",
-                            "keras_version": keras_version,
-                        },
-                    )
-                else:
-                    version_context = (
-                        f"keras_version '{keras_version}' is non-canonical"
-                        if isinstance(keras_version, str)
-                        else "keras_version is unavailable"
-                    )
-                    result.add_check(
-                        name="Lambda Risk (Version Unknown)",
-                        passed=False,
-                        message=(
-                            f"Lambda layer '{redacted_layer_name}' detected but {version_context}; "
-                            "cannot confidently attribute CVE-2024-3660 without reliable version context"
-                        ),
-                        severity=IssueSeverity.WARNING,
-                        location=f"{self.current_file_path} (layer: {redacted_layer_name})",
-                        details={
-                            "layer_name": redacted_layer_name,
-                            "layer_class": "Lambda",
-                            "keras_version": keras_version,
-                            "parse_status": "unknown",
-                            "cve_id": "CVE-2024-3660",
-                            "cvss": 9.8,
-                            "cwe": "CWE-94",
-                            "description": "Lambda layer deserialization can enable arbitrary code injection.",
-                            "affected_versions": "Keras < 2.13.0",
-                            "remediation": "Remove Lambda layers or upgrade Keras to >= 2.13",
-                        },
-                    )
+                self._report_lambda_injection(result, redacted_layer_name, cve_2024_3660_status)
             elif "class_name" in layer and not isinstance(layer_class, str):
-                self._mark_inconclusive_scan_result(result, "keras_zip_layer_class_invalid_type")
-                result.add_check(
-                    name="Layer Class Type Validation",
-                    passed=False,
-                    message=f"Invalid layer class type: expected str, got {type(layer_class).__name__}",
-                    rule_code="S902",
-                    severity=IssueSeverity.WARNING,
-                    location=f"{self.current_file_path} (layer: {redacted_layer_name})",
-                    details={
-                        "layer_name": redacted_layer_name,
-                        "actual_type": type(layer_class).__name__,
-                        "expected_type": "str",
-                    },
+                self._invalid_config_type(
+                    result,
+                    "layer_class_invalid_type",
+                    "layer class",
+                    layer_class,
+                    str,
+                    location=layer_location,
+                    layer_name=redacted_layer_name,
                 )
             elif layer_class in self.suspicious_layer_types:
                 redacted_layer_class = redact_evidence_string(layer_class)
@@ -1526,7 +1349,7 @@ class KerasZipScanner(BaseKerasScanner):
                     passed=False,
                     message=f"Suspicious layer type found: {redacted_layer_class}",
                     severity=IssueSeverity.WARNING,
-                    location=f"{self.current_file_path} (layer: {redacted_layer_name})",
+                    location=layer_location,
                     details={
                         "layer_class": redacted_layer_class,
                         "layer_name": redacted_layer_name,
@@ -1540,7 +1363,7 @@ class KerasZipScanner(BaseKerasScanner):
                     passed=False,
                     message=f"Unknown/custom layer class detected: {redacted_layer_class}",
                     severity=IssueSeverity.WARNING,
-                    location=f"{self.current_file_path} (layer: {redacted_layer_name})",
+                    location=layer_location,
                     details={
                         "layer_class": redacted_layer_class,
                         "layer_name": redacted_layer_name,
@@ -1558,7 +1381,7 @@ class KerasZipScanner(BaseKerasScanner):
                     passed=False,
                     message=f"Custom registered object found: {redacted_registered_name}",
                     severity=IssueSeverity.WARNING,
-                    location=f"{self.current_file_path} (layer: {redacted_layer_name})",
+                    location=layer_location,
                     details={
                         "layer_name": redacted_layer_name,
                         "registered_name": redacted_registered_name,
@@ -1577,15 +1400,13 @@ class KerasZipScanner(BaseKerasScanner):
                 if isinstance(nested_config, dict):
                     self._scan_model_config_preserving_metadata(layer, result, nested_layer_depth + 1)
                 else:
-                    self._mark_inconclusive_scan_result(result, "keras_zip_nested_model_config_invalid_type")
-                    result.add_check(
-                        name="Nested Model Config Type Validation",
-                        passed=False,
-                        message=f"Invalid nested model config type: expected dict, got {type(nested_config).__name__}",
-                        rule_code="S902",
-                        severity=IssueSeverity.INFO,
-                        location=f"{self.current_file_path} (layer: {redacted_layer_name})",
-                        details={"actual_type": type(nested_config).__name__, "expected_type": "dict"},
+                    self._invalid_config_type(
+                        result,
+                        "nested_model_config_invalid_type",
+                        "nested model config",
+                        nested_config,
+                        dict,
+                        location=layer_location,
                     )
 
             self._scan_wrapped_layer_config(
@@ -1597,7 +1418,7 @@ class KerasZipScanner(BaseKerasScanner):
             )
 
         # Add layer counts to metadata
-        result.metadata["layer_counts"] = layer_counts
+        result.metadata["layer_counts"] = layer_counts.counts
 
     def _scan_wrapped_layer_config(
         self,
@@ -1768,15 +1589,14 @@ class KerasZipScanner(BaseKerasScanner):
         if not require_layer_shape:
             return
 
-        self._mark_inconclusive_scan_result(result, "keras_zip_wrapped_layer_invalid_type")
-        result.add_check(
-            name="Wrapped Layer Type Validation",
-            passed=False,
-            message=f"Invalid wrapped layer type: expected dict, got {type(nested_layer).__name__}",
-            rule_code="S902",
-            severity=IssueSeverity.INFO,
+        self._invalid_config_type(
+            result,
+            "wrapped_layer_invalid_type",
+            "wrapped layer",
+            nested_layer,
+            dict,
             location=f"{self.current_file_path} (layer: {layer_name}, config: {config_key})",
-            details={"config_key": config_key, "actual_type": type(nested_layer).__name__, "expected_type": "dict"},
+            config_key=config_key,
         )
 
     def _scan_wrapped_layer_dict(
@@ -1813,16 +1633,7 @@ class KerasZipScanner(BaseKerasScanner):
         if compile_config is None:
             return
         if not isinstance(compile_config, dict):
-            self._mark_inconclusive_scan_result(result, "keras_zip_compile_config_invalid_type")
-            result.add_check(
-                name="Compile Config Type Validation",
-                passed=False,
-                message=f"Invalid compile_config type: expected dict, got {type(compile_config).__name__}",
-                rule_code="S902",
-                severity=IssueSeverity.INFO,
-                location=f"{self.current_file_path}/config.json",
-                details={"actual_type": type(compile_config).__name__, "expected_type": "dict"},
-            )
+            self._invalid_config_type(result, "compile_config_invalid_type", "compile_config", compile_config, dict)
             return
 
         self._check_training_objects(compile_config, result, "compile_config", "optimizer")
