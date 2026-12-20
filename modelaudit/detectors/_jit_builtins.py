@@ -1500,6 +1500,29 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 first = length
         return False
 
+    def _conditional_sequence_lengths_differ(
+        self,
+        left: _ContainerAliases,
+        right: _ContainerAliases,
+        left_source: int | ast.expr | None,
+        right_source: int | ast.expr | None,
+    ) -> bool:
+        if left is right:
+            return False
+        a, b = self._sequence_container_length(left), self._sequence_container_length(right)
+        if a == b:
+            return False
+        if a is None or b is None:
+            # A plain empty slot map also represents ordinary scalars. Split
+            # only if the unresolved side is itself a mutable sequence.
+            source = left_source if a is None else right_source
+            identity = self._container_expression_identity(source) if isinstance(source, ast.expr) else source
+            if identity not in self.mutable_sequence_identities:
+                return False
+            # Replay preserves the known side but cannot prove offsets on the other.
+            self._report_work_limit()
+        return True
+
     def _choose_sequence_branch(self, test: ast.AST) -> bool | None:
         if self._sequence_conditions and test not in self._sequence_conditions:
             # Two passes cannot cover all combinations of independent tests.
@@ -1624,6 +1647,30 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._copy_container_entries(result, (key,), children)
         return result
 
+    def _primitive_iterable_length(self, node: ast.expr) -> int | None:
+        """Obtain exact offsets from constant iterables without expanding their elements."""
+        if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+            return len(node.value)
+        if (
+            isinstance(node, ast.Call)
+            and 1 <= len(node.args) <= 3
+            and not node.keywords
+            and self._is_builtin_helper(node.func, "range")
+        ):
+            bounds: list[int] = []
+            for arg in node.args:
+                if not isinstance(arg, (ast.Constant, ast.UnaryOp)):
+                    return None
+                known, value = self._constant_container_key(arg)
+                if not known or not isinstance(value, int):
+                    return None
+                bounds.append(value)
+            try:
+                return len(range(*bounds))
+            except (ValueError, OverflowError):
+                return None
+        return None
+
     def _materialized_source(self, node: ast.Call) -> ast.expr:
         source = node.args[0]
         if (
@@ -1694,6 +1741,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             ):
                 if not node.args:
                     return _UntrackedSequence()
+                if (
+                    not self._is_builtin_helper(node.func, "set")
+                    and (size := self._primitive_iterable_length(node.args[0])) is not None
+                ):
+                    return _UntrackedSequence(size)
                 elements = self._literal_iterable_elements(node.args[0])
                 if elements is not None and not isinstance(node.args[0], ast.Dict):
                     return self._sequence_binding([self._binding_from_expression(element) for element in elements])[2]
@@ -1729,7 +1781,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 return self._resolve_builtin_container(node.orelse)
             left = self._resolve_builtin_container(node.orelse)
             right = self._resolve_builtin_container(node.body)
-            if left is not right and self._different_sequence_lengths((left, right)):
+            if self._conditional_sequence_lengths_differ(left, right, node.orelse, node.body):
                 choice = self._choose_sequence_branch(node.test)
                 if choice is not None:
                     return right if choice else left
@@ -4083,16 +4135,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         orelse_terminal = self._visit_statements(node.orelse)
         orelse = self._snapshot_alias_state()
 
-        if (
-            body_terminal is None
-            and orelse_terminal is None
-            and any(
-                entries is not other and self._different_sequence_lengths((entries, other))
-                for left, right in zip(body.containers, orelse.containers, strict=True)
-                for name, entries in left.items()
-                if (other := right.get(name)) is not None
-            )
-        ):
+        split = False
+        if body_terminal is None and orelse_terminal is None:
+            # Check every changed binding, even after a split: a later
+            # sequence with unknown offsets must still report incomplete work.
+            for i, left in enumerate(body.containers):
+                for name, entries in left.items():
+                    other = orelse.containers[i].get(name)
+                    if other is not None and entries is not other:
+                        split |= self._conditional_sequence_lengths_differ(
+                            entries, other, body.identities[i].get(name), orelse.identities[i].get(name)
+                        )
+        if split:
             choice = self._choose_sequence_branch(node.test)
             if choice is not None:
                 self._restore_alias_state(body if choice else orelse)
