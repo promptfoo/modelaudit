@@ -8774,7 +8774,15 @@ class TestJITScriptDetector:
     def test_scan_model_avoids_stale_tracked_sequence_state(self, body: str) -> None:
         _assert_benign_body_no_builtin(body)
 
-    @pytest.mark.parametrize("short, long, index", [("[]", "[len]", -1), ("[len]", "[len, len]", -2)])
+    @pytest.mark.parametrize(
+        "short, long, index",
+        [
+            ("[]", "[len]", -1),
+            ("[len]", "[len, len]", -2),
+            ("list(range(0))", "[len]", -1),
+            ("list('')", "list(range(1, 0, -1))", -1),
+        ],
+    )
     @pytest.mark.parametrize("statement", [True, False])
     def test_conditional_sequence_lengths_survive_mutation(
         self, short: str, long: str, index: int, statement: bool
@@ -8789,9 +8797,34 @@ class TestJITScriptDetector:
         _assert_benign_body_no_builtin(body + "return q[0](value)")
 
     @pytest.mark.parametrize(
+        "setup",
+        [
+            "if flag: q = list(values)\nelse: q = [len]",
+            "values = list(values)\nq = [len] if flag else values",
+            "q = list(range(n)) if flag else [len]",
+            "range = unknown\nq = [len] if flag else list(range(0))",
+            "if flag: p = []; q = [len]\nelse: p = [len]; q = list(values)",
+        ],
+    )
+    def test_unknown_sequence_choice_preserves_known_offsets_and_reports_limit(self, setup: str) -> None:
+        for index, expected in ((1, {"eval"}), (0, set())):
+            limits: set[str] = set()
+            tree = ast.parse(f"{setup}\nq = q + [eval, len]; q.reverse(); q[{index}]('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == expected
+            assert limits == {"jit_sequence_work_limit"}
+
+    def test_scalar_choice_does_not_report_unknown_sequence_length(self) -> None:
+        limits: set[str] = set()
+        JITScriptDetector._dangerous_builtin_calls_in_tree(
+            ast.parse("p = [len] if a else None\nif b: q = []\nelse: q = 0"), limits=limits
+        )
+        assert not limits
+
+    @pytest.mark.parametrize(
         "source",
         [
             "p = [] if a else [len]\nq = [len] if b else []\nr = p + q + [eval]\nr[0]('0')",
+            "def f(flag): return list(values) if flag else [len]\np = f(a)\nq = f(b)",
             "def f(flag): return [] if flag else [len]\np = f(a)\nq = f(b)\nr = p + q + [eval]\nr[1]('0')",
         ],
     )
