@@ -3165,31 +3165,27 @@ def _pytorch_storage_keys_from_pickle_bytes(
     pickle_streams = _complete_pickle_stream_payloads(pickle_data)
     if pickle_streams is None:
         return _PytorchStorageReferenceParse()
-    if len(pickle_streams) <= 1:
+
+    def parse(payload: bytes, offset: int) -> _PytorchStorageReferenceParse:
         return _parse_single_pytorch_storage_stream(
-            pickle_data,
+            payload,
             opcode_budget_remaining=opcode_budget_remaining,
             max_opcodes=_PYTORCH_STORAGE_TRUST_MAX_OPCODES,
             deadline=deadline,
-            position_offset=position_offset,
-        )
-
-    # Retain only cumulative PID evidence. Rebuild context is local to each stream.
-    parses = (
-        _pytorch_storage_keys_from_pickle_bytes(
-            payload,
-            opcode_budget_remaining=opcode_budget_remaining,
-            deadline=deadline,
             position_offset=position_offset + offset,
         )
-        for offset, payload in pickle_streams
-    )
+
+    if len(pickle_streams) <= 1:
+        return parse(pickle_data, 0)
+
+    # Retain only cumulative PID evidence. Rebuild context is local to each stream.
     references: dict[str, _PytorchStorageRef] = {}
     keys: set[str] = set()
     positions: set[int] = set()
     complete = all_storage = True
     discarded = compacted = oversized = False
-    for parsed in parses:
+    for offset, payload in pickle_streams:
+        parsed = parse(payload, offset)
         # Continue charging the shared opcode budget even after a failed proof.
         if not complete or not parsed.parse_complete:
             complete = False
