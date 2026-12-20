@@ -1335,11 +1335,21 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if isinstance(node, (ast.Set, ast.SetComp, ast.GeneratorExp)):
             return self._new_container_identity()
         if isinstance(node, ast.Call):
-            if self._is_builtin_helper(node.func, "list"):
-                return self._new_container_identity(mutable_sequence=True)
+            mutable = self._is_builtin_helper(node.func, "list")
+            if mutable or self._is_builtin_helper(node.func, "tuple"):
+                parent = None
+                if len(node.args) == 1 and not node.keywords:
+                    source = node.args[0]
+                    items = self._reversed_operand(source)
+                    parent = self._container_expression_identity(items if items is not None else source)
+                    if parent in self.mutable_mapping_identities:
+                        parent = None  # Iterating a mapping yields its keys.
+                    if items is not None and parent is not None:
+                        return self._reversed_identity(self._child_ids(parent, read=True), mutable=mutable)
+                return self._new_container_identity(mutable_sequence=mutable, copied_from=parent)
             if self._is_builtin_helper(node.func, "dict"):
                 return self._new_container_identity(mutable_mapping=True)
-            if any(self._is_builtin_helper(node.func, name) for name in ("set", "tuple")):
+            if self._is_builtin_helper(node.func, "set"):
                 return self._new_container_identity()
         if isinstance(node, ast.IfExp):
             truth = self._constant_truth(node.test)
@@ -1888,17 +1898,28 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 return None
         return None
 
+    def _reversed_operand(self, node: ast.expr) -> ast.expr | None:
+        if (
+            isinstance(node, ast.Call)
+            and len(node.args) == 1
+            and not node.keywords
+            and self._is_builtin_helper(node.func, "reversed")
+        ):
+            return node.args[0]
+        return None
+
+    def _reversed_identity(self, children: dict[object, int], *, mutable: bool = False) -> int:
+        identity = self._new_container_identity(mutable_sequence=mutable)
+        if children and self._reserve_index_work(len(children)):
+            # Positive and negative positions exchange roles in a reversal.
+            self._literal_children[identity] = {-1 - k: child for k, child in children.items() if isinstance(k, int)}
+        return identity
+
     def _materialized_source(self, node: ast.Call) -> ast.expr:
         source = node.args[0]
-        if (
-            isinstance(source, ast.Call)
-            and len(source.args) == 1
-            and not source.keywords
-            and self._is_builtin_helper(source.func, "reversed")
-            and not self._is_builtin_helper(node.func, "set")
-        ):
+        items = self._reversed_operand(source)
+        if items is not None and not self._is_builtin_helper(node.func, "set"):
             # list/tuple(reversed(xs)) has the same positions as xs[::-1].
-            items = source.args[0]
             if isinstance(items, (ast.List, ast.Tuple)) and any(isinstance(i, ast.Starred) for i in items.elts):
                 # Use the concatenation path to expand starred operands at their actual offsets.
                 items = ast.BinOp(left=items, op=ast.Add(), right=type(items)(elts=[], ctx=ast.Load()))
@@ -5346,15 +5367,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         updated = self._slot_binding(bindings)
         children = self._child_ids(identity)
         self._replace_container_identity_contents(identity, updated[2], updated[3])
-        if (
-            children
-            and identity in self._nested_writes
-            and method == "reverse"
-            and self._reserve_index_work(len(children))
-        ):
-            positions = self._new_container_identity()
-            self._literal_children[positions] = {-1 - k: child for k, child in children.items() if isinstance(k, int)}
-            self.container_identity_scopes[0][f"<children:{identity}>"] = positions
+        if children and identity in self._nested_writes and method == "reverse":
+            self.container_identity_scopes[0][f"<children:{identity}>"] = self._reversed_identity(children)
 
     def _bind_runtime_namespace_update_call(self, node: ast.Call) -> None:
         if (

@@ -9123,6 +9123,17 @@ class TestJITScriptDetector:
         _assert_benign_body_no_builtin(prefix + "return q[1](value)")
         _assert_eval_body_detected(prefix + "return q[2](value)")
 
+    @pytest.mark.parametrize(
+        ("materialize", "position"),
+        [("list(reversed(p))", -1), ("tuple(reversed(p))", 1), ("list(p)", 0), ("tuple(p)", -2)],
+    )
+    def test_materialized_sequence_shares_children_at_their_new_positions(
+        self, materialize: str, position: int
+    ) -> None:
+        prefix = f"p = [[eval, len], [len, len]]\n    q = {materialize}\n    q[{position}].reverse()\n    "
+        _assert_benign_body_no_builtin(prefix + f"return q[{position}][0](value)")
+        _assert_eval_body_detected(prefix + "return p[0][1](value)")
+
     def test_starred_prefix_in_concatenation_keeps_its_length(self) -> None:
         prefix = "p = [len, len]\n    q = [len, *p] + [len]\n    q.append(eval)\n    "
         _assert_benign_body_no_builtin(prefix + "return q[3](value)")
