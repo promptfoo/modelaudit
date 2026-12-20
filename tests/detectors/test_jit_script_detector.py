@@ -8869,6 +8869,22 @@ class TestJITScriptDetector:
         assert visitor.limits == {"jit_sequence_work_limit"}
         assert visitor.findings == {"eval"}
 
+    @pytest.mark.parametrize("index, expected", [(0, set()), (1, {"eval"})])
+    def test_helper_returns_live_parameter_after_mutation(self, index: int, expected: set[str]) -> None:
+        source = (
+            "def cp(x): return x.copy()\ndef rev(x): x.reverse(); return x\n"
+            f"r = [len, eval]; p = cp(r); q = rev(p); q.insert(0, len); p[{index}]('0')"
+        )
+        limits: set[str] = set()
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == expected
+        assert not limits
+
+    def test_multiple_live_parameter_returns_report_uncertain_identity(self) -> None:
+        source = "def f(x, y):\n    if flag: return x\n    return y\np = f([len], [eval]); p[0]('0')"
+        limits: set[str] = set()
+        JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+        assert limits == {"jit_sequence_work_limit"}
+
     def test_returning_list_copies_charges_retained_slots(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
 

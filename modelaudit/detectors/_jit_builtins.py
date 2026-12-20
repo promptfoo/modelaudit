@@ -764,7 +764,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._report_work_limit()
         return False
 
-    def _capture_sequence_return(self, call: _CallBindings, returned: ast.expr) -> None:
+    def _capture_sequence_return(self, call: _CallBindings, returned: ast.expr, *, direct: bool) -> None:
         # Charge new snapshots, but reuse nested calls already accounted for.
         inner = self._evaluated_calls[-1].get(returned) if isinstance(returned, ast.Call) else None
         if inner is not None and inner.returned_sequence is not None:
@@ -781,13 +781,22 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return
         summary = call.returned_sequence
         if summary is None:
-            return
-        if not isinstance(returned, ast.Name) and len(summary[2]) + len(summary[3]) > self.work.sequence_entries:
+            # A parameter may become a tracked list only during invocation.
+            # Resolve a live name without replaying other return expressions.
+            # Direct returns are already handled by _function_return_binding
+            # without charging a second snapshot of an unchanged argument.
+            if (
+                direct
+                or not isinstance(returned, ast.Name)
+                or self._lookup_container_identity(returned.id) not in self.mutable_sequence_identities
+            ):
+                return
+        elif not isinstance(returned, ast.Name) and len(summary[2]) + len(summary[3]) > self.work.sequence_entries:
             self._report_work_limit()
             return
         binding = self._binding_from_expression(returned)
-        size = 0 if binding[2] is summary[2] else len(binding[2])
-        if binding[3] is not summary[3]:
+        size = 0 if summary is not None and binding[2] is summary[2] else len(binding[2])
+        if summary is None or binding[3] is not summary[3]:
             size += len(binding[3])
         if size > self.work.sequence_entries or self._sequence_container_length(binding[2]) is None:
             self._report_work_limit()
@@ -4367,7 +4376,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     if result is not None and self._sequence_container_length(result[2]) is not None:
                         call.returned_sequence = result
                     if function_id not in self._ambiguous_returns:
-                        self._capture_sequence_return(call, returned)
+                        direct = isinstance(function_node, ast.Lambda) or (
+                            len(function_node.body) == 1 and isinstance(function_node.body[0], ast.Return)
+                        )
+                        self._capture_sequence_return(call, returned, direct=direct)
+                    elif (
+                        call.returned_sequence is None
+                        and isinstance(returned, ast.Name)
+                        and self._lookup_container_identity(returned.id) in self.mutable_sequence_identities
+                    ):
+                        # Other return sites may refer to a different list.
+                        self._report_work_limit()
             finally:
                 self._pop_scope()
                 if class_name is not None:
