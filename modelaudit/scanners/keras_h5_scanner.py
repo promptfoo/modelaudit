@@ -23,14 +23,18 @@ from ..config.explanations import (
     get_pattern_explanation,
 )
 from ..utils.file.hdf5 import find_hdf5_signature_offset
+from . import _hdf5_attributes
 from ._evidence_redaction import (
     redact_evidence_string,
     redact_evidence_value,
     redact_untrusted_error_message,
 )
 from ._h5py import HAS_H5PY, h5py
+from ._hdf5_references import HDF5References
 from .base import DEFAULT_MAX_FILE_READ_SIZE, IssueSeverity, ScanResult
 from .keras_utils import (
+    DANGEROUS_CONFIG_MODULE_ROOTS,
+    KERAS_API_MODULES,
     BaseKerasScanner,
     KerasConfigScope,
     LayerCounts,
@@ -38,195 +42,6 @@ from .keras_utils import (
     check_lambda_list_function,
     is_known_safe_keras_layer_class,
 )
-
-_HDF5_ATTRIBUTE_WORKER_CODE = r"""
-import base64
-import json
-import os
-import sys
-
-for _name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
-    os.environ.setdefault(_name, "1")
-
-_request = json.loads(sys.stdin.read())
-_memory_limit = int(_request.get("memory_limit_bytes") or 0)
-if _memory_limit > 0:
-    try:
-        import resource
-
-        resource.setrlimit(resource.RLIMIT_AS, (_memory_limit, _memory_limit))
-    except Exception:
-        pass
-
-try:
-    import h5py
-    import numpy as np
-except BaseException as exc:
-    print(json.dumps({"status": "error", "error_type": type(exc).__name__, "error": str(exc)[:200]}))
-    raise SystemExit(0)
-
-
-def _emit(payload):
-    print(json.dumps(payload, separators=(",", ":")))
-
-
-def _jsonable(value):
-    if isinstance(value, bytes):
-        return {"__bytes__": base64.b64encode(value).decode("ascii")}
-    if isinstance(value, np.ndarray):
-        return [_jsonable(item) for item in value.reshape(-1).tolist()]
-    if isinstance(value, np.generic):
-        return _jsonable(value.item())
-    if isinstance(value, (str, int, float, bool)) or value is None:
-        return value
-    if isinstance(value, (list, tuple)):
-        return [_jsonable(item) for item in value]
-    return str(value)
-
-
-def _decode_names(value):
-    if hasattr(value, "tolist"):
-        value = value.tolist()
-    if isinstance(value, bytes):
-        return [value.decode("utf-8", errors="ignore")]
-    if isinstance(value, str):
-        return [value]
-    try:
-        items = list(value)
-    except TypeError:
-        items = [value]
-    names = []
-    for item in items:
-        if isinstance(item, bytes):
-            names.append(item.decode("utf-8", errors="ignore"))
-        elif isinstance(item, str):
-            names.append(item)
-    return [name for name in names if name]
-
-
-def _is_variable_string(attr_id):
-    attr_type = attr_id.get_type()
-    return attr_type.get_class() == h5py.h5t.STRING and attr_type.is_variable_str()
-
-
-def _read_variable_string(attr_id, *, max_bytes, max_items, mode, max_text_chars):
-    space = attr_id.get_space()
-    point_count = int(space.get_simple_extent_npoints())
-    if point_count <= 0 or point_count > max_items:
-        return {"status": "skipped", "reason": "point_count_exceeded", "point_count": point_count}
-
-    per_item_limit = max(max_bytes // point_count, 1)
-    if mode == "names":
-        per_item_limit = min(max_text_chars, per_item_limit)
-    per_item_bytes = per_item_limit + 1
-    if point_count * per_item_bytes > max_bytes + max_items:
-        return {"status": "skipped", "reason": "storage_size_exceeded", "storage_size": point_count * per_item_bytes}
-
-    dims = tuple(int(dimension) for dimension in space.get_simple_extent_dims())
-    buffer_shape = dims if dims else ()
-    memory_type = h5py.h5t.C_S1.copy()
-    memory_type.set_size(per_item_bytes)
-    buffer = np.zeros(buffer_shape, dtype=f"S{per_item_bytes}")
-    attr_id.read(buffer, memory_type)
-    raw_items = [buffer.item()] if buffer_shape == () else buffer.reshape(-1).tolist()
-
-    values = []
-    total_bytes = 0
-    truncated = False
-    for raw_item in raw_items:
-        raw_bytes = bytes(raw_item) if isinstance(raw_item, bytes) else str(raw_item).encode("utf-8", "ignore")
-        total_bytes += len(raw_bytes)
-        if len(raw_bytes) >= per_item_bytes or total_bytes > max_bytes:
-            truncated = True
-        values.append(raw_bytes.decode("utf-8", errors="ignore"))
-    values = [value for value in values if value]
-    if len(values) > max_items:
-        values = values[:max_items]
-        truncated = True
-    if mode == "names":
-        return {"status": "value", "value": values, "truncated": truncated}
-    if truncated:
-        return {"status": "skipped", "reason": "storage_size_exceeded", "storage_size": max(total_bytes, max_bytes + 1)}
-    return {"status": "value", "value": values[0] if len(values) == 1 else values, "truncated": truncated}
-
-
-def _read_one_attribute(h5_file, request):
-    object_path = request["object_path"]
-    attr_name = request["attr_name"]
-    mode = request["mode"]
-    max_bytes = int(request["max_bytes"])
-    max_items = int(request["max_items"])
-    max_text_chars = int(_request["max_text_chars"])
-
-    try:
-        # Recheck the hard-link path on the worker's newly opened file.
-        obj = h5_file
-        for part in object_path.split("/"):
-            if not part or part == ".":
-                continue
-            if not isinstance(obj.get(part, getlink=True), h5py.HardLink):
-                return {"status": "error", "reason": "object_missing"}
-            obj = obj.get(part, getlink=False)
-        if attr_name not in obj.attrs:
-            return {"status": "missing"}
-
-        attr_id = obj.attrs.get_id(attr_name)
-        space = attr_id.get_space()
-        point_count = int(space.get_simple_extent_npoints())
-        # H5Aget_storage_size can raise on an empty fixed-width attribute.
-        if point_count == 0 and mode == "names":
-            return {"status": "value", "value": [], "truncated": False}
-        if point_count > max_items:
-            return {"status": "skipped", "reason": "point_count_exceeded", "point_count": point_count}
-
-        if _is_variable_string(attr_id):
-            return _read_variable_string(
-                attr_id,
-                max_bytes=max_bytes,
-                max_items=max_items,
-                mode=mode,
-                max_text_chars=max_text_chars,
-            )
-
-        storage_size = int(attr_id.get_storage_size())
-        if storage_size > max_bytes:
-            return {"status": "skipped", "reason": "storage_size_exceeded", "storage_size": storage_size}
-
-        # Mirror the in-process guard, including nested compound/array fields.
-        if attr_id.dtype.hasobject:
-            return {"status": "unsafe_dtype", "attribute": attr_name}
-        value = obj.attrs[attr_name]
-        if mode == "names":
-            names = _decode_names(value)
-            truncated = len(names) > max_items
-            return {"status": "value", "value": names[:max_items], "truncated": truncated}
-        return {"status": "value", "value": _jsonable(value), "truncated": False}
-    except Exception as exc:
-        return {"status": "error", "error_type": type(exc).__name__, "error": str(exc)[:200]}
-
-
-try:
-    file_path = _request["file_path"]
-    with h5py.File(file_path, "r") as h5_file:
-        requests = _request.get("attributes")
-        if requests is not None:
-            _emit({"status": "batch", "results": [_read_one_attribute(h5_file, request) for request in requests]})
-        else:
-            _emit(
-                _read_one_attribute(
-                    h5_file,
-                    {
-                        "object_path": _request["object_path"],
-                        "attr_name": _request["attr_name"],
-                        "mode": _request["mode"],
-                        "max_bytes": _request["max_bytes"],
-                        "max_items": _request["max_items"],
-                    },
-                )
-            )
-except Exception as exc:
-    _emit({"status": "error", "error_type": type(exc).__name__, "error": str(exc)[:200]})
-"""
 
 _KERAS_VERSION_SEPARATOR = r"[._-]?"
 _KERAS_LOCAL_VERSION_SUFFIX = r"\+[a-z0-9]+(?:[._-][a-z0-9]+)*"
@@ -246,6 +61,21 @@ _KERAS_POST_OR_LOCAL_SUFFIX_PATTERN = re.compile(
 )
 
 
+_Release = tuple[int, int, int]
+
+
+def _affected_version(version: str | None, *ranges: tuple[_Release, _Release]) -> bool | None:
+    """Include prereleases of each fix. Treat two-part versions as patch zero."""
+    if not isinstance(version, str) or not (match := re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?(.*)$", version.strip())):
+        return None
+    release = int(match[1]), int(match[2]), int(match[3] or "0")
+    suffix = match[4].strip().lower()
+    prerelease = bool(_KERAS_PRERELEASE_SUFFIX_PATTERN.fullmatch(suffix))
+    if suffix and not prerelease and not _KERAS_POST_OR_LOCAL_SUFFIX_PATTERN.fullmatch(suffix):
+        return None
+    return any(start <= release < fix or (release == fix and prerelease) for start, fix in ranges)
+
+
 class KerasH5Scanner(BaseKerasScanner):
     """Scanner for Keras H5 model files"""
 
@@ -258,7 +88,6 @@ class KerasH5Scanner(BaseKerasScanner):
     default_max_file_read_size: ClassVar[int] = 0
     _JSON_ATTRIBUTE_PARSE_FAILED: ClassVar[object] = object()
     _HDF5_ATTRIBUTE_READ_SKIPPED: ClassVar[object] = object()
-    _HDF5_ATTRIBUTE_UNSAFE: ClassVar[object] = object()
     _HDF5_ATTRIBUTE_MISSING: ClassVar[object] = object()
     _SAFE_K_BACKEND_LAMBDA_FUNCTIONS: ClassVar[frozenset[str]] = frozenset(
         {"abs", "elu", "hard_sigmoid", "l2_normalize", "relu", "sigmoid", "softmax", "softplus", "softsign", "tanh"}
@@ -285,20 +114,12 @@ class KerasH5Scanner(BaseKerasScanner):
         }
     )
     _SAFE_LAMBDA_MODULE_FUNCTIONS: ClassVar[dict[str, frozenset[str]]] = {
-        "keras.backend": _SAFE_K_BACKEND_LAMBDA_FUNCTIONS,
-        "keras.activations": _SAFE_KERAS_ACTIVATION_FUNCTIONS,
+        **dict.fromkeys((f"{root}.backend" for root in KERAS_API_MODULES), _SAFE_K_BACKEND_LAMBDA_FUNCTIONS),
+        **dict.fromkeys((f"{root}.activations" for root in KERAS_API_MODULES), _SAFE_KERAS_ACTIVATION_FUNCTIONS),
         "keras.ops": frozenset({"abs", "identity", "normalize", "relu", "sigmoid", "softmax", "tanh"}),
         "tensorflow": frozenset({"abs", "identity", "sigmoid", "tanh"}),
-        "tensorflow.keras.activations": _SAFE_KERAS_ACTIVATION_FUNCTIONS,
-        "tensorflow.keras.backend": _SAFE_K_BACKEND_LAMBDA_FUNCTIONS,
         "tensorflow.math": frozenset({"abs", "sigmoid", "tanh"}),
         "tensorflow.nn": _SAFE_TF_NN_LAMBDA_FUNCTIONS,
-        "tensorflow.python.keras.activations": _SAFE_KERAS_ACTIVATION_FUNCTIONS,
-        "tensorflow.python.keras.backend": _SAFE_K_BACKEND_LAMBDA_FUNCTIONS,
-        "tf.keras.activations": _SAFE_KERAS_ACTIVATION_FUNCTIONS,
-        "tf.keras.backend": _SAFE_K_BACKEND_LAMBDA_FUNCTIONS,
-        "tf_keras.activations": _SAFE_KERAS_ACTIVATION_FUNCTIONS,
-        "tf_keras.backend": _SAFE_K_BACKEND_LAMBDA_FUNCTIONS,
     }
     _TRUSTED_LAMBDA_LAYER_CLASSES: ClassVar[frozenset[str]] = frozenset(
         {
@@ -322,40 +143,7 @@ class KerasH5Scanner(BaseKerasScanner):
             "tf_keras.src.layers.core.lambda_layer.Lambda",
         }
     )
-    _DANGEROUS_LAMBDA_MODULE_TOKENS: ClassVar[frozenset[str]] = frozenset(
-        {
-            "__builtin__",
-            "__builtins__",
-            "builtins",
-            "code",
-            "codeop",
-            "commands",
-            "compileall",
-            "ctypes",
-            "distutils",
-            "http",
-            "importlib",
-            "marshal",
-            "multiprocessing",
-            "os",
-            "pdb",
-            "pickle",
-            "pip",
-            "profile",
-            "pty",
-            "runpy",
-            "setuptools",
-            "shutil",
-            "signal",
-            "socket",
-            "subprocess",
-            "sys",
-            "tempfile",
-            "threading",
-            "trace",
-            "webbrowser",
-        }
-    )
+    _DANGEROUS_LAMBDA_MODULE_TOKENS = DANGEROUS_CONFIG_MODULE_ROOTS | {"__builtins__"}
     _EXACT_DANGEROUS_LAMBDA_MODULES: ClassVar[frozenset[str]] = frozenset(
         {
             "_ctypes",
@@ -376,28 +164,6 @@ class KerasH5Scanner(BaseKerasScanner):
             "posix",
         }
     )
-    _DANGEROUS_LAMBDA_FUNCTION_NAMES: ClassVar[frozenset[str]] = frozenset(
-        {
-            "__import__",
-            "attrgetter",
-            "compile",
-            "eval",
-            "eagerpyfunc",
-            "exec",
-            "load_file_system_library",
-            "load_library",
-            "load_op_library",
-            "open",
-            "popen",
-            "numpy_function",
-            "py_func",
-            "py_function",
-            "pyfunc",
-            "pyfuncstateless",
-            "spawn",
-            "system",
-        }
-    )
     _ALWAYS_DANGEROUS_LAMBDA_FUNCTION_NAMES: ClassVar[frozenset[str]] = frozenset(
         {
             "eagerpyfunc",
@@ -411,13 +177,10 @@ class KerasH5Scanner(BaseKerasScanner):
             "pyfuncstateless",
         }
     )
-    _DANGEROUS_LAMBDA_MODULE_FUNCTION_PAIRS: ClassVar[frozenset[tuple[str, str]]] = frozenset(
-        {
-            ("io", "open"),
-        }
+    _UNQUALIFIED_DANGEROUS_FUNCTIONS = frozenset(
+        {"__import__", "attrgetter", "compile", "eval", "exec", "open", "popen", "spawn", "system"}
     )
     _KERAS_WEIGHT_ROOT_GROUPS: ClassVar[frozenset[str]] = frozenset({"model_weights", "optimizer_weights"})
-    _KERAS_WEIGHT_ROOT_ATTRS: ClassVar[frozenset[str]] = frozenset({"layer_names", "weight_names"})
     _MAX_HDF5_LAYOUT_PROBE_ITEMS: ClassVar[int] = 4096
     _MAX_HDF5_LINK_VISITS: ClassVar[int] = 4096
     _MAX_HDF5_EXTERNAL_REFERENCE_REPORTS: ClassVar[int] = 20
@@ -691,93 +454,6 @@ class KerasH5Scanner(BaseKerasScanner):
             },
         )
 
-    @staticmethod
-    def _json_attribute_size(attr_value: Any) -> int | None:
-        """Best-effort byte size for a loaded JSON-like HDF5 attribute."""
-        if isinstance(attr_value, str):
-            return len(attr_value.encode("utf-8", errors="ignore"))
-        if isinstance(attr_value, bytes | bytearray | memoryview):
-            return len(attr_value)
-
-        nbytes = getattr(attr_value, "nbytes", None)
-        if isinstance(nbytes, int):
-            return nbytes
-
-        return None
-
-    @staticmethod
-    def _hdf5_attribute_is_variable_string(attr_id: Any) -> bool:
-        try:
-            attr_type = attr_id.get_type()
-            is_variable_str = getattr(attr_type, "is_variable_str", None)
-            return bool(is_variable_str()) if callable(is_variable_str) else False
-        except Exception:
-            return False
-
-    @staticmethod
-    def _read_hdf5_variable_string_attribute(
-        attr_id: Any,
-        *,
-        max_bytes: int,
-        max_items: int,
-        max_item_chars: int | None = None,
-    ) -> tuple[str | list[str] | None, bool, int | None]:
-        import numpy as np
-
-        try:
-            space = attr_id.get_space()
-            point_count = int(space.get_simple_extent_npoints())
-        except Exception:
-            return None, True, None
-        if point_count <= 0 or point_count > max_items:
-            return None, True, None
-
-        per_item_limit = max(max_bytes // point_count, 1)
-        if max_item_chars is not None:
-            per_item_limit = min(max_item_chars, per_item_limit)
-        per_item_bytes = per_item_limit + 1
-        if point_count * per_item_bytes > max_bytes + max_items:
-            return None, True, point_count * per_item_bytes
-
-        try:
-            dims = tuple(int(dimension) for dimension in space.get_simple_extent_dims())
-        except Exception:
-            dims = ()
-        buffer_shape = dims if dims else ()
-        memory_type = h5py.h5t.C_S1.copy()
-        memory_type.set_size(per_item_bytes)
-        buffer = np.zeros(buffer_shape, dtype=f"S{per_item_bytes}")
-        try:
-            attr_id.read(buffer, memory_type)
-        except Exception:
-            return None, True, None
-
-        raw_items = [buffer.item()] if buffer_shape == () else buffer.reshape(-1).tolist()
-        values: list[str] = []
-        total_bytes = 0
-        truncated = False
-        for raw_item in raw_items:
-            raw_bytes = bytes(raw_item) if isinstance(raw_item, bytes) else str(raw_item).encode("utf-8", "ignore")
-            total_bytes += len(raw_bytes)
-            if len(raw_bytes) >= per_item_bytes or total_bytes > max_bytes:
-                truncated = True
-            values.append(raw_bytes.decode("utf-8", errors="ignore"))
-        values = [value for value in values if value]
-        if len(values) > max_items:
-            values = values[:max_items]
-            truncated = True
-        if not values:
-            return "", truncated, total_bytes
-        return (values[0] if len(values) == 1 else values), truncated, total_bytes
-
-    @classmethod
-    def _read_fixed_hdf5_attribute(cls, attrs: Any, attr_id: Any, attr_name: str) -> Any:
-        # Only the bounded string reader handles object-backed strings. All other
-        # attributes must be free of object fields, including nested fields.
-        if attr_id.dtype.hasobject:
-            return cls._HDF5_ATTRIBUTE_UNSAFE
-        return attrs[attr_name]
-
     def _mark_unsafe_hdf5_attribute(self, result: ScanResult, attr_name: str) -> None:
         reason = "keras_h5_unsafe_attribute_dtype"
         self._mark_inconclusive_scan_result(result, reason)
@@ -887,52 +563,44 @@ class KerasH5Scanner(BaseKerasScanner):
         return False
 
     @classmethod
-    def _read_hdf5_attribute_in_worker(
-        cls,
-        attrs: Any,
-        attr_name: str,
-        *,
-        mode: str,
-        max_bytes: int,
-        max_items: int,
+    def _read_hdf5_attribute(
+        cls, attrs: Any, attr_name: str, *, mode: str, max_bytes: int, max_items: int
     ) -> dict[str, Any]:
-        return cls._read_hdf5_attributes_in_worker(
-            [
-                {
-                    "attrs": attrs,
-                    "attr_name": attr_name,
-                    "mode": mode,
-                    "max_bytes": max_bytes,
-                    "max_items": max_items,
-                }
-            ]
-        )[0]
+        request: dict[str, Any] = {
+            "attrs": attrs,
+            "attr_name": attr_name,
+            "mode": mode,
+            "max_bytes": max_bytes,
+            "max_items": max_items,
+        }
+        if cls._should_use_hdf5_attribute_worker(attrs):
+            return cls._read_hdf5_attributes_in_worker([request])[0]
+        return _hdf5_attributes.read_attribute(**request, max_text_chars=cls._MAX_HDF5_REFERENCE_TEXT_CHARS)
 
     @classmethod
     def _read_hdf5_attributes_in_worker(cls, requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not requests:
             return []
 
-        error_results = [{"status": "error", "reason": "missing_context"} for _request in requests]
-        contexts = [cls._hdf5_attribute_context(request["attrs"]) for request in requests]
-        if any(context is None for context in contexts):
-            return error_results
-
-        file_paths = {context[0] for context in contexts if context is not None}
-        if len(file_paths) != 1:
-            return [{"status": "error", "reason": "mixed_file_batch"} for _request in requests]
-
-        file_path = file_paths.pop()
-        attribute_requests = [
-            {
-                "object_path": context[1] if context is not None else "/",
-                "attr_name": request["attr_name"],
-                "mode": request["mode"],
-                "max_bytes": request["max_bytes"],
-                "max_items": request["max_items"],
-            }
-            for request, context in zip(requests, contexts, strict=True)
-        ]
+        file_path = None
+        attribute_requests = []
+        for request in requests:
+            context = cls._hdf5_attribute_context(request["attrs"])
+            if context is None:
+                return [{"status": "error", "reason": "missing_context"}] * len(requests)
+            path, object_path = context
+            if file_path is not None and file_path != path:
+                return [{"status": "error", "reason": "mixed_file_batch"}] * len(requests)
+            file_path = path
+            attribute_requests.append(
+                {
+                    "object_path": object_path,
+                    "attr_name": request["attr_name"],
+                    "mode": request["mode"],
+                    "max_bytes": request["max_bytes"],
+                    "max_items": request["max_items"],
+                }
+            )
         worker_result = cls._run_hdf5_attribute_worker(
             {
                 "file_path": file_path,
@@ -954,7 +622,7 @@ class KerasH5Scanner(BaseKerasScanner):
             env.setdefault(env_name, "1")
         try:
             completed = subprocess.run(
-                [sys.executable, "-c", _HDF5_ATTRIBUTE_WORKER_CODE],
+                [sys.executable, "-P", _hdf5_attributes.__file__],
                 input=json.dumps(request),
                 text=True,
                 capture_output=True,
@@ -982,16 +650,8 @@ class KerasH5Scanner(BaseKerasScanner):
 
     @classmethod
     def _hdf5_attribute_exists(cls, attrs: Any, attr_name: str) -> bool:
-        if cls._should_use_hdf5_attribute_worker(attrs):
-            worker_result = cls._read_hdf5_attribute_in_worker(
-                attrs,
-                attr_name,
-                mode="raw",
-                max_bytes=1,
-                max_items=1,
-            )
-            return worker_result.get("status") != "missing"
-        return attr_name in attrs
+        response = cls._read_hdf5_attribute(attrs, attr_name, mode="exists", max_bytes=1, max_items=1)
+        return response["status"] != "missing"
 
     def _read_bounded_hdf5_attribute(
         self,
@@ -1005,114 +665,39 @@ class KerasH5Scanner(BaseKerasScanner):
         max_bytes = (
             self._MAX_HDF5_REFERENCE_TEXT_CHARS if attr_name == "keras_version" else self.max_hdf5_json_attribute_bytes
         )
-        if self._should_use_hdf5_attribute_worker(attrs):
-            worker_result = self._read_hdf5_attribute_in_worker(
-                attrs,
-                attr_name,
-                mode="raw",
-                max_bytes=max_bytes,
-                max_items=self._MAX_HDF5_LINK_VISITS,
-            )
-            worker_status = worker_result.get("status")
-            if worker_status == "missing":
-                return self._HDF5_ATTRIBUTE_MISSING
-            if worker_status == "value":
-                return self._decode_hdf5_attribute_worker_value(worker_result.get("value"))
-            if worker_status == "unsafe_dtype":
-                self._mark_unsafe_hdf5_attribute(result, attr_name)
-                return self._HDF5_ATTRIBUTE_READ_SKIPPED
-            if worker_status == "skipped":
-                attr_size = worker_result.get("storage_size")
-                if not isinstance(attr_size, int):
-                    attr_size = max_bytes + 1
-                self._mark_hdf5_attribute_size_limit(
-                    result,
-                    attr_name,
-                    attr_size=attr_size,
-                    max_bytes=max_bytes,
-                    fail_closed=fail_closed,
-                )
-                return self._HDF5_ATTRIBUTE_READ_SKIPPED
-
-            if fail_closed:
-                self._mark_hdf5_attribute_native_limit(
-                    result,
-                    attr_name,
-                    fail_closed=fail_closed,
-                    reason=str(worker_result.get("reason") or worker_result.get("error_type") or "worker_failed"),
-                )
-            return self._HDF5_ATTRIBUTE_READ_SKIPPED
-
-        if attr_name not in attrs:
+        response = self._read_hdf5_attribute(
+            attrs, attr_name, mode="raw", max_bytes=max_bytes, max_items=self._MAX_HDF5_LINK_VISITS
+        )
+        status = response["status"]
+        if status == "missing":
             return self._HDF5_ATTRIBUTE_MISSING
-
-        attr_id = attrs.get_id(attr_name)
-        if self._hdf5_attribute_is_variable_string(attr_id):
-            attr_value, truncated, attr_size = self._read_hdf5_variable_string_attribute(
-                attr_id,
-                max_bytes=max_bytes,
-                max_items=self._MAX_HDF5_LINK_VISITS,
-            )
-            if truncated:
-                self._mark_hdf5_attribute_size_limit(
-                    result,
-                    attr_name,
-                    attr_size=attr_size if attr_size is not None else max_bytes + 1,
-                    max_bytes=max_bytes,
-                    fail_closed=fail_closed,
-                )
-                return self._HDF5_ATTRIBUTE_READ_SKIPPED
-            return attr_value
-
-        with suppress(Exception):
-            storage_size = int(attr_id.get_storage_size())
-            if storage_size > max_bytes:
-                self._mark_hdf5_attribute_size_limit(
-                    result,
-                    attr_name,
-                    attr_size=storage_size,
-                    max_bytes=max_bytes,
-                    fail_closed=fail_closed,
-                )
-                return self._HDF5_ATTRIBUTE_READ_SKIPPED
-
-        attr_value = self._read_fixed_hdf5_attribute(attrs, attr_id, attr_name)
-        if attr_value is self._HDF5_ATTRIBUTE_UNSAFE:
+        if status == "value":
+            return self._decode_hdf5_attribute_worker_value(response["value"])
+        if status == "unsafe_dtype":
             self._mark_unsafe_hdf5_attribute(result, attr_name)
-            return self._HDF5_ATTRIBUTE_READ_SKIPPED
-        attr_size = self._json_attribute_size(attr_value)
-        if attr_size is not None and attr_size > max_bytes:
+        elif status == "skipped":
             self._mark_hdf5_attribute_size_limit(
                 result,
                 attr_name,
-                attr_size=attr_size,
+                attr_size=response.get("storage_size", max_bytes + 1),
                 max_bytes=max_bytes,
                 fail_closed=fail_closed,
             )
-            return self._HDF5_ATTRIBUTE_READ_SKIPPED
-
-        return attr_value
+        elif fail_closed:
+            self._mark_hdf5_attribute_native_limit(
+                result,
+                attr_name,
+                fail_closed=fail_closed,
+                reason=str(response.get("reason") or response.get("error_type") or "worker_failed"),
+            )
+        return self._HDF5_ATTRIBUTE_READ_SKIPPED
 
     def _load_json_attribute(self, attr_value: Any, result: ScanResult, attr_name: str) -> Any:
         """Load a Keras JSON attribute, marking the scan incomplete on malformed metadata."""
-        attr_size = self._json_attribute_size(attr_value)
+        attr_size = _hdf5_attributes.attribute_size(attr_value)
         if attr_size is not None and attr_size > self.max_hdf5_json_attribute_bytes:
-            reason = f"keras_h5_{attr_name}_size_limit_exceeded"
-            self._mark_inconclusive_scan_result(result, reason)
-            result.add_check(
-                name="Keras H5 Config Size Limit",
-                passed=False,
-                message=f"Keras H5 {attr_name} exceeds bounded parse budget",
-                severity=IssueSeverity.INFO,
-                location=self.current_file_path,
-                details={
-                    "attribute": attr_name,
-                    "attribute_bytes": attr_size,
-                    "max_attribute_bytes": self.max_hdf5_json_attribute_bytes,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": reason,
-                },
-                rule_code="S902",
+            self._mark_hdf5_attribute_size_limit(
+                result, attr_name, attr_size=attr_size, max_bytes=self.max_hdf5_json_attribute_bytes, fail_closed=True
             )
             return self._JSON_ATTRIBUTE_PARSE_FAILED
 
@@ -1426,13 +1011,6 @@ class KerasH5Scanner(BaseKerasScanner):
         return roots, roots_truncated
 
     @staticmethod
-    def _is_same_file_virtual_source(filename: Any) -> bool:
-        try:
-            return os.fsdecode(filename) in {"", "."}
-        except TypeError:
-            return False
-
-    @staticmethod
     def _has_group_or_external_link(group: Any, name: str) -> bool:
         link = group.get(name, getlink=True)
         if isinstance(link, (h5py.ExternalLink, h5py.SoftLink)):
@@ -1442,102 +1020,32 @@ class KerasH5Scanner(BaseKerasScanner):
         return isinstance(group.get(name, getlink=False), h5py.Group)
 
     @classmethod
-    def _decode_hdf5_names(cls, value: Any, *, truncated: bool = False) -> tuple[list[str], bool]:
-        """Apply the same name limit to local, variable-string and worker results."""
-        if hasattr(value, "tolist"):
-            value = value.tolist()
-        scalar = isinstance(value, str | bytes)
-        if scalar:
-            value = [value]
-        if not isinstance(value, list | tuple):
-            return [], truncated
-
-        names: list[str] = []
-        for item in value:
-            if isinstance(item, bytes):
-                item = item.decode("utf-8", errors="ignore")
-            if not isinstance(item, str) or (not item and not scalar):
-                continue
-            if len(names) >= cls._MAX_HDF5_LINK_VISITS:
-                return names, True
-            names.append(item)
-        return names, truncated
-
-    @staticmethod
-    def _reject_hdf5_names(attr_name: str, unsafe_attrs: set[str] | None) -> tuple[list[str], bool]:
-        if unsafe_attrs is None:
-            # A layout probe must defer to the full weight scan.
-            return [], True
-        # Record incomplete coverage without stopping inspection of sibling roots.
-        unsafe_attrs.add(attr_name)
-        return [], False
-
-    @classmethod
     def _read_bounded_hdf5_name_attribute(
         cls, attrs: Any, attr_name: str, unsafe_attrs: set[str] | None = None
     ) -> tuple[list[str], bool]:
         """Read Keras HDF5 name-list attributes only when their encoded size is bounded."""
-        if cls._should_use_hdf5_attribute_worker(attrs):
-            worker_result = cls._read_hdf5_attribute_in_worker(
+        try:
+            response = cls._read_hdf5_attribute(
                 attrs,
                 attr_name,
                 mode="names",
                 max_bytes=cls._MAX_HDF5_NAME_ATTRIBUTE_BYTES,
                 max_items=cls._MAX_HDF5_LINK_VISITS,
             )
-            return cls._decode_hdf5_name_attribute_worker_result(worker_result, unsafe_attrs)
-
-        if attr_name not in attrs:
-            return [], False
-
-        try:
-            attr_id = attrs.get_id(attr_name)
         except Exception:
             return [], True
+        return cls._name_attribute_result(response, unsafe_attrs)
 
-        attr_point_count: int | None = None
-        with suppress(Exception):
-            attr_space = attr_id.get_space()
-            attr_point_count = int(attr_space.get_simple_extent_npoints())
-            if attr_point_count > cls._MAX_HDF5_LINK_VISITS:
-                return [], True
-
-        if cls._hdf5_attribute_is_variable_string(attr_id):
-            return cls._read_hdf5_variable_string_name_attribute(
-                attr_id,
-                max_bytes=cls._MAX_HDF5_NAME_ATTRIBUTE_BYTES,
-                point_count=attr_point_count,
-            )
-
-        with suppress(Exception):
-            if int(attr_id.get_storage_size()) > cls._MAX_HDF5_NAME_ATTRIBUTE_BYTES:
-                return [], True
-
-        try:
-            attr_value = cls._read_fixed_hdf5_attribute(attrs, attr_id, attr_name)
-        except Exception:
-            return [], True
-        if attr_value is cls._HDF5_ATTRIBUTE_UNSAFE:
-            return cls._reject_hdf5_names(attr_name, unsafe_attrs)
-
-        attr_size = cls._json_attribute_size(attr_value)
-        if attr_size is not None and attr_size > cls._MAX_HDF5_NAME_ATTRIBUTE_BYTES:
-            return [], True
-
-        return cls._decode_hdf5_names(attr_value)
-
-    @classmethod
-    def _decode_hdf5_name_attribute_worker_result(
-        cls, worker_result: dict[str, Any], unsafe_attrs: set[str] | None
-    ) -> tuple[list[str], bool]:
-        worker_status = worker_result.get("status")
-        if worker_status == "unsafe_dtype":
-            return cls._reject_hdf5_names(worker_result["attribute"], unsafe_attrs)
-        if worker_status == "missing":
+    @staticmethod
+    def _name_attribute_result(response: dict[str, Any], unsafe_attrs: set[str] | None) -> tuple[list[str], bool]:
+        status = response["status"]
+        if status == "unsafe_dtype" and unsafe_attrs is not None:
+            # Leave layout probes inconclusive, but keep inspecting siblings during the full scan.
+            unsafe_attrs.add(response["attribute"])
             return [], False
-        if worker_status == "value":
-            return cls._decode_hdf5_names(worker_result.get("value"), truncated=bool(worker_result.get("truncated")))
-        return [], True
+        if status == "value":
+            return response["value"], response["truncated"]
+        return [], status != "missing"
 
     @classmethod
     def _read_bounded_hdf5_name_attributes(
@@ -1559,37 +1067,8 @@ class KerasH5Scanner(BaseKerasScanner):
                     for attrs, attr_name in requests
                 ]
             )
-            return [
-                cls._decode_hdf5_name_attribute_worker_result(worker_result, unsafe_attrs)
-                for worker_result in worker_results
-            ]
+            return [cls._name_attribute_result(worker_result, unsafe_attrs) for worker_result in worker_results]
         return [cls._read_bounded_hdf5_name_attribute(attrs, attr_name, unsafe_attrs) for attrs, attr_name in requests]
-
-    @classmethod
-    def _read_hdf5_variable_string_name_attribute(
-        cls,
-        attr_id: Any,
-        *,
-        max_bytes: int,
-        point_count: int | None,
-    ) -> tuple[list[str], bool]:
-        if point_count is None:
-            with suppress(Exception):
-                point_count = int(attr_id.get_space().get_simple_extent_npoints())
-        if point_count == 0:
-            return [], False
-        if point_count is None or point_count < 0 or point_count > cls._MAX_HDF5_LINK_VISITS:
-            return [], True
-
-        attr_value, truncated, _attr_size = cls._read_hdf5_variable_string_attribute(
-            attr_id,
-            max_bytes=max_bytes,
-            max_items=cls._MAX_HDF5_LINK_VISITS,
-            max_item_chars=cls._MAX_HDF5_REFERENCE_TEXT_CHARS,
-        )
-        if attr_value is None:
-            return [], True
-        return cls._decode_hdf5_names(attr_value, truncated=truncated)
 
     @classmethod
     def _lookup_hdf5_link(cls, h5_file: Any, path: str, *, follow_leaf: bool = False) -> tuple[str, Any | None, bool]:
@@ -1649,11 +1128,14 @@ class KerasH5Scanner(BaseKerasScanner):
         if keras_version is None:
             keras_version = self._current_h5_keras_version
 
-        findings: list[dict[str, Any]] = []
-        external_reference_count = 0
-        external_storage_segments_truncated = False
-        virtual_dataset_sources_truncated = False
-        visited_virtual_source_count = 0
+        refs = HDF5References(
+            embedded=False,
+            bound=self._bounded_hdf5_reference_text,
+            max_reports=self._MAX_HDF5_EXTERNAL_REFERENCE_REPORTS,
+            max_segments=self._MAX_HDF5_EXTERNAL_STORAGE_SEGMENT_REPORTS,
+            max_sources=self._MAX_HDF5_VIRTUAL_SOURCE_REPORTS,
+            max_visits=self._MAX_HDF5_VIRTUAL_SOURCE_INSPECTIONS,
+        )
         soft_link_resolution_incomplete = False
         unsafe_attrs: set[str] = set()
 
@@ -1665,268 +1147,67 @@ class KerasH5Scanner(BaseKerasScanner):
             self._mark_unsafe_hdf5_attribute(result, attr_name)
         visited_link_count = 0
         link_visits_truncated = False
-        pending_soft_group_roots: list[tuple[str, str, Any]] = []
+        pending_groups: deque[tuple[str, str, Any]] = deque()
 
-        def record_external_storage(name: str, obj: Any) -> None:
-            nonlocal external_reference_count, external_storage_segments_truncated
-            storage_properties = obj.id.get_create_plist()
-            external_storage_segment_count = storage_properties.get_external_count()
-            if external_storage_segment_count <= 0:
-                return
-
-            external_reference_count += 1
-            if len(findings) >= self._MAX_HDF5_EXTERNAL_REFERENCE_REPORTS:
-                return
-            segments = [
-                {
-                    **self._hdf5_external_storage_filename_details(filename),
-                    "offset": int(offset),
-                    "size": int(size),
-                }
-                for filename, offset, size in (
-                    storage_properties.get_external(index)
-                    for index in range(
-                        min(
-                            external_storage_segment_count,
-                            self._MAX_HDF5_EXTERNAL_STORAGE_SEGMENT_REPORTS,
-                        )
-                    )
-                )
-            ]
-            hdf5_path, hdf5_path_truncated = self._bounded_hdf5_reference_text(f"/{name}".replace("//", "/"))
-            external_storage_finding: dict[str, Any] = {
-                "kind": "external_storage",
-                "hdf5_path": hdf5_path,
-                "segments": segments,
-            }
-            if hdf5_path_truncated:
-                external_storage_finding["hdf5_path_truncated"] = True
-            if external_storage_segment_count > len(segments):
-                external_storage_segments_truncated = True
-                external_storage_finding["segment_count"] = external_storage_segment_count
-                external_storage_finding["segments_truncated"] = True
-            findings.append(external_storage_finding)
-
-        def record_virtual_dataset_sources(name: str, obj: Any) -> None:
-            nonlocal external_reference_count, virtual_dataset_sources_truncated, visited_virtual_source_count
-            storage_properties = obj.id.get_create_plist()
-            if storage_properties.get_layout() != h5py.h5d.VIRTUAL:
-                return
-            virtual_source_count = storage_properties.get_virtual_count()
-            if virtual_source_count <= 0:
-                return
-
-            sources: list[dict[str, Any]] = []
-            external_source_count = 0
-            remaining_source_inspections = max(
-                self._MAX_HDF5_VIRTUAL_SOURCE_INSPECTIONS - visited_virtual_source_count,
-                0,
-            )
-            inspected_source_count = min(virtual_source_count, remaining_source_inspections)
-            for index in range(inspected_source_count):
-                visited_virtual_source_count += 1
-                raw_filename = storage_properties.get_virtual_filename(index)
-                if self._is_same_file_virtual_source(raw_filename):
-                    continue
-                external_source_count += 1
-                if len(sources) >= self._MAX_HDF5_VIRTUAL_SOURCE_REPORTS:
-                    continue
-                filename, filename_truncated = self._bounded_hdf5_reference_text(raw_filename)
-                dataset_name, dataset_name_truncated = self._bounded_hdf5_reference_text(
-                    storage_properties.get_virtual_dsetname(index)
-                )
-                source_details: dict[str, Any] = {
-                    "filename": filename,
-                    "path": dataset_name,
-                }
-                if filename_truncated:
-                    source_details["filename_truncated"] = True
-                if dataset_name_truncated:
-                    source_details["path_truncated"] = True
-                sources.append(source_details)
-
-            sources_truncated = virtual_source_count > inspected_source_count or external_source_count > len(sources)
-            if sources_truncated:
-                virtual_dataset_sources_truncated = True
-            if not sources:
-                if sources_truncated:
-                    external_reference_count += 1
-                return
-
-            external_reference_count += 1
-            if len(findings) >= self._MAX_HDF5_EXTERNAL_REFERENCE_REPORTS:
-                return
-            hdf5_path, hdf5_path_truncated = self._bounded_hdf5_reference_text(f"/{name}".replace("//", "/"))
-            virtual_dataset_finding: dict[str, Any] = {
-                "kind": "virtual_dataset",
-                "hdf5_path": hdf5_path,
-                "sources": sources,
-            }
-            if hdf5_path_truncated:
-                virtual_dataset_finding["hdf5_path_truncated"] = True
-            if sources_truncated:
-                virtual_dataset_finding["source_count"] = virtual_source_count
-                virtual_dataset_finding["sources_truncated"] = True
-            findings.append(virtual_dataset_finding)
-
-        def visit(name: str, link: Any, *, obj: Any | None = None, source_name: str | None = None) -> None:
-            nonlocal external_reference_count, soft_link_resolution_incomplete
-            resolution_source_name = source_name or name
-            if isinstance(link, h5py.ExternalLink):
-                external_reference_count += 1
-                if len(findings) < self._MAX_HDF5_EXTERNAL_REFERENCE_REPORTS:
-                    hdf5_path, hdf5_path_truncated = self._bounded_hdf5_reference_text(f"/{name}".replace("//", "/"))
-                    filename, filename_truncated = self._bounded_hdf5_reference_text(link.filename)
-                    target_path, target_path_truncated = self._bounded_hdf5_reference_text(link.path)
-                    external_link_finding: dict[str, Any] = {
-                        "kind": "ExternalLink",
-                        "hdf5_path": hdf5_path,
-                        "filename": filename,
-                        "path": target_path,
-                    }
-                    if hdf5_path_truncated:
-                        external_link_finding["hdf5_path_truncated"] = True
-                    if filename_truncated:
-                        external_link_finding["filename_truncated"] = True
-                    if target_path_truncated:
-                        external_link_finding["path_truncated"] = True
-                    findings.append(external_link_finding)
-                return
-
-            if isinstance(link, h5py.SoftLink):
-                soft_target_path, target_link, incomplete = self._lookup_hdf5_link(
-                    h5_file, resolution_source_name, follow_leaf=True
-                )
-                if incomplete or target_link is None:
+        def visit(name: str, source: str, link: Any, *, root: bool = False) -> None:
+            nonlocal soft_link_resolution_incomplete, visited_link_count
+            # Child visits are counted by _visit_hdf5_links. A root costs a visit
+            # only for a link or a dataset, never for a hard-linked group.
+            alias = isinstance(link, h5py.SoftLink)
+            if root and (alias or isinstance(link, h5py.ExternalLink)):
+                visited_link_count += 1
+            if alias:
+                target, link, incomplete = self._lookup_hdf5_link(h5_file, source, follow_leaf=True)
+                if incomplete or link is None:
                     soft_link_resolution_incomplete = True
                     return
-                if isinstance(target_link, h5py.ExternalLink):
-                    visit(name, target_link)
-                    return
-                if not isinstance(target_link, h5py.HardLink):
-                    return
-                target_obj = h5_file.get(soft_target_path, getlink=False)
-                if isinstance(target_obj, h5py.Dataset):
-                    record_external_storage(name, target_obj)
-                    record_virtual_dataset_sources(name, target_obj)
-                elif isinstance(target_obj, h5py.Group):
-                    pending_soft_group_roots.append((name, soft_target_path, target_obj))
-                return
-
-            if not isinstance(link, h5py.HardLink):
-                return
-
-            if obj is None:
-                obj = h5_file.get(resolution_source_name, getlink=False)
-            if isinstance(obj, h5py.Dataset):
-                record_external_storage(name, obj)
-                record_virtual_dataset_sources(name, obj)
-
-        def drain_pending_soft_group_roots() -> None:
-            nonlocal visited_link_count, link_visits_truncated
-            while pending_soft_group_roots and not link_visits_truncated:
-                if visited_link_count >= self._MAX_HDF5_LINK_VISITS:
-                    link_visits_truncated = True
-                    return
-                alias_prefix, source_prefix, soft_group = pending_soft_group_roots.pop(0)
-                remaining_link_visits = self._MAX_HDF5_LINK_VISITS - visited_link_count
-
-                def visit_soft_group(
-                    name: str,
-                    link: Any,
-                    *,
-                    prefix: str = alias_prefix,
-                    resolved_prefix: str = source_prefix,
-                ) -> None:
-                    visit(f"{prefix}/{name}", link, source_name=f"{resolved_prefix}/{name}")
-
-                soft_group_visited, soft_group_truncated = self._visit_hdf5_links(
-                    soft_group,
-                    visit_soft_group,
-                    max_links=remaining_link_visits,
-                    invalid_name=invalid_name,
-                )
-                visited_link_count += soft_group_visited
-                if soft_group_truncated:
-                    link_visits_truncated = True
+                source = target
+            if isinstance(link, h5py.ExternalLink):
+                refs.external_link(name, link)
+            elif isinstance(link, h5py.HardLink):
+                obj = h5_file.get(source, getlink=False)
+                if isinstance(obj, h5py.Dataset):
+                    if root and not alias:
+                        visited_link_count += 1
+                    refs.dataset(name, obj)
+                elif (root or alias) and isinstance(obj, h5py.Group):
+                    # The HDF5 visitor already descends ordinary child groups.
+                    pending_groups.append((name, source, obj))
 
         for root_path in weight_roots:
-            source, root_link, incomplete = self._lookup_hdf5_link(h5_file, root_path)
+            source, link, incomplete = self._lookup_hdf5_link(h5_file, root_path)
             if incomplete:
                 soft_link_resolution_incomplete = True
                 continue
-            if root_link is None:
-                continue
-            resolved_root_link = root_link
-            if isinstance(root_link, h5py.ExternalLink):
-                visited_link_count += 1
-                visit(root_path, root_link)
-                continue
-            if isinstance(root_link, h5py.SoftLink):
-                visited_link_count += 1
-                target_path, target_link, incomplete = self._lookup_hdf5_link(h5_file, source, follow_leaf=True)
-                if incomplete or target_link is None:
-                    soft_link_resolution_incomplete = True
-                    continue
-                if isinstance(target_link, h5py.ExternalLink):
-                    visit(root_path, target_link)
-                    continue
-                if not isinstance(target_link, h5py.HardLink):
-                    continue
-                root_obj = h5_file.get(target_path, getlink=False)
-                if isinstance(root_obj, h5py.Dataset):
-                    visit(root_path, target_link, obj=root_obj)
-                    continue
-                resolved_root_path = target_path
-                resolved_root_link = target_link
-            else:
-                resolved_root_path = source
-            if not isinstance(resolved_root_link, h5py.HardLink):
-                continue
+            visit(root_path, source, link, root=True)
+            # Finish this root and all its aliases before starting the next one.
+            while pending_groups:
+                remaining = self._MAX_HDF5_LINK_VISITS - visited_link_count
+                if remaining <= 0:
+                    link_visits_truncated = True
+                    break
+                prefix, source_prefix, group = pending_groups.popleft()
 
-            root_obj = h5_file.get(resolved_root_path, getlink=False)
-            if isinstance(root_obj, h5py.Dataset):
-                visited_link_count += 1
-                visit(root_path, resolved_root_link, obj=root_obj)
-                continue
-            if not isinstance(root_obj, h5py.Group):
-                continue
+                def child(name: str, link: Any, *, display: str = prefix, source: str = source_prefix) -> None:
+                    visit(f"{display}/{name}", f"{source}/{name}", link)
 
-            remaining_link_visits = max(self._MAX_HDF5_LINK_VISITS - visited_link_count, 0)
-            if remaining_link_visits == 0:
-                link_visits_truncated = True
-                break
-
-            def visit_root(
-                name: str,
-                link: Any,
-                *,
-                prefix: str = root_path,
-                source_prefix: str = resolved_root_path,
-            ) -> None:
-                visit(f"{prefix}/{name}", link, source_name=f"{source_prefix}/{name}")
-
-            root_visited, root_truncated = self._visit_hdf5_links(
-                root_obj,
-                visit_root,
-                max_links=remaining_link_visits,
-                invalid_name=invalid_name,
-            )
-            visited_link_count += root_visited
-            if root_truncated:
-                link_visits_truncated = True
-                break
-            drain_pending_soft_group_roots()
+                visited, link_visits_truncated = self._visit_hdf5_links(
+                    group, child, max_links=remaining, invalid_name=invalid_name
+                )
+                visited_link_count += visited
+                if link_visits_truncated:
+                    break
             if link_visits_truncated:
                 break
 
-        external_references_truncated = external_reference_count > len(findings)
+        findings = refs.findings
+        external_references_truncated = refs.count > len(findings)
         if (
             weight_roots_truncated
             or link_visits_truncated
             or external_references_truncated
-            or external_storage_segments_truncated
-            or virtual_dataset_sources_truncated
+            or refs.segments_truncated
+            or refs.sources_truncated
             or soft_link_resolution_incomplete
         ):
             reason = "keras_h5_external_reference_analysis_limit_exceeded"
@@ -1944,13 +1225,13 @@ class KerasH5Scanner(BaseKerasScanner):
                     "max_link_visits": self._MAX_HDF5_LINK_VISITS,
                     "weight_roots_truncated": weight_roots_truncated,
                     "link_visits_truncated": link_visits_truncated,
-                    "external_reference_count": external_reference_count,
+                    "external_reference_count": refs.count,
                     "reported_external_reference_count": len(findings),
                     "external_references_truncated": external_references_truncated,
-                    "external_storage_segments_truncated": external_storage_segments_truncated,
-                    "visited_virtual_source_count": visited_virtual_source_count,
+                    "external_storage_segments_truncated": refs.segments_truncated,
+                    "visited_virtual_source_count": refs.visits,
                     "max_virtual_source_inspections": self._MAX_HDF5_VIRTUAL_SOURCE_INSPECTIONS,
-                    "virtual_dataset_sources_truncated": virtual_dataset_sources_truncated,
+                    "virtual_dataset_sources_truncated": refs.sources_truncated,
                     "soft_link_resolution_incomplete": soft_link_resolution_incomplete,
                 },
                 rule_code="S902",
@@ -1972,67 +1253,45 @@ class KerasH5Scanner(BaseKerasScanner):
             "external_references": findings,
             "affected_versions": "Keras >= 3.0.0, < 3.12.1 and >= 3.13.0, < 3.13.2",
         }
-        if external_references_truncated or external_storage_segments_truncated or virtual_dataset_sources_truncated:
-            details["external_reference_count"] = external_reference_count
+        if external_references_truncated or refs.segments_truncated or refs.sources_truncated:
+            details["external_reference_count"] = refs.count
             details["external_references_truncated"] = external_references_truncated
-            details["external_storage_segments_truncated"] = external_storage_segments_truncated
-            details["virtual_dataset_sources_truncated"] = virtual_dataset_sources_truncated
+            details["external_storage_segments_truncated"] = refs.segments_truncated
+            details["virtual_dataset_sources_truncated"] = refs.sources_truncated
 
         display_keras_version = redact_evidence_string(keras_version) if isinstance(keras_version, str) else None
-        vuln_status = self._is_vulnerable_to_cve_2026_1669(keras_version) if isinstance(keras_version, str) else None
-        if vuln_status is True:
-            details["keras_version"] = display_keras_version
-            result.add_check(
-                name="CVE-2026-1669: HDF5 External Weight Reference",
-                passed=False,
-                message=(
-                    f"CVE-2026-1669: Keras {display_keras_version} weight file uses HDF5 external references that can "
-                    "disclose arbitrary local file contents during model loading"
-                ),
-                severity=IssueSeverity.WARNING,
-                location=location,
-                details=details,
-                why=get_cve_2026_1669_explanation("hdf5_external_reference"),
-            )
-            return
-
+        vuln_status = _affected_version(keras_version, ((3, 0, 0), (3, 12, 1)), ((3, 13, 0), (3, 13, 2)))
         if isinstance(keras_version, str):
             details["keras_version"] = display_keras_version
-            if vuln_status is False:
-                details["parse_status"] = "untrusted_artifact_version"
-                details["version_source"] = "hdf5_file_attribute"
-                result.add_check(
-                    name="HDF5 External Weight Reference Risk (Untrusted Version Metadata)",
-                    passed=False,
-                    message=(
-                        "HDF5 external references detected in standalone Keras H5 weights; "
-                        f"the file claims Keras {display_keras_version}, but artifact-controlled version metadata "
-                        "cannot prove the loader runtime is outside the CVE-2026-1669 vulnerable ranges"
-                    ),
-                    severity=IssueSeverity.WARNING,
-                    location=location,
-                    details=details
-                    | {
-                        "affected_versions": "Keras >= 3.0.0, < 3.12.1 and >= 3.13.0, < 3.13.2",
-                    },
-                    why=get_cve_2026_1669_explanation("hdf5_external_reference"),
-                )
-                return
-
-        result.add_check(
-            name="HDF5 External Weight Reference Risk (Version Unknown)",
-            passed=False,
-            message=(
+        if vuln_status is True:
+            name = "CVE-2026-1669: HDF5 External Weight Reference"
+            message = (
+                f"CVE-2026-1669: Keras {display_keras_version} weight file uses HDF5 external references that can "
+                "disclose arbitrary local file contents during model loading"
+            )
+        elif vuln_status is False:
+            details.update(parse_status="untrusted_artifact_version", version_source="hdf5_file_attribute")
+            name = "HDF5 External Weight Reference Risk (Untrusted Version Metadata)"
+            message = (
+                "HDF5 external references detected in standalone Keras H5 weights; "
+                f"the file claims Keras {display_keras_version}, but artifact-controlled version metadata "
+                "cannot prove the loader runtime is outside the CVE-2026-1669 vulnerable ranges"
+            )
+        else:
+            details["parse_status"] = "unknown"
+            name = "HDF5 External Weight Reference Risk (Version Unknown)"
+            message = (
                 "HDF5 external references detected in weights, but "
                 f"{self._format_keras_version_context(display_keras_version)}; cannot confidently attribute "
                 "CVE-2026-1669 without reliable version context"
-            ),
+            )
+        result.add_check(
+            name=name,
+            passed=False,
+            message=message,
             severity=IssueSeverity.WARNING,
             location=location,
-            details=details
-            | {
-                "parse_status": "unknown",
-            },
+            details=details,
             why=get_cve_2026_1669_explanation("hdf5_external_reference"),
         )
 
@@ -2050,15 +1309,6 @@ class KerasH5Scanner(BaseKerasScanner):
         redacted_text = redact_evidence_string(text, max_chars=cls._MAX_HDF5_REFERENCE_TEXT_CHARS)
         was_truncated = max(len(text), len(redacted_text)) > cls._MAX_HDF5_REFERENCE_TEXT_CHARS
         return redacted_text[: cls._MAX_HDF5_REFERENCE_TEXT_CHARS], was_truncated
-
-    @classmethod
-    def _hdf5_external_storage_filename_details(cls, filename: Any) -> dict[str, Any]:
-        """Return bounded external-storage filename evidence."""
-        bounded_filename, filename_truncated = cls._bounded_hdf5_reference_text(filename)
-        details: dict[str, Any] = {"filename": bounded_filename}
-        if filename_truncated:
-            details["filename_truncated"] = True
-        return details
 
     @staticmethod
     def _visit_hdf5_links(
@@ -2257,14 +1507,10 @@ class KerasH5Scanner(BaseKerasScanner):
 
     def _check_lambda_version(self, result: ScanResult, layer_name: str) -> None:
         version = self._current_h5_keras_version
-        self._report_lambda_injection(
-            result,
-            layer_name,
-            self._is_vulnerable_to_cve_2024_3660(version) if isinstance(version, str) else None,
-        )
+        self._report_lambda_injection(result, layer_name, _affected_version(version, ((0, 0, 0), (2, 13, 0))))
 
         # CVE-2025-9905: H5 deserialization can silently ignore safe_mode=True.
-        vulnerable = self._is_vulnerable_to_cve_2025_9905(version) if isinstance(version, str) else None
+        vulnerable = _affected_version(version, ((3, 0, 0), (3, 11, 3)))
         keras_version = result.metadata.get("keras_version")
         location = f"{self.current_file_path} (layer: {layer_name})"
         details = {"layer_class": "Lambda", "layer_name": layer_name, "keras_version": keras_version}
@@ -2599,99 +1845,25 @@ class KerasH5Scanner(BaseKerasScanner):
             references.append((module_value, function_value))
         return references
 
-    @staticmethod
-    def _is_vulnerable_to_cve_2024_3660(version: str) -> bool | None:
-        """Return True/False for parseable Keras versions, else None.
-
-        Handles two-part versions (e.g. "2.10") by treating missing patch as 0.
-        """
-        parsed_version = KerasH5Scanner._parse_keras_version_components(version)
-        if parsed_version is None:
-            return None
-
-        version_tuple, is_prerelease = parsed_version
-        return version_tuple < (2, 13, 0) or (version_tuple == (2, 13, 0) and is_prerelease)
-
-    @staticmethod
-    def _is_vulnerable_to_cve_2026_1669(version: str) -> bool | None:
-        """Return True/False for parseable Keras versions, else None."""
-        parsed_version = KerasH5Scanner._parse_keras_version_components(version)
-        if parsed_version is None:
-            return None
-
-        version_tuple, is_prerelease = parsed_version
-        return (
-            (3, 0, 0) <= version_tuple < (3, 12, 1)
-            or (version_tuple == (3, 12, 1) and is_prerelease)
-            or (3, 13, 0) <= version_tuple < (3, 13, 2)
-            or (version_tuple == (3, 13, 2) and is_prerelease)
-        )
-
-    @staticmethod
-    def _is_vulnerable_to_cve_2025_9905(version: str) -> bool | None:
-        """Return True/False for parseable Keras versions, else None."""
-        parsed_version = KerasH5Scanner._parse_keras_version_components(version)
-        if parsed_version is None:
-            return None
-
-        version_tuple, is_prerelease = parsed_version
-        if version_tuple[0] != 3 or version_tuple < (3, 0, 0):
-            return False
-
-        fix_version = (3, 11, 3)
-        return version_tuple < fix_version or (version_tuple == fix_version and is_prerelease)
-
-    @staticmethod
-    def _parse_keras_version_components(version: str) -> tuple[tuple[int, int, int], bool] | None:
-        """Parse a Keras version and preserve prerelease status for fix-boundary comparisons."""
-        version_match = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?(.*)$", version.strip())
-        if not version_match:
-            return None
-
-        major = int(version_match.group(1))
-        minor = int(version_match.group(2))
-        patch = int(version_match.group(3) or "0")
-        suffix = (version_match.group(4) or "").strip().lower()
-
-        if not suffix:
-            return (major, minor, patch), False
-
-        if _KERAS_PRERELEASE_SUFFIX_PATTERN.fullmatch(suffix):
-            return (major, minor, patch), True
-
-        if _KERAS_POST_OR_LOCAL_SUFFIX_PATTERN.fullmatch(suffix):
-            return (major, minor, patch), False
-
-        return None
-
     @classmethod
     def _is_lambda_module_reference_dangerous(cls, module_name: Any, function_name: Any) -> bool:
         """Return True when a Lambda module/function reference resolves to a risky symbol."""
+        module = module_name.strip() if isinstance(module_name, str) else ""
         if isinstance(function_name, str):
-            normalized_function_name = function_name.strip().lower()
-            function_tokens = {
-                token.strip() for token in re.split(r"[^0-9A-Za-z_]+", normalized_function_name) if token.strip()
-            }
-            normalized_module_name = module_name.strip().lower() if isinstance(module_name, str) else ""
-            function_leaf = normalized_function_name.rsplit(".", 1)[-1]
-            if (normalized_module_name, function_leaf) in cls._DANGEROUS_LAMBDA_MODULE_FUNCTION_PAIRS:
+            function = function_name.strip().lower()
+            if module.lower() == "io" and function.rpartition(".")[2] == "open":
                 return True
-            if function_tokens & cls._ALWAYS_DANGEROUS_LAMBDA_FUNCTION_NAMES:
+            tokens = re.split(r"[^0-9A-Za-z_]+", function)
+            if not cls._ALWAYS_DANGEROUS_LAMBDA_FUNCTION_NAMES.isdisjoint(tokens):
                 return True
-            if (
-                not isinstance(module_name, str) or not module_name.strip()
-            ) and function_tokens & cls._DANGEROUS_LAMBDA_FUNCTION_NAMES:
+            if not module and not cls._UNQUALIFIED_DANGEROUS_FUNCTIONS.isdisjoint(tokens):
                 return True
 
-        if not isinstance(module_name, str):
-            return False
-
-        normalized_module_name = module_name.strip()
-        if normalized_module_name in cls._EXACT_DANGEROUS_LAMBDA_MODULES:
+        if module in cls._EXACT_DANGEROUS_LAMBDA_MODULES:
             return True
-
-        module_tokens = {token.strip().lower() for token in re.split(r"[^0-9A-Za-z_]+", module_name) if token.strip()}
-        return bool(module_tokens & cls._DANGEROUS_LAMBDA_MODULE_TOKENS)
+        return any(
+            token.lower() in cls._DANGEROUS_LAMBDA_MODULE_TOKENS for token in re.split(r"[^0-9A-Za-z_]+", module)
+        )
 
     @staticmethod
     def _safe_lambda_number(node: ast.AST, *, allow_zero: bool = True) -> bool:
@@ -2723,75 +1895,40 @@ class KerasH5Scanner(BaseKerasScanner):
         if not isinstance(lambda_node, ast.Lambda):
             return False
         args = lambda_node.args
-        if (
-            len(args.args) != 1
-            or args.posonlyargs
-            or args.kwonlyargs
-            or args.vararg is not None
-            or args.kwarg is not None
-            or args.defaults
-            or args.kw_defaults
-        ):
+        if len(args.args) != 1 or args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg or args.defaults:
             return False
-        argument_name = args.args[0].arg
+        argument = args.args[0].arg
 
-        body = lambda_node.body
-        if isinstance(body, ast.BinOp) and isinstance(body.left, ast.Name) and body.left.id == argument_name:
-            if isinstance(body.op, ast.Mult):
-                return cls._safe_lambda_number(body.right)
-            if isinstance(body.op, ast.Div):
-                return cls._safe_lambda_number(body.right, allow_zero=False)
-
-        if (
-            isinstance(body, ast.BinOp)
-            and isinstance(body.op, ast.Div)
-            and cls._safe_lambda_number(body.right, allow_zero=False)
-            and isinstance(body.left, ast.BinOp)
-            and isinstance(body.left.op, ast.Sub)
-            and isinstance(body.left.left, ast.Name)
-            and body.left.left.id == argument_name
-        ):
-            return cls._safe_lambda_number(body.left.right)
-
-        if not isinstance(body, ast.Call) or body.keywords or len(body.args) != 1:
-            return False
-        if (
-            not isinstance(body.args[0], ast.Name)
-            or body.args[0].id != argument_name
-            or not isinstance(body.func, ast.Attribute)
-        ):
-            return False
-
-        if isinstance(body.func.value, ast.Name) and body.func.value.id == "K":
-            return body.func.attr in cls._SAFE_K_BACKEND_LAMBDA_FUNCTIONS
-        return (
-            isinstance(body.func.value, ast.Attribute)
-            and body.func.value.attr == "nn"
-            and isinstance(body.func.value.value, ast.Name)
-            and body.func.value.value.id == "tf"
-            and body.func.attr in cls._SAFE_TF_NN_LAMBDA_FUNCTIONS
-        )
+        match lambda_node.body:
+            case ast.BinOp(left=ast.Name(id=name), op=ast.Mult(), right=value) if name == argument:
+                return cls._safe_lambda_number(value)
+            case ast.BinOp(left=numerator, op=ast.Div(), right=divisor):
+                if not cls._safe_lambda_number(divisor, allow_zero=False):
+                    return False
+                if isinstance(numerator, ast.Name):
+                    return numerator.id == argument
+                match numerator:
+                    case ast.BinOp(left=ast.Name(id=name), op=ast.Sub(), right=offset) if name == argument:
+                        return cls._safe_lambda_number(offset)
+            case ast.Call(func=target, args=[ast.Name(id=name)], keywords=[]) if name == argument:
+                match target:
+                    case ast.Attribute(value=ast.Name(id="K"), attr=func):
+                        return func in cls._SAFE_K_BACKEND_LAMBDA_FUNCTIONS
+                    case ast.Attribute(value=ast.Attribute(value=ast.Name(id="tf"), attr="nn"), attr=func):
+                        return func in cls._SAFE_TF_NN_LAMBDA_FUNCTIONS
+        return False
 
     @classmethod
     def _is_lambda_module_reference_allowlisted(cls, module_name: Any, function_name: Any) -> bool:
         """Return True for explicitly safe functions from trusted framework roots."""
-        if (
-            not isinstance(module_name, str)
-            or not module_name.strip()
-            or not isinstance(function_name, str)
-            or not function_name.strip()
-        ):
+        if not isinstance(module_name, str) or not isinstance(function_name, str):
             return False
-        normalized_module = module_name.strip()
-        normalized_function = function_name.strip()
-        if (
-            module_name != normalized_module
-            or normalized_module != normalized_module.lower()
-            or function_name != normalized_function
-            or normalized_function != normalized_function.lower()
-        ):
+        # Require exact spellings, including case and whitespace, even for str subclasses.
+        module = module_name.strip()
+        function = function_name.strip()
+        if module_name != module or function_name != function:
             return False
-        return normalized_function in cls._SAFE_LAMBDA_MODULE_FUNCTIONS.get(normalized_module, frozenset())
+        return function in cls._SAFE_LAMBDA_MODULE_FUNCTIONS.get(module, ())
 
     def _check_config_for_suspicious_strings(
         self,
