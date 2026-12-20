@@ -207,105 +207,19 @@ _SRE_COMPILE = _sre.compile
 # r"\$(?:(?P<escaped>\$)|(?P<named>(?a:[_a-z][_a-z0-9]*))|"
 # r"{(?P<braced>(?a:[_a-z][_a-z0-9]*))}|(?P<invalid>))", flags=98.
 # Keep the reference independent of mutable Python compiler functions and caches.
+# Both the named and braced alternatives match the same ASCII identifier.
+_TEMPLATE_NAME_START = (31, 7, 16, 95, 22, 97, 122, 0)
+_TEMPLATE_NAME_REST = (24, 16, 0, 4294967295, 31, 11, 9, 0, 67043328, 2147483648, 134217726, 0, 0, 0, 0, 0, 1)
+_TEMPLATE_IDENTIFIER = (*_TEMPLATE_NAME_START, *_TEMPLATE_NAME_REST)
 _TEMPLATE_PATTERN_CODE = (
-    14,
-    8,
-    1,
-    1,
-    4294967295,
-    1,
-    1,
-    36,
-    0,
-    16,
-    36,
-    7,
-    9,
-    17,
-    0,
-    16,
-    36,
-    17,
-    1,
-    15,
-    77,
-    32,
-    17,
-    2,
-    31,
-    7,
-    16,
-    95,
-    22,
-    97,
-    122,
-    0,
-    24,
-    16,
-    0,
-    4294967295,
-    31,
-    11,
-    9,
-    0,
-    67043328,
-    2147483648,
-    134217726,
-    0,
-    0,
-    0,
-    0,
-    0,
-    1,
-    17,
-    3,
-    15,
-    45,
-    36,
-    16,
-    123,
-    17,
-    4,
-    31,
-    7,
-    16,
-    95,
-    22,
-    97,
-    122,
-    0,
-    24,
-    16,
-    0,
-    4294967295,
-    31,
-    11,
-    9,
-    0,
-    67043328,
-    2147483648,
-    134217726,
-    0,
-    0,
-    0,
-    0,
-    0,
-    1,
-    17,
-    5,
-    16,
-    125,
-    15,
-    9,
-    7,
-    17,
-    6,
-    17,
-    7,
-    15,
-    2,
-    0,
-    1,
+    # Prefix and escaped dollar.
+    *(14, 8, 1, 1, 4294967295, 1, 1, 36, 0, 16, 36, 7),
+    *(9, 17, 0, 16, 36, 17, 1, 15, 77),
+    # Named and braced groups.
+    *(32, 17, 2, *_TEMPLATE_IDENTIFIER, 17, 3, 15, 45),
+    *(36, 16, 123, 17, 4, *_TEMPLATE_IDENTIFIER, 17, 5, 16, 125, 15, 9),
+    # Empty invalid group, end of branch and success.
+    *(7, 17, 6, 17, 7, 15, 2, 0, 1),
 )
 _REGEX_SUB_METHOD_TYPE = type(re.compile("").sub)
 _CONTROLLED_GETATTR_DISPATCH_SINK = "builtins.getattr.__call__"
@@ -398,12 +312,13 @@ def _runtime_value_matches_snapshot(value: object, expected: _RuntimeValueSnapsh
     )
 
 
-def _type_member_without_hooks(class_: type[object], name: str) -> tuple[bool, object | None]:
+def _type_member_without_hooks(class_: type[object], name: str) -> tuple[type[object] | None, object]:
+    """Return the defining class and raw member, including members explicitly set to None."""
     for base in type.__getattribute__(class_, "__mro__"):
         namespace = type.__getattribute__(base, "__dict__")
         if name in namespace:
-            return True, namespace[name]
-    return False, None
+            return base, namespace[name]
+    return None, None
 
 
 _TRUSTED_FILE_FINDER_METHODS = tuple(
@@ -469,90 +384,78 @@ _FROZEN_IMPORTLIB_EXTERNAL_NAMESPACE = (
 _IMPORT_RUNTIME_BUILTINS = _FROZEN_IMPORTLIB_NAMESPACE.get("__builtins__")
 
 
+def _iter_code_objects(code: CodeType) -> Iterator[CodeType]:
+    """Visit code constants in definition order without recursing through nested functions."""
+    pending = [code]
+    while pending:
+        current = pending.pop()
+        yield current
+        pending.extend(value for value in reversed(current.co_consts) if isinstance(value, CodeType))
+
+
 def _code_referenced_names(code: CodeType) -> set[str]:
-    names = set(code.co_names)
-    for value in code.co_consts:
-        if isinstance(value, CodeType):
-            names.update(_code_referenced_names(value))
-    return names
+    return {name for nested in _iter_code_objects(code) for name in nested.co_names}
 
 
 def _code_loaded_global_names(code: CodeType) -> set[str]:
-    names = {
+    return {
         instruction.argval
-        for instruction in dis.get_instructions(code)
+        for nested in _iter_code_objects(code)
+        for instruction in dis.get_instructions(nested)
         if instruction.opname in {"LOAD_GLOBAL", "LOAD_NAME"} and type(instruction.argval) is str
     }
-    for value in code.co_consts:
-        if isinstance(value, CodeType):
-            names.update(_code_loaded_global_names(value))
-    return names
 
 
-def _module_missing_loaded_global_names(
-    namespace: dict[str, object],
-) -> frozenset[str]:
-    names: set[str] = set()
+def _namespace_functions(namespace: dict[str, object]) -> Iterator[FunctionType]:
+    """Inspect importlib functions and class members without binding descriptors."""
     for value in namespace.values():
-        functions: tuple[FunctionType, ...] = ()
         if isinstance(value, FunctionType):
-            functions = (value,)
+            yield value
         elif type(value) is type:
-            functions = tuple(
-                function
-                for member in type.__getattribute__(value, "__dict__").values()
-                for function in (member.__func__ if isinstance(member, classmethod | staticmethod) else member,)
-                if isinstance(function, FunctionType)
-            )
-        for function in functions:
-            if function.__globals__ is namespace:
-                names.update(_code_loaded_global_names(function.__code__))
-    return frozenset(name for name in names if name not in namespace)
+            for member in type.__getattribute__(value, "__dict__").values():
+                function = member.__func__ if isinstance(member, classmethod | staticmethod) else member
+                if isinstance(function, FunctionType):
+                    yield function
+
+
+def _module_missing_loaded_global_names(namespace: dict[str, object]) -> frozenset[str]:
+    return frozenset(
+        name
+        for function in _namespace_functions(namespace)
+        if function.__globals__ is namespace
+        for name in _code_loaded_global_names(function.__code__)
+        if name not in namespace
+    )
 
 
 def _code_global_attribute_paths(code: CodeType) -> Mapping[str, tuple[tuple[str, ...], ...]]:
     paths: dict[str, set[tuple[str, ...]]] = {}
-    instructions = tuple(dis.get_instructions(code))
-    for index, instruction in enumerate(instructions):
-        if instruction.opname not in {"LOAD_GLOBAL", "LOAD_NAME"} or type(instruction.argval) is not str:
-            continue
-        attributes: list[str] = []
-        for following in instructions[index + 1 :]:
-            if following.opname not in {"LOAD_ATTR", "LOAD_METHOD"} or type(following.argval) is not str:
-                break
-            attributes.append(following.argval)
-        if attributes:
-            paths.setdefault(instruction.argval, set()).add(tuple(attributes))
-    for value in code.co_consts:
-        if not isinstance(value, CodeType):
-            continue
-        for name, nested_paths in _code_global_attribute_paths(value).items():
-            paths.setdefault(name, set()).update(nested_paths)
+    for nested in _iter_code_objects(code):
+        instructions = tuple(dis.get_instructions(nested))
+        for index, instruction in enumerate(instructions):
+            if instruction.opname not in {"LOAD_GLOBAL", "LOAD_NAME"} or type(instruction.argval) is not str:
+                continue
+            attributes: list[str] = []
+            for next_index in range(index + 1, len(instructions)):
+                following = instructions[next_index]
+                if following.opname not in {"LOAD_ATTR", "LOAD_METHOD"} or type(following.argval) is not str:
+                    break
+                attributes.append(following.argval)
+            if attributes:
+                paths.setdefault(instruction.argval, set()).add(tuple(attributes))
     return MappingProxyType({name: tuple(sorted(name_paths)) for name, name_paths in paths.items()})
 
 
 def _import_runtime_builtin_names() -> tuple[str, ...]:
     if type(_IMPORT_RUNTIME_BUILTINS) is not dict:
         return ()
-    names: set[str] = set()
-    for module_namespace in (_FROZEN_IMPORTLIB_NAMESPACE, _FROZEN_IMPORTLIB_EXTERNAL_NAMESPACE):
-        for value in module_namespace.values():
-            functions: tuple[FunctionType, ...] = ()
-            if isinstance(value, FunctionType):
-                functions = (value,)
-            elif type(value) is type:
-                functions = tuple(
-                    function
-                    for member in type.__getattribute__(value, "__dict__").values()
-                    for function in (member.__func__ if isinstance(member, classmethod | staticmethod) else member,)
-                    if isinstance(function, FunctionType)
-                )
-            for function in functions:
-                names.update(
-                    name
-                    for name in _code_referenced_names(function.__code__)
-                    if name not in module_namespace and name in _IMPORT_RUNTIME_BUILTINS
-                )
+    names = {
+        name
+        for namespace in (_FROZEN_IMPORTLIB_NAMESPACE, _FROZEN_IMPORTLIB_EXTERNAL_NAMESPACE)
+        for function in _namespace_functions(namespace)
+        for name in _code_referenced_names(function.__code__)
+        if name not in namespace and name in _IMPORT_RUNTIME_BUILTINS
+    }
     return tuple(sorted(names))
 
 
@@ -861,25 +764,12 @@ _LoadedInterpreterModuleState = tuple[
     object | None,
 ]
 _LoadedInterpreterReferenceState = tuple[bool, object | None]
+_AttributeDependency = tuple[tuple[str, ...], _RuntimeValueSnapshot, tuple[_RuntimeValueSnapshot, ...]]
+_GlobalSnapshot = tuple[str, _RuntimeValueSnapshot, tuple[_AttributeDependency, ...], bool]
 _FunctionReferencedGlobalsSnapshot = tuple[
     FunctionType,
     object,
-    tuple[
-        tuple[
-            str,
-            _RuntimeValueSnapshot,
-            tuple[
-                tuple[
-                    tuple[str, ...],
-                    _RuntimeValueSnapshot,
-                    tuple[_RuntimeValueSnapshot, ...],
-                ],
-                ...,
-            ],
-            bool,
-        ],
-        ...,
-    ],
+    tuple[_GlobalSnapshot, ...],
     object,
     tuple[tuple[str, _RuntimeValueSnapshot], ...],
 ]
@@ -914,12 +804,8 @@ def _loaded_reference_state_without_hooks(
             value = namespace[component]
             continue
         if type(value) is type:
-            for base in type.__getattribute__(value, "__mro__"):
-                namespace = type.__getattribute__(base, "__dict__")
-                if component in namespace:
-                    value = namespace[component]
-                    break
-            else:
+            owner, value = _type_member_without_hooks(value, component)
+            if owner is None:
                 return False, None
             continue
         return False, None
@@ -952,32 +838,26 @@ def _trusted_reference_executable_snapshot(value: object) -> _TrustedReferenceEx
 def _trusted_class_member_snapshot(name: str, member: object) -> _TrustedExecutableValueSnapshot:
     if name in {"__new__", "__init__", "__getattribute__", "__getattr__", "__setattr__", "__setstate__"}:
         return _trusted_executable_value_snapshot(member)
-    for base in type.__getattribute__(type(member), "__mro__"):
-        namespace = type.__getattribute__(base, "__dict__")
-        if "__set__" in namespace or "__delete__" in namespace:
-            return _trusted_executable_value_snapshot(member)
+    if _value_is_data_descriptor(member):
+        return _trusted_executable_value_snapshot(member)
     return _runtime_value_snapshot(member), (), True
 
 
-def _executable_value_functions(value: object) -> tuple[FunctionType, ...]:
+def _executable_value_functions(value: object, *, include_constructors: bool = True) -> tuple[FunctionType, ...]:
     if isinstance(value, classmethod | staticmethod):
         value = value.__func__
     if isinstance(value, FunctionType):
         return (value,)
     if isinstance(value, property):
-        return tuple(
-            function for function in (value.fget, value.fset, value.fdel) if isinstance(function, FunctionType)
-        )
-    if _runtime_value_is_class(value):
+        return tuple(f for f in (value.fget, value.fset, value.fdel) if isinstance(f, FunctionType))
+    if include_constructors and _runtime_value_is_class(value):
         class_ = cast(type[object], value)
-        functions: list[FunctionType] = []
+        constructors: list[FunctionType] = []
         for name in ("__new__", "__init__"):
-            for base in type.__getattribute__(class_, "__mro__"):
-                namespace = type.__getattribute__(base, "__dict__")
-                if name in namespace:
-                    functions.extend(_executable_value_functions(namespace[name]))
-                    break
-        return tuple(functions)
+            owner, member = _type_member_without_hooks(class_, name)
+            if owner is not None:
+                constructors.extend(_executable_value_functions(member))
+        return tuple(constructors)
     return ()
 
 
@@ -1003,49 +883,37 @@ def _runtime_attribute_path_without_hooks(
             if component == "__dict__":
                 current = type.__getattribute__(current, "__dict__")
                 continue
-            found, member = _type_member_without_hooks(current, component)
-            if not found:
+            owner, current = _type_member_without_hooks(current, component)
+            if owner is None:
                 return False, None, ()
-            current = member
             continue
         class_ = type(current)
-        dispatch_found, dispatch = _type_member_without_hooks(class_, "__getattribute__")
-        if not dispatch_found:
+        owner, dispatch = _type_member_without_hooks(class_, "__getattribute__")
+        if owner is None:
             return False, None, ()
         dispatch_dependencies.append(dispatch)
-        class_member_found, class_member = _type_member_without_hooks(class_, component)
-        if class_member_found and _value_is_data_descriptor(class_member):
-            descriptor_found, descriptor_get = _type_member_without_hooks(type(class_member), "__get__")
-            if descriptor_found:
-                dispatch_dependencies.append(descriptor_get)
-            current = class_member
-            continue
-
-        instance_dict_descriptor: object | None = None
-        for base in type.__getattribute__(class_, "__mro__"):
-            namespace = type.__getattribute__(base, "__dict__")
-            if "__dict__" in namespace:
-                instance_dict_descriptor = namespace["__dict__"]
-                break
-        if type(instance_dict_descriptor) is GetSetDescriptorType:
-            try:
-                instance_namespace = object.__getattribute__(current, "__dict__")
-            except AttributeError:
-                instance_namespace = None
-            if type(instance_namespace) is not dict:
+        owner, class_member = _type_member_without_hooks(class_, component)
+        # Data descriptors take precedence over instance attributes.
+        if owner is None or not _value_is_data_descriptor(class_member):
+            _, instance_dict_descriptor = _type_member_without_hooks(class_, "__dict__")
+            if type(instance_dict_descriptor) is GetSetDescriptorType:
+                try:
+                    instance_namespace = object.__getattribute__(current, "__dict__")
+                except AttributeError:
+                    return False, None, ()
+                if type(instance_namespace) is not dict:
+                    return False, None, ()
+                if component in instance_namespace:
+                    current = instance_namespace[component]
+                    continue
+            elif instance_dict_descriptor is not None:
                 return False, None, ()
-            if component in instance_namespace:
-                current = instance_namespace[component]
-                continue
-        elif instance_dict_descriptor is not None:
-            return False, None, ()
-        if not class_member_found:
-            return False, None, ()
-        descriptor_found, descriptor_get = _type_member_without_hooks(type(class_member), "__get__")
-        if descriptor_found:
+            if owner is None:
+                return False, None, ()
+        descriptor_owner, descriptor_get = _type_member_without_hooks(type(class_member), "__get__")
+        if descriptor_owner is not None:
             dispatch_dependencies.append(descriptor_get)
         current = class_member
-        continue
     return True, current, tuple(dispatch_dependencies)
 
 
@@ -1099,31 +967,11 @@ def _trusted_executable_value_snapshot(value: object) -> _TrustedExecutableValue
         globals_seen += len(global_names) + len(builtin_names)
         if globals_seen > _MAX_TRUSTED_REFERENCE_GLOBALS:
             return _runtime_value_snapshot(value), tuple(referenced_globals), False
-        global_snapshots: list[
-            tuple[
-                str,
-                _RuntimeValueSnapshot,
-                tuple[
-                    tuple[
-                        tuple[str, ...],
-                        _RuntimeValueSnapshot,
-                        tuple[_RuntimeValueSnapshot, ...],
-                    ],
-                    ...,
-                ],
-                bool,
-            ]
-        ] = []
+        global_snapshots: list[_GlobalSnapshot] = []
         for name in global_names:
             global_value = globals_namespace[name]
             mutable_state_safe = _trusted_mutable_global_state_is_safe(function, name, global_value)
-            dependency_snapshots: list[
-                tuple[
-                    tuple[str, ...],
-                    _RuntimeValueSnapshot,
-                    tuple[_RuntimeValueSnapshot, ...],
-                ]
-            ] = []
+            dependency_snapshots: list[_AttributeDependency] = []
             for path in () if mutable_state_safe else attribute_paths.get(name, ()):
                 resolved, dependency, dispatch_dependencies = _runtime_attribute_path_without_hooks(global_value, path)
                 if not resolved:
@@ -2816,78 +2664,43 @@ def _loaded_site_package_reference_owner_matches(
         ) and _trusted_reference_runtime_dependencies_are_source_independent(value)
     if _runtime_value_is_class(value):
         class_ = cast(type[object], value)
-        class_module = type.__getattribute__(class_, "__module__")
-        class_name = type.__getattribute__(class_, "__name__")
-        if (
-            type(class_module) is not str
-            or class_module != module_name
-            or type(class_name) is not str
-            or class_name != _reference_leaf_name(name)
-            or _trusted_python_module_source_path(class_module) is None
-        ):
+    else:
+        functions = _pickle_executable_functions(value)
+        if functions:
+            return all(
+                _function_owner_matches_trusted_source(function, expected_module=module_name) for function in functions
+            ) and _trusted_reference_runtime_dependencies_are_source_independent(value)
+        if callable(value):
             return False
-        return _class_pickle_owner_matches_trusted_source(
-            class_,
-            expected_module=module_name,
-            pickle_entrypoint_methods=pickle_entrypoint_methods,
-            pickle_invokes_metaclass_call=pickle_invokes_metaclass_call,
-        ) and _class_pickle_runtime_dependencies_are_source_independent(
-            class_,
-            pickle_entrypoint_methods=pickle_entrypoint_methods,
-            pickle_invokes_metaclass_call=pickle_invokes_metaclass_call,
-        )
-    functions = _pickle_executable_functions(value)
-    if functions:
-        return all(
-            _function_owner_matches_trusted_source(function, expected_module=module_name) for function in functions
-        ) and _trusted_reference_runtime_dependencies_are_source_independent(value)
-    if callable(value):
+        if pickle_entrypoint_methods is None:
+            return True
+        pickle_entrypoint_methods = _class_pickle_entrypoint_methods(pickle_entrypoint_methods)
+        if not any(method in _PICKLE_BUILD_ENTRYPOINT_METHODS for method in pickle_entrypoint_methods):
+            return True
+        # BUILD can invoke methods of an existing instance without calling its metaclass.
+        class_ = type(value)
+        pickle_invokes_metaclass_call = False
+
+    class_module = type.__getattribute__(class_, "__module__")
+    class_name = type.__getattribute__(class_, "__name__")
+    if (
+        type(class_module) is not str
+        or class_module != module_name
+        or type(class_name) is not str
+        or class_name != _reference_leaf_name(name)
+        or _trusted_python_module_source_path(class_module) is None
+    ):
         return False
-    return _loaded_site_package_instance_owner_matches_trusted_source(
-        value,
+    return _class_pickle_execution_is_trusted(
+        class_,
         expected_module=module_name,
-        expected_name=name,
         pickle_entrypoint_methods=pickle_entrypoint_methods,
+        pickle_invokes_metaclass_call=pickle_invokes_metaclass_call,
     )
 
 
 def _reference_leaf_name(name: str) -> str:
     return name.rpartition(".")[2]
-
-
-def _loaded_site_package_instance_owner_matches_trusted_source(
-    value: object,
-    *,
-    expected_module: str,
-    expected_name: str,
-    pickle_entrypoint_methods: tuple[str, ...] | None,
-) -> bool:
-    if pickle_entrypoint_methods is None:
-        return True
-    entrypoint_methods = _class_pickle_entrypoint_methods(pickle_entrypoint_methods)
-    if not any(method in _PICKLE_BUILD_ENTRYPOINT_METHODS for method in entrypoint_methods):
-        return True
-    class_ = type(value)
-    class_module = type.__getattribute__(class_, "__module__")
-    class_name = type.__getattribute__(class_, "__name__")
-    if (
-        type(class_module) is not str
-        or class_module != expected_module
-        or type(class_name) is not str
-        or class_name != _reference_leaf_name(expected_name)
-        or _trusted_python_module_source_path(class_module) is None
-    ):
-        return False
-    return _class_pickle_owner_matches_trusted_source(
-        class_,
-        expected_module=expected_module,
-        pickle_entrypoint_methods=entrypoint_methods,
-        pickle_invokes_metaclass_call=False,
-    ) and _class_pickle_runtime_dependencies_are_source_independent(
-        class_,
-        pickle_entrypoint_methods=entrypoint_methods,
-        pickle_invokes_metaclass_call=False,
-    )
 
 
 def _pickle_owner_proof_for_reference(
@@ -2908,80 +2721,32 @@ def _pickle_owner_proof_for_reference(
     return None, None
 
 
-def _class_pickle_owner_matches_trusted_source(
+def _class_pickle_execution_is_trusted(
     class_: type[object],
     *,
     expected_module: str,
     pickle_entrypoint_methods: tuple[str, ...] | None,
     pickle_invokes_metaclass_call: bool | None,
 ) -> bool:
-    invokes_metaclass_call = True if pickle_invokes_metaclass_call is None else pickle_invokes_metaclass_call
-    return (
-        (not invokes_metaclass_call or _class_metaclass_call_matches_trusted_source(class_))
-        and _class_pickle_executable_members_match_trusted_source(
-            class_,
-            expected_module=expected_module,
-            pickle_entrypoint_methods=pickle_entrypoint_methods,
-        )
-        and (
-            "__setattr__" not in _class_pickle_entrypoint_methods(pickle_entrypoint_methods)
-            or _class_pickle_data_descriptors_match_trusted_source(class_, expected_module=expected_module)
-        )
-    )
-
-
-def _class_pickle_entrypoint_methods(pickle_entrypoint_methods: tuple[str, ...] | None) -> tuple[str, ...]:
-    return pickle_entrypoint_methods or _PICKLE_ENTERED_IMPORT_EXECUTION_METHODS
-
-
-def _class_pickle_executable_members_match_trusted_source(
-    class_: type[object],
-    *,
-    expected_module: str,
-    pickle_entrypoint_methods: tuple[str, ...] | None = None,
-) -> bool:
+    """Prove source ownership before checking the runtime dependencies of those entrypoints."""
+    invokes_metaclass_call = pickle_invokes_metaclass_call is not False
     entrypoint_methods = _class_pickle_entrypoint_methods(pickle_entrypoint_methods)
-    for base in type.__getattribute__(class_, "__mro__"):
-        namespace = type.__getattribute__(base, "__dict__")
-        for member_name in entrypoint_methods:
-            if member_name in namespace and not _pickle_executable_member_matches_trusted_source(
-                base,
-                member_name,
-                namespace[member_name],
-                expected_module=expected_module,
-            ):
-                return False
-    return True
+    if invokes_metaclass_call and not _class_metaclass_call_matches_trusted_source(class_):
+        return False
+    if not _class_pickle_executable_members_match_trusted_source(
+        class_, expected_module=expected_module, entrypoint_methods=entrypoint_methods
+    ):
+        return False
+    if "__setattr__" in entrypoint_methods and not _class_pickle_data_descriptors_match_trusted_source(
+        class_, expected_module=expected_module
+    ):
+        return False
 
-
-def _class_metaclass_call_matches_trusted_source(class_: type[object]) -> bool:
-    metaclass = type(class_)
-    for base in type.__getattribute__(metaclass, "__mro__"):
-        namespace = type.__getattribute__(base, "__dict__")
-        if "__call__" in namespace:
-            member = namespace["__call__"]
-            return _pickle_executable_member_matches_trusted_stdlib_source(base, "__call__", member)
-    return True
-
-
-def _class_pickle_runtime_dependencies_are_source_independent(
-    class_: type[object],
-    *,
-    pickle_entrypoint_methods: tuple[str, ...] | None,
-    pickle_invokes_metaclass_call: bool | None,
-) -> bool:
-    entrypoint_methods = _class_pickle_entrypoint_methods(pickle_entrypoint_methods)
-    invokes_metaclass_call = True if pickle_invokes_metaclass_call is None else pickle_invokes_metaclass_call
     snapshots: list[_TrustedExecutableValueSnapshot] = []
     if invokes_metaclass_call:
-        metaclass = type(class_)
-        for base in type.__getattribute__(metaclass, "__mro__"):
-            namespace = type.__getattribute__(base, "__dict__")
-            if "__call__" in namespace:
-                member = namespace["__call__"]
-                if not _pickle_executable_member_matches_trusted_stdlib_source(base, "__call__", member):
-                    snapshots.append(_trusted_executable_value_snapshot(member))
-                break
+        owner, member = _type_member_without_hooks(type(class_), "__call__")
+        if owner is not None and not _pickle_executable_member_matches_trusted_stdlib_source(owner, "__call__", member):
+            snapshots.append(_trusted_executable_value_snapshot(member))
     for base in type.__getattribute__(class_, "__mro__"):
         namespace = type.__getattribute__(base, "__dict__")
         snapshots.extend(
@@ -2999,6 +2764,34 @@ def _class_pickle_runtime_dependencies_are_source_independent(
     return all(
         _trusted_executable_value_runtime_dependencies_are_source_independent(snapshot) for snapshot in snapshots
     )
+
+
+def _class_pickle_entrypoint_methods(pickle_entrypoint_methods: tuple[str, ...] | None) -> tuple[str, ...]:
+    return pickle_entrypoint_methods or _PICKLE_ENTERED_IMPORT_EXECUTION_METHODS
+
+
+def _class_pickle_executable_members_match_trusted_source(
+    class_: type[object],
+    *,
+    expected_module: str,
+    entrypoint_methods: tuple[str, ...],
+) -> bool:
+    for base in type.__getattribute__(class_, "__mro__"):
+        namespace = type.__getattribute__(base, "__dict__")
+        for member_name in entrypoint_methods:
+            if member_name in namespace and not _pickle_executable_member_matches_trusted_source(
+                base,
+                member_name,
+                namespace[member_name],
+                expected_module=expected_module,
+            ):
+                return False
+    return True
+
+
+def _class_metaclass_call_matches_trusted_source(class_: type[object]) -> bool:
+    owner, member = _type_member_without_hooks(type(class_), "__call__")
+    return owner is None or _pickle_executable_member_matches_trusted_stdlib_source(owner, "__call__", member)
 
 
 def _class_pickle_data_descriptors_match_trusted_source(class_: type[object], *, expected_module: str) -> bool:
@@ -3026,17 +2819,11 @@ def _data_descriptor_matches_trusted_source(
         return False
     descriptor_type = type(member)
     for method_name in ("__set__", "__delete__"):
-        for base in type.__getattribute__(descriptor_type, "__mro__"):
-            namespace = type.__getattribute__(base, "__dict__")
-            if method_name in namespace:
-                if not _pickle_executable_member_matches_trusted_source(
-                    base,
-                    method_name,
-                    namespace[method_name],
-                    expected_module=expected_module,
-                ):
-                    return False
-                break
+        base, method = _type_member_without_hooks(descriptor_type, method_name)
+        if base is not None and not _pickle_executable_member_matches_trusted_source(
+            base, method_name, method, expected_module=expected_module
+        ):
+            return False
     return True
 
 
@@ -3139,34 +2926,16 @@ def _trusted_runtime_stdlib_class_owner(owner: type[object]) -> bool:
 
 
 def _pickle_executable_functions(value: object) -> tuple[FunctionType, ...]:
-    functions: list[FunctionType] = []
-
-    def add_functions(member: object) -> None:
-        if isinstance(member, classmethod | staticmethod):
-            member = member.__func__
-        if isinstance(member, FunctionType):
-            functions.append(member)
-            return
-        if isinstance(member, property):
-            functions.extend(
-                function for function in (member.fget, member.fset, member.fdel) if isinstance(function, FunctionType)
-            )
-
-    add_functions(value)
+    functions = list(_executable_value_functions(value, include_constructors=False))
+    # Recheck the original value after inspecting wrapped members. Runtime
+    # class identity can be unstable when metaclasses override equality.
     if _runtime_value_is_class(value):
         class_ = cast(type[object], value)
         for base in type.__getattribute__(class_, "__mro__"):
             namespace = type.__getattribute__(base, "__dict__")
-            for member_name in (
-                "__new__",
-                "__init__",
-                "__getattribute__",
-                "__getattr__",
-                "__setstate__",
-                "__setattr__",
-            ):
-                if member_name in namespace:
-                    add_functions(namespace[member_name])
+            for name in _PICKLE_ENTERED_IMPORT_EXECUTION_METHODS:
+                if name in namespace:
+                    functions.extend(_executable_value_functions(namespace[name], include_constructors=False))
     return tuple(dict.fromkeys(functions))
 
 
@@ -3230,13 +2999,6 @@ def _trusted_source_code_objects(source_path: str) -> tuple[CodeType, ...]:
     except Exception:
         return ()
     return tuple(_iter_code_objects(module_code))
-
-
-def _iter_code_objects(code: CodeType) -> Iterator[CodeType]:
-    yield code
-    for constant in code.co_consts:
-        if isinstance(constant, CodeType):
-            yield from _iter_code_objects(constant)
 
 
 def _trusted_python_module_source_path(module_name: str) -> Path | None:
@@ -3879,19 +3641,11 @@ def _mailbox_constructor_reference_is_canonical(module: str, name: str) -> bool:
         return False
     if type.__getattribute__(class_object, "__name__") != name.rpartition(".")[2]:
         return False
-    return (
-        _source_class_context(f"{module}.{name}") is not None
-        and _class_pickle_owner_matches_trusted_source(
-            class_object,
-            expected_module=module,
-            pickle_entrypoint_methods=_PICKLE_CONSTRUCTOR_ENTRYPOINT_METHODS,
-            pickle_invokes_metaclass_call=True,
-        )
-        and _class_pickle_runtime_dependencies_are_source_independent(
-            class_object,
-            pickle_entrypoint_methods=_PICKLE_CONSTRUCTOR_ENTRYPOINT_METHODS,
-            pickle_invokes_metaclass_call=True,
-        )
+    return _source_class_context(f"{module}.{name}") is not None and _class_pickle_execution_is_trusted(
+        class_object,
+        expected_module=module,
+        pickle_entrypoint_methods=_PICKLE_CONSTRUCTOR_ENTRYPOINT_METHODS,
+        pickle_invokes_metaclass_call=True,
     )
 
 
@@ -4864,19 +4618,19 @@ def _canonical_file_finder_state(
     return after.st_mtime, frozenset(path_cache), frozenset(relaxed_path_cache)
 
 
-def _file_finder_state(
-    finder: object,
-    cache_key: str,
-) -> (
-    tuple[
-        dict[str, object],
-        str,
-        int | float,
-        set[object] | frozenset[object],
-        set[object] | frozenset[object],
-    ]
-    | None
-):
+_FinderNames = set[object] | frozenset[object]
+_FinderListing = tuple[frozenset[str], frozenset[str]]  # Exact and case-relaxed names, respectively.
+
+
+@dataclass(frozen=True, eq=False)
+class _FileFinderState:
+    path: str
+    mtime: int | float
+    names: _FinderNames
+    relaxed_names: _FinderNames
+
+
+def _file_finder_state(finder: object, cache_key: str) -> _FileFinderState | None:
     if type(finder) is not FileFinder or not all(
         _runtime_value_matches_snapshot(_type_member_without_hooks(FileFinder, name)[1], snapshot)
         for name, snapshot in _TRUSTED_FILE_FINDER_METHODS
@@ -4895,8 +4649,8 @@ def _file_finder_state(
     relaxed_path_cache = dict.get(instance_state, "_relaxed_path_cache")
     if type(path_cache) not in {set, frozenset} or type(relaxed_path_cache) not in {set, frozenset}:
         return None
-    typed_path_cache = cast(set[object] | frozenset[object], path_cache)
-    typed_relaxed_path_cache = cast(set[object] | frozenset[object], relaxed_path_cache)
+    typed_path_cache = cast(_FinderNames, path_cache)
+    typed_relaxed_path_cache = cast(_FinderNames, relaxed_path_cache)
     if not (
         len(instance_state) == 5
         and all(
@@ -4914,38 +4668,31 @@ def _file_finder_state(
         and len(typed_relaxed_path_cache) <= _MAX_SOURCE_FINGERPRINT_CANDIDATES
     ):
         return None
-    return (
-        cast(dict[str, object], instance_state),
-        finder_path,
-        cast(int | float, path_mtime),
-        typed_path_cache,
-        typed_relaxed_path_cache,
-    )
+    return _FileFinderState(finder_path, cast(int | float, path_mtime), typed_path_cache, typed_relaxed_path_cache)
+
+
+@dataclass(frozen=True, eq=False)
+class _FileFinderResolution:
+    finder: object
+    observed: _FileFinderState
+    snapshot: _FinderListing
+    mtime: int | float
+    validated: _FinderListing
+    canonical: _FinderListing
+    identity: str
 
 
 @dataclass
-class _FileFinderResolutionSummary:
-    finder: object | None = None
-    finder_path: str | None = None
-    observed_path_mtime: int | float | None = None
-    observed_path_cache: object | None = None
-    observed_relaxed_path_cache: object | None = None
-    observed_path_cache_snapshot: frozenset[str] | None = None
-    observed_relaxed_path_cache_snapshot: frozenset[str] | None = None
-    path_mtime: int | float | None = None
-    path_cache: frozenset[str] | None = None
-    relaxed_path_cache: frozenset[str] | None = None
-    canonical_path_cache: frozenset[str] | None = None
-    canonical_relaxed_path_cache: frozenset[str] | None = None
-    identity: str | None = None
+class _FileFinderCacheEntry:
+    resolution: _FileFinderResolution | None = None
 
 
 # A later scan must not mistake a pre-scan directory change for an in-scan change.
 @_register_source_sensitive_cache
 @lru_cache(maxsize=_MAX_FILE_FINDER_IDENTITY_CACHE_SIZE)
-def _cached_file_finder_resolution_summary(finder_id: int) -> _FileFinderResolutionSummary:
+def _cached_file_finder_resolution_summary(finder_id: int) -> _FileFinderCacheEntry:
     del finder_id
-    return _FileFinderResolutionSummary()
+    return _FileFinderCacheEntry()
 
 
 def _file_finder_cache_names_are_strings(
@@ -4975,60 +4722,46 @@ def _file_finder_resolution_identity(
     state = _file_finder_state(finder, cache_key)
     if state is None:
         return None
-    _, finder_path, path_mtime, path_cache, relaxed_path_cache = state
     with _FILE_FINDER_IDENTITY_LOCK:
-        summary = _cached_file_finder_resolution_summary(id(finder))
+        entry = _cached_file_finder_resolution_summary(id(finder))
+        prior = entry.resolution
         if (
             not force_refresh
-            and summary.finder is finder
-            and summary.finder_path == finder_path
-            and summary.observed_path_mtime == path_mtime
-            and path_cache is summary.observed_path_cache
-            and relaxed_path_cache is summary.observed_relaxed_path_cache
-            and _file_finder_cache_matches_snapshot(path_cache, summary.observed_path_cache_snapshot)
-            and _file_finder_cache_matches_snapshot(
-                relaxed_path_cache,
-                summary.observed_relaxed_path_cache_snapshot,
-            )
+            and prior is not None
+            and prior.finder is finder
+            and prior.observed.path == state.path
+            and prior.observed.mtime == state.mtime
+            and state.names is prior.observed.names
+            and state.relaxed_names is prior.observed.relaxed_names
+            and _file_finder_cache_matches_snapshot(state.names, prior.snapshot[0])
+            and _file_finder_cache_matches_snapshot(state.relaxed_names, prior.snapshot[1])
         ):
-            return summary.identity
-        if not _file_finder_cache_names_are_strings(path_cache, relaxed_path_cache):
+            return prior.identity
+        if not _file_finder_cache_names_are_strings(state.names, state.relaxed_names):
             return None
-        observed_path_cache_snapshot = frozenset(cast(Iterable[str], path_cache))
-        observed_relaxed_path_cache_snapshot = frozenset(cast(Iterable[str], relaxed_path_cache))
-        canonical_state = _canonical_file_finder_state(finder_path)
-        if canonical_state is None:
+        snapshot = frozenset(cast(Iterable[str], state.names)), frozenset(cast(Iterable[str], state.relaxed_names))
+        directory = _canonical_file_finder_state(state.path)
+        if directory is None:
             return None
-        canonical_mtime, canonical_path_cache, canonical_relaxed_path_cache = canonical_state
-        if path_mtime == -1 or path_mtime != canonical_mtime:
-            path_mtime = canonical_mtime
-            validated_path_cache = canonical_path_cache
-            validated_relaxed_path_cache = canonical_relaxed_path_cache
+        mtime = state.mtime
+        directory_mtime, names, relaxed_names = directory
+        canonical = names, relaxed_names
+        if mtime == -1 or mtime != directory_mtime:
+            mtime = directory_mtime
+            validated = canonical
         else:
-            validated_path_cache = observed_path_cache_snapshot & canonical_path_cache
-            validated_relaxed_path_cache = observed_relaxed_path_cache_snapshot & canonical_relaxed_path_cache
+            validated = snapshot[0] & names, snapshot[1] & relaxed_names
         state_identity = _string_sequence_identity(
             (
-                finder_path,
-                repr(path_mtime),
-                _string_sequence_identity(sorted(validated_path_cache)),
-                _string_sequence_identity(sorted(validated_relaxed_path_cache)),
+                state.path,
+                repr(mtime),
+                _string_sequence_identity(sorted(validated[0])),
+                _string_sequence_identity(sorted(validated[1])),
             )
         )
-        summary.finder = finder
-        summary.finder_path = finder_path
-        summary.observed_path_mtime = state[2]
-        summary.observed_path_cache = path_cache
-        summary.observed_relaxed_path_cache = relaxed_path_cache
-        summary.observed_path_cache_snapshot = observed_path_cache_snapshot
-        summary.observed_relaxed_path_cache_snapshot = observed_relaxed_path_cache_snapshot
-        summary.path_mtime = path_mtime
-        summary.path_cache = validated_path_cache
-        summary.relaxed_path_cache = validated_relaxed_path_cache
-        summary.canonical_path_cache = canonical_path_cache
-        summary.canonical_relaxed_path_cache = canonical_relaxed_path_cache
-        summary.identity = f"trusted:importlib.machinery.FileFinder:{state_identity}"
-        return summary.identity
+        identity = f"trusted:importlib.machinery.FileFinder:{state_identity}"
+        entry.resolution = _FileFinderResolution(finder, state, snapshot, mtime, validated, canonical, identity)
+        return identity
 
 
 def _file_finder_spec_from_summary(
@@ -5038,21 +4771,12 @@ def _file_finder_spec_from_summary(
     canonical: bool = False,
 ) -> ModuleSpec | _UnsafePathResolution | None:
     with _FILE_FINDER_IDENTITY_LOCK:
-        summary = _cached_file_finder_resolution_summary(id(finder))
-        if (
-            summary.finder is not finder
-            or summary.finder_path is None
-            or summary.path_mtime is None
-            or summary.path_cache is None
-            or summary.relaxed_path_cache is None
-            or summary.canonical_path_cache is None
-            or summary.canonical_relaxed_path_cache is None
-        ):
+        summary = _cached_file_finder_resolution_summary(id(finder)).resolution
+        if summary is None or summary.finder is not finder:
             return _UNSAFE_PATH_RESOLUTION
-        finder_path = summary.finder_path
-        path_mtime = summary.path_mtime
-        path_cache = summary.canonical_path_cache if canonical else summary.path_cache
-        relaxed_path_cache = summary.canonical_relaxed_path_cache if canonical else summary.relaxed_path_cache
+        finder_path = summary.observed.path
+        path_mtime = summary.mtime
+        path_cache, relaxed_path_cache = summary.canonical if canonical else summary.validated
 
     try:
         resolution_finder = FileFinder(finder_path, *_STANDARD_FILE_FINDER_LOADER_DETAILS)
@@ -5077,21 +4801,10 @@ def _file_finder_spec_from_summary(
 
 def _file_finder_miss_matches_canonical_state(finder: object, module_name: str) -> bool:
     with _FILE_FINDER_IDENTITY_LOCK:
-        summary = _cached_file_finder_resolution_summary(id(finder))
-        if (
-            summary.finder is not finder
-            or summary.finder_path is None
-            or summary.path_mtime is None
-            or summary.path_cache is None
-            or summary.relaxed_path_cache is None
-            or summary.canonical_path_cache is None
-            or summary.canonical_relaxed_path_cache is None
-        ):
+        summary = _cached_file_finder_resolution_summary(id(finder)).resolution
+        if summary is None or summary.finder is not finder:
             return False
-        if (
-            summary.path_cache == summary.canonical_path_cache
-            and summary.relaxed_path_cache == summary.canonical_relaxed_path_cache
-        ):
+        if summary.validated == summary.canonical:
             return True
     return _file_finder_spec_from_summary(finder, module_name, canonical=True) is None
 
@@ -5128,19 +4841,13 @@ def _path_importer_resolution_context(search_path: Iterable[str]) -> tuple[str, 
         finder = dict.__getitem__(path_importer_cache, cache_key)
         absolute_cache_key = str(Path(cache_key).absolute())
         if finder is None:
-            path_importers.append(f"{absolute_cache_key}=cached-none")
-            continue
-        if type(finder) is FileFinder:
-            file_finder_identity = _file_finder_resolution_identity(finder, cache_key)
-            identity = file_finder_identity or _import_hook_identity(finder)
-            path_importers.append(f"{absolute_cache_key}={identity}")
-            continue
-        if type(finder) is zipimporter:
-            zipimporter_identity = _zipimporter_resolution_identity(finder, cache_key)
-            identity = zipimporter_identity or _import_hook_identity(finder)
-            path_importers.append(f"{absolute_cache_key}={identity}")
-            continue
-        path_importers.append(f"{absolute_cache_key}={_import_hook_identity(finder)}")
+            identity = "cached-none"
+        else:
+            resolve = (
+                _file_finder_resolution_identity if type(finder) is FileFinder else _zipimporter_resolution_identity
+            )
+            identity = resolve(finder, cache_key) or _import_hook_identity(finder)
+        path_importers.append(f"{absolute_cache_key}={identity}")
     return tuple(path_importers)
 
 
@@ -5327,6 +5034,8 @@ def _path_importer_context_allows_trusted_cache_population(
     before: tuple[str, ...],
     after: tuple[str, ...],
 ) -> bool:
+    if before == after:
+        return True
     before_index = 0
     for identity in after:
         if before_index < len(before) and identity == before[before_index]:
@@ -5361,7 +5070,7 @@ def _current_trusted_path_importer_context(
     if _search_path_has_untrusted_importer(search_path):
         return None
     current = _path_importer_resolution_context(search_path)
-    if current == expected or _path_importer_context_allows_trusted_cache_population(expected, current):
+    if _path_importer_context_allows_trusted_cache_population(expected, current):
         return current
     return None
 
@@ -5425,37 +5134,21 @@ def _shared_source_snapshot_staleness_reason(snapshot: _SharedSourceSnapshot) ->
     for module_name, expected_source in snapshot.loaded_module_sources.items():
         if _loaded_module_source_path(module_name) != expected_source:
             return "loaded_module_source_path_changed"
-    for module_name, (
-        expected_search_path,
-        expected_resolution_context,
-    ) in snapshot.loaded_package_resolution_contexts.items():
-        is_loaded, current_search_path = _loaded_package_search_path(module_name)
-        if not is_loaded or current_search_path is None or tuple(current_search_path) != expected_search_path:
-            return "loaded_package_search_path_changed"
-        current_resolution_context = _current_trusted_path_importer_context(
-            current_search_path,
-            expected_resolution_context,
-        )
-        if current_resolution_context is None:
-            return "loaded_package_resolution_context_changed"
-        snapshot.loaded_package_resolution_contexts[module_name] = (expected_search_path, current_resolution_context)
-    for module_name, (
-        expected_search_path,
-        expected_resolution_context,
-    ) in snapshot.namespace_package_resolution_contexts.items():
-        is_loaded, _loaded_search_path = _loaded_package_search_path(module_name)
-        if is_loaded:
-            return "namespace_package_became_loaded"
-        current_resolution_context = _current_trusted_path_importer_context(
-            expected_search_path,
-            expected_resolution_context,
-        )
-        if current_resolution_context is None:
-            return "namespace_package_resolution_context_changed"
-        snapshot.namespace_package_resolution_contexts[module_name] = (
-            expected_search_path,
-            current_resolution_context,
-        )
+    for kind, contexts in (
+        ("loaded", snapshot.loaded_package_resolution_contexts),
+        ("namespace", snapshot.namespace_package_resolution_contexts),
+    ):
+        for module_name, (expected_path, importers) in contexts.items():
+            is_loaded, loaded_path = _loaded_package_search_path(module_name)
+            if kind == "loaded":
+                if not is_loaded or loaded_path is None or tuple(loaded_path) != expected_path:
+                    return "loaded_package_search_path_changed"
+            elif is_loaded:
+                return "namespace_package_became_loaded"
+            current = _current_trusted_path_importer_context(expected_path, importers)
+            if current is None:
+                return f"{kind}_package_resolution_context_changed"
+            contexts[module_name] = (expected_path, current)
     for module_name, expected_module_state in snapshot.loaded_interpreter_modules.items():
         if not _loaded_interpreter_states_match(
             _current_loaded_interpreter_module_state(module_name), expected_module_state
@@ -5629,19 +5322,18 @@ def _track_resolution_candidate_paths(candidates: Iterable[Path]) -> bool:
     return True
 
 
-def _package_context_change(
-    previous: _PackageResolutionContext | None, current: _PackageResolutionContext
+def _update_package_context(
+    contexts: dict[str, _PackageResolutionContext], name: str, current: _PackageResolutionContext
 ) -> str | None:
-    if previous is None:
-        return None
-    previous_path, previous_importers = previous
-    path, importers = current
-    if previous_path != path:
-        return "search_path_changed"
-    if previous_importers != importers and not _path_importer_context_allows_trusted_cache_population(
-        previous_importers, importers
-    ):
-        return "resolution_context_changed"
+    """Record the package lookup only if it agrees with prior lookups in this report."""
+    if name in contexts:
+        previous_path, previous_importers = contexts[name]
+        path, importers = current
+        if previous_path != path:
+            return "search_path_changed"
+        if not _path_importer_context_allows_trusted_cache_population(previous_importers, importers):
+            return "resolution_context_changed"
+    contexts[name] = current
     return None
 
 
@@ -5672,16 +5364,16 @@ def _track_resolution_source_candidates(parts: tuple[str, ...]) -> None:
                 if _search_path_has_untrusted_importer(loaded_search_path):
                     _mark_shared_source_snapshot_unreusable()
                     return
-                loaded_resolution_context = _path_importer_resolution_context(loaded_search_path)
+                importers = _path_importer_resolution_context(loaded_search_path)
                 with snapshot.lock:
-                    loaded_context = tuple(loaded_search_path), loaded_resolution_context
-                    reason = _package_context_change(
-                        snapshot.loaded_package_resolution_contexts.get(qualified_name), loaded_context
+                    reason = _update_package_context(
+                        snapshot.loaded_package_resolution_contexts,
+                        qualified_name,
+                        (tuple(loaded_search_path), importers),
                     )
                     if reason is not None:
                         _mark_shared_source_snapshot_unstable(snapshot, f"loaded_package_{reason}")
                         return
-                    snapshot.loaded_package_resolution_contexts[qualified_name] = loaded_context
                 search_path = loaded_search_path
                 continue
 
@@ -5717,16 +5409,14 @@ def _track_resolution_source_candidates(parts: tuple[str, ...]) -> None:
             ):
                 _mark_shared_source_snapshot_unreusable()
                 return
-            namespace_resolution_context = _path_importer_resolution_context(namespace_search_path)
+            importers = _path_importer_resolution_context(namespace_search_path)
             with snapshot.lock:
-                namespace_context = namespace_search_path, namespace_resolution_context
-                reason = _package_context_change(
-                    snapshot.namespace_package_resolution_contexts.get(qualified_name), namespace_context
+                reason = _update_package_context(
+                    snapshot.namespace_package_resolution_contexts, qualified_name, (namespace_search_path, importers)
                 )
                 if reason is not None:
                     _mark_shared_source_snapshot_unstable(snapshot, f"namespace_package_{reason}")
                     return
-                snapshot.namespace_package_resolution_contexts[qualified_name] = namespace_context
 
         resolution_candidates: set[Path] = set()
         for entry in considered_entries:
