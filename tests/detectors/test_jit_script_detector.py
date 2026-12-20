@@ -9238,6 +9238,14 @@ class TestJITScriptDetector:
             assert visitor.limits == {"jit_sequence_work_limit"}
             assert visitor.findings == ({"eval"} if index == -1 else set())
 
+    @pytest.mark.parametrize(("index", "dangerous"), [(0, False), (3, True), (-1, True)])
+    def test_attribute_keeps_sequence_length_before_first_tracked_slot(self, index: int, dangerous: bool) -> None:
+        source = f"class C: pass\nc=C(); c.q=list(range(3)); c.q[0]=len; c.q.append(eval); c.q[{index}]('0')"
+        limits: set[str] = set()
+        result = JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+        assert result == ({"eval"} if dangerous else set())
+        assert not limits
+
     def test_append_to_list_constructor_preserves_known_tail(self) -> None:
         _assert_eval_body_detected("q = list(range(0))\n    q.append(eval)\n    return q[-1](value)")
         _assert_benign_body_no_builtin("q = list(range(0))\n    q.append(len)\n    return q[-1](value)")

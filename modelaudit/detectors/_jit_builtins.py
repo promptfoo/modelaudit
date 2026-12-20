@@ -2713,7 +2713,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     ) -> None:
         self.attribute_alias_scopes[scope_index][key] = builtin
         synthetic_name = self._attribute_container_name(key)
-        self.container_alias_scopes[scope_index][synthetic_name] = container_aliases or {}
+        self.container_alias_scopes[scope_index][synthetic_name] = (
+            container_aliases if container_aliases is not None else {}
+        )
         self.container_identity_scopes[scope_index].pop(synthetic_name, None)
         self.attribute_container_names[scope_index].add(synthetic_name)
         self.attribute_alias_scopes[scope_index].update(
