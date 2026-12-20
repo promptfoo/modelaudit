@@ -27,7 +27,7 @@ from modelaudit.integrations.sarif_formatter import format_sarif_output
 from modelaudit.scanners import keras_h5_scanner as keras_h5_scanner_module
 from modelaudit.scanners import keras_utils as keras_utils_module
 from modelaudit.scanners import keras_zip_scanner as keras_zip_scanner_module
-from modelaudit.scanners.base import INCONCLUSIVE_SCAN_OUTCOME, CheckStatus, IssueSeverity, ScanResult
+from modelaudit.scanners.base import INCONCLUSIVE_SCAN_OUTCOME, Check, CheckStatus, IssueSeverity, ScanResult
 from modelaudit.scanners.keras_zip_scanner import KerasZipScanner, _has_get_file_reference
 from modelaudit.scanners.pickle_scanner import PickleScanner
 from modelaudit.utils.file import detection as file_detection
@@ -1346,6 +1346,25 @@ class TestKerasZipScanner:
             for issue in result.issues
         )
         assert not any(check.name == "H5PY Library Check" for check in result.checks)
+
+    def test_userblock_annotations_reach_issues_finalized_by_checks(self) -> None:
+        prefix = ScanResult("pickle")
+        prefix.add_issue("critical payload", IssueSeverity.CRITICAL, rule_code="S201")
+        issues, prefix.issues = prefix.issues, []
+
+        class DeferredChecks(list[Check]):
+            def __iter__(self) -> Iterator[Check]:
+                yield from super().__iter__()
+                prefix.issues = issues
+
+        prefix.checks = DeferredChecks()
+        KerasZipScanner._annotate_embedded_weights_security_prefix_result(
+            prefix, weights_entry="model.weights.h5", hdf5_signature_offset=512
+        )
+        details = prefix.issues[0].details
+        assert details["zip_entry"] == "model.weights.h5"
+        assert details["embedded_weights_hdf5_userblock"] is True
+        assert details["hdf5_signature_offset"] == 512
 
     def test_userblock_embedded_weights_preserves_generic_security_scan(
         self,
