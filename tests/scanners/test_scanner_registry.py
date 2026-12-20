@@ -17,6 +17,7 @@ from modelaudit.config.constants import SCANNABLE_MODEL_EXTENSIONS
 from modelaudit.core import scan_file
 from modelaudit.scanner_registry_metadata import (
     SCANNER_REGISTRY_METADATA,
+    _ScannerDescriptor,
     _with_scanner_defaults,
     get_extension_format_map,
     get_registered_scanner_extensions,
@@ -261,7 +262,12 @@ def test_numpy_compatibility_detection():
 
 @pytest.mark.parametrize("module", [None, "custom.scanner"])
 def test_scanner_module_defaults_preserve_overrides(module: str | None) -> None:
-    scanner_info = {"class": "CustomScanner"}
+    scanner_info: _ScannerDescriptor = {
+        "class": "CustomScanner",
+        "description": "Custom",
+        "extensions": [],
+        "priority": 1,
+    }
     if module is not None:
         scanner_info["module"] = module
     metadata = _with_scanner_defaults({"custom": scanner_info})
