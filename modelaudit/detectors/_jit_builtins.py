@@ -1768,21 +1768,22 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         left_source: int | ast.expr | None,
         right_source: int | ast.expr | None,
     ) -> bool:
-        # Even identical snapshots can belong to different mutable objects.
-        # Replay the selection to bind the identity that later writes affect.
-        a, b = self._sequence_container_length(left), self._sequence_container_length(right)
-        if a is None and b is None:
-            return False
-        if a is None or b is None:
-            # A plain empty slot map also represents ordinary scalars. Split
-            # only if the unresolved side is itself a mutable sequence.
-            source = left_source if a is None else right_source
-            identity = self._container_expression_identity(source) if isinstance(source, ast.expr) else source
-            if identity not in self.mutable_sequence_identities:
-                return False
-            # Replay preserves the known side but cannot prove offsets on the other.
-            self._report_work_limit()
-        return True
+        # One sequence is enough: even a scalar alternative can hide the
+        # selected list's identity and detach it from later writes.
+        lengths = self._sequence_container_length(left), self._sequence_container_length(right)
+        replay = any(length is not None for length in lengths)
+        for length, source in zip(lengths, (left_source, right_source), strict=True):
+            if length is not None:
+                continue
+            if isinstance(source, ast.expr):
+                # Avoid re-resolving arbitrary scalar expressions and calls.
+                if not replay and not isinstance(source, ast.Name):
+                    continue
+                source = self._container_expression_identity(source)
+            if source in self.mutable_sequence_identities:
+                self._report_work_limit()
+                return True
+        return replay
 
     def _choose_sequence_branch(self, test: ast.AST) -> bool:
         if self._sequence_conditions and test not in self._sequence_conditions:

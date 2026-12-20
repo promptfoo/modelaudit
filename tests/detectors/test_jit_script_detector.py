@@ -9270,16 +9270,41 @@ class TestJITScriptDetector:
         assert visitor.findings == {"eval"}
         assert visitor.limits == {"jit_sequence_work_limit"}
 
-    def test_scalar_choice_does_not_report_unknown_sequence_length(self) -> None:
+    @pytest.mark.parametrize(
+        "choice",
+        [
+            "p = scalar if flag else q",
+            "p = q if flag else scalar",
+            "if flag: p = scalar\nelse: p = q",
+            "if flag: p = q\nelse: p = scalar",
+        ],
+    )
+    def test_mixed_sequence_choice_follows_later_alias_writes(self, choice: str) -> None:
+        for i in (0, 1):
+            source = f"scalar = None; q = [len, eval]; del q[0:1]\n{choice}\nq.insert(-1, len); p[{i}](payload)"
+            limits: set[str] = set()
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+            assert found == ({"eval"} if i else set())
+            assert not limits
+
+    def test_mixed_choice_with_unknown_sequence_length_reports_incomplete(self) -> None:
         limits: set[str] = set()
-        JITScriptDetector._dangerous_builtin_calls_in_tree(
-            ast.parse("p = [len] if a else None\nif b: q = []\nelse: q = 0"), limits=limits
-        )
+        tree = ast.parse("q = list(items); p = None if flag else q; q.append(eval); p[-1](payload)")
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == {"eval"}
+        assert limits == {"jit_sequence_work_limit"}
+
+    @pytest.mark.parametrize(
+        "source", ["p = [len] if a else None", "if b: q = []\nelse: q = 0", "p = len if a else None; q = 1 if b else 0"]
+    )
+    def test_scalar_choice_does_not_report_unknown_sequence_length(self, source: str) -> None:
+        limits: set[str] = set()
+        JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
         assert not limits
 
     @pytest.mark.parametrize(
         "source",
         [
+            "p = [len] if a else None\nif b: q = []\nelse: q = 0",
             "p = [] if a else [len]\nq = [len] if b else []\nr = p + q + [eval]\nr[0]('0')",
             "def f(flag): return list(values) if flag else [len]\np = f(a)\nq = f(b)",
             "def f(flag): return [] if flag else [len]\np = f(a)\nq = f(b)\nr = p + q + [eval]\nr[1]('0')",
