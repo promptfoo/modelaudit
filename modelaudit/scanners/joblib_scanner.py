@@ -22,14 +22,19 @@ from itertools import chain
 from typing import Any, ClassVar, cast
 
 import numpy as np
-from modelaudit_picklescan.call_graph import import_only_reference_is_proven_trusted
 
 from ..detectors.cve_patterns import _record_cve_attributions, analyze_cve_patterns
 from ..scanner_results import mark_inconclusive_scan_result
 from ..scanner_selection import add_scanner_selection_skip_check, embedded_pickle_scanner
 from ..utils.file.detection import _LZ4_FRAME_MAGIC, read_magic_bytes
 from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, Check, CheckStatus, IssueSeverity, ScanResult
-from .pickle_scanner import PickleScanner
+from .pickle_scanner import (
+    _JOBLIB_NUMPY_ARRAY_WRAPPER_NAME,
+    _JOBLIB_NUMPY_ARRAY_WRAPPER_REFERENCE,
+    PickleScanner,
+    _joblib_numpy_array_wrapper_origin_is_trusted,
+    _joblib_origin_is_trusted,
+)
 
 _MAX_JOBLIB_DTYPE_SPEC_CHARS = 256
 _MAX_JOBLIB_DTYPE_DEPTH = 16
@@ -39,9 +44,6 @@ _MAX_JOBLIB_CONTROL_OPCODES = 1000000
 _MAX_JOBLIB_ARRAY_DIMENSIONS = 64
 _NUMPY_DTYPE_HAS_OBJECT_FLAG = 1
 _JOBLIB_COMPRESSED_PREFIXES = (b"x", b"\x1f\x8b", b"]\x00", b"\xfd7zXZ", _LZ4_FRAME_MAGIC)
-_JOBLIB_NUMPY_ARRAY_WRAPPER_MODULE = "joblib.numpy_pickle"
-_JOBLIB_NUMPY_ARRAY_WRAPPER_NAME = "NumpyArrayWrapper"
-_JOBLIB_NUMPY_ARRAY_WRAPPER_REFERENCE = f"{_JOBLIB_NUMPY_ARRAY_WRAPPER_MODULE}.{_JOBLIB_NUMPY_ARRAY_WRAPPER_NAME}"
 _VALIDATED_JOBLIB_NUMPY_ARRAY_CONTROL_REFERENCES = frozenset(
     {
         _JOBLIB_NUMPY_ARRAY_WRAPPER_REFERENCE,
@@ -832,7 +834,7 @@ class JoblibScanner(BaseScanner):
         if sanitized is not None:
             if sanitized.has_only_validated_codec_encodes:
                 self._remove_validated_dtype_codec_findings(result)
-            if sanitized.raw_array_count and self._numpy_array_wrapper_origin_is_trusted():
+            if sanitized.raw_array_count and _joblib_numpy_array_wrapper_origin_is_trusted():
                 self._remove_validated_numpy_array_wrapper_findings(result, sanitized.validated_control_occurrences)
         elif _JOBLIB_NUMPY_ARRAY_WRAPPER_NAME.encode("ascii") in payload:
             self._record_numpy_wrapper_validation_failure(result, context)
@@ -908,16 +910,6 @@ class JoblibScanner(BaseScanner):
         JoblibScanner._remove_validated_findings(result, is_validated_dtype_codec_finding)
 
     @staticmethod
-    def _numpy_array_wrapper_origin_is_trusted() -> bool:
-        try:
-            return import_only_reference_is_proven_trusted(
-                _JOBLIB_NUMPY_ARRAY_WRAPPER_MODULE,
-                _JOBLIB_NUMPY_ARRAY_WRAPPER_NAME,
-            )
-        except Exception:
-            return False
-
-    @staticmethod
     def _remove_validated_findings(result: ScanResult, matches: Callable[[Any], bool]) -> None:
         # Private entries retain their original severity after a public downgrade.
         removed = [
@@ -941,14 +933,7 @@ class JoblibScanner(BaseScanner):
         def reference_origin_is_trusted(reference: object) -> bool:
             if not isinstance(reference, dict):
                 return False
-            module = reference.get("module")
-            name = reference.get("name")
-            if not isinstance(module, str) or not isinstance(name, str):
-                return False
-            try:
-                return import_only_reference_is_proven_trusted(module, name)
-            except Exception:
-                return False
+            return _joblib_origin_is_trusted(reference.get("module"), reference.get("name"))
 
         def reference_position(reference: dict[str, Any]) -> int | None:
             position = reference.get("position")

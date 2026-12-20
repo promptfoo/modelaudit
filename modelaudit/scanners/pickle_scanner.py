@@ -2152,14 +2152,7 @@ def _is_legitimate_serialization_file(path: str) -> bool:
         import_reference = str(details.get("import_reference", ""))
         if import_reference not in validated_joblib_control_references:
             return False
-        module = details.get("module")
-        name = details.get("name")
-        if not isinstance(module, str) or not isinstance(name, str):
-            return False
-        try:
-            return import_only_reference_is_proven_trusted(module, name)
-        except Exception:
-            return False
+        return _joblib_origin_is_trusted(details.get("module"), details.get("name"))
 
     security_findings = tuple(
         finding
@@ -2194,14 +2187,17 @@ def _joblib_numpy_array_validated_raw_span_control_references(path_obj: Path) ->
     return frozenset(sanitized.validated_control_occurrences)
 
 
-def _joblib_numpy_array_wrapper_origin_is_trusted() -> bool:
+def _joblib_origin_is_trusted(module: object, name: object) -> bool:
+    if not isinstance(module, str) or not isinstance(name, str):
+        return False
     try:
-        return import_only_reference_is_proven_trusted(
-            _JOBLIB_NUMPY_ARRAY_WRAPPER_MODULE,
-            _JOBLIB_NUMPY_ARRAY_WRAPPER_NAME,
-        )
+        return import_only_reference_is_proven_trusted(module, name)
     except Exception:
         return False
+
+
+def _joblib_numpy_array_wrapper_origin_is_trusted() -> bool:
+    return _joblib_origin_is_trusted(_JOBLIB_NUMPY_ARRAY_WRAPPER_MODULE, _JOBLIB_NUMPY_ARRAY_WRAPPER_NAME)
 
 
 def _path_prefix_looks_like_pickle(path: str) -> bool:
