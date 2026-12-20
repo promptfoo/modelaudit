@@ -8776,6 +8776,60 @@ class TestJITScriptDetector:
         _assert_eval_body_detected(body)
         _assert_benign_body_no_builtin(body.replace("[len,eval]", "[eval,len]"))
 
+    @pytest.mark.parametrize(
+        "call",
+        [
+            "run([cb, (cb := len)])",
+            "run((cb, (cb := len)))",
+            "run(a={0: cb, 1: (cb := len)})",
+            "run(*([cb, (cb := len)],))",
+            "run(**{'a': (cb, (cb := len))})",
+            "list(map(run, [[cb, (cb := len)]]))",
+            "list(map(run, iter([{0: cb, 1: (cb := len)}])))",
+        ],
+    )
+    def test_call_literals_capture_callbacks_before_rebinding(self, call: str) -> None:
+        body = f"def run(a): a[0]('0')\ncb = eval\n{call}"
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(body)) == {"eval"}
+        control = body.replace("cb = eval", "cb = len").replace(":= len", ":= eval")
+        assert not JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(control))
+
+    @pytest.mark.parametrize(
+        ("entry", "argument"),
+        [("a['x']", "dict(x=p, y=(p := [len]))"), ("a", "[p, (p := [len])][0]")],
+    )
+    def test_call_literal_keeps_the_original_container_after_rebinding(self, entry: str, argument: str) -> None:
+        body = f"def run(a): {entry}[0]('0')\np = [eval]\nrun({argument})"
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(body)) == {"eval"}
+        control = body.replace("p = [eval]", "p = [len]").replace("p := [len]", "p := [eval]")
+        assert not JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(control))
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            "run({key: cb, (key := 'y'): len})",
+            "run(dict({key: cb}, other=(key := 'y')))",
+            "run(**{key: {'x': cb, 'other': (key := 'y')}})",
+        ],
+    )
+    def test_call_literal_keys_are_captured_before_values(self, call: str) -> None:
+        body = f"def run(x): x['x']('0')\nkey = 'x'\ncb = eval\n{call}"
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(body)) == {"eval"}
+        assert not JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(body.replace("cb = eval", "cb = len")))
+
+    @pytest.mark.parametrize("key", ["name", "name + 'y'"])
+    @pytest.mark.parametrize("format_arg", ["run({%s: 1})", "run(**{%s: 1})"])
+    def test_call_argument_limits_computed_key_snapshots(self, key: str, format_arg: str) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        limit = _DangerousBuiltinCallVisitor._MAX_CAPTURED_KEY_CHARS
+        base = limit - int("+" in key)
+        for length in (base, base + 1):
+            source = f"def run(*args, **kwargs): pass\neval('0')\nname = {'x' * length!r}\n{format_arg % key}"
+            limits: set[str] = set()
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == {"eval"}
+            assert limits == ({"jit_sequence_work_limit"} if length > base else set())
+
     def test_constructor_arguments_are_visited_once(self) -> None:
         body = (
             "class C:\n        def __init__(self, a, cb): self.cb = cb\n"
