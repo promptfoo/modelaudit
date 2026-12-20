@@ -149,6 +149,8 @@ def test_call_argument_refresh_respects_conditional_mutation(condition: str, mut
     [
         ("[len, eval] * 16384", "cb = q[:][0]\ncb(value)", "q[-1](value)"),
         ("[[len, eval]] * 128", "q[0][0](value)", "q[-1][-1](value)"),
+        ("[len, eval] * 8192", "x = q[:1]; x[0](value)", "q[-1:][0](value)"),
+        ("[[len, eval]] * 128", "x = q[-1:-2:-1]; x[0][0](value)", "x[0][1](value)"),
         ("[" + "safe," * 127 + "call]", "q[0](eval)", "q[-1](eval)"),
     ],
 )

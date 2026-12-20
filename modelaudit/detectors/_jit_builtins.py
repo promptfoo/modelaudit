@@ -1501,7 +1501,25 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if not self.work.sequence_entries:
             self._report_work_limit()
             return _UntrackedSequence(size)
-        entries = self._reindex_sequence_container(container, selected, size)
+        # Walk the smaller of the slice and the tracked source. A narrow
+        # slice can reuse the path index even when it selects nested objects.
+        if not self._reserve_index_work(min(size, len(container))):
+            return _UntrackedSequence(size)
+        if size < len(container):
+            children = self._path_index(container).children
+            entries: dict[_ArgumentPath, _ContainerValue] = {}
+            for dest, pos in enumerate(selected):
+                source = self._sequence_index_element(pos, length)
+                target = self._sequence_index_element(dest, size)
+                if (source,) in container:
+                    entries[(target,)] = container[(source,)]
+                if nested := children.get(source):
+                    if not self._reserve_index_work(len(nested)):
+                        break
+                    for path, value in nested.items():
+                        entries[(target, *path)] = cast("_ContainerValue", value)
+        else:
+            entries = self._reindex_sequence_container(container, selected, size)
         return self._retain_derived_entries(entries) if entries else _UntrackedSequence(size)
 
     @staticmethod
