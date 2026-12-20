@@ -5675,6 +5675,13 @@ def test_cache_declines_dynamic_metadata_without_reading_it() -> None:
         def __iter__(self) -> Iterator[dict[str, Any]]:
             raise AssertionError("A plugin iterator may be unbounded")
 
+    assert not should_cache_scan_result(Snapshot())
+    for field in ("checks", "issues"):
+        assert not should_cache_scan_result({field: Findings()})
+        assert not should_cache_scan_result({field: [Snapshot()]})
+        assert not should_cache_scan_result({field: [{"details": Snapshot()}]})
+        assert not should_cache_scan_result({field: ({"details": {"analysis_incomplete": True}},)})
+        assert should_cache_scan_result({field: ({},)})
     assert not should_cache_scan_result({"metadata": Snapshot()})
     assert not should_cache_scan_result({"metadata": {"details": Snapshot()}})
     assert not should_cache_scan_result({"metadata": {"findings": Findings()}})
