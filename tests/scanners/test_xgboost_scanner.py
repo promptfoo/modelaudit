@@ -3208,10 +3208,10 @@ class TestXGBoostPickleIntegration:
 
 # Integration tests (require actual dependencies)
 @pytest.mark.integration
-@pytest.mark.xgboost
 class TestXGBoostScannerIntegration:
     """Integration tests requiring actual XGBoost/ubjson libraries."""
 
+    @pytest.mark.xgboost
     def test_real_xgboost_model_creation_and_scan(self, temp_dir: Path) -> None:
         """Test scanning of a real XGBoost model."""
         pytest.importorskip("xgboost", minversion="1.0")

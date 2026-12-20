@@ -2444,8 +2444,6 @@ all = [
     { name = "sqlparse" },
     { name = "tflite" },
     { name = "torch" },
-    { name = "xgboost", version = "3.2.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "xgboost", version = "3.4.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
 all-ci = [
     { name = "alembic" },
@@ -2530,8 +2528,6 @@ tflite = [
 ]
 xgboost = [
     { name = "py-ubjson" },
-    { name = "xgboost", version = "3.2.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "xgboost", version = "3.4.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
 
 [package.dev-dependencies]
@@ -2604,8 +2600,8 @@ requires-dist = [
     { name = "tensorrt", marker = "(sys_platform == 'linux' or sys_platform == 'win32') and extra == 'tensorrt'", specifier = ">=8.6.0" },
     { name = "tflite", marker = "extra == 'tflite'", specifier = ">=2.18.0" },
     { name = "torch", marker = "extra == 'pytorch'", specifier = ">=2.13.0,<3.0" },
-    { name = "xgboost", marker = "python_full_version >= '3.12' and extra == 'xgboost'", specifier = ">=3.4,<3.5" },
-    { name = "xgboost", marker = "python_full_version < '3.12' and extra == 'xgboost'", specifier = ">=3.2,<3.3" },
+    { name = "xgboost", marker = "python_full_version >= '3.12' and extra == 'all-ci'", specifier = ">=3.4,<3.5" },
+    { name = "xgboost", marker = "python_full_version < '3.12' and extra == 'all-ci'", specifier = ">=3.2,<3.3" },
     { name = "yaspin", specifier = ">=2.5.0" },
 ]
 provides-extras = ["tensorflow", "h5", "pytorch", "safetensors", "onnx", "dill", "joblib", "flax", "tflite", "tensorrt", "xgboost", "mlflow", "sevenzip", "numpy1", "all", "all-ci", "all-ci-windows"]

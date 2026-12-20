@@ -77,11 +77,7 @@ joblib = ["joblib>=1.0.0,<2.0", "scikit-learn>=1.0.0,<2.0"]
 flax = ["msgpack>=1.2.1,<2.0"]
 tflite = ["tflite>=2.18.0"]
 tensorrt = ["tensorrt>=8.6.0; sys_platform == 'linux' or sys_platform == 'win32'"]
-xgboost = [
-    "xgboost>=3.2,<3.3; python_version < '3.12'",
-    "xgboost>=3.4,<3.5; python_version >= '3.12'",
-    "py-ubjson>=0.16.0",
-]
+xgboost = ["py-ubjson>=0.16.0"]
 mlflow = [
     "mlflow-skinny>=3.13.0",
     "gitpython>=3.2.0",
@@ -97,7 +93,12 @@ numpy1 = [
     "h5py>=3.15,<4.0; python_version == '3.14'",
 ]
 all = ["modelaudit[mlflow,numpy1,sevenzip,xgboost]"]
-all-ci = ["modelaudit[all]"]
+all-ci = [
+    "modelaudit[all]",
+    # Only the real-model integration test trains a native XGBoost model.
+    "xgboost>=3.2,<3.3; python_version < '3.12'",
+    "xgboost>=3.4,<3.5; python_version >= '3.12'",
+]
 all-ci-windows = ["modelaudit[dill,safetensors]", "joblib>=1.0.0,<2.0"]
 
 [project.scripts]
