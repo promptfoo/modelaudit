@@ -5489,7 +5489,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if key in slots:
             # A short expression can resolve to a long string at every slot.
             # Save an empty result on overflow to prevent lookup after rebinding.
-            strings = self._constant_strings(key)
+            strings = self._constant_strings(key.target if isinstance(key, ast.NamedExpr) else key)
             if (
                 len(strings) > self._MAX_CONSTANT_STRING_CANDIDATES
                 or sum(map(len, strings)) > self._MAX_CAPTURED_KEY_CHARS
