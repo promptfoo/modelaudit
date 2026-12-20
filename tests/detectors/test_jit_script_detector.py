@@ -8860,6 +8860,59 @@ class TestJITScriptDetector:
         assert found == ({"eval"} if callback == "eval" else set())
         assert not limits
 
+    @pytest.mark.parametrize(
+        "setup",
+        [
+            "def make(): return [eval, len]\nq = make()",
+            "def make(): p = [eval, len]; return p\nq = make()",
+            "make = lambda: [eval, len]\nempty = []; q = make(); q += empty",
+            "def inner(): return [eval, len]\ndef make(): return inner()\nq = make()",
+            "p = [len, eval]\ndef make(): return p\np.reverse(); q = make()",
+        ],
+    )
+    def test_helper_sequence_return_preserves_list_writes(self, setup: str) -> None:
+        for callback in ("eval", "len"):
+            source = f"{setup}\nr = q; q.append({callback}); q = [] + r; q.append(len); q[-2](payload)"
+            limits: set[str] = set()
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+            assert found == ({"eval"} if callback == "eval" else set())
+            assert not limits
+
+    @pytest.mark.parametrize("body", ["return {slots}", "p = {slots}; return p"])
+    def test_helper_sequence_returns_share_the_retention_budget(
+        self, monkeypatch: pytest.MonkeyPatch, body: str
+    ) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
+        source = "def make(): " + body.format(slots="[" + "len," * 24 + "]") + "\n"
+        source += "\n".join(f"q{i} = make()" for i in range(12))
+        visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
+        visitor.visit(ast.parse(source))
+        assert visitor.limits == {"jit_sequence_work_limit"}
+        # One fresh snapshot plus the original summary fits the allowance.
+        assert len({id(visitor._lookup_container_alias(f"q{i}")) for i in range(12)}) <= 2
+
+    @pytest.mark.parametrize(("value", "name"), [("p", "p"), ("p[:]", "q"), ("[p[0], p[1]]", "q")])
+    def test_helper_return_reuses_current_alias_slots(self, value: str, name: str) -> None:
+        source = f"p = [eval, len]\ndef make(): return {value}\np.reverse(); q = make(); q.append(len)"
+        for index in (0, 1):
+            tree = ast.parse(f"{source}\n{name}[{index}]('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree) == ({"eval"} if index else set())
+
+    @pytest.mark.parametrize(
+        "setup",
+        [
+            "q = [[eval, len]][0]",
+            "def make():\n    if flag: return [eval, len]\n    return [len, len]\nq = make()",
+        ],
+    )
+    def test_sequence_write_without_identity_keeps_local_slots_and_warns(self, setup: str) -> None:
+        limits: set[str] = set()
+        tree = ast.parse(f"{setup}\nq.reverse(); q[-1]('0')")
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == {"eval"}
+        assert limits == {"jit_sequence_work_limit"}
+
     def test_equal_length_choices_share_one_alternate_pass(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
 
