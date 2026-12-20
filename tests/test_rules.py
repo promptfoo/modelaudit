@@ -259,6 +259,16 @@ def test_failed_range_does_not_partially_apply_ignores(tmp_path: Path) -> None:
     assert not config.is_suppressed("S101", "model.pkl")
 
 
+def test_rule_expansion_is_bounded_for_cli_and_files(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="too many codes"):
+        ModelAuditConfig.from_cli_args(suppress=["S1-S50000"])
+
+    config_path = tmp_path / "rules.toml"
+    config_path.write_text('suppress = ["S101"]\n[ignore]\n"*.pkl" = ["S1-S50000"]\n')
+    config = ModelAuditConfig.load(config_path)
+    assert not config.is_suppressed("S101", "model.pkl")
+
+
 def test_all_is_only_valid_in_path_specific_ignores(tmp_path: Path) -> None:
     config_path = tmp_path / "rules.toml"
     config_path.write_text(
