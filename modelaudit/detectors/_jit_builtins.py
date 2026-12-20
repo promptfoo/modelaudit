@@ -614,6 +614,34 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             and self._is_builtins_module(node.value)
         ):
             return node.attr
+        # Canonicalize a tracked list's class before binding aliases. Direct
+        # unbound calls and escaped methods then share the ordinary list paths.
+        instance = None
+        if isinstance(node, ast.Attribute) and node.attr == "__class__":
+            instance = node.value
+        elif isinstance(node, ast.Call) and isinstance(node.func, (ast.Name, ast.Attribute)) and not node.keywords:
+            if len(node.args) == 1 and self._is_builtin_helper(node.func, "type"):
+                instance = node.args[0]
+            elif len(node.args) >= 2 and self._is_builtin_helper(node.func, "getattr"):
+                names = self._constant_strings(node.args[1])
+                if names == {"__class__"}:
+                    instance = node.args[0]
+                elif names == {"list"} and self._is_builtins_module(node.args[0]):
+                    return "list"
+        if instance is not None:
+            # Do not re-evaluate arbitrary constructor chains to discover
+            # a type: each helper probe would repeat the entire inner chain.
+            if isinstance(instance, (ast.List, ast.ListComp)):
+                return "list"
+            if (
+                isinstance(instance, ast.Name)
+                and self._lookup_container_identity(instance.id) in self.mutable_sequence_identities
+            ):
+                return "list"
+            if (
+                saved := self._evaluated_calls[-1].get(instance)
+            ) and saved.return_identity in self.mutable_sequence_identities:
+                return "list"
         if not isinstance(node, ast.Name):
             return None
         marker_prefix = self._builtin_helper_marker_prefix(node.id)
@@ -2830,7 +2858,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         )
         if callback_invoker is not None:
             self.builtins_module_aliases[scope_index].add(f"{callback_invoker_prefix}{callback_invoker}")
-        if builtin_helper is not None:
+        # Every alias adds to later marker scans, including dynamic list classes.
+        if builtin_helper is not None and (
+            builtin_helper != "list" or self._reserve_index_work(len(self.builtins_module_aliases[scope_index]) + 1)
+        ):
             self.builtins_module_aliases[scope_index].add(f"{builtin_helper_prefix}{builtin_helper}")
         if operator_helper is not None:
             self.builtins_module_aliases[scope_index].add(f"{operator_helper_prefix}{operator_helper}")

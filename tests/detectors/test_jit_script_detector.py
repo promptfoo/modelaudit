@@ -9256,7 +9256,14 @@ class TestJITScriptDetector:
 
     @pytest.mark.parametrize(
         "write",
-        ["r = q.insert; r(0, len)", "r = list.insert; r(q, 0, len)", "getattr(q, 'insert')(0, len)"],
+        [
+            "r = q.insert; r(0, len)",
+            "r = list.insert; r(q, 0, len)",
+            "getattr(q, 'insert')(0, len)",
+            "r = type(q).insert; r(q, 0, len)",
+            "cls = q.__class__; r = getattr(cls, 'insert'); r(q, 0, len)",
+            "cls = getattr(q, '__class__'); r = cls.insert; r(q, 0, len)",
+        ],
     )
     def test_escaped_list_write_cannot_silently_hide_a_callback(self, write: str) -> None:
         source = f"q = [len, eval, len]; q = q + [len]; {write}; q[:1] = []; q[1](payload)"
@@ -9269,6 +9276,44 @@ class TestJITScriptDetector:
         tree = ast.parse("q = [len, eval]; r = q.copy; q.insert(0, len); q[:1] = []; q[1](payload)")
         assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == {"eval"}
         assert not limits
+
+    def test_list_class_alias_keeps_direct_calls_precise(self) -> None:
+        prefix = "q = [len, eval]; other = type({}).clear; cls = type(q); cls.insert(q, 0, len); q[:1] = []"
+        for index in (0, 1):
+            limits: set[str] = set()
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(
+                ast.parse(f"{prefix}; q[{index}](payload)"), limits=limits
+            )
+            assert found == ({"eval"} if index else set())
+            assert not limits
+
+    def test_nested_dynamic_constructors_do_not_repeat_type_analysis(self) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        class CountingVisitor(_DangerousBuiltinCallVisitor):
+            reads = 0
+
+            def _resolve_builtin_helper(self, node: ast.AST) -> str | None:
+                self.reads += 1
+                assert self.reads < 256
+                return super()._resolve_builtin_helper(node)
+
+        expression = "type(" * 8 + "q" + ")([])" * 8
+        visitor = CountingVisitor({"eval"}, limits=set())
+        visitor.visit(ast.parse(f"q = (); cls = {expression}; eval(payload)"))
+        assert visitor.findings == {"eval"}
+
+    def test_many_list_class_aliases_share_the_lookup_budget(self) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        limits: set[str] = set()
+        visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=limits)
+        visitor.work.index_entries = 64
+        source = "q = []\n" + "".join(f"alias{i} = type(q)\n" for i in range(32))
+        visitor.visit(ast.parse(source + "eval(payload)"))
+        assert len(visitor.builtins_module_aliases[0]) <= 11
+        assert limits == {"jit_sequence_work_limit"}
+        assert visitor.findings == {"eval"}
 
     def test_unknown_removal_does_not_attribute_a_stale_callback(self) -> None:
         source = "q = [len, eval, len]; q.remove(len); q[1](payload)"
