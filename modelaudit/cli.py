@@ -4119,13 +4119,6 @@ def _analysis_status(metadata: Any) -> str | None:
     return status if isinstance(status, str) else None
 
 
-def _scan_size(size: int) -> str:
-    for divisor, unit in ((1024**3, "GB"), (1024**2, "MB"), (1024, "KB")):
-        if size >= divisor:
-            return f"{size / divisor:.2f} {unit}"
-    return f"{size} bytes"
-
-
 def _append_model_info(output_lines: list[str], model_info: dict[str, Any]) -> None:
     output_lines.extend(["", style_text("  Model Information:", fg="bright_black")])
     for key, label in (
@@ -4168,7 +4161,8 @@ def _append_scan_metrics(results: dict[str, Any], output_lines: list[str], cover
     if "files_scanned" in results and not unanalyzed:
         metric("Files", str(results["files_scanned"]))
     if "bytes_scanned" in results:
-        metric("Size", _scan_size(results["bytes_scanned"]))
+        size = results["bytes_scanned"]
+        metric("Size", _preview_size_text(size) if size > 0 else f"{size} bytes")
     for check in results.get("checks", []):
         if check.get("name") == TOKENIZER_AUDIT_CHECK and check.get("status") == "passed":
             metric(TOKENIZER_AUDIT_CHECK, f"{check.get('location')}: {check.get('message')}")
