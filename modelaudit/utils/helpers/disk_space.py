@@ -51,20 +51,3 @@ def format_bytes(num_bytes: int) -> str:
             return f"{value:.1f} {unit}"
         value /= 1024.0
     return f"{value:.1f} PB"
-
-
-def estimate_model_size(url: str) -> int | None:
-    """Estimate the size of a model based on URL or metadata.
-
-    This is a best-effort estimation. Returns None if size cannot be determined.
-
-    Args:
-        url: URL of the model
-
-    Returns:
-        Estimated size in bytes, or None if cannot estimate
-    """
-    # For now, we'll return None and let the actual implementation
-    # handle size estimation based on the specific source (HF API, cloud storage headers, etc.)
-    # This can be enhanced later with actual API calls
-    return None
