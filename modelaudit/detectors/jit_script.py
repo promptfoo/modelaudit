@@ -19,6 +19,7 @@ import re
 import textwrap
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
 
 from modelaudit.detectors._jit_builtins import (
@@ -71,6 +72,12 @@ def create_jit_finding(**kwargs: Any) -> "JITScriptFinding":
     if "import_" in kwargs:
         kwargs["import"] = kwargs.pop("import_")
     return JITScriptFinding(**kwargs)
+
+
+# Preserve explicit nulls for callers using model_dump(exclude_unset=True).
+_finding = partial(
+    create_jit_finding, pattern=None, framework=None, code_snippet=None, operation=None, builtin=None, import_=None
+)
 
 
 # Dangerous TorchScript operations that can execute arbitrary code
@@ -1216,13 +1223,7 @@ def _unsafe_typed_member_aliases(
             _replay_static_update_items(update, record_item, invalidate_unknown)
 
         reference = _simple_reference_name(call.func)
-        evicted_name = _static_sys_modules_eviction_name(
-            call,
-            set(sys_aliases),
-            set(sys_modules_aliases),
-            set(sys_modules_pop_aliases),
-            set(sys_modules_clear_aliases),
-        )
+        evicted_name = module_aliases.eviction(call)
         if evicted_name is not None:
             invalidate_cached_typed_identity(evicted_name)
             return
@@ -8207,37 +8208,6 @@ def _static_getattr_member_name(node: ast.AST) -> str | None:
     return member_name if len(member_name) <= 256 else None
 
 
-def _static_sys_modules_eviction_name(
-    call: ast.Call,
-    sys_aliases: set[str],
-    modules_aliases: set[str],
-    pop_aliases: set[str],
-    clear_aliases: set[str],
-) -> str | None:
-    if isinstance(call.func, ast.Name):
-        if call.func.id in clear_aliases:
-            return "*"
-        if call.func.id in pop_aliases and (module_node := _static_call_argument(call, 0)) is not None:
-            return _static_getattr_member_name(module_node)
-        return None
-    if not isinstance(call.func, ast.Attribute):
-        return None
-    is_modules_mapping = (isinstance(call.func.value, ast.Name) and call.func.value.id in modules_aliases) or (
-        isinstance(call.func.value, ast.Attribute)
-        and call.func.value.attr == "modules"
-        and isinstance(call.func.value.value, ast.Name)
-        and call.func.value.value.id in sys_aliases
-    )
-    if not is_modules_mapping:
-        return None
-    if call.func.attr == "clear":
-        return "*"
-    module_node = _static_call_argument(call, 0)
-    if call.func.attr not in {"pop", "__delitem__"} or module_node is None:
-        return None
-    return _static_getattr_member_name(module_node)
-
-
 def _static_call_argument(call: ast.Call, position: int, keyword: str | None = None) -> ast.AST | None:
     if position < len(call.args):
         argument = call.args[position]
@@ -8277,70 +8247,26 @@ def _deterministic_named_expressions(
     )
 
 
-def _prior_deterministic_named_expressions(
-    expression: ast.AST,
-    call: ast.Call,
-    *,
-    eager_generator_consumers: dict[str, str] | None = None,
-) -> list[ast.NamedExpr]:
-    call_position = (getattr(call, "lineno", 0), getattr(call, "col_offset", 0))
-    return [
-        node
-        for node in _deterministic_named_expressions(
-            expression,
-            eager_generator_consumers=eager_generator_consumers,
-        )
-        if (
-            getattr(node, "end_lineno", getattr(node, "lineno", 0)),
-            getattr(node, "end_col_offset", getattr(node, "col_offset", 0)),
-        )
-        <= call_position
-    ]
+def _unpacked_targets(target: ast.AST, value: ast.AST) -> Iterator[tuple[ast.AST, ast.AST]]:
+    """Replay exact unpacking left to right. Starred or mismatched targets lose their aliases."""
+    pending = [(target, value)]
+    while pending:
+        target, value = pending.pop()
+        if isinstance(target, ast.Starred):
+            pending.append((target.value, ast.Constant(value=None)))
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
+                pending.extend(zip(reversed(target.elts), reversed(value.elts), strict=True))
+            else:
+                pending.extend((item, ast.Constant(value=None)) for item in reversed(target.elts))
+        else:
+            yield target, value
 
 
-def _reload_aliases_before_call(
-    expression: ast.AST,
-    call: ast.Call,
-    aliases_before: frozenset[str],
-    importlib_aliases: set[str],
-    *,
-    eager_generator_consumers: dict[str, str] | None = None,
-) -> frozenset[str]:
-    aliases = set(aliases_before)
-    for named_expression in _prior_deterministic_named_expressions(
-        expression,
-        call,
-        eager_generator_consumers=eager_generator_consumers,
-    ):
-        reference = _simple_reference_name(named_expression.value)
-        aliases.discard(named_expression.target.id)
-        if reference in aliases or (
-            reference is not None
-            and reference.endswith(".reload")
-            and reference.removesuffix(".reload") in importlib_aliases
-        ):
-            aliases.add(named_expression.target.id)
-    return frozenset(aliases)
-
-
-def _name_aliases_before_call(
-    expression: ast.AST,
-    call: ast.Call,
-    aliases_before: Mapping[str, _ContainerValue],
-    *,
-    eager_generator_consumers: dict[str, str] | None = None,
-) -> dict[str, _ContainerValue]:
-    aliases = dict(aliases_before)
-    for named_expression in _prior_deterministic_named_expressions(
-        expression,
-        call,
-        eager_generator_consumers=eager_generator_consumers,
-    ):
-        value = aliases.get(named_expression.value.id) if isinstance(named_expression.value, ast.Name) else None
-        aliases.pop(named_expression.target.id, None)
-        if value is not None:
-            aliases[named_expression.target.id] = value
-    return aliases
+def _alias_bindings(assignment: ast.AST, source: ast.AST) -> Iterator[tuple[str, ast.AST]]:
+    for item, value in _unpacked_targets(assignment, source):
+        if isinstance(item, ast.Name):
+            yield item.id, value
 
 
 class _ModuleAliases(NamedTuple):
@@ -8356,53 +8282,91 @@ class _ModuleAliases(NamedTuple):
     def bind(
         self,
         target: ast.AST,
-        value: ast.AST,
+        source: ast.AST,
         before: "_ModuleAliases",
         *,
         dotted_importlib: bool = False,
     ) -> None:
-        if isinstance(target, ast.Name):
+        for name, value in _alias_bindings(target, source):
             reference = _simple_reference_name(value) if dotted_importlib else None
             for names in self:
-                names.discard(target.id)
+                names.discard(name)
             if isinstance(value, ast.Name):
                 for previous, names in zip(before, self, strict=True):
                     if value.id in previous:
-                        names.add(target.id)
+                        names.add(name)
                         break
             elif _is_sys_modules_mapping(value, before.sys, before.modules):
-                self.modules.add(target.id)
+                self.modules.add(name)
             elif isinstance(value, ast.Attribute) and value.attr in {"pop", "__delitem__", "clear"}:
                 if _is_sys_modules_mapping(value.value, before.sys, before.modules):
                     names = self.clear if value.attr == "clear" else self.pop
-                    names.add(target.id)
+                    names.add(name)
             elif reference in before.importlib:
-                self.importlib.add(target.id)
-        elif (
-            isinstance(target, (ast.Tuple, ast.List))
-            and isinstance(value, (ast.Tuple, ast.List))
-            and len(target.elts) == len(value.elts)
-        ):
-            for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                self.bind(target_item, value_item, before, dotted_importlib=dotted_importlib)
+                self.importlib.add(name)
+
+    def eviction(self, call: ast.Call) -> str | None:
+        if isinstance(call.func, ast.Name):
+            if call.func.id in self.clear:
+                return "*"
+            if call.func.id not in self.pop:
+                return None
+        elif isinstance(call.func, ast.Attribute) and _is_sys_modules_mapping(call.func.value, self.sys, self.modules):
+            if call.func.attr == "clear":
+                return "*"
+            if call.func.attr not in {"pop", "__delitem__"}:
+                return None
         else:
-            _module_alias_clearer(*self)(target)
+            return None
+        argument = _static_call_argument(call, 0)
+        return _static_getattr_member_name(argument) if argument is not None else None
 
 
-def _module_helper_aliases_before_call(
-    expression: ast.AST,
-    call: ast.Call,
-    before: _ModuleAliases,
-    *,
-    eager_generator_consumers: dict[str, str] | None = None,
-) -> _ModuleAliases:
-    active = before.snapshot()
-    for named_expression in _prior_deterministic_named_expressions(
-        expression, call, eager_generator_consumers=eager_generator_consumers
-    ):
-        # Each walrus resolves against the live aliases after clearing its target.
-        active.bind(named_expression.target, named_expression.value, active)
-    return active
+class _CallBindings:
+    """Replay only assignments known to execute before this call, in source order."""
+
+    def __init__(self, assignments: list[ast.NamedExpr], call: ast.Call) -> None:
+        call_position = (getattr(call, "lineno", 0), getattr(call, "col_offset", 0))
+        self.prior = [
+            node
+            for node in assignments
+            if (
+                getattr(node, "end_lineno", getattr(node, "lineno", 0)),
+                getattr(node, "end_col_offset", getattr(node, "col_offset", 0)),
+            )
+            <= call_position
+        ]
+
+    def names(self, before: Mapping[str, _ContainerValue]) -> dict[str, _ContainerValue]:
+        aliases = dict(before)
+        for node in self.prior:
+            value = aliases.get(node.value.id) if isinstance(node.value, ast.Name) else None
+            if value is None:
+                aliases.pop(node.target.id, None)
+            else:
+                aliases[node.target.id] = value
+        return aliases
+
+    def modules(self, before: _ModuleAliases, reload_before: frozenset[str]) -> tuple[_ModuleAliases, set[str]]:
+        active = before.snapshot()
+        for node in self.prior:
+            # Each walrus resolves against the live aliases after clearing its target.
+            active.bind(node.target, node.value, active)
+        # Reload bindings depend on the resulting importlib names.
+        reloads = set(reload_before)
+        for node in self.prior:
+            reference = _simple_reference_name(node.value)
+            reloads.discard(node.target.id)
+            if _is_reload(reference, reloads, active):
+                reloads.add(node.target.id)
+        return active, reloads
+
+
+def _is_reload(reference: str | None, reloads: Collection[str], modules: _ModuleAliases) -> bool:
+    return reference is not None and (
+        reference in reloads
+        or (reference.endswith(".reload") and reference.removesuffix(".reload") in modules.importlib)
+    )
 
 
 def _line_calls_priority_alias(code_line: bytes, aliases: frozenset[bytes]) -> bool:
@@ -9660,20 +9624,15 @@ def _embedded_python_analysis_incomplete_finding(
     if candidates_count is not None:
         details["candidate_snippets"] = candidates_count
 
-    return create_jit_finding(
+    return _finding(
         message=message,
         severity="INFO",
         context=context,
-        pattern=None,
         recommendation="Treat JIT/embedded Python coverage as inconclusive and review the model source.",
         confidence=1.0,
         details=details,
         framework=framework,
-        code_snippet=None,
         type="analysis_incomplete",
-        operation=None,
-        builtin=None,
-        import_=None,
     )
 
 
@@ -9945,29 +9904,14 @@ def _update_compact_runpy_aliases(
     *,
     for_suppression: bool = False,
 ) -> None:
-    def clear_target(target: ast.AST) -> None:
-        if isinstance(target, ast.Name):
-            runpy_aliases.discard(target.id)
-        elif isinstance(target, ast.Starred):
-            clear_target(target.value)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            for element in target.elts:
-                clear_target(element)
+    clear_target = _module_alias_clearer(runpy_aliases)
 
-    def bind_target(target: ast.AST, value: ast.AST, aliases_before: frozenset[str]) -> None:
-        if isinstance(target, ast.Name):
+    def bind_target(target: ast.AST, source: ast.AST, aliases_before: frozenset[str]) -> None:
+        for name, value in _alias_bindings(target, source):
             source_is_alias = isinstance(value, ast.Name) and value.id in aliases_before
-            runpy_aliases.discard(target.id)
+            runpy_aliases.discard(name)
             if source_is_alias:
-                runpy_aliases.add(target.id)
-        elif isinstance(target, ast.Starred):
-            clear_target(target.value)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_target(target_item, value_item, aliases_before)
-            else:
-                clear_target(target)
+                runpy_aliases.add(name)
 
     aliases_before = frozenset(runpy_aliases)
     condition_is_unknown = not isinstance(statement, ast.If) or _static_late_truth_value(statement.test) is None
@@ -10849,27 +10793,19 @@ def _reload_target_handlers(
 
     def bind_reload_target(
         target: ast.AST,
-        value: ast.AST,
+        source: ast.AST,
         aliases_before: frozenset[str],
         importlib_before: Collection[str],
     ) -> None:
-        if isinstance(target, ast.Name):
+        for name, value in _alias_bindings(target, source):
             reference = _simple_reference_name(value)
-            reload_aliases.discard(target.id)
+            reload_aliases.discard(name)
             if reference in aliases_before or (
                 reference is not None
                 and reference.endswith(".reload")
                 and reference.removesuffix(".reload") in importlib_before
             ):
-                reload_aliases.add(target.id)
-        elif isinstance(target, ast.Starred):
-            clear_reload_target(target.value)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_reload_target(target_item, value_item, aliases_before, importlib_before)
-            else:
-                clear_reload_target(target)
+                reload_aliases.add(name)
 
     return clear_reload_target, bind_reload_target
 
@@ -10969,37 +10905,19 @@ def _compact_snippet_runpy_print_overwrite_calls(
         if module_name in {"runpy", None}:
             cached_runpy_id = None
 
-    def bind_runpy_target(target: ast.AST, value: ast.AST, aliases_before: Mapping[str, int]) -> None:
-        if isinstance(target, ast.Name):
+    def bind_runpy_target(target: ast.AST, source: ast.AST, aliases_before: Mapping[str, int]) -> None:
+        for name, value in _alias_bindings(target, source):
             module_id = aliases_before.get(value.id) if isinstance(value, ast.Name) else None
-            runpy_alias_ids.pop(target.id, None)
+            runpy_alias_ids.pop(name, None)
             if module_id is not None:
-                runpy_alias_ids[target.id] = module_id
-        elif isinstance(target, ast.Starred):
-            bind_runpy_target(target.value, ast.Constant(value=None), aliases_before)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_runpy_target(target_item, value_item, aliases_before)
-            else:
-                for target_item in target.elts:
-                    bind_runpy_target(target_item, ast.Constant(value=None), aliases_before)
+                runpy_alias_ids[name] = module_id
 
-    def bind_mapping_target(target: ast.AST, value: ast.AST, aliases_before: Mapping[str, int]) -> None:
-        if isinstance(target, ast.Name):
+    def bind_mapping_target(target: ast.AST, source: ast.AST, aliases_before: Mapping[str, int]) -> None:
+        for name, value in _alias_bindings(target, source):
             module_id = runpy_mapping_id(value, aliases_before)
-            mapping_aliases.pop(target.id, None)
+            mapping_aliases.pop(name, None)
             if module_id is not None:
-                mapping_aliases[target.id] = module_id
-        elif isinstance(target, ast.Starred):
-            bind_mapping_target(target.value, ast.Constant(value=None), aliases_before)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_mapping_target(target_item, value_item, aliases_before)
-            else:
-                for target_item in target.elts:
-                    bind_mapping_target(target_item, ast.Constant(value=None), aliases_before)
+                mapping_aliases[name] = module_id
 
     def record_assignment_target(target: ast.AST, value: ast.AST) -> None:
         if isinstance(target, ast.Starred):
@@ -11066,8 +10984,9 @@ def _compact_snippet_runpy_print_overwrite_calls(
                 clear_module_helper_target(ast.Name(id=local_name))
                 if alias.name == "modules":
                     sys_modules_aliases.add(local_name)
-        elif isinstance(statement, ast.Assign):
-            for target in statement.targets:
+        elif isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value is not None:
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            for target in targets:
                 bind_runpy_target(target, statement.value, runpy_alias_ids_before)
                 bind_mapping_target(target, statement.value, mapping_aliases_before)
                 module_aliases.bind(target, statement.value, module_aliases_before, dotted_importlib=True)
@@ -11076,20 +10995,6 @@ def _compact_snippet_runpy_print_overwrite_calls(
                 _invalidate_sys_modules_assignment(
                     target, module_aliases_before.sys, module_aliases_before.modules, invalidate_cached_runpy_name
                 )
-        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
-            bind_runpy_target(statement.target, statement.value, runpy_alias_ids_before)
-            bind_mapping_target(statement.target, statement.value, mapping_aliases_before)
-            module_aliases.bind(statement.target, statement.value, module_aliases_before, dotted_importlib=True)
-            bind_reload_target(
-                statement.target,
-                statement.value,
-                reload_aliases_before,
-                module_aliases_before.importlib,
-            )
-            record_assignment_target(statement.target, statement.value)
-            _invalidate_sys_modules_assignment(
-                statement.target, module_aliases_before.sys, module_aliases_before.modules, invalidate_cached_runpy_name
-            )
         elif isinstance(statement, ast.Delete):
             for target in statement.targets:
                 if isinstance(target, ast.Name):
@@ -11166,29 +11071,15 @@ def _compact_snippet_runpy_print_overwrite_calls(
             expression_mapping_aliases = (
                 mapping_aliases_before if isinstance(statement, ast.Assign) else mapping_aliases
             )
+            assignments = _deterministic_named_expressions(value)
             for node in _deterministically_executed_expression_calls(value):
                 reference = _simple_reference_name(node.func)
-                active_runpy_alias_ids = _name_aliases_before_call(value, node, expression_runpy_alias_ids)
-                active_mapping_aliases = _name_aliases_before_call(value, node, expression_mapping_aliases)
-                (
-                    active_sys_aliases,
-                    active_sys_modules_aliases,
-                    active_sys_modules_pop_aliases,
-                    active_sys_modules_clear_aliases,
-                    active_importlib_aliases,
-                ) = _module_helper_aliases_before_call(
-                    value,
-                    node,
-                    module_aliases_before,
-                )
-                active_reload_aliases = _reload_aliases_before_call(
-                    value,
-                    node,
-                    reload_aliases_before,
-                    set(active_importlib_aliases),
-                )
+                bindings = _CallBindings(assignments, node)
+                active_runpy_alias_ids = bindings.names(expression_runpy_alias_ids)
+                active_mapping_aliases = bindings.names(expression_mapping_aliases)
+                active_modules, active_reload_aliases = bindings.modules(module_aliases_before, reload_aliases_before)
                 if _invalidate_sys_modules_update(
-                    node, active_sys_aliases, active_sys_modules_aliases, invalidate_cached_runpy_name
+                    node, active_modules.sys, active_modules.modules, invalidate_cached_runpy_name
                 ):
                     continue
                 if (
@@ -11209,24 +11100,11 @@ def _compact_snippet_runpy_print_overwrite_calls(
                     (reload_argument := _static_call_argument(node, 0, "module")) is not None
                     and isinstance(reload_argument, ast.Name)
                     and (module_id := active_runpy_alias_ids.get(reload_argument.id)) is not None
-                    and (
-                        reference in active_reload_aliases
-                        or (
-                            reference is not None
-                            and reference.endswith(".reload")
-                            and reference.removesuffix(".reload") in active_importlib_aliases
-                        )
-                    )
+                    and _is_reload(reference, active_reload_aliases, active_modules)
                 ):
                     invalidate_module(module_id)
                     continue
-                evicted_name = _static_sys_modules_eviction_name(
-                    node,
-                    set(active_sys_aliases),
-                    set(active_sys_modules_aliases),
-                    set(active_sys_modules_pop_aliases),
-                    set(active_sys_modules_clear_aliases),
-                )
+                evicted_name = active_modules.eviction(node)
                 if evicted_name in {"runpy", "*"}:
                     cached_runpy_id = None
                     continue
@@ -11280,7 +11158,7 @@ def _compact_snippet_runpy_print_overwrite_calls(
                         suppressed_calls.add((f"runpy.{node.func.attr}", "S108"))
                     elif node.func.attr in _RUNPY_PRIORITY_MEMBER_NAMES:
                         unsafe_called_members.add(node.func.attr)
-            for named_expression in _deterministic_named_expressions(value):
+            for named_expression in assignments:
                 module_aliases.bind(
                     named_expression.target, named_expression.value, module_aliases_before, dotted_importlib=True
                 )
@@ -11457,16 +11335,11 @@ def _compact_snippet_captured_runpy_high_risk_calls(
     dangerous_calls: set[tuple[str, str]] = set()
 
     def clear_captured_target(target: ast.AST) -> None:
-        if isinstance(target, ast.Name):
-            captured_members.pop(target.id, None)
-        elif isinstance(target, ast.Starred):
-            clear_captured_target(target.value)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            for element in target.elts:
-                clear_captured_target(element)
+        for name in _assignment_target_names(target):
+            captured_members.pop(name, None)
 
-    def bind_captured_target(target: ast.AST, value: ast.AST, lineno: int) -> None:
-        if isinstance(target, ast.Name):
+    def bind_captured_target(target: ast.AST, source: ast.AST, lineno: int) -> None:
+        for name, value in _alias_bindings(target, source):
             captured: tuple[str, int] | None = None
             if (
                 isinstance(value, ast.Attribute)
@@ -11477,17 +11350,9 @@ def _compact_snippet_captured_runpy_high_risk_calls(
                 captured = (value.attr, lineno)
             elif isinstance(value, ast.Name):
                 captured = captured_members.get(value.id)
-            captured_members.pop(target.id, None)
+            captured_members.pop(name, None)
             if captured is not None:
-                captured_members[target.id] = captured
-        elif isinstance(target, ast.Starred):
-            clear_captured_target(target.value)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_captured_target(target_item, value_item, lineno)
-            else:
-                clear_captured_target(target)
+                captured_members[name] = captured
 
     parents, executed_statement_ids = _compact_module_scope_context(tree)
 
@@ -11935,20 +11800,22 @@ def _compact_snippet_typed_print_overwrite_replay(
             },
         }
 
-    def expression_eager_generator_consumer_aliases(expression: ast.AST) -> dict[str, str]:
+    def expression_bindings(expression: ast.AST) -> tuple[dict[str, str], list[ast.NamedExpr]]:
         consumers = active_eager_generator_consumer_aliases()
+        if not any(isinstance(node, ast.NamedExpr) for node in ast.walk(expression)):
+            return consumers, []
         aliases_before = dict.fromkeys(active_print_builtins_aliases | eager_builtins_aliases, True)
+        assignments = _deterministic_named_expressions(expression, eager_generator_consumers=consumers)
         for node in ast.walk(expression):
             if not isinstance(node, ast.Call):
                 continue
-            active_aliases = _name_aliases_before_call(
-                expression,
-                node,
-                aliases_before,
-                eager_generator_consumers=consumers,
-            )
+            active_aliases = _CallBindings(assignments, node).names(aliases_before)
+            # Only a new consumer can make another generator execute.
+            before = len(consumers)
             consumers.update(active_eager_generator_consumer_aliases(active_aliases))
-        return consumers
+            if len(consumers) != before:
+                assignments = _deterministic_named_expressions(expression, eager_generator_consumers=consumers)
+        return consumers, assignments
 
     def is_conditionally_evaluated_typed_call(node: ast.AST) -> bool:
         def generator_reaches_node_unconditionally(generator_expression: ast.GeneratorExp) -> bool:
@@ -11979,11 +11846,10 @@ def _compact_snippet_typed_print_overwrite_replay(
                 expression: ast.AST = outer_call
                 while expression in parents and not isinstance(parents[expression], ast.stmt):
                     expression = parents[expression]
-                active_builtins_aliases: Collection[str] = _name_aliases_before_call(
-                    expression,
-                    outer_call,
-                    dict.fromkeys(active_print_builtins_aliases, True),
-                    eager_generator_consumers=expression_eager_generator_consumer_aliases(expression),
+                _, assignments = expression_bindings(expression)
+                bindings = _CallBindings(assignments, outer_call)
+                active_builtins_aliases: Collection[str] = bindings.names(
+                    dict.fromkeys(active_print_builtins_aliases, True)
                 ).keys()
             else:
                 active_builtins_aliases = ()
@@ -12265,103 +12131,59 @@ def _compact_snippet_typed_print_overwrite_replay(
         record_member(owner, member_name, value, conditional=conditional)
 
     def record_assignment_target(
-        target: ast.AST,
-        value: ast.AST,
+        assignment: ast.AST,
+        source: ast.AST,
         aliases_before: Mapping[str, tuple[str, int]],
         mapping_aliases_before: Mapping[str, tuple[str, int]],
-        target_builtins_aliases: set[str] | None = None,
-        target_builtins_mapping_aliases: set[str] | None = None,
-        value_builtins_aliases: frozenset[str] | None = None,
-        value_builtins_mapping_aliases: frozenset[str] | None = None,
+        target_builtins_aliases: set[str],
+        target_builtins_mapping_aliases: set[str],
+        value_builtins_aliases: frozenset[str],
+        value_builtins_mapping_aliases: frozenset[str],
     ) -> None:
-        if target_builtins_aliases is None:
-            target_builtins_aliases = set(active_print_builtins_aliases)
-        if target_builtins_mapping_aliases is None:
-            target_builtins_mapping_aliases = set(builtins_mapping_aliases)
-        if value_builtins_aliases is None:
-            value_builtins_aliases = frozenset(active_print_builtins_aliases)
-        if value_builtins_mapping_aliases is None:
-            value_builtins_mapping_aliases = frozenset(builtins_mapping_aliases)
-
-        if (
-            isinstance(target, ast.Attribute)
-            and isinstance(target.value, ast.Name)
-            and target.value.id in target_builtins_aliases
-        ):
-            record_builtins_helper_assignment(target.attr, value)
-        elif isinstance(target, ast.Subscript) and is_builtins_mapping_with_aliases(
-            target.value,
-            target_builtins_aliases,
-            target_builtins_mapping_aliases,
-        ):
-            record_builtins_helper_assignment(
-                _static_getattr_member_name(target.slice),
-                value,
-                conditional=mapping_expression_is_uncertain(target.value),
-            )
-        elif isinstance(target, ast.Name):
-            aliases_builtins_object = isinstance(value, ast.Name) and value.id in value_builtins_aliases
-            aliases_builtins_mapping = is_builtins_mapping_with_aliases(
-                value,
-                value_builtins_aliases,
-                value_builtins_mapping_aliases,
-            )
-            target_builtins_aliases.discard(target.id)
-            target_builtins_mapping_aliases.discard(target.id)
-            if aliases_builtins_object:
-                target_builtins_aliases.add(target.id)
-            if aliases_builtins_mapping:
-                target_builtins_mapping_aliases.add(target.id)
-        elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
-            record_attribute(aliases_before.get(target.value.id), target.attr, value)
-        elif isinstance(target, ast.Subscript):
-            owner = owner_name(target.value, mapping_aliases_before, aliases_before)
-            member_name = _static_getattr_member_name(target.slice)
-            if owner is not None and member_name is None:
-                safe_members.difference_update({member for member in safe_members if member[0] == owner})
-                deleted_members.difference_update({member for member in deleted_members if member[0] == owner})
-            else:
-                record_member(
-                    owner,
-                    member_name,
+        for target, value in _unpacked_targets(assignment, source):
+            if (
+                isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id in target_builtins_aliases
+            ):
+                record_builtins_helper_assignment(target.attr, value)
+            elif isinstance(target, ast.Subscript) and is_builtins_mapping_with_aliases(
+                target.value,
+                target_builtins_aliases,
+                target_builtins_mapping_aliases,
+            ):
+                record_builtins_helper_assignment(
+                    _static_getattr_member_name(target.slice),
                     value,
                     conditional=mapping_expression_is_uncertain(target.value),
                 )
-        elif isinstance(target, ast.Starred):
-            record_assignment_target(
-                target.value,
-                ast.Constant(value=None),
-                aliases_before,
-                mapping_aliases_before,
-                target_builtins_aliases,
-                target_builtins_mapping_aliases,
-                value_builtins_aliases,
-                value_builtins_mapping_aliases,
-            )
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    record_assignment_target(
-                        target_item,
-                        value_item,
-                        aliases_before,
-                        mapping_aliases_before,
-                        target_builtins_aliases,
-                        target_builtins_mapping_aliases,
-                        value_builtins_aliases,
-                        value_builtins_mapping_aliases,
-                    )
-            else:
-                for target_item in target.elts:
-                    record_assignment_target(
-                        target_item,
-                        ast.Constant(value=None),
-                        aliases_before,
-                        mapping_aliases_before,
-                        target_builtins_aliases,
-                        target_builtins_mapping_aliases,
-                        value_builtins_aliases,
-                        value_builtins_mapping_aliases,
+            elif isinstance(target, ast.Name):
+                aliases_builtins_object = isinstance(value, ast.Name) and value.id in value_builtins_aliases
+                aliases_builtins_mapping = is_builtins_mapping_with_aliases(
+                    value,
+                    value_builtins_aliases,
+                    value_builtins_mapping_aliases,
+                )
+                target_builtins_aliases.discard(target.id)
+                target_builtins_mapping_aliases.discard(target.id)
+                if aliases_builtins_object:
+                    target_builtins_aliases.add(target.id)
+                if aliases_builtins_mapping:
+                    target_builtins_mapping_aliases.add(target.id)
+            elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+                record_attribute(aliases_before.get(target.value.id), target.attr, value)
+            elif isinstance(target, ast.Subscript):
+                owner = owner_name(target.value, mapping_aliases_before, aliases_before)
+                member_name = _static_getattr_member_name(target.slice)
+                if owner is not None and member_name is None:
+                    safe_members.difference_update({member for member in safe_members if member[0] == owner})
+                    deleted_members.difference_update({member for member in deleted_members if member[0] == owner})
+                else:
+                    record_member(
+                        owner,
+                        member_name,
+                        value,
+                        conditional=mapping_expression_is_uncertain(target.value),
                     )
 
     def invalidate_owner_state(owner: tuple[str, int]) -> None:
@@ -12401,16 +12223,12 @@ def _compact_snippet_typed_print_overwrite_replay(
     ) -> None:
         payload = ast.Tuple(elts=[*call.args, *(keyword.value for keyword in call.keywords)])
         eager_generator_consumers = active_eager_generator_consumer_aliases()
+        assignments = _deterministic_named_expressions(payload, eager_generator_consumers=eager_generator_consumers)
         for nested_call in _deterministically_executed_expression_calls(
             payload,
             eager_generator_consumers=eager_generator_consumers,
         ):
-            aliases_before_call = _name_aliases_before_call(
-                payload,
-                nested_call,
-                active_aliases,
-                eager_generator_consumers=eager_generator_consumers,
-            )
+            aliases_before_call = _CallBindings(assignments, nested_call).names(active_aliases)
             record_typed_call(nested_call, aliases_before_call)
 
     def record_builtins_helper_assignment(
@@ -12561,21 +12379,12 @@ def _compact_snippet_typed_print_overwrite_replay(
             else:
                 aliases.discard(name)
 
-    def bind_safe_print_alias(target: ast.AST, value: ast.AST) -> None:
-        if isinstance(target, ast.Name):
+    def bind_safe_print_alias(target: ast.AST, source: ast.AST) -> None:
+        for name, value in _alias_bindings(target, source):
             is_safe_alias = is_safe_print_value(value)
-            safe_print_aliases.discard(target.id)
+            safe_print_aliases.discard(name)
             if is_safe_alias:
-                safe_print_aliases.add(target.id)
-        elif isinstance(target, ast.Starred):
-            bind_safe_print_alias(target.value, ast.Constant(value=None))
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_safe_print_alias(target_item, value_item)
-            else:
-                for target_item in target.elts:
-                    bind_safe_print_alias(target_item, ast.Constant(value=None))
+                safe_print_aliases.add(name)
 
     def clear_local_helper_alias(name: str) -> None:
         vars_helper_aliases.discard(name)
@@ -12592,24 +12401,15 @@ def _compact_snippet_typed_print_overwrite_replay(
 
     def bind_typed_alias(
         target: ast.AST,
-        value: ast.AST,
+        source: ast.AST,
         aliases_before: Mapping[str, tuple[str, int]] | None = None,
     ) -> None:
         current_aliases = typed_aliases if aliases_before is None else aliases_before
-        if isinstance(target, ast.Name):
+        for name, value in _alias_bindings(target, source):
             identity = current_aliases.get(_simple_reference_name(value) or "")
-            typed_aliases.pop(target.id, None)
+            typed_aliases.pop(name, None)
             if identity is not None:
-                typed_aliases[target.id] = identity
-        elif isinstance(target, ast.Starred):
-            bind_typed_alias(target.value, ast.Constant(value=None), current_aliases)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_typed_alias(target_item, value_item, current_aliases)
-            else:
-                for target_item in target.elts:
-                    bind_typed_alias(target_item, ast.Constant(value=None), current_aliases)
+                typed_aliases[name] = identity
 
     def typed_member_callable_value(
         value: ast.AST,
@@ -12636,7 +12436,7 @@ def _compact_snippet_typed_print_overwrite_replay(
 
     def bind_typed_member_callable_alias(
         target: ast.AST,
-        value: ast.AST,
+        source: ast.AST,
         member_aliases_before: Mapping[str, _TypedMemberCallableValue] | None = None,
         module_aliases_before: Mapping[str, tuple[str, int]] | None = None,
     ) -> None:
@@ -12644,35 +12444,11 @@ def _compact_snippet_typed_print_overwrite_replay(
             typed_member_callable_aliases if member_aliases_before is None else member_aliases_before
         )
         current_module_aliases = typed_aliases if module_aliases_before is None else module_aliases_before
-        if isinstance(target, ast.Name):
+        for name, value in _alias_bindings(target, source):
             member = typed_member_callable_value(value, current_member_aliases, current_module_aliases)
-            typed_member_callable_aliases.pop(target.id, None)
+            typed_member_callable_aliases.pop(name, None)
             if member:
-                typed_member_callable_aliases[target.id] = member
-        elif isinstance(target, ast.Starred):
-            bind_typed_member_callable_alias(
-                target.value,
-                ast.Constant(value=None),
-                current_member_aliases,
-                current_module_aliases,
-            )
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
-                for target_item, value_item in zip(target.elts, value.elts, strict=True):
-                    bind_typed_member_callable_alias(
-                        target_item,
-                        value_item,
-                        current_member_aliases,
-                        current_module_aliases,
-                    )
-            else:
-                for target_item in target.elts:
-                    bind_typed_member_callable_alias(
-                        target_item,
-                        ast.Constant(value=None),
-                        current_member_aliases,
-                        current_module_aliases,
-                    )
+                typed_member_callable_aliases[name] = member
 
     def merge_uncertain_typed_member_callable_alias(
         target: ast.AST,
@@ -13271,12 +13047,13 @@ def _compact_snippet_typed_print_overwrite_replay(
             clear_module_helper_target(ast.Name(id=statement.name))
             reload_aliases.discard(statement.name)
             clear_local_helper_alias(statement.name)
-        elif isinstance(statement, ast.Assign):
+        elif isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value is not None:
             target_builtins_aliases = set(active_print_builtins_aliases)
             target_builtins_mapping_aliases = set(builtins_mapping_aliases)
             value_builtins_aliases = frozenset(active_print_builtins_aliases)
             value_builtins_mapping_aliases = frozenset(builtins_mapping_aliases)
-            for target in statement.targets:
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            for target in targets:
                 bind_typed_alias(target, statement.value, typed_aliases_before)
                 bind_typed_member_callable_alias(
                     target,
@@ -13304,40 +13081,9 @@ def _compact_snippet_typed_print_overwrite_replay(
                     bind_builtins_mapping_alias(target.id, statement.value)
                 module_aliases.bind(target, statement.value, module_aliases_before)
                 bind_reload_target(target, statement.value, reload_aliases_before, module_aliases_before.importlib)
-                bind_mapping_alias(target, statement.value, mapping_aliases_before)
-        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
-            bind_typed_alias(statement.target, statement.value, typed_aliases_before)
-            bind_typed_member_callable_alias(
-                statement.target,
-                statement.value,
-                typed_member_callable_aliases_before,
-                typed_aliases_before,
-            )
-            record_helper_shadow(statement.target, statement.value)
-            record_assignment_target(
-                statement.target,
-                statement.value,
-                typed_aliases_before,
-                mapping_aliases_before,
-            )
-            bind_safe_print_alias(statement.target, statement.value)
-            _invalidate_sys_modules_assignment(
-                statement.target,
-                module_aliases_before.sys,
-                module_aliases_before.modules,
-                invalidate_cached_module_name,
-            )
-            if isinstance(statement.target, ast.Name):
-                bind_local_helper_alias(statement.target.id, statement.value)
-                bind_builtins_mapping_alias(statement.target.id, statement.value)
-            module_aliases.bind(statement.target, statement.value, module_aliases_before)
-            bind_reload_target(
-                statement.target,
-                statement.value,
-                reload_aliases_before,
-                module_aliases_before.importlib,
-            )
-            bind_mapping_alias(statement.target, statement.value)
+                bind_mapping_alias(
+                    target, statement.value, mapping_aliases_before if isinstance(statement, ast.Assign) else None
+                )
         elif isinstance(statement, ast.Delete):
             for target in statement.targets:
                 if (
@@ -13427,49 +13173,17 @@ def _compact_snippet_typed_print_overwrite_replay(
             expression_mapping_aliases = (
                 mapping_aliases_before if isinstance(statement, (ast.Assign, ast.AnnAssign)) else mapping_aliases
             )
-            eager_generator_consumers = expression_eager_generator_consumer_aliases(value)
+            eager_generator_consumers, assignments = expression_bindings(value)
             for node in _deterministically_executed_expression_calls(
                 value,
                 eager_generator_consumers=eager_generator_consumers,
             ):
                 reference = _simple_reference_name(node.func)
-                active_typed_aliases = _name_aliases_before_call(
-                    value,
-                    node,
-                    expression_typed_aliases,
-                    eager_generator_consumers=eager_generator_consumers,
-                )
-                active_typed_member_callable_aliases = _name_aliases_before_call(
-                    value,
-                    node,
-                    expression_typed_member_callable_aliases,
-                    eager_generator_consumers=eager_generator_consumers,
-                )
-                active_mapping_aliases = _name_aliases_before_call(
-                    value,
-                    node,
-                    expression_mapping_aliases,
-                    eager_generator_consumers=eager_generator_consumers,
-                )
-                (
-                    active_sys_aliases,
-                    active_sys_modules_aliases,
-                    active_sys_modules_pop_aliases,
-                    active_sys_modules_clear_aliases,
-                    active_importlib_aliases,
-                ) = _module_helper_aliases_before_call(
-                    value,
-                    node,
-                    module_aliases_before,
-                    eager_generator_consumers=eager_generator_consumers,
-                )
-                active_reload_aliases = _reload_aliases_before_call(
-                    value,
-                    node,
-                    reload_aliases_before,
-                    set(active_importlib_aliases),
-                    eager_generator_consumers=eager_generator_consumers,
-                )
+                bindings = _CallBindings(assignments, node)
+                active_typed_aliases = bindings.names(expression_typed_aliases)
+                active_typed_member_callable_aliases = bindings.names(expression_typed_member_callable_aliases)
+                active_mapping_aliases = bindings.names(expression_mapping_aliases)
+                active_modules, active_reload_aliases = bindings.modules(module_aliases_before, reload_aliases_before)
                 record_typed_call(node, active_typed_aliases)
                 if isinstance(node.func, ast.Name) and node.func.id in active_typed_member_callable_aliases:
                     for owner_name_value, imported_member_name, imported_safe in active_typed_member_callable_aliases[
@@ -13481,8 +13195,8 @@ def _compact_snippet_typed_print_overwrite_replay(
                             unsafe_called_members.add((owner_name_value, imported_member_name))
                 if _invalidate_sys_modules_update(
                     node,
-                    active_sys_aliases,
-                    active_sys_modules_aliases,
+                    active_modules.sys,
+                    active_modules.modules,
                     invalidate_cached_module_name,
                     cached_modules=cached_typed_identities,
                 ):
@@ -13491,24 +13205,11 @@ def _compact_snippet_typed_print_overwrite_replay(
                     (reload_argument := _static_call_argument(node, 0, "module")) is not None
                     and isinstance(reload_argument, ast.Name)
                     and reload_argument.id in active_typed_aliases
-                    and (
-                        reference in active_reload_aliases
-                        or (
-                            reference is not None
-                            and reference.endswith(".reload")
-                            and reference.removesuffix(".reload") in active_importlib_aliases
-                        )
-                    )
+                    and _is_reload(reference, active_reload_aliases, active_modules)
                 ):
                     reload_owner = active_typed_aliases[reload_argument.id]
                     safe_members.difference_update({member for member in safe_members if member[0] == reload_owner})
-                evicted_owner = _static_sys_modules_eviction_name(
-                    node,
-                    set(active_sys_aliases),
-                    set(active_sys_modules_aliases),
-                    set(active_sys_modules_pop_aliases),
-                    set(active_sys_modules_clear_aliases),
-                )
+                evicted_owner = active_modules.eviction(node)
                 if evicted_owner == "*":
                     cached_typed_identities.clear()
                     continue
@@ -13601,43 +13302,27 @@ def _compact_snippet_typed_print_overwrite_replay(
                         conditional=is_conditionally_evaluated_typed_call(node),
                     )
                     continue
-                if (
-                    active_dict_update_reference(reference)
-                    and node.args
-                    and (
-                        update_owner := owner_name(
-                            node.args[0],
-                            active_mapping_aliases,
-                            active_typed_aliases,
+                # Dict descriptors take the mapping as the first argument. Aliases
+                # can be shadowed, so keep their proof separate from bound methods.
+                if active_dict_update_reference(reference) and node.args:
+                    update_owner = owner_name(node.args[0], active_mapping_aliases, active_typed_aliases)
+                    if update_owner is not None:
+                        record_nested_typed_calls(node, active_typed_aliases)
+                        record_update(
+                            update_owner,
+                            node,
+                            conditional=(
+                                is_conditionally_evaluated_typed_call(node)
+                                or uncertain_dict_mutator_reference(reference)
+                            ),
                         )
-                    )
-                    is not None
-                ):
-                    record_nested_typed_calls(node, active_typed_aliases)
-                    record_update(
-                        update_owner,
-                        node,
-                        conditional=(
-                            is_conditionally_evaluated_typed_call(node) or uncertain_dict_mutator_reference(reference)
-                        ),
-                    )
-                    continue
+                        continue
                 if active_dict_setitem_reference(reference) and len(node.args) >= 3:
-                    if (
-                        setitem_owner := owner_name(
-                            node.args[0],
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    ) is not None:
+                    setitem_owner = owner_name(node.args[0], active_mapping_aliases, active_typed_aliases)
+                    if setitem_owner is not None:
                         member_name = _static_getattr_member_name(node.args[1])
                         if member_name is None:
-                            safe_members.difference_update(
-                                {member for member in safe_members if member[0] == setitem_owner}
-                            )
-                            deleted_members.difference_update(
-                                {member for member in deleted_members if member[0] == setitem_owner}
-                            )
+                            invalidate_owner_state(setitem_owner)
                         else:
                             record_member(
                                 setitem_owner,
@@ -13659,108 +13344,35 @@ def _compact_snippet_typed_print_overwrite_replay(
                         ),
                     )
                     continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "clear"
-                    and (
-                        clear_owner := owner_name(
-                            node.func.value,
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    )
-                    is not None
-                ):
-                    invalidate_owner_state(clear_owner)
+
+                if not isinstance(node.func, ast.Attribute):
                     continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr in {"update", "__ior__"}
-                    and (
-                        update_owner := owner_name(
-                            node.func.value,
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    )
-                    is not None
-                ):
+                method = node.func.attr
+                if method not in {"clear", "update", "__ior__", "__setitem__", "setdefault", "pop", "__delitem__"}:
+                    continue
+                mapping_owner = owner_name(node.func.value, active_mapping_aliases, active_typed_aliases)
+                if mapping_owner is None:
+                    continue
+                if method == "clear":
+                    invalidate_owner_state(mapping_owner)
+                elif method in {"update", "__ior__"}:
                     record_nested_typed_calls(node, active_typed_aliases)
-                    record_update(
-                        update_owner,
-                        node,
-                        conditional=is_conditionally_evaluated_typed_call(node),
-                    )
-                    continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "__setitem__"
-                    and (
-                        setitem_owner := owner_name(
-                            node.func.value,
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    )
-                    is not None
-                    and len(node.args) >= 2
-                ):
+                    record_update(mapping_owner, node, conditional=is_conditionally_evaluated_typed_call(node))
+                elif method in {"__setitem__", "setdefault"} and len(node.args) >= 2:
                     member_name = _static_getattr_member_name(node.args[0])
-                    if member_name is None:
-                        safe_members.difference_update(
-                            {member for member in safe_members if member[0] == setitem_owner}
-                        )
-                        deleted_members.difference_update(
-                            {member for member in deleted_members if member[0] == setitem_owner}
-                        )
+                    if method == "__setitem__" and member_name is None:
+                        invalidate_owner_state(mapping_owner)
                     else:
-                        record_member(
-                            setitem_owner,
+                        write_member = record_member if method == "__setitem__" else record_member_setdefault
+                        write_member(
+                            mapping_owner,
                             member_name,
                             node.args[1],
                             conditional=is_conditionally_evaluated_typed_call(node),
                         )
-                    continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "setdefault"
-                    and (
-                        setdefault_owner := owner_name(
-                            node.func.value,
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    )
-                    is not None
-                    and len(node.args) >= 2
-                ):
-                    record_member_setdefault(
-                        setdefault_owner,
-                        _static_getattr_member_name(node.args[0]),
-                        node.args[1],
-                        conditional=is_conditionally_evaluated_typed_call(node),
-                    )
-                    continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr in {"pop", "__delitem__"}
-                    and (
-                        delete_owner := owner_name(
-                            node.func.value,
-                            active_mapping_aliases,
-                            active_typed_aliases,
-                        )
-                    )
-                    is not None
-                    and node.args
-                    and not is_conditionally_evaluated_typed_call(node)
-                ):
-                    record_member_delete(delete_owner, _static_getattr_member_name(node.args[0]))
-                    continue
-            for named_expression in _deterministic_named_expressions(
-                value,
-                eager_generator_consumers=eager_generator_consumers,
-            ):
+                elif method in {"pop", "__delitem__"} and node.args and not is_conditionally_evaluated_typed_call(node):
+                    record_member_delete(mapping_owner, _static_getattr_member_name(node.args[0]))
+            for named_expression in assignments:
                 target_name = named_expression.target.id
                 canonical_module = expression_typed_aliases.get(_simple_reference_name(named_expression.value) or "")
                 if canonical_module is None:
@@ -14413,15 +14025,12 @@ def _compact_snippet_inactive_restore_high_risk_calls(
             _update_compact_runpy_aliases(statement, runpy_aliases)
             _update_compact_runpy_aliases(statement, proven_runpy_aliases, for_suppression=True)
             continue
+        assignments = _deterministic_named_expressions(statement)
         for node in ast.walk(statement):
             if not isinstance(node, ast.Call):
                 continue
             conditionally_evaluated = _is_conditionally_evaluated_expression(node, parents)
-            active_runpy_aliases = _name_aliases_before_call(
-                statement,
-                node,
-                {alias_name: alias_name for alias_name in runpy_aliases},
-            )
+            active_runpy_aliases = _CallBindings(assignments, node).names({name: name for name in runpy_aliases})
             if isinstance(node.func, ast.Name) and node.func.id in dangerous_runpy_value_names:
                 member_name = dangerous_runpy_value_names[node.func.id]
                 high_risk_calls.add((f"runpy.{member_name}", "S108"))
@@ -14630,6 +14239,35 @@ _CODE_EXECUTION_PATTERN_BUILTINS = {
 }
 
 
+def _import_names(node: ast.Import | ast.ImportFrom) -> Iterator[str]:
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            yield alias.name
+    elif node.module:
+        yield node.module
+
+
+def _dangerous_imports(node: ast.Import | ast.ImportFrom) -> Iterator[str]:
+    """Map imports to their configured module roots, including dotted names."""
+    for name in _import_names(node):
+        for root in DANGEROUS_IMPORTS:
+            if name == root or name.startswith(f"{root}."):
+                yield root
+
+
+def _operation_text(data: bytes) -> str:
+    try:
+        return data.decode("utf-8", errors="ignore")
+    except Exception:
+        return str(data)
+
+
+def _has_saved_python_function(data: bytes) -> bool:
+    return (b"SavedFunction" in data or b"saved_model.pb" in data) and (
+        b"python_function" in data or b"function_spec" in data
+    )
+
+
 class JITScriptDetector:
     """Detects dangerous JIT/Script code execution patterns in ML models."""
 
@@ -14660,10 +14298,8 @@ class JITScriptDetector:
     @staticmethod
     def _looks_like_dangerous_python_source(data: bytes) -> bool:
         """Return whether marker-free bytes look like dangerous embedded Python source."""
-        bounded = data
         try:
-            source = textwrap.dedent(bounded.decode("utf-8"))
-            full_tree = ast.parse(source)
+            full_tree = ast.parse(textwrap.dedent(data.decode("utf-8")))
         except (SyntaxError, UnicodeDecodeError, ValueError):
             return False
 
@@ -14711,46 +14347,24 @@ class JITScriptDetector:
         if JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits, probe=True) or limits:
             return True
 
-        def is_dangerous_import(module_name: str) -> bool:
-            return any(
-                module_name == dangerous_import or module_name.startswith(f"{dangerous_import}.")
-                for dangerous_import in DANGEROUS_IMPORTS
-            )
-
-        def dotted_name(node: ast.AST) -> str | None:
-            if isinstance(node, ast.Name):
-                return node.id
-            if isinstance(node, ast.Attribute):
-                parent = dotted_name(node.value)
-                return f"{parent}.{node.attr}" if parent else None
-            return None
-
         for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                if any(is_dangerous_import(alias.name) for alias in node.names):
-                    return True
-            elif isinstance(node, ast.ImportFrom):
-                if node.module and is_dangerous_import(node.module):
-                    return True
-            elif isinstance(node, ast.Call):
-                operation = dotted_name(node.func)
-                if operation is None:
-                    continue
-                if operation in {
-                    "socket.socket",
-                    "socket.create_connection",
-                    "urllib.urlopen",
-                    "urllib.request.urlopen",
-                    "requests.get",
-                    "requests.post",
-                    "requests.put",
-                    "requests.delete",
-                    "subprocess.call",
-                    "subprocess.run",
-                    "subprocess.Popen",
-                    "subprocess.check_output",
-                }:
-                    return True
+            if isinstance(node, (ast.Import, ast.ImportFrom)) and any(_dangerous_imports(node)):
+                return True
+            if isinstance(node, ast.Call) and _simple_reference_name(node.func) in {
+                "socket.socket",
+                "socket.create_connection",
+                "urllib.urlopen",
+                "urllib.request.urlopen",
+                "requests.get",
+                "requests.post",
+                "requests.put",
+                "requests.delete",
+                "subprocess.call",
+                "subprocess.run",
+                "subprocess.Popen",
+                "subprocess.check_output",
+            }:
+                return True
         return False
 
     @staticmethod
@@ -14795,20 +14409,38 @@ class JITScriptDetector:
 
     @staticmethod
     def _dangerous_imports_in_tree(tree: ast.AST) -> set[str]:
-        dangerous_imports: set[str] = set()
-        for node in ast.walk(tree):
-            imported_modules: list[str] = []
-            if isinstance(node, ast.Import):
-                imported_modules.extend(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module is not None:
-                imported_modules.append(node.module)
-            for module_name in imported_modules:
-                dangerous_imports.update(
-                    dangerous_import
-                    for dangerous_import in DANGEROUS_IMPORTS
-                    if module_name == dangerous_import or module_name.startswith(f"{dangerous_import}.")
-                )
-        return dangerous_imports
+        return {
+            module
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+            for module in _dangerous_imports(node)
+        }
+
+    def _operation_findings(
+        self, data: bytes, context: str, framework: Literal["TorchScript", "TensorFlow"]
+    ) -> list["JITScriptFinding"]:
+        torchscript = framework == "TorchScript"
+        operations = self.dangerous_torch_ops if torchscript else self.dangerous_tf_ops
+        text = _operation_text(data)
+        return [
+            _finding(
+                message=f"Dangerous {framework} operation found: {op}",
+                severity="CRITICAL",
+                context=context,
+                pattern=op if torchscript else None,
+                recommendation=(
+                    "Review the model source - this operation can execute arbitrary code"
+                    if torchscript
+                    else "This operation can execute arbitrary Python code"
+                ),
+                confidence=1.0 if torchscript else 0.9,
+                framework=framework,
+                type="dangerous_operation",
+                operation=op,
+            )
+            for op in operations
+            if op in text
+        ]
 
     def scan_torchscript(
         self,
@@ -14826,51 +14458,21 @@ class JITScriptDetector:
         Returns:
             List of findings with details
         """
-        findings = []
-
-        # Convert to string for pattern matching
-        try:
-            text_data = data.decode("utf-8", errors="ignore")
-        except Exception:
-            text_data = str(data)
-
-        # Check for dangerous Torch operations
-        for op in self.dangerous_torch_ops:
-            if op in text_data:
-                findings.append(
-                    create_jit_finding(
-                        message=f"Dangerous TorchScript operation found: {op}",
-                        severity="CRITICAL",
-                        context=context,
-                        pattern=op,
-                        recommendation="Review the model source - this operation can execute arbitrary code",
-                        confidence=1.0,
-                        framework="TorchScript",
-                        code_snippet=None,
-                        type="dangerous_operation",
-                        operation=op,
-                        builtin=None,
-                        import_=None,
-                    )
-                )
+        findings = self._operation_findings(data, context, "TorchScript")
 
         # Check for TorchScript markers
         if self.strict_mode and (b"TorchScript" in data or b"torch.jit" in data):
-            finding_data = {
-                "message": "TorchScript JIT compilation detected",
-                "severity": "WARNING",
-                "context": context,
-                "pattern": None,
-                "recommendation": "JIT-compiled models can contain arbitrary code - verify source",
-                "confidence": 0.8,
-                "framework": "TorchScript",
-                "code_snippet": None,
-                "type": "jit_usage",
-                "operation": None,
-                "builtin": None,
-                "import": None,
-            }
-            findings.append(create_jit_finding(**finding_data))
+            findings.append(
+                _finding(
+                    message="TorchScript JIT compilation detected",
+                    severity="WARNING",
+                    context=context,
+                    recommendation="JIT-compiled models can contain arbitrary code - verify source",
+                    confidence=0.8,
+                    framework="TorchScript",
+                    type="jit_usage",
+                )
+            )
 
         # Look for embedded Python code even when framework markers are absent.
         # Scanner callers can hand us raw code-bearing blobs, and an attacker can
@@ -14878,25 +14480,19 @@ class JITScriptDetector:
         if source_like_embedded_python is None:
             source_like_embedded_python = _has_source_like_embedded_python_start(data)
         if source_like_embedded_python:
-            code_findings = self._extract_and_check_python_code(data, "TorchScript", context)
-            findings.extend(code_findings)
+            findings.extend(self._extract_and_check_python_code(data, "TorchScript", context))
 
         # Check for pickle within TorchScript (common attack vector)
         if b"GLOBAL" in data and b"torch" in data:
             findings.append(
-                create_jit_finding(
+                _finding(
                     message="Embedded pickle data in TorchScript model",
                     severity="WARNING",
                     context=context,
-                    pattern=None,
                     recommendation="TorchScript with pickle can execute arbitrary code during loading",
                     confidence=0.9,
                     framework="TorchScript",
-                    code_snippet=None,
                     type="embedded_pickle",
-                    operation=None,
-                    builtin=None,
-                    import_=None,
                 )
             )
 
@@ -14912,75 +14508,38 @@ class JITScriptDetector:
         Returns:
             List of findings with details
         """
-        findings: list[JITScriptFinding] = []
-
-        # Convert to string for pattern matching
-        try:
-            text_data = data.decode("utf-8", errors="ignore")
-        except Exception:
-            text_data = str(data)
-
-        # Check for dangerous TF operations
-        for op in self.dangerous_tf_ops:
-            if op in text_data:
-                findings.append(
-                    create_jit_finding(
-                        message=f"Dangerous TensorFlow operation found: {op}",
-                        severity="CRITICAL",
-                        context=context,
-                        pattern=None,
-                        recommendation="This operation can execute arbitrary Python code",
-                        confidence=0.9,
-                        framework="TensorFlow",
-                        code_snippet=None,
-                        type="dangerous_operation",
-                        operation=op,
-                        builtin=None,
-                        import_=None,
-                    )
-                )
+        findings = self._operation_findings(data, context, "TensorFlow")
 
         # Check for SavedFunction markers
-        if b"SavedFunction" in data or b"saved_model.pb" in data:
-            if b"py_func" in data or b"numpy_function" in data:
-                findings.append(
-                    create_jit_finding(
-                        message="TensorFlow py_func/numpy_function allows arbitrary code execution",
-                        severity="CRITICAL",
-                        context=context,
-                        pattern=None,
-                        recommendation="Remove py_func operations or verify their implementation",
-                        confidence=0.9,
-                        framework="TensorFlow",
-                        code_snippet=None,
-                        type="py_func_usage",
-                        operation=None,
-                        builtin=None,
-                        import_=None,
-                    )
+        if (b"SavedFunction" in data or b"saved_model.pb" in data) and (
+            b"py_func" in data or b"numpy_function" in data
+        ):
+            findings.append(
+                _finding(
+                    message="TensorFlow py_func/numpy_function allows arbitrary code execution",
+                    severity="CRITICAL",
+                    context=context,
+                    recommendation="Remove py_func operations or verify their implementation",
+                    confidence=0.9,
+                    framework="TensorFlow",
+                    type="py_func_usage",
                 )
+            )
 
-            # Check for embedded Python code in SavedFunction
-            if b"python_function" in data or b"function_spec" in data:
-                code_findings = self._extract_and_check_python_code(data, "TensorFlow", context)
-                findings.extend(code_findings)
+        if _has_saved_python_function(data):
+            findings.extend(self._extract_and_check_python_code(data, "TensorFlow", context))
 
         # Check for Keras Lambda layers (can contain arbitrary code)
-        if b"Lambda" in data and (b"keras" in data or b"tensorflow.keras" in data):
+        if b"Lambda" in data and b"keras" in data:
             findings.append(
-                create_jit_finding(
+                _finding(
                     message="Keras Lambda layer detected - may contain arbitrary code",
                     severity="WARNING",
                     context=context,
-                    pattern=None,
                     recommendation="Lambda layers can execute arbitrary Python - verify implementation",
                     confidence=0.8,
                     framework="TensorFlow/Keras",
-                    code_snippet=None,
                     type="lambda_layer",
-                    operation=None,
-                    builtin=None,
-                    import_=None,
                 )
             )
 
@@ -14996,26 +14555,19 @@ class JITScriptDetector:
         Returns:
             List of findings with details
         """
-        from modelaudit.models import JITScriptFinding
-
         findings: list[JITScriptFinding] = []
 
         # Check for custom operators (potential security risk)
         if b"custom_op" in data or b"ai.onnx.contrib" in data:
             findings.append(
-                create_jit_finding(
+                _finding(
                     message="Custom ONNX operator detected",
                     severity="WARNING",
                     context=context,
-                    pattern=None,
                     recommendation="Custom operators can contain native code - verify implementation",
                     confidence=0.7,
                     framework="ONNX",
-                    code_snippet=None,
                     type="custom_operator",
-                    operation=None,
-                    builtin=None,
-                    import_=None,
                 )
             )
 
@@ -15026,38 +14578,28 @@ class JITScriptDetector:
         )
         if python_op_pattern.search(data):
             findings.append(
-                create_jit_finding(
+                _finding(
                     message="Python operator in ONNX model - can execute arbitrary code",
                     severity="CRITICAL",
                     context=context,
-                    pattern=None,
                     recommendation="Remove Python operators or thoroughly audit their code",
                     confidence=0.9,
                     framework="ONNX",
-                    code_snippet=None,
                     type="python_operator",
-                    operation=None,
-                    builtin=None,
-                    import_=None,
                 )
             )
 
         # Check for function extensions
         if b"onnx.function" in data:
             findings.append(
-                create_jit_finding(
+                _finding(
                     message="ONNX function extension detected",
                     severity="INFO",
                     context=context,
-                    pattern=None,
                     recommendation="Review function implementations for security",
                     confidence=0.5,
                     framework="ONNX",
-                    code_snippet=None,
                     type="function_extension",
-                    operation=None,
-                    builtin=None,
-                    import_=None,
                 )
             )
 
@@ -15083,8 +14625,6 @@ class JITScriptDetector:
         Returns:
             List of findings from code analysis
         """
-        from modelaudit.models import JITScriptFinding
-
         findings: list[JITScriptFinding] = []
 
         if not self.check_ast:
@@ -15181,6 +14721,21 @@ class JITScriptDetector:
                 bounded_high_risk_calls = None
                 bounded_builtin_calls = None
 
+        def report_builtin(builtin: str, source: str) -> None:
+            findings.append(
+                _finding(
+                    message=f"Dangerous builtin '{builtin}' used in embedded code",
+                    severity="CRITICAL",
+                    context=context,
+                    recommendation=f"Remove {builtin} usage - it can execute arbitrary code",
+                    confidence=0.9,
+                    framework=framework,
+                    code_snippet=format_evidence_string(source, max_chars=200),
+                    type="dangerous_builtin",
+                    builtin=builtin,
+                )
+            )
+
         for match, span, real_ranges in prioritized_matches:
             proven_high_risk_calls: set[tuple[str, str]] = set()
             for rule_code, (call_name, probe) in _PROVEN_HIGH_RISK_CALL_PROBES.items():
@@ -15231,18 +14786,15 @@ class JITScriptDetector:
                     )
                     if has_dangerous_import:
                         findings.append(
-                            create_jit_finding(
+                            _finding(
                                 message=f"Dangerous import '{dangerous_import}' in embedded code",
                                 severity="CRITICAL",
                                 context=context,
-                                pattern=None,
                                 recommendation=f"Remove {dangerous_import} import - it can be used maliciously",
                                 confidence=0.9,
                                 framework=framework,
                                 code_snippet=format_evidence_string(code_str, max_chars=200),
                                 type="dangerous_import",
-                                operation=None,
-                                builtin=None,
                                 import_=dangerous_import,
                             )
                         )
@@ -15255,22 +14807,7 @@ class JITScriptDetector:
                         else re.search(rf"(?<![.\w]){re.escape(builtin)}\s*\(", code_str) is not None
                     )
                     if has_builtin_call:
-                        findings.append(
-                            create_jit_finding(
-                                message=f"Dangerous builtin '{builtin}' used in embedded code",
-                                severity="CRITICAL",
-                                context=context,
-                                pattern=None,
-                                recommendation=f"Remove {builtin} usage - it can execute arbitrary code",
-                                confidence=0.9,
-                                framework=framework,
-                                code_snippet=format_evidence_string(code_str, max_chars=200),
-                                type="dangerous_builtin",
-                                operation=None,
-                                builtin=builtin,
-                                import_=None,
-                            )
-                        )
+                        report_builtin(builtin, code_str)
 
                 # Use the parsed source, including a completed same-line candidate when applicable.
                 if parsed_snippet is not None:
@@ -15339,24 +14876,8 @@ class JITScriptDetector:
         }
         for builtin, code_str in contextual_builtin_sources.items():
             snippet_builtin_calls.add(builtin)
-            if builtin in reported_builtins:
-                continue
-            findings.append(
-                create_jit_finding(
-                    message=f"Dangerous builtin '{builtin}' used in embedded code",
-                    severity="CRITICAL",
-                    context=context,
-                    pattern=None,
-                    recommendation=f"Remove {builtin} usage - it can execute arbitrary code",
-                    confidence=0.9,
-                    framework=framework,
-                    code_snippet=format_evidence_string(code_str, max_chars=200),
-                    type="dangerous_builtin",
-                    operation=None,
-                    builtin=builtin,
-                    import_=None,
-                )
-            )
+            if builtin not in reported_builtins:
+                report_builtin(builtin, code_str)
 
         if _SEQUENCE_LIMIT_REASON in builtin_limits:
             findings.append(
@@ -15419,7 +14940,7 @@ class JITScriptDetector:
                     continue
             if pattern_match:  # Limit search size
                 findings.append(
-                    create_jit_finding(
+                    _finding(
                         message=description,
                         severity="CRITICAL",
                         context=context,
@@ -15427,11 +14948,7 @@ class JITScriptDetector:
                         recommendation="This pattern indicates potential code execution - review carefully",
                         confidence=0.8,
                         framework=framework,
-                        code_snippet=None,
                         type="code_execution_pattern",
-                        operation=None,
-                        builtin=None,
-                        import_=None,
                     )
                 )
 
@@ -15445,18 +14962,7 @@ class JITScriptDetector:
         *,
         resolved_dangerous_builtins: set[str] | None = None,
     ) -> list["JITScriptFinding"]:
-        """Analyze Python AST for dangerous patterns.
-
-        Args:
-            tree: Python AST tree
-            framework: The ML framework
-            context: Context string
-
-        Returns:
-            List of findings from AST analysis
-        """
-        from modelaudit.models import JITScriptFinding
-
+        """Report exact imports and direct builtin calls in AST traversal order."""
         findings: list[JITScriptFinding] = []
         dangerous_builtin_calls = (
             self._dangerous_builtin_calls_in_tree(tree)
@@ -15465,85 +14971,50 @@ class JITScriptDetector:
         )
 
         class DangerousNodeVisitor(ast.NodeVisitor):
-            def __init__(self) -> None:
-                self.findings: list[JITScriptFinding] = []
-
-            def visit_Import(self, node: ast.Import) -> None:
-                for alias in node.names:
-                    if alias.name in DANGEROUS_IMPORTS:
-                        self.findings.append(
-                            create_jit_finding(
-                                message=f"AST analysis: Dangerous import '{alias.name}'",
+            def visit_Import(self, node: ast.Import | ast.ImportFrom) -> None:
+                # AST findings identify exact imports, unlike the broader module root check.
+                label = "import" if isinstance(node, ast.Import) else "import from"
+                for name in _import_names(node):
+                    if name in DANGEROUS_IMPORTS:
+                        findings.append(
+                            _finding(
+                                message=f"AST analysis: Dangerous {label} '{name}'",
                                 severity="CRITICAL",
                                 context=context,
-                                pattern=None,
                                 recommendation="Remove dangerous imports to prevent code execution",
                                 confidence=0.9,
                                 framework=framework,
-                                code_snippet=None,
                                 type="ast_dangerous_import",
-                                operation=None,
-                                builtin=None,
-                                import_=alias.name,
+                                import_=name,
                             )
                         )
-                self.generic_visit(node)
 
-            def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-                if node.module and node.module in DANGEROUS_IMPORTS:
-                    self.findings.append(
-                        create_jit_finding(
-                            message=f"AST analysis: Dangerous import from '{node.module}'",
-                            severity="CRITICAL",
-                            context=context,
-                            pattern=None,
-                            recommendation="Remove dangerous imports to prevent code execution",
-                            confidence=0.9,
-                            framework=framework,
-                            code_snippet=None,
-                            type="ast_dangerous_import",
-                            operation=None,
-                            builtin=None,
-                            import_=node.module,
-                        )
-                    )
-                self.generic_visit(node)
+            visit_ImportFrom = visit_Import
 
             def visit_Call(self, node: ast.Call) -> None:
-                # Check for dangerous function calls
                 if isinstance(node.func, ast.Name) and node.func.id in dangerous_builtin_calls:
-                    self.findings.append(
-                        create_jit_finding(
+                    findings.append(
+                        _finding(
                             message=f"AST analysis: Dangerous function call '{node.func.id}'",
                             severity="CRITICAL",
                             context=context,
-                            pattern=None,
                             recommendation="Remove dangerous function calls to prevent code execution",
                             confidence=0.9,
                             framework=framework,
-                            code_snippet=None,
                             type="ast_dangerous_call",
-                            operation=None,
                             builtin=node.func.id,
-                            import_=None,
                         )
                     )
                 self.generic_visit(node)
 
-        visitor = DangerousNodeVisitor()
-        visitor.visit(tree)
-        findings.extend(visitor.findings)
-
+        DangerousNodeVisitor().visit(tree)
         return findings
 
     def scan_advanced_torchscript_vulnerabilities(self, data: bytes, context: str = "") -> list["JITScriptFinding"]:
         """Advanced TorchScript vulnerability scanning for sophisticated attacks"""
         findings: list[JITScriptFinding] = []
 
-        try:
-            text_data = data.decode("utf-8", errors="ignore")
-        except Exception:
-            text_data = str(data)
+        text_data = _operation_text(data)
 
         def scan(
             patterns: tuple[tuple[str, str], ...],
@@ -15583,12 +15054,12 @@ class JITScriptDetector:
                 (r"pickle\.loads.*torch", "Unsafe pickle deserialization with torch"),
             ),
             kind="torchscript_serialization_injection",
+            builtin=None,
+            import_=None,
             heading="TorchScript serialization vulnerability",
             severity="CRITICAL",
             confidence=0.9,
             recommendation="Use safe serialization methods and validate all model sources",
-            builtin=None,
-            import_=None,
         )
         scan(
             (
@@ -15600,13 +15071,13 @@ class JITScriptDetector:
                 (r"torch\.jit\.unused.*__import__", "Unused decorator bypass"),
             ),
             kind="torchscript_module_manipulation",
+            builtin=None,
+            import_=None,
             heading="TorchScript module manipulation",
             severity="HIGH",
             confidence=0.8,
             recommendation="Review model architecture for unauthorized module modifications",
             flags=re.DOTALL,
-            builtin=None,
-            import_=None,
         )
         scan(
             (
@@ -15715,77 +15186,40 @@ class JITScriptDetector:
                 model_type = "pytorch"
             elif b"tensorflow" in data or b"saved_model.pb" in data:
                 model_type = "tensorflow"
-            elif b"onnx" in data or b"ai.onnx" in data:
+            elif b"onnx" in data:
                 model_type = "onnx"
 
-        source_like_embedded_python = (
-            _has_source_like_embedded_python_start(data)
-            if model_type == "pickle"
-            or (
-                model_type in ["pytorch", "torchscript", "unknown"] and len(data) <= _EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT
-            )
-            else False
-        )
-        model_specific_embedded_python_fully_scanned = False
-        model_specific_embedded_python_prefix_scanned = False
+        # Only use all framework detectors for genuinely unknown inputs. For
+        # example, applying TorchScript patterns to ONNX metadata causes false positives.
+        unknown = model_type == "unknown"
+        torch = model_type in ("pytorch", "torchscript")
+        within_limit = len(data) <= _EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT
+        prefix_scanned = fully_scanned = False
 
-        # Scan based on model type
-        if model_type in ["pytorch", "torchscript"]:
-            torchscript_source_like_embedded_python = (
-                source_like_embedded_python
-                if len(data) <= _EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT
-                else _has_source_like_embedded_python_start(data)
-            )
-            findings.extend(
-                self.scan_torchscript(
-                    data,
-                    context,
-                    source_like_embedded_python=torchscript_source_like_embedded_python,
-                )
-            )
+        if torch or unknown:
+            has_source = _has_source_like_embedded_python_start(data)
+            findings.extend(self.scan_torchscript(data, context, source_like_embedded_python=has_source))
             findings.extend(self.scan_advanced_torchscript_vulnerabilities(data, context))
-            model_specific_embedded_python_prefix_scanned = torchscript_source_like_embedded_python
-            model_specific_embedded_python_fully_scanned = (
-                source_like_embedded_python and len(data) <= _EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT
-            )
+            # Unknown inputs still need the generic framed prefix check.
+            prefix_scanned = torch and has_source
+            fully_scanned = within_limit and has_source
 
-        if model_type in ["tensorflow", "tf", "keras"]:
+        if unknown or model_type in ("tensorflow", "tf", "keras"):
             findings.extend(self.scan_tensorflow(data, context))
-            model_specific_embedded_python_fully_scanned = (
-                len(data) <= _EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT
-                and (b"SavedFunction" in data or b"saved_model.pb" in data)
-                and (b"python_function" in data or b"function_spec" in data)
-                and _has_source_like_embedded_python_start(data)
-            )
+            if not unknown:
+                fully_scanned = (
+                    within_limit and _has_saved_python_function(data) and _has_source_like_embedded_python_start(data)
+                )
 
-        if model_type == "onnx":
+        if unknown or model_type == "onnx":
             findings.extend(self.scan_onnx(data, context))
 
-        if model_type == "pickle" and source_like_embedded_python:
+        if model_type == "pickle" and _has_source_like_embedded_python_start(data):
             findings.extend(self._extract_and_check_python_code(data, "Generic Python", context))
-            model_specific_embedded_python_fully_scanned = len(data) <= _EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT
-
-        # Always check for generic dangerous patterns
-        # Only run fallback scanners if model type is truly unknown
-        # Don't run fallback on known types (pytorch, tensorflow, onnx) even if they have no findings
-        # because that causes false positives (e.g. TorchScript patterns matching ONNX metadata)
-        if model_type == "unknown":
-            # Check all frameworks if type is unknown
-            findings.extend(self.scan_torchscript(data, context))
-            findings.extend(self.scan_advanced_torchscript_vulnerabilities(data, context))
-            findings.extend(self.scan_tensorflow(data, context))
-            findings.extend(self.scan_onnx(data, context))
-            model_specific_embedded_python_fully_scanned = len(data) <= _EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT and (
-                source_like_embedded_python
-                or (
-                    (b"SavedFunction" in data or b"saved_model.pb" in data)
-                    and (b"python_function" in data or b"function_spec" in data)
-                    and _has_source_like_embedded_python_start(data)
-                )
-            )
+            fully_scanned = within_limit
 
         dangerous_python_source = self._looks_like_dangerous_python_source(data)
-        if not model_specific_embedded_python_fully_scanned and dangerous_python_source:
+        if not fully_scanned and dangerous_python_source:
             findings.extend(
                 self._extract_and_check_python_code(
                     data,
@@ -15795,7 +15229,7 @@ class JITScriptDetector:
                 )
             )
         elif not dangerous_python_source and (
-            not model_specific_embedded_python_fully_scanned or any(marker in data[2:] for marker in (b"\x00", b"\xff"))
+            not fully_scanned or any(marker in data[2:] for marker in (b"\x00", b"\xff"))
         ):
             prioritized_snippets_by_window: dict[int, list[_SelectedEmbeddedPythonCandidate]] = {}
             extraction_windows = _embedded_python_extraction_windows(data)
@@ -15805,11 +15239,7 @@ class JITScriptDetector:
                 extraction_windows=extraction_windows,
             ):
                 for window_index, (window, include_full_source) in enumerate(extraction_windows):
-                    if (
-                        model_specific_embedded_python_prefix_scanned
-                        and not include_full_source
-                        and window == data[: len(window)]
-                    ):
+                    if prefix_scanned and not include_full_source and window == data[: len(window)]:
                         continue
                     findings.extend(
                         self._extract_and_check_python_code(
@@ -15838,38 +15268,26 @@ def detect_jit_script_risks(file_path: str, max_size: int = 500 * 1024 * 1024) -
 
     if not os.path.exists(file_path):
         return [
-            create_jit_finding(
+            _finding(
                 message=f"File not found: {file_path}",
                 severity="WARNING",
                 context=file_path,
-                pattern=None,
                 recommendation="Verify the file path is correct",
                 confidence=1.0,
-                framework=None,
-                code_snippet=None,
                 type="error",
-                operation=None,
-                builtin=None,
-                import_=None,
             )
         ]
 
     file_size = os.path.getsize(file_path)
     if file_size > max_size:
         return [
-            create_jit_finding(
+            _finding(
                 message=f"File too large: {file_size} bytes (max: {max_size})",
                 severity="INFO",
                 context=file_path,
-                pattern=None,
                 recommendation="Consider increasing the max_size parameter for large model files",
                 confidence=1.0,
-                framework=None,
-                code_snippet=None,
                 type="error",
-                operation=None,
-                builtin=None,
-                import_=None,
             )
         ]
 
