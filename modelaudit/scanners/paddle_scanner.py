@@ -12,52 +12,17 @@ from .base import BaseScanner, IssueSeverity, ScanResult
 
 HAS_PADDLE = True
 
-# Patterns that are expected in raw binary weight files and should be skipped
-# for .pdiparams files to avoid false positives.  The hex-escape pattern
-# (r"\\x[0-9a-fA-F]{2}") fires on virtually every .pdiparams file because
-# raw float32 tensor data decoded as lossy UTF-8 produces abundant \xNN
-# sequences.  The __[\w]+__ (magic-method) pattern similarly matches
-# byte sequences that look like dunder names after lossy decoding.
-_BINARY_WEIGHT_SKIP_PATTERNS: frozenset[str] = frozenset(
-    {
-        r"\\x[0-9a-fA-F]{2}",
-        r"__[\w]+__",
-    }
-)
+# Lossy UTF-8 decoding of binary weights can produce incidental hex escapes.
+_BINARY_WEIGHT_SKIP_PATTERNS = frozenset({r"\\x[0-9a-fA-F]{2}", r"__[\w]+__"})
 _BOUNDARY_UNBOUNDED_REGEX_PREFIXES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (r"os\.spawn[a-z]*", re.compile(r"os\.spawn[a-z]*$")),
     (r"\bimport\s+[\w\.]+", re.compile(r"\bimport(?:\s+[\w\.]*)?$")),
-    (
-        r"getattr\s*\(\s*\w+\s*,\s*['\"]system['\"]\s*\)",
-        re.compile(r"getattr\s*\(\s*\w*(?:\s*,\s*['\"]system['\"]\s*)?$"),
-    ),
-    (
-        r"getattr\s*\(\s*\w+\s*,\s*['\"]exec['\"]\s*\)",
-        re.compile(r"getattr\s*\(\s*\w*(?:\s*,\s*['\"]exec['\"]\s*)?$"),
-    ),
-    (
-        r"getattr\s*\(\s*\w+\s*,\s*['\"]eval['\"]\s*\)",
-        re.compile(r"getattr\s*\(\s*\w*(?:\s*,\s*['\"]eval['\"]\s*)?$"),
-    ),
-    (
-        r"getattr\s*\(\s*\w+\s*,\s*['\"]popen['\"]\s*\)",
-        re.compile(r"getattr\s*\(\s*\w*(?:\s*,\s*['\"]popen['\"]\s*)?$"),
-    ),
-    (
-        r"getattr\s*\(\s*\w+\s*,\s*['\"]spawn['\"]\s*\)",
-        re.compile(r"getattr\s*\(\s*\w*(?:\s*,\s*['\"]spawn['\"]\s*)?$"),
-    ),
-    (
-        r"getattr\s*\(\s*\w+\s*,\s*['\"]call['\"]\s*\)",
-        re.compile(r"getattr\s*\(\s*\w*(?:\s*,\s*['\"]call['\"]\s*)?$"),
-    ),
-    (
-        r"getattr\s*\(\s*\w+\s*,\s*['\"]run['\"]\s*\)",
-        re.compile(r"getattr\s*\(\s*\w*(?:\s*,\s*['\"]run['\"]\s*)?$"),
-    ),
-    (
-        r"getattr\s*\(\s*\w+\s*,\s*['\"]Popen['\"]\s*\)",
-        re.compile(r"getattr\s*\(\s*\w*(?:\s*,\s*['\"]Popen['\"]\s*)?$"),
+    *(
+        (
+            rf"getattr\s*\(\s*\w+\s*,\s*['\"]{method}['\"]\s*\)",
+            re.compile(rf"getattr\s*\(\s*\w*(?:\s*,\s*['\"]{method}['\"]\s*)?$"),
+        )
+        for method in ("system", "exec", "eval", "popen", "spawn", "call", "run", "Popen")
     ),
     (r"getattr\s*\(\s*getattr\s*\(", re.compile(r"getattr\s*\(\s*getattr\s*\($")),
 )
@@ -99,47 +64,25 @@ class PaddleScanner(BaseScanner):
             result.finish(success=False)
             return result
 
-        ext = os.path.splitext(path)[1].lower()
-        counterpart_ext = ".pdiparams" if ext == ".pdmodel" else ".pdmodel"
-        counterpart_path = os.path.splitext(path)[0] + counterpart_ext
-        result.metadata["has_counterpart"] = os.path.exists(counterpart_path)
+        stem, ext = os.path.splitext(path)
+        counterpart = ".pdiparams" if ext.lower() == ".pdmodel" else ".pdmodel"
+        result.metadata["has_counterpart"] = os.path.exists(stem + counterpart)
 
-        # For binary weight files (.pdiparams), skip string patterns that are
-        # expected to match raw tensor data (hex escapes, dunder-like byte runs).
-        is_binary_weights = ext == ".pdiparams"
-
-        bytes_scanned = 0
+        # Skip each string pattern once reported, or throughout a raw weights scan
+        # if the pattern commonly matches tensor data.
+        skip = set(_BINARY_WEIGHT_SKIP_PATTERNS) if ext.lower() == ".pdiparams" else set()
         chunk_size = 1024 * 1024
-        previous_chunk_tail = b""
-        chunk_overlap = self._get_chunk_overlap_size(chunk_size)
-        reported_string_patterns: set[str] = set()
+        overlap = self._get_chunk_overlap_size(chunk_size)
+        bytes_scanned = 0
+        tail = b""
         try:
             with open(path, "rb") as f:
-                while True:
-                    chunk = f.read(chunk_size)
-                    if not chunk:
-                        break
-                    bytes_scanned += len(chunk)
-                    chunk_offset = bytes_scanned - len(chunk)
-                    scan_window = previous_chunk_tail + chunk
-                    self._check_chunk(
-                        scan_window,
-                        result,
-                        chunk_offset - len(previous_chunk_tail),
-                        path,
-                        is_binary_weights,
-                        overlap_prefix_len=len(previous_chunk_tail),
-                        reported_string_patterns=reported_string_patterns,
-                    )
+                while chunk := f.read(chunk_size):
+                    self._check_chunk(tail, chunk, result, bytes_scanned, path, skip)
                     if len(chunk) == chunk_size:
-                        self._mark_unbounded_boundary_risk(
-                            chunk,
-                            result,
-                            path,
-                            is_binary_weights,
-                            reported_string_patterns,
-                        )
-                    previous_chunk_tail = chunk[-chunk_overlap:] if chunk_overlap else b""
+                        self._mark_unbounded_boundary_risk(chunk, result, path, skip)
+                    bytes_scanned += len(chunk)
+                    tail = chunk[-overlap:] if overlap else b""
             result.bytes_scanned = bytes_scanned
         except OSError as e:
             return self._finish_read_failure(result, path, e)
@@ -172,45 +115,34 @@ class PaddleScanner(BaseScanner):
         return max(0, min(chunk_size - 1, longest_pattern - 1))
 
     def _check_chunk(
-        self,
-        chunk: bytes,
-        result: ScanResult,
-        offset: int,
-        path: str,
-        is_binary_weights: bool = False,
-        *,
-        overlap_prefix_len: int = 0,
-        reported_string_patterns: set[str] | None = None,
+        self, tail: bytes, chunk: bytes, result: ScanResult, offset: int, path: str, skip: set[str]
     ) -> None:
+        window = tail + chunk
         for pattern in BINARY_CODE_PATTERNS:
-            search_start = 0
-            while True:
-                pos = chunk.find(pattern, search_start)
-                if pos == -1:
-                    break
-                search_start = pos + 1
-                if pos + len(pattern) <= overlap_prefix_len:
-                    continue
-                result.add_check(
-                    name="Binary Pattern Detection",
-                    passed=False,
-                    message=f"Suspicious binary pattern found: {pattern.decode('ascii', 'ignore')}",
-                    severity=IssueSeverity.WARNING,
-                    location=f"{path} (offset: {offset + pos})",
-                    details={"pattern": pattern.decode("ascii", "ignore"), "offset": offset + pos},
-                    rule_code="S902",
-                )
-                break
+            # Report only the first hit extending into this chunk.
+            pos = window.find(pattern, max(0, len(tail) - len(pattern) + 1))
+            if pos == -1:
+                continue
+            absolute = offset - len(tail) + pos
+            label = pattern.decode("ascii", "ignore")
+            result.add_check(
+                name="Binary Pattern Detection",
+                passed=False,
+                message=f"Suspicious binary pattern found: {label}",
+                severity=IssueSeverity.WARNING,
+                location=f"{path} (offset: {absolute})",
+                details={"pattern": label, "offset": absolute},
+                rule_code="S902",
+            )
 
-        text = chunk.decode("utf-8", errors="ignore")
+        text = window.decode("utf-8", errors="ignore")
+        # Regex positions count characters. The overlap can contain invalid or
+        # multibyte sequences and therefore be much shorter than its byte count.
+        overlap_chars = len(tail.decode("utf-8", errors="ignore"))
         for regex in SUSPICIOUS_STRING_PATTERNS:
-            # Skip patterns known to produce false positives on raw binary
-            # weight data (e.g. hex-escape sequences in float tensors).
-            if is_binary_weights and regex in _BINARY_WEIGHT_SKIP_PATTERNS:
+            if regex in skip:
                 continue
-            if reported_string_patterns is not None and regex in reported_string_patterns:
-                continue
-            if any(match.end() > overlap_prefix_len for match in re.finditer(regex, text)):
+            if any(match.end() > overlap_chars for match in re.finditer(regex, text)):
                 result.add_check(
                     name="String Pattern Detection",
                     passed=False,
@@ -220,25 +152,13 @@ class PaddleScanner(BaseScanner):
                     details={"pattern": regex},
                     rule_code="S902",
                 )
-                if reported_string_patterns is not None:
-                    reported_string_patterns.add(regex)
+                skip.add(regex)
 
-    def _mark_unbounded_boundary_risk(
-        self,
-        chunk: bytes,
-        result: ScanResult,
-        path: str,
-        is_binary_weights: bool,
-        reported_string_patterns: set[str],
-    ) -> None:
+    def _mark_unbounded_boundary_risk(self, chunk: bytes, result: ScanResult, path: str, skip: set[str]) -> None:
         """Fail closed when an unbounded regex prefix is still live at a chunk edge."""
         text = chunk.decode("utf-8", errors="ignore")
         for regex, boundary_prefix in _BOUNDARY_UNBOUNDED_REGEX_PREFIXES:
-            if regex in reported_string_patterns:
-                continue
-            if is_binary_weights and regex in _BINARY_WEIGHT_SKIP_PATTERNS:
-                continue
-            if not boundary_prefix.search(text):
+            if regex in skip or not boundary_prefix.search(text):
                 continue
 
             mark_inconclusive_scan_result(result, "paddle_unbounded_regex_boundary")
