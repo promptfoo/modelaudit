@@ -6,6 +6,7 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -1582,6 +1583,22 @@ class TestJinja2TemplateScannerEdgeCases:
             ("worker_unavailable"),
             ("AssertionError"),
         )
+
+    def test_sandbox_recursion_preserves_static_evidence(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        pytest.importorskip("jinja2.sandbox")
+        scanner = Jinja2TemplateScanner()
+        monkeypatch.setattr(jinja2_template_scanner, "jinja_sandbox_supported", lambda: True)
+        monkeypatch.setattr(
+            scanner,
+            "_test_template_safety_with_budget",
+            lambda source: jinja2_template_scanner._run_budgeted_sandbox_render(source, 4096),
+        )
+        path = tmp_path / "chat_template.jinja"
+        with patch.object(jinja2_template_scanner, "_create_budgeted_sandbox_environment", side_effect=RecursionError):
+            path.write_text("{{ x.mro() }}", encoding="utf-8")
+            assert any(issue.severity == IssueSeverity.CRITICAL for issue in scanner.scan(str(path)).issues)
+            path.write_text("{{ x.m() }}", encoding="utf-8")
+            assert not scanner.scan(str(path)).success
 
     def test_worker_error_before_result_preserves_ast_sandbox_probe_risk(
         self,
