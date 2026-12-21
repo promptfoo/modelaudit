@@ -10188,6 +10188,22 @@ class TestJITScriptDetector:
         _assert_eval_body_detected(setup + body)
         _assert_benign_body_no_builtin(setup + body.replace("eval", "len"))
 
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "q=dict(run=p, other=(p:=[b,a])); q['run'].reverse(); q['run'][0]('0')",
+            "q=[[*p], p.reverse()][0]; q[1]('0')",
+            "q=[(*p,), p.reverse()][0]; q[1]('0')",
+        ],
+    )
+    def test_captured_constructor_and_spread_entries_keep_the_selected_object(self, body: str) -> None:
+        for a, b in (("len", "eval"), ("eval", "len")):
+            limits: set[str] = set()
+            tree = ast.parse(f"a={a}; b={b}; p=[a,b]; {body}")
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+            assert found == ({"eval"} if b == "eval" else set())
+            assert not limits
+
     @pytest.mark.parametrize(("target", "index"), [("first", 0), ("middle[-1]", 1), ("last", 2)])
     def test_starred_unpacking_preserves_child_aliases(self, target: str, index: int) -> None:
         setup = "p = [eval, len]; q = [p.copy(), p.copy(), p.copy()]; first, *middle, last = q; "

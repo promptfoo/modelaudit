@@ -2677,9 +2677,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _snapshot_list_copy(self, node: ast.expr) -> None:
         # Save implicit copies like copy(): later expressions can change the source.
         identity = self._container_expression_identity(node)
+        if identity is None and isinstance(node, ast.Tuple):
+            identity = self._new_container_identity()
         if (
             identity is not None
-            and (isinstance(node, ast.Subscript) or identity in self.mutable_sequence_identities)
+            and (isinstance(node, (ast.Subscript, ast.Tuple)) or identity in self.mutable_sequence_identities)
             and self._reserve_index_work(1)
         ):
             self._evaluated_calls[-1][node] = _CallBindings(
@@ -2704,8 +2706,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._evaluated_callables[-1][node] = _EvaluatedCallable(
                     self._resolve_builtin(entry), self._function_summary_for_node(entry), identity
                 )
-        elif (isinstance(node, ast.Call) and self._is_builtin_helper(node.func, "list")) or (
-            isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mult))
+        elif (
+            _starred_sequence(node)
+            or (isinstance(node, ast.Call) and self._is_builtin_helper(node.func, "list"))
+            or (isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mult)))
         ):
             self._snapshot_list_copy(node)
 
@@ -6242,7 +6246,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if argument is owner_argument:
                     call_target = self._named_list(argument, capture=True)
             capture = bool(self._resolving_arguments or self._capture_callback_slot)
-            visit = self._visit_argument_slot if capture and self._is_builtin_helper(node.func, "dict") else self.visit
+            visit: Callable[[ast.expr], object] = self.visit
+            if (capture or node.keywords) and self._is_builtin_helper(node.func, "dict"):
+                visit = self._visit_mapping_argument
             for keyword in node.keywords:
                 (self._visit_mapping_argument if mapping_write else visit)(keyword.value)
         if len(node.args) >= 2 and self._is_builtin_helper(node.func, "getattr"):
