@@ -10101,6 +10101,7 @@ class TestJITScriptDetector:
         [
             "q[0].insert(0, (q := replacement))",
             "list.insert(q[0], 0, (q := replacement))",
+            "list.insert([] if False else q[0], 0, (q := replacement))",
             "q[0].__setitem__(0, (q := replacement))",
         ],
     )
@@ -10115,7 +10116,15 @@ class TestJITScriptDetector:
                 assert found == ({"eval"} if callback == "eval" else set())
                 assert not limits
 
-    @pytest.mark.parametrize("write", ["q[0].update(run=swap())", "dict.update(q[0], {'run': swap()})"])
+    @pytest.mark.parametrize(
+        "write",
+        [
+            "q[0].update(run=swap())",
+            "dict.update(q[0], {'run': swap()})",
+            "(q[0] if True else d).update(run=swap())",
+            "dict.update(d if False else (True and q[0]), run=swap())",
+        ],
+    )
     def test_mapping_update_selects_receiver_before_argument_replaces_it(self, write: str) -> None:
         for before, after in (("eval", "len"), ("len", "eval")):
             prefix = (
@@ -10128,6 +10137,12 @@ class TestJITScriptDetector:
                 found = JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
                 assert found == ({"eval"} if callback == "eval" else set())
                 assert not limits
+
+    def test_unresolved_conditional_mapping_write_warns_about_partial_coverage(self) -> None:
+        limits: set[str] = set()
+        tree = ast.parse("d = {'run': len}; (d if flag else {}).update(run=eval); d['run']('0')")
+        JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+        assert limits
 
     @pytest.mark.parametrize("expression", ["(r := p)", "select(p)", "p if True else []"])
     def test_unpacked_references_follow_writes_even_when_the_name_is_rebound(self, expression: str) -> None:

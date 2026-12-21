@@ -1322,7 +1322,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._literal_children[positions] = updated
         self.container_identity_scopes[0][f"<children:{parent}>"] = positions
 
-    def _named_list(self, node: ast.expr) -> ast.expr:
+    def _named_list(self, node: ast.expr, *, capture: bool = False) -> ast.expr:
+        while isinstance(node, (ast.IfExp, ast.NamedExpr, ast.Await)):
+            if isinstance(node, ast.IfExp):
+                truth = self._constant_truth(node.test)
+                if truth is None:
+                    self._report_work_limit()
+                    return node
+                node = node.body if truth else node.orelse
+            else:
+                node = node.target if isinstance(node, ast.NamedExpr) else node.value
+        if capture and isinstance(node, ast.Name):
+            self._snapshot_literal_entry(node)
         # Route captured returns without replaying the helper or its arguments.
         call = self._evaluated_calls[-1].get(node)
         returned = call.returned_sequence if call is not None else None
@@ -1331,7 +1342,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._report_work_limit()
         if (
             returned is not None
-            or isinstance(node, (ast.Subscript, ast.Attribute, ast.BoolOp, ast.IfExp, ast.NamedExpr, ast.Await))
+            or isinstance(node, (ast.Subscript, ast.Attribute, ast.BoolOp))
             or (
                 isinstance(node, ast.Name)
                 and (saved := self._slot_identity(node)) is not None
@@ -1340,7 +1351,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         ):
             identity = self._container_expression_identity(node)
             if identity is None and (
-                self._sequence_container_length(self._resolve_builtin_container(node)) is not None
+                isinstance(node, ast.BoolOp)
+                or self._sequence_container_length(self._resolve_builtin_container(node)) is not None
                 or (
                     isinstance(node, ast.Subscript)
                     and self._container_expression_identity(node.value) in self._literal_children
@@ -4889,7 +4901,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if truth is None and (mutable or sequence):
                     truth = self._choose_sequence_branch(value)
             if last or truth == isinstance(node.op, ast.Or):
-                if mutable and identity is not None and self._reserve_index_work(1):
+                selected = mutable or (not optional and identity in self.mutable_mapping_identities)
+                if selected and identity is not None and self._reserve_index_work(1):
                     if optional:
                         self._report_work_limit()
                     # and/or returns the selected object itself. Follow later
@@ -5819,7 +5832,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._report_work_limit()
         self._replace_container_identity_contents(identity, {}, {})
 
-    def _bind_container_mutation_call(self, node: ast.Call) -> None:
+    def _bind_container_mutation_call(self, node: ast.Call, receiver: ast.expr | None = None) -> None:
         if not isinstance(node.func, ast.Attribute):
             return
         method = node.func.attr
@@ -5833,7 +5846,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             node = ast.Call(func=node.func, args=args, keywords=node.keywords)
         elif writes and args and self._is_builtin_helper(owner, "list"):
             owner, args = args[0], args[1:]
-        owner = self._named_list(owner)
+        if receiver is not None:
+            owner = receiver
+        if receiver is None or isinstance(owner, ast.Name):
+            owner = self._named_list(owner)
         if not isinstance(owner, ast.Name):
             return
         container_name = owner.id
@@ -6115,7 +6131,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.visit(node.func.value if isinstance(node.func, ast.Attribute) else node.func)
         # Bound methods select their object before any argument effects.
         # For list.insert(q, ...), capture q when the first argument is read.
-        owner_argument = None
+        owner_argument = write_target = None
         if (
             (node.args or node.keywords)
             and isinstance(node.func, ast.Attribute)
@@ -6125,7 +6141,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if node.args and (self._is_builtin_helper(owner, "list") or self._is_builtin_helper(owner, "dict")):
                 owner_argument = node.args[0]
             else:
-                self._snapshot_literal_entry(owner)
+                write_target = self._named_list(owner, capture=True)
         if node not in self._evaluated_calls[-1]:
             self._shallow_copy(node)
         self._analyze_function_call(node)
@@ -6145,7 +6161,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 else:
                     self.visit(argument)
                 if argument is owner_argument:
-                    self._snapshot_literal_entry(argument)
+                    write_target = self._named_list(argument, capture=True)
             capture = bool(self._resolving_arguments or self._capture_callback_slot)
             visit = self._visit_argument_slot if capture and self._is_builtin_helper(node.func, "dict") else self.visit
             for keyword in node.keywords:
@@ -6154,7 +6170,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._escaped_write(node.args[0], self._constant_strings(node.args[1]))
         self._apply_function_effects(node.func)
         self._bind_attribute_setter_call(node)
-        self._bind_container_mutation_call(node)
+        self._bind_container_mutation_call(node, write_target)
         self._bind_runtime_namespace_update_call(node)
 
     def visit_BinOp(self, node: ast.BinOp) -> None:
