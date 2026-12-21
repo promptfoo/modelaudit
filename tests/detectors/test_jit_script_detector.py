@@ -9219,6 +9219,17 @@ class TestJITScriptDetector:
             assert not limits
 
     @pytest.mark.parametrize(
+        "write", ["q.update(**r, pad=r.clear())", "q=dict(**r, pad=r.clear())", "q.update(**{**r}, pad=r.clear())"]
+    )
+    def test_keyword_spread_precedes_later_source_mutation(self, write: str) -> None:
+        for old, new in (("eval", "len"), ("len", "eval")):
+            source = f"d={{'run':{old}}}; q=d.copy(); r={{'run':{new}}}; {write}; q['run']('0')"
+            limits: set[str] = set()
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+            assert found == ({"eval"} if new == "eval" else set())
+            assert not limits
+
+    @pytest.mark.parametrize(
         ("update", "child"),
         [
             ("q.update({})", "q['run']"),
@@ -9226,6 +9237,7 @@ class TestJITScriptDetector:
             ("q.update({'run': p})", "p"),
             ("q.update(run=p)", "p"),
             ("d = {'run': p}; q.update(**d)", "p"),
+            ("d = {'run': p}; q.update(**d, pad=d.clear())", "p"),
             ("q.update({'run': p}, run=p.copy())", "q['run']"),
         ],
     )

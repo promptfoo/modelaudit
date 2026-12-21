@@ -5598,6 +5598,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         finally:
             self._capture_callback_slot = previous
 
+    def _snapshot_mapping_spread(self, value: ast.expr) -> None:
+        # ** takes a shallow copy now. Later writes replace the source's
+        # entry maps, but objects stored as values remain shared.
+        source = self._slot_identity(value)
+        if source is not None and source in self.mutable_mapping_identities:
+            snapshot = self._new_container_identity(mutable_mapping=True, copied_from=source)
+            self._argument_contents[snapshot] = self._argument_contents[source]
+            slots = self._evaluated_callables[-1]
+            slots[value] = slots[value]._replace(identity=snapshot)
+
     def _visit_argument_key(self, key: ast.expr) -> None:
         self._visit_argument_slot(key)
         slots = self._evaluated_callables[-1]
@@ -5622,6 +5632,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     (self._visit_argument_key if capture else self.visit)(key)
                 visit(value)
                 self._snapshot_literal_entry(value)
+                if key is None:
+                    self._snapshot_mapping_spread(value)
         else:
             for item in node.elts:
                 visit(item)
@@ -6264,6 +6276,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 visit = self._visit_mapping_argument
             for keyword in node.keywords:
                 (self._visit_mapping_argument if mapping_write else visit)(keyword.value)
+                if keyword.arg is None:
+                    self._snapshot_mapping_spread(keyword.value)
         if len(node.args) >= 2 and self._is_builtin_helper(node.func, "getattr"):
             self._escaped_write(node.args[0], self._constant_strings(node.args[1]))
         self._apply_function_effects(node.func)
