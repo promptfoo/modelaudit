@@ -3,7 +3,7 @@
 import json
 import logging
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from copy import deepcopy
 from enum import Enum
 from typing import Any, Final
@@ -408,6 +408,12 @@ class Issue(BaseModel):
         if self.location:
             prefix += f" ({self.location})"
         return f"{prefix}: {self.message}"
+
+
+def iter_checks_then_issues(result: "ScanResult") -> Iterator[Check | Issue]:
+    """Read issues only after providers finish supplying their checks."""
+    yield from result.checks
+    yield from result.issues
 
 
 class ScanResult:
