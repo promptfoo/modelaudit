@@ -1,5 +1,9 @@
 # Review guide for ModelAudit [#2238](https://github.com/promptfoo/modelaudit/pull/2238)
 
+**All 112 PRs have landed.** See the [merge record](LANDED-2238.md) for the commits on main, final checks and known limitations. This page and the manifest below preserve the original review plan. Do not replay the commits on current main.
+
+## Historical review plan
+
 **Only merge individual PRs into main.** Keep the original draft and all comparison branches out of main. Of the 112 PRs, 65 target main, 34 target one prerequisite and 13 compare against several. The median diff adds 347 lines. The [review record](CODEX-2238.md) covers every PR.
 
 ## Start here
