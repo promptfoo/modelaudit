@@ -99,7 +99,6 @@ pip install -e .           # Basic installation
 
 - `JFROG_API_TOKEN` / `JFROG_ACCESS_TOKEN` - JFrog authentication
 - `NO_COLOR` - Disable color output
-- `PROMPTFOO_DISABLE_TELEMETRY` / `NO_ANALYTICS` - Disable telemetry
 - ModelAudit reads process environment variables directly; it does not implicitly load `.env` files from the working directory during scans.
 
 ## Vendored TensorFlow Protos (Maintainer Guide)

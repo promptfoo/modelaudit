@@ -16122,23 +16122,34 @@ def test_merge_scan_result_snapshots_nested_provider_evidence(legacy: bool) -> N
 
 
 @pytest.mark.parametrize("legacy", [True, False])
-@pytest.mark.parametrize("one_shot", [True, False])
-def test_merge_scan_result_accepts_iterable_pages(legacy: bool, one_shot: bool) -> None:
+@pytest.mark.parametrize("source", ["iterator", "cursor", "page"])
+def test_merge_scan_result_accepts_iterable_pages(legacy: bool, source: str) -> None:
     from modelaudit.models import create_initial_audit_result
     from modelaudit.scanner_results import Issue
 
     context = Issue(message="context", severity=IssueSeverity.DEBUG)
     alert = Issue(message="call", severity=IssueSeverity.CRITICAL, rule_code="S201")
-    records = [issue.model_dump() if legacy else issue for issue in (context, alert)]
+    records = [issue.model_dump() if legacy else issue for issue in (context, alert, context, alert)]
 
     class Page:
         available = 1
 
         def __iter__(self) -> Iterator[Any]:
             yield from records[: self.available]
-            self.available += 1
+            self.available = len(records)
 
-    issues = iter(records) if one_shot else Page()
+    class Cursor:
+        # This provider delegates iteration to the same underlying cursor.
+        def __init__(self) -> None:
+            self.rows = iter(records)
+
+        def __iter__(self) -> Iterator[Any]:
+            return self.rows
+
+        def __next__(self) -> Any:
+            return next(self.rows)
+
+    issues = {"iterator": iter(records), "cursor": Cursor(), "page": Page()}[source]
     aggregate = create_initial_audit_result()
     if legacy:
         core_module.merge_scan_result(aggregate, {"files_scanned": 1, "issues": issues})
@@ -16148,4 +16159,4 @@ def test_merge_scan_result_accepts_iterable_pages(legacy: bool, one_shot: bool) 
         core_module.merge_scan_result(aggregate, result)
 
     assert determine_exit_code(aggregate) == 1
-    assert [issue.rule_code for issue in aggregate.issues] == [None, "S201"]
+    assert [issue.rule_code for issue in aggregate.issues] == [None, "S201", None, "S201"]
