@@ -529,12 +529,10 @@ def _mlflow_delegated_download_targets(
 def _mlflow_artifact_repository_uris(
     targets: tuple[_MlflowDelegatedDownloadTarget, ...],
 ) -> tuple[str, ...] | None:
+    """Validate every delegated target, even if a local directory has since appeared."""
     artifact_uris: list[str] = []
     for target in targets:
-        repository = target.artifact_repository
-        if _local_mlflow_artifact_root(repository) is not None:
-            continue
-        artifact_uri = getattr(repository, "artifact_uri", None)
+        artifact_uri = getattr(target.artifact_repository, "artifact_uri", None)
         if not isinstance(artifact_uri, str) or not artifact_uri:
             return None
         try:

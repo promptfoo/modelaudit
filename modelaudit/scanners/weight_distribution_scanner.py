@@ -985,7 +985,9 @@ class WeightDistributionScanner(BaseScanner):
                         pickle_graph_over_budget = False
                         pickle_memo_entries = 0
                         pickle_memo_limit = min(_MAX_RESTRICTED_PICKLE_MEMO_ENTRIES, pickle_opcode_limit)
-                        for pickle_opcode_count, (opcode, arg, _pos) in enumerate(pickletools.genops(data), start=1):
+                        source = io.BytesIO(data)
+                        frame_end = frame_size_offset = 0
+                        for pickle_opcode_count, (opcode, arg, _pos) in enumerate(pickletools.genops(source), start=1):
                             if pickle_opcode_count > pickle_opcode_limit:
                                 self._record_extraction_incomplete(
                                     "pytorch_pickle_graph_budget_exceeded",
@@ -994,6 +996,26 @@ class WeightDistributionScanner(BaseScanner):
                                 )
                                 pickle_graph_over_budget = True
                                 break
+                            # The restricted reader and genops must see the same operands. A frame
+                            # may not split an opcode. Preserve any evidence in the linear stream
+                            # but never certify an archive with inconsistent read-ahead hints.
+                            end = source.tell()
+                            if frame_end and (end > frame_end or opcode.name == "FRAME"):
+                                self._record_extraction_incomplete("pytorch_pickle_frame_misaligned")
+                                # Disable only this frame's read-ahead in the private buffer.
+                                source.seek(frame_size_offset)
+                                source.write(bytes(8))
+                                source.seek(end)
+                            if opcode.name == "FRAME":
+                                if not isinstance(arg, int) or not 0 <= arg <= len(data) - end:
+                                    self._record_extraction_incomplete("pytorch_pickle_parse_failed")
+                                    self.extraction_unsafe_reason = None
+                                    self.extraction_unsafe = False
+                                    return weights_info
+                                frame_size_offset = end - 8
+                                frame_end = end + arg
+                            if end >= frame_end:
+                                frame_end = 0
                             if opcode.name in {"PUT", "BINPUT", "LONG_BINPUT"}:
                                 if (
                                     not isinstance(arg, int)
@@ -1023,7 +1045,8 @@ class WeightDistributionScanner(BaseScanner):
                                     pickle_graph_over_budget = True
                                     break
                                 pickle_memo_entries += 1
-                            if opcode.name in disallowed:
+                            # Cached extension references bypass the restricted reader's find_class.
+                            if opcode.name in disallowed or opcode.name in {"EXT1", "EXT2", "EXT4"}:
                                 unsafe = True
                                 break
 
@@ -1039,7 +1062,8 @@ class WeightDistributionScanner(BaseScanner):
                                     def find_class(self, module: str, name: str) -> Any:
                                         raise pickle.UnpicklingError("global lookup not allowed")
 
-                                obj = RestrictedUnpickler(io.BytesIO(data)).load()
+                                source.seek(0)
+                                obj = RestrictedUnpickler(source).load()
                                 if isinstance(obj, dict):
                                     primitive_budget = self._new_primitive_array_budget()
                                     primitive_arrays: dict[int, Any | None] = {}
