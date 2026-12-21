@@ -11,105 +11,58 @@ _AWS_REGION_HOST_PART = r"[a-z][a-z0-9]*(?:-[a-z0-9]+)+-\d"
 _AWS_S3_DNS_SUFFIX = (
     r"(?:amazonaws\.com(?:\.cn)?|amazonaws\.eu|c2s\.ic\.gov|sc2s\.sgov\.gov|cloud\.adc-e\.uk|csp\.hci\.ic\.gov)"
 )
-_S3_PATH_STYLE_HTTPS_HOST_RE = re.compile(
-    rf"^s3(?:[.-]{_AWS_REGION_HOST_PART}|\.dualstack\.{_AWS_REGION_HOST_PART})?\.{_AWS_S3_DNS_SUFFIX}$"
-)
-_S3_VIRTUAL_HOSTED_HTTPS_HOST_RE = re.compile(
-    rf"^.+\.s3(?:[.-]{_AWS_REGION_HOST_PART}|\.dualstack\.{_AWS_REGION_HOST_PART})?\.{_AWS_S3_DNS_SUFFIX}$"
-)
-_S3_FIPS_PATH_STYLE_HTTPS_HOST_RE = re.compile(
-    rf"^s3-fips(?:[.-]{_AWS_REGION_HOST_PART}|\.dualstack\.{_AWS_REGION_HOST_PART})\.{_AWS_S3_DNS_SUFFIX}$"
-)
-_S3_FIPS_VIRTUAL_HOSTED_HTTPS_HOST_RE = re.compile(
-    rf"^.+\.s3-fips(?:[.-]{_AWS_REGION_HOST_PART}|\.dualstack\.{_AWS_REGION_HOST_PART})\.{_AWS_S3_DNS_SUFFIX}$"
-)
-_S3_ACCELERATE_VIRTUAL_HOSTED_HTTPS_HOST_RE = re.compile(r"^.+\.s3-accelerate(?:\.dualstack)?\.amazonaws\.com$")
+_S3_REGION = rf"(?:[.-]{_AWS_REGION_HOST_PART}|\.dualstack\.{_AWS_REGION_HOST_PART})"
+_S3_ENDPOINT = rf"(?:s3{_S3_REGION}?|s3-fips{_S3_REGION})\.{_AWS_S3_DNS_SUFFIX}"
+_S3_ACCELERATE = r"s3-accelerate(?:\.dualstack)?\.amazonaws\.com"
+_S3_PATH = re.compile(_S3_ENDPOINT)
+_S3_VIRTUAL = re.compile(rf".+\.(?:{_S3_ENDPOINT}|{_S3_ACCELERATE})")
 
 
-def _get_hostname(url: str) -> str:
-    """Extract and normalize the hostname from a URL."""
-    try:
-        return (urlparse(url).hostname or "").casefold().rstrip(".")
-    except Exception:
-        return ""
-
-
-def _get_scheme(url: str) -> str:
-    """Extract and normalize the URL scheme."""
-    try:
-        return urlparse(url).scheme.casefold()
-    except Exception:
-        return ""
-
-
-def _has_valid_https_authority(url: str) -> bool:
-    try:
-        parsed = urlparse(url)
-        return parsed.username is None and parsed.password is None and parsed.port in {None, 443}
-    except ValueError:
-        return False
-
-
-def _is_s3_https_host(hostname: str) -> bool:
-    return bool(
-        _S3_PATH_STYLE_HTTPS_HOST_RE.fullmatch(hostname)
-        or _S3_VIRTUAL_HOSTED_HTTPS_HOST_RE.fullmatch(hostname)
-        or _S3_FIPS_PATH_STYLE_HTTPS_HOST_RE.fullmatch(hostname)
-        or _S3_FIPS_VIRTUAL_HOSTED_HTTPS_HOST_RE.fullmatch(hostname)
-        or _S3_ACCELERATE_VIRTUAL_HOSTED_HTTPS_HOST_RE.fullmatch(hostname)
-    )
-
-
-def _is_gcs_https_host(hostname: str) -> bool:
-    return hostname in {"storage.googleapis.com", "storage.cloud.google.com"} or hostname.endswith(
+def _cloud_host_protocol(hostname: str) -> str | None:
+    if (
+        _S3_PATH.fullmatch(hostname)
+        or _S3_VIRTUAL.fullmatch(hostname)
+        or hostname.endswith(".r2.cloudflarestorage.com")
+    ):
+        return "s3"
+    if hostname in {"storage.googleapis.com", "storage.cloud.google.com"} or hostname.endswith(
         ".storage.googleapis.com"
-    )
-
-
-def _is_r2_https_host(hostname: str) -> bool:
-    return hostname.endswith(".r2.cloudflarestorage.com")
+    ):
+        return "gcs"
+    return None
 
 
 def detect_input_type(path: str) -> str:
-    """Detect the type of input path.
-
-    Returns:
-        One of: 'cloud_s3', 'cloud_gcs', 'cloud_azure', 'huggingface', 'pytorch_hub',
-                'mlflow', 'jfrog', 'local_file', 'local_directory'
-    """
-    # Cloud storage detection
-    hostname = _get_hostname(path)
-    scheme = _get_scheme(path)
-    valid_https = scheme == "https" and _has_valid_https_authority(path)
-    if scheme in {"s3", "r2"} or (valid_https and (_is_s3_https_host(hostname) or _is_r2_https_host(hostname))):
+    """Classify a path for CLI defaults, without resolving or downloading remote inputs."""
+    hostname = scheme = ""
+    valid_https = False
+    try:
+        parsed = urlparse(path)
+        hostname = (parsed.hostname or "").casefold().rstrip(".")
+        scheme = parsed.scheme.casefold()
+        valid_https = (
+            scheme == "https" and parsed.username is None and parsed.password is None and parsed.port in {None, 443}
+        )
+    except ValueError:
+        # A malformed authority or port must not select an HTTPS cloud provider.
+        pass
+    protocol = _cloud_host_protocol(hostname) if valid_https else None
+    if scheme in {"s3", "r2"} or protocol == "s3":
         return "cloud_s3"
-    if scheme in {"gs", "gcs"} or (valid_https and _is_gcs_https_host(hostname)):
+    if scheme in {"gs", "gcs"} or protocol == "gcs":
         return "cloud_gcs"
     if scheme == "az" or (valid_https and hostname.endswith(".blob.core.windows.net")):
         return "cloud_azure"
-
-    # HuggingFace detection
     if path.startswith(("hf://", "https://huggingface.co/", "https://hf.co/")):
         return "huggingface"
-
-    # PyTorch Hub detection
     if (hostname == "pytorch.org" and "/hub/" in path) or path.startswith("pytorch.org/hub/"):
         return "pytorch_hub"
-
-    # MLflow detection
     if path.startswith("models:/"):
         return "mlflow"
-
-    # JFrog detection
     if hostname.endswith(".jfrog.io") or hostname == "jfrog.io" or "/artifactory/" in path:
         return "jfrog"
 
-    # Local path detection
-    if os.path.exists(path):
-        return "local_directory" if os.path.isdir(path) else "local_file"
-
-    # Default to local file for non-existent paths (will be handled by validation)
-    return "local_file"
+    return "local_directory" if os.path.isdir(path) else "local_file"
 
 
 def detect_file_size(path: str) -> int:
@@ -159,56 +112,30 @@ def detect_ci_environment() -> bool:
 
 
 def generate_auto_defaults(paths: list[str]) -> dict[str, Any]:
-    """Generate automatic defaults based on input analysis.
-
-    Args:
-        paths: List of input paths to analyze
-
-    Returns:
-        Dictionary of automatic default settings
-    """
+    """Choose CLI defaults based on source, size, terminal and CI environment."""
     if not paths:
         return {}
 
-    # Analyze all paths
-    input_types = [detect_input_type(path) for path in paths]
-    file_sizes = [detect_file_size(path) for path in paths]
-    max_file_size = max(file_sizes) if file_sizes else 0
-
-    tty_caps = detect_tty_capabilities()
+    sources = {detect_input_type(path) for path in paths}
+    max_size = max(detect_file_size(path) for path in paths)
+    tty = detect_tty_capabilities()
     is_ci = detect_ci_environment()
-
-    has_cloud = any(source.startswith("cloud_") for source in input_types)
-    has_cloud_download = any(source in ("cloud_s3", "cloud_gcs", "cloud_azure") for source in input_types)
-    has_registry = any(source in ("huggingface", "pytorch_hub", "mlflow", "jfrog") for source in input_types)
-    use_cache = has_cloud_download or has_registry
+    has_cloud = bool(sources & {"cloud_s3", "cloud_gcs", "cloud_azure"})
+    use_cache = has_cloud or bool(sources & {"huggingface", "pytorch_hub", "mlflow", "jfrog"})
 
     defaults = {
-        # Progress settings
-        "show_progress": (
-            not is_ci and bool(tty_caps["is_tty"]) and (has_cloud or has_registry or max_file_size > 100 * 1024**2)
-        ),
-        "large_model_support": max_file_size > (1024 * 1024 * 1024),  # >1GB
-        # Caching settings
+        "show_progress": not is_ci and tty["is_tty"] and (use_cache or max_size > 100 * 1024**2),
+        "large_model_support": max_size > 1024**3,
         "use_cache": use_cache,
-        # Download settings
-        # Remote registries can filter server-side. Strict mode can override this later.
-        "selective_download": has_cloud_download or any(source in ("huggingface", "jfrog") for source in input_types),
-        "stream_analysis": max_file_size > (10 * 1024 * 1024 * 1024),  # >10GB
-        # File processing settings
-        # Local directories may contain mixed file types.
-        "skip_non_model_files": "local_directory" not in input_types,
-        # Timeout settings
-        "timeout": _calculate_auto_timeout(has_cloud, max_file_size),
-        # Size limits
-        "max_file_size": 50 * 1024**3 if has_cloud else 0,  # Bound cloud downloads; unlimited otherwise.
-        # Output settings
+        "selective_download": has_cloud or bool(sources & {"huggingface", "jfrog"}),
+        "stream_analysis": max_size > 10 * 1024**3,
+        "skip_non_model_files": "local_directory" not in sources,
+        "timeout": _calculate_auto_timeout(has_cloud, max_size),
+        "max_file_size": 50 * 1024**3 if has_cloud else 0,  # Bound cloud downloads only.
         "format": "json" if is_ci else "text",
-        "colors": tty_caps["colors_supported"] and not is_ci,
-        "verbose": False,  # Keep explicit control
+        "colors": tty["colors_supported"] and not is_ci,
+        "verbose": False,
     }
-
-    # Only set cache_dir if caching is enabled
     if use_cache:
         defaults["cache_dir"] = str(Path.home() / ".modelaudit" / "cache")
 
@@ -226,23 +153,8 @@ def _calculate_auto_timeout(has_cloud: bool, max_size: int) -> int:
 
 
 def apply_auto_overrides(user_args: dict[str, Any], auto_defaults: dict[str, Any]) -> dict[str, Any]:
-    """Apply automatic defaults while respecting user overrides.
-
-    Args:
-        user_args: User-provided arguments (non-None values)
-        auto_defaults: Automatic defaults from detection
-
-    Returns:
-        Final configuration with automatic defaults + user overrides
-    """
-    config = auto_defaults.copy()
-
-    # Apply user overrides for any non-None values
-    for key, value in user_args.items():
-        if value is not None:
-            config[key] = value
-
-    # If caching is disabled, remove cache_dir to ensure cleanup happens
+    """Honor explicit False and zero values, and discard the cache path when disabled."""
+    config = auto_defaults | {k: v for k, v in user_args.items() if v is not None}
     if not config.get("use_cache", True):
         config.pop("cache_dir", None)
 
@@ -250,17 +162,7 @@ def apply_auto_overrides(user_args: dict[str, Any], auto_defaults: dict[str, Any
 
 
 def parse_size_string(size_str: str) -> int:
-    """Parse size string like '10GB', '500MB' into bytes.
-
-    Args:
-        size_str: Size string with optional unit (B, KB, MB, GB, TB)
-
-    Returns:
-        Size in bytes
-
-    Raises:
-        ValueError: If size string is invalid
-    """
+    """Parse bytes or a size with binary units, e.g. 1.5KB or 10GB."""
     if not size_str:
         return 0
 
@@ -270,21 +172,11 @@ def parse_size_string(size_str: str) -> int:
     if size_str.isdigit():
         return int(size_str)
 
-    # Parse with units (process longest units first to avoid conflicts)
-    units = [
-        ("TB", 1024**4),
-        ("GB", 1024**3),
-        ("MB", 1024**2),
-        ("KB", 1024),
-        ("B", 1),
-    ]
-
-    for unit, multiplier in units:
+    # Try longer suffixes before the trailing B.
+    for unit, power in (("TB", 4), ("GB", 3), ("MB", 2), ("KB", 1), ("B", 0)):
         if size_str.endswith(unit):
             try:
-                number_part = size_str[: -len(unit)]
-                return int(float(number_part) * multiplier)
+                return int(float(size_str[: -len(unit)]) * 1024**power)
             except ValueError:
                 break
-
     raise ValueError(f"Invalid size format: {size_str}. Use format like '10GB', '500MB', etc.")

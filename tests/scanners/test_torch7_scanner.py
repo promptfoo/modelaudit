@@ -71,6 +71,25 @@ def test_scan_detects_lua_execution_with_network_context(tmp_path: Path) -> None
     _assert_lua_execution(payload, tmp_path, "malicious.t7")
 
 
+def test_late_critical_execution_takes_priority_after_example_limits(tmp_path: Path) -> None:
+    payload = (
+        b"T7\x00\x00torch.FloatTensor nn.Sequential\x00"
+        + b"os.execute('id')\x00" * 6
+        + b"require('other')\x00" * 6
+        + b"socket.connect(host)\x00" * 9
+        + b"io.popen('late')"
+    )
+    result = Torch7Scanner().scan(str(_write_torch7_file(tmp_path, payload)))
+    (execution,) = _failed_checks(result, "Torch7 Lua Execution Primitive Analysis")
+    (dynamic,) = _failed_checks(result, "Torch7 Dynamic Module Load Analysis")
+    (network,) = _failed_checks(result, "Torch7 Network and Shell String Analysis")
+    assert execution.severity == IssueSeverity.CRITICAL
+    assert execution.details["signal"] == "exec_with_network_shell_context"
+    assert execution.details["examples"] == ["io.popen('late')"]
+    assert len(dynamic.details["examples"]) == 5
+    assert len(network.details["examples"]) == 8
+
+
 def test_scan_redacts_sensitive_torch7_execution_examples(tmp_path: Path) -> None:
     secret_value = "SENSITIVEVALUE1234567890"
     payload = (
