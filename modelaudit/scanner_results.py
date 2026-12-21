@@ -3,7 +3,7 @@
 import json
 import logging
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from copy import deepcopy
 from enum import Enum
 from typing import Any, Final
@@ -410,6 +410,12 @@ class Issue(BaseModel):
         return f"{prefix}: {self.message}"
 
 
+def iter_checks_then_issues(result: "ScanResult") -> Iterator[Check | Issue]:
+    """Read issues only after providers finish supplying their checks."""
+    yield from result.checks
+    yield from result.issues
+
+
 class ScanResult:
     """Collects and manages issues found during scanning"""
 
@@ -791,7 +797,7 @@ class ScanResult:
 
         for key in _PARENT_INTEGRITY_METADATA_KEYS:
             if key in parent_identity:
-                self.metadata[key] = _deep_mutable_copy(parent_identity[key])
+                self.metadata[key] = parent_identity[key]
             else:
                 self.metadata.pop(key, None)
 
@@ -816,17 +822,9 @@ class ScanResult:
             "skipped_scanner_ids",
         }
         for key, value in other.metadata.items():
-            if (
-                key == CALL_GRAPH_SOURCE_FINGERPRINTS_METADATA_KEY
-                and isinstance(self._private_metadata.get(key), Mapping)
-                and isinstance(value, Mapping)
-            ):
-                self._private_metadata[key] = _merge_call_graph_source_fingerprints_metadata(
-                    self._private_metadata[key], value
-                )
-                continue
             if key == CALL_GRAPH_SOURCE_FINGERPRINTS_METADATA_KEY and isinstance(value, Mapping):
-                self._private_metadata[key] = _deep_mutable_copy(value)
+                # Snapshot legacy records before a later field can mutate shared data.
+                self._merge_private_field(key, value)
                 continue
             if key in list_union_metadata_keys and isinstance(self.metadata.get(key), list) and isinstance(value, list):
                 existing_values = self.metadata[key]
@@ -866,19 +864,20 @@ class ScanResult:
             else:
                 self.metadata[key] = value
         for key, value in other._private_metadata.items():
-            if key in _MEMBER_FILE_HASH_PRIVATE_METADATA_KEYS:
-                continue
-            if (
-                key == CALL_GRAPH_SOURCE_FINGERPRINTS_METADATA_KEY
-                and isinstance(self._private_metadata.get(key), Mapping)
-                and isinstance(value, Mapping)
-            ):
-                self._private_metadata[key] = _merge_call_graph_source_fingerprints_metadata(
-                    self._private_metadata[key], value
-                )
-            else:
-                self._private_metadata[key] = _deep_mutable_copy(value)
+            if key not in _MEMBER_FILE_HASH_PRIVATE_METADATA_KEYS:
+                self._merge_private_field(key, value)
         self.reconcile_raw_detector_checks()
+
+    def _merge_private_field(self, key: str, value: Any) -> None:
+        previous = self._private_metadata.get(key)
+        if (
+            key == CALL_GRAPH_SOURCE_FINGERPRINTS_METADATA_KEY
+            and isinstance(previous, Mapping)
+            and isinstance(value, Mapping)
+        ):
+            self._private_metadata[key] = _merge_call_graph_source_fingerprints_metadata(previous, value)
+        else:
+            self._private_metadata[key] = _deep_mutable_copy(value)
 
     def trust_merged_child_failures(self) -> None:
         """Allow a parent scanner to explicitly accept child failures it has reclassified as benign."""

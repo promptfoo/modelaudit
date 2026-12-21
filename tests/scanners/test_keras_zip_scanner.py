@@ -27,7 +27,7 @@ from modelaudit.integrations.sarif_formatter import format_sarif_output
 from modelaudit.scanners import keras_h5_scanner as keras_h5_scanner_module
 from modelaudit.scanners import keras_utils as keras_utils_module
 from modelaudit.scanners import keras_zip_scanner as keras_zip_scanner_module
-from modelaudit.scanners.base import INCONCLUSIVE_SCAN_OUTCOME, CheckStatus, IssueSeverity, ScanResult
+from modelaudit.scanners.base import INCONCLUSIVE_SCAN_OUTCOME, Check, CheckStatus, IssueSeverity, ScanResult
 from modelaudit.scanners.keras_zip_scanner import KerasZipScanner, _has_get_file_reference
 from modelaudit.scanners.pickle_scanner import PickleScanner
 from modelaudit.utils.file import detection as file_detection
@@ -158,6 +158,29 @@ def test_keras_zip_layer_counts_preserve_colliding_redacted_classes(tmp_path: Pa
     assert result.metadata["layer_counts"] == {"token=<redacted>": 2, "token=<redacted>[2]": 1}
     assert first_secret not in result.to_json()
     assert second_secret not in result.to_json()
+
+
+@pytest.mark.parametrize(
+    "notes",
+    [
+        "x+" * 1030 + "f'{x}'",
+        "env" + ".x" * 1030 + "[token] = 'test'",
+        "f'{x" + ".x" * 1030 + "}'",
+        "f'{x" + ".x" * 1030 + "}token={y}'",
+    ],
+    ids=["addition", "subscript", "formatted", "formatted-prefix"],
+)
+def test_deep_metadata_keeps_lambda_detection(tmp_path: Path, notes: str) -> None:
+    code = base64.b64encode(b"exec('pass')").decode()
+    config = _sequential_layer_config("Lambda", "layer", {"function": [code, None, None], "function_type": "lambda"})
+    model_path = create_configured_keras_zip(tmp_path, config, keras_version=None)
+    with zipfile.ZipFile(model_path, "a") as archive:
+        archive.writestr("metadata.json", json.dumps({"keras_version": _DEFAULT_KERAS_VERSION, "notes": notes}))
+
+    result = KerasZipScanner().scan(str(model_path))
+
+    assert any(issue.rule_code == "S810" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+    assert result.metadata["keras_version"] == _DEFAULT_KERAS_VERSION
 
 
 def test_keras_zip_non_string_model_class_preserves_nested_cve_detection(tmp_path: Path) -> None:
@@ -783,6 +806,27 @@ class TestKerasZipScanner:
         assert "SUPER_SECRET" not in findings[0]["filename"]
         assert findings[0]["filename_truncated"] is True
 
+    def test_embedded_hdf5_non_utf8_name_keeps_sibling_findings(self, tmp_path: Path) -> None:
+        if h5py is None:
+            pytest.skip("h5py not available")
+        weights_path = tmp_path / "byte-link.weights.h5"
+        with h5py.File(weights_path, "w") as f:
+            f[b"a\xff"] = [1.0]
+        keras_path = _keras_zip_with_embedded_weights(tmp_path, weights_path=weights_path)
+        _assert_inconclusive_keras_zip_scan(keras_path, "keras_h5_invalid_link_name", "HDF5 Link Name")
+
+        with h5py.File(weights_path, "a") as f:
+            f["later"] = h5py.ExternalLink("outside.h5", "/payload")
+        keras_path = _keras_zip_with_embedded_weights(tmp_path, weights_path=weights_path)
+
+        result = KerasZipScanner().scan(str(keras_path))
+
+        assert "keras_h5_invalid_link_name" in result.metadata["scan_outcome_reasons"]
+        assert len(_failed_checks(result, "HDF5 Link Name")) == 1
+        assert [ref["filename"] for issue in result.issues for ref in issue.details.get("external_references", [])] == [
+            "outside.h5"
+        ]
+
     def test_embedded_hdf5_external_reference_traversal_limit_fails_closed(
         self,
         tmp_path: Path,
@@ -1302,6 +1346,25 @@ class TestKerasZipScanner:
             for issue in result.issues
         )
         assert not any(check.name == "H5PY Library Check" for check in result.checks)
+
+    def test_userblock_annotations_reach_issues_finalized_by_checks(self) -> None:
+        prefix = ScanResult("pickle")
+        prefix.add_issue("critical payload", IssueSeverity.CRITICAL, rule_code="S201")
+        issues, prefix.issues = prefix.issues, []
+
+        class DeferredChecks(list[Check]):
+            def __iter__(self) -> Iterator[Check]:
+                yield from super().__iter__()
+                prefix.issues = issues
+
+        prefix.checks = DeferredChecks()
+        KerasZipScanner._annotate_embedded_weights_security_prefix_result(
+            prefix, weights_entry="model.weights.h5", hdf5_signature_offset=512
+        )
+        details = prefix.issues[0].details
+        assert details["zip_entry"] == "model.weights.h5"
+        assert details["embedded_weights_hdf5_userblock"] is True
+        assert details["hdf5_signature_offset"] == 512
 
     def test_userblock_embedded_weights_preserves_generic_security_scan(
         self,

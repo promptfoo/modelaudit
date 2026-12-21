@@ -985,33 +985,29 @@ def validate_patterns() -> list[str]:
 
     warnings = []
 
-    # Validate regex patterns
-    all_string_patterns = (
-        SUSPICIOUS_STRING_PATTERNS
-        + SUSPICIOUS_METADATA_PATTERNS
-        + CVE_2020_13092_PATTERNS
-        + CVE_2024_34997_PATTERNS
-        + CVE_2026_24747_PATTERNS
-        + CVE_2022_45907_PATTERNS
-        + CVE_2024_5480_PATTERNS
-        + CVE_2024_48063_PATTERNS
-    )
-    for pattern in all_string_patterns:
-        try:
-            re.compile(pattern)
-        except re.error as e:
-            warnings.append(f"Invalid regex pattern '{pattern}': {e}")
-
-    # Validate CVE pattern structure
+    # Check regexes through the registry so a new CVE does not need a second
+    # registration just for validation.
+    all_string_patterns = SUSPICIOUS_STRING_PATTERNS + SUSPICIOUS_METADATA_PATTERNS
     for cve_id, cve_info in CVE_COMBINED_PATTERNS.items():
         if not isinstance(cve_id, str):
             warnings.append(f"CVE ID must be string: {cve_id}")  # type: ignore[unreachable]
         if not isinstance(cve_info, dict):
             warnings.append(f"CVE info must be dict for {cve_id}")  # type: ignore[unreachable]
-        required_fields = ["patterns", "description", "severity", "cwe", "cvss"]
-        for field in required_fields:
+            continue
+        for field in ("patterns", "description", "severity", "cwe", "cvss"):
             if field not in cve_info:
                 warnings.append(f"Missing required field '{field}' in {cve_id}")
+        patterns = cve_info.get("patterns", [])
+        if isinstance(patterns, list):
+            all_string_patterns.extend(patterns)
+        else:
+            warnings.append(f"Patterns must be a list for {cve_id}")
+
+    for pattern in all_string_patterns:
+        try:
+            re.compile(pattern)
+        except (re.error, TypeError) as e:
+            warnings.append(f"Invalid regex pattern '{pattern}': {e}")
 
     # Validate CVE binary patterns
     for binary_pattern in CVE_BINARY_PATTERNS:
