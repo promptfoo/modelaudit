@@ -24,6 +24,7 @@ from ..core_results import (
 )
 from ..utils import is_absolute_archive_path, sanitize_archive_path
 from ..utils.file.detection import is_nemo_archive
+from ._archive_config import get_archive_depth
 from ._archive_locations import rewrite_extracted_member_location
 from ._archive_outcomes import mark_archive_scan_incomplete
 from ._evidence_redaction import redact_evidence_string
@@ -1066,10 +1067,7 @@ class NemoScanner(BaseScanner):
         is_declared_nemo = os.path.splitext(path)[1].lower() in self.supported_extensions
 
         tar_scanner = TarScanner(config=dict(self.config))
-        try:
-            archive_depth = max(int(self.config.get("_archive_depth", 0)), 0)
-        except (TypeError, ValueError):
-            archive_depth = 0
+        archive_depth = get_archive_depth(self.config)
         if archive_depth >= tar_scanner.max_depth:
             result.merge(tar_scanner.scan(path))
             result.bytes_scanned = file_size
@@ -2723,6 +2721,8 @@ class NemoScanner(BaseScanner):
         try:
             nested_config = dict(self.config)
             nested_config.pop(TAR_SOURCE_SIZE_LIMIT_CONFIG_KEY, None)
+            nested_config["_archive_depth"] = get_archive_depth(self.config) + 1
+            nested_config["cache_enabled"] = False
             scanner = _get_nested_scanner_for_file(extracted_path, config=nested_config)
             if scanner is None:
                 self._mark_inconclusive_scan_result(
@@ -2858,6 +2858,8 @@ class NemoScanner(BaseScanner):
             try:
                 nested_config = dict(self.config)
                 nested_config.pop(TAR_SOURCE_SIZE_LIMIT_CONFIG_KEY, None)
+                nested_config["_archive_depth"] = get_archive_depth(self.config) + 1
+                nested_config["cache_enabled"] = False
                 nested_result = scan_nested_file(extracted_path, config=nested_config)
             except Exception as exc:
                 self._mark_inconclusive_scan_result(
