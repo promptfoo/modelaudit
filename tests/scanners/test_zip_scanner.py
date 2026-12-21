@@ -6,6 +6,7 @@ import io
 import json
 import lzma
 import os
+import pickle
 import stat
 import struct
 import tarfile
@@ -199,6 +200,22 @@ def _build_malicious_tf_savedmodel() -> bytes:
     return build_tf_savedmodel(None, "PyFunc", "owner")
 
 
+def test_archive_symlink_policies_are_independent() -> None:
+    """A ZIP policy override must not weaken TAR checks or alter another scanner."""
+    from modelaudit.scanners import oci_layer_scanner, pytorch_zip_scanner, tar_scanner, torchserve_mar_scanner
+
+    policies = [
+        zip_scanner_module.CRITICAL_SYSTEM_PATHS,
+        tar_scanner.CRITICAL_SYSTEM_PATHS,
+        oci_layer_scanner.CRITICAL_SYSTEM_PATHS,
+        torchserve_mar_scanner.CRITICAL_SYSTEM_PATHS,
+    ]
+    assert all(
+        isinstance(policy, list) and tuple(policy) == pytorch_zip_scanner.CRITICAL_SYSTEM_PATHS for policy in policies
+    )
+    assert len({id(policy) for policy in policies}) == len(policies)
+
+
 def test_rewrite_extracted_member_location_preserves_scanner_specific_suffix_policy() -> None:
     assert (
         rewrite_extracted_member_location(
@@ -263,6 +280,20 @@ def test_nested_dispatch_routes_compressed_header_aliases_to_compressed_scanner(
 
 def _assert_python_call(source: str, rule_code: str, name: str) -> None:
     assert high_risk_python_calls_in_source(source.encode()) == {HighRiskPythonCall(name=name, rule_code=rule_code)}
+
+
+@pytest.mark.parametrize("target", ["loader.LoadLibrary", "c.cdll.LoadLibrary"])
+@pytest.mark.parametrize(("replacement", "should_detect"), [("len", False), ("original", True)])
+def test_loader_rebinding_reaches_both_alias_depths(target: str, replacement: str, should_detect: bool) -> None:
+    source = (
+        "import ctypes as c\nfrom ctypes import cdll as loader\n"
+        f"original = c.cdll.LoadLibrary\nc.cdll.LoadLibrary = {replacement}\n{target}('demo')\n"
+    )
+    calls = high_risk_python_calls_in_source(source.encode())
+    if should_detect:
+        assert HighRiskPythonCall(name="ctypes.cdll.LoadLibrary", rule_code="S110") in calls
+    else:
+        assert not calls
 
 
 @pytest.mark.parametrize(("suffix", "depth"), [("(v)", 8), ('.get("v")', 7), (".__call__(v)", 7), ('["a"]', 12)])
@@ -390,6 +421,21 @@ def test_python_analysis_flags_namespace_mapping_call(source: str) -> None:
 def test_python_analysis_reports_rebound_namespace_callable_target() -> None:
     source = "import os\nos.__dict__['system'] = vars\nos.__dict__['system'](os)['popen']('echo hidden')\n"
     _assert_python_call(source, "S101", "os.popen")
+
+
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        ("globals().update({**{'run': os.execvpe}})\nrun()", "os.execvpe"),
+        ("d = {}\nd.update({**{None: os.spawnlp}})\nd[None]()", "os.spawnlp"),
+        (
+            "d = {}\nd.update([((None, 'a:b'), os.spawnvpe)])\noperator.itemgetter((None, 'a:b'))(d)()",
+            "os.spawnvpe",
+        ),
+    ],
+)
+def test_python_analysis_resolves_process_launch_via_literal_update(source: str, target: str) -> None:
+    _assert_python_call(f"import operator, os\n{source}\n", "S101", target)
 
 
 def test_python_analysis_flags_namespace_bound_os_process_launch() -> None:
@@ -1468,6 +1514,44 @@ def test_python_analysis_ignores_unreachable_ctypes_cdll_subclass_initializer() 
         "ctypes.LibraryLoader(SafeCDLL).payload\n"
     )
     assert not high_risk_python_calls_in_source(source.encode())
+
+
+@pytest.mark.parametrize(
+    ("updates", "restores_call"),
+    [
+        ("{**{'run_path': len}, **{'run_path': original}}", True),
+        ("{**{'run_path': original}, **{'run_path': len}}", False),
+        ("[('run_path', len), ('run_path', original)]", True),
+    ],
+)
+def test_namespace_descriptor_honors_update_order(updates: str, restores_call: bool) -> None:
+    source = (
+        "import builtins, runpy\n"
+        "original = runpy.run_path\n"
+        "runpy.run_path = len\n"
+        "update = builtins.dict.update\n"
+        f"update(vars(runpy), {updates})\n"
+        "runpy.run_path('file.py')\n"
+    )
+    expected = {HighRiskPythonCall(name="runpy.run_path", rule_code="S108")} if restores_call else set()
+    assert high_risk_python_calls_in_source(source.encode()) == expected
+
+
+@pytest.mark.parametrize("key", ["(None, b'x', 1+2j)", "...", "()"])
+def test_operator_itemgetter_preserves_literal_key_in_expansion(key: str) -> None:
+    source = f"import os, operator\ncalls = {{**{{{key}: os.system}}}}\noperator.itemgetter({key})(calls)('marker')\n"
+    _assert_python_call(source, "S101", "os.system")
+
+
+def test_python_analysis_handles_sparse_sequence_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
+    def bounded_range(*args: int) -> range:
+        indices = range(*args)
+        assert len(indices) <= 100
+        return indices
+
+    monkeypatch.setattr(archive_member_security, "range", bounded_range, raising=False)
+    source = "import os\ncalls = [os.system]\ncalls[2000] = len\ncalls.reverse()\ncalls[0]('marker')\n"
+    _assert_python_call(source, "S101", "os.system")
 
 
 def test_python_analysis_preserves_restored_runpy_execution_after_static_overwrite() -> None:
@@ -6214,6 +6298,26 @@ class TestZipScanner:
             }
         ]
 
+    def test_nested_zip_inherits_deferred_entry_policy_with_file_limit(self, tmp_path: Path) -> None:
+        class DeferredPolicy(dict[str, Any]):
+            def get(self, key: str, default: Any = None) -> Any:
+                if key == "max_entry_size":
+                    self.update(max_entry_size=65536, max_zip_depth=1)
+                return super().get(key, default)
+
+        nested = io.BytesIO()
+        with zipfile.ZipFile(nested, "w") as inner:
+            inner.writestr("payload.txt", b"benign data")
+        path = tmp_path / "outer.zip"
+        with zipfile.ZipFile(path, "w") as outer:
+            outer.writestr("nested.zip", nested.getvalue())
+
+        scanner = ZipScanner(config=DeferredPolicy(max_file_size=1024 * 1024))
+        result = scanner.scan(str(path))
+        assert not result.success
+        assert result.metadata["analysis_incomplete"] is True
+        assert any(issue.rule_code == "S410" for issue in result.issues)
+
     def test_max_depth_limit_on_extensionless_nested_zip_chain(self, tmp_path: Path) -> None:
         """Extensionless nested ZIP chains should still honor max_zip_depth."""
         nested_zip_bytes = io.BytesIO()
@@ -7866,6 +7970,26 @@ class TestZipScanner:
         """An unlimited top-level file-size config should not hide explicit ZIP entry limits."""
         assert ZipScanner(config={"max_file_size": 0, "max_entry_size": 128})._get_max_entry_size() == 128
 
+    def test_zip_preserves_deferred_entry_limit_for_nested_tar(self, tmp_path: Path) -> None:
+        class LazyLimits(dict[str, Any]):
+            def get(self, key: str, default: Any = None) -> Any:
+                if key == "max_entry_size":
+                    self[key] = 64
+                return super().get(key, default)
+
+        inner = io.BytesIO()
+        with tarfile.open(fileobj=inner, mode="w") as tar:
+            member = tarfile.TarInfo("inner.txt")
+            member.size = 128
+            tar.addfile(member, io.BytesIO(b"x" * member.size))
+        path = tmp_path / "outer.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("bundle.tar", inner.getvalue())
+
+        result = ZipScanner(config=LazyLimits(max_file_size=32768)).scan(str(path))
+        assert not result.success
+        assert "tar_entry_extraction_incomplete" in result.metadata["scan_outcome_reasons"]
+
     def test_aggregate_uncompressed_size_limit_fails_before_extraction(self, tmp_path: Path) -> None:
         """Small entries split across a ZIP should still be bounded by an aggregate budget."""
         archive_path = tmp_path / "split_budget.zip"
@@ -8948,3 +9072,95 @@ def _assert_nested_mxnet_routing_incomplete(extracted_member: Path) -> None:
     result = scan_nested_file(str(extracted_member), {"cache_enabled": False})
     assert result.success is False
     assert result.metadata["operational_error_reason"] == "mxnet_symbol_routing_incomplete"
+
+
+@pytest.mark.parametrize(("payload", "dangerous"), [(b"cos\nsystem\n.", True), (b"\x80\x02N.", False)])
+def test_zip_tar_pickle_preserves_member_context(tmp_path: Path, payload: bytes, dangerous: bool) -> None:
+    inner = io.BytesIO()
+    with tarfile.open(fileobj=inner, mode="w") as tar:
+        member = tarfile.TarInfo("weights.pkl")
+        member.size = len(payload)
+        tar.addfile(member, io.BytesIO(payload))
+    path = tmp_path / "outer.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("inner.tar", inner.getvalue())
+
+    result = ZipScanner({"cache_enabled": False}).scan(str(path))
+
+    if not dangerous:
+        assert result.success
+        assert not result.issues
+        return
+    findings = [issue for issue in result.issues if issue.severity == IssueSeverity.CRITICAL]
+    assert findings
+    for finding in findings:
+        assert finding.location == f"{path}:inner.tar:weights.pkl"
+        assert finding.details["zip_entry"] == "inner.tar"
+        assert finding.details["tar_entry"] == "weights.pkl"
+
+
+@pytest.mark.parametrize(
+    ("offset", "signature", "outcome", "reads"),
+    [
+        (1020, b"PE\0\0", "detected", [1024]),
+        (1021, b"PE\0\0", "detected", [1024, 1025]),
+        (1021, b"PE\0", "absent", [1024, 1025]),
+        (1024 * 1024, b"PE\0\0", "detected", [1024, 1024 * 1024 + 4]),
+        (1024 * 1024 + 1, b"PE\0\0", "incomplete", [1024]),
+    ],
+)
+def test_short_executable_probe_keeps_read_bounds(
+    offset: int, signature: bytes, outcome: str, reads: list[int]
+) -> None:
+    member = b"MZ" + bytes(58) + struct.pack("<I", offset) + bytes(offset - 64) + signature
+    requested: list[int] = []
+
+    def read_prefix(limit: int) -> bytes:
+        requested.append(limit)
+        return member[:limit]
+
+    probe = archive_member_security.probe_executable_archive_member_signature
+    assert probe(read_prefix, prefix=member[:2]) == outcome
+    assert requested == reads
+    requested.clear()
+    assert probe(read_prefix, prefix=member[:2], file_size=2) == "absent"
+    assert not requested
+
+
+def test_executable_signature_rejects_nonseekable_member_before_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    class NonSeekable(io.BytesIO):
+        def seek(self, offset: int, whence: int = 0) -> int:
+            raise io.UnsupportedOperation("not seekable")
+
+    def open_member(path: str, mode: str) -> NonSeekable:
+        return NonSeekable(b"\x7fELF")
+
+    monkeypatch.setattr(archive_member_security, "open", open_member, raising=False)
+    assert archive_member_security.probe_executable_archive_member_content("member") == "absent"
+    assert archive_member_security.executable_archive_member_content_rule_code("member") == "S502"
+
+
+def test_renamed_zip_scanner_keeps_format_in_depth_report(tmp_path: Path) -> None:
+    class CustomScanner(ZipScanner):
+        name = "custom"
+
+    path = tmp_path / "model.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("model.txt", b"hello")
+
+    result = CustomScanner({"max_zip_depth": 0}).scan(str(path))
+    assert "zip_depth_limit" in result.metadata["scan_outcome_reasons"]
+    assert any(check.name == "ZIP Depth Bomb Protection" for check in result.checks)
+
+
+def test_duplicate_zip_members_retain_direct_and_nested_budget_globals(tmp_path: Path) -> None:
+    path = tmp_path / "duplicate.zip"
+    payload = b"\x80\x04N0N0cos\nsystem\n)R."
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("model.pkl", payload)
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            archive.writestr("model.pkl", pickle.dumps(payload.hex(), protocol=4))
+
+    result = core.scan_model_directory_or_file(str(path), max_opcodes=5, cache_enabled=False)
+    hits = [i for i in result.issues if i.details.get("pickle_rule_code") == "POST_BUDGET_GLOBAL"]
+    assert {i.rule_code for i in hits} == {"S101", "S206"}

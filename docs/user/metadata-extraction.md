@@ -54,11 +54,19 @@ symlinks to regular files remain eligible for metadata extraction.
 Only use this for trusted artifacts, and only in isolated environments.
 
 ```bash
-modelaudit metadata model.pkl --trust-loaders
+modelaudit metadata saved_model.pb --trust-loaders --format json
 ```
+
+For a TensorFlow SavedModel, this option parses the protobuf to report signatures
+and tags without loading the model into the TensorFlow runtime. It does not enable
+unpickling in the pickle, joblib or NumPy metadata extractors.
+
+XGBoost always returns static file metadata, even with `--trust-loaders`.
+It no longer loads a Booster to report feature importance, training parameters,
+feature or round counts, or the library version.
 
 ## Notes
 
 - `modelaudit metadata` supports both files and directories.
-- Unknown or unsupported files are reported with `format: unknown`.
+- A single unknown file reports `format: unknown`. Directory summaries omit unknown formats.
 - For full detection coverage (CVE checks, suspicious patterns, and policy outcomes), use `modelaudit scan`.
