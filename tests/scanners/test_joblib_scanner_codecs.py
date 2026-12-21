@@ -109,7 +109,7 @@ def trusted_array_origins(monkeypatch: pytest.MonkeyPatch) -> None:
         ("numpy", "dtype"),
     }
     monkeypatch.setattr(
-        "modelaudit.scanners.joblib_scanner.import_only_reference_is_proven_trusted",
+        "modelaudit.scanners.pickle_scanner.import_only_reference_is_proven_trusted",
         lambda module, name: (module, name) in trusted,
     )
 
@@ -535,17 +535,20 @@ def test_unverifiable_loaded_joblib_wrapper_requires_origin_review(
     )
 
 
-@pytest.mark.parametrize("untrusted", ["joblib.numpy_pickle.NumpyArrayWrapper", "numpy.dtype"])
+@pytest.mark.parametrize("untrusted", ["joblib.numpy_pickle.NumpyArrayWrapper", "numpy.dtype", None])
 def test_joblib_requires_trusted_origins_for_wrapper_and_dtype(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, untrusted: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, untrusted: str | None
 ) -> None:
     payload = _joblib_numpy_list_payload()
     report = _inconclusive_report()
     _record_origin_review(report, "numpy.dtype", payload.index(b"cnumpy\ndtype\n"))
-    monkeypatch.setattr(
-        "modelaudit.scanners.joblib_scanner.import_only_reference_is_proven_trusted",
-        lambda module, name: f"{module}.{name}" != untrusted,
-    )
+
+    def trusted(module: str, name: str) -> bool:
+        if untrusted is None:
+            raise OSError("Origin information unavailable")
+        return f"{module}.{name}" != untrusted
+
+    monkeypatch.setattr("modelaudit.scanners.pickle_scanner.import_only_reference_is_proven_trusted", trusted)
 
     result = _scan_with_embedded_report(tmp_path, payload, report)
 

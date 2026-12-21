@@ -47,7 +47,7 @@ from importlib.util import cache_from_source
 from pathlib import Path, PurePosixPath
 from types import CodeType, ModuleType, TracebackType
 from typing import Any, Literal, cast
-from unittest.mock import create_autospec, patch
+from unittest.mock import PropertyMock, create_autospec, patch
 
 import pytest
 from framework_fixtures import (
@@ -8171,27 +8171,21 @@ def test_stream_report_copy_helpers_preserve_private_metadata() -> None:
             bytes_total=None,
             stream_start_offset=0,
         ),
-        package_api._with_truncated_stream_notice(
-            report,
-            source=report.source,
-            bytes_scanned=8,
-            bytes_total=None,
-            max_read_bytes=8,
-            stream_start_offset=0,
-        ),
-        package_api._with_truncated_stream_notice(
-            report,
-            source=report.source,
-            bytes_scanned=8,
-            bytes_total=16,
-            max_read_bytes=8,
-            stream_start_offset=0,
-        ),
-        package_api._with_short_read_error(
-            report,
-            source=report.source,
-            error=package_api._StreamShortReadError(expected_size=16, bytes_read=8, partial_payload=b"partial"),
-            stream_start_offset=0,
+        *(
+            package_api._with_incomplete_stream(
+                report,
+                source=report.source,
+                bytes_read=8,
+                bytes_total=total,
+                limit=8,
+                stream_start_offset=0,
+                status=status,
+            )
+            for total, status in (
+                (None, ScanStatus.INCONCLUSIVE),
+                (16, ScanStatus.INCONCLUSIVE),
+                (16, ScanStatus.ERROR),
+            )
         ),
     )
 
@@ -8310,6 +8304,30 @@ def test_scan_stream_does_not_overflow_probe_non_seekable_unknown_size_streams()
     assert any(notice.code == "unbounded_stream_truncated" for notice in report.notices)
 
 
+def test_scan_stream_resolves_deferred_read_policy_before_consuming_unknown_stream() -> None:
+    scanner = PickleScanner()
+    payload = b'cos\nsystem\n(S"inert"\ntR.'
+    policy = PropertyMock(side_effect=[len(payload) + 1, OSError("expired")])
+    with patch.object(ScanOptions, "max_unbounded_stream_read_bytes", policy):
+        report = scanner.scan_stream(io.BytesIO(payload), enrich_call_graph=False)
+
+    _assert_report_state(report, ScanStatus.COMPLETE, SafetyVerdict.MALICIOUS)
+    assert any(finding.rule_code == "DANGEROUS_CALL" for finding in report.findings)
+
+
+@pytest.mark.parametrize("size", [None, 2])
+def test_scan_stream_reports_read_policy_failure_before_reading(size: int | None) -> None:
+    scanner = PickleScanner()
+    stream = io.BytesIO(b"N.")
+    policy = PropertyMock(side_effect=OSError("read policy unavailable"))
+    with patch.object(ScanOptions, "max_known_stream_read_bytes", policy):
+        report = scanner.scan_stream(stream, size=size)
+
+    assert stream.tell() == 0
+    _assert_report_state(report, ScanStatus.ERROR, SafetyVerdict.UNKNOWN)
+    assert report.errors[0].category == "io_error"
+
+
 def test_scan_stream_enforces_total_known_stream_read_limit() -> None:
     payload = pickle.dumps(b"a" * 64, protocol=4)
     stream = NoBulkReadStream(payload, max_read_size=8)
@@ -8327,6 +8345,37 @@ def test_scan_stream_enforces_total_known_stream_read_limit() -> None:
     assert notice.details["bytes_scanned"] == 8
     assert report.coverage.bytes_total == len(payload)
     assert stream.max_seen_read_size <= 8
+
+
+def test_scan_stream_resolves_size_before_reading_payload() -> None:
+    payload = b'cos\nsystem\n(S"inert"\ntR.'
+    stream = io.BytesIO(payload)
+
+    class InitialSize(int):
+        def _before_read(self) -> int:
+            if stream.tell():
+                raise TypeError("Size only available before streaming starts")
+            return int(self)
+
+        def __lt__(self, other: int) -> bool:
+            return self._before_read() < other
+
+        def __le__(self, other: int) -> bool:
+            return self._before_read() <= other
+
+        def __gt__(self, other: int) -> bool:
+            return self._before_read() > other
+
+        def __ge__(self, other: int) -> bool:
+            return self._before_read() >= other
+
+    scanner = PickleScanner(ScanOptions(max_known_stream_read_bytes=len(payload)))
+    report = scanner.scan_stream(stream, size=InitialSize(len(payload) + 1), enrich_call_graph=False)
+
+    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.MALICIOUS)
+    assert report.coverage.bytes_scanned == len(payload)
+    assert any(finding.rule_code == "DANGEROUS_CALL" for finding in report.findings)
+    assert any(notice.code == "known_stream_truncated" for notice in report.notices)
 
 
 def test_scan_stream_known_size_cap_does_not_report_native_short_read() -> None:
@@ -8500,7 +8549,45 @@ def test_scan_bytes_post_budget_tail_starts_at_budget_boundary() -> None:
     report = scan_bytes(payload, source="budget-tail.pkl", options=ScanOptions(max_opcodes=1))
 
     assert report.status == ScanStatus.INCONCLUSIVE
-    assert any(finding.rule_code == "POST_BUDGET_GLOBAL" for finding in report.findings)
+    hits = [finding for finding in report.findings if finding.rule_code == "POST_BUDGET_GLOBAL"]
+    assert [(hit.details["position"], hit.details["module"], hit.details["name"]) for hit in hits] == [
+        (2, "os", "system")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("prefix", "limit", "slot"),
+    [
+        pytest.param(b"N0N0", 5, 0, id="empty-memo"),
+        pytest.param(b"}200", 5, 0, id="private-dict-alias"),
+        pytest.param(b"Nq\x010\x8c\x01x\x940", 4, 1, id="overwrite-inherited-slot"),
+        pytest.param(b"Nq\x010\x8c\x01x\x940", 1, 1, id="overwrite-tail-slot"),
+    ],
+)
+def test_post_budget_memoize_counts_distinct_public_slots(prefix: bytes, limit: int, slot: int) -> None:
+    payload = b"\x80\x04" + prefix + b"\x8c\x02os\x940h" + bytes([slot]) + b"\x8c\x06system\x93."
+    report = scan_bytes(payload, options=ScanOptions(max_opcodes=limit))
+
+    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.MALICIOUS)
+    hits = [finding for finding in report.findings if finding.rule_code == "POST_BUDGET_GLOBAL"]
+    assert [(hit.details["pattern"], hit.details["position"]) for hit in hits] == [("os\nsystem", len(payload) - 2)]
+    assert not any(notice.code == "post_budget_global_limit" for notice in report.notices)
+
+
+def test_post_budget_overlapping_globals_bound_evidence_and_keep_later_threats() -> None:
+    payload = b"N." + b"c" * 128 + b"\n" + b"A" * 4097 + b"\n" + b"_" * 72 + b"cos\nsystem\n"
+    report = scan_bytes(payload, options=ScanOptions(max_opcodes=1))
+
+    _assert_report_state(report, ScanStatus.INCONCLUSIVE, SafetyVerdict.MALICIOUS)
+    assert any(notice.code == "opcode_budget" for notice in report.notices)
+    notice = next(notice for notice in report.notices if notice.code == "post_budget_global_limit")
+    assert notice.details["analysis_incomplete"] is True
+    assert "Additional references may be missing" in notice.message
+    hits = [finding for finding in report.findings if finding.rule_code == "POST_BUDGET_GLOBAL"]
+    warnings = [hit for hit in hits if hit.severity == Severity.WARNING]
+    assert warnings
+    assert sum(len(hit.details["module"]) + len(hit.details["name"]) for hit in warnings) <= 256 * 1024
+    assert [hit.details["pattern"] for hit in hits if hit.severity == Severity.CRITICAL] == ["os\nsystem"]
 
 
 def test_scan_bytes_post_budget_tail_records_oversized_frame_tamper() -> None:
