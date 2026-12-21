@@ -371,3 +371,12 @@ def test_cntk_scanner_records_scope_assumptions(tmp_path: Path) -> None:
     result = CntkScanner().scan(str(path))
 
     assert result.metadata["discovery_assumptions"] == DISCOVERY_ASSUMPTIONS
+
+
+def test_direct_utf16_load_takes_precedence_over_split_ascii_fields(tmp_path: Path) -> None:
+    path = tmp_path / "graph.dnn"
+    direct = "loadlibrary /tmp/direct.so"
+    _write_legacy_cntk(path, b"\0plugin\0/tmp/split.so\0\0" + direct.encode("utf-16le"))
+    result = CntkScanner().scan(str(path))
+    loads = [issue for issue in result.issues if issue.details.get("category") == "external_load_reference"]
+    assert [issue.details["examples"] for issue in loads] == [[direct]]

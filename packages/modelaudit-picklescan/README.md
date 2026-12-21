@@ -137,6 +137,10 @@ All fields have safe defaults; override only what you need.
 
 Construction validates every field; pass invalid values and you'll get a `ValueError` immediately instead of a misleading scan result.
 
+After the opcode or time limit, the scanner also bounds work on overlapping global references and repeated memo reads.
+It reserves separate space for warnings and critical findings. If the fallback reaches a work or evidence limit,
+the report includes a `post_budget_global_limit` notice and stays inconclusive. Earlier detections remain in the report.
+
 ### Report contract — `PickleReport`
 
 - `status: ScanStatus` — `complete`, `inconclusive`, or `error`.

@@ -213,3 +213,10 @@ def test_pickle_identifies_hex_encoded_subprocess_import(tmp_path: Path) -> None
     assert encoded.severity == IssueSeverity.CRITICAL
     assert encoded.details["encoding"] == "hex"
     assert encoded.details["pattern"] == "subprocess"
+
+
+def test_combined_calls_count_occurrences_and_preserve_diagnostic_order() -> None:
+    source = "import os\nos.popen('unused')\nopen('a')\nfile('b')"
+    dangerous, reason = is_code_potentially_dangerous(source, "high")
+    assert dangerous
+    assert reason == "Subprocess operations: os.popen; File operations: open, file; Dangerous imports: os"

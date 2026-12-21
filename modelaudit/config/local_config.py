@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tomllib
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 
 
@@ -18,10 +19,7 @@ class LocalConfigCandidate:
 
 def find_local_config_for_paths(paths: list[str]) -> LocalConfigCandidate | None:
     """Return a shared local config candidate when all local paths resolve to one."""
-    if not paths:
-        return None
-
-    resolved_candidates: list[LocalConfigCandidate] = []
+    shared: LocalConfigCandidate | None = None
     for path_str in paths:
         path = Path(path_str)
         if not path.exists():
@@ -30,31 +28,24 @@ def find_local_config_for_paths(paths: list[str]) -> LocalConfigCandidate | None
         resolved_path = path.resolve()
         start_dir = resolved_path if resolved_path.is_dir() else resolved_path.parent
         candidate = _find_local_config(start_dir)
-        if candidate is None:
+        if candidate is None or (shared is not None and candidate != shared):
             return None
-        resolved_candidates.append(candidate)
-
-    first_candidate = resolved_candidates[0]
-    if all(candidate == first_candidate for candidate in resolved_candidates[1:]):
-        return first_candidate
-    return None
+        shared = candidate
+    return shared
 
 
 def _find_local_config(start_dir: Path) -> LocalConfigCandidate | None:
     """Walk parent directories and return the nearest supported config file."""
-    current = start_dir
-    while True:
+    for current in chain((start_dir,), start_dir.parents):
         modelaudit_toml = current / ".modelaudit.toml"
-        if modelaudit_toml.exists() and modelaudit_toml.is_file():
+        if modelaudit_toml.is_file():
             return LocalConfigCandidate(config_dir=current, config_path=modelaudit_toml, source="modelaudit_toml")
 
         pyproject_toml = current / "pyproject.toml"
-        if pyproject_toml.exists() and pyproject_toml.is_file() and _has_modelaudit_section(pyproject_toml):
+        if pyproject_toml.is_file() and _has_modelaudit_section(pyproject_toml):
             return LocalConfigCandidate(config_dir=current, config_path=pyproject_toml, source="pyproject_toml")
 
-        if current == current.parent:
-            return None
-        current = current.parent
+    return None
 
 
 def _has_modelaudit_section(pyproject_path: Path) -> bool:
