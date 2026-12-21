@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any, NotRequired, TypedDict
 
+TEKKEN_V7_FILENAMES = ("tekken.json", "v7.tekken.json")
+
 TOKENIZER_VOCABULARY_CONTENT_FILENAMES = [
     "tokenizer-vocab.txt",
     "tokenizer.txt",
@@ -198,10 +200,11 @@ SCANNER_REGISTRY_METADATA: dict[str, dict[str, Any]] = _with_scanner_defaults(
             "priority": 6,
         },
         "tokenizer_privacy": {
+            "version": "1.1",
             "class": "TokenizerPrivacyScanner",
             "description": "Checks tokenizer vocabularies and merges for privacy indicators",
             "extensions": [".vocab"],
-            "content_routed_filenames": ["tokenizer.json"],
+            "content_routed_filenames": ["tokenizer.json", *TEKKEN_V7_FILENAMES],
             "scanner_only_extensions": [".json"],
             "content_routed_extensions": [".model", ".proto", ""],
             "priority": 100,

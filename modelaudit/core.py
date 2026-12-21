@@ -34,7 +34,7 @@ from modelaudit.integrations.license_checker import (
     collect_license_metadata,
 )
 from modelaudit.models import FileMetadataModel, ModelAuditResultModel, ScanConfigModel, create_initial_audit_result
-from modelaudit.scanner_registry_metadata import EXTENSION_FORMAT_MAP
+from modelaudit.scanner_registry_metadata import EXTENSION_FORMAT_MAP, TEKKEN_V7_FILENAMES
 from modelaudit.scanner_results import (
     ACTIONABLE_FAILED_CHECKS_METADATA_KEY,
     INCONCLUSIVE_SCAN_OUTCOME,
@@ -2924,6 +2924,13 @@ def _hf_cache_alias_route(
         return "lexical"
     if not _hf_cache_snapshot_alias_has_safe_parent_components(snapshot_path, hf_cache_root):
         return None
+    if snapshot_path.name.lower() in TEKKEN_V7_FILENAMES:
+        # Only a proven Tekken tokenizer needs the snapshot name. Competing
+        # formats such as JAX must keep their validated blob route.
+        if not snapshot_path.samefile(resolved_path):
+            raise OSError("Hugging Face tokenizer alias changed during scan")
+        if is_huggingface_tokenizer_json_file(snapshot_path):
+            return "lexical"
     if snapshot_path.name.lower() == "tokenizer.json" or suffix == ".vocab":
         from .utils.tokenizer import is_tokenizer_artifact
 

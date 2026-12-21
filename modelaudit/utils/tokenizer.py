@@ -1,5 +1,6 @@
 """Bounded static vocabulary extraction from tokenizer data."""
 
+import base64
 import codecs
 import json
 import math
@@ -12,10 +13,12 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from ..scanner_registry_metadata import TEKKEN_V7_FILENAMES
 from ._path_hardening import _file_stat_matches
 from .file.detection import (
     _classify_sentencepiece_model_proto_stream,
     _hf_tokenizer_stream_has_structural_route_key,
+    is_huggingface_tokenizer_json_file,
     is_sentencepiece_model_proto_file,
 )
 from .helpers.json_limits import validate_json_structural_limits
@@ -59,6 +62,8 @@ def is_tokenizer_artifact(path: str | Path) -> bool:
     suffix = file_path.suffix.lower()
     if suffix in _MODEL_SUFFIXES:
         return is_sentencepiece_model_proto_file(file_path)
+    if file_path.name.lower() in TEKKEN_V7_FILENAMES:
+        return is_huggingface_tokenizer_json_file(file_path)
     if suffix != ".vocab" and file_path.name.lower() != "tokenizer.json":
         return False
     try:
@@ -126,7 +131,26 @@ def _merge_text(entry: object, prefix: str) -> str:
     return _token(left + right.removeprefix(prefix))
 
 
-def _json_vocabulary(payload: bytes, visit: _Visitor) -> None:
+def _tekken_vocabulary(data: dict[str, Any], visit: _Visitor) -> None:
+    vocab = data.get("vocab")
+    special = data.get("special_tokens", [])
+    if not isinstance(vocab, list) or not vocab or not isinstance(special, list):
+        raise ValueError("Expected Tekken vocabulary arrays")
+    _check_count(max(len(vocab), len(special)))
+    for entry in vocab:
+        if not isinstance(entry, dict):
+            raise ValueError("Invalid Tekken vocabulary entry")
+        raw = base64.b64decode(_token(entry.get("token_bytes")), validate=True)
+        text = entry.get("token_str")
+        if text is not None and _token(text).encode("utf-8") != raw:
+            raise ValueError("Inconsistent Tekken token bytes and text")
+        # Byte pieces can split a UTF-8 character and have no token_str.
+        visit(_token(raw.decode("utf-8", errors="backslashreplace")), "vocab")
+    for entry in special:
+        visit(_token(entry.get("token_str") if isinstance(entry, dict) else None), "special_tokens")
+
+
+def _json_vocabulary(payload: bytes, visit: _Visitor, *, tekken: bool = False) -> None:
     # A single non-BMP character (literal or escaped) can widen the whole decoded string.
     size = len(payload)
     width = 1
@@ -142,6 +166,9 @@ def _json_vocabulary(payload: bytes, visit: _Visitor) -> None:
         data = json.loads(payload.decode("utf-8-sig"), object_pairs_hook=_unique_keys, parse_int=_bounded_integer)
     except MemoryError as exc:
         raise ValueError("Insufficient memory to decode tokenizer JSON") from exc
+    if tekken and isinstance(data, dict):
+        _tekken_vocabulary(data, visit)
+        return
     if not isinstance(data, dict) or not isinstance(model := data.get("model"), dict):
         raise ValueError("Missing tokenizer model object")
     vocab = model.get("vocab")
@@ -197,11 +224,14 @@ def read_tokenizer(path: str | Path, visit: _Visitor, max_file_read_size: int = 
     with _open_tokenizer(file_path) as (stream, size):
         if size > limit:
             raise ValueError(f"Tokenizer exceeds {limit}-byte read limit")
+        tekken = file_path.name.lower() in TEKKEN_V7_FILENAMES
+        if tekken and not is_huggingface_tokenizer_json_file(file_path):
+            raise ValueError("Incomplete or unsupported Tekken tokenizer schema")
         payload = stream.read(size)
         if len(payload) != size:
             raise ValueError("Incomplete tokenizer file")
     if suffix == ".json":
-        _json_vocabulary(payload, visit)
+        _json_vocabulary(payload, visit, tekken=tekken)
     elif suffix == ".vocab":
         _text_vocabulary(payload, visit)
     elif suffix in _MODEL_SUFFIXES:
