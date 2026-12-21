@@ -849,6 +849,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         ):
             return None
         owner = node.func.value
+        while isinstance(owner, ast.IfExp) and (truth := self._constant_truth(owner.test)) is not None:
+            owner = owner.body if truth else owner.orelse
         # Looking up an already evaluated call reuses its saved slots and
         # identity. Never replay a receiver call to discover its type.
         if not (
@@ -5610,15 +5612,26 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         finally:
             self._capture_callback_slot = previous
 
-    def _snapshot_mapping_spread(self, value: ast.expr) -> None:
-        # ** takes a shallow copy now. Later writes replace the source's
-        # entry maps, but objects stored as values remain shared.
-        source = self._slot_identity(value)
+    def _visit_mapping_spread(self, value: ast.expr) -> None:
+        # Choose the source before later arguments can mutate either arm.
+        selected = value
+        while isinstance(selected, ast.IfExp):
+            truth = self._visit_condition(selected.test)
+            if truth is None:
+                truth = self._choose_sequence_branch(selected.test)
+            selected = selected.body if truth else selected.orelse
+        self._visit_mapping_argument(selected)
+        source = self._slot_identity(selected)
+        if source is None and selected is not value:
+            source = self._container_expression_identity(selected)
         if source is not None and source in self.mutable_mapping_identities:
-            snapshot = self._new_container_identity(mutable_mapping=True, copied_from=source)
-            self._argument_contents[snapshot] = self._argument_contents[source]
-            slots = self._evaluated_callables[-1]
-            slots[value] = slots[value]._replace(identity=snapshot)
+            # ** copies the entries, while child objects remain shared.
+            snapshot = self._copy_identity(source)
+            self._argument_contents[snapshot] = (
+                self._resolve_builtin_container(selected),
+                self._resolve_function_container(selected),
+            )
+            self._evaluated_callables[-1][value] = _EvaluatedCallable(None, None, snapshot)
 
     def _visit_argument_key(self, key: ast.expr) -> None:
         self._visit_argument_slot(key)
@@ -5640,12 +5653,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         visit = self._visit_argument_slot if capture else self.visit
         if isinstance(node, ast.Dict):
             for key, value in zip(node.keys, node.values, strict=True):
-                if key is not None:
-                    (self._visit_argument_key if capture else self.visit)(key)
+                if key is None:
+                    self._visit_mapping_spread(value)
+                    continue
+                (self._visit_argument_key if capture else self.visit)(key)
                 visit(value)
                 self._snapshot_literal_entry(value)
-                if key is None:
-                    self._snapshot_mapping_spread(value)
         else:
             for item in node.elts:
                 visit(item)
@@ -6282,14 +6295,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     self.visit(argument)
                 if argument is owner_argument:
                     call_target = self._named_list(argument, capture=True)
-            capture = bool(self._resolving_arguments or self._capture_callback_slot)
-            visit: Callable[[ast.expr], object] = self.visit
-            if (capture or node.keywords) and self._is_builtin_helper(node.func, "dict"):
-                visit = self._visit_mapping_argument
+            mapping = mapping_write or (bool(node.keywords) and self._is_builtin_helper(node.func, "dict"))
             for keyword in node.keywords:
-                (self._visit_mapping_argument if mapping_write else visit)(keyword.value)
-                if keyword.arg is None:
-                    self._snapshot_mapping_spread(keyword.value)
+                if not mapping:
+                    self.visit(keyword.value)
+                elif keyword.arg is None:
+                    self._visit_mapping_spread(keyword.value)
+                else:
+                    self._visit_mapping_argument(keyword.value)
         if len(node.args) >= 2 and self._is_builtin_helper(node.func, "getattr"):
             self._escaped_write(node.args[0], self._constant_strings(node.args[1]))
         self._apply_function_effects(node.func)
