@@ -95,7 +95,7 @@ all-ci = [
     "modelaudit[all]",
     # Only the real-model integration test trains a native XGBoost model.
     "xgboost>=3.2,<3.3; python_version < '3.12'",
-    "xgboost>=3.4,<3.5; python_version >= '3.12'",
+    "xgboost>=3.5,<3.6; python_version >= '3.12'",
 ]
 all-ci-windows = ["modelaudit[dill,safetensors]", "joblib>=1.0.0,<2.0"]
 
