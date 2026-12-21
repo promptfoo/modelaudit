@@ -46,7 +46,7 @@ class _CallBindings:
     instance: _InstanceBindings | None = None
     return_identity: int | None = None
     returned_sequence: _BuiltinAliasBinding | None = None
-    list_copy: bool = False
+    shallow_copy: bool = False
 
 
 class _UntrackedSequence(dict[_ArgumentPath, _ContainerValue]):
@@ -363,9 +363,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.next_container_identity = 1
         self.mutable_sequence_identities: set[int] = set()
         self._literal_children: dict[int, dict[object, int]] = {}
-        self._referenced_lists: set[int] = set()
+        self._referenced_children: set[int] = set()
         self._nested_writes: set[int] = set()
         self.mutable_mapping_identities: set[int] = set()
+        self._partial_mappings: set[int] = set()
         self._comprehension_ids: dict[ast.AST, int] = {}
         self.comprehension_bindings: dict[int, _BuiltinAliasBinding] = {}
         self.comprehension_function_containers: dict[
@@ -798,8 +799,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # Charge new snapshots, but reuse nested calls already accounted for.
         inner = self._evaluated_calls[-1].get(returned) if isinstance(returned, ast.Call) else None
         if inner is not None and inner.returned_sequence is not None:
-            if inner.list_copy:
-                # A shallow copy can retain a list local to this invocation.
+            if inner.shallow_copy:
+                # A shallow copy can retain a container local to this invocation.
                 # Its slots have not yet been charged as a returned snapshot.
                 size = len(inner.returned_sequence[2]) + len(inner.returned_sequence[3])
                 if size > self.work.sequence_entries:
@@ -809,9 +810,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             call.returned_sequence = inner.returned_sequence
             call.return_identity = inner.return_identity
             return
+        if identity is None and isinstance(returned, ast.Name):
+            owner = self._lookup_container_identity(returned.id)
+            if owner in self.mutable_mapping_identities:
+                identity = owner
+        mapping = identity in self.mutable_mapping_identities
         summary = call.returned_sequence
         if summary is None:
-            if identity not in self.mutable_sequence_identities:
+            if not mapping and identity not in self.mutable_sequence_identities:
                 return
         elif not isinstance(returned, ast.Name) and len(summary[2]) + len(summary[3]) > self.work.sequence_entries:
             self._report_work_limit()
@@ -820,14 +826,24 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         size = 0 if summary is not None and binding[2] is summary[2] else len(binding[2])
         if summary is None or binding[3] is not summary[3]:
             size += len(binding[3])
-        if size > self.work.sequence_entries or self._sequence_container_length(binding[2]) is None:
+        if size > self.work.sequence_entries or (not mapping and self._sequence_container_length(binding[2]) is None):
             self._report_work_limit()
             return
         self.work.sequence_entries -= size
         call.returned_sequence = binding
         call.return_identity = identity if identity is not None else self._container_expression_identity(returned)
+        if call.return_identity is not None:
+            # A later argument can mutate the returned object through another name.
+            self._argument_contents[call.return_identity] = binding[2:4]
 
-    def _list_copy(self, node: ast.Call) -> _BuiltinAliasBinding | None:
+    def _copy_identity(self, source: int) -> int:
+        return self._new_container_identity(
+            mutable_sequence=source in self.mutable_sequence_identities,
+            mutable_mapping=source in self.mutable_mapping_identities,
+            copied_from=source,
+        )
+
+    def _shallow_copy(self, node: ast.Call) -> _BuiltinAliasBinding | None:
         if not (
             isinstance(node.func, ast.Attribute) and node.func.attr == "copy" and not node.args and not node.keywords
         ):
@@ -836,7 +852,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # Looking up an already evaluated call reuses its saved slots and
         # identity. Never replay a receiver call to discover its type.
         if not (
-            isinstance(owner, (ast.Name, ast.Attribute, ast.List))
+            isinstance(owner, (ast.Name, ast.Attribute, ast.List, ast.Dict, ast.DictComp))
+            or (isinstance(owner, ast.Call) and self._is_builtin_helper(owner.func, "dict"))
             or (isinstance(owner, ast.Subscript) and self._container_target_path(owner) is not None)
             or (
                 isinstance(owner, ast.Call)
@@ -846,12 +863,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         ):
             return None
         source = self._container_expression_identity(owner)
-        if source not in self.mutable_sequence_identities:
+        if source not in self.mutable_sequence_identities and source not in self.mutable_mapping_identities:
             return None
         # Slot snapshots are immutable. Share them at the point of the copy,
-        # but route later list writes through a separate identity.
+        # but route later writes through a separate identity.
         binding = self._binding_from_expression(owner)
-        identity = self._new_container_identity(mutable_sequence=True, copied_from=source)
+        identity = self._copy_identity(source)
         if children := self._argument_children.get(source):
             # A shallow copy still refers to the same nested objects.
             if len(children) <= self.work.sequence_entries:
@@ -860,7 +877,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             else:
                 self._report_work_limit()
         self._evaluated_calls[-1][node] = _CallBindings(
-            {}, return_identity=identity, returned_sequence=binding, list_copy=True
+            {}, return_identity=identity, returned_sequence=binding, shallow_copy=True
         )
         return binding
 
@@ -869,7 +886,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return call.returned_sequence
         if not isinstance(node, ast.Call):
             return None
-        if copied := self._list_copy(node):
+        if copied := self._shallow_copy(node):
             return copied
         if self._is_class_name(node.func):
             allocator = ast.Attribute(value=node.func, attr="__new__", ctx=ast.Load())
@@ -1202,6 +1219,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.mutable_sequence_identities.add(identity)
         if mutable_mapping:
             self.mutable_mapping_identities.add(identity)
+            if copied_from in self._partial_mappings:
+                self._partial_mappings.add(identity)
         return identity
 
     def _mutation_identity(self, name: str, *, list_only: bool = True) -> int | None:
@@ -1223,14 +1242,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.mutable_sequence_identities.add(identity)
         return identity
 
-    def _mapping_identity(self, changes: Mapping[object, int | None]) -> int:
+    def _mapping_identity(self, changes: Mapping[object, int | None], complete: bool) -> int:
         identity = self._new_container_identity(mutable_mapping=True)
+        if not complete:
+            self._partial_mappings.add(identity)
         children = {key: child for key, child in changes.items() if child is not None}
         if children:
             self._literal_children[identity] = children
-            self._referenced_lists.update(
-                child for child in children.values() if child in self.mutable_sequence_identities
-            )
+            self._referenced_children.update(children.values())
         return identity
 
     def _literal_identity(self, node: ast.List | ast.Tuple) -> int:
@@ -1242,8 +1261,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             child = self._container_expression_identity(value)
             if child is not None:
                 children[i] = children[i - len(node.elts)] = child
-                if child in self.mutable_sequence_identities:
-                    self._referenced_lists.add(child)
+                self._referenced_children.add(child)
         if children:
             self._literal_children[identity] = children
         return identity
@@ -1267,7 +1285,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return self._is_builtin_helper(func, "list") or self._is_builtin_helper(func, "tuple")
 
     def _live_child(self, node: ast.Subscript, scope: Mapping[str, _ContainerValue]) -> _ContainerValue | None:
-        if not self._referenced_lists or isinstance(node.slice, ast.Slice):
+        if not self._referenced_children or isinstance(node.slice, ast.Slice):
             return None
         if isinstance(owner := node.value, ast.Call):
             # Use a captured helper return without replaying its arguments.
@@ -1276,6 +1294,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 return None
         identity = self._projected_identity(node)
         return scope.get(f"<list:{identity}>") if identity is not None else None
+
+    def _nested_container(self, identity: int) -> bool:
+        return identity in self._referenced_children or identity in self._literal_children
 
     def _track_nested_write(self, identity: int) -> bool:
         # These entries also take part in scope scans and branch snapshots.
@@ -1300,23 +1321,44 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 updated.pop(index, None)
             else:
                 updated[index] = child
-                if child in self.mutable_sequence_identities:
-                    self._referenced_lists.add(child)
+                self._referenced_children.add(child)
         self._literal_children.setdefault(parent, {})
         positions = self._new_container_identity()
         self._literal_children[positions] = updated
         self.container_identity_scopes[0][f"<children:{parent}>"] = positions
 
-    def _named_list(self, node: ast.expr) -> ast.expr:
-        # Route projected or rebound receivers through their saved identity.
-        if isinstance(node, (ast.Subscript, ast.Attribute, ast.BoolOp)) or (
-            isinstance(node, ast.Name)
-            and (saved := self._slot_identity(node)) is not None
-            and saved != self._lookup_container_identity(node.id)
+    def _named_list(self, node: ast.expr, *, capture: bool = False) -> ast.expr:
+        while isinstance(node, (ast.IfExp, ast.NamedExpr, ast.Await)):
+            if isinstance(node, ast.IfExp):
+                truth = self._constant_truth(node.test)
+                if truth is None:
+                    self._report_work_limit()
+                    return node
+                node = node.body if truth else node.orelse
+            else:
+                node = node.target if isinstance(node, ast.NamedExpr) else node.value
+        if capture and isinstance(node, ast.Name):
+            self._snapshot_literal_entry(node)
+        # Route captured returns without replaying the helper or its arguments.
+        call = self._evaluated_calls[-1].get(node)
+        returned = call.returned_sequence if call is not None else None
+        if isinstance(node, ast.Call) and call is not None and (returned is None or call.return_identity is None):
+            # A write through an unresolved helper return may affect an alias.
+            self._report_work_limit()
+        if (
+            returned is not None
+            or isinstance(node, (ast.Subscript, ast.Attribute, ast.BoolOp, ast.Dict, ast.DictComp))
+            or (isinstance(node, ast.Call) and self._is_builtin_helper(node.func, "dict"))
+            or (
+                isinstance(node, ast.Name)
+                and (saved := self._slot_identity(node)) is not None
+                and saved != self._lookup_container_identity(node.id)
+            )
         ):
             identity = self._container_expression_identity(node)
             if identity is None and (
-                self._sequence_container_length(self._resolve_builtin_container(node)) is not None
+                isinstance(node, ast.BoolOp)
+                or self._sequence_container_length(self._resolve_builtin_container(node)) is not None
                 or (
                     isinstance(node, ast.Subscript)
                     and self._container_expression_identity(node.value) in self._literal_children
@@ -1324,12 +1366,19 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             ):
                 self._report_work_limit()
             if identity is not None and (
-                identity in self.mutable_sequence_identities or identity in self._literal_children
+                identity in self.mutable_sequence_identities
+                or identity in self.mutable_mapping_identities
+                or identity in self._literal_children
             ):
                 if not self._track_nested_write(identity):
                     return node
                 key = f"<list:{identity}>"
-                aliases, functions = self._resolve_builtin_container(node), self._resolve_function_container(node)
+                if identity in self._argument_contents:
+                    aliases, functions = self._argument_contents[identity]
+                elif returned is not None:
+                    aliases, functions = self._live_list_binding(returned, identity)[2:4]
+                else:
+                    aliases, functions = self._resolve_builtin_container(node), self._resolve_function_container(node)
                 self._bind_name(
                     key,
                     None,
@@ -1366,7 +1415,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if isinstance(node, (ast.List, ast.Tuple)):
             return self._literal_identity(node)
         if isinstance(node, ast.Dict):
-            return self._mapping_identity(self._mapping_changes(node)[0])
+            return self._mapping_identity(*self._mapping_changes(node))
         if isinstance(node, ast.Attribute) and (key := self._attribute_alias_key(node)):
             for scope in self._visible_scope_indexes(key[0]):
                 return self.container_identity_scopes[scope].get(self._attribute_container_name(key))
@@ -1410,7 +1459,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         parent = None
                 return self._new_container_identity(mutable_sequence=mutable, copied_from=parent)
             if self._is_builtin_helper(node.func, "dict"):
-                return self._mapping_identity(self._mapping_changes(node)[0])
+                return self._mapping_identity(*self._mapping_changes(node))
             if self._is_builtin_helper(node.func, "set"):
                 return self._new_container_identity()
         if isinstance(node, ast.IfExp):
@@ -1846,13 +1895,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self,
         container: dict[tuple[object, ...], _ContainerValue],
         replacement: Mapping[tuple[object, ...], _ContainerValue],
-        keys: set[object] | None = None,
-    ) -> None:
-        replacement_keys = keys or {path[0] for path in replacement if path}
-        for path in list(container):
-            if path and path[0] in replacement_keys:
-                del container[path]
-        self._copy_container_entries(container, (), replacement)
+        keys: set[object],
+    ) -> dict[tuple[object, ...], _ContainerValue]:
+        # Overwrite roots in place. Drop old descendants and append new keys
+        # in source order, so popitem still selects the last inserted key.
+        updated = {
+            path: replacement.get(path, value)
+            for path, value in container.items()
+            if not path or path[0] not in keys or (len(path) == 1 and path in replacement)
+        }
+        additions = {path: value for path, value in replacement.items() if path not in updated}
+        self._copy_container_entries(updated, (), additions)
+        return updated
 
     def _merge_container_functions(self, *containers: _ContainerFunctions | None) -> _ContainerFunctions:
         if containers and all(container is containers[0] for container in containers):
@@ -1931,6 +1985,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     complete = False
                     changes.clear()
                     continue
+                if identity in self._partial_mappings:
+                    complete = False
+                    changes.clear()
                 entries = self._resolve_builtin_container(value)
                 children = self._child_ids(identity, read=True)
                 if self._container_full(entries) or not self._reserve_index_work(len(entries)):
@@ -2567,20 +2624,37 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             container_node = owner
         container = self._resolve_builtin_container(container_node)
         function_container = self._resolve_function_container(container_node)
-        keys = list(
-            dict.fromkeys(
-                path[0] for tracked_container in (container, function_container) for path in tracked_container if path
-            )
+        item = self._last_mapping_item(
+            container, function_container, self._container_expression_identity(container_node)
         )
-        if not keys:
+        return item[1].returned_sequence if item else None
+
+    def _last_mapping_item(
+        self, container: _ContainerAliases, functions: _ContainerFunctions, identity: int | None
+    ) -> tuple[object, _CallBindings] | None:
+        # Root slots keep insertion order; nested paths can be appended by
+        # writes, and the sparse function map has no independent key order.
+        if self._container_full(container) or not self._reserve_index_work(len(container) + len(functions)):
             return None
-        key = keys[-1]
-        value_binding = self._container_child_binding(container, function_container, key)
-        if value_binding is None:
+        if not self.work.sequence_entries or any(path and (path[0],) not in container for path in functions):
+            self._report_work_limit()
             return None
+        root = next((path for path in reversed(container) if len(path) == 1), None)
+        if root is None:
+            return None
+        key = root[0]
+        value = self._container_child_binding(container, functions, key)
+        if value is None:
+            return None
+        child = self._child_ids(identity, read=True).get(key)
+        pair = None
+        if child is not None:
+            pair = self._new_container_identity()
+            self._literal_children[pair] = {1: child, -1: child}
         strings = {key} if isinstance(key, str) else set()
         key_binding: _BuiltinAliasBinding = (None, False, {}, {}, strings, {}, None, None, ())
-        return self._sequence_binding([key_binding, value_binding])
+        slots = self._sequence_binding([key_binding, self._live_list_binding(value, child)])
+        return key, _CallBindings({}, return_identity=pair, returned_sequence=slots)
 
     def visit_Subscript(self, node: ast.Subscript) -> None:
         if isinstance(node.value, (ast.List, ast.Tuple)) and not _starred_sequence(node.value):
@@ -2609,7 +2683,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             and self._reserve_index_work(1)
         ):
             self._evaluated_calls[-1][node] = _CallBindings(
-                {}, return_identity=identity, returned_sequence=self._binding_from_expression(node), list_copy=True
+                {}, return_identity=identity, returned_sequence=self._binding_from_expression(node), shallow_copy=True
             )
 
     def _snapshot_literal_entry(self, node: ast.expr) -> None:
@@ -2973,7 +3047,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             ):
                 self._report_work_limit()
                 return
-            self._bind_container_mutation_call(
+            self._bind_container_call(
                 ast.Call(
                     func=ast.Attribute(value=target.value, attr="pop", ctx=ast.Load()),
                     args=[target.slice],
@@ -3075,7 +3149,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 container = {
                     path: value
                     for path, value in container.items()
-                    if not any(path[: len(prefix)] == prefix for prefix in prefixes)
+                    if not any(len(path) > len(prefix) and path[: len(prefix)] == prefix for prefix in prefixes)
                 }
                 for prefix in prefixes:
                     container[prefix] = builtin
@@ -3111,8 +3185,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 parent = self._lookup_container_identity(target.value.id)
                 if parent in self.mutable_sequence_identities:
                     self._report_work_limit()
-                if parent in self.mutable_mapping_identities and parent in self._literal_children:
-                    self._invalidate_mapping(parent)
+                if parent in self.mutable_mapping_identities:
+                    self._partial_mappings.add(parent)
+                    if self._nested_container(parent):
+                        self._invalidate_mapping(parent)
                 elif parent in self._literal_children and self._track_nested_write(parent):
                     self.container_identity_scopes[0][f"<children:{parent}>"] = None
         elif isinstance(target, (ast.Tuple, ast.List)):
@@ -3969,6 +4045,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._report_work_limit()
             return
         target = self._named_list(node.target)
+        if (
+            isinstance(node.op, ast.BitOr)
+            and self._container_expression_identity(target) in self.mutable_mapping_identities
+        ):
+            self._bind_container_call(
+                ast.Call(
+                    func=ast.Attribute(value=target, attr="update", ctx=ast.Load()), args=[node.value], keywords=[]
+                )
+            )
+            return
         if isinstance(node.op, ast.Add) and self._extend_sequence(target, node.value):
             return
         if (
@@ -4009,7 +4095,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             and call.return_identity in self.mutable_sequence_identities
             and self._reserve_index_work(1)
         ):
-            self._referenced_lists.add(call.return_identity)
+            self._referenced_children.add(call.return_identity)
 
     def visit_Return(self, node: ast.Return) -> None:
         if node.value is not None:
@@ -4085,7 +4171,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     saved = ((*binding[:2], aliases, functions, *binding[4:]), identity)
                     self._sequence_defaults[default] = saved
                     if identity in self.mutable_sequence_identities:
-                        self._referenced_lists.add(identity)
+                        self._referenced_children.add(identity)
             return binding, identity
 
         bindings: dict[str, _DefaultArgumentBinding | None] = {}
@@ -4826,7 +4912,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if truth is None and (mutable or sequence):
                     truth = self._choose_sequence_branch(value)
             if last or truth == isinstance(node.op, ast.Or):
-                if mutable and identity is not None and self._reserve_index_work(1):
+                selected = mutable or (not optional and identity in self.mutable_mapping_identities)
+                if selected and identity is not None and self._reserve_index_work(1):
                     if optional:
                         self._report_work_limit()
                     # and/or returns the selected object itself. Follow later
@@ -5258,7 +5345,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if not isinstance(owner.elt, ast.Call):
             return True
         call = self._evaluated_calls[-1].get(owner.elt)
-        if call is None or not call.list_copy or call.return_identity is None:
+        if call is None or not call.shallow_copy or call.return_identity is None:
             return True
         if isinstance(owner, ast.GeneratorExp) and not eager:
             # The source may change before iteration. Keep proven offsets
@@ -5282,8 +5369,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         for position in positions:
             child = call.return_identity
             if position != positions[0]:
-                child = self._new_container_identity(mutable_sequence=True, copied_from=child)
-            self._referenced_lists.add(child)
+                child = self._copy_identity(child)
+            self._referenced_children.add(child)
             children[position] = child
             if width is not None:
                 children[position - width] = child
@@ -5360,14 +5447,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     mapping_bindings[key] = self._binding_from_expression(owner.value)
                     child = self._container_expression_identity(owner.value)
                     call = self._evaluated_calls[-1].get(owner.value)
-                    if children and child is not None and call is not None and call.list_copy:
+                    if children and child is not None and call is not None and call.shallow_copy:
                         # A repeated copy is fresh at each key. Named lists stay shared.
-                        child = self._new_container_identity(mutable_sequence=True, copied_from=child)
+                        child = self._copy_identity(child)
                     children[key] = child
                 result = self._container_binding(mapping_bindings.items())
                 self.comprehension_bindings[id(owner)] = result
                 self.comprehension_function_containers[id(owner)] = result[3]
-                self._comprehension_ids[owner] = self._mapping_identity(children)
+                self._comprehension_ids[owner] = self._mapping_identity(children, bool(mapping_bindings))
             elif exact_elements is not None and isinstance(owner, (ast.ListComp, ast.GeneratorExp)):
                 sequence_bindings: list[_BuiltinAliasBinding] = []
                 nested_function_containers = []
@@ -5482,6 +5569,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # even if a later entry rebinds the name or writes through another alias.
         identity = self._slot_identity(item, capture=True) if isinstance(item, ast.Name) else None
         slots[item] = _EvaluatedCallable(self._resolve_builtin(item), self._function_summary_for_node(item), identity)
+
+    def _visit_mapping_argument(self, item: ast.expr) -> None:
+        # Freeze values in evaluation order, including nested dict literals
+        # and constructors, while keeping references to mutable objects live.
+        previous = self._capture_callback_slot
+        self._capture_callback_slot = previous or self.visit
+        try:
+            self._visit_argument_slot(item)
+            self._snapshot_literal_entry(item)
+        finally:
+            self._capture_callback_slot = previous
 
     def _visit_argument_key(self, key: ast.expr) -> None:
         self._visit_argument_slot(key)
@@ -5658,9 +5756,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._argument_children.pop(container_identity, None)
             self._argument_contents[container_identity] = container, function_container
 
-        if (container_identity in self._referenced_lists or container_identity in self._literal_children) and not (
-            self._track_nested_write(container_identity)
-        ):
+        if self._nested_container(container_identity) and not self._track_nested_write(container_identity):
             self._literal_children.pop(container_identity, None)
             return
         if replacement is not None:
@@ -5669,7 +5765,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             # A reshape can invalidate earlier child positions. Warn on
             # later reads unless the operation installs a new position map.
             self.container_identity_scopes[0][f"<children:{container_identity}>"] = None
-        if container_identity in self._referenced_lists:
+        if container_identity in self._referenced_children:
             # Keep current contents in scoped snapshots so branch rollback also
             # restores reads through the parent, even after a name is rebound.
             child_key = f"<list:{container_identity}>"
@@ -5688,28 +5784,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     container_scope[name] = container
                     self.container_function_scopes[scope_index][name] = function_container
 
-    def _bind_container_setitem_call(self, node: ast.Call) -> None:
-        if not isinstance(node.func, ast.Attribute) or node.func.attr != "__setitem__" or node.keywords:
-            return
-        arguments = list(node.args)
-        owner = node.func.value
-        if any(self._is_builtin_helper(owner, name) for name in ("dict", "list")):
-            if not arguments:
-                return
-            container_node = arguments.pop(0)
-        else:
-            container_node = owner
-        container_node = self._named_list(container_node)
-        if not isinstance(container_node, ast.Name):
-            return
-        container_identity = self._mutation_identity(container_node.id)
-        if container_identity is None:
-            return
+    def _set_container_item(self, container_node: ast.Name, container_identity: int, arguments: list[ast.expr]) -> None:
         if len(arguments) != 2 or any(isinstance(arg, ast.Starred) for arg in arguments):
             if container_identity in self.mutable_sequence_identities:
                 self._report_work_limit()
             return
         known, key = self._constant_container_key(arguments[0])
+        if not known and container_identity in self.mutable_mapping_identities:
+            self._invalidate_mapping(container_identity)
+            return
         if known and container_identity in self.mutable_sequence_identities:
             length = self._sequence_container_length(
                 self._lookup_container_alias(container_node.id)
@@ -5739,9 +5822,20 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         }
     )
 
-    def _escaped_list_write(self, owner: ast.expr) -> None:
+    _MAPPING_WRITES = frozenset(
+        {"clear", "pop", "popitem", "setdefault", "update", "__delitem__", "__init__", "__ior__", "__setitem__"}
+    )
+    _MAPPING_READS = frozenset({"get", "__getitem__", "setdefault"})
+    _CONTAINER_WRITES = _LIST_WRITES | _MAPPING_WRITES
+    _CONTAINER_CALLS = _CONTAINER_WRITES | _MAPPING_READS
+
+    def _escaped_write(self, owner: ast.expr, methods: set[str]) -> None:
+        if not methods & self._CONTAINER_WRITES:
+            return
         identity = self._container_expression_identity(owner)
-        if (
+        if methods & self._MAPPING_WRITES and identity in self.mutable_mapping_identities:
+            self._invalidate_mapping(identity)
+        elif methods & self._LIST_WRITES and (
             identity in self.mutable_sequence_identities
             or self._is_builtin_helper(owner, "list")
             or (
@@ -5750,33 +5844,53 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         ):
             # A later indirect call can invalidate every position in the snapshot.
             self._report_work_limit()
+        elif methods & self._MAPPING_WRITES and self._is_builtin_helper(owner, "dict"):
+            self._report_work_limit()
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
         self.visit(node.value)
-        if isinstance(node.ctx, ast.Load) and node.attr in self._LIST_WRITES:
-            self._escaped_list_write(node.value)
+        if isinstance(node.ctx, ast.Load) and node.attr in self._CONTAINER_WRITES:
+            self._escaped_write(node.value, {node.attr})
 
     def _invalidate_mapping(self, identity: int) -> None:
+        self._partial_mappings.add(identity)
         self._report_work_limit()
         self._replace_container_identity_contents(identity, {}, {})
 
-    def _bind_container_mutation_call(self, node: ast.Call) -> None:
+    def _bind_container_call(self, node: ast.Call, receiver: ast.expr | None = None) -> None:
         if not isinstance(node.func, ast.Attribute):
             return
         method = node.func.attr
-        writes = method in self._LIST_WRITES and method != "__setitem__"
+        if method not in self._CONTAINER_CALLS:
+            return
+        writes = method in self._LIST_WRITES
         owner, args = node.func.value, node.args
-        if writes:
-            if args and self._is_builtin_helper(owner, "list"):
-                owner, args = args[0], args[1:]
+        original = node
+        if args and self._is_builtin_helper(owner, "dict"):
+            owner, args = args[0], args[1:]
+            node = ast.Call(func=node.func, args=args, keywords=node.keywords)
+        elif writes and args and self._is_builtin_helper(owner, "list"):
+            owner, args = args[0], args[1:]
+        if receiver is not None:
+            owner = receiver
+        if receiver is None or isinstance(owner, ast.Name):
             owner = self._named_list(owner)
         if not isinstance(owner, ast.Name):
+            if isinstance(owner, ast.IfExp) and method in self._MAPPING_READS:
+                self._save_selection(original, None, None)
             return
         container_name = owner.id
         container_identity = (
             self._mutation_identity(container_name) if writes else self._lookup_container_identity(container_name)
         )
         if container_identity is None:
+            return
+        if container_identity in self.mutable_mapping_identities and any(isinstance(a, ast.Starred) for a in args):
+            if method in self._MAPPING_WRITES:
+                self._invalidate_mapping(container_identity)
+            return
+        if method == "__setitem__" and not node.keywords:
+            self._set_container_item(owner, container_identity, args)
             return
         if method == "clear" and not args and not node.keywords:
             if (
@@ -5787,6 +5901,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     _UntrackedSequence() if container_identity in self.mutable_sequence_identities else {}
                 )
                 self._replace_container_identity_contents(container_identity, empty, {})
+                if container_identity in self._literal_children:
+                    # Clear establishes an empty position map.
+                    positions = f"<children:{container_identity}>"
+                    self.container_identity_scopes[0][positions] = self._new_container_identity()
             return
         container = self._lookup_container_alias(container_name)
         function_container = self._lookup_container_functions(container_name)
@@ -5801,17 +5919,19 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return
         if container_identity not in self.mutable_mapping_identities:
             return
-        if node.func.attr == "update":
-            if len(node.args) > 1:
+        if method in {"update", "__init__", "__ior__"}:
+            if len(args) > 1 or (method == "__ior__" and (not args or node.keywords)):
                 return
             changes, complete = self._mapping_changes(node)
-            if complete and not changes:
+            if not complete:
+                self._partial_mappings.add(container_identity)
+            if complete and not changes and method != "__ior__":
                 return
             updates = self._literal_mapping(node, self._resolve_builtin, self._resolve_nested_aliases)
             function_updates = self._literal_mapping(
                 node, self._mapping_targets, self._resolve_function_container, functions=True
             )
-            if not complete and container_identity in self._literal_children:
+            if not complete and (container or self._nested_container(container_identity)):
                 # An unknown key can overwrite any child. Discard stale slots
                 # while keeping writes known to follow the unknown source.
                 self._invalidate_mapping(container_identity)
@@ -5821,48 +5941,73 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     path: value for path, value in function_updates.items() if path and path[0] in changes
                 }
             updated_roots = changes.keys() | {path[0] for path in updates if path}
-            container = {
-                path: builtin for path, builtin in container.items() if not path or path[0] not in updated_roots
-            }
-            function_container = {
-                path: functions
-                for path, functions in function_container.items()
-                if not path or path[0] not in updated_roots
-            }
-            self._copy_container_entries(container, (), updates)
-            self._copy_container_entries(function_container, (), function_updates)
+            container = self._replace_mapping_container_entries(container, updates, updated_roots)
+            function_container = self._replace_mapping_container_entries(
+                function_container, function_updates, updated_roots
+            )
             self._replace_container_identity_contents(
                 container_identity, container, function_container, replacement=changes
             )
+            if method == "__ior__":
+                self._evaluated_calls[-1][original] = _CallBindings(
+                    {}, return_identity=container_identity, returned_sequence=self._binding_from_expression(owner)
+                )
             return
         if node.keywords:
             return
-        if node.func.attr == "pop" and 1 <= len(node.args) <= 2:
-            key_resolved, key = self._constant_container_key(node.args[0])
+        if (method in self._MAPPING_READS or method in {"pop", "__delitem__"}) and 1 <= len(args) <= 2:
+            key_resolved, key = self._constant_container_key(args[0])
             if not key_resolved:
-                if container_identity in self._literal_children:
+                if method in self._MAPPING_WRITES:
                     self._invalidate_mapping(container_identity)
+                elif container_identity in self._literal_children:
+                    self._report_work_limit()
                 return
-        elif node.func.attr == "popitem" and not node.args:
-            keys = list(
-                dict.fromkeys(
-                    path[0]
-                    for tracked_container in (container, function_container)
-                    for path in tracked_container
-                    if path
-                )
-            )
-            if not keys:
+            if method != "__delitem__":
+                child = self._child_ids(container_identity, read=True).get(key)
+                value = self._container_child_binding(container, function_container, key)
+                if value is None and (method == "setdefault" or (method in {"get", "pop"} and len(args) == 2)):
+                    # Omitted or unknown keys cannot establish absence.
+                    if (
+                        container_identity in self._partial_mappings
+                        or self._container_full(container)
+                        or not self.work.sequence_entries
+                        or self.work.index_limited
+                    ):
+                        self._report_work_limit()
+                        self._save_selection(original, None, None)
+                        return
+                    default = args[1] if len(args) == 2 else ast.Constant(None)
+                    resolved = self._assignment_value(default)
+                    value, child = resolved.binding, resolved.identity
+                    if method == "setdefault":
+                        target = ast.Subscript(value=owner, slice=args[0], ctx=ast.Store())
+                        self._assign_value(target, resolved, -1)
+                self._save_selection(original, value, child)
+                if method != "pop" or (key,) not in container:
+                    return
+        elif method == "popitem" and not node.args:
+            item = self._last_mapping_item(container, function_container, container_identity)
+            if item is None:
                 return
-            key = keys[-1]
+            key, result = item
+            self._evaluated_calls[-1][original] = result
         else:
             return
-        container = dict(container)
-        function_container = dict(function_container)
-        self._replace_mapping_container_entries(container, {}, {key})
-        self._replace_mapping_container_entries(function_container, {}, {key})
+        container = self._replace_mapping_container_entries(container, {}, {key})
+        function_container = self._replace_mapping_container_entries(function_container, {}, {key})
         self._replace_container_identity_contents(
             container_identity, container, function_container, replacement={key: None}
+        )
+
+    def _save_selection(self, node: ast.Call, value: _BuiltinAliasBinding | None, child: int | None) -> None:
+        # Save the selected callable or live child before later writes can change its slot.
+        if value is not None and child is not None:
+            self._evaluated_calls[-1][node] = _CallBindings(
+                {}, return_identity=child, returned_sequence=self._live_list_binding(value, child)
+            )
+        self._evaluated_callables[-1][node] = _EvaluatedCallable(
+            value[0] if value else None, ([], None, value[8]) if value and value[8] else None
         )
 
     def _removal_index(self, value: ast.expr, identity: int, container: _ContainerAliases, length: int) -> int | None:
@@ -5919,13 +6064,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             bindings = self._sequence_slots(container, functions)
             popped = bindings.slots.pop(index, None)
             if method == "pop":
-                if popped is not None and (child := self._child_ids(identity, read=True).get(index)) is not None:
-                    self._evaluated_calls[-1][node] = _CallBindings(
-                        {}, return_identity=child, returned_sequence=self._live_list_binding(popped, child)
-                    )
-                self._evaluated_callables[-1][node] = _EvaluatedCallable(
-                    popped[0] if popped else None, ([], None, popped[8]) if popped and popped[8] else None
-                )
+                self._save_selection(node, popped, self._child_ids(identity, read=True).get(index))
             bindings.slots = {i - (i > index): value for i, value in bindings.slots.items()}
             if bindings.length is not None:
                 bindings.length -= 1
@@ -5943,8 +6082,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 bindings.slots[index] = self._binding_from_expression(args[-1])
                 child = self._container_expression_identity(args[-1])
                 added: dict[object, int] = {0: child} if child is not None else {}
-                if child in self.mutable_sequence_identities:
-                    self._referenced_lists.add(child)
+                if child is not None:
+                    self._referenced_children.add(child)
                 parts = [
                     (children, range(index), 1),
                     (added, range(1), 1),
@@ -6024,11 +6163,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             ):
                 receiver = receiver.args[0]
         visit_first = isinstance(node.func, ast.Lambda) or (
-            receiver is not node.func
-            and isinstance(receiver, ast.Call)
+            isinstance(receiver, ast.Call)
             and (
-                (isinstance(receiver.func, ast.Attribute) and receiver.func.attr == "copy")
-                or self._function_summary_for_node(receiver.func) is not None
+                (
+                    isinstance(receiver.func, ast.Attribute)
+                    and (receiver.func.attr in {"copy", "pop"} or receiver.func.attr in self._MAPPING_READS)
+                )
+                or (receiver is not node.func and self._function_summary_for_node(receiver.func) is not None)
             )
         )
         if visit_first:
@@ -6047,15 +6188,27 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.visit(node.func.value if isinstance(node.func, ast.Attribute) else node.func)
         # Bound methods select their object before any argument effects.
         # For list.insert(q, ...), capture q when the first argument is read.
-        owner_argument = None
-        if node.args and isinstance(node.func, ast.Attribute) and node.func.attr in self._LIST_WRITES:
+        owner_argument = call_target = None
+        mapping_write = False
+        if (
+            (node.args or node.keywords)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in self._CONTAINER_CALLS
+        ):
             owner = node.func.value
-            if self._is_builtin_helper(owner, "list") or self._is_builtin_helper(owner, "dict"):
+            if node.args and (self._is_builtin_helper(owner, "list") or self._is_builtin_helper(owner, "dict")):
                 owner_argument = node.args[0]
             else:
-                self._snapshot_literal_entry(owner)
+                call_target = self._named_list(owner, capture=True)
+            if node.func.attr in {"update", "__ior__", "__init__", "__setitem__"}:
+                mapping_write = (
+                    self._is_builtin_helper(owner, "dict")
+                    if owner_argument is not None
+                    else isinstance(call_target, ast.Name)
+                    and self._lookup_container_identity(call_target.id) in self.mutable_mapping_identities
+                )
         if node not in self._evaluated_calls[-1]:
-            self._list_copy(node)
+            self._shallow_copy(node)
         self._analyze_function_call(node)
         if self._is_class_name(node.func) and len(self._resolving_arguments) < self._MAX_CALL_DEPTH:
             self._call_arguments(node)
@@ -6070,24 +6223,33 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     and self._sequence_constructor(node.func)
                 ):
                     self._visit_comprehension(argument, argument.generators, (argument.elt,), eager=True)
+                elif (
+                    isinstance(node.func, ast.Attribute)
+                    and (
+                        node.func.attr == "pop"
+                        or (mapping_write and node.func.attr == "__setitem__")
+                        or node.func.attr in self._MAPPING_READS
+                    )
+                    and len(node.args) >= 2
+                    and argument is node.args[-2]
+                    and argument is not owner_argument
+                ):
+                    self._visit_argument_key(argument)
+                elif mapping_write and argument is not owner_argument:
+                    self._visit_mapping_argument(argument)
                 else:
                     self.visit(argument)
                 if argument is owner_argument:
-                    self._snapshot_literal_entry(argument)
+                    call_target = self._named_list(argument, capture=True)
             capture = bool(self._resolving_arguments or self._capture_callback_slot)
             visit = self._visit_argument_slot if capture and self._is_builtin_helper(node.func, "dict") else self.visit
             for keyword in node.keywords:
-                visit(keyword.value)
-        if (
-            len(node.args) >= 2
-            and self._is_builtin_helper(node.func, "getattr")
-            and self._constant_strings(node.args[1]) & self._LIST_WRITES
-        ):
-            self._escaped_list_write(node.args[0])
+                (self._visit_mapping_argument if mapping_write else visit)(keyword.value)
+        if len(node.args) >= 2 and self._is_builtin_helper(node.func, "getattr"):
+            self._escaped_write(node.args[0], self._constant_strings(node.args[1]))
         self._apply_function_effects(node.func)
         self._bind_attribute_setter_call(node)
-        self._bind_container_setitem_call(node)
-        self._bind_container_mutation_call(node)
+        self._bind_container_call(node, call_target)
         self._bind_runtime_namespace_update_call(node)
 
     def visit_BinOp(self, node: ast.BinOp) -> None:
