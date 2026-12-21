@@ -1,8 +1,7 @@
 # ModelAudit Security Rules
 
 ModelAudit uses `S###` rule codes as stable identifiers for scanner findings,
-SARIF output, suppression, severity overrides, telemetry aggregation, and
-dashboards. The authoritative catalog lives in `modelaudit/rule_catalog.py`;
+SARIF output, suppression, severity overrides, and dashboards. The authoritative catalog lives in `modelaudit/rule_catalog.py`;
 this reference mirrors the catalog.
 
 Rule codes can come from explicit scanner output or from the bounded message
