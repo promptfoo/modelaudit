@@ -18,11 +18,12 @@ import struct
 import tempfile
 import time
 import zipfile
-from collections.abc import Callable, Container, Iterator
+from collections import deque
+from collections.abc import Callable, Container, Iterator, Mapping
 from contextlib import suppress
 from copy import copy, deepcopy
 from dataclasses import dataclass
-from itertools import chain
+from itertools import chain, islice
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
@@ -487,41 +488,21 @@ class _PyTorchVersionCveMetadata:
     """Metadata for PyTorch version-gated CVE checks."""
 
     cve_id: str
-    check_name: str
     fix_version: str
-    fix_version_parts: tuple[int, int, int]
     vulnerable_message_suffix: str
-    description: str
-    remediation: str
-    cvss: float
-    cwe: str
-    why: str
+    advisory: Mapping[str, object]
+    why: str | None = None
+    rule_code: str | None = None
+    report_fixed: bool = False
+    vulnerability_description: str | None = None
+    recommendation: str | None = None
 
+    @property
+    def check_name(self) -> str:
+        return f"{self.cve_id} PyTorch Version Check"
 
-def _build_pytorch_version_cve_metadata(
-    *,
-    cve_id: str,
-    check_name: str,
-    fix_version: str,
-    fix_version_parts: tuple[int, int, int],
-    vulnerable_message_suffix: str,
-    why: str,
-) -> _PyTorchVersionCveMetadata:
-    """Build PyTorch version-check metadata from the canonical CVE registry."""
-    cve_info = CVE_COMBINED_PATTERNS[cve_id]
-    cvss = cve_info.get("cvss", 0.0)
-    return _PyTorchVersionCveMetadata(
-        cve_id=cve_id,
-        check_name=check_name,
-        fix_version=fix_version,
-        fix_version_parts=fix_version_parts,
-        vulnerable_message_suffix=vulnerable_message_suffix,
-        description=str(cve_info["description"]),
-        remediation=str(cve_info["remediation"]),
-        cvss=float(cvss) if isinstance(cvss, int | float) else 0.0,
-        cwe=str(cve_info["cwe"]),
-        why=why,
-    )
+    def details(self) -> dict[str, object]:
+        return {key: self.advisory[key] for key in ("cvss", "cwe", "description", "remediation")}
 
 
 _InstNameValidation = tuple[bytes, dict[int, tuple[tuple[int, ...], int, int | None]]]
@@ -544,16 +525,16 @@ class PyTorchZipScanner(BaseScanner):
 
     # CVE-2025-32434 constants
     CVE_2025_32434_ID: ClassVar[str] = "CVE-2025-32434"
-    CVE_2025_32434_FIX_VERSION: ClassVar[str] = "2.6.0"
     CVE_2025_32434_FIX_VERSION_PARTS: ClassVar[tuple[int, int, int]] = (2, 6, 0)
+    CVE_2025_32434_FIX_VERSION: ClassVar[str] = ".".join(map(str, CVE_2025_32434_FIX_VERSION_PARTS))
     CVE_2025_32434_DESCRIPTION: ClassVar[str] = (
         "RCE when torch.load(weights_only=True) opens a legacy PyTorch TAR archive"
     )
 
     # CVE-2026-24747 constants
     CVE_2026_24747_ID: ClassVar[str] = "CVE-2026-24747"
-    CVE_2026_24747_FIX_VERSION: ClassVar[str] = "2.10.0"
     CVE_2026_24747_FIX_VERSION_PARTS: ClassVar[tuple[int, int, int]] = (2, 10, 0)
+    CVE_2026_24747_FIX_VERSION: ClassVar[str] = ".".join(map(str, CVE_2026_24747_FIX_VERSION_PARTS))
     CVE_2026_24747_DESCRIPTION: ClassVar[str] = (
         "weights_only=True bypass via SETITEM abuse and tensor metadata mismatch"
     )
@@ -570,12 +551,41 @@ class PyTorchZipScanner(BaseScanner):
     CVE_2024_48063_ID: ClassVar[str] = "CVE-2024-48063"
     CVE_2024_48063_FIX_VERSION: ClassVar[str] = "2.5.0"
 
-    _PYTORCH_VERSION_CVE_METADATA: ClassVar[dict[str, _PyTorchVersionCveMetadata]] = {
-        CVE_2022_45907_ID: _build_pytorch_version_cve_metadata(
+    _PYTORCH_VERSION_CVE_METADATA: ClassVar[tuple[_PyTorchVersionCveMetadata, ...]] = (
+        _PyTorchVersionCveMetadata(
+            cve_id=CVE_2025_32434_ID,
+            fix_version=CVE_2025_32434_FIX_VERSION,
+            vulnerable_message_suffix="in the legacy TAR loader",
+            rule_code="S902",
+            # The TAR advisory has no corresponding ZIP content pattern.
+            advisory={
+                "description": CVE_2025_32434_DESCRIPTION,
+                "remediation": "Upgrade to PyTorch 2.6.0 or later before loading untrusted legacy TAR checkpoints.",
+                "cvss": 9.8,
+                "cwe": "CWE-502",
+            },
+        ),
+        _PyTorchVersionCveMetadata(
+            cve_id=CVE_2026_24747_ID,
+            fix_version=CVE_2026_24747_FIX_VERSION,
+            advisory=CVE_COMBINED_PATTERNS[CVE_2026_24747_ID],
+            vulnerable_message_suffix=f"({CVE_2026_24747_DESCRIPTION})",
+            vulnerability_description=CVE_2026_24747_DESCRIPTION,
+            recommendation=(
+                "Update to PyTorch 2.10.0 or later. Use SafeTensors format "
+                "for inherent safety against deserialization attacks."
+            ),
+            report_fixed=True,
+            why=(
+                "CVE-2026-24747 allows bypassing the weights_only=True restricted unpickler "
+                "via SETITEM/SETITEMS opcodes applied to non-dict objects and tensor storage "
+                "size mismatches, enabling heap layout manipulation and arbitrary code execution."
+            ),
+        ),
+        _PyTorchVersionCveMetadata(
             cve_id=CVE_2022_45907_ID,
-            check_name="CVE-2022-45907 PyTorch Version Check",
             fix_version=CVE_2022_45907_FIX_VERSION,
-            fix_version_parts=(1, 13, 1),
+            advisory=CVE_COMBINED_PATTERNS[CVE_2022_45907_ID],
             vulnerable_message_suffix="(unsafe eval() in torch.jit.annotations.parse_type_line)",
             why=(
                 "CVE-2022-45907 (CVSS 9.8) allows arbitrary code execution via crafted type "
@@ -583,11 +593,10 @@ class PyTorchZipScanner(BaseScanner):
                 "user-controlled strings to Python's eval()."
             ),
         ),
-        CVE_2024_5480_ID: _build_pytorch_version_cve_metadata(
+        _PyTorchVersionCveMetadata(
             cve_id=CVE_2024_5480_ID,
-            check_name="CVE-2024-5480 PyTorch Version Check",
             fix_version=CVE_2024_5480_FIX_VERSION,
-            fix_version_parts=(2, 2, 3),
+            advisory=CVE_COMBINED_PATTERNS[CVE_2024_5480_ID],
             vulnerable_message_suffix="(RPC framework arbitrary function execution via PythonUDF)",
             why=(
                 "CVE-2024-5480 (CVSS 10.0) allows remote code execution because "
@@ -595,11 +604,10 @@ class PyTorchZipScanner(BaseScanner):
                 "attacker to send eval/exec as PythonUDF payloads."
             ),
         ),
-        CVE_2024_48063_ID: _build_pytorch_version_cve_metadata(
+        _PyTorchVersionCveMetadata(
             cve_id=CVE_2024_48063_ID,
-            check_name="CVE-2024-48063 PyTorch Version Check",
             fix_version=CVE_2024_48063_FIX_VERSION,
-            fix_version_parts=(2, 5, 0),
+            advisory=CVE_COMBINED_PATTERNS[CVE_2024_48063_ID],
             vulnerable_message_suffix="(RemoteModule deserialization RCE via pickle)",
             why=(
                 "CVE-2024-48063 (CVSS 9.8) allows RCE through deserialization of "
@@ -607,7 +615,7 @@ class PyTorchZipScanner(BaseScanner):
                 "Disputed as 'intended behavior' but still poses a critical risk."
             ),
         ),
-    }
+    )
 
     # Security limits for archive manipulation protection
     MAX_COMPRESSION_RATIO: ClassVar[int] = 100  # 100:1 compression ratio threshold
@@ -7003,11 +7011,8 @@ class PyTorchZipScanner(BaseScanner):
         pytorch_version_info = self._extract_pytorch_version_info(zip_file, safe_entries, result)
         result.metadata.update(pytorch_version_info)
         self._add_pytorch_version_provenance_check(pytorch_version_info, result, path)
-        self._check_cve_2025_32434_vulnerability(pytorch_version_info, result, path)
-        self._check_cve_2026_24747_vulnerability(pytorch_version_info, result, path)
-        self._check_cve_2022_45907_vulnerability(pytorch_version_info, result, path)
-        self._check_cve_2024_5480_vulnerability(pytorch_version_info, result, path)
-        self._check_cve_2024_48063_vulnerability(pytorch_version_info, result, path)
+        for cve in self._PYTORCH_VERSION_CVE_METADATA:
+            self._check_pytorch_runtime_cve(pytorch_version_info, result, path, cve)
 
     def _legacy_torchscript_global_positions(
         self,
@@ -9064,67 +9069,28 @@ class PyTorchZipScanner(BaseScanner):
         blacklist_patterns: list[str],
         result: ScanResult,
     ) -> None:
-        """Stream large files and check patterns in chunks"""
+        """Check bounded windows, reporting each distinct match in first-seen order."""
         name = self._get_zip_member_name(entry)
-        found_patterns = []
-        with self._read_member_to_spooled_file(
-            zip_file,
-            entry,
-            phase="blacklist_check",
-            result=result,
-            max_size=8 * 1024 * 1024,
-        )[0] as zf:
-            chunk_size = 1024 * 1024  # 1MB chunks
-            overlap_buffer = b""
-            max_pattern_len = max(len(p.encode("utf-8")) for p in blacklist_patterns) if blacklist_patterns else 0
+        is_pickle = name.endswith(".pkl")
+        found: list[str] = []
+        stream, _ = self._read_member_to_spooled_file(
+            zip_file, entry, phase="blacklist_check", result=result, max_size=8 * 1024 * 1024
+        )
+        with stream:
+            overlap = max((len(pattern.encode("utf-8")) for pattern in blacklist_patterns), default=0)
+            tail = b""
+            while chunk := stream.read(1024 * 1024):
+                data = tail + chunk
+                text = None if is_pickle else data.decode("utf-8", errors="ignore")
+                # Provider strings can compare equal but have different bytes. Match before deduplication.
+                for pattern in blacklist_patterns:
+                    matched = pattern.encode("utf-8") in data if text is None else pattern in text
+                    if matched and pattern not in found:
+                        found.append(pattern)
+                tail = data[-overlap:] if overlap else b""
 
-            while True:
-                chunk = zf.read(chunk_size)
-                if not chunk:
-                    break
-
-                # Combine with overlap buffer to catch patterns across chunk boundaries
-                search_data = overlap_buffer + chunk
-
-                # Check for patterns in this chunk
-                if name.endswith(".pkl"):
-                    # Binary search for pickled files
-                    for pattern in blacklist_patterns:
-                        pattern_bytes = pattern.encode("utf-8")
-                        if pattern_bytes in search_data and pattern not in found_patterns:
-                            found_patterns.append(pattern)
-                else:
-                    # Text search for other files
-                    try:
-                        text_data = search_data.decode("utf-8", errors="ignore")
-                        for pattern in blacklist_patterns:
-                            if pattern in text_data and pattern not in found_patterns:
-                                found_patterns.append(pattern)
-                    except UnicodeDecodeError:
-                        # Fall back to binary search if text decode fails
-                        for pattern in blacklist_patterns:
-                            pattern_bytes = pattern.encode("utf-8")
-                            if pattern_bytes in search_data and pattern not in found_patterns:
-                                found_patterns.append(pattern)
-
-                # Keep overlap buffer for pattern matching across chunks
-                overlap_buffer = search_data[-max_pattern_len:] if len(search_data) >= max_pattern_len else search_data
-
-        # Report found patterns
-        for pattern in found_patterns:
-            result.add_check(
-                name="Blacklist Pattern Check",
-                passed=False,
-                message=f"Blacklisted pattern '{pattern}' found in file {name}",
-                severity=IssueSeverity.CRITICAL,
-                location=f"{self.current_file_path} ({name})",
-                details={
-                    "pattern": pattern,
-                    "file": name,
-                    "file_type": "pickle" if name.endswith(".pkl") else "text",
-                    "scan_method": "streaming",
-                },
-            )
+        for pattern in found:
+            self._report_blacklist_match(result, name, pattern, "pickle" if is_pickle else "text", "streaming")
 
     def _scan_small_file_for_patterns(
         self,
@@ -9133,70 +9099,36 @@ class PyTorchZipScanner(BaseScanner):
         blacklist_patterns: list[str],
         result: ScanResult,
     ) -> None:
-        """Scan small files for blacklisted patterns"""
+        """Match pickle and invalid UTF-8 members as bytes, and other members as text."""
         name = self._get_zip_member_name(entry)
-        file_data = self._read_member_bytes(
-            zip_file,
-            entry,
-            phase="blacklist_check",
-            result=result,
-        )
-
-        # For pickled files, check for patterns in the binary data
+        data = self._read_member_bytes(zip_file, entry, phase="blacklist_check", result=result)
+        text = None
         if name.endswith(".pkl"):
-            for pattern in blacklist_patterns:
-                pattern_bytes = pattern.encode("utf-8")
-                if pattern_bytes in file_data:
-                    result.add_check(
-                        name="Blacklist Pattern Check",
-                        passed=False,
-                        message=f"Blacklisted pattern '{pattern}' found in pickled file {name}",
-                        severity=IssueSeverity.CRITICAL,
-                        location=f"{self.current_file_path} ({name})",
-                        details={
-                            "pattern": pattern,
-                            "file": name,
-                            "file_type": "pickle",
-                            "scan_method": "direct",
-                        },
-                    )
+            file_type = "pickle"
         else:
-            # For text files, decode and search as text
             try:
-                content = file_data.decode("utf-8")
-                for pattern in blacklist_patterns:
-                    if pattern in content:
-                        result.add_check(
-                            name="Blacklist Pattern Check",
-                            passed=False,
-                            message=f"Blacklisted pattern '{pattern}' found in file {name}",
-                            severity=IssueSeverity.CRITICAL,
-                            location=f"{self.current_file_path} ({name})",
-                            details={
-                                "pattern": pattern,
-                                "file": name,
-                                "file_type": "text",
-                                "scan_method": "direct",
-                            },
-                        )
+                text = data.decode("utf-8")
+                file_type = "text"
             except UnicodeDecodeError:
-                # Fall back to binary search for files that can't be decoded as text
-                for pattern in blacklist_patterns:
-                    pattern_bytes = pattern.encode("utf-8")
-                    if pattern_bytes in file_data:
-                        result.add_check(
-                            name="Blacklist Pattern Check",
-                            passed=False,
-                            message=f"Blacklisted pattern '{pattern}' found in binary file {name}",
-                            severity=IssueSeverity.CRITICAL,
-                            location=f"{self.current_file_path} ({name})",
-                            details={
-                                "pattern": pattern,
-                                "file": name,
-                                "file_type": "binary",
-                                "scan_method": "direct",
-                            },
-                        )
+                file_type = "binary"
+
+        for pattern in blacklist_patterns:
+            matched = pattern.encode("utf-8") in data if text is None else pattern in text
+            if matched:
+                self._report_blacklist_match(result, name, pattern, file_type, "direct")
+
+    def _report_blacklist_match(
+        self, result: ScanResult, name: str, pattern: str, file_type: str, scan_method: str
+    ) -> None:
+        qualifier = {"pickle": "pickled ", "binary": "binary "}.get(file_type, "") if scan_method == "direct" else ""
+        result.add_check(
+            name="Blacklist Pattern Check",
+            passed=False,
+            message=f"Blacklisted pattern '{pattern}' found in {qualifier}file {name}",
+            severity=IssueSeverity.CRITICAL,
+            location=f"{self.current_file_path} ({name})",
+            details={"pattern": pattern, "file": name, "file_type": file_type, "scan_method": scan_method},
+        )
 
     def _handle_blacklist_scan_error(self, name: str, error: Exception, result: ScanResult) -> None:
         """Handle errors during blacklist pattern scanning"""
@@ -9521,29 +9453,6 @@ class PyTorchZipScanner(BaseScanner):
         # PyTorch versions typically start with 1.x or 2.x
         return text.strip().startswith(("1.", "2."))
 
-    def _get_detected_pytorch_version(
-        self,
-        version_info: dict[str, Any],
-        *,
-        installed_version: str | object | None = _INSTALLED_PYTORCH_VERSION_UNSET,
-    ) -> tuple[str | None, str | None]:
-        """Return raw PyTorch version evidence, preferring artifact metadata when present.
-
-        Security-sensitive CVE gating should use _select_pytorch_version_for_check(),
-        which flags any vulnerable source conservatively.
-        """
-        version = version_info.get("pytorch_framework_version")
-        source = version_info.get("pytorch_version_source")
-        if isinstance(version, str) and version.strip():
-            return version.strip(), source if isinstance(source, str) else None
-
-        if installed_version is _INSTALLED_PYTORCH_VERSION_UNSET:
-            installed_version = self._get_installed_pytorch_version()
-        if isinstance(installed_version, str) and installed_version:
-            return installed_version, "local_environment"
-
-        return None, source if isinstance(source, str) else None
-
     def _get_installed_pytorch_version(self) -> str | None:
         """Get installed PyTorch version without importing torch."""
         cached = self._installed_pytorch_version_cache
@@ -9763,49 +9672,18 @@ class PyTorchZipScanner(BaseScanner):
             return fallback_distribution
         return None, None
 
-    def _select_pytorch_version_for_check(
-        self,
-        version_info: dict[str, Any],
-        is_vulnerable: Callable[[str], bool],
-    ) -> tuple[str | None, str | None]:
-        """Select active runtime version evidence for package/runtime CVE gating."""
-        del version_info, is_vulnerable
-        installed_version = self._get_installed_pytorch_version()
-        if installed_version:
-            return installed_version, "local_environment"
-        return None, None
-
-    @staticmethod
-    def _format_pytorch_version_source(version_source: str | None) -> str:
-        """Return human-readable wording for the selected PyTorch version source."""
-        if version_source == "local_environment":
-            return "Local PyTorch"
-        return "Artifact metadata indicates PyTorch"
-
     def _add_unknown_pytorch_runtime_version_check(
         self,
         result: ScanResult,
         path: str,
-        *,
-        check_name: str,
-        cve_id: str,
-        fix_version: str,
-        description: str,
-        remediation: str,
-        fail_closed: bool,
-        producer_version: str | None = None,
-        producer_source: str | None = None,
-        cvss: float | None = None,
-        cwe: str | None = None,
+        cve: _PyTorchVersionCveMetadata,
+        version_info: dict[str, Any],
     ) -> None:
         """Record explicit unknown applicability for runtime-version-gated CVEs."""
-        if fail_closed:
-            mark_inconclusive_scan_result(result, self.RUNTIME_VERSION_UNKNOWN_INCONCLUSIVE_REASON)
-
+        producer_version, producer_source = self._producer_framework_version_evidence(version_info)
         details: dict[str, Any] = {
-            "cve_id": cve_id,
-            "description": description,
-            "remediation": remediation,
+            "cve_id": cve.cve_id,
+            **cve.details(),
             "producer_pytorch_version": producer_version,
             "producer_pytorch_version_source": producer_source,
             "installed_pytorch_version": None,
@@ -9814,22 +9692,19 @@ class PyTorchZipScanner(BaseScanner):
             "runtime_cve_applicability": "unknown",
             "runtime_cve_version_gate": "local_environment_only",
             "analysis_incomplete": True,
-            "fixed_in": f"PyTorch {fix_version}",
+            "fixed_in": f"PyTorch {cve.fix_version}",
         }
-        if fail_closed:
+        if producer_version is not None:
+            mark_inconclusive_scan_result(result, self.RUNTIME_VERSION_UNKNOWN_INCONCLUSIVE_REASON)
             details["scan_outcome_reason"] = self.RUNTIME_VERSION_UNKNOWN_INCONCLUSIVE_REASON
-        if cvss is not None:
-            details["cvss"] = cvss
-        if cwe is not None:
-            details["cwe"] = cwe
 
         result.checks.append(
             Check(
-                name=check_name,
+                name=cve.check_name,
                 status=CheckStatus.SKIPPED,
                 message=(
-                    f"PyTorch runtime version is unknown; cannot determine {cve_id} applicability "
-                    f"(fixed in PyTorch {fix_version})."
+                    f"PyTorch runtime version is unknown; cannot determine {cve.cve_id} applicability "
+                    f"(fixed in PyTorch {cve.fix_version})."
                 ),
                 severity=IssueSeverity.INFO,
                 location=path,
@@ -9910,158 +9785,6 @@ class PyTorchZipScanner(BaseScanner):
             },
         )
 
-    def _check_cve_2025_32434_vulnerability(self, version_info: dict[str, Any], result: ScanResult, path: str) -> None:
-        """Check for CVE-2025-32434 using conservative PyTorch version evidence."""
-        detected_version, version_source = self._select_pytorch_version_for_check(
-            version_info, self._is_vulnerable_pytorch_version
-        )
-        if not detected_version:
-            producer_version, producer_source = self._producer_framework_version_evidence(version_info)
-            self._add_unknown_pytorch_runtime_version_check(
-                result,
-                path,
-                check_name="CVE-2025-32434 PyTorch Version Check",
-                cve_id=self.CVE_2025_32434_ID,
-                fix_version=self.CVE_2025_32434_FIX_VERSION,
-                description=self.CVE_2025_32434_DESCRIPTION,
-                remediation=("Upgrade to PyTorch 2.6.0 or later before loading untrusted legacy TAR checkpoints."),
-                fail_closed=producer_version is not None,
-                producer_version=producer_version,
-                producer_source=producer_source,
-                cvss=9.8,
-                cwe="CWE-502",
-            )
-            return
-
-        is_vulnerable = self._is_vulnerable_pytorch_version(detected_version)
-        source_prefix = self._format_pytorch_version_source(version_source)
-
-        if is_vulnerable:
-            result.add_check(
-                name="CVE-2025-32434 PyTorch Version Check",
-                passed=False,
-                message=(
-                    f"{source_prefix} {detected_version} is vulnerable to CVE-2025-32434 in the legacy TAR loader. "
-                    f"Upgrade to PyTorch 2.6.0 or later."
-                ),
-                severity=IssueSeverity.CRITICAL,
-                location=path,
-                details={
-                    "cve_id": self.CVE_2025_32434_ID,
-                    "cvss": 9.8,
-                    "cwe": "CWE-502",
-                    "description": self.CVE_2025_32434_DESCRIPTION,
-                    "remediation": (
-                        "Upgrade to PyTorch 2.6.0 or later before loading untrusted legacy TAR checkpoints."
-                    ),
-                    "detected_pytorch_version": detected_version,
-                    "pytorch_version_source": version_source,
-                    "installed_pytorch_version": self._get_installed_pytorch_version(),
-                    "installed_pytorch_metadata_path": self._get_installed_pytorch_metadata_path(),
-                    "runtime_version_known": True,
-                    "runtime_cve_applicability": "vulnerable",
-                    "vulnerability_description": self.CVE_2025_32434_DESCRIPTION,
-                    "fixed_in": f"PyTorch {self.CVE_2025_32434_FIX_VERSION}",
-                    "recommendation": (
-                        "Upgrade to PyTorch 2.6.0 or later before loading untrusted legacy TAR checkpoints."
-                    ),
-                },
-                rule_code="S902",
-            )
-
-    def _is_vulnerable_pytorch_version(self, version: str) -> bool:
-        """Check if a PyTorch version is vulnerable to CVE-2025-32434 (≤2.5.1)"""
-        return self._is_vulnerable_pytorch_version_for(version, *self.CVE_2025_32434_FIX_VERSION_PARTS)
-
-    def _check_cve_2026_24747_vulnerability(self, version_info: dict[str, Any], result: ScanResult, path: str) -> None:
-        """Check for CVE-2026-24747 using conservative PyTorch version evidence."""
-        detected_version, version_source = self._select_pytorch_version_for_check(
-            version_info, self._is_vulnerable_pytorch_version_2026
-        )
-        if not detected_version:
-            cve_info = CVE_COMBINED_PATTERNS[self.CVE_2026_24747_ID]
-            producer_version, producer_source = self._producer_framework_version_evidence(version_info)
-            self._add_unknown_pytorch_runtime_version_check(
-                result,
-                path,
-                check_name="CVE-2026-24747 PyTorch Version Check",
-                cve_id=self.CVE_2026_24747_ID,
-                fix_version=self.CVE_2026_24747_FIX_VERSION,
-                description=str(cve_info["description"]),
-                remediation=str(cve_info["remediation"]),
-                fail_closed=producer_version is not None,
-                producer_version=producer_version,
-                producer_source=producer_source,
-                cvss=float(str(cve_info["cvss"])),
-                cwe=str(cve_info["cwe"]),
-            )
-            return
-
-        is_vulnerable = self._is_vulnerable_pytorch_version_2026(detected_version)
-        source_prefix = self._format_pytorch_version_source(version_source)
-        cve_info = CVE_COMBINED_PATTERNS[self.CVE_2026_24747_ID]
-        if is_vulnerable:
-            result.add_check(
-                name="CVE-2026-24747 PyTorch Version Check",
-                passed=False,
-                message=(
-                    f"{source_prefix} {detected_version} is vulnerable to CVE-2026-24747 "
-                    f"(weights_only=True bypass via SETITEM abuse and tensor metadata mismatch). "
-                    f"Upgrade to PyTorch {self.CVE_2026_24747_FIX_VERSION} or later."
-                ),
-                severity=IssueSeverity.CRITICAL,
-                location=path,
-                details={
-                    "cve_id": self.CVE_2026_24747_ID,
-                    "cvss": cve_info["cvss"],
-                    "cwe": cve_info["cwe"],
-                    "description": cve_info["description"],
-                    "remediation": cve_info["remediation"],
-                    "detected_pytorch_version": detected_version,
-                    "pytorch_version_source": version_source,
-                    "installed_pytorch_version": self._get_installed_pytorch_version(),
-                    "installed_pytorch_metadata_path": self._get_installed_pytorch_metadata_path(),
-                    "runtime_version_known": True,
-                    "runtime_cve_applicability": "vulnerable",
-                    "vulnerability_description": self.CVE_2026_24747_DESCRIPTION,
-                    "fixed_in": f"PyTorch {self.CVE_2026_24747_FIX_VERSION}",
-                    "recommendation": (
-                        "Update to PyTorch 2.10.0 or later. Use SafeTensors format "
-                        "for inherent safety against deserialization attacks."
-                    ),
-                },
-                why=(
-                    "CVE-2026-24747 allows bypassing the weights_only=True restricted unpickler "
-                    "via SETITEM/SETITEMS opcodes applied to non-dict objects and tensor storage "
-                    "size mismatches, enabling heap layout manipulation and arbitrary code execution."
-                ),
-            )
-        elif not self._version_metadata_analysis_incomplete(result):
-            result.add_check(
-                name="CVE-2026-24747 PyTorch Version Check",
-                passed=True,
-                message=(
-                    f"{source_prefix} {detected_version} is not vulnerable to CVE-2026-24747 "
-                    f"(fixed in {self.CVE_2026_24747_FIX_VERSION}+)."
-                ),
-                severity=IssueSeverity.INFO,
-                location=path,
-                details={
-                    "cve_id": self.CVE_2026_24747_ID,
-                    "detected_pytorch_version": detected_version,
-                    "pytorch_version_source": version_source,
-                    "installed_pytorch_version": self._get_installed_pytorch_version(),
-                    "installed_pytorch_metadata_path": self._get_installed_pytorch_metadata_path(),
-                    "runtime_version_known": True,
-                    "runtime_cve_applicability": "not_vulnerable",
-                    "fixed_in": f"PyTorch {self.CVE_2026_24747_FIX_VERSION}",
-                },
-            )
-
-    def _is_vulnerable_pytorch_version_2026(self, version: str) -> bool:
-        """Check if a PyTorch version is vulnerable to CVE-2026-24747 (< 2.10.0)."""
-        return self._is_vulnerable_pytorch_version_for(version, *self.CVE_2026_24747_FIX_VERSION_PARTS)
-
     @staticmethod
     def _is_vulnerable_pytorch_version_for(version: str, fix_major: int, fix_minor: int, fix_patch: int) -> bool:
         """Check if a PyTorch version is vulnerable (< fix_major.fix_minor.fix_patch).
@@ -10101,97 +9824,63 @@ class PyTorchZipScanner(BaseScanner):
         except Exception:
             return True
 
-    def _check_metadata_driven_pytorch_version_vulnerability(
+    def _check_pytorch_runtime_cve(
         self,
         version_info: dict[str, Any],
         result: ScanResult,
         path: str,
-        cve_metadata: _PyTorchVersionCveMetadata,
+        cve: _PyTorchVersionCveMetadata,
     ) -> None:
-        """Check for a version-gated PyTorch CVE using shared declarative metadata."""
+        """Gate runtime findings only on installed PyTorch, never checkpoint provenance."""
+        version = self._get_installed_pytorch_version()
+        if not version:
+            self._add_unknown_pytorch_runtime_version_check(result, path, cve, version_info)
+            return
 
-        def is_vulnerable(version: str) -> bool:
-            return self._is_vulnerable_pytorch_version_for(version, *cve_metadata.fix_version_parts)
+        major, minor, patch = map(int, cve.fix_version.split("."))
+        vulnerable = self._is_vulnerable_pytorch_version_for(version, major, minor, patch)
+        if not vulnerable and (not cve.report_fixed or self._version_metadata_analysis_incomplete(result)):
+            return
 
-        detected_version, version_source = self._select_pytorch_version_for_check(
-            version_info,
-            is_vulnerable,
-        )
-        if not detected_version:
-            producer_version, producer_source = self._producer_framework_version_evidence(version_info)
-            self._add_unknown_pytorch_runtime_version_check(
-                result,
-                path,
-                check_name=cve_metadata.check_name,
-                cve_id=cve_metadata.cve_id,
-                fix_version=cve_metadata.fix_version,
-                description=cve_metadata.description,
-                remediation=cve_metadata.remediation,
-                fail_closed=producer_version is not None,
-                producer_version=producer_version,
-                producer_source=producer_source,
-                cvss=cve_metadata.cvss,
-                cwe=cve_metadata.cwe,
+        prefix = f"Local PyTorch {version}"
+        details = {
+            "cve_id": cve.cve_id,
+            "detected_pytorch_version": version,
+            "pytorch_version_source": "local_environment",
+            "installed_pytorch_version": version,
+            "installed_pytorch_metadata_path": self._get_installed_pytorch_metadata_path(),
+            "runtime_version_known": True,
+            "runtime_cve_applicability": "vulnerable" if vulnerable else "not_vulnerable",
+            "fixed_in": f"PyTorch {cve.fix_version}",
+        }
+        if not vulnerable:
+            result.add_check(
+                name=cve.check_name,
+                passed=True,
+                message=f"{prefix} is not vulnerable to {cve.cve_id} (fixed in {cve.fix_version}+).",
+                severity=IssueSeverity.INFO,
+                location=path,
+                details=details,
             )
             return
-        if not is_vulnerable(detected_version):
-            return
 
-        source_prefix = self._format_pytorch_version_source(version_source)
         result.add_check(
-            name=cve_metadata.check_name,
+            name=cve.check_name,
             passed=False,
             message=(
-                f"{source_prefix} {detected_version} is vulnerable to {cve_metadata.cve_id} "
-                f"{cve_metadata.vulnerable_message_suffix}. "
-                f"Upgrade to PyTorch {cve_metadata.fix_version} or later."
+                f"{prefix} is vulnerable to {cve.cve_id} {cve.vulnerable_message_suffix}. "
+                f"Upgrade to PyTorch {cve.fix_version} or later."
             ),
             severity=IssueSeverity.CRITICAL,
             location=path,
             details={
-                "cve_id": cve_metadata.cve_id,
-                "cvss": cve_metadata.cvss,
-                "cwe": cve_metadata.cwe,
-                "description": cve_metadata.description,
-                "remediation": cve_metadata.remediation,
-                "detected_pytorch_version": detected_version,
-                "pytorch_version_source": version_source,
-                "installed_pytorch_version": self._get_installed_pytorch_version(),
-                "installed_pytorch_metadata_path": self._get_installed_pytorch_metadata_path(),
-                "runtime_version_known": True,
-                "runtime_cve_applicability": "vulnerable",
-                "vulnerability_description": cve_metadata.description,
-                "fixed_in": f"PyTorch {cve_metadata.fix_version}",
-                "recommendation": cve_metadata.remediation,
+                **details,
+                **cve.details(),
+                "vulnerability_description": cve.vulnerability_description or cve.advisory["description"],
+                "recommendation": cve.recommendation or cve.advisory["remediation"],
             },
-            why=cve_metadata.why,
-        )
-
-    def _check_cve_2022_45907_vulnerability(self, version_info: dict[str, Any], result: ScanResult, path: str) -> None:
-        """Check for CVE-2022-45907 using conservative PyTorch version evidence."""
-        self._check_metadata_driven_pytorch_version_vulnerability(
-            version_info,
-            result,
-            path,
-            self._PYTORCH_VERSION_CVE_METADATA[self.CVE_2022_45907_ID],
-        )
-
-    def _check_cve_2024_5480_vulnerability(self, version_info: dict[str, Any], result: ScanResult, path: str) -> None:
-        """Check for CVE-2024-5480 using conservative PyTorch version evidence."""
-        self._check_metadata_driven_pytorch_version_vulnerability(
-            version_info,
-            result,
-            path,
-            self._PYTORCH_VERSION_CVE_METADATA[self.CVE_2024_5480_ID],
-        )
-
-    def _check_cve_2024_48063_vulnerability(self, version_info: dict[str, Any], result: ScanResult, path: str) -> None:
-        """Check for CVE-2024-48063 using conservative PyTorch version evidence."""
-        self._check_metadata_driven_pytorch_version_vulnerability(
-            version_info,
-            result,
-            path,
-            self._PYTORCH_VERSION_CVE_METADATA[self.CVE_2024_48063_ID],
+            why=cve.why,
+            rule_code=cve.rule_code,
         )
 
     def _validate_tensor_metadata_consistency(
@@ -10208,12 +9897,13 @@ class PyTorchZipScanner(BaseScanner):
         actual storage blob sizes to manipulate heap layout.
         """
 
-        data_blob_sizes = storage.layout_blob_sizes
-        if not data_blob_sizes:
-            return  # No tensor blobs to validate
+        if not storage.layout_blob_sizes:
+            return
+        # A key can occur in multiple roots. Keep mismatches in archive order.
+        blobs: dict[str, list[tuple[str, int]]] = {}
+        for name, size in storage.layout_blob_sizes.items():
+            blobs.setdefault(name.rpartition("/")[2], []).append((name, size))
 
-        # Parse pickle to look for tensor rebuild patterns and cross-reference storage
-        # Use bounded reads to avoid memory spikes on large pickle entries
         max_pkl_read = 10 * 1024 * 1024  # 10 MB limit for metadata validation
         for pkl_info in pickle_files:
             pkl_name = self._get_zip_member_name(pkl_info)
@@ -10252,7 +9942,7 @@ class PyTorchZipScanner(BaseScanner):
                         phase="tensor_metadata_validation",
                         result=result,
                     )
-                mismatches, parse_complete = self._check_tensor_storage_mismatches(pkl_data, data_blob_sizes)
+                mismatches, total, parse_complete = self._check_tensor_storage_mismatches(pkl_data, blobs)
                 if not parse_complete and pkl_info.file_size <= max_pkl_read and is_layout_control:
                     mark_inconclusive_scan_result(result, "pytorch_zip_tensor_metadata_validation_failed")
                     result.add_check(
@@ -10271,15 +9961,14 @@ class PyTorchZipScanner(BaseScanner):
                         name="CVE-2026-24747 Tensor Metadata Validation",
                         passed=False,
                         message=(
-                            f"Tensor storage size mismatches detected in {pkl_name}: "
-                            f"{len(mismatches)} inconsistencies found"
+                            f"Tensor storage size mismatches detected in {pkl_name}: {total} inconsistencies found"
                         ),
                         severity=IssueSeverity.WARNING,
                         location=f"{path}:{pkl_name}",
                         details={
                             "cve_id": self.CVE_2026_24747_ID,
-                            "mismatches": mismatches[:10],
-                            "total_mismatches": len(mismatches),
+                            "mismatches": mismatches,
+                            "total_mismatches": total,
                         },
                         why=(
                             "CVE-2026-24747 exploits mismatches between declared tensor metadata "
@@ -10304,98 +9993,74 @@ class PyTorchZipScanner(BaseScanner):
                 continue
 
     def _check_tensor_storage_mismatches(
-        self, pkl_data: bytes, data_blob_sizes: dict[str, int]
-    ) -> tuple[list[dict[str, Any]], bool]:
-        """Check for mismatches between pickle tensor declarations and actual blob sizes.
-
-        Return parsed mismatches plus whether pickle parsing completed.
-        """
-        import pickletools
-
-        mismatches: list[dict[str, Any]] = []
-
+        self, pkl_data: bytes, blobs: dict[str, list[tuple[str, int]]]
+    ) -> tuple[list[dict[str, Any]], int, bool]:
+        """Keep the first ten mismatches and exact count without materializing the pickle."""
+        sample: list[dict[str, Any]] = []
+        total = 0
         try:
-            # Extract storage references and declared sizes from pickle opcodes
-            # Look for _rebuild_tensor_v2 patterns which declare storage key + element count
-            opcodes = list(pickletools.genops(pkl_data))
-            for i, (opcode, arg, _pos) in enumerate(opcodes):
-                # Resolve STACK_GLOBAL args (arg=None) by walking backwards
-                # for the two preceding string-pushing opcodes (module + name).
-                # Wider window handles MEMOIZE, BINGET, and BINUNICODE8 interleaving.
-                resolved_arg = arg
-                if opcode.name == "STACK_GLOBAL" and not arg:
-                    string_ops = ("SHORT_BINUNICODE", "BINUNICODE", "BINUNICODE8")
-                    parts: list[str] = []
-                    for k in range(i - 1, max(0, i - 10) - 1, -1):
-                        kop, karg, _ = opcodes[k]
-                        if kop.name in string_ops and isinstance(karg, str) and karg:
-                            parts.insert(0, karg)
-                            if len(parts) == 2:
-                                break
-                    if parts:
-                        resolved_arg = ".".join(parts)
-                if (
-                    opcode.name in ("GLOBAL", "STACK_GLOBAL")
-                    and resolved_arg
-                    and "_rebuild_tensor" in str(resolved_arg)
-                ):
-                    # Look ahead for the persistent storage reference pattern:
-                    #   GLOBAL 'torch FloatStorage' -> storage_key (BINUNICODE) ->
-                    #   device -> element_count (BININT*) -> TUPLE -> BINPERSID
-                    # The element count is the BININT* that immediately precedes TUPLE/BINPERSID
-                    storage_key = None
-                    declared_size = None
+            ops = pickletools.genops(pkl_data)
+            # STACK_GLOBAL looks back 10 ops, storage declarations look forward 29.
+            history: deque[str] = deque(maxlen=10)
+            ahead = deque(islice(ops, 29))
+            while ahead:
+                op, arg, _ = ahead.popleft()
+                following = next(ops, None)
+                if following is not None:
+                    ahead.append(following)
+                if op.name == "STACK_GLOBAL":
+                    arg = ".".join([text for text in history if text][-2:])
+                is_string = op.name in ("SHORT_BINUNICODE", "BINUNICODE", "BINUNICODE8")
+                history.append(arg if is_string and isinstance(arg, str) else "")
+                if op.name not in ("GLOBAL", "STACK_GLOBAL") or not arg or "_rebuild_tensor" not in arg:
+                    continue
 
-                    # Find the storage GLOBAL (e.g., "torch FloatStorage")
-                    for j in range(i + 1, min(i + 30, len(opcodes))):
-                        next_op, next_arg, _next_pos = opcodes[j]
-                        # Storage keys are small integer strings (e.g., "0", "1", "123")
-                        if next_op.name in ("SHORT_BINUNICODE", "BINUNICODE") and next_arg:
-                            arg_str = str(next_arg)
-                            if self._is_ascii_decimal_digits(arg_str) and storage_key is None:
-                                storage_key = arg_str
-                        # The element count is the integer argument just before
-                        # TUPLE/BINPERSID in the storage constructor call.
-                        # Only capture the FIRST sizable integer after storage_key
-                        # (subsequent small integers are shape/stride values).
+                # First positive element count after the key, 1-8 bytes per element.
+                key = None
+                count = None
+                for operand, value, _ in ahead:
+                    if operand.name == "BINPERSID":
+                        break
+                    if key is None:
                         if (
-                            storage_key is not None
-                            and declared_size is None
-                            and next_op.name in ("BININT", "BININT1", "BININT2", "LONG1", "LONG4")
-                            and isinstance(next_arg, int)
-                            and next_arg > 0
+                            operand.name in ("SHORT_BINUNICODE", "BINUNICODE")
+                            and value
+                            and self._is_ascii_decimal_digits(value)
                         ):
-                            declared_size = next_arg
-                        # Stop scanning at BINPERSID (end of storage reference)
-                        if next_op.name == "BINPERSID":
-                            break
-
-                    if storage_key is not None and declared_size is not None:
-                        # Find matching blob in archive
-                        matching_blobs = [
-                            (name, size) for name, size in data_blob_sizes.items() if name.endswith(f"/{storage_key}")
-                        ]
-                        for blob_name, actual_size in matching_blobs:
-                            # Check if declared element count is wildly inconsistent with blob size
-                            # Each float32 element = 4 bytes, float16 = 2 bytes
-                            # A mismatch of more than 10x is suspicious
-                            min_expected = declared_size  # At least 1 byte per element
-                            max_expected = declared_size * 8  # At most 8 bytes per element (float64)
-                            if actual_size < min_expected or actual_size > max_expected:
-                                mismatches.append(
-                                    {
-                                        "storage_key": storage_key,
-                                        "blob_name": blob_name,
-                                        "declared_elements": declared_size,
-                                        "actual_blob_bytes": actual_size,
-                                        "expected_range": f"{min_expected}-{max_expected} bytes",
-                                    }
-                                )
+                            key = value
+                    elif (
+                        operand.name in ("BININT", "BININT1", "BININT2", "LONG1", "LONG4")
+                        and isinstance(value, int)
+                        and value > 0
+                    ):
+                        count = value
+                        break
+                if key is None or count is None:
+                    continue
+                for name, size in blobs.get(key, ()):
+                    if count <= size <= count * 8:
+                        continue
+                    try:
+                        expected = f"{count}-{count * 8} bytes"
+                    except ValueError:
+                        # Invalid giant integer. Consume the tail to reject partial pickle evidence.
+                        deque(ops, maxlen=0)
+                        return sample, total, False
+                    total += 1
+                    if total <= 10:
+                        sample.append(
+                            {
+                                "storage_key": key,
+                                "blob_name": name,
+                                "declared_elements": count,
+                                "actual_blob_bytes": size,
+                                "expected_range": expected,
+                            }
+                        )
         except Exception as exc:
             logger.debug("Unable to compare PyTorch storage blob sizes: %s", exc)
-            return mismatches, False
-
-        return mismatches, True
+            return [], 0, False
+        return sample, total, True
 
     def _check_safetensors_available(self, model_path: str) -> bool:
         """Check if a SafeTensors alternative exists in the same directory"""

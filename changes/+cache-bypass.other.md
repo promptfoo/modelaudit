@@ -1,0 +1,1 @@
+Unify the debug messages for cache bypasses. Large files outside the cache size policy and files requiring unavailable HDF5 analysis now use the same “Bypassing cache for …” wording as other exclusions.
