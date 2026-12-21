@@ -363,7 +363,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.next_container_identity = 1
         self.mutable_sequence_identities: set[int] = set()
         self._literal_children: dict[int, dict[object, int]] = {}
-        self._referenced_lists: set[int] = set()
+        self._referenced_children: set[int] = set()
         self._nested_writes: set[int] = set()
         self.mutable_mapping_identities: set[int] = set()
         self._comprehension_ids: dict[ast.AST, int] = {}
@@ -1239,9 +1239,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         children = {key: child for key, child in changes.items() if child is not None}
         if children:
             self._literal_children[identity] = children
-            self._referenced_lists.update(
-                child for child in children.values() if child in self.mutable_sequence_identities
-            )
+            self._referenced_children.update(children.values())
         return identity
 
     def _literal_identity(self, node: ast.List | ast.Tuple) -> int:
@@ -1253,8 +1251,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             child = self._container_expression_identity(value)
             if child is not None:
                 children[i] = children[i - len(node.elts)] = child
-                if child in self.mutable_sequence_identities:
-                    self._referenced_lists.add(child)
+                self._referenced_children.add(child)
         if children:
             self._literal_children[identity] = children
         return identity
@@ -1278,7 +1275,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return self._is_builtin_helper(func, "list") or self._is_builtin_helper(func, "tuple")
 
     def _live_child(self, node: ast.Subscript, scope: Mapping[str, _ContainerValue]) -> _ContainerValue | None:
-        if not self._referenced_lists or isinstance(node.slice, ast.Slice):
+        if not self._referenced_children or isinstance(node.slice, ast.Slice):
             return None
         if isinstance(owner := node.value, ast.Call):
             # Use a captured helper return without replaying its arguments.
@@ -1287,6 +1284,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 return None
         identity = self._projected_identity(node)
         return scope.get(f"<list:{identity}>") if identity is not None else None
+
+    def _nested_container(self, identity: int) -> bool:
+        return identity in self._referenced_children or identity in self._literal_children
 
     def _track_nested_write(self, identity: int) -> bool:
         # These entries also take part in scope scans and branch snapshots.
@@ -1311,8 +1311,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 updated.pop(index, None)
             else:
                 updated[index] = child
-                if child in self.mutable_sequence_identities:
-                    self._referenced_lists.add(child)
+                self._referenced_children.add(child)
         self._literal_children.setdefault(parent, {})
         positions = self._new_container_identity()
         self._literal_children[positions] = updated
@@ -1341,7 +1340,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             ):
                 self._report_work_limit()
             if identity is not None and (
-                identity in self.mutable_sequence_identities or identity in self._literal_children
+                identity in self.mutable_sequence_identities
+                or identity in self.mutable_mapping_identities
+                or identity in self._literal_children
             ):
                 if not self._track_nested_write(identity):
                     return node
@@ -3133,7 +3134,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 parent = self._lookup_container_identity(target.value.id)
                 if parent in self.mutable_sequence_identities:
                     self._report_work_limit()
-                if parent in self.mutable_mapping_identities and parent in self._literal_children:
+                if parent in self.mutable_mapping_identities and self._nested_container(parent):
                     self._invalidate_mapping(parent)
                 elif parent in self._literal_children and self._track_nested_write(parent):
                     self.container_identity_scopes[0][f"<children:{parent}>"] = None
@@ -4031,7 +4032,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             and call.return_identity in self.mutable_sequence_identities
             and self._reserve_index_work(1)
         ):
-            self._referenced_lists.add(call.return_identity)
+            self._referenced_children.add(call.return_identity)
 
     def visit_Return(self, node: ast.Return) -> None:
         if node.value is not None:
@@ -4107,7 +4108,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     saved = ((*binding[:2], aliases, functions, *binding[4:]), identity)
                     self._sequence_defaults[default] = saved
                     if identity in self.mutable_sequence_identities:
-                        self._referenced_lists.add(identity)
+                        self._referenced_children.add(identity)
             return binding, identity
 
         bindings: dict[str, _DefaultArgumentBinding | None] = {}
@@ -5305,7 +5306,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             child = call.return_identity
             if position != positions[0]:
                 child = self._copy_identity(child)
-            self._referenced_lists.add(child)
+            self._referenced_children.add(child)
             children[position] = child
             if width is not None:
                 children[position - width] = child
@@ -5680,9 +5681,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._argument_children.pop(container_identity, None)
             self._argument_contents[container_identity] = container, function_container
 
-        if (container_identity in self._referenced_lists or container_identity in self._literal_children) and not (
-            self._track_nested_write(container_identity)
-        ):
+        if self._nested_container(container_identity) and not self._track_nested_write(container_identity):
             self._literal_children.pop(container_identity, None)
             return
         if replacement is not None:
@@ -5691,7 +5690,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             # A reshape can invalidate earlier child positions. Warn on
             # later reads unless the operation installs a new position map.
             self.container_identity_scopes[0][f"<children:{container_identity}>"] = None
-        if container_identity in self._referenced_lists:
+        if container_identity in self._referenced_children:
             # Keep current contents in scoped snapshots so branch rollback also
             # restores reads through the parent, even after a name is rebound.
             child_key = f"<list:{container_identity}>"
@@ -5788,9 +5787,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         method = node.func.attr
         writes = method in self._LIST_WRITES and method != "__setitem__"
         owner, args = node.func.value, node.args
-        if writes:
-            if args and self._is_builtin_helper(owner, "list"):
-                owner, args = args[0], args[1:]
+        if args and method in {"update", "popitem", "pop", "clear"} and self._is_builtin_helper(owner, "dict"):
+            owner, args = args[0], args[1:]
+            node = ast.Call(func=node.func, args=args, keywords=node.keywords)
+        elif writes and args and self._is_builtin_helper(owner, "list"):
+            owner, args = args[0], args[1:]
+        if writes or method in {"update", "popitem"}:
             owner = self._named_list(owner)
         if not isinstance(owner, ast.Name):
             return
@@ -5809,6 +5811,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     _UntrackedSequence() if container_identity in self.mutable_sequence_identities else {}
                 )
                 self._replace_container_identity_contents(container_identity, empty, {})
+                if container_identity in self._literal_children:
+                    # Clear establishes an empty position map.
+                    positions = f"<children:{container_identity}>"
+                    self.container_identity_scopes[0][positions] = self._new_container_identity()
             return
         container = self._lookup_container_alias(container_name)
         function_container = self._lookup_container_functions(container_name)
@@ -5823,7 +5829,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return
         if container_identity not in self.mutable_mapping_identities:
             return
-        if node.func.attr == "update":
+        if method == "update":
             if len(node.args) > 1:
                 return
             changes, complete = self._mapping_changes(node)
@@ -5833,7 +5839,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             function_updates = self._literal_mapping(
                 node, self._mapping_targets, self._resolve_function_container, functions=True
             )
-            if not complete and container_identity in self._literal_children:
+            if not complete and self._nested_container(container_identity):
                 # An unknown key can overwrite any child. Discard stale slots
                 # while keeping writes known to follow the unknown source.
                 self._invalidate_mapping(container_identity)
@@ -5859,13 +5865,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return
         if node.keywords:
             return
-        if node.func.attr == "pop" and 1 <= len(node.args) <= 2:
+        if method == "pop" and 1 <= len(node.args) <= 2:
             key_resolved, key = self._constant_container_key(node.args[0])
             if not key_resolved:
-                if container_identity in self._literal_children:
+                if self._nested_container(container_identity):
                     self._invalidate_mapping(container_identity)
                 return
-        elif node.func.attr == "popitem" and not node.args:
+        elif method == "popitem" and not node.args:
             keys = list(
                 dict.fromkeys(
                     path[0]
@@ -5965,8 +5971,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 bindings.slots[index] = self._binding_from_expression(args[-1])
                 child = self._container_expression_identity(args[-1])
                 added: dict[object, int] = {0: child} if child is not None else {}
-                if child in self.mutable_sequence_identities:
-                    self._referenced_lists.add(child)
+                if child is not None:
+                    self._referenced_children.add(child)
                 parts = [
                     (children, range(index), 1),
                     (added, range(1), 1),

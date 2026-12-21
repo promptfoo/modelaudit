@@ -9263,6 +9263,36 @@ class TestJITScriptDetector:
                 )
                 assert not limits
 
+    @pytest.mark.parametrize(
+        "write",
+        [
+            "q[0].update(run=cb)",
+            "dict.clear(q[0]); dict.update(q[0], run=cb)",
+            "q[0].clear(); q[0]['run'] = cb",
+            "q[0].pop('run'); q[0].update(run=cb)",
+            "q[0].popitem(); q[0].__setitem__('run', cb)",
+            "alias = q[0]; alias.update(run=cb)",
+        ],
+    )
+    @pytest.mark.parametrize("other", ["", "'child': [len],"])
+    def test_nested_mapping_copy_writes_update_only_the_copy(self, write: str, other: str) -> None:
+        for before, after in (("eval", "len"), ("len", "eval")):
+            setup = f"d = {{{other} 'run': {before}}}; q = [d.copy()]; cb = {after}; {write}"
+            for receiver, expected in (("d", before), ("q[0]", after)):
+                limits: set[str] = set()
+                tree = ast.parse(f"{setup}; {receiver}['run']('0')")
+                assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
+                    {"eval"} if expected == "eval" else set()
+                )
+                assert not limits
+
+    @pytest.mark.parametrize("write", ["q[0].update(unknown)", "q[0][unknown] = len", "q[0].pop(unknown)"])
+    def test_uncertain_nested_copy_writes_drop_stale_callbacks(self, write: str) -> None:
+        tree = ast.parse(f"d = {{'run': eval}}; q = [d.copy()]; {write}; q[0]['run']('0')")
+        limits: set[str] = set()
+        assert not JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+        assert limits == {"jit_sequence_work_limit"}
+
     @pytest.mark.parametrize("setup", ["q = dict(run=p)", "q = {k: p for k in ['run', 'pad']}"])
     def test_constructed_mappings_share_named_lists(self, setup: str) -> None:
         source = f"p = [eval, len]; {setup}; q['run'].reverse()"
