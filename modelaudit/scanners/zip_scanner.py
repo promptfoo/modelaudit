@@ -8,7 +8,7 @@ import zipfile
 import zlib
 from collections.abc import Iterator
 from dataclasses import dataclass
-from itertools import chain, pairwise
+from itertools import pairwise
 from typing import Any, BinaryIO, ClassVar, cast
 
 from ..core_results import mark_operational_scan_error
@@ -16,31 +16,17 @@ from ..utils import is_absolute_archive_path, is_critical_system_path, sanitize_
 from ..utils.helpers.assets import asset_from_scan_result
 from ..utils.tokenizer_audit import tokenizer_audit_scope
 from ._archive_config import EXECUTABLE_ARCHIVE_MEMBER_PATH_CONFIG_KEY, get_archive_depth
-from ._archive_locations import rewrite_extracted_member_location
+from ._archive_locations import DEFAULT_CRITICAL_SYSTEM_PATHS, rewrite_nested_member
 from ._archive_outcomes import mark_archive_scan_incomplete, member_scan_incomplete
+from ._archive_scanner import ARCHIVE_MEMBER_COPY_CHUNK_BYTES, BaseArchiveScanner
 from .archive_dispatch import (
     KNOWN_UNREADABLE_ARCHIVE_ENTRY_OFFSETS_CONFIG_KEY,
-    NESTED_SCAN_CALLBACK_CONFIG_KEY,
     needs_member_basename,
-    scan_nested_file,
 )
 from .archive_member_security import is_executable_archive_member_name, scan_archive_member_for_known_risks
-from .base import BaseScanner, Check, Issue, IssueSeverity, ScanResult
+from .base import IssueSeverity, ScanResult
 
-CRITICAL_SYSTEM_PATHS = [
-    "/etc",
-    "/bin",
-    "/usr",
-    "/var",
-    "/lib",
-    "/boot",
-    "/sys",
-    "/proc",
-    "/dev",
-    "/sbin",
-    "C:\\Windows",
-]
-ARCHIVE_MEMBER_COPY_CHUNK_BYTES = 64 * 1024
+CRITICAL_SYSTEM_PATHS = list(DEFAULT_CRITICAL_SYSTEM_PATHS)
 ZIP_SECURITY_ONLY_MEMBER_ENTRIES_CONFIG_KEY = "_zip_security_only_member_entries"
 ZIP_CONTENT_ONLY_MEMBER_ENTRIES_CONFIG_KEY = "_zip_content_only_member_entries"
 _ZIP_EOCD_SIGNATURE = b"PK\x05\x06"
@@ -136,10 +122,11 @@ class ZipPreflightRejected(Exception):
         self.result = result
 
 
-class ZipScanner(BaseScanner):
+class ZipScanner(BaseArchiveScanner):
     """Scanner for generic ZIP archive files"""
 
     name = "zip"
+    _archive_format = name
     description = "Scans ZIP archive files and their contents recursively"
     # Include .mar so non-TorchServe archives still receive generic ZIP scanning.
     supported_extensions: ClassVar[list[str]] = [".zip", ".npz", ".mar"]
@@ -151,7 +138,6 @@ class ZipScanner(BaseScanner):
     DEFAULT_MAX_CENTRAL_DIRECTORY_SIZE: ClassVar[int] = 64 * 1024 * 1024
     DEFAULT_MAX_ENTRY_SIZE: ClassVar[int] = 10 * 1024 * 1024 * 1024
     DEFAULT_MAX_TOTAL_UNCOMPRESSED_SIZE: ClassVar[int] = 10 * 1024 * 1024 * 1024
-    UNLIMITED_ARCHIVE_SIZE: ClassVar[int] = 1024 * 1024 * 1024 * 1024
 
     def __init__(self, config: dict[str, Any] | None = None):
         super().__init__(config)
@@ -170,30 +156,12 @@ class ZipScanner(BaseScanner):
         self.known_unreadable_archive_entry_offsets = self._normalize_archive_entry_offsets(
             self.config.get(KNOWN_UNREADABLE_ARCHIVE_ENTRY_OFFSETS_CONFIG_KEY, ())
         )
-        raw_security_only_entries = self.config.get(ZIP_SECURITY_ONLY_MEMBER_ENTRIES_CONFIG_KEY, ())
-        if isinstance(raw_security_only_entries, str):
-            raw_security_only_entries = (raw_security_only_entries,)
-        if not isinstance(raw_security_only_entries, (list, tuple, set, frozenset)):
-            raw_security_only_entries = ()
-        self.security_only_member_entries = {
-            self._normalize_skip_entry_name(entry) for entry in raw_security_only_entries if isinstance(entry, str)
-        }
+        self.security_only_member_entries = self._normalize_archive_entry_names(
+            self.config.get(ZIP_SECURITY_ONLY_MEMBER_ENTRIES_CONFIG_KEY, ())
+        )
         self.content_only_member_entries = self._normalize_archive_entry_names(
             self.config.get(ZIP_CONTENT_ONLY_MEMBER_ENTRIES_CONFIG_KEY, ())
         )
-
-    def _get_zip_depth(self) -> int:
-        """Return the current nested ZIP depth from config."""
-        raw_depth = self.config.get("_zip_depth", 0)
-        try:
-            depth = int(raw_depth)
-        except (TypeError, ValueError):
-            return 0
-        return max(depth, 0)
-
-    def _get_archive_depth(self) -> int:
-        """Return the current shared archive depth from config."""
-        return get_archive_depth(self.config)
 
     @classmethod
     def central_directory_size_limit(cls, config: dict[str, Any] | None = None) -> int:
@@ -203,42 +171,24 @@ class ZipScanner(BaseScanner):
         return min(configured_limit, cls.DEFAULT_MAX_CENTRAL_DIRECTORY_SIZE)
 
     def _get_max_entry_size(self) -> int:
-        """Return the configured per-entry extraction limit with a safe unlimited fallback."""
-        default_limit = self.DEFAULT_MAX_ENTRY_SIZE
-        configured_file_limit = self.config.get("max_file_size")
-        configured_entry_limit = self.config.get("max_entry_size")
-
-        if configured_file_limit is not None and configured_file_limit != 0:
-            return self._normalize_positive_int_config(configured_file_limit, default_limit)
-
-        if configured_entry_limit is not None:
-            if configured_entry_limit == 0:
-                return self.UNLIMITED_ARCHIVE_SIZE
-            return self._normalize_positive_int_config(configured_entry_limit, default_limit)
-
-        return default_limit
+        # Resolve both settings before copying a lazy policy into nested scans.
+        file_limit = self.config.get("max_file_size")
+        entry_limit = self.config.get("max_entry_size")
+        if file_limit is not None and file_limit != 0:
+            return self._normalize_positive_int_config(file_limit, self.DEFAULT_MAX_ENTRY_SIZE)
+        if entry_limit is None:
+            return self.DEFAULT_MAX_ENTRY_SIZE
+        if entry_limit == 0:
+            return self.UNLIMITED_ARCHIVE_SIZE
+        return self._normalize_positive_int_config(entry_limit, self.DEFAULT_MAX_ENTRY_SIZE)
 
     def _get_max_total_uncompressed_size(self) -> int:
-        """Return the configured aggregate uncompressed ZIP budget."""
-        positive_limits: list[int] = []
-        configured_limit = self.config.get("max_zip_total_uncompressed_size")
-        if configured_limit is not None:
-            if configured_limit != 0:
-                positive_limits.append(
-                    self._normalize_positive_int_config(configured_limit, self.DEFAULT_MAX_TOTAL_UNCOMPRESSED_SIZE)
-                )
-        else:
-            positive_limits.append(self.DEFAULT_MAX_TOTAL_UNCOMPRESSED_SIZE)
-
-        for config_key in ("max_total_size", "max_file_size"):
-            configured_public_limit = self.config.get(config_key)
-            if configured_public_limit is None or configured_public_limit == 0:
-                continue
-            positive_limits.append(
-                self._normalize_positive_int_config(configured_public_limit, self.DEFAULT_MAX_TOTAL_UNCOMPRESSED_SIZE)
-            )
-
-        return min(positive_limits) if positive_limits else self.UNLIMITED_ARCHIVE_SIZE
+        return self._archive_limit(
+            "max_zip_total_uncompressed_size",
+            self.DEFAULT_MAX_TOTAL_UNCOMPRESSED_SIZE,
+            "max_total_size",
+            "max_file_size",
+        )
 
     @staticmethod
     def _normalize_skip_entry_name(name: str) -> str:
@@ -262,15 +212,6 @@ class ZipScanner(BaseScanner):
         if not isinstance(offsets, (list, tuple, set, frozenset)):
             return set()
         return {offset for offset in offsets if isinstance(offset, int) and not isinstance(offset, bool)}
-
-    def _should_skip_archive_entry(self, name: str) -> bool:
-        return self._normalize_skip_entry_name(name) in self.skip_archive_entries
-
-    def _is_security_only_member_entry(self, name: str) -> bool:
-        return self._normalize_skip_entry_name(name) in self.security_only_member_entries
-
-    def _is_content_only_member_entry(self, name: str) -> bool:
-        return self._normalize_skip_entry_name(name) in self.content_only_member_entries
 
     @staticmethod
     def _archive_entry_basename(name: str) -> str:
@@ -1305,12 +1246,14 @@ class ZipScanner(BaseScanner):
         self,
         path: str,
         *,
+        result: ScanResult | None = None,
         entry_count: int | None = None,
         error: _InvalidZipDirectory | None = None,
     ) -> ScanResult:
-        result = self._create_result()
-        with contextlib.suppress(OSError):
-            result.metadata["file_size"] = os.path.getsize(path)
+        if result is None:
+            result = self._create_result()
+            with contextlib.suppress(OSError):
+                result.metadata["file_size"] = os.path.getsize(path)
         if entry_count is not None:
             result.metadata["zip_entry_count_preflight"] = entry_count
             self._add_entry_count_limit_check(
@@ -1502,31 +1445,9 @@ class ZipScanner(BaseScanner):
         # routed through core dispatch.
         return self._scan_zip_file(
             path,
-            depth=max(self._get_archive_depth(), self._get_zip_depth()),
+            depth=max(get_archive_depth(self.config), get_archive_depth(self.config, "_zip_depth")),
             archive=archive,
         )
-
-    def _rewrite_nested_result_context(
-        self, scan_result: ScanResult, tmp_path: str, archive_path: str, entry_name: str
-    ) -> None:
-        """Rewrite nested result locations so archive members, not temp files, are reported."""
-        archive_location = f"{archive_path}:{entry_name}"
-
-        findings: Iterator[Issue | Check] = chain(scan_result.issues, scan_result.checks)
-        for finding in findings:
-            finding.location = rewrite_extracted_member_location(
-                finding.location,
-                tmp_path,
-                archive_location,
-                preserve_non_delimited_suffix=False,
-            )
-
-            existing_member_entry = finding.details.get("zip_entry")
-            finding.details["zip_entry"] = (
-                f"{entry_name}:{existing_member_entry}"
-                if isinstance(existing_member_entry, str) and existing_member_entry
-                else entry_name
-            )
 
     @staticmethod
     @contextlib.contextmanager
@@ -1565,13 +1486,6 @@ class ZipScanner(BaseScanner):
 
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as named_tmp:
             yield named_tmp.name, cast(BinaryIO, named_tmp), None
-
-    def _scan_nested_archive_entry(self, path: str, nested_config: dict[str, Any]) -> ScanResult:
-        """Dispatch a nested archive member through an injected callback or registry fallback."""
-        nested_scan_callback = self.config.get(NESTED_SCAN_CALLBACK_CONFIG_KEY)
-        if callable(nested_scan_callback):
-            return nested_scan_callback(path, nested_config)
-        return scan_nested_file(path, nested_config)
 
     def _validate_entry_metadata(
         self,
@@ -1680,6 +1594,39 @@ class ZipScanner(BaseScanner):
 
         return True, True
 
+    def _compression_ratio_allowed(self, result: ScanResult, path: str, info: zipfile.ZipInfo) -> bool:
+        if info.compress_size <= 0:
+            return True
+        ratio = info.file_size / info.compress_size
+        excessive = ratio > self.max_compression_ratio
+        reject = excessive and info.file_size >= self.min_compression_bomb_uncompressed_size
+        if reject:
+            message = (
+                f"Suspicious compression ratio ({ratio:.1f}x) and "
+                f"uncompressed size ({info.file_size} bytes) in entry: {info.filename}; skipping extraction"
+            )
+        elif excessive:
+            message = f"Compression ratio ({ratio:.1f}x) is below actionable size floor: {info.filename}"
+        else:
+            message = f"Compression ratio ({ratio:.1f}x) is within safe limits: {info.filename}"
+        result.add_check(
+            name="Compression Ratio Check",
+            passed=not reject,
+            message=message,
+            severity=IssueSeverity.WARNING if reject else None,
+            rule_code="S410" if reject else None,
+            location=f"{path}:{info.filename}",
+            details={
+                "entry": info.filename,
+                "compressed_size": info.compress_size,
+                "uncompressed_size": info.file_size,
+                "ratio": ratio,
+                "threshold": self.max_compression_ratio,
+                "min_uncompressed_size": self.min_compression_bomb_uncompressed_size,
+            },
+        )
+        return not reject
+
     def _scan_zip_file(
         self,
         path: str,
@@ -1692,34 +1639,9 @@ class ZipScanner(BaseScanner):
         archive_ext = os.path.splitext(path)[1].lower()
         scan_complete = True
 
-        # Check depth to prevent zip bomb attacks
-        if depth >= self.max_depth:
-            mark_archive_scan_incomplete(result, "zip_depth_limit")
-            result.add_check(
-                name="ZIP Depth Bomb Protection",
-                passed=False,
-                message=f"Maximum ZIP nesting depth ({self.max_depth}) exceeded",
-                severity=IssueSeverity.WARNING,
-                rule_code="S410",  # Archive bomb
-                location=path,
-                details={
-                    "depth": depth,
-                    "max_depth": self.max_depth,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "zip_depth_limit",
-                },
-            )
+        if not self._depth_allowed(result, path, depth, rule_code="S410"):
             result.finish(success=False)
             return result
-        else:
-            result.add_check(
-                name="ZIP Depth Bomb Protection",
-                passed=True,
-                message="ZIP nesting depth is within safe limits",
-                location=path,
-                rule_code=None,  # Passing check
-                details={"depth": depth, "max_depth": self.max_depth},
-            )
 
         with self._open_archive_handle(path, archive) as opened_archive_handle, contextlib.ExitStack() as archive_stack:
             try:
@@ -1732,33 +1654,15 @@ class ZipScanner(BaseScanner):
                     self.max_entries,
                     self.max_central_directory_size,
                 )
-                if preflight is not None:
-                    preflight_entry_count, exceeds_limit = preflight
-                    result.metadata["zip_entry_count_preflight"] = preflight_entry_count
-                else:
-                    preflight_entry_count = None
-            except _ZipCentralDirectorySizeExceeded as exc:
-                self._add_central_directory_size_limit_check(result, path, exc)
-                mark_archive_scan_incomplete(result, "zip_analysis_incomplete")
-                result.finish(success=False)
-                return result
             except _InvalidZipDirectory as exc:
-                self._add_invalid_directory_checks(result, path, exc)
-                mark_archive_scan_incomplete(result, "zip_analysis_incomplete")
-                result.finish(success=False)
-                return result
+                return self._preflight_rejection_result(path, result=result, error=exc)
 
-            if preflight_entry_count is not None and exceeds_limit:
-                self._add_entry_count_limit_check(
-                    result,
-                    path,
-                    preflight_entry_count,
-                    passed=False,
-                    source="central_directory_preflight",
-                )
-                mark_archive_scan_incomplete(result, "zip_analysis_incomplete")
-                result.finish(success=False)
-                return result
+            preflight_entry_count = None
+            if preflight is not None:
+                preflight_entry_count, exceeds_limit = preflight
+                if exceeds_limit:
+                    return self._preflight_rejection_result(path, result=result, entry_count=preflight_entry_count)
+                result.metadata["zip_entry_count_preflight"] = preflight_entry_count
 
             opened_archive_handle.seek(0)
             z = (
@@ -1792,25 +1696,22 @@ class ZipScanner(BaseScanner):
                 mark_archive_scan_incomplete(result, "zip_analysis_incomplete")
                 result.finish(success=False)
                 return result
-            if entry_count > self.max_entries:
-                self._add_entry_count_limit_check(
-                    result,
-                    path,
-                    entry_count,
-                    passed=False,
-                    source="post_open_fallback",
-                )
+            too_many_entries = entry_count > self.max_entries
+            self._add_entry_count_limit_check(
+                result,
+                path,
+                entry_count,
+                passed=not too_many_entries,
+                source=(
+                    "post_open_fallback"
+                    if too_many_entries or preflight_entry_count is None
+                    else "central_directory_preflight"
+                ),
+            )
+            if too_many_entries:
                 mark_archive_scan_incomplete(result, "zip_analysis_incomplete")
                 result.finish(success=False)
                 return result
-            else:
-                self._add_entry_count_limit_check(
-                    result,
-                    path,
-                    entry_count,
-                    passed=True,
-                    source=("post_open_fallback" if preflight_entry_count is None else "central_directory_preflight"),
-                )
 
             temp_base = os.path.join(tempfile.gettempdir(), "extract")
             extractable_entries: list[zipfile.ZipInfo] = []
@@ -1825,106 +1726,45 @@ class ZipScanner(BaseScanner):
 
             archive_declared_uncompressed_size = sum(info.file_size for info in entries if not info.is_dir())
             archive_uncompressed_size = sum(info.file_size for info in extractable_entries)
-            result.metadata["archive_declared_uncompressed_size"] = archive_declared_uncompressed_size
-            result.metadata["archive_uncompressed_size"] = archive_uncompressed_size
-            result.metadata["max_zip_total_uncompressed_size"] = max_total_uncompressed_size
-            if archive_uncompressed_size > max_total_uncompressed_size:
-                result.add_check(
-                    name="ZIP Aggregate Size Limit Check",
-                    passed=False,
-                    message=(
-                        f"ZIP total uncompressed size exceeds limit "
-                        f"({archive_uncompressed_size} > {max_total_uncompressed_size} bytes); skipping extraction"
-                    ),
-                    severity=IssueSeverity.WARNING,
-                    rule_code="S410",  # Archive bomb
-                    location=path,
-                    details={
-                        "archive_uncompressed_size": archive_uncompressed_size,
-                        "archive_declared_uncompressed_size": archive_declared_uncompressed_size,
-                        "max_zip_total_uncompressed_size": max_total_uncompressed_size,
-                    },
-                )
+            size_details = {
+                "archive_uncompressed_size": archive_uncompressed_size,
+                "archive_declared_uncompressed_size": archive_declared_uncompressed_size,
+                "max_zip_total_uncompressed_size": max_total_uncompressed_size,
+            }
+            result.metadata.update(size_details)
+            too_large = archive_uncompressed_size > max_total_uncompressed_size
+            result.add_check(
+                name="ZIP Aggregate Size Limit Check",
+                passed=not too_large,
+                message=(
+                    f"ZIP total uncompressed size exceeds limit "
+                    f"({archive_uncompressed_size} > {max_total_uncompressed_size} bytes); skipping extraction"
+                    if too_large
+                    else f"ZIP total uncompressed size ({archive_uncompressed_size}) is within "
+                    f"limit ({max_total_uncompressed_size})"
+                ),
+                severity=IssueSeverity.WARNING if too_large else None,
+                rule_code="S410" if too_large else None,
+                location=path,
+                details=size_details,
+            )
+            if too_large:
                 mark_archive_scan_incomplete(result, "zip_analysis_incomplete")
                 result.finish(success=False)
                 return result
-
-            result.add_check(
-                name="ZIP Aggregate Size Limit Check",
-                passed=True,
-                message=(
-                    f"ZIP total uncompressed size ({archive_uncompressed_size}) is within "
-                    f"limit ({max_total_uncompressed_size})"
-                ),
-                location=path,
-                details={
-                    "archive_uncompressed_size": archive_uncompressed_size,
-                    "archive_declared_uncompressed_size": archive_declared_uncompressed_size,
-                    "max_zip_total_uncompressed_size": max_total_uncompressed_size,
-                },
-                rule_code=None,
-            )
 
             # Scan each file in the archive
             extracted_uncompressed_size = 0
             for info in extractable_entries:
                 name = info.filename
 
-                # Check compression ratio for zip bomb detection
-                if info.compress_size > 0:
-                    compression_ratio = info.file_size / info.compress_size
-                    if (
-                        compression_ratio > self.max_compression_ratio
-                        and info.file_size >= self.min_compression_bomb_uncompressed_size
-                    ):
-                        result.add_check(
-                            name="Compression Ratio Check",
-                            passed=False,
-                            message=(
-                                f"Suspicious compression ratio ({compression_ratio:.1f}x) and "
-                                f"uncompressed size ({info.file_size} bytes) in entry: {name}; skipping extraction"
-                            ),
-                            severity=IssueSeverity.WARNING,
-                            rule_code="S410",  # Archive bomb
-                            location=f"{path}:{name}",
-                            details={
-                                "entry": name,
-                                "compressed_size": info.compress_size,
-                                "uncompressed_size": info.file_size,
-                                "ratio": compression_ratio,
-                                "threshold": self.max_compression_ratio,
-                                "min_uncompressed_size": self.min_compression_bomb_uncompressed_size,
-                            },
-                        )
-                        scan_complete = False
-                        continue
-                    else:
-                        # Record safe compression ratio
-                        if compression_ratio > self.max_compression_ratio:
-                            message = (
-                                f"Compression ratio ({compression_ratio:.1f}x) is below actionable size floor: {name}"
-                            )
-                        else:
-                            message = f"Compression ratio ({compression_ratio:.1f}x) is within safe limits: {name}"
-                        result.add_check(
-                            name="Compression Ratio Check",
-                            passed=True,
-                            message=message,
-                            location=f"{path}:{name}",
-                            details={
-                                "entry": name,
-                                "compressed_size": info.compress_size,
-                                "uncompressed_size": info.file_size,
-                                "ratio": compression_ratio,
-                                "threshold": self.max_compression_ratio,
-                                "min_uncompressed_size": self.min_compression_bomb_uncompressed_size,
-                            },
-                            rule_code=None,  # Passing check
-                        )
+                if not self._compression_ratio_allowed(result, path, info):
+                    scan_complete = False
+                    continue
 
                 is_known_unreadable = self._is_known_unreadable_archive_entry(info)
-                is_configured_skip = self._should_skip_archive_entry(name)
-                if is_known_unreadable or is_configured_skip:
+                normalized_name = self._normalize_skip_entry_name(name)
+                if is_known_unreadable or normalized_name in self.skip_archive_entries:
                     scan_complete = False
                     if is_executable_archive_member_name(name):
                         scan_archive_member_for_known_risks(
@@ -1960,8 +1800,8 @@ class ZipScanner(BaseScanner):
                 tmp_path: str | None = None
                 try:
                     max_entry_size = self._get_max_entry_size()
-                    is_security_only_member = self._is_security_only_member_entry(name)
-                    is_content_only_member = self._is_content_only_member_entry(name)
+                    is_security_only_member = normalized_name in self.security_only_member_entries
+                    is_content_only_member = normalized_name in self.content_only_member_entries
                     is_mar_python_fallback = (
                         archive_ext == ".mar" and name.lower().endswith(".py") and not is_security_only_member
                     )
@@ -2074,7 +1914,7 @@ class ZipScanner(BaseScanner):
                         if member_scan_incomplete(file_result):
                             scan_complete = False
 
-                        self._rewrite_nested_result_context(file_result, tmp_path, path, name)
+                        rewrite_nested_member(file_result, tmp_path, path, name, entry_key="zip_entry")
 
                         result.merge_member_result(file_result, name, extracted_size=total_size)
 
@@ -2094,22 +1934,7 @@ class ZipScanner(BaseScanner):
 
                 except Exception as e:
                     scan_complete = False
-                    mark_archive_scan_incomplete(result, "zip_entry_scan_incomplete")
-                    result.add_check(
-                        name="ZIP Entry Scan",
-                        passed=False,
-                        message=f"Error scanning ZIP entry {name}: {e!s}",
-                        severity=IssueSeverity.INFO,
-                        rule_code="S902",
-                        location=f"{path}:{name}",
-                        details={
-                            "entry": name,
-                            "exception": str(e),
-                            "exception_type": type(e).__name__,
-                            "analysis_incomplete": True,
-                            "scan_outcome_reason": "zip_entry_scan_incomplete",
-                        },
-                    )
+                    self._record_entry_error(result, path, name, e)
 
         result.metadata["contents"] = contents
         result.metadata["file_size"] = archive_file_size
