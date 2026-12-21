@@ -46,7 +46,7 @@ class _CallBindings:
     instance: _InstanceBindings | None = None
     return_identity: int | None = None
     returned_sequence: _BuiltinAliasBinding | None = None
-    list_copy: bool = False
+    shallow_copy: bool = False
 
 
 class _UntrackedSequence(dict[_ArgumentPath, _ContainerValue]):
@@ -798,8 +798,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # Charge new snapshots, but reuse nested calls already accounted for.
         inner = self._evaluated_calls[-1].get(returned) if isinstance(returned, ast.Call) else None
         if inner is not None and inner.returned_sequence is not None:
-            if inner.list_copy:
-                # A shallow copy can retain a list local to this invocation.
+            if inner.shallow_copy:
+                # A shallow copy can retain a container local to this invocation.
                 # Its slots have not yet been charged as a returned snapshot.
                 size = len(inner.returned_sequence[2]) + len(inner.returned_sequence[3])
                 if size > self.work.sequence_entries:
@@ -827,7 +827,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         call.returned_sequence = binding
         call.return_identity = identity if identity is not None else self._container_expression_identity(returned)
 
-    def _list_copy(self, node: ast.Call) -> _BuiltinAliasBinding | None:
+    def _copy_identity(self, source: int) -> int:
+        return self._new_container_identity(
+            mutable_sequence=source in self.mutable_sequence_identities,
+            mutable_mapping=source in self.mutable_mapping_identities,
+            copied_from=source,
+        )
+
+    def _shallow_copy(self, node: ast.Call) -> _BuiltinAliasBinding | None:
         if not (
             isinstance(node.func, ast.Attribute) and node.func.attr == "copy" and not node.args and not node.keywords
         ):
@@ -836,7 +843,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # Looking up an already evaluated call reuses its saved slots and
         # identity. Never replay a receiver call to discover its type.
         if not (
-            isinstance(owner, (ast.Name, ast.Attribute, ast.List))
+            isinstance(owner, (ast.Name, ast.Attribute, ast.List, ast.Dict, ast.DictComp))
+            or (isinstance(owner, ast.Call) and self._is_builtin_helper(owner.func, "dict"))
             or (isinstance(owner, ast.Subscript) and self._container_target_path(owner) is not None)
             or (
                 isinstance(owner, ast.Call)
@@ -846,12 +854,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         ):
             return None
         source = self._container_expression_identity(owner)
-        if source not in self.mutable_sequence_identities:
+        if source not in self.mutable_sequence_identities and source not in self.mutable_mapping_identities:
             return None
         # Slot snapshots are immutable. Share them at the point of the copy,
-        # but route later list writes through a separate identity.
+        # but route later writes through a separate identity.
         binding = self._binding_from_expression(owner)
-        identity = self._new_container_identity(mutable_sequence=True, copied_from=source)
+        identity = self._copy_identity(source)
         if children := self._argument_children.get(source):
             # A shallow copy still refers to the same nested objects.
             if len(children) <= self.work.sequence_entries:
@@ -860,7 +868,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             else:
                 self._report_work_limit()
         self._evaluated_calls[-1][node] = _CallBindings(
-            {}, return_identity=identity, returned_sequence=binding, list_copy=True
+            {}, return_identity=identity, returned_sequence=binding, shallow_copy=True
         )
         return binding
 
@@ -869,7 +877,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return call.returned_sequence
         if not isinstance(node, ast.Call):
             return None
-        if copied := self._list_copy(node):
+        if copied := self._shallow_copy(node):
             return copied
         if self._is_class_name(node.func):
             allocator = ast.Attribute(value=node.func, attr="__new__", ctx=ast.Load())
@@ -2609,7 +2617,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             and self._reserve_index_work(1)
         ):
             self._evaluated_calls[-1][node] = _CallBindings(
-                {}, return_identity=identity, returned_sequence=self._binding_from_expression(node), list_copy=True
+                {}, return_identity=identity, returned_sequence=self._binding_from_expression(node), shallow_copy=True
             )
 
     def _snapshot_literal_entry(self, node: ast.expr) -> None:
@@ -5258,7 +5266,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if not isinstance(owner.elt, ast.Call):
             return True
         call = self._evaluated_calls[-1].get(owner.elt)
-        if call is None or not call.list_copy or call.return_identity is None:
+        if call is None or not call.shallow_copy or call.return_identity is None:
             return True
         if isinstance(owner, ast.GeneratorExp) and not eager:
             # The source may change before iteration. Keep proven offsets
@@ -5282,7 +5290,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         for position in positions:
             child = call.return_identity
             if position != positions[0]:
-                child = self._new_container_identity(mutable_sequence=True, copied_from=child)
+                child = self._copy_identity(child)
             self._referenced_lists.add(child)
             children[position] = child
             if width is not None:
@@ -5360,9 +5368,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     mapping_bindings[key] = self._binding_from_expression(owner.value)
                     child = self._container_expression_identity(owner.value)
                     call = self._evaluated_calls[-1].get(owner.value)
-                    if children and child is not None and call is not None and call.list_copy:
+                    if children and child is not None and call is not None and call.shallow_copy:
                         # A repeated copy is fresh at each key. Named lists stay shared.
-                        child = self._new_container_identity(mutable_sequence=True, copied_from=child)
+                        child = self._copy_identity(child)
                     children[key] = child
                 result = self._container_binding(mapping_bindings.items())
                 self.comprehension_bindings[id(owner)] = result
@@ -6055,7 +6063,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             else:
                 self._snapshot_literal_entry(owner)
         if node not in self._evaluated_calls[-1]:
-            self._list_copy(node)
+            self._shallow_copy(node)
         self._analyze_function_call(node)
         if self._is_class_name(node.func) and len(self._resolving_arguments) < self._MAX_CALL_DEPTH:
             self._call_arguments(node)

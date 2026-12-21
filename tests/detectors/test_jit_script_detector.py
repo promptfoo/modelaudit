@@ -9226,6 +9226,26 @@ class TestJITScriptDetector:
             assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == expected
             assert not limits
 
+    @pytest.mark.parametrize(
+        ("write", "shared"),
+        [
+            ("q['run'].reverse()", True),
+            ("q.update(pad=len); q['run'].reverse()", True),
+            ("q['run'] = p.copy(); q['run'].reverse()", False),
+            ("d.update(run=p.copy()); q['run'].reverse()", False),
+        ],
+    )
+    def test_mapping_copy_shares_children_but_not_key_replacements(self, write: str, shared: bool) -> None:
+        setup = f"p = [eval, len]; d = {{'run': p.copy()}}; q = d.copy(); {write}"
+        for name, dangerous in (("q", 1), ("d", int(shared))):
+            for index in (0, 1):
+                limits: set[str] = set()
+                tree = ast.parse(f"{setup}; {name}['run'][{index}]('0')")
+                assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
+                    {"eval"} if index == dangerous else set()
+                )
+                assert not limits
+
     @pytest.mark.parametrize("setup", ["q = dict(run=p)", "q = {k: p for k in ['run', 'pad']}"])
     def test_constructed_mappings_share_named_lists(self, setup: str) -> None:
         source = f"p = [eval, len]; {setup}; q['run'].reverse()"
