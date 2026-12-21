@@ -3031,6 +3031,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.container_alias_scopes[scope_index].pop(name, None)
         self.container_identity_scopes[scope_index].pop(name, None)
 
+    def _subscript_destination(self, node: ast.Subscript) -> ast.Subscript:
+        # Select the receiver before the key can rebind it or replace a child.
+        self.visit(node.value)
+        owner = self._named_list(node.value, capture=True)
+        self._visit_argument_key(node.slice)
+        return ast.Subscript(value=owner, slice=node.slice, ctx=node.ctx)
+
     def _unbind_target(self, target: ast.AST) -> None:
         if isinstance(target, ast.Name):
             if self.scope_kinds[-1] in {"class", "module"}:
@@ -3045,10 +3052,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             else:
                 self._bind_name(target.id, None, defined=False)
         elif isinstance(target, ast.Attribute):
+            self.visit(target.value)
             attribute_key = self._attribute_alias_key(target)
             if attribute_key is not None:
                 self._bind_attribute_key(attribute_key, None)
         elif isinstance(target, ast.Subscript):
+            target = self._subscript_destination(target)
             if isinstance(target.slice, ast.Slice):
                 self._splice_sequence(target.value, target.slice)
                 return
@@ -3197,9 +3206,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if parent in self.mutable_sequence_identities:
                     self._report_work_limit()
                 if parent in self.mutable_mapping_identities:
-                    self._partial_mappings.add(parent)
-                    if self._nested_container(parent):
-                        self._invalidate_mapping(parent)
+                    self._invalidate_mapping(parent)
                 elif parent in self._literal_children and self._track_nested_write(parent):
                     self.container_identity_scopes[0][f"<children:{parent}>"] = None
         elif isinstance(target, (ast.Tuple, ast.List)):
@@ -3508,17 +3515,19 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # swaps. Projecting through a sequence would lose helpers and identities.
         items = [pair for target in targets for pair in self._assignment_items(target, value)]
         values: dict[ast.AST, _AssignmentValue] = {}
-        for index, (_, expr) in enumerate(items):
+        for index, (item, expr) in enumerate(items):
             if expr not in values:
                 values[expr] = self._assignment_value(expr)
             saved = values[expr]
-            if index and saved.identity is not None:
+            if saved.identity is not None and (index or isinstance(item, ast.Subscript)):
                 self._argument_contents.setdefault(saved.identity, (saved.binding[2], saved.binding[3]))
         for index, (item, expr) in enumerate(items):
             resolved = values[expr]
+            if isinstance(item, ast.Subscript):
+                item = self._subscript_destination(item)
             # Follow writes to the saved object, even after a name is rebound.
             # Detached copies have their own identities. Never re-evaluate the RHS.
-            if index and resolved.identity is not None:
+            if resolved.identity is not None and (index or isinstance(item, ast.Subscript)):
                 aliases, functions = self._current_argument_contents(resolved.identity)
                 binding = resolved.binding
                 resolved = resolved._replace(binding=(*binding[:2], aliases, functions, *binding[4:]))
@@ -4053,10 +4062,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if isinstance(node.op, ast.BitOr):
             destination = node.target
             if isinstance(destination, ast.Subscript):
-                self.visit(destination.value)
-                owner = self._named_list(destination.value, capture=True)
-                self._visit_argument_key(destination.slice)
-                destination = ast.Subscript(value=owner, slice=destination.slice, ctx=ast.Store())
+                destination = self._subscript_destination(destination)
             receiver = self._named_list(destination, capture=True)
             if self._container_expression_identity(receiver) in self.mutable_mapping_identities:
                 # |= selects the object before evaluating updates, then assigns
@@ -4071,7 +4077,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     )
                 )
                 if receiver is not destination:
-                    self._bind_targets_from_value((destination,), receiver)
+                    self._assign_value(destination, self._assignment_value(receiver), -1)
                 return
         self.visit(node.value)
         if isinstance(node.target, ast.Subscript) and isinstance(node.target.slice, ast.Slice):
@@ -4145,7 +4151,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def visit_Delete(self, node: ast.Delete) -> None:
         for target in node.targets:
-            self.visit(target)
             self._unbind_target(target)
 
     def _argument_default_bindings(

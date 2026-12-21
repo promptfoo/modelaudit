@@ -9550,6 +9550,28 @@ class TestJITScriptDetector:
         assert not JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
         assert limits == {"jit_sequence_work_limit"}
 
+    @pytest.mark.parametrize("write", ["del q[0][key()]", "q[0][key()] = other"])
+    def test_mapping_subscript_writes_select_receiver_before_key(self, write: str) -> None:
+        for callback, other in (("len", "eval"), ("eval", "len")):
+            source = (
+                f"d = {{'run': len}}; q = [d.copy()]; other = {other}\n"
+                f"def key(): q[0] = {{'run': {callback}}}; return 'run'\n"
+                f"{write}; q[0]['run'](payload)"
+            )
+            limits: set[str] = set()
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+            assert found == ({"eval"} if callback == "eval" else set())
+            assert not limits
+
+    def test_unresolved_key_invalidates_flat_mapping_copy_only(self) -> None:
+        prefix = "d = {'run': eval}; q = d.copy(); k = ''.join(['r', 'un']); q[k] = len"
+        for name in ("d", "q"):
+            limits: set[str] = set()
+            tree = ast.parse(f"{prefix}; {name}['run'](payload)")
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+            assert found == ({"eval"} if name == "d" else set())
+            assert limits == {"jit_sequence_work_limit"}
+
     def test_known_update_after_unknown_source_tracks_final_child(self) -> None:
         source = "p = [eval, len]; q = {'run': [len]}; q.update(unknown, run=p); p.reverse()"
         for index in (0, 1):
