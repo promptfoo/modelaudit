@@ -133,27 +133,17 @@ def _detect_cntk_variant(prefix: bytes, extension: str) -> tuple[str, str]:
 
 
 def _extract_candidate_strings(data: bytes) -> tuple[list[str], bool]:
-    candidates: list[str] = []
-    seen: set[str] = set()
-
-    for match in _ASCII_STRING_RE.finditer(data):
-        text = match.group(0).decode("utf-8", "ignore").strip()
-        if text and text not in seen:
-            if len(candidates) >= _MAX_EXTRACTED_STRINGS:
-                return candidates, True
-            seen.add(text)
-            candidates.append(text)
-
-    for match in _UTF16LE_STRING_RE.finditer(data):
-        raw = match.group(0)
-        text = raw[::2].decode("ascii", "ignore").strip()
-        if text and text not in seen:
-            if len(candidates) >= _MAX_EXTRACTED_STRINGS:
-                return candidates, True
-            seen.add(text)
-            candidates.append(text)
-
-    return candidates, False
+    # Preserve the first occurrence and scan ASCII before UTF-16LE. A full
+    # budget only counts as truncated if another distinct candidate exists.
+    candidates: dict[str, None] = {}
+    for pattern, encoding in ((_ASCII_STRING_RE, "ascii"), (_UTF16LE_STRING_RE, "utf-16le")):
+        for match in pattern.finditer(data):
+            text = match.group().decode(encoding).strip()
+            if text and text not in candidates:
+                if len(candidates) >= _MAX_EXTRACTED_STRINGS:
+                    return list(candidates), True
+                candidates[text] = None
+    return list(candidates), False
 
 
 def _snippet(text: str, max_length: int = 180) -> str:
@@ -170,81 +160,46 @@ def _is_known_safe_metadata_entry(text: str) -> bool:
     return bool(re.fullmatch(r"(?:parameter|placeholder|times|plus|compositefunction)\d+", lowered))
 
 
-def _collect_split_external_load_references(strings: list[str]) -> list[str]:
-    load_context_examples: list[str] = []
-    library_reference_examples: list[str] = []
-
-    for text in strings:
-        if _is_known_safe_metadata_entry(text):
-            continue
-
-        if (
-            _STRONG_LOAD_CONTEXT_RE.search(text)
-            and not _NATIVE_LIBRARY_REFERENCE_RE.search(text)
-            and len(load_context_examples) < _MAX_EVIDENCE_PER_CATEGORY
-        ):
-            load_context_examples.append(_snippet(text))
-        if (
-            _NATIVE_LIBRARY_REFERENCE_RE.search(text)
-            and not _STRONG_LOAD_CONTEXT_RE.search(text)
-            and len(library_reference_examples) < _MAX_EVIDENCE_PER_CATEGORY
-        ):
-            library_reference_examples.append(_snippet(text))
-
-    if not load_context_examples or not library_reference_examples:
-        return []
-
-    evidence: list[str] = []
-    for context, library_reference in zip(load_context_examples, library_reference_examples, strict=False):
-        evidence.append(f"context={context}; library_reference={library_reference}")
-        if len(evidence) >= _MAX_EVIDENCE_PER_CATEGORY:
-            break
-    return evidence
-
-
-def _has_command_network_execution(text: str) -> bool:
-    if not _COMMAND_CONTEXT_RE.search(text):
-        return False
-    return bool(_NETWORK_REFERENCE_RE.search(text) or _EVAL_EXEC_RE.search(text))
-
-
-def _has_obfuscated_payload_indicator(text: str) -> bool:
-    if not _BASE64_BLOB_RE.search(text):
-        return False
-    return bool(_DECODE_CONTEXT_RE.search(text) or _EVAL_EXEC_RE.search(text) or _COMMAND_CONTEXT_RE.search(text))
-
-
 def _collect_security_evidence(strings: list[str]) -> dict[str, list[str]]:
-    evidence: dict[str, list[str]] = {
-        "external_load_reference": [],
-        "command_network_execution": [],
-        "obfuscated_payload_indicator": [],
-    }
-
+    loads: list[str] = []
+    commands: list[str] = []
+    encoded: list[str] = []
+    contexts: list[str] = []
+    libraries: list[str] = []
+    limit = _MAX_EVIDENCE_PER_CATEGORY
     for text in strings:
         if _is_known_safe_metadata_entry(text):
             continue
+        if len(loads) < limit and _LOAD_CONTEXT_RE.search(text) and _PATH_OR_LIBRARY_RE.search(text):
+            loads.append(_snippet(text))
 
-        if (
-            bool(_PATH_OR_LIBRARY_RE.search(text) and _LOAD_CONTEXT_RE.search(text))
-            and len(evidence["external_load_reference"]) < _MAX_EVIDENCE_PER_CATEGORY
-        ):
-            evidence["external_load_reference"].append(_snippet(text))
-        if (
-            _has_command_network_execution(text)
-            and len(evidence["command_network_execution"]) < _MAX_EVIDENCE_PER_CATEGORY
-        ):
-            evidence["command_network_execution"].append(_snippet(text))
-        if (
-            _has_obfuscated_payload_indicator(text)
-            and len(evidence["obfuscated_payload_indicator"]) < _MAX_EVIDENCE_PER_CATEGORY
-        ):
-            evidence["obfuscated_payload_indicator"].append(_snippet(text))
+        # A directly correlated load takes precedence over split fields.
+        if not loads and (len(contexts) < limit or len(libraries) < limit):
+            context = bool(_STRONG_LOAD_CONTEXT_RE.search(text))
+            library = bool(_NATIVE_LIBRARY_REFERENCE_RE.search(text))
+            if context != library:
+                examples = contexts if context else libraries
+                if len(examples) < limit:
+                    examples.append(_snippet(text))
 
-    if not evidence["external_load_reference"]:
-        evidence["external_load_reference"].extend(_collect_split_external_load_references(strings))
+        command = _COMMAND_CONTEXT_RE.search(text)
+        execution = _EVAL_EXEC_RE.search(text)
+        if len(commands) < limit and command and (execution or _NETWORK_REFERENCE_RE.search(text)):
+            commands.append(_snippet(text))
+        if (
+            len(encoded) < limit
+            and _BASE64_BLOB_RE.search(text)
+            and (command or execution or _DECODE_CONTEXT_RE.search(text))
+        ):
+            encoded.append(_snippet(text))
 
-    return evidence
+    if not loads:
+        loads = [f"context={ctx}; library_reference={ref}" for ctx, ref in zip(contexts, libraries, strict=False)]
+    return {
+        "external_load_reference": loads,
+        "command_network_execution": commands,
+        "obfuscated_payload_indicator": encoded,
+    }
 
 
 class CntkScanner(BaseScanner):
@@ -337,8 +292,8 @@ class CntkScanner(BaseScanner):
         record_string_budget(result, path, "CNTK", len(extracted_strings), strings_truncated, _MAX_EXTRACTED_STRINGS)
         evidence = _collect_security_evidence(extracted_strings)
 
-        signal_count = sum(1 for snippets in evidence.values() if snippets)
-        if signal_count == 0:
+        signals = [name for name, examples in evidence.items() if examples]
+        if not signals:
             result.add_check(
                 name="CNTK Static Security Analysis",
                 passed=True,
@@ -355,9 +310,7 @@ class CntkScanner(BaseScanner):
             "obfuscated_payload_indicator": "Encoded payload indicator with decode/exec context found",
         }
 
-        for category, snippets in evidence.items():
-            if not snippets:
-                continue
+        for category in signals:
             result.add_check(
                 name="CNTK Suspicious Content Detection",
                 passed=False,
@@ -367,11 +320,11 @@ class CntkScanner(BaseScanner):
                 details={
                     "category": category,
                     "variant": variant,
-                    "examples": snippets,
+                    "examples": evidence[category],
                 },
             )
 
-        if signal_count >= 2:
+        if len(signals) >= 2:
             result.add_check(
                 name="CNTK Multi-Signal Correlation",
                 passed=False,
@@ -380,7 +333,7 @@ class CntkScanner(BaseScanner):
                 location=path,
                 details={
                     "variant": variant,
-                    "signals": sorted([category for category, snippets in evidence.items() if snippets]),
+                    "signals": sorted(signals),
                 },
             )
 

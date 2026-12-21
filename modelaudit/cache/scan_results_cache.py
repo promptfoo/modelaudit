@@ -14,6 +14,7 @@ import time
 from contextlib import ExitStack, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
+from functools import cache
 from importlib.machinery import (
     SOURCE_SUFFIXES,
     ModuleSpec,
@@ -35,7 +36,7 @@ from modelaudit_picklescan.call_graph import _source_resolution_context as _pick
 from ..utils.helpers.secure_hasher import SecureFileHasher
 from ..utils.repository_context import REPOSITORY_SCAN_ROOT_CONFIG_KEY
 from .adaptive_cache_keys import AdaptiveCacheKeyGenerator
-from .optimized_config import build_cache_version_context
+from .optimized_config import CACHE_SCHEMA_VERSION, build_cache_version_context
 
 logger = logging.getLogger(__name__)
 
@@ -433,6 +434,14 @@ class CacheEntry:
     cache_metadata: dict[str, Any]
 
 
+@cache
+def _picklescan_version() -> str:
+    """The installed scanner distribution can upgrade independently of ModelAudit."""
+    from importlib.metadata import version
+
+    return version("modelaudit-picklescan")
+
+
 class ScanResultsCache:
     """
     File-based scan results cache using content hash + version for cache keys.
@@ -674,7 +683,7 @@ class ScanResultsCache:
                 cache_file_path.unlink()
                 self._record_cache_miss("invalid")
                 return None
-            if not self._validate_and_record_hit(cache_file_path, cache_entry, source):
+            if not self._validate_and_record_hit(cache_file_path, cache_entry, source, precomputed_key=True):
                 return None
 
             logger.debug(f"Cache hit for key {cache_key[:8]}...")
@@ -700,8 +709,18 @@ class ScanResultsCache:
         cache_file_path: Path,
         cache_entry: dict[str, Any],
         source: tuple[str, ScannedFileIdentity] | None,
+        *,
+        precomputed_key: bool = False,
     ) -> bool:
-        if source is None:
+        # A retained key bypasses policy invalidation in _generate_cache_key.
+        version = cache_entry.get("version_info") if isinstance(cache_entry, dict) else None
+        if (
+            not isinstance(version, dict)
+            or version.get("cache_schema_version") != CACHE_SCHEMA_VERSION
+            or (precomputed_key and any(version.get(k) != v for k, v in self._policy_versions().items()))
+        ):
+            valid = False
+        elif source is None:
             valid = self._call_graph_source_fingerprints_are_valid(cache_entry)
         else:
             valid = self._cache_entry_matches_identity(cache_entry, source[1])
@@ -1577,29 +1596,23 @@ class ScanResultsCache:
         that caching must be skipped to avoid key collisions.
         """
         try:
-            from modelaudit import __version__ as modelaudit_version
-        except ImportError:
-            modelaudit_version = "dev"
+            return {**self._policy_versions(), "config_hash": self._get_config_hash(version_context)}
         except Exception as e:
-            logger.debug(f"Failed to resolve modelaudit version: {e}")
-            modelaudit_version = "unknown"
-
-        try:
-            config_hash = self._get_config_hash(version_context)
-        except Exception as e:
-            logger.debug(f"Failed to compute cache config hash, disabling cache for this key: {e}")
+            logger.debug(f"Failed to resolve cache versions or configuration, disabling cache for this key: {e}")
             return None
 
-        try:
-            scanner_versions = self._get_scanner_versions()
-        except Exception as e:
-            logger.debug(f"Failed to resolve scanner versions, disabling cache for this key: {e}")
-            return None
+    def _policy_versions(self) -> dict[str, Any]:
+        """Policy fields that apply even to saved keys and custom configuration contexts."""
+        from modelaudit import __version__
 
+        picklescan_version = _picklescan_version()
+        if not __version__ or __version__ == "unknown" or not picklescan_version:
+            raise ValueError("Scanner package versions are unavailable")
         return {
-            "modelaudit_version": modelaudit_version,
-            "scanner_versions": scanner_versions,
-            "config_hash": config_hash,
+            "cache_schema_version": CACHE_SCHEMA_VERSION,
+            "modelaudit_version": __version__,
+            "picklescan_version": picklescan_version,
+            "scanner_versions": self._get_scanner_versions(),
         }
 
     def _get_scanner_versions(self) -> dict[str, str]:
