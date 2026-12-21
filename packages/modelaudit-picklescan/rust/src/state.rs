@@ -1350,19 +1350,15 @@ impl<'a> ScanState<'a> {
                     self.apply_setitems(values);
                 }
             }
-            "PUT" | "BINPUT" | "LONG_BINPUT" => {
+            "PUT" | "BINPUT" | "LONG_BINPUT" | "MEMOIZE" => {
                 if let Some(value) = self.stack.last().cloned() {
-                    if let Some(index) = opcode.arg.as_i64() {
-                        let value = self.with_memo_index(value, index);
-                        if !self.store_top_stack_value_in_memo(index, value, "memo_store") {
-                            self.replace_top_stack_value(StackValue::Other);
-                        }
-                    }
-                }
-            }
-            "MEMOIZE" => {
-                if let Some(value) = self.stack.last().cloned() {
-                    let index = self.next_public_memoize_index();
+                    let index = if opcode.name == "MEMOIZE" {
+                        self.next_public_memoize_index()
+                    } else if let Some(index) = opcode.arg.as_i64() {
+                        index
+                    } else {
+                        return;
+                    };
                     let value = self.with_memo_index(value, index);
                     if !self.store_top_stack_value_in_memo(index, value, "memo_store") {
                         self.replace_top_stack_value(StackValue::Other);
