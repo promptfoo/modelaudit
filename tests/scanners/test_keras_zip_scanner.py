@@ -783,6 +783,27 @@ class TestKerasZipScanner:
         assert "SUPER_SECRET" not in findings[0]["filename"]
         assert findings[0]["filename_truncated"] is True
 
+    def test_embedded_hdf5_non_utf8_name_keeps_sibling_findings(self, tmp_path: Path) -> None:
+        if h5py is None:
+            pytest.skip("h5py not available")
+        weights_path = tmp_path / "byte-link.weights.h5"
+        with h5py.File(weights_path, "w") as f:
+            f[b"a\xff"] = [1.0]
+        keras_path = _keras_zip_with_embedded_weights(tmp_path, weights_path=weights_path)
+        _assert_inconclusive_keras_zip_scan(keras_path, "keras_h5_invalid_link_name", "HDF5 Link Name")
+
+        with h5py.File(weights_path, "a") as f:
+            f["later"] = h5py.ExternalLink("outside.h5", "/payload")
+        keras_path = _keras_zip_with_embedded_weights(tmp_path, weights_path=weights_path)
+
+        result = KerasZipScanner().scan(str(keras_path))
+
+        assert "keras_h5_invalid_link_name" in result.metadata["scan_outcome_reasons"]
+        assert len(_failed_checks(result, "HDF5 Link Name")) == 1
+        assert [ref["filename"] for issue in result.issues for ref in issue.details.get("external_references", [])] == [
+            "outside.h5"
+        ]
+
     def test_embedded_hdf5_external_reference_traversal_limit_fails_closed(
         self,
         tmp_path: Path,

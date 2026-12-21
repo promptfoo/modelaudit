@@ -898,3 +898,15 @@ def _external_resource_issues(result: ScanResult) -> list[Issue]:
     assert external_issues
     assert all(issue.severity == IssueSeverity.WARNING for issue in external_issues)
     return external_issues
+
+
+@pytest.mark.parametrize("extra_node", ["", "<padding/>"])
+def test_pmml_extension_content_at_node_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_node: str) -> None:
+    """A tail at the last visited node still counts, even when the next node is over budget."""
+    monkeypatch.setattr(PmmlScanner, "MAX_EXTENSION_TEXT_NODES", 3)
+    result = _scan_pmml_fixture(
+        tmp_path / "limit.pmml",
+        f'<PMML version="4.4"><Extension><outer><inner/>eval(1)</outer>{extra_node}</Extension></PMML>',
+    )
+    assert any(check.name == "Extension Element Security Check" for check in result.checks)
+    assert (result.metadata.get("scan_outcome") == INCONCLUSIVE_SCAN_OUTCOME) == bool(extra_node)
