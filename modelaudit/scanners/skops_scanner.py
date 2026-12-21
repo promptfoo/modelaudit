@@ -58,115 +58,64 @@ class SkopsScanner(BaseScanner):
         self.max_zip_entry_read_size = self.config.get("max_zip_entry_read_size", 10 * 1024 * 1024)
 
     @staticmethod
-    def _is_nested_array_payload(filename: str) -> bool:
-        """Return True for Skops numeric payloads covered by nested archive scans."""
-        return os.path.splitext(filename.lower())[1] in {".npy", ".npz"}
-
-    def _record_oversized_zip_entry(
-        self,
-        result: ScanResult,
-        zip_path: str,
-        file_info: zipfile.ZipInfo,
-    ) -> None:
-        oversized_entries = result.metadata.setdefault(self._OVERSIZED_ENTRY_METADATA_KEY, [])
-        if not isinstance(oversized_entries, list):
-            oversized_entries = []
-            result.metadata[self._OVERSIZED_ENTRY_METADATA_KEY] = oversized_entries
-
-        if file_info.filename in oversized_entries:
-            return
-
-        oversized_entries.append(file_info.filename)
-        result.add_check(
-            name="Skops Oversized ZIP Entry",
-            passed=False,
-            message=(
-                f"Skipped oversized ZIP entry {file_info.filename} "
-                f"({file_info.file_size} bytes > {self.max_zip_entry_read_size} byte read limit)"
-            ),
-            severity=IssueSeverity.INFO,
-            location=f"{zip_path}:{file_info.filename}",
-            details={
-                "entry": file_info.filename,
-                "entry_size": file_info.file_size,
-                "max_zip_entry_read_size": self.max_zip_entry_read_size,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": self._OVERSIZED_ENTRY_REASON,
-            },
-            why=(
-                "The scanner did not inspect this archive member because reading it would exceed the configured "
-                "per-entry limit, so Skops CVE coverage for the archive is incomplete."
-            ),
-        )
-        mark_archive_scan_incomplete(result, self._OVERSIZED_ENTRY_REASON)
-
-    def _record_unreadable_zip_entry(
-        self,
-        result: ScanResult,
-        zip_path: str,
-        file_info: zipfile.ZipInfo,
-        exc: Exception,
-    ) -> None:
-        unreadable_offsets = result.metadata.setdefault(self._UNREADABLE_ENTRY_OFFSETS_METADATA_KEY, [])
-        if not isinstance(unreadable_offsets, list):
-            unreadable_offsets = []
-            result.metadata[self._UNREADABLE_ENTRY_OFFSETS_METADATA_KEY] = unreadable_offsets
-        if file_info.header_offset not in unreadable_offsets:
-            unreadable_offsets.append(file_info.header_offset)
-
-        unreadable_entries = result.metadata.setdefault(self._UNREADABLE_ENTRY_METADATA_KEY, [])
-        if not isinstance(unreadable_entries, list):
-            unreadable_entries = []
-            result.metadata[self._UNREADABLE_ENTRY_METADATA_KEY] = unreadable_entries
-
-        if file_info.filename in unreadable_entries:
-            return
-
-        unreadable_entries.append(file_info.filename)
-        result.add_check(
-            name="Skops ZIP Entry Read",
-            passed=False,
-            message=f"Unable to read ZIP entry {file_info.filename} for Skops analysis: {exc}",
-            severity=IssueSeverity.INFO,
-            location=f"{zip_path}:{file_info.filename}",
-            details={
-                "entry": file_info.filename,
-                "exception_type": type(exc).__name__,
-                "analysis_incomplete": True,
-                "scan_outcome_reason": self._UNREADABLE_ENTRY_REASON,
-            },
-            why="Skops CVE coverage is incomplete because this archive member could not be read.",
-        )
-        mark_archive_scan_incomplete(result, self._UNREADABLE_ENTRY_REASON)
+    def _record_once(result: ScanResult, key: str, value: str | int) -> bool:
+        entries = result.metadata.get(key)
+        if not isinstance(entries, list):
+            result.metadata[key] = [value]
+        elif value in entries:
+            return False
+        else:
+            entries.append(value)
+        return True
 
     def _read_zip_entry_safely(
-        self,
-        zip_file: zipfile.ZipFile,
-        file_info: zipfile.ZipInfo,
-        *,
-        result: ScanResult | None = None,
-        zip_path: str | None = None,
+        self, zip_file: zipfile.ZipFile, info: zipfile.ZipInfo, *, result: ScanResult, zip_path: str
     ) -> bytes | None:
-        """Read a ZIP entry with a bounded memory limit."""
-        if file_info.file_size > self.max_zip_entry_read_size:
-            if result is not None and zip_path is not None and not self._is_nested_array_payload(file_info.filename):
-                self._record_oversized_zip_entry(result, zip_path, file_info)
-            return None
-
+        """Bound decompression and report each skipped name once, retaining all unreadable offsets."""
+        limit = self.max_zip_entry_read_size
+        filename = info.filename
+        details: dict[str, Any]
         try:
-            with zip_file.open(file_info, "r") as entry:
-                content = entry.read(self.max_zip_entry_read_size + 1)
+            if info.file_size <= limit:
+                with zip_file.open(info, "r") as entry:
+                    content = entry.read(limit + 1)
+                if len(content) <= limit:
+                    return content
         except (OSError, RuntimeError, NotImplementedError, zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
-            if result is not None and zip_path is not None:
-                self._record_unreadable_zip_entry(result, zip_path, file_info, exc)
-            return None
-
-        if len(content) > self.max_zip_entry_read_size:
-            if result is not None and zip_path is not None and not self._is_nested_array_payload(file_info.filename):
-                self._record_oversized_zip_entry(result, zip_path, file_info)
-            return None
-
-        return content
+            self._record_once(result, self._UNREADABLE_ENTRY_OFFSETS_METADATA_KEY, info.header_offset)
+            if not self._record_once(result, self._UNREADABLE_ENTRY_METADATA_KEY, filename):
+                return None
+            reason = self._UNREADABLE_ENTRY_REASON
+            name = "Skops ZIP Entry Read"
+            message = f"Unable to read ZIP entry {filename} for Skops analysis: {exc}"
+            details = {"entry": filename, "exception_type": type(exc).__name__}
+            why = "Skops CVE coverage is incomplete because this archive member could not be read."
+        else:
+            # The nested archive scanner handles numeric arrays.
+            if os.path.splitext(filename.lower())[1] in {".npy", ".npz"}:
+                return None
+            if not self._record_once(result, self._OVERSIZED_ENTRY_METADATA_KEY, filename):
+                return None
+            reason = self._OVERSIZED_ENTRY_REASON
+            name = "Skops Oversized ZIP Entry"
+            message = f"Skipped oversized ZIP entry {filename} ({info.file_size} bytes > {limit} byte read limit)"
+            details = {"entry": filename, "entry_size": info.file_size, "max_zip_entry_read_size": limit}
+            why = (
+                "The scanner did not inspect this archive member because reading it would exceed the configured "
+                "per-entry limit, so Skops CVE coverage for the archive is incomplete."
+            )
+        details.update(analysis_incomplete=True, scan_outcome_reason=reason)
+        result.add_check(
+            name=name,
+            passed=False,
+            message=message,
+            severity=IssueSeverity.INFO,
+            location=f"{zip_path}:{filename}",
+            details=details,
+            why=why,
+        )
+        mark_archive_scan_incomplete(result, reason)
+        return None
 
     @classmethod
     def can_handle(cls, path: str) -> bool:
@@ -180,121 +129,72 @@ class SkopsScanner(BaseScanner):
 
         return is_skops_archive(path)
 
-    def _detect_cve_2025_54412(self, zip_file: zipfile.ZipFile, result: ScanResult, zip_path: str) -> None:
-        """Detect CVE-2025-54412: OperatorFuncNode trusted-type confusion.
-
-        This CVE allows arbitrary code execution through malicious OperatorFuncNode
-        objects that bypass trusted type validation.
-        """
-        found_patterns = self._find_structured_loader_references(
-            zip_file,
-            result,
-            zip_path,
-            loader_name=self._CVE_54412_LOADER,
+    def _detect_loader_cves(self, zip_file: zipfile.ZipFile, result: ScanResult, zip_path: str) -> None:
+        """Report each loader independently so a later parse failure cannot hide the earlier finding."""
+        loaders = (
+            (
+                self._CVE_54412_LOADER,
+                "CVE-2025-54412",
+                "OperatorFuncNode trusted-type confusion",
+                "allows arbitrary code execution through malicious OperatorFuncNode "
+                "objects that bypass trusted type validation.",
+            ),
+            (
+                self._CVE_54413_LOADER,
+                "CVE-2025-54413",
+                "MethodNode inconsistency allows dangerous attribute access",
+                "allows dangerous attribute access through inconsistent MethodNode objects.",
+            ),
         )
-
-        if found_patterns:
+        for loader, cve, vulnerability, impact in loaders:
+            matches = self._find_structured_loader_references(zip_file, result, zip_path, loader_name=loader)
+            if not matches:
+                continue
             result.add_check(
-                name="CVE-2025-54412 Detection",
+                name=f"{cve} Detection",
                 passed=False,
-                message="Detected OperatorFuncNode patterns - potential CVE-2025-54412 exploitation",
+                message=f"Detected {loader} patterns - potential {cve} exploitation",
                 severity=IssueSeverity.CRITICAL,
                 location=zip_path,
                 details={
-                    "cve_id": "CVE-2025-54412",
+                    "cve_id": cve,
                     "cvss": "9.8 (Critical)",
                     "cwe": "CWE-502: Deserialization of Untrusted Data",
                     "affected_versions": "skops < 0.12.0",
-                    "patterns_matched": found_patterns,
-                    "vulnerability": "OperatorFuncNode trusted-type confusion",
+                    "patterns_matched": matches,
+                    "vulnerability": vulnerability,
                     "remediation": "Upgrade to skops >= 0.12.0",
                 },
-                why=(
-                    "CVE-2025-54412 allows arbitrary code execution through malicious OperatorFuncNode "
-                    "objects that bypass trusted type validation. Affected versions: skops < 0.12.0. "
-                    "Remediation: Upgrade to skops >= 0.12.0"
-                ),
-            )
-
-    def _detect_cve_2025_54413(self, zip_file: zipfile.ZipFile, result: ScanResult, zip_path: str) -> None:
-        """Detect CVE-2025-54413: MethodNode inconsistency → dangerous attribute access.
-
-        This CVE allows dangerous attribute access through inconsistent MethodNode objects.
-        """
-        found_patterns = self._find_structured_loader_references(
-            zip_file,
-            result,
-            zip_path,
-            loader_name=self._CVE_54413_LOADER,
-        )
-
-        if found_patterns:
-            result.add_check(
-                name="CVE-2025-54413 Detection",
-                passed=False,
-                message="Detected MethodNode patterns - potential CVE-2025-54413 exploitation",
-                severity=IssueSeverity.CRITICAL,
-                location=zip_path,
-                details={
-                    "cve_id": "CVE-2025-54413",
-                    "cvss": "9.8 (Critical)",
-                    "cwe": "CWE-502: Deserialization of Untrusted Data",
-                    "affected_versions": "skops < 0.12.0",
-                    "patterns_matched": found_patterns,
-                    "vulnerability": "MethodNode inconsistency allows dangerous attribute access",
-                    "remediation": "Upgrade to skops >= 0.12.0",
-                },
-                why=(
-                    "CVE-2025-54413 allows dangerous attribute access through inconsistent MethodNode "
-                    "objects. Affected versions: skops < 0.12.0. "
-                    "Remediation: Upgrade to skops >= 0.12.0"
-                ),
+                why=f"{cve} {impact} Affected versions: skops < 0.12.0. Remediation: Upgrade to skops >= 0.12.0",
             )
 
     def _check_protocol_version(self, zip_file: zipfile.ZipFile, result: ScanResult, zip_path: str) -> None:
-        """Check skops protocol version and warn if using vulnerable version."""
-        # Look for protocol version information
+        """Read optional protocol metadata without treating its absence as a scan failure."""
         with suppress(Exception):
-            # Check for schema or version files
-            for file_name in zip_file.namelist():
-                lowered_file_name = file_name.lower()
-                if "schema" in lowered_file_name or "version" in lowered_file_name or "protocol" in lowered_file_name:
-                    file_info = zip_file.getinfo(file_name)
-                    raw_content = self._read_zip_entry_safely(zip_file, file_info, result=result, zip_path=zip_path)
-                    if raw_content is None:
-                        continue
+            for filename in zip_file.namelist():
+                lower_name = filename.lower()
+                if not any(key in lower_name for key in ("schema", "version", "protocol")):
+                    continue
+                raw = self._read_zip_entry_safely(
+                    zip_file, zip_file.getinfo(filename), result=result, zip_path=zip_path
+                )
+                if raw is None:
+                    continue
+                content = raw.decode("utf-8", errors="ignore")
+                if "PROTOCOL" not in content and "version" not in content.lower():
+                    continue
+                match = re.search(r"(?:PROTOCOL|version)\s*=\s*['\"]?([0-9.]+)", content, re.IGNORECASE)
+                if match:
+                    result.add_check(
+                        name="Skops Protocol Version Check",
+                        passed=True,
+                        message=f"Detected skops protocol version: {match[1]}",
+                        severity=IssueSeverity.INFO,
+                        location=f"{zip_path}:{filename}",
+                        details={"protocol_version": match[1], "file": filename},
+                    )
 
-                    content = raw_content.decode("utf-8", errors="ignore")
-
-                    # Check for protocol version indicators
-                    if "PROTOCOL" in content or "version" in content.lower():
-                        # Parse version if possible
-                        version_pattern = r"(?:PROTOCOL|version)\s*=\s*['\"]?([0-9.]+)"
-                        match = re.search(version_pattern, content, re.IGNORECASE)
-
-                        if match:
-                            version = match.group(1)
-                            result.add_check(
-                                name="Skops Protocol Version Check",
-                                passed=True,
-                                message=f"Detected skops protocol version: {version}",
-                                severity=IssueSeverity.INFO,
-                                location=f"{zip_path}:{file_name}",
-                                details={
-                                    "protocol_version": version,
-                                    "file": file_name,
-                                },
-                            )
-
-    # Metadata files that are part of the skops format and should be excluded
-    # from joblib fallback pattern matching. These files legitimately contain
-    # strings like "sklearn" as type references, not as pickle/joblib code.
-    _SKOPS_METADATA_FILES: ClassVar[frozenset[str]] = frozenset(
-        {
-            "schema.json",
-            "schema",
-        }
-    )
+    _SKOPS_METADATA_FILES: ClassVar[frozenset[str]] = frozenset({"schema.json", "schema"})
     _CARD_GET_MODEL_PATTERN: ClassVar[re.Pattern[str]] = re.compile(r"\bget_model\b", re.IGNORECASE)
     _CARD_JOBLIB_FALLBACK_PATTERN: ClassVar[re.Pattern[str]] = re.compile(
         r"\bjoblib(?:\.load)?\b|\bpickle\.load\b",
@@ -307,13 +207,8 @@ class SkopsScanner(BaseScanner):
 
     @classmethod
     def _is_skops_metadata(cls, filename: str) -> bool:
-        """Return True if *filename* is a known skops metadata/schema file.
-
-        Only the basename is checked so that nested paths like
-        ``subdir/schema.json`` are also excluded.
-        """
-        basename = os.path.basename(filename).lower()
-        return basename in cls._SKOPS_METADATA_FILES
+        """Exclude only the schema basename from the generic sklearn fallback signal."""
+        return os.path.basename(filename).lower() in cls._SKOPS_METADATA_FILES
 
     @classmethod
     def _contains_card_joblib_fallback_signal(cls, content: str) -> bool:
@@ -602,8 +497,7 @@ class SkopsScanner(BaseScanner):
                     return result
 
                 # Run CVE detection checks (with content analysis)
-                self._detect_cve_2025_54412(zip_file, result, path)
-                self._detect_cve_2025_54413(zip_file, result, path)
+                self._detect_loader_cves(zip_file, result, path)
 
                 # Check protocol version
                 self._check_protocol_version(zip_file, result, path)

@@ -265,6 +265,20 @@ def _assert_python_call(source: str, rule_code: str, name: str) -> None:
     assert high_risk_python_calls_in_source(source.encode()) == {HighRiskPythonCall(name=name, rule_code=rule_code)}
 
 
+@pytest.mark.parametrize("target", ["loader.LoadLibrary", "c.cdll.LoadLibrary"])
+@pytest.mark.parametrize(("replacement", "should_detect"), [("len", False), ("original", True)])
+def test_loader_rebinding_reaches_both_alias_depths(target: str, replacement: str, should_detect: bool) -> None:
+    source = (
+        "import ctypes as c\nfrom ctypes import cdll as loader\n"
+        f"original = c.cdll.LoadLibrary\nc.cdll.LoadLibrary = {replacement}\n{target}('demo')\n"
+    )
+    calls = high_risk_python_calls_in_source(source.encode())
+    if should_detect:
+        assert HighRiskPythonCall(name="ctypes.cdll.LoadLibrary", rule_code="S110") in calls
+    else:
+        assert not calls
+
+
 @pytest.mark.parametrize(("suffix", "depth"), [("(v)", 8), ('.get("v")', 7), (".__call__(v)", 7), ('["a"]', 12)])
 def test_python_analysis_avoids_repeated_chain_resolution(
     monkeypatch: pytest.MonkeyPatch, suffix: str, depth: int
@@ -390,6 +404,21 @@ def test_python_analysis_flags_namespace_mapping_call(source: str) -> None:
 def test_python_analysis_reports_rebound_namespace_callable_target() -> None:
     source = "import os\nos.__dict__['system'] = vars\nos.__dict__['system'](os)['popen']('echo hidden')\n"
     _assert_python_call(source, "S101", "os.popen")
+
+
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        ("globals().update({**{'run': os.execvpe}})\nrun()", "os.execvpe"),
+        ("d = {}\nd.update({**{None: os.spawnlp}})\nd[None]()", "os.spawnlp"),
+        (
+            "d = {}\nd.update([((None, 'a:b'), os.spawnvpe)])\noperator.itemgetter((None, 'a:b'))(d)()",
+            "os.spawnvpe",
+        ),
+    ],
+)
+def test_python_analysis_resolves_process_launch_via_literal_update(source: str, target: str) -> None:
+    _assert_python_call(f"import operator, os\n{source}\n", "S101", target)
 
 
 def test_python_analysis_flags_namespace_bound_os_process_launch() -> None:
@@ -1468,6 +1497,44 @@ def test_python_analysis_ignores_unreachable_ctypes_cdll_subclass_initializer() 
         "ctypes.LibraryLoader(SafeCDLL).payload\n"
     )
     assert not high_risk_python_calls_in_source(source.encode())
+
+
+@pytest.mark.parametrize(
+    ("updates", "restores_call"),
+    [
+        ("{**{'run_path': len}, **{'run_path': original}}", True),
+        ("{**{'run_path': original}, **{'run_path': len}}", False),
+        ("[('run_path', len), ('run_path', original)]", True),
+    ],
+)
+def test_namespace_descriptor_honors_update_order(updates: str, restores_call: bool) -> None:
+    source = (
+        "import builtins, runpy\n"
+        "original = runpy.run_path\n"
+        "runpy.run_path = len\n"
+        "update = builtins.dict.update\n"
+        f"update(vars(runpy), {updates})\n"
+        "runpy.run_path('file.py')\n"
+    )
+    expected = {HighRiskPythonCall(name="runpy.run_path", rule_code="S108")} if restores_call else set()
+    assert high_risk_python_calls_in_source(source.encode()) == expected
+
+
+@pytest.mark.parametrize("key", ["(None, b'x', 1+2j)", "...", "()"])
+def test_operator_itemgetter_preserves_literal_key_in_expansion(key: str) -> None:
+    source = f"import os, operator\ncalls = {{**{{{key}: os.system}}}}\noperator.itemgetter({key})(calls)('marker')\n"
+    _assert_python_call(source, "S101", "os.system")
+
+
+def test_python_analysis_handles_sparse_sequence_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
+    def bounded_range(*args: int) -> range:
+        indices = range(*args)
+        assert len(indices) <= 100
+        return indices
+
+    monkeypatch.setattr(archive_member_security, "range", bounded_range, raising=False)
+    source = "import os\ncalls = [os.system]\ncalls[2000] = len\ncalls.reverse()\ncalls[0]('marker')\n"
+    _assert_python_call(source, "S101", "os.system")
 
 
 def test_python_analysis_preserves_restored_runpy_execution_after_static_overwrite() -> None:
@@ -8948,3 +9015,44 @@ def _assert_nested_mxnet_routing_incomplete(extracted_member: Path) -> None:
     result = scan_nested_file(str(extracted_member), {"cache_enabled": False})
     assert result.success is False
     assert result.metadata["operational_error_reason"] == "mxnet_symbol_routing_incomplete"
+
+
+@pytest.mark.parametrize(
+    ("offset", "signature", "outcome", "reads"),
+    [
+        (1020, b"PE\0\0", "detected", [1024]),
+        (1021, b"PE\0\0", "detected", [1024, 1025]),
+        (1021, b"PE\0", "absent", [1024, 1025]),
+        (1024 * 1024, b"PE\0\0", "detected", [1024, 1024 * 1024 + 4]),
+        (1024 * 1024 + 1, b"PE\0\0", "incomplete", [1024]),
+    ],
+)
+def test_short_executable_probe_keeps_read_bounds(
+    offset: int, signature: bytes, outcome: str, reads: list[int]
+) -> None:
+    member = b"MZ" + bytes(58) + struct.pack("<I", offset) + bytes(offset - 64) + signature
+    requested: list[int] = []
+
+    def read_prefix(limit: int) -> bytes:
+        requested.append(limit)
+        return member[:limit]
+
+    probe = archive_member_security.probe_executable_archive_member_signature
+    assert probe(read_prefix, prefix=member[:2]) == outcome
+    assert requested == reads
+    requested.clear()
+    assert probe(read_prefix, prefix=member[:2], file_size=2) == "absent"
+    assert not requested
+
+
+def test_executable_signature_rejects_nonseekable_member_before_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    class NonSeekable(io.BytesIO):
+        def seek(self, offset: int, whence: int = 0) -> int:
+            raise io.UnsupportedOperation("not seekable")
+
+    def open_member(path: str, mode: str) -> NonSeekable:
+        return NonSeekable(b"\x7fELF")
+
+    monkeypatch.setattr(archive_member_security, "open", open_member, raising=False)
+    assert archive_member_security.probe_executable_archive_member_content("member") == "absent"
+    assert archive_member_security.executable_archive_member_content_rule_code("member") == "S502"
