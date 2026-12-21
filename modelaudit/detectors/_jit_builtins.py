@@ -5930,6 +5930,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if not key_resolved:
                 self._invalidate_mapping(container_identity)
                 return
+            if method == "pop":
+                popped = self._container_child_binding(container, function_container, key)
+                child = self._child_ids(container_identity, read=True).get(key)
+                if popped is None and len(args) == 2 and not self._container_full(container):
+                    popped = self._binding_from_expression(args[1])
+                    child = self._container_expression_identity(args[1])
+                self._save_pop(original, popped, child)
             if method == "setdefault":
                 if (key,) not in container and not self._container_full(container):
                     value = args[1] if len(args) > 1 else ast.Constant(None)
@@ -5947,6 +5954,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         function_container = self._replace_mapping_container_entries(function_container, {}, {key})
         self._replace_container_identity_contents(
             container_identity, container, function_container, replacement={key: None}
+        )
+
+    def _save_pop(self, node: ast.Call, popped: _BuiltinAliasBinding | None, child: int | None) -> None:
+        # Save the selected callable or live child before deleting its slot.
+        if popped is not None and child is not None:
+            self._evaluated_calls[-1][node] = _CallBindings(
+                {}, return_identity=child, returned_sequence=self._live_list_binding(popped, child)
+            )
+        self._evaluated_callables[-1][node] = _EvaluatedCallable(
+            popped[0] if popped else None, ([], None, popped[8]) if popped and popped[8] else None
         )
 
     def _removal_index(self, value: ast.expr, identity: int, container: _ContainerAliases, length: int) -> int | None:
@@ -6003,13 +6020,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             bindings = self._sequence_slots(container, functions)
             popped = bindings.slots.pop(index, None)
             if method == "pop":
-                if popped is not None and (child := self._child_ids(identity, read=True).get(index)) is not None:
-                    self._evaluated_calls[-1][node] = _CallBindings(
-                        {}, return_identity=child, returned_sequence=self._live_list_binding(popped, child)
-                    )
-                self._evaluated_callables[-1][node] = _EvaluatedCallable(
-                    popped[0] if popped else None, ([], None, popped[8]) if popped and popped[8] else None
-                )
+                self._save_pop(node, popped, self._child_ids(identity, read=True).get(index))
             bindings.slots = {i - (i > index): value for i, value in bindings.slots.items()}
             if bindings.length is not None:
                 bindings.length -= 1
@@ -6108,11 +6119,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             ):
                 receiver = receiver.args[0]
         visit_first = isinstance(node.func, ast.Lambda) or (
-            receiver is not node.func
-            and isinstance(receiver, ast.Call)
+            isinstance(receiver, ast.Call)
             and (
-                (isinstance(receiver.func, ast.Attribute) and receiver.func.attr == "copy")
-                or self._function_summary_for_node(receiver.func) is not None
+                (isinstance(receiver.func, ast.Attribute) and receiver.func.attr in {"copy", "pop"})
+                or (receiver is not node.func and self._function_summary_for_node(receiver.func) is not None)
             )
         )
         if visit_first:
@@ -6158,6 +6168,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     and self._sequence_constructor(node.func)
                 ):
                     self._visit_comprehension(argument, argument.generators, (argument.elt,), eager=True)
+                elif (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "pop"
+                    and len(node.args) >= 2
+                    and argument is node.args[-2]
+                    and argument is not owner_argument
+                ):
+                    self._visit_argument_key(argument)
                 else:
                     self.visit(argument)
                 if argument is owner_argument:

@@ -9339,6 +9339,43 @@ class TestJITScriptDetector:
             tree = ast.parse(f"{setup}; {target}('0')")
             assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree) == expected
 
+    @pytest.mark.parametrize(
+        "pop",
+        [
+            "dict.pop(q, 'run')",
+            "q.pop('run')",
+            "dict.pop(q, 'run', other)",
+            "q.pop('run', other)",
+            "dict.pop(q, key, (key := 'missing'))",
+            "dict.pop(q, 'missing', cb)",
+            "q.pop('missing', cb)",
+        ],
+    )
+    def test_mapping_pop_returns_callback_before_deletion(self, pop: str) -> None:
+        for cb, other in (("eval", "len"), ("len", "eval")):
+            for call in (f"fn = {pop}; fn('0')", f"{pop}('0')"):
+                limits: set[str] = set()
+                tree = ast.parse(f"cb = {cb}; other = {other}; key = 'run'; q = {{'run': cb}}; {call}")
+                assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
+                    {"eval"} if cb == "eval" else set()
+                )
+                assert not limits
+
+    def test_mapping_pop_sees_default_argument_effects_before_removal(self) -> None:
+        for before, after in (("eval", "len"), ("len", "eval")):
+            tree = ast.parse(f"q = {{'run': {before}}}; q.pop('run', q.update(run={after}))('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree) == ({"eval"} if after == "eval" else set())
+
+    @pytest.mark.parametrize("pop", ["dict.pop(q, 'run')", "q.pop('missing', p)"])
+    def test_mapping_pop_returns_live_child(self, pop: str) -> None:
+        for index in (0, 1):
+            tree = ast.parse(f"p = [eval, len]; q = {{'run': p}}; child = {pop}; child.reverse(); p[{index}]('0')")
+            limits: set[str] = set()
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
+                {"eval"} if index else set()
+            )
+            assert not limits
+
     def test_popped_mapping_child_remains_live(self) -> None:
         setup = "p = [eval, len]; d = {'run': len, 'last': p}; q = d.copy(); q['run'] = [len]; pair = q.popitem()"
         for index in (0, 1):
