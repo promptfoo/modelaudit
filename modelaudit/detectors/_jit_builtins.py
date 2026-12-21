@@ -4022,6 +4022,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._report_work_limit()
             return
         target = self._named_list(node.target)
+        if (
+            isinstance(node.op, ast.BitOr)
+            and self._container_expression_identity(target) in self.mutable_mapping_identities
+        ):
+            self._bind_container_mutation_call(
+                ast.Call(
+                    func=ast.Attribute(value=target, attr="update", ctx=ast.Load()), args=[node.value], keywords=[]
+                )
+            )
+            return
         if isinstance(node.op, ast.Add) and self._extend_sequence(target, node.value):
             return
         if (
@@ -5739,28 +5749,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     container_scope[name] = container
                     self.container_function_scopes[scope_index][name] = function_container
 
-    def _bind_container_setitem_call(self, node: ast.Call) -> None:
-        if not isinstance(node.func, ast.Attribute) or node.func.attr != "__setitem__" or node.keywords:
-            return
-        arguments = list(node.args)
-        owner = node.func.value
-        if any(self._is_builtin_helper(owner, name) for name in ("dict", "list")):
-            if not arguments:
-                return
-            container_node = arguments.pop(0)
-        else:
-            container_node = owner
-        container_node = self._named_list(container_node)
-        if not isinstance(container_node, ast.Name):
-            return
-        container_identity = self._mutation_identity(container_node.id)
-        if container_identity is None:
-            return
+    def _set_container_item(self, container_node: ast.Name, container_identity: int, arguments: list[ast.expr]) -> None:
         if len(arguments) != 2 or any(isinstance(arg, ast.Starred) for arg in arguments):
             if container_identity in self.mutable_sequence_identities:
                 self._report_work_limit()
             return
         known, key = self._constant_container_key(arguments[0])
+        if not known and container_identity in self.mutable_mapping_identities:
+            self._invalidate_mapping(container_identity)
+            return
         if known and container_identity in self.mutable_sequence_identities:
             length = self._sequence_container_length(
                 self._lookup_container_alias(container_node.id)
@@ -5790,9 +5787,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         }
     )
 
-    def _escaped_list_write(self, owner: ast.expr) -> None:
+    _MAPPING_WRITES = frozenset(
+        {"clear", "pop", "popitem", "setdefault", "update", "__delitem__", "__init__", "__ior__", "__setitem__"}
+    )
+    _CONTAINER_WRITES = _LIST_WRITES | _MAPPING_WRITES
+
+    def _escaped_write(self, owner: ast.expr, methods: set[str]) -> None:
+        if not methods & self._CONTAINER_WRITES:
+            return
         identity = self._container_expression_identity(owner)
-        if (
+        if methods & self._MAPPING_WRITES and identity in self.mutable_mapping_identities:
+            self._invalidate_mapping(identity)
+        elif methods & self._LIST_WRITES and (
             identity in self.mutable_sequence_identities
             or self._is_builtin_helper(owner, "list")
             or (
@@ -5801,11 +5807,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         ):
             # A later indirect call can invalidate every position in the snapshot.
             self._report_work_limit()
+        elif methods & self._MAPPING_WRITES and self._is_builtin_helper(owner, "dict"):
+            self._report_work_limit()
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
         self.visit(node.value)
-        if isinstance(node.ctx, ast.Load) and node.attr in self._LIST_WRITES:
-            self._escaped_list_write(node.value)
+        if isinstance(node.ctx, ast.Load) and node.attr in self._CONTAINER_WRITES:
+            self._escaped_write(node.value, {node.attr})
 
     def _invalidate_mapping(self, identity: int) -> None:
         self._report_work_limit()
@@ -5815,16 +5823,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if not isinstance(node.func, ast.Attribute):
             return
         method = node.func.attr
-        writes = method in self._LIST_WRITES and method != "__setitem__"
+        if method not in self._CONTAINER_WRITES:
+            return
+        writes = method in self._LIST_WRITES
         owner, args = node.func.value, node.args
         original = node
-        if args and method in {"update", "popitem", "pop", "clear"} and self._is_builtin_helper(owner, "dict"):
+        if args and method in self._MAPPING_WRITES and self._is_builtin_helper(owner, "dict"):
             owner, args = args[0], args[1:]
             node = ast.Call(func=node.func, args=args, keywords=node.keywords)
         elif writes and args and self._is_builtin_helper(owner, "list"):
             owner, args = args[0], args[1:]
-        if writes or method in {"update", "popitem"}:
-            owner = self._named_list(owner)
+        owner = self._named_list(owner)
         if not isinstance(owner, ast.Name):
             return
         container_name = owner.id
@@ -5832,6 +5841,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._mutation_identity(container_name) if writes else self._lookup_container_identity(container_name)
         )
         if container_identity is None:
+            return
+        if container_identity in self.mutable_mapping_identities and any(isinstance(a, ast.Starred) for a in args):
+            self._invalidate_mapping(container_identity)
+            return
+        if method == "__setitem__" and not node.keywords:
+            self._set_container_item(owner, container_identity, args)
             return
         if method == "clear" and not args and not node.keywords:
             if (
@@ -5860,17 +5875,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return
         if container_identity not in self.mutable_mapping_identities:
             return
-        if method == "update":
-            if len(node.args) > 1:
+        if method in {"update", "__init__", "__ior__"}:
+            if len(args) > 1 or (method == "__ior__" and (not args or node.keywords)):
                 return
             changes, complete = self._mapping_changes(node)
-            if complete and not changes:
+            if complete and not changes and method != "__ior__":
                 return
             updates = self._literal_mapping(node, self._resolve_builtin, self._resolve_nested_aliases)
             function_updates = self._literal_mapping(
                 node, self._mapping_targets, self._resolve_function_container, functions=True
             )
-            if not complete and self._nested_container(container_identity):
+            if not complete and (container or self._nested_container(container_identity)):
                 # An unknown key can overwrite any child. Discard stale slots
                 # while keeping writes known to follow the unknown source.
                 self._invalidate_mapping(container_identity)
@@ -5887,14 +5902,22 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._replace_container_identity_contents(
                 container_identity, container, function_container, replacement=changes
             )
+            if method == "__ior__":
+                self._evaluated_calls[-1][original] = _CallBindings(
+                    {}, return_identity=container_identity, returned_sequence=self._binding_from_expression(owner)
+                )
             return
         if node.keywords:
             return
-        if method == "pop" and 1 <= len(node.args) <= 2:
-            key_resolved, key = self._constant_container_key(node.args[0])
+        if method in {"pop", "__delitem__", "setdefault"} and 1 <= len(args) <= 2:
+            key_resolved, key = self._constant_container_key(args[0])
             if not key_resolved:
-                if self._nested_container(container_identity):
-                    self._invalidate_mapping(container_identity)
+                self._invalidate_mapping(container_identity)
+                return
+            if method == "setdefault":
+                if (key,) not in container and not self._container_full(container):
+                    value = args[1] if len(args) > 1 else ast.Constant(None)
+                    self._set_container_item(owner, container_identity, [args[0], value])
                 return
         elif method == "popitem" and not node.args:
             item = self._last_mapping_item(container, function_container, container_identity)
@@ -6096,7 +6119,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if (
             (node.args or node.keywords)
             and isinstance(node.func, ast.Attribute)
-            and (node.func.attr in self._LIST_WRITES or node.func.attr == "update")
+            and node.func.attr in self._CONTAINER_WRITES
         ):
             owner = node.func.value
             if node.args and (self._is_builtin_helper(owner, "list") or self._is_builtin_helper(owner, "dict")):
@@ -6127,15 +6150,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             visit = self._visit_argument_slot if capture and self._is_builtin_helper(node.func, "dict") else self.visit
             for keyword in node.keywords:
                 visit(keyword.value)
-        if (
-            len(node.args) >= 2
-            and self._is_builtin_helper(node.func, "getattr")
-            and self._constant_strings(node.args[1]) & self._LIST_WRITES
-        ):
-            self._escaped_list_write(node.args[0])
+        if len(node.args) >= 2 and self._is_builtin_helper(node.func, "getattr"):
+            self._escaped_write(node.args[0], self._constant_strings(node.args[1]))
         self._apply_function_effects(node.func)
         self._bind_attribute_setter_call(node)
-        self._bind_container_setitem_call(node)
         self._bind_container_mutation_call(node)
         self._bind_runtime_namespace_update_call(node)
 

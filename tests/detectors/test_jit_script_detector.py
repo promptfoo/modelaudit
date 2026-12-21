@@ -9284,6 +9284,14 @@ class TestJITScriptDetector:
         "write",
         [
             "q[0].update(run=cb)",
+            "q[0].__init__(run=cb)",
+            "dict.__init__(q[0], {'run': cb})",
+            "q[0].__ior__({'run': cb})",
+            "alias = q[0].__ior__({}); alias.update(run=cb)",
+            "dict.__ior__(q[0], {'run': cb})",
+            "q[0] |= {'run': cb}",
+            "q[0].__delitem__('run'); q[0].setdefault('run', cb)",
+            "dict.__delitem__(q[0], 'run'); dict.setdefault(q[0], 'run', cb)",
             "dict.clear(q[0]); dict.update(q[0], run=cb)",
             "q[0].clear(); q[0]['run'] = cb",
             "q[0].pop('run'); q[0].update(run=cb)",
@@ -9350,7 +9358,29 @@ class TestJITScriptDetector:
         assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == {"eval"}
         assert limits == {"jit_sequence_work_limit"}
 
-    @pytest.mark.parametrize("write", ["q[0].update(unknown)", "q[0][unknown] = len", "q[0].pop(unknown)"])
+    def test_mapping_init_and_setdefault_keep_existing_keys(self) -> None:
+        for callback, other in (("eval", "len"), ("len", "eval")):
+            setup = f"d = {{'run': {callback}}}; q = d.copy(); q.__init__(pad={other}); q.setdefault('run', {other})"
+            limits: set[str] = set()
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(
+                ast.parse(f"{setup}; q['run']('0')"), limits=limits
+            )
+            assert found == ({"eval"} if callback == "eval" else set())
+            assert not limits
+
+    @pytest.mark.parametrize(
+        "write",
+        [
+            "q[0].update(unknown)",
+            "q[0][unknown] = len",
+            "q[0].pop(unknown)",
+            "q[0].__init__(unknown)",
+            "dict.__ior__(q[0], unknown)",
+            "q[0].__setitem__(*unknown)",
+            "write = q[0].__init__; write(run=len)",
+            "getattr(q[0], 'update')(run=len)",
+        ],
+    )
     def test_uncertain_nested_copy_writes_drop_stale_callbacks(self, write: str) -> None:
         tree = ast.parse(f"d = {{'run': eval}}; q = [d.copy()]; {write}; q[0]['run']('0')")
         limits: set[str] = set()
