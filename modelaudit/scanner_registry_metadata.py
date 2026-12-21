@@ -448,8 +448,7 @@ SCANNER_REGISTRY_METADATA: dict[str, dict[str, Any]] = _with_scanner_defaults(
             # do not make selected remote scans download every extensionless object.
             "remote_excluded_extensions": [""],
             "priority": 7,
-            "dependencies": ["xgboost", "ubjson"],
-            "numpy_sensitive": True,
+            "dependencies": ["ubjson"],
         },
         "mxnet": {
             "class": "MXNetScanner",
