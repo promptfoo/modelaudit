@@ -10204,6 +10204,7 @@ class TestJITScriptDetector:
         "body",
         [
             "q=dict(run=p, other=(p:=[b,a])); q['run'].reverse(); q['run'][0]('0')",
+            "d={'run':a}; q=d.copy(); r={'run':b}; q.update(dict(r), pad=r.clear()); q['run']('0')",
             "q=[[*p], p.reverse()][0]; q[1]('0')",
             "q=[(*p,), p.reverse()][0]; q[1]('0')",
         ],

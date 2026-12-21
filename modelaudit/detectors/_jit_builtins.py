@@ -2666,7 +2666,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if not isinstance(node.ctx, ast.Load):
             return
         if isinstance(node.slice, ast.Slice):
-            self._snapshot_list_copy(node)
+            self._snapshot_container_copy(node)
         elif isinstance(node.value, ast.Name):
             # Later operands can change the list or dict after this read.
             slots = self._evaluated_callables[-1]
@@ -2674,14 +2674,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if self._lookup_container_identity(node.value.id) is not None:
                 slots[node] = _EvaluatedCallable(self._resolve_builtin(node), self._function_summary_for_node(node))
 
-    def _snapshot_list_copy(self, node: ast.expr) -> None:
+    def _snapshot_container_copy(self, node: ast.expr) -> None:
         # Save implicit copies like copy(): later expressions can change the source.
         identity = self._container_expression_identity(node)
         if identity is None and isinstance(node, ast.Tuple):
             identity = self._new_container_identity()
         if (
             identity is not None
-            and (isinstance(node, (ast.Subscript, ast.Tuple)) or identity in self.mutable_sequence_identities)
+            and (
+                isinstance(node, (ast.Subscript, ast.Tuple))
+                or identity in self.mutable_sequence_identities
+                or identity in self.mutable_mapping_identities
+            )
             and self._reserve_index_work(1)
         ):
             self._evaluated_calls[-1][node] = _CallBindings(
@@ -2708,10 +2712,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 )
         elif (
             _starred_sequence(node)
-            or (isinstance(node, ast.Call) and self._is_builtin_helper(node.func, "list"))
+            or (
+                isinstance(node, ast.Call)
+                and (self._is_builtin_helper(node.func, "list") or self._is_builtin_helper(node.func, "dict"))
+            )
             or (isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mult)))
         ):
-            self._snapshot_list_copy(node)
+            self._snapshot_container_copy(node)
 
     def _literal_slot(self, node: ast.Subscript, elements: list[ast.expr], index: int) -> str | None:
         # Calls may request a binding before the normal AST visit. Evaluate
