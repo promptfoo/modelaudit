@@ -1,5 +1,6 @@
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
@@ -27,9 +28,7 @@ use crate::opcode::{
     parse_opcode, ArgValue, ParseError, ParsedOpcode, STACK_GLOBAL_STRING_OPCODES,
 };
 use crate::options::{deadline_from_timeout, ScanOptions};
-use crate::policy::{
-    callable_severity, global_import_is_allowlisted, global_import_requires_review, global_severity,
-};
+use crate::policy::{callable_severity, global_import_is_allowlisted, global_severity};
 use crate::post_budget::post_budget_global_matches;
 use crate::report::{
     detail_bool, detail_dict_to_py, detail_string, detail_usize, notice_to_detail_value,
@@ -73,10 +72,9 @@ enum FormatFieldNumbering {
 }
 
 #[derive(Clone, Copy)]
-enum TrackedDictMutationKind {
-    SetItem,
-    SetDefault,
-    Update,
+enum TrackedDictTarget {
+    Stack,
+    Memo(i64),
 }
 
 type TrackedDictSnapshot = (Vec<(String, StackValue)>, Vec<StackValue>, bool);
@@ -170,78 +168,6 @@ struct RegexPatternSpec {
 const REGEX_FLAG_IGNORECASE: isize = 2;
 const REGEX_FLAG_MULTILINE: isize = 8;
 const REGEX_FLAG_DOTALL: isize = 16;
-
-const EXACT_ARITY_STDLIB_EAGER_ITERABLE_CONSUMERS: &[(&str, &str, usize, usize)] = &[
-    ("array", "array", 2, 1),
-    ("collections", "Counter", 1, 0),
-    ("collections", "OrderedDict", 1, 0),
-    ("collections", "UserDict", 1, 0),
-    ("collections", "UserList", 1, 0),
-    ("heapq", "nlargest", 2, 1),
-    ("heapq", "nlargest", 3, 1),
-    ("heapq", "nsmallest", 2, 1),
-    ("heapq", "nsmallest", 3, 1),
-    ("math", "fsum", 1, 0),
-    ("math", "prod", 1, 0),
-    ("statistics", "fmean", 1, 0),
-    ("statistics", "fmean", 2, 0),
-    ("statistics", "fmean", 2, 1),
-    ("statistics", "geometric_mean", 1, 0),
-    ("statistics", "harmonic_mean", 1, 0),
-    ("statistics", "harmonic_mean", 2, 0),
-    ("statistics", "harmonic_mean", 2, 1),
-    ("statistics", "mean", 1, 0),
-    ("statistics", "median", 1, 0),
-    ("statistics", "median_grouped", 1, 0),
-    ("statistics", "median_grouped", 2, 0),
-    ("statistics", "median_high", 1, 0),
-    ("statistics", "median_low", 1, 0),
-    ("statistics", "mode", 1, 0),
-    ("statistics", "multimode", 1, 0),
-    ("statistics", "quantiles", 1, 0),
-    ("statistics", "pstdev", 1, 0),
-    ("statistics", "pstdev", 2, 0),
-    ("statistics", "pvariance", 1, 0),
-    ("statistics", "pvariance", 2, 0),
-    ("statistics", "stdev", 1, 0),
-    ("statistics", "stdev", 2, 0),
-    ("statistics", "variance", 1, 0),
-    ("statistics", "variance", 2, 0),
-    ("weakref", "WeakKeyDictionary", 1, 0),
-    ("weakref", "WeakSet", 1, 0),
-    ("weakref", "WeakValueDictionary", 1, 0),
-];
-
-const EXACT_ARITY_ITERABLE_DESCRIPTOR_CONSUMERS: &[(&str, &str, usize, usize)] = &[
-    ("array", "array.extend", 2, 1),
-    ("builtins", "bytearray.__init__", 2, 1),
-    ("builtins", "bytearray.extend", 2, 1),
-    ("builtins", "dict.__init__", 2, 1),
-    ("builtins", "dict.fromkeys", 1, 0),
-    ("builtins", "dict.fromkeys", 2, 0),
-    ("builtins", "dict.update", 2, 1),
-    ("builtins", "list.__init__", 2, 1),
-    ("builtins", "list.extend", 2, 1),
-    ("builtins", "set.__init__", 2, 1),
-    ("collections", "ChainMap.update", 2, 1),
-    ("collections", "Counter.__init__", 2, 1),
-    ("collections", "Counter.subtract", 2, 1),
-    ("collections", "Counter.update", 2, 1),
-    ("collections", "defaultdict.__init__", 3, 2),
-    ("collections", "defaultdict.update", 2, 1),
-    ("collections", "deque.__init__", 2, 1),
-    ("collections", "deque.extend", 2, 1),
-    ("collections", "deque.extendleft", 2, 1),
-    ("collections", "OrderedDict.__init__", 2, 1),
-    ("collections", "OrderedDict.update", 2, 1),
-    ("collections", "UserDict.__init__", 2, 1),
-    ("collections", "UserDict.update", 2, 1),
-    ("collections", "UserList.__init__", 2, 1),
-    ("collections", "UserList.extend", 2, 1),
-    ("weakref", "WeakKeyDictionary.update", 2, 1),
-    ("weakref", "WeakSet.update", 2, 1),
-    ("weakref", "WeakValueDictionary.update", 2, 1),
-];
 
 enum LimitError {
     OpcodeBudgetExceeded,
@@ -524,6 +450,9 @@ struct ActiveFrame {
     position: usize,
     payload_start: usize,
     frame_len: usize,
+    // The initial byte-limit warning may be superseded by a more precise
+    // STOP/FRAME boundary. The two reports are append-only while a frame is active.
+    warning_indices: Option<(usize, usize)>,
 }
 
 enum MappingLookup<'a> {
@@ -725,7 +654,7 @@ impl<'a> ScanState<'a> {
                             )
                         })
                     {
-                        self.remove_oversized_frame_warning(&format!("{} (pos 0)", self.source));
+                        self.remove_oversized_frame_warning();
                     }
                     self.handle_parse_error(
                         ParseError::new("protocol 0 persistent ID must be ASCII"),
@@ -1350,19 +1279,15 @@ impl<'a> ScanState<'a> {
                     self.apply_setitems(values);
                 }
             }
-            "PUT" | "BINPUT" | "LONG_BINPUT" => {
+            "PUT" | "BINPUT" | "LONG_BINPUT" | "MEMOIZE" => {
                 if let Some(value) = self.stack.last().cloned() {
-                    if let Some(index) = opcode.arg.as_i64() {
-                        let value = self.with_memo_index(value, index);
-                        if !self.store_top_stack_value_in_memo(index, value, "memo_store") {
-                            self.replace_top_stack_value(StackValue::Other);
-                        }
-                    }
-                }
-            }
-            "MEMOIZE" => {
-                if let Some(value) = self.stack.last().cloned() {
-                    let index = self.next_public_memoize_index();
+                    let index = if opcode.name == "MEMOIZE" {
+                        self.next_public_memoize_index()
+                    } else if let Some(index) = opcode.arg.as_i64() {
+                        index
+                    } else {
+                        return;
+                    };
                     let value = self.with_memo_index(value, index);
                     if !self.store_top_stack_value_in_memo(index, value, "memo_store") {
                         self.replace_top_stack_value(StackValue::Other);
@@ -1660,22 +1585,18 @@ impl<'a> ScanState<'a> {
             .as_ref()
             .and_then(|value| stack_value_string(value, self.payload));
         if let Some(value) = value {
-            if let Some(key) = key {
-                self.record_top_tracked_dict_entry(key.as_ref(), value);
-            } else {
-                self.record_top_tracked_dict_unknown_key_value(value);
-            }
+            self.write_tracked_dict_entry(TrackedDictTarget::Stack, key, Cow::Owned(value));
         }
     }
 
     fn apply_setitems(&mut self, values: Vec<StackValue>) {
         let mut values = values.into_iter();
         while let (Some(key), Some(value)) = (values.next(), values.next()) {
-            if let Some(key) = stack_value_string(&key, self.payload) {
-                self.record_top_tracked_dict_entry(&key, value);
-            } else {
-                self.record_top_tracked_dict_unknown_key_value(value);
-            }
+            self.write_tracked_dict_entry(
+                TrackedDictTarget::Stack,
+                stack_value_string(&key, self.payload),
+                Cow::Owned(value),
+            );
         }
     }
 
@@ -1721,101 +1642,83 @@ impl<'a> ScanState<'a> {
         }
     }
 
-    fn record_top_tracked_dict_entry(&mut self, key: &str, value: StackValue) {
-        let memo_index = match self.stack.last() {
-            Some(StackValue::TrackedDict { memo_index, .. }) => *memo_index,
-            _ => return,
+    // SETITEM(S) can update a stack-local dictionary or a memo alias. Explicit
+    // method calls only persist changes to the memo, never to an unrelated stack top.
+    fn write_tracked_dict_entry(
+        &mut self,
+        target: TrackedDictTarget,
+        key: Option<String>,
+        value: Cow<'_, StackValue>,
+    ) {
+        let memo_index = match target {
+            TrackedDictTarget::Stack => match self.stack.last() {
+                Some(StackValue::TrackedDict { memo_index, .. }) => *memo_index,
+                _ => return,
+            },
+            TrackedDictTarget::Memo(index) => Some(index),
         };
-        if !Self::tracked_dict_value_is_security_relevant(&value) {
-            self.record_top_tracked_dict_shadow_entry(key, memo_index);
-            return;
-        }
-
-        let mut entry_budget_exhausted = false;
-        let Some(mut tracked_dict) = self.current_top_tracked_dict_value(memo_index) else {
+        let current = match memo_index {
+            Some(index) => self.memo.get(&index),
+            None => self.stack.last(),
+        };
+        let Some(mut dict) = current.cloned() else {
             return;
         };
-        if let StackValue::TrackedDict {
+        let StackValue::TrackedDict {
             entries,
+            unknown_key_values,
             unknown_key_values_overflowed,
             ..
-        } = &mut tracked_dict
-        {
-            if !Self::insert_tracked_dict_entry(entries, key.to_string(), value) {
-                *unknown_key_values_overflowed = true;
-                entry_budget_exhausted = true;
+        } = &mut dict
+        else {
+            // A later PUT may have replaced this memo slot.
+            return;
+        };
+
+        let mut exhausted = false;
+        let reason = match key {
+            None => {
+                Self::insert_tracked_dict_unknown_key_value(
+                    unknown_key_values,
+                    unknown_key_values_overflowed,
+                    value.into_owned(),
+                );
+                match target {
+                    TrackedDictTarget::Stack => "tracked_dict_unknown_key",
+                    TrackedDictTarget::Memo(_) => "tracked_dict_entry",
+                }
             }
+            Some(key) if !Self::tracked_dict_value_is_security_relevant(&value) => {
+                // Shadows invalidate earlier evidence, move to the end, and cost
+                // no optional evidence bytes even when the dictionary is full.
+                entries.retain(|(candidate, _)| candidate != &key);
+                if entries.len() < MAX_TRACKED_DICT_ENTRIES {
+                    entries.push((key, StackValue::Other));
+                } else {
+                    *unknown_key_values_overflowed = true;
+                }
+                "tracked_dict_shadow"
+            }
+            Some(key) => {
+                exhausted = !Self::insert_tracked_dict_entry(entries, key, value.into_owned());
+                *unknown_key_values_overflowed |= exhausted;
+                "tracked_dict_entry"
+            }
+        };
+
+        if let Some(index) = memo_index {
+            self.replace_memo_value(index, dict, reason);
+        } else {
+            self.replace_top_stack_value(dict);
         }
-        self.commit_top_tracked_dict_value(memo_index, tracked_dict, "tracked_dict_entry");
-        if entry_budget_exhausted {
-            self.mark_top_tracked_dict_entries_overflowed(memo_index);
+        if exhausted {
+            if matches!(target, TrackedDictTarget::Stack) {
+                self.mark_top_tracked_dict_entries_overflowed(memo_index);
+            }
             self.record_tracked_state_budget_exhausted(
                 "tracked_dict_entries",
                 MAX_TRACKED_DICT_ENTRIES + 1,
             );
-        }
-    }
-
-    fn record_top_tracked_dict_shadow_entry(&mut self, key: &str, memo_index: Option<i64>) {
-        let Some(mut tracked_dict) = self.current_top_tracked_dict_value(memo_index) else {
-            return;
-        };
-        if let StackValue::TrackedDict {
-            entries,
-            unknown_key_values_overflowed,
-            ..
-        } = &mut tracked_dict
-        {
-            entries.retain(|(candidate, _)| candidate != key);
-            if entries.len() < MAX_TRACKED_DICT_ENTRIES {
-                entries.push((key.to_string(), StackValue::Other));
-            } else {
-                *unknown_key_values_overflowed = true;
-            }
-        }
-        self.commit_top_tracked_dict_value(memo_index, tracked_dict, "tracked_dict_shadow");
-    }
-
-    fn record_top_tracked_dict_unknown_key_value(&mut self, value: StackValue) {
-        let memo_index = match self.stack.last() {
-            Some(StackValue::TrackedDict { memo_index, .. }) => *memo_index,
-            _ => return,
-        };
-        let Some(mut tracked_dict) = self.current_top_tracked_dict_value(memo_index) else {
-            return;
-        };
-        if let StackValue::TrackedDict {
-            unknown_key_values,
-            unknown_key_values_overflowed,
-            ..
-        } = &mut tracked_dict
-        {
-            Self::insert_tracked_dict_unknown_key_value(
-                unknown_key_values,
-                unknown_key_values_overflowed,
-                value,
-            );
-        }
-        self.commit_top_tracked_dict_value(memo_index, tracked_dict, "tracked_dict_unknown_key");
-    }
-
-    fn current_top_tracked_dict_value(&self, memo_index: Option<i64>) -> Option<StackValue> {
-        match memo_index {
-            Some(index) => self.memo.get(&index).cloned(),
-            None => self.stack.last().cloned(),
-        }
-    }
-
-    fn commit_top_tracked_dict_value(
-        &mut self,
-        memo_index: Option<i64>,
-        value: StackValue,
-        reason: &'static str,
-    ) {
-        if let Some(index) = memo_index {
-            self.replace_memo_value(index, value, reason);
-        } else {
-            self.replace_top_stack_value(value);
         }
     }
 
@@ -1939,9 +1842,9 @@ impl<'a> ScanState<'a> {
                     (callable, arguments, None, keyword_names)
                 }
                 "OBJ" => {
-                    let values = self.pop_to_mark();
-                    let callable_value = values.first().cloned();
-                    let argument_values = values.get(1..).map(|items| items.to_vec());
+                    let mut values = self.pop_to_mark().into_iter();
+                    let callable_value = values.next();
+                    let argument_values = callable_value.as_ref().map(|_| values.collect());
                     self.push_constructed_result(callable_value.as_ref());
                     (callable_value, argument_values, None, None)
                 }
@@ -1962,91 +1865,97 @@ impl<'a> ScanState<'a> {
                     )
                 }
                 "BUILD" => {
-                    let values = self.consume_top_operand_values(2, opcode.name);
-                    let callable_value = values.as_ref().and_then(|items| items.first()).cloned();
-                    let build_uses_slot_state = values
-                        .as_ref()
-                        .and_then(|items| Self::build_uses_slot_state(items.get(1)));
+                    let mut values = self
+                        .consume_top_operand_values(2, opcode.name)
+                        .into_iter()
+                        .flatten();
+                    let callable_value = values.next();
+                    let build_uses_slot_state = Self::build_uses_slot_state(values.next().as_ref());
                     (callable_value, None, build_uses_slot_state, None)
                 }
                 _ => (None, None, None, None),
             };
 
-        self.record_dynamic_type_callable_attribute_finding(
-            callable_value.as_ref(),
-            argument_values.as_deref(),
-            opcode.name,
-            position,
-        );
-        self.apply_callable_tracked_dict_mutation(
-            callable_value.as_ref(),
-            argument_values.as_deref(),
-        );
-        self.apply_dynamic_type_attribute_mutation(
-            callable_value.as_ref(),
-            argument_values.as_deref(),
-            opcode.name,
-            position,
-        );
-
-        let mut invocations = Vec::new();
-        if let Some(reference) = Self::invoked_reference(callable_value.as_ref(), opcode.name) {
-            invocations.push(CallableInvocation {
-                reference,
-                op_name: opcode.name,
-                opcode_position: position,
-                positional_arg_count: argument_values.as_ref().map(Vec::len),
-                build_uses_slot_state,
-                keyword_arg_names,
-                args: argument_values.as_deref().unwrap_or_default().to_vec(),
-            });
-        }
-        // Only these opcodes dispatch through the modeled global consumers.
-        let ("REDUCE" | "OBJ", Some(StackValue::Global(reference)), Some(arguments)) = (
-            opcode.name,
-            callable_value.as_ref(),
-            argument_values.as_deref(),
-        ) else {
-            return invocations;
+        // Model the call using borrowed operands, then move the arguments into
+        // its evidence. Callbacks follow their primary invocation in reports.
+        let mut invocations = match (callable_value.as_ref(), argument_values.as_deref()) {
+            (Some(StackValue::Global(reference)), Some(args)) if !reference.malformed => {
+                self.global_call_effects(reference, args, opcode.name, position)
+            }
+            _ => Vec::new(),
         };
-        if reference.malformed {
-            return invocations;
+        if let Some(reference) = Self::invoked_reference(callable_value.as_ref(), opcode.name) {
+            invocations.insert(
+                0,
+                CallableInvocation {
+                    reference,
+                    op_name: opcode.name,
+                    opcode_position: position,
+                    positional_arg_count: argument_values.as_ref().map(Vec::len),
+                    build_uses_slot_state,
+                    keyword_arg_names,
+                    args: argument_values.unwrap_or_default(),
+                },
+            );
         }
-        invocations.extend(self.protocol_dispatch_invocations(
-            reference,
-            arguments,
-            opcode.name,
-            position,
-        ));
-        invocations.extend(self.callback_dispatch_invocation(
-            reference,
-            arguments,
-            opcode.name,
-            position,
-        ));
-        invocations.extend(self.future_callback_invocations(
-            reference,
-            arguments,
-            opcode.name,
-            position,
-        ));
+        invocations
+    }
+
+    fn global_call_effects(
+        &mut self,
+        reference: &GlobalRef,
+        args: &[StackValue],
+        op: &'static str,
+        position: usize,
+    ) -> Vec<CallableInvocation> {
+        if let Some((name, namespace)) = Self::dynamic_type_fields(reference, args) {
+            let attributes = self.dynamic_type_callable_attributes(namespace);
+            if !attributes.is_empty() {
+                let name = stack_value_string(name, self.payload);
+                for attribute in attributes {
+                    self.add_dynamic_type_callable_attribute_finding(
+                        op,
+                        position,
+                        name.clone(),
+                        attribute,
+                    );
+                }
+            }
+        }
+        self.apply_callable_tracked_dict_mutation(reference, args);
+        if !matches!(op, "REDUCE" | "OBJ") {
+            return Vec::new();
+        }
+        if matches!(
+            (reference.module.as_str(), reference.name.as_str()),
+            (
+                "builtins" | "__builtin__" | "__builtins__",
+                "type.__setattr__"
+            )
+        ) {
+            self.apply_dynamic_type_attribute_mutation(args, op, position);
+        }
+
+        let mut calls = self.protocol_dispatch_invocations(reference, args, op, position);
+        calls.extend(self.callback_dispatch_invocation(reference, args, op, position));
+        calls.extend(self.future_callback_invocations(reference, args, op, position));
         if let Some(callable) =
-            Self::consumed_iterator_callable(&reference.module, &reference.name, arguments)
+            Self::consumed_iterator_callable(&reference.module, &reference.name, args)
         {
-            invocations.push(Self::zero_arg_invocation(callable, opcode.name, position));
+            calls.push(Self::zero_arg_invocation(callable, op, position));
         }
         if Self::is_defaultdict_factory_lookup(&reference.module, &reference.name) {
-            let key = arguments
+            let key = args
                 .get(1)
                 .and_then(|value| stack_value_string(value, self.payload));
-            invocations.extend(self.mapping_lookup_invocations(
-                arguments.first(),
+            calls.extend(self.mapping_lookup_invocations(
+                args.first(),
                 key.as_deref(),
-                opcode.name,
+                op,
                 position,
             ));
         }
-        invocations
+        calls
     }
 
     fn invoked_reference(
@@ -2130,39 +2039,6 @@ impl<'a> ScanState<'a> {
         Some(names)
     }
 
-    fn record_dynamic_type_callable_attribute_finding(
-        &mut self,
-        callable_value: Option<&StackValue>,
-        arguments: Option<&[StackValue]>,
-        op_name: &'static str,
-        position: usize,
-    ) {
-        let Some(arguments) = arguments else {
-            return;
-        };
-        let Some(arguments) = Self::dynamic_type_constructor_arguments(callable_value, arguments)
-        else {
-            return;
-        };
-        let [type_name_value, _, namespace] = arguments else {
-            return;
-        };
-        let attributes = self.dynamic_type_callable_attributes(namespace);
-        if attributes.is_empty() {
-            return;
-        }
-
-        let type_name = stack_value_string(type_name_value, self.payload);
-        for attribute in attributes {
-            self.add_dynamic_type_callable_attribute_finding(
-                op_name,
-                position,
-                type_name.clone(),
-                attribute,
-            );
-        }
-    }
-
     fn add_dynamic_type_callable_attribute_finding(
         &mut self,
         op_name: &'static str,
@@ -2174,30 +2050,24 @@ impl<'a> ScanState<'a> {
         let attribute_name = attribute
             .attribute_name
             .unwrap_or_else(|| "__dynamic__".to_string());
-        let callable_module = attribute
-            .callable
-            .as_ref()
-            .map_or(DetailValue::None, |callable| {
-                DetailValue::String(callable.module.clone())
-            });
-        let callable_name = attribute
-            .callable
-            .as_ref()
-            .map_or(DetailValue::None, |callable| {
-                DetailValue::String(callable.name.clone())
-            });
-        let callable_import_reference = attribute
-            .callable
-            .as_ref()
-            .map_or(DetailValue::None, |callable| {
-                DetailValue::String(callable.symbol())
-            });
-        let global_position = attribute
-            .callable
-            .as_ref()
-            .map_or(DetailValue::None, |callable| {
-                DetailValue::UInt(callable.position)
-            });
+        let (callable_module, callable_name, callable_import_reference, global_position) =
+            match attribute.callable {
+                Some(reference) => {
+                    let symbol = reference.symbol();
+                    (
+                        DetailValue::String(reference.module),
+                        DetailValue::String(reference.name),
+                        DetailValue::String(symbol),
+                        DetailValue::UInt(reference.position),
+                    )
+                }
+                None => (
+                    DetailValue::None,
+                    DetailValue::None,
+                    DetailValue::None,
+                    DetailValue::None,
+                ),
+            };
         self.add_finding(Finding {
             message: format!(
                 "Found {op_name} opcode constructing a dynamic type with callable attribute: {attribute_name}"
@@ -2237,44 +2107,29 @@ impl<'a> ScanState<'a> {
         });
     }
 
-    fn dynamic_type_constructor_arguments<'args>(
-        callable_value: Option<&StackValue>,
-        arguments: &'args [StackValue],
-    ) -> Option<&'args [StackValue]> {
-        let Some(StackValue::Global(reference)) = callable_value else {
-            return None;
-        };
-        if reference.malformed
-            || !matches!(
-                reference.module.as_str(),
-                "builtins" | "__builtin__" | "__builtins__"
-            )
-        {
-            return None;
+    // Both type(name, bases, namespace) and its explicit metaclass variants
+    // expose the name and namespace to the stack model and the finding reporter.
+    fn dynamic_type_fields<'b>(
+        reference: &GlobalRef,
+        args: &'b [StackValue],
+    ) -> Option<(&'b StackValue, &'b StackValue)> {
+        match args {
+            [name, _, namespace] if Self::is_builtin_type_reference(reference) => {
+                Some((name, namespace))
+            }
+            [StackValue::Global(base), name, _, namespace]
+                if matches!(
+                    (reference.module.as_str(), reference.name.as_str()),
+                    (
+                        "builtins" | "__builtin__" | "__builtins__",
+                        "type.__new__" | "type.__call__"
+                    )
+                ) && Self::is_builtin_type_reference(base) =>
+            {
+                Some((name, namespace))
+            }
+            _ => None,
         }
-        if arguments.len() == 3 && Self::is_builtin_type_reference(reference) {
-            return Some(arguments);
-        }
-        if reference.name == "type.__new__"
-            && arguments.len() == 4
-            && Self::is_builtin_type_value(arguments.first())
-        {
-            return Some(&arguments[1..]);
-        }
-        if reference.name == "type.__call__"
-            && arguments.len() == 4
-            && Self::is_builtin_type_value(arguments.first())
-        {
-            return Some(&arguments[1..]);
-        }
-        None
-    }
-
-    fn is_builtin_type_value(value: Option<&StackValue>) -> bool {
-        let Some(StackValue::Global(reference)) = value else {
-            return false;
-        };
-        Self::is_builtin_type_reference(reference)
     }
 
     fn is_builtin_type_reference(reference: &GlobalRef) -> bool {
@@ -2339,29 +2194,49 @@ impl<'a> ScanState<'a> {
         attributes
     }
 
-    fn apply_callable_tracked_dict_mutation(
-        &mut self,
-        callable_value: Option<&StackValue>,
-        arguments: Option<&[StackValue]>,
-    ) {
-        let Some(kind) = Self::tracked_dict_mutation_kind(callable_value) else {
+    fn apply_callable_tracked_dict_mutation(&mut self, reference: &GlobalRef, args: &[StackValue]) {
+        let [target, key, rest @ ..] = args else {
             return;
         };
-        let Some(arguments) = arguments else {
+        let Some(index) = Self::tracked_dict_memo_index(target) else {
             return;
         };
-        match (kind, arguments) {
-            (TrackedDictMutationKind::SetItem, [target, key, value]) => {
-                self.record_tracked_dict_mutation(target, key, value);
+        match (reference.module.as_str(), reference.name.as_str(), rest) {
+            ("operator" | "_operator", "ior", [])
+            | (
+                "builtins" | "__builtin__" | "__builtins__",
+                "dict.__init__" | "dict.update" | "dict.__ior__",
+                [],
+            ) => {
+                self.record_tracked_dict_update_mutation(index, key);
             }
-            (TrackedDictMutationKind::SetDefault, [target, key]) => {
-                self.record_tracked_dict_setdefault_mutation(target, key, None);
+            ("operator" | "_operator", "setitem", [value])
+            | ("builtins" | "__builtin__" | "__builtins__", "dict.__setitem__", [value]) => {
+                self.write_tracked_dict_entry(
+                    TrackedDictTarget::Memo(index),
+                    stack_value_string(key, self.payload),
+                    Cow::Borrowed(value),
+                );
             }
-            (TrackedDictMutationKind::SetDefault, [target, key, value]) => {
-                self.record_tracked_dict_setdefault_mutation(target, key, Some(value));
-            }
-            (TrackedDictMutationKind::Update, [target, source]) => {
-                self.record_tracked_dict_update_mutation(target, source);
+            ("builtins" | "__builtin__" | "__builtins__", "dict.setdefault", [] | [_]) => {
+                let key = stack_value_string(key, self.payload);
+                if let (Some(key), StackValue::TrackedDict { entries, .. }) =
+                    (&key, self.resolve_tracked_dict_alias(target))
+                {
+                    if entries.iter().any(|(candidate, _)| candidate == key) {
+                        return;
+                    }
+                }
+                let default = rest.first().map_or_else(
+                    || {
+                        Cow::Owned(StackValue::Primitive {
+                            type_name: "NoneType",
+                            repr: "None".to_string(),
+                        })
+                    },
+                    Cow::Borrowed,
+                );
+                self.write_tracked_dict_entry(TrackedDictTarget::Memo(index), key, default);
             }
             _ => {}
         }
@@ -2369,58 +2244,30 @@ impl<'a> ScanState<'a> {
 
     fn apply_dynamic_type_attribute_mutation(
         &mut self,
-        callable_value: Option<&StackValue>,
-        arguments: Option<&[StackValue]>,
+        args: &[StackValue],
         op_name: &'static str,
         position: usize,
     ) {
-        if !matches!(op_name, "REDUCE" | "OBJ") {
-            return;
-        }
-        let Some(StackValue::Global(reference)) = callable_value else {
-            return;
-        };
-        if !Self::is_type_setattr_reference(reference) {
-            return;
-        }
-        let Some([target, key, value]) = arguments else {
-            return;
-        };
+        let [target, key, value] = args else { return };
         let Some(type_name) = self.dynamic_type_name(target) else {
             return;
         };
 
         let callable = Self::callable_reference_from_value(Some(value));
-        let unresolved_value = callable.is_none();
-        let attribute = if let Some(key) = stack_value_string(key, self.payload) {
-            let key = key.to_ascii_lowercase();
-            if !is_suspicious_magic_method(&key) {
-                return;
-            }
-            DynamicTypeCallableAttribute {
-                attribute_name: Some(key),
-                callable,
-                unknown_key_values_overflowed: unresolved_value,
-            }
-        } else {
-            DynamicTypeCallableAttribute {
-                attribute_name: None,
-                callable,
-                unknown_key_values_overflowed: unresolved_value,
-            }
+        let attribute_name =
+            stack_value_string(key, self.payload).map(|key| key.to_ascii_lowercase());
+        if attribute_name
+            .as_deref()
+            .is_some_and(|key| !is_suspicious_magic_method(key))
+        {
+            return;
+        }
+        let attribute = DynamicTypeCallableAttribute {
+            attribute_name,
+            unknown_key_values_overflowed: callable.is_none(),
+            callable,
         };
         self.add_dynamic_type_callable_attribute_finding(op_name, position, type_name, attribute);
-    }
-
-    fn is_type_setattr_reference(reference: &GlobalRef) -> bool {
-        !reference.malformed
-            && matches!(
-                (reference.module.as_str(), reference.name.as_str()),
-                (
-                    "builtins" | "__builtin__" | "__builtins__",
-                    "type.__setattr__"
-                )
-            )
     }
 
     fn dynamic_type_name(&self, value: &StackValue) -> Option<Option<String>> {
@@ -2443,119 +2290,7 @@ impl<'a> ScanState<'a> {
         Some(type_name.clone())
     }
 
-    fn tracked_dict_mutation_kind(
-        callable_value: Option<&StackValue>,
-    ) -> Option<TrackedDictMutationKind> {
-        let Some(StackValue::Global(reference)) = callable_value else {
-            return None;
-        };
-        if reference.malformed {
-            return None;
-        }
-        match (reference.module.as_str(), reference.name.as_str()) {
-            ("operator" | "_operator", "setitem") => Some(TrackedDictMutationKind::SetItem),
-            ("operator" | "_operator", "ior") => Some(TrackedDictMutationKind::Update),
-            ("builtins" | "__builtin__" | "__builtins__", "dict.__setitem__") => {
-                Some(TrackedDictMutationKind::SetItem)
-            }
-            ("builtins" | "__builtin__" | "__builtins__", "dict.setdefault") => {
-                Some(TrackedDictMutationKind::SetDefault)
-            }
-            (
-                "builtins" | "__builtin__" | "__builtins__",
-                "dict.__init__" | "dict.update" | "dict.__ior__",
-            ) => Some(TrackedDictMutationKind::Update),
-            _ => None,
-        }
-    }
-
-    fn record_tracked_dict_mutation(
-        &mut self,
-        target: &StackValue,
-        key: &StackValue,
-        value: &StackValue,
-    ) {
-        if let Some(index) = Self::tracked_dict_memo_index(target) {
-            self.write_tracked_dict_entry(
-                index,
-                stack_value_string(key, self.payload),
-                Some(value),
-            );
-        }
-    }
-
-    fn record_tracked_dict_setdefault_mutation(
-        &mut self,
-        target: &StackValue,
-        key: &StackValue,
-        value: Option<&StackValue>,
-    ) {
-        let Some(index) = Self::tracked_dict_memo_index(target) else {
-            return;
-        };
-        let key = stack_value_string(key, self.payload);
-        if key.as_ref().is_some_and(|key| {
-            matches!(self.resolve_tracked_dict_alias(target), StackValue::TrackedDict { entries, .. }
-                if entries.iter().any(|(candidate, _)| candidate == key))
-        }) {
-            return;
-        }
-        self.write_tracked_dict_entry(index, key, value);
-    }
-
-    fn write_tracked_dict_entry(
-        &mut self,
-        memo_index: i64,
-        key: Option<String>,
-        value: Option<&StackValue>,
-    ) {
-        if let Some(key) = key.as_deref() {
-            if !value.is_some_and(Self::tracked_dict_value_is_security_relevant) {
-                self.record_top_tracked_dict_shadow_entry(key, Some(memo_index));
-                return;
-            }
-        }
-        let Some(mut tracked_dict) = self.memo.get(&memo_index).cloned() else {
-            return;
-        };
-        let mut entry_budget_exhausted = false;
-        if let StackValue::TrackedDict {
-            entries,
-            unknown_key_values,
-            unknown_key_values_overflowed,
-            ..
-        } = &mut tracked_dict
-        {
-            let value = value.cloned().unwrap_or_else(|| StackValue::Primitive {
-                type_name: "NoneType",
-                repr: "None".to_string(),
-            });
-            if let Some(key) = key {
-                if !Self::insert_tracked_dict_entry(entries, key, value) {
-                    *unknown_key_values_overflowed = true;
-                    entry_budget_exhausted = true;
-                }
-            } else {
-                Self::insert_tracked_dict_unknown_key_value(
-                    unknown_key_values,
-                    unknown_key_values_overflowed,
-                    value,
-                );
-            }
-        }
-        self.replace_memo_value(memo_index, tracked_dict, "tracked_dict_entry");
-        if entry_budget_exhausted {
-            self.record_tracked_state_budget_exhausted(
-                "tracked_dict_entries",
-                MAX_TRACKED_DICT_ENTRIES + 1,
-            );
-        }
-    }
-
-    fn record_tracked_dict_update_mutation(&mut self, target: &StackValue, source: &StackValue) {
-        let Some(memo_index) = Self::tracked_dict_memo_index(target) else {
-            return;
-        };
+    fn record_tracked_dict_update_mutation(&mut self, memo_index: i64, source: &StackValue) {
         let Some((source_entries, source_unknown_key_values, source_overflowed)) =
             self.tracked_dict_snapshot(source)
         else {
@@ -3837,136 +3572,55 @@ impl<'a> ScanState<'a> {
         })
     }
 
+    // Match the callable and its positional shape together. Some consumers require
+    // an iterator itself, while others also propagate callbacks from itertools.tee.
     fn consumed_iterator_callable<'b>(
         module: &str,
         name: &str,
         arguments: &'b [StackValue],
     ) -> Option<&'b GlobalRef> {
-        Self::eager_call_iterator_consumed_callable(module, name, arguments)
-            .or_else(|| {
-                Self::itertools_eager_call_iterator_consumed_callable(module, name, arguments)
-            })
-            .or_else(|| Self::stdlib_eager_call_iterator_consumed_callable(module, name, arguments))
-            .or_else(|| Self::builtin_iterable_consumed_callable(module, name, arguments))
-            .or_else(|| Self::method_descriptor_iterable_consumed_callable(module, name, arguments))
-            .or_else(|| Self::operator_sequence_search_consumed_callable(module, name, arguments))
-            .or_else(|| Self::operator_protocol_consumed_callable(module, name, arguments))
-            .or_else(|| {
-                if !Self::is_next_call_iterator_consumer(module, name)
-                    || !(1..=2).contains(&arguments.len())
-                {
-                    return None;
-                }
-                let StackValue::CallIterator { callable } = arguments.first()? else {
-                    return None;
-                };
-                Some(callable)
-            })
-    }
-
-    fn eager_call_iterator_consumed_callable<'b>(
-        module: &str,
-        name: &str,
-        arguments: &'b [StackValue],
-    ) -> Option<&'b GlobalRef> {
-        if Self::is_single_arg_eager_call_iterator_consumer(module, name) {
-            let [StackValue::CallIterator { callable }] = arguments else {
-                return None;
-            };
-            return Some(callable);
-        }
-        if !Self::is_deque_call_iterator_consumer(module, name)
-            || !(1..=2).contains(&arguments.len())
-        {
-            return None;
-        }
-        match arguments.first() {
-            Some(StackValue::CallIterator { callable }) => Some(callable),
-            _ => None,
-        }
-    }
-
-    fn is_single_arg_eager_call_iterator_consumer(module: &str, name: &str) -> bool {
-        matches!(
-            (module, name),
+        let module = match module {
+            "__builtin__" | "__builtins__" => "builtins",
+            "_operator" => "operator",
+            other => other,
+        };
+        let input = match (module, name, arguments) {
             (
-                "builtins" | "__builtin__" | "__builtins__",
-                "dict" | "frozenset" | "list" | "set" | "tuple"
+                "builtins",
+                "all" | "any" | "bytearray" | "bytes" | "dict" | "frozenset" | "list" | "max"
+                | "min" | "set" | "sorted" | "tuple",
+                [value],
             )
-        )
-    }
-
-    fn is_deque_call_iterator_consumer(module: &str, name: &str) -> bool {
-        matches!((module, name), ("collections", "deque"))
-    }
-
-    fn itertools_eager_call_iterator_consumed_callable<'b>(
-        module: &str,
-        name: &str,
-        arguments: &'b [StackValue],
-    ) -> Option<&'b GlobalRef> {
-        if module != "itertools" {
-            return None;
-        }
-        match name {
-            "product" if !arguments.is_empty() => {
-                arguments.iter().find_map(Self::call_iterator_callable_ref)
+            | ("builtins", "sum" | "next", [value] | [value, _])
+            | ("collections", "deque", [value] | [value, _]) => {
+                return Self::direct_iterator_callable(value)
             }
-            "permutations" if (1..=2).contains(&arguments.len()) => {
-                arguments.first().and_then(Self::call_iterator_callable_ref)
-            }
-            "combinations" | "combinations_with_replacement" if arguments.len() == 2 => {
-                arguments.first().and_then(Self::call_iterator_callable_ref)
-            }
-            _ => None,
-        }
-    }
-
-    fn stdlib_eager_call_iterator_consumed_callable<'b>(
-        module: &str,
-        name: &str,
-        arguments: &'b [StackValue],
-    ) -> Option<&'b GlobalRef> {
-        Self::exact_arity_consumed_callable(
-            EXACT_ARITY_STDLIB_EAGER_ITERABLE_CONSUMERS,
-            module,
-            name,
-            arguments,
-        )
-    }
-
-    fn builtin_iterable_consumed_callable<'b>(
-        module: &str,
-        name: &str,
-        arguments: &'b [StackValue],
-    ) -> Option<&'b GlobalRef> {
-        if !matches!(module, "builtins" | "__builtin__" | "__builtins__") {
-            return None;
-        }
-        if Self::builtin_iterable_consumer_arity_matches(name, arguments.len()) {
-            if let Some(StackValue::CallIterator { callable }) = arguments.first() {
-                return Some(callable);
-            }
-        }
-        Self::builtin_join_consumed_callable(name, arguments)
-    }
-
-    fn method_descriptor_iterable_consumed_callable<'b>(
-        module: &str,
-        name: &str,
-        arguments: &'b [StackValue],
-    ) -> Option<&'b GlobalRef> {
-        if let Some(callable) = Self::exact_arity_consumed_callable(
-            EXACT_ARITY_ITERABLE_DESCRIPTOR_CONSUMERS,
-            module,
-            name,
-            arguments,
-        ) {
-            return Some(callable);
-        }
-        match (module, name) {
             (
-                "builtins" | "__builtin__" | "__builtins__",
+                "builtins",
+                "str.join",
+                [StackValue::Text { .. } | StackValue::TextSpan { .. }, value],
+            ) => {
+                return Self::direct_iterator_callable(value);
+            }
+            ("builtins", "bytes.join", [separator, value])
+                if matches!(separator, StackValue::Bytes { .. })
+                    || Self::is_constructed_builtin(separator, "bytes") =>
+            {
+                return Self::direct_iterator_callable(value);
+            }
+            ("builtins", "bytearray.join", [separator, value])
+                if Self::is_constructed_builtin(separator, "bytearray") =>
+            {
+                return Self::direct_iterator_callable(value);
+            }
+
+            // Check eligible inputs in order, recording only the first callback.
+            ("itertools", "product", _)
+            | ("statistics", "fmean" | "harmonic_mean", [_] | [_, _]) => {
+                return arguments.iter().find_map(Self::call_iterator_callable_ref);
+            }
+            (
+                "builtins",
                 "frozenset.difference"
                 | "frozenset.intersection"
                 | "frozenset.isdisjoint"
@@ -3981,199 +3635,131 @@ impl<'a> ScanState<'a> {
                 | "set.symmetric_difference_update"
                 | "set.union"
                 | "set.update",
-            ) if arguments.len() >= 2 => arguments
-                .iter()
-                .skip(1)
-                .find_map(Self::call_iterator_callable_ref),
-            _ => None,
-        }
-    }
-
-    fn exact_arity_consumed_callable<'b>(
-        consumers: &[(&str, &str, usize, usize)],
-        module: &str,
-        name: &str,
-        arguments: &'b [StackValue],
-    ) -> Option<&'b GlobalRef> {
-        consumers
-            .iter()
-            .filter(|(consumer_module, consumer_name, arity, _)| {
-                Self::consumer_module_matches(module, consumer_module)
-                    && *consumer_name == name
-                    && *arity == arguments.len()
-            })
-            .find_map(|(_, _, _, consumed_arg_index)| {
-                arguments
-                    .get(*consumed_arg_index)
-                    .and_then(Self::call_iterator_callable_ref)
-            })
-    }
-
-    fn consumer_module_matches(module: &str, expected: &str) -> bool {
-        if expected == "builtins" {
-            matches!(module, "builtins" | "__builtin__" | "__builtins__")
-        } else {
-            module == expected
-        }
-    }
-
-    fn operator_sequence_search_consumed_callable<'b>(
-        module: &str,
-        name: &str,
-        arguments: &'b [StackValue],
-    ) -> Option<&'b GlobalRef> {
-        if !matches!(module, "operator" | "_operator")
-            || !matches!(name, "contains" | "countOf" | "indexOf")
-            || arguments.len() != 2
-        {
-            return None;
-        }
-        arguments.first().and_then(Self::call_iterator_callable_ref)
-    }
-
-    fn operator_protocol_consumed_callable<'b>(
-        module: &str,
-        name: &str,
-        arguments: &'b [StackValue],
-    ) -> Option<&'b GlobalRef> {
-        if !matches!(module, "operator" | "_operator") {
-            return None;
-        }
-        match name {
-            "iadd" if arguments.len() == 2 => {
-                if !Self::is_operator_sequence_add_receiver(arguments.first()) {
-                    return None;
-                }
-                arguments.get(1).and_then(Self::call_iterator_callable_ref)
+                [_, inputs @ ..],
+            ) => {
+                return inputs.iter().find_map(Self::call_iterator_callable_ref);
             }
-            "iconcat" if arguments.len() == 2 => {
-                if !Self::is_operator_sequence_concat_receiver(arguments.first()) {
-                    return None;
-                }
-                arguments.get(1).and_then(Self::call_iterator_callable_ref)
-            }
-            "ior" if arguments.len() == 2 => {
-                if !Self::is_operator_mapping_update_receiver(arguments.first()) {
-                    return None;
-                }
-                arguments.get(1).and_then(Self::call_iterator_callable_ref)
-            }
-            "setitem" if arguments.len() == 3 => {
-                if !Self::is_operator_slice_assignment_receiver(arguments.first())
-                    || !Self::is_constructed_builtin_instance(arguments.get(1), "slice")
-                {
-                    return None;
-                }
-                arguments.get(2).and_then(Self::call_iterator_callable_ref)
-            }
-            _ => None,
-        }
-    }
 
-    fn builtin_iterable_consumer_arity_matches(name: &str, argument_count: usize) -> bool {
-        match name {
-            "all" | "any" | "max" | "min" | "sorted" => argument_count == 1,
-            "bytearray" | "bytes" => argument_count == 1,
-            "sum" => (1..=2).contains(&argument_count),
-            _ => false,
-        }
-    }
+            ("operator", "contains" | "countOf" | "indexOf", [value, _])
+            | ("itertools", "permutations", [value] | [value, _])
+            | ("itertools", "combinations" | "combinations_with_replacement", [value, _])
+            | ("collections", "Counter" | "OrderedDict" | "UserDict" | "UserList", [value])
+            | ("math", "fsum" | "prod", [value])
+            | (
+                "statistics",
+                "geometric_mean" | "mean" | "median" | "median_high" | "median_low" | "mode"
+                | "multimode" | "quantiles",
+                [value],
+            )
+            | (
+                "statistics",
+                "median_grouped" | "pstdev" | "pvariance" | "stdev" | "variance",
+                [value] | [value, _],
+            )
+            | ("weakref", "WeakKeyDictionary" | "WeakSet" | "WeakValueDictionary", [value])
+            | ("builtins", "dict.fromkeys", [value] | [value, _]) => value,
 
-    fn builtin_join_consumed_callable<'b>(
-        name: &str,
-        arguments: &'b [StackValue],
-    ) -> Option<&'b GlobalRef> {
-        if arguments.len() != 2 {
-            return None;
-        }
-        let receiver = arguments.first();
-        let receiver_matches = match name {
-            "str.join" => matches!(
-                receiver,
-                Some(StackValue::Text { .. } | StackValue::TextSpan { .. })
-            ),
-            "bytes.join" => Self::is_bytes_like_argument(receiver),
-            "bytearray.join" => Self::is_constructed_builtin_instance(receiver, "bytearray"),
-            _ => false,
+            ("array", "array" | "array.extend", [_, value])
+            | ("heapq", "nlargest" | "nsmallest", [_, value] | [_, value, _])
+            | (
+                "builtins",
+                "bytearray.__init__" | "bytearray.extend" | "dict.__init__" | "dict.update"
+                | "list.__init__" | "list.extend" | "set.__init__",
+                [_, value],
+            )
+            | (
+                "collections",
+                "ChainMap.update"
+                | "Counter.__init__"
+                | "Counter.subtract"
+                | "Counter.update"
+                | "defaultdict.update"
+                | "deque.__init__"
+                | "deque.extend"
+                | "deque.extendleft"
+                | "OrderedDict.__init__"
+                | "OrderedDict.update"
+                | "UserDict.__init__"
+                | "UserDict.update"
+                | "UserList.__init__"
+                | "UserList.extend",
+                [_, value],
+            )
+            | (
+                "weakref",
+                "WeakKeyDictionary.update" | "WeakSet.update" | "WeakValueDictionary.update",
+                [_, value],
+            )
+            | ("collections", "defaultdict.__init__", [_, _, value]) => value,
+
+            ("operator", "iadd" | "iconcat" | "ior", [receiver, value])
+                if Self::operator_consumes_iterator(name, receiver) =>
+            {
+                value
+            }
+            ("operator", "setitem", [receiver, index, value])
+                if Self::operator_consumes_iterator(name, receiver)
+                    && Self::is_constructed_builtin(index, "slice") =>
+            {
+                value
+            }
+            _ => return None,
         };
-        if !receiver_matches {
-            return None;
-        }
-        match arguments.get(1) {
-            Some(StackValue::CallIterator { callable }) => Some(callable),
+        Self::call_iterator_callable_ref(input)
+    }
+
+    fn direct_iterator_callable(value: &StackValue) -> Option<&GlobalRef> {
+        match value {
+            StackValue::CallIterator { callable } => Some(callable),
             _ => None,
         }
     }
 
-    fn is_bytes_like_argument(value: Option<&StackValue>) -> bool {
-        matches!(value, Some(StackValue::Bytes { .. }))
-            || Self::is_constructed_builtin_instance(value, "bytes")
+    fn is_constructed_builtin(value: &StackValue, name: &str) -> bool {
+        matches!(value, StackValue::Constructed { reference, .. }
+            if !reference.malformed && reference.name == name &&
+            matches!(reference.module.as_str(), "builtins" | "__builtin__" | "__builtins__"))
     }
 
-    fn is_constructed_builtin_instance(value: Option<&StackValue>, name: &str) -> bool {
-        match value {
-            Some(StackValue::Constructed { reference, .. }) if !reference.malformed => {
+    fn operator_consumes_iterator(name: &str, receiver: &StackValue) -> bool {
+        // The same operator dispatches differently for sequences and mappings.
+        let collection = match receiver {
+            StackValue::Constructed { reference, .. }
+            | StackValue::MappingWrapper { reference, .. }
+                if !reference.malformed && reference.module == "collections" =>
+            {
+                Some(reference.name.as_str())
+            }
+            _ => None,
+        };
+        match name {
+            "iadd" | "iconcat" | "setitem" => {
                 matches!(
-                    reference.module.as_str(),
-                    "builtins" | "__builtin__" | "__builtins__"
-                ) && reference.name == name
+                    receiver,
+                    StackValue::Primitive {
+                        type_name: "list",
+                        ..
+                    }
+                ) || Self::is_constructed_builtin(receiver, "list")
+                    || (name != "setitem" && collection == Some("deque"))
+                    || (name != "iconcat" && collection == Some("UserList"))
+                    || (name == "setitem" && Self::is_constructed_builtin(receiver, "bytearray"))
+            }
+            "ior" => {
+                matches!(
+                    receiver,
+                    StackValue::Primitive {
+                        type_name: "dict",
+                        ..
+                    } | StackValue::TrackedDict { .. }
+                ) || Self::is_constructed_builtin(receiver, "dict")
+                    || matches!(
+                        collection,
+                        Some("ChainMap" | "defaultdict" | "OrderedDict" | "UserDict")
+                    )
             }
             _ => false,
         }
-    }
-
-    fn is_builtin_container_argument(value: Option<&StackValue>, name: &str) -> bool {
-        matches!(
-            value,
-            Some(StackValue::Primitive { type_name, .. }) if *type_name == name
-        ) || (name == "dict" && matches!(value, Some(StackValue::TrackedDict { .. })))
-            || Self::is_constructed_builtin_instance(value, name)
-    }
-
-    fn is_constructed_stdlib_instance(
-        value: Option<&StackValue>,
-        module: &str,
-        name: &str,
-    ) -> bool {
-        match value {
-            Some(
-                StackValue::Constructed { reference, .. }
-                | StackValue::MappingWrapper { reference, .. },
-            ) if !reference.malformed => reference.module == module && reference.name == name,
-            _ => false,
-        }
-    }
-
-    fn is_operator_sequence_add_receiver(value: Option<&StackValue>) -> bool {
-        Self::is_builtin_container_argument(value, "list")
-            || Self::is_constructed_stdlib_instance(value, "collections", "deque")
-            || Self::is_constructed_stdlib_instance(value, "collections", "UserList")
-    }
-
-    fn is_operator_sequence_concat_receiver(value: Option<&StackValue>) -> bool {
-        Self::is_builtin_container_argument(value, "list")
-            || Self::is_constructed_stdlib_instance(value, "collections", "deque")
-    }
-
-    fn is_operator_slice_assignment_receiver(value: Option<&StackValue>) -> bool {
-        Self::is_builtin_container_argument(value, "list")
-            || Self::is_constructed_builtin_instance(value, "bytearray")
-            || Self::is_constructed_stdlib_instance(value, "collections", "UserList")
-    }
-
-    fn is_operator_mapping_update_receiver(value: Option<&StackValue>) -> bool {
-        Self::is_builtin_container_argument(value, "dict")
-            || Self::is_constructed_stdlib_instance(value, "collections", "ChainMap")
-            || Self::is_constructed_stdlib_instance(value, "collections", "defaultdict")
-            || Self::is_constructed_stdlib_instance(value, "collections", "OrderedDict")
-            || Self::is_constructed_stdlib_instance(value, "collections", "UserDict")
-    }
-
-    fn is_next_call_iterator_consumer(module: &str, name: &str) -> bool {
-        matches!(
-            (module, name),
-            ("builtins" | "__builtin__" | "__builtins__", "next")
-        )
     }
 
     fn is_defaultdict_factory_lookup(module: &str, name: &str) -> bool {
@@ -4366,13 +3952,21 @@ impl<'a> ScanState<'a> {
             ("builtins", "iter", [callback, _]) | ("tokenize", "generate_tokens", [callback]) => {
                 Self::callable_reference_from_value(Some(callback))
             }
-            ("builtins", _, _) => {
-                Self::builtins_lazy_call_iterator_wrapper_callable(name, arguments)
+            ("builtins", "iter", [input])
+            | ("builtins", "enumerate", [input] | [input, _])
+            | ("itertools", "cycle" | "pairwise", [input])
+            | ("itertools", "batched", [input, _] | [input, _, _])
+            | ("itertools", "islice", [input, _] | [input, _, _] | [input, _, _, _]) => {
+                Self::call_iterator_callable(input)
             }
-            ("itertools", _, _) => {
-                Self::itertools_lazy_call_iterator_wrapper_callable(name, arguments)
+            ("builtins", "zip", _)
+            | ("itertools", "chain" | "zip_longest", _)
+            | ("itertools", "compress", [_, _])
+            | ("heapq", "merge", _) => arguments.iter().find_map(Self::call_iterator_callable),
+            ("itertools", "chain.from_iterable", [StackValue::Tuple(items)]) => {
+                items.iter().find_map(Self::call_iterator_callable)
             }
-            ("heapq", "merge", [_, ..]) => arguments.iter().find_map(Self::call_iterator_callable),
+            ("itertools", "chain.from_iterable", [input]) => Self::call_iterator_callable(input),
             _ => None,
         };
         if let Some(callable) = iterator_callable {
@@ -4426,12 +4020,9 @@ impl<'a> ScanState<'a> {
                 .resolved
                 .map(StackValue::Global),
             _ => {
-                let constructor_arguments =
-                    Self::dynamic_type_constructor_arguments(values.first(), arguments)?;
+                let (name, _) = Self::dynamic_type_fields(reference, arguments)?;
                 Some(StackValue::DynamicType {
-                    type_name: constructor_arguments
-                        .first()
-                        .and_then(|value| stack_value_string(value, self.payload)),
+                    type_name: stack_value_string(name, self.payload),
                     memo_index: None,
                 })
             }
@@ -4482,53 +4073,6 @@ impl<'a> ScanState<'a> {
         })
     }
 
-    fn builtins_lazy_call_iterator_wrapper_callable(
-        name: &str,
-        arguments: &[StackValue],
-    ) -> Option<GlobalRef> {
-        match name {
-            "iter" if arguments.len() == 1 => {
-                arguments.first().and_then(Self::call_iterator_callable)
-            }
-            "enumerate" if (1..=2).contains(&arguments.len()) => {
-                arguments.first().and_then(Self::call_iterator_callable)
-            }
-            "zip" => arguments.iter().find_map(Self::call_iterator_callable),
-            _ => None,
-        }
-    }
-
-    fn itertools_lazy_call_iterator_wrapper_callable(
-        name: &str,
-        arguments: &[StackValue],
-    ) -> Option<GlobalRef> {
-        match name {
-            "batched" if (2..=3).contains(&arguments.len()) => {
-                arguments.first().and_then(Self::call_iterator_callable)
-            }
-            "chain" => arguments.iter().find_map(Self::call_iterator_callable),
-            "compress" if arguments.len() == 2 => {
-                arguments.iter().find_map(Self::call_iterator_callable)
-            }
-            "cycle" if arguments.len() == 1 => {
-                arguments.first().and_then(Self::call_iterator_callable)
-            }
-            "islice" if (2..=4).contains(&arguments.len()) => {
-                arguments.first().and_then(Self::call_iterator_callable)
-            }
-            "pairwise" if arguments.len() == 1 => {
-                arguments.first().and_then(Self::call_iterator_callable)
-            }
-            "zip_longest" if !arguments.is_empty() => {
-                arguments.iter().find_map(Self::call_iterator_callable)
-            }
-            "chain.from_iterable" if arguments.len() == 1 => arguments
-                .first()
-                .and_then(Self::call_iterator_callable_or_tuple_item),
-            _ => None,
-        }
-    }
-
     fn call_iterator_callable(value: &StackValue) -> Option<GlobalRef> {
         Self::call_iterator_callable_ref(value).cloned()
     }
@@ -4539,13 +4083,6 @@ impl<'a> ScanState<'a> {
             | StackValue::CallIteratorTuple { callable, .. } => Some(callable),
             _ => None,
         }
-    }
-
-    fn call_iterator_callable_or_tuple_item(value: &StackValue) -> Option<GlobalRef> {
-        Self::call_iterator_callable(value).or_else(|| match value {
-            StackValue::Tuple(items) => items.iter().find_map(Self::call_iterator_callable),
-            _ => None,
-        })
     }
 
     fn tee_item_count(arguments: &[StackValue]) -> Option<usize> {
@@ -5549,7 +5086,9 @@ impl<'a> ScanState<'a> {
         let details = global_ref_details(reference, symbol.clone(), op_name, "position", None);
         let mut import_reference_details = details.clone();
         import_reference_details.push(("is_dangerous", DetailValue::Bool(is_dangerous)));
-        if !is_dangerous && global_import_is_allowlisted(&reference.module, &reference.name) {
+        let allowlisted =
+            !is_dangerous && global_import_is_allowlisted(&reference.module, &reference.name);
+        if allowlisted {
             import_reference_details
                 .push(("requires_origin_verification", DetailValue::Bool(true)));
         }
@@ -5586,7 +5125,7 @@ impl<'a> ScanState<'a> {
             return;
         }
 
-        if global_import_requires_review(&reference.module, &reference.name) {
+        if !allowlisted {
             self.push_non_allowlisted_global_import((symbol, reference.position, details));
         }
     }
@@ -5996,14 +5535,6 @@ impl<'a> ScanState<'a> {
         });
     }
 
-    fn rebuild_seen_notice_keys(&mut self) {
-        self.seen_notice_keys = self.notices.iter().map(Notice::dedupe_key).collect();
-    }
-
-    fn rebuild_seen_finding_keys(&mut self) {
-        self.seen_finding_keys = self.findings.iter().map(Finding::dedupe_key).collect();
-    }
-
     fn record_structural_opcode(&mut self, opcode: &ParsedOpcode, position: usize) {
         self.record_frame_boundary_opcode(opcode, position);
         if opcode.name != "PROTO" {
@@ -6071,147 +5602,100 @@ impl<'a> ScanState<'a> {
         }
     }
 
-    fn record_oversized_frame_notice(&mut self, opcode: &ParsedOpcode, position: usize) {
-        let ArgValue::UInt(frame_len) = &opcode.arg else {
-            return;
-        };
-        let remaining_bytes = self.payload.len().saturating_sub(opcode.next);
-        if *frame_len <= remaining_bytes {
-            return;
-        }
-
-        let details = vec![
-            ("position", DetailValue::UInt(position)),
-            ("stream_offset", DetailValue::UInt(self.stream_start_offset)),
-            ("frame_length", DetailValue::UInt(*frame_len)),
-            ("remaining_bytes", DetailValue::UInt(remaining_bytes)),
-        ];
-
-        self.add_finding(Finding {
-            message: "Pickle FRAME length exceeds remaining stream bytes".to_string(),
-            severity: "warning",
-            location: Some(format!("{} (pos {})", self.source, position)),
-            rule_code: Some("STRUCTURAL_TAMPER"),
-            details: {
-                let mut finding_details = vec![(
-                    "tamper_type",
-                    DetailValue::String("oversized_frame".to_string()),
-                )];
-                finding_details.extend(details.clone());
-                finding_details
-            },
-            why: Some(
-                "A FRAME length that extends past the available pickle bytes indicates malformed or tampered serialization and can expose parser-differential behavior.",
-            ),
-        });
-
-        self.add_notice(Notice {
-            message: "Pickle FRAME declares more bytes than remain in the stream".to_string(),
-            severity: "info",
-            location: Some(format!("{} (pos {})", self.source, position)),
-            code: Some("oversized_frame"),
-            details,
-        });
-    }
-
     fn record_frame_boundary_opcode(&mut self, opcode: &ParsedOpcode, position: usize) {
-        if let Some(active_frame) = self.active_frame {
-            let frame_end = active_frame
-                .payload_start
-                .saturating_add(active_frame.frame_len);
-            if opcode.pos >= frame_end {
+        if let Some(frame) = self.active_frame {
+            if opcode.pos >= frame.payload_start.saturating_add(frame.frame_len) {
                 self.active_frame = None;
-            } else if opcode.name == "STOP" || opcode.name == "FRAME" {
-                let boundary_end = if opcode.name == "STOP" {
-                    opcode.next
+            } else if matches!(opcode.name, "STOP" | "FRAME") {
+                let (end, boundary) = if opcode.name == "STOP" {
+                    (opcode.next, "stop")
                 } else {
-                    opcode.pos
+                    (opcode.pos, "next_frame")
                 };
-                let remaining_bytes = boundary_end.saturating_sub(active_frame.payload_start);
-                if active_frame.frame_len > remaining_bytes {
-                    let boundary = if opcode.name == "STOP" {
-                        "stop"
-                    } else {
-                        "next_frame"
-                    };
-                    self.record_frame_boundary_overrun(active_frame, remaining_bytes, boundary);
+                let remaining = end.saturating_sub(frame.payload_start);
+                if frame.frame_len > remaining {
+                    self.remove_oversized_frame_warning();
+                    self.record_frame_overrun(frame, remaining, Some(boundary));
                 }
                 self.active_frame = None;
             }
         }
 
-        if opcode.name != "FRAME" {
-            return;
-        }
-        self.record_oversized_frame_notice(opcode, position);
-        if let ArgValue::UInt(frame_len) = &opcode.arg {
-            self.active_frame = Some(ActiveFrame {
+        if let ("FRAME", ArgValue::UInt(frame_len)) = (opcode.name, &opcode.arg) {
+            let mut frame = ActiveFrame {
                 position,
                 payload_start: opcode.next,
                 frame_len: *frame_len,
-            });
+                warning_indices: None,
+            };
+            let remaining = self.payload.len().saturating_sub(opcode.next);
+            if frame.frame_len > remaining {
+                frame.warning_indices = Some((self.findings.len(), self.notices.len()));
+                self.record_frame_overrun(frame, remaining, None);
+            }
+            self.active_frame = Some(frame);
         }
     }
 
-    fn remove_oversized_frame_warning(&mut self, location: &str) {
-        self.findings.retain(|finding| {
-            !(finding.rule_code == Some("STRUCTURAL_TAMPER")
-                && finding.message == "Pickle FRAME length exceeds remaining stream bytes"
-                && finding.location.as_deref() == Some(location))
-        });
-        self.notices.retain(|notice| {
-            !(notice.code == Some("oversized_frame")
-                && notice.message == "Pickle FRAME declares more bytes than remain in the stream"
-                && notice.location.as_deref() == Some(location))
-        });
-        self.rebuild_seen_finding_keys();
-        self.rebuild_seen_notice_keys();
+    fn remove_oversized_frame_warning(&mut self) {
+        // FRAME positions are unique. Only this frame's two reports and dedupe
+        // keys change, even if the stream contains many earlier malformed frames.
+        if let Some((finding, notice)) = self
+            .active_frame
+            .as_mut()
+            .and_then(|f| f.warning_indices.take())
+        {
+            self.seen_finding_keys
+                .remove(&self.findings.remove(finding).dedupe_key());
+            self.seen_notice_keys
+                .remove(&self.notices.remove(notice).dedupe_key());
+        }
     }
 
-    fn record_frame_boundary_overrun(
+    fn record_frame_overrun(
         &mut self,
-        active_frame: ActiveFrame,
+        frame: ActiveFrame,
         remaining_bytes: usize,
-        boundary: &'static str,
+        boundary: Option<&'static str>,
     ) {
-        let boundary_label = if boundary == "stop" {
-            "STOP opcode"
-        } else {
-            "next FRAME opcode"
-        };
-        let location = format!("{} (pos {})", self.source, active_frame.position);
-        self.remove_oversized_frame_warning(&location);
-        let details = vec![
-            ("position", DetailValue::UInt(active_frame.position)),
+        let location = format!("{} (pos {})", self.source, frame.position);
+        let mut details = vec![
+            ("position", DetailValue::UInt(frame.position)),
             ("stream_offset", DetailValue::UInt(self.stream_start_offset)),
-            ("frame_length", DetailValue::UInt(active_frame.frame_len)),
+            ("frame_length", DetailValue::UInt(frame.frame_len)),
             ("remaining_bytes", DetailValue::UInt(remaining_bytes)),
-            (
-                "overrun_boundary",
-                DetailValue::String(boundary.to_string()),
-            ),
         ];
+        let (message, notice, why) = if let Some(boundary) = boundary {
+            let label = if boundary == "stop" {
+                "STOP opcode"
+            } else {
+                "next FRAME opcode"
+            };
+            details.push(text_field("overrun_boundary", Some(boundary)));
+            (
+                format!("Pickle FRAME length crosses the {label}"),
+                format!("Pickle FRAME declares more bytes than remain before the {label}"),
+                "A FRAME that extends across a logical pickle boundary can make runtimes prefetch bytes from a follow-on stream and indicates malformed or tampered serialization.",
+            )
+        } else {
+            (
+                "Pickle FRAME length exceeds remaining stream bytes".to_string(),
+                "Pickle FRAME declares more bytes than remain in the stream".to_string(),
+                "A FRAME length that extends past the available pickle bytes indicates malformed or tampered serialization and can expose parser-differential behavior.",
+            )
+        };
+        let mut finding_details = vec![text_field("tamper_type", Some("oversized_frame"))];
+        finding_details.extend(details.clone());
         self.add_finding(Finding {
-            message: format!("Pickle FRAME length crosses the {boundary_label}"),
+            message,
             severity: "warning",
             location: Some(location.clone()),
             rule_code: Some("STRUCTURAL_TAMPER"),
-            details: {
-                let mut finding_details = vec![(
-                    "tamper_type",
-                    DetailValue::String("oversized_frame".to_string()),
-                )];
-                finding_details.extend(details.clone());
-                finding_details
-            },
-            why: Some(
-                "A FRAME that extends across a logical pickle boundary can make runtimes prefetch bytes from a follow-on stream and indicates malformed or tampered serialization.",
-            ),
+            details: finding_details,
+            why: Some(why),
         });
         self.add_notice(Notice {
-            message: format!(
-                "Pickle FRAME declares more bytes than remain before the {boundary_label}"
-            ),
+            message: notice,
             severity: "info",
             location: Some(location),
             code: Some("oversized_frame"),
@@ -6618,17 +6102,25 @@ impl<'a> ScanState<'a> {
             .min(self.payload.len());
         self.scan_post_budget_structural_opcodes(tail_start, tail_end);
         let tail = &self.payload[tail_start..tail_end];
-        self.bytes_scanned = self
-            .bytes_scanned
-            .max(tail_start.saturating_add(tail.len()));
+        self.bytes_scanned = self.bytes_scanned.max(tail_end);
 
-        for global_match in post_budget_global_matches(
-            tail,
-            self.position_offset.saturating_add(tail_start),
-            self.payload,
+        let (matches, incomplete) = post_budget_global_matches(
+            &self.payload[..tail_end],
+            tail_start,
+            self.position_offset,
             &self.stack,
             &self.memo,
-        ) {
+        );
+        if incomplete {
+            self.add_notice(Notice {
+                message: "Post-budget global scan reached its work or evidence limit. Additional references may be missing.".to_owned(),
+                severity: "info",
+                location: Some(self.source.clone()),
+                code: Some("post_budget_global_limit"),
+                details: vec![("analysis_incomplete", DetailValue::Bool(true))],
+            });
+        }
+        for global_match in matches {
             let severity = if global_match.reduce_proximate {
                 "critical"
             } else {
@@ -7126,6 +6618,44 @@ mod tests {
     };
     use crate::report::{detail_string, detail_usize};
     use std::time::Duration;
+
+    #[test]
+    fn iterator_callback_selection_respects_input_shape_and_argument_order() {
+        let first = StackValue::CallIterator {
+            callable: GlobalRef::new("builtins".into(), "help".into(), 4),
+        };
+        let second = StackValue::CallIteratorTuple {
+            callable: GlobalRef::new("os".into(), "system".into(), 10),
+            item_count: Some(2),
+        };
+        let position = |module: &str, name: &str, inputs: &[StackValue]| {
+            ScanState::consumed_iterator_callable(module, name, inputs).map(|r| r.position)
+        };
+
+        // A tee tuple is not itself an iterator for next. When several arguments
+        // may supply a callback, keep the first eligible one and skip receivers.
+        let inputs = [first, second];
+        assert_eq!(position("__builtin__", "next", &inputs), Some(4));
+        assert_eq!(position("__builtin__", "next", &inputs[1..]), None);
+        assert_eq!(position("statistics", "fmean", &inputs), Some(4));
+        assert_eq!(position("builtins", "set.union", &inputs), Some(10));
+        assert_eq!(position("builtins", "str.join", &inputs), None);
+        assert_eq!(position("other", "list", &inputs[..1]), None);
+        assert_eq!(position("builtins", "list", &inputs), None);
+    }
+
+    #[test]
+    fn global_invocation_precedes_its_callback() {
+        let options = default_test_options();
+        let payload = b"\x80\x04cre\nsub\n\x8c\x01xcbuiltins\nhelp\n\x8c\x01x\x87R.";
+        let scan = run_test_scan("callback.pkl", payload, &options);
+        let names: Vec<_> = scan
+            .callable_invocations
+            .iter()
+            .filter_map(|call| detail_string(call, "import_reference"))
+            .collect();
+        assert_eq!(names, ["re.sub", "builtins.help"]);
+    }
 
     fn factoryless_defaultdict() -> StackValue {
         StackValue::Constructed {
@@ -7651,9 +7181,16 @@ mod tests {
                     unreachable!()
                 };
                 assert!(entries.is_empty());
-                for default in [Some(&StackValue::Other), None] {
-                    scan.record_tracked_dict_setdefault_mutation(&target, &key, default);
-                }
+                let set_default = |scan: &mut ScanState<'_>, default: Option<&StackValue>| {
+                    let mut args = vec![target.clone(), key.clone()];
+                    args.extend(default.cloned());
+                    scan.apply_callable_tracked_dict_mutation(
+                        &GlobalRef::new("builtins".into(), "dict.setdefault".into(), 0),
+                        &args,
+                    );
+                };
+                set_default(&mut scan, Some(&StackValue::Other));
+                set_default(&mut scan, None);
                 let Some(StackValue::TrackedDict { entries, .. }) = scan.memo.get(&0) else {
                     unreachable!()
                 };
@@ -7666,12 +7203,18 @@ mod tests {
                 );
                 assert_eq!(scan.tracked_state_bytes, before);
                 assert_eq!(scan.tracked_stack_bytes, 0);
-                scan.record_tracked_dict_mutation(&target, &key, &StackValue::Other);
-                for default in [Some(&callable), None] {
-                    scan.record_tracked_dict_setdefault_mutation(&target, &key, default);
-                }
+                scan.apply_callable_tracked_dict_mutation(
+                    &GlobalRef::new("operator".into(), "setitem".into(), 0),
+                    &[target.clone(), key.clone(), StackValue::Other],
+                );
+                set_default(&mut scan, Some(&callable));
+                set_default(&mut scan, None);
             } else {
-                scan.record_top_tracked_dict_entry("callback", StackValue::Other);
+                scan.write_tracked_dict_entry(
+                    TrackedDictTarget::Stack,
+                    Some("callback".into()),
+                    Cow::Owned(StackValue::Other),
+                );
             }
             let value = if memoized {
                 scan.memo.get(&0)
@@ -7768,9 +7311,14 @@ mod tests {
                 unknown_key_values_overflowed: false,
                 memo_index: None,
             });
-            scan.record_top_tracked_dict_entry(
-                "callback",
-                StackValue::Global(GlobalRef::new(large_module.clone(), "call".into(), 0)),
+            scan.write_tracked_dict_entry(
+                TrackedDictTarget::Stack,
+                Some("callback".into()),
+                Cow::Owned(StackValue::Global(GlobalRef::new(
+                    large_module.clone(),
+                    "call".into(),
+                    0,
+                ))),
             );
             scan.pop_stack_value();
         }
@@ -7866,9 +7414,14 @@ mod tests {
         let large_module = "A".repeat(64 * 1024);
 
         for _ in 0..(MAX_TRACKED_STATE_BYTES / large_module.len() + 2) {
-            scan.record_top_tracked_dict_entry(
-                "callback",
-                StackValue::Global(GlobalRef::new(large_module.clone(), "call".into(), 0)),
+            scan.write_tracked_dict_entry(
+                TrackedDictTarget::Stack,
+                Some("callback".into()),
+                Cow::Owned(StackValue::Global(GlobalRef::new(
+                    large_module.clone(),
+                    "call".into(),
+                    0,
+                ))),
             );
         }
 
@@ -7938,7 +7491,11 @@ mod tests {
             unknown_key_values_overflowed: false,
             memo_index: None,
         });
-        scan.record_top_tracked_dict_shadow_entry("dropped", None);
+        scan.write_tracked_dict_entry(
+            TrackedDictTarget::Stack,
+            Some("dropped".into()),
+            Cow::Owned(StackValue::Other),
+        );
         let first_mapping = scan.stack.last().cloned().expect("tracked dictionary");
         let StackValue::TrackedDict {
             unknown_key_values_overflowed,
@@ -8445,35 +8002,33 @@ mod tests {
     }
 
     #[test]
-    fn notice_dedupe_state_can_be_rebuilt_after_notice_rewrites() {
+    fn notice_dedupe_state_survives_frame_warning_rewrites() {
         let options = default_test_options();
-        let payload = b".";
+        let payload = b"\x95\xff\xff\0\0\0\0\0\0\x80\x04\x95\xff\xff\0\0\0\0\0\0N.";
         let mut scan = new_test_scan("notice-dedupe.pkl", payload, &options);
-        let old_notice = Notice {
-            message: "old notice".to_string(),
-            severity: "info",
-            location: Some("notice-dedupe.pkl (pos 1)".to_string()),
-            code: Some("rewritten_notice"),
-            details: Vec::new(),
-        };
-        let coalesced_notice = Notice {
-            message: "coalesced notice".to_string(),
-            severity: "info",
-            location: Some("notice-dedupe.pkl".to_string()),
-            code: Some("rewritten_notice"),
-            details: Vec::new(),
-        };
-
-        scan.add_notice(old_notice.clone());
-        scan.notices.clear();
-        scan.notices.push(coalesced_notice.clone());
-        scan.rebuild_seen_notice_keys();
-
-        scan.add_notice(old_notice);
-        scan.add_notice(coalesced_notice);
-
+        for position in [0, 9, 11, 20, 21] {
+            let opcode = parse_opcode(payload, position, payload.len()).unwrap();
+            scan.record_structural_opcode(&opcode, position);
+        }
         assert_eq!(scan.notices.len(), 2);
         assert_eq!(scan.seen_notice_keys.len(), 2);
+        assert_eq!(scan.findings.len(), 3);
+        assert_eq!(scan.seen_finding_keys.len(), 3);
+        assert_eq!(
+            detail_string(&scan.findings[0].details, "tamper_type").as_deref(),
+            Some("misplaced_proto")
+        );
+        for (index, boundary) in ["next_frame", "stop"].iter().enumerate() {
+            let notice = scan.notices[index].clone();
+            assert_eq!(
+                detail_string(&notice.details, "overrun_boundary").as_deref(),
+                Some(*boundary)
+            );
+            scan.add_notice(notice);
+            scan.add_finding(scan.findings[index + 1].clone());
+        }
+        assert_eq!(scan.notices.len(), 2);
+        assert_eq!(scan.findings.len(), 3);
     }
 
     #[test]
@@ -8856,6 +8411,36 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn import_review_only_flags_unclassified_globals() {
+        let options = default_test_options();
+        for (module, name, requires_review) in [
+            ("_xxsubinterpreters", "run_string", false),
+            ("dotenv.main", "set_key", false),
+            ("_xxsubinterpreters", "create", true),
+            ("_xxsubinterpreters", "Gadget", true),
+            ("dotenv.main", "Gadget", true),
+            ("modelaudit_custom_payload", "Gadget", true),
+            ("numpy.evil", "Gadget", true),
+            ("torch.evil", "Gadget", true),
+            ("vendor.package", "Gadget", true),
+            ("copy_reg", "_reconstructor", false),
+            ("copy_reg", "Gadget", true),
+            ("exceptions", "ValueError", false),
+            ("exceptions", "Gadget", true),
+        ] {
+            let payload = format!("c{module}\n{name}\n.");
+            let scan = run_test_scan("review.pkl", payload.as_bytes(), &options);
+            assert_eq!(
+                scan.findings
+                    .iter()
+                    .any(|f| f.rule_code == Some("NON_ALLOWLISTED_GLOBAL")),
+                requires_review,
+                "{module}.{name}"
+            );
+        }
     }
 
     #[test]
@@ -9811,8 +9396,7 @@ mod tests {
             (b")R.".as_slice(), 2, vec![2]),
             (b"q\x000h\x00)R.", 4, vec![2]),
             // The second GLOBAL starts at tail index 2, the first GLOBAL's absolute position.
-            // The raw sweep also reports the second GLOBAL's module-name bytes.
-            (collision, 4, vec![second_global, 2, second_global + 1]),
+            (collision, 4, vec![second_global, 2]),
         ] {
             let payload = [prefix.as_slice(), suffix].concat();
             let options = ScanOptions {

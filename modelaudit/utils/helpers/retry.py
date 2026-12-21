@@ -5,7 +5,6 @@ import logging
 import random
 import time
 from collections.abc import Callable
-from contextlib import suppress
 from typing import Any, TypeVar
 
 import click
@@ -39,22 +38,10 @@ def exponential_backoff(
     verbose: bool = False,
     sanitize_error: Callable[[Exception], object] | None = None,
 ) -> Callable[..., T]:
-    """
-    Decorator for exponential backoff retry logic.
+    """Retry up to max_retries after the first failure. Exclusions take priority.
 
-    Args:
-        func: Function to retry
-        max_retries: Maximum number of retry attempts
-        base_delay: Initial delay between retries in seconds
-        max_delay: Maximum delay between retries in seconds
-        exponential_base: Base for exponential backoff calculation
-        jitter: Add random jitter to delays to prevent thundering herd
-        retry_on: Tuple of exception types to retry on (None = all exceptions)
-        do_not_retry_on: Tuple of exception types that must fail immediately
-        verbose: Show retry messages to user
-
-    Returns:
-        Wrapped function with retry logic
+    Delays grow exponentially up to max_delay, then optional jitter scales
+    each delay by a random factor between 0.5 and 1.5.
     """
 
     @functools.wraps(func)
@@ -65,27 +52,16 @@ def exponential_backoff(
             try:
                 return func(*args, **kwargs)
             except Exception as e:
-                if do_not_retry_on and isinstance(e, do_not_retry_on):
+                if (do_not_retry_on and isinstance(e, do_not_retry_on)) or (retry_on and not isinstance(e, retry_on)):
                     raise
-
-                # Check if we should retry this exception
-                if retry_on and not isinstance(e, retry_on):
-                    raise
-
                 last_exception = e
-
-                # Don't retry after last attempt
                 if attempt == max_retries:
                     break
 
-                # Calculate delay with exponential backoff
-                delay = min(base_delay * (exponential_base**attempt), max_delay)
-
-                # Add jitter if requested
+                delay = min(base_delay * exponential_base**attempt, max_delay)
                 if jitter:
                     delay *= 0.5 + random.random()
 
-                # Log retry attempt
                 logger.debug(
                     f"Attempt {attempt + 1} failed for {getattr(func, '__name__', 'unknown')}: "
                     f"{format_terminal_text(str(e))}. "
@@ -120,15 +96,7 @@ def retry_with_backoff(
     verbose: bool = False,
     sanitize_error: Callable[[Exception], object] | None = None,
 ) -> Callable[[Callable[..., T]], Callable[..., T]]:
-    """
-    Decorator factory for retry with exponential backoff.
-
-    Usage:
-        @retry_with_backoff(max_retries=5, retry_on=(ConnectionError, TimeoutError))
-        def download_file(url):
-            # Download logic here
-            pass
-    """
+    """Configure exponential_backoff for use as a decorator."""
 
     def decorator(func: Callable[..., T]) -> Callable[..., T]:
         return exponential_backoff(
@@ -154,56 +122,8 @@ def retry_cloud_operation(
     sanitize_error: Callable[[Exception], object] | None = None,
     **kwargs: Any,
 ) -> T:
-    """
-    Convenience function to retry cloud operations with sensible defaults.
-
-    Retries on common cloud/network errors:
-    - ConnectionError
-    - TimeoutError
-    - OSError (network-related)
-    - Various HTTP errors
-
-    Args:
-        func: Function to execute
-        *args: Arguments for the function
-        max_retries: Maximum retry attempts
-        verbose: Show retry messages
-        **kwargs: Keyword arguments for the function
-
-    Returns:
-        Result of the function call
-
-    Raises:
-        RetryError: When all retries are exhausted
-    """
-    # Common network/cloud errors to retry
-    retry_exceptions: tuple[type[Exception], ...] = (
-        ConnectionError,
-        TimeoutError,
-        OSError,  # Includes network-related OS errors
-    )
-
-    # Try to include HTTP errors if available
-    with suppress(ImportError):
-        import requests
-
-        retry_exceptions = (
-            *retry_exceptions,
-            requests.ConnectionError,
-            requests.Timeout,
-            requests.HTTPError,
-        )
-
-    # Try to include fsspec errors if available
-    with suppress(ImportError, AttributeError):
-        import fsspec
-
-        retry_exceptions = (*retry_exceptions, fsspec.exceptions.FSTimeoutError)  # type: ignore[attr-defined]
-
-    wrapped_func = retry_with_backoff(
-        max_retries=max_retries,
-        retry_on=retry_exceptions,
-        verbose=verbose,
-    )(func)
-
-    return wrapped_func(*args, **kwargs)
+    """Retry network and filesystem failures, forwarding other exceptions."""
+    # ConnectionError, TimeoutError, requests' transport errors and fsspec's
+    # FSTimeoutError all inherit OSError. No optional imports are needed.
+    wrapped = exponential_backoff(func, max_retries=max_retries, retry_on=(OSError,), verbose=verbose)
+    return wrapped(*args, **kwargs)
