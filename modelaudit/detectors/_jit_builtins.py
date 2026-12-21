@@ -1869,13 +1869,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self,
         container: dict[tuple[object, ...], _ContainerValue],
         replacement: Mapping[tuple[object, ...], _ContainerValue],
-        keys: set[object] | None = None,
-    ) -> None:
-        replacement_keys = keys or {path[0] for path in replacement if path}
-        for path in list(container):
-            if path and path[0] in replacement_keys:
-                del container[path]
-        self._copy_container_entries(container, (), replacement)
+        keys: set[object],
+    ) -> dict[tuple[object, ...], _ContainerValue]:
+        # Overwrite roots in place. Drop old descendants and append new keys
+        # in source order, so popitem still selects the last inserted key.
+        updated = {
+            path: replacement.get(path, value)
+            for path, value in container.items()
+            if not path or path[0] not in keys or (len(path) == 1 and path in replacement)
+        }
+        additions = {path: value for path, value in replacement.items() if path not in updated}
+        self._copy_container_entries(updated, (), additions)
+        return updated
 
     def _merge_container_functions(self, *containers: _ContainerFunctions | None) -> _ContainerFunctions:
         if containers and all(container is containers[0] for container in containers):
@@ -2590,20 +2595,37 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             container_node = owner
         container = self._resolve_builtin_container(container_node)
         function_container = self._resolve_function_container(container_node)
-        keys = list(
-            dict.fromkeys(
-                path[0] for tracked_container in (container, function_container) for path in tracked_container if path
-            )
+        item = self._last_mapping_item(
+            container, function_container, self._container_expression_identity(container_node)
         )
-        if not keys:
+        return item[1].returned_sequence if item else None
+
+    def _last_mapping_item(
+        self, container: _ContainerAliases, functions: _ContainerFunctions, identity: int | None
+    ) -> tuple[object, _CallBindings] | None:
+        # Root slots keep insertion order; nested paths can be appended by
+        # writes, and the sparse function map has no independent key order.
+        if self._container_full(container) or not self._reserve_index_work(len(container) + len(functions)):
             return None
-        key = keys[-1]
-        value_binding = self._container_child_binding(container, function_container, key)
-        if value_binding is None:
+        if not self.work.sequence_entries or any(path and (path[0],) not in container for path in functions):
+            self._report_work_limit()
             return None
+        root = next((path for path in reversed(container) if len(path) == 1), None)
+        if root is None:
+            return None
+        key = root[0]
+        value = self._container_child_binding(container, functions, key)
+        if value is None:
+            return None
+        child = self._child_ids(identity, read=True).get(key)
+        pair = None
+        if child is not None:
+            pair = self._new_container_identity()
+            self._literal_children[pair] = {1: child, -1: child}
         strings = {key} if isinstance(key, str) else set()
         key_binding: _BuiltinAliasBinding = (None, False, {}, {}, strings, {}, None, None, ())
-        return self._sequence_binding([key_binding, value_binding])
+        slots = self._sequence_binding([key_binding, self._live_list_binding(value, child)])
+        return key, _CallBindings({}, return_identity=pair, returned_sequence=slots)
 
     def visit_Subscript(self, node: ast.Subscript) -> None:
         if isinstance(node.value, (ast.List, ast.Tuple)) and not _starred_sequence(node.value):
@@ -3098,7 +3120,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 container = {
                     path: value
                     for path, value in container.items()
-                    if not any(path[: len(prefix)] == prefix for prefix in prefixes)
+                    if not any(len(path) > len(prefix) and path[: len(prefix)] == prefix for prefix in prefixes)
                 }
                 for prefix in prefixes:
                     container[prefix] = builtin
@@ -5787,6 +5809,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         method = node.func.attr
         writes = method in self._LIST_WRITES and method != "__setitem__"
         owner, args = node.func.value, node.args
+        original = node
         if args and method in {"update", "popitem", "pop", "clear"} and self._is_builtin_helper(owner, "dict"):
             owner, args = args[0], args[1:]
             node = ast.Call(func=node.func, args=args, keywords=node.keywords)
@@ -5849,16 +5872,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     path: value for path, value in function_updates.items() if path and path[0] in changes
                 }
             updated_roots = changes.keys() | {path[0] for path in updates if path}
-            container = {
-                path: builtin for path, builtin in container.items() if not path or path[0] not in updated_roots
-            }
-            function_container = {
-                path: functions
-                for path, functions in function_container.items()
-                if not path or path[0] not in updated_roots
-            }
-            self._copy_container_entries(container, (), updates)
-            self._copy_container_entries(function_container, (), function_updates)
+            container = self._replace_mapping_container_entries(container, updates, updated_roots)
+            function_container = self._replace_mapping_container_entries(
+                function_container, function_updates, updated_roots
+            )
             self._replace_container_identity_contents(
                 container_identity, container, function_container, replacement=changes
             )
@@ -5872,23 +5889,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     self._invalidate_mapping(container_identity)
                 return
         elif method == "popitem" and not node.args:
-            keys = list(
-                dict.fromkeys(
-                    path[0]
-                    for tracked_container in (container, function_container)
-                    for path in tracked_container
-                    if path
-                )
-            )
-            if not keys:
+            item = self._last_mapping_item(container, function_container, container_identity)
+            if item is None:
                 return
-            key = keys[-1]
+            key, result = item
+            self._evaluated_calls[-1][original] = result
         else:
             return
-        container = dict(container)
-        function_container = dict(function_container)
-        self._replace_mapping_container_entries(container, {}, {key})
-        self._replace_mapping_container_entries(function_container, {}, {key})
+        container = self._replace_mapping_container_entries(container, {}, {key})
+        function_container = self._replace_mapping_container_entries(function_container, {}, {key})
         self._replace_container_identity_contents(
             container_identity, container, function_container, replacement={key: None}
         )

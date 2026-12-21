@@ -9286,6 +9286,53 @@ class TestJITScriptDetector:
                 )
                 assert not limits
 
+    @pytest.mark.parametrize(
+        "write",
+        [
+            "q['run'] = cb",
+            "q.__setitem__('run', cb)",
+            "dict.__setitem__(q, 'run', cb)",
+            "q.update(run=cb)",
+            "q.update({'last': other, 'run': cb})",
+            "dict.update(q, **{'run': cb})",
+        ],
+    )
+    def test_mapping_copy_overwrites_preserve_popitem_order(self, write: str) -> None:
+        for callback, other in (("eval", "len"), ("len", "eval")):
+            setup = f"cb = {callback}; other = {other}; d = {{'run': len, 'last': other}}; q = d.copy(); {write}"
+            for target, expected in (("q.popitem(); q['run']", callback), ("pair = q.popitem(); pair[1]", other)):
+                limits: set[str] = set()
+                tree = ast.parse(f"{setup}; {target}('0')")
+                assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
+                    {"eval"} if expected == "eval" else set()
+                )
+                assert not limits
+
+    def test_reinserted_mapping_key_is_last(self) -> None:
+        setup = "q = {'run': len, 'last': len}; del q['run']; q.update(run=eval); pair = dict.popitem(q)"
+        for target, expected in (("pair[1]", {"eval"}), ("q['last']", set())):
+            tree = ast.parse(f"{setup}; {target}('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree) == expected
+
+    def test_popped_mapping_child_remains_live(self) -> None:
+        setup = "p = [eval, len]; d = {'run': len, 'last': p}; q = d.copy(); q['run'] = [len]; pair = q.popitem()"
+        for index in (0, 1):
+            tree = ast.parse(f"{setup}; pair[1].reverse(); p[{index}]('0')")
+            limits: set[str] = set()
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
+                {"eval"} if index else set()
+            )
+            assert not limits
+
+    def test_popitem_on_truncated_mapping_keeps_known_callback(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 2)
+        tree = ast.parse("q = {'first': len, 'run': eval, 'last': len}; q.popitem(); q['run']('0')")
+        limits: set[str] = set()
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == {"eval"}
+        assert limits == {"jit_sequence_work_limit"}
+
     @pytest.mark.parametrize("write", ["q[0].update(unknown)", "q[0][unknown] = len", "q[0].pop(unknown)"])
     def test_uncertain_nested_copy_writes_drop_stale_callbacks(self, write: str) -> None:
         tree = ast.parse(f"d = {{'run': eval}}; q = [d.copy()]; {write}; q[0]['run']('0')")
