@@ -10276,6 +10276,21 @@ class TestJITScriptDetector:
                 assert found == ({"eval"} if callback == "eval" else set())
                 assert not limits
 
+    def test_mapping_union_writes_back_the_original_receiver(self) -> None:
+        for before, after in (("len", "eval"), ("eval", "len")):
+            prefix = (
+                f"d = {{'run': {before}}}; q = [d.copy()]; original = q[0]\n"
+                f"def swap(): q[0] = {{'run': {after}}}; return {before}\n"
+                "q[0] |= {'pad': swap()}\n"
+            )
+            for lookup in ("q[0]['run']", "original['pad']"):
+                limits: set[str] = set()
+                found = JITScriptDetector._dangerous_builtin_calls_in_tree(
+                    ast.parse(f"{prefix}{lookup}('0')"), limits=limits
+                )
+                assert found == ({"eval"} if before == "eval" else set())
+                assert not limits
+
     @pytest.mark.parametrize(
         "write",
         [

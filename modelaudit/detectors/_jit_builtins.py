@@ -4043,22 +4043,35 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             )
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        if isinstance(node.op, ast.BitOr):
+            destination = node.target
+            if isinstance(destination, ast.Subscript):
+                self.visit(destination.value)
+                owner = self._named_list(destination.value, capture=True)
+                self._visit_argument_key(destination.slice)
+                destination = ast.Subscript(value=owner, slice=destination.slice, ctx=ast.Store())
+            receiver = self._named_list(destination, capture=True)
+            if self._container_expression_identity(receiver) in self.mutable_mapping_identities:
+                # |= selects the object before evaluating updates, then assigns
+                # that same object back even if the RHS replaced its slot.
+                self._visit_mapping_argument(node.value)
+                receiver = self._named_list(receiver)
+                self._bind_container_call(
+                    ast.Call(
+                        func=ast.Attribute(value=receiver, attr="update", ctx=ast.Load()),
+                        args=[node.value],
+                        keywords=[],
+                    )
+                )
+                if receiver is not destination:
+                    self._bind_targets_from_value((destination,), receiver)
+                return
         self.visit(node.value)
         if isinstance(node.target, ast.Subscript) and isinstance(node.target.slice, ast.Slice):
             if self._container_expression_identity(node.target.value) in self.mutable_sequence_identities:
                 self._report_work_limit()
             return
         target = self._named_list(node.target)
-        if (
-            isinstance(node.op, ast.BitOr)
-            and self._container_expression_identity(target) in self.mutable_mapping_identities
-        ):
-            self._bind_container_call(
-                ast.Call(
-                    func=ast.Attribute(value=target, attr="update", ctx=ast.Load()), args=[node.value], keywords=[]
-                )
-            )
-            return
         if isinstance(node.op, ast.Add) and self._extend_sequence(target, node.value):
             return
         if (
