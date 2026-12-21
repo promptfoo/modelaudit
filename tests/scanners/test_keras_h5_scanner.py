@@ -2131,6 +2131,19 @@ def test_keras_h5_invalid_model_config_structure_returns_inconclusive_exit2(
     _assert_inconclusive_keras_h5_scan(model_path, reason, expected_check_name, expected_message_substring)
 
 
+def test_renamed_keras_h5_scanner_still_requires_layers(tmp_path: Path) -> None:
+    class CustomH5Scanner(KerasH5Scanner):
+        name = "custom_h5"
+
+    path = create_custom_h5_file(tmp_path, {"class_name": "Sequential", "config": {}})
+    result = CustomH5Scanner().scan(str(path))
+
+    assert not result.success
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert "keras_h5_model_layers_missing" in result.metadata["scan_outcome_reasons"]
+    assert any(check.name == "Layers Presence Validation" and check.rule_code == "S902" for check in result.checks)
+
+
 def test_keras_h5_malformed_model_config_json_returns_inconclusive_exit2(tmp_path: Path) -> None:
     """Malformed Keras model_config JSON should not be reported as a clean scan or security finding."""
     model_path = create_raw_config_h5_file(
