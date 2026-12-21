@@ -1,0 +1,2 @@
+Keep incomplete checks visible when other members of the same asset pass. A nonempty list of coverage reasons now counts even beside an empty singular reason. The scan cache uses the same coverage rules and rechecks incomplete shards and nested findings.
+For cache storage, return a plain report dictionary with ordinary lists or tuples of issue and check dictionaries. ModelAudit skips storage if the report or records use custom containers.

@@ -36,6 +36,7 @@ from modelaudit.utils.helpers.retry import RetryError
 from modelaudit.utils.sources.cloud_storage import (
     _CLOUD_CONTENT_SNIFF_BYTES,
     GCSCache,
+    _BudgetedCloudContentReader,
     _build_cloud_download_plan,
     _build_safe_local_path,
     _cloud_directory_cache_scope,
@@ -437,6 +438,12 @@ class TestCloudURLDetection:
                 "s3://bucket/models/model.pkl",
                 {"client_kwargs": {"endpoint_url": "https://account.r2.cloudflarestorage.com"}},
             ),
+            (
+                "https://team.s3.archive.account.r2.cloudflarestorage.com:443/models/model.pkl",
+                "s3",
+                "s3://team.s3.archive/models/model.pkl",
+                {"client_kwargs": {"endpoint_url": "https://account.r2.cloudflarestorage.com:443"}},
+            ),
             ("R2://bucket/models/model.pkl", "s3", "s3://bucket/models/model.pkl", {}),
             ("S3://bucket/models/model.pkl", "s3", "s3://bucket/models/model.pkl", {}),
             ("GS://bucket/models/model.pkl", "gcs", "gcs://bucket/models/model.pkl", {"token": "anon"}),
@@ -557,6 +564,7 @@ class TestCloudURLDetection:
     "url",
     [
         "http://bucket.s3.amazonaws.com/model.bin",
+        "http://bucket.s3-accelerate.dualstack.amazonaws.com:bad/model.bin",
         "HTTP://bucket.s3.amazonaws.com:80/model.bin?X-Amz-Signature=secret",
         "http://storage.googleapis.com/bucket/model.bin",
         "http://account.r2.cloudflarestorage.com/bucket/model.bin",
@@ -615,6 +623,7 @@ def test_routes_secure_cloud_provider_urls_with_ports(url: str, expected_protoco
     "url",
     [
         "https://bucket.s3.amazonaws.com:444/model.bin",
+        "https://bucket.s3-accelerate.dualstack.amazonaws.com:bad/model.bin",
         "https://user@bucket.s3.amazonaws.com/model.bin",
         "https://storage.googleapis.com:not-a-port/bucket/model.bin",
         "https://account.r2.cloudflarestorage.com:8443/bucket/model.bin",
@@ -827,6 +836,25 @@ def test_analyze_cloud_target_directory_fails_on_partial_metadata_error(
     assert "metadata lookup failed for 1 object" in result["error"]
     assert "evil.pkl" in result["error"]
     assert hidden_url in serialized
+
+
+@patch("fsspec.filesystem")
+def test_glob_path_display_is_redacted_before_retaining_metadata_errors(mock_fs: MagicMock) -> None:
+    class Label(str):
+        def __str__(self) -> str:
+            return "s3://bucket/[redacted]"
+
+    class ListingPath:
+        def __str__(self) -> str:
+            return Label("s3://bucket/private/" + "x" * 600)
+
+    fs = make_fs_mock(mock_fs)
+    fs.info.side_effect = [{"type": "directory"}, PermissionError("denied")]
+    fs.glob.return_value = [ListingPath()]
+    result = asyncio.run(analyze_cloud_target("s3://bucket/"))
+    assert result["analysis_incomplete"]
+    assert result["metadata_errors"][0]["path"] == "s3://bucket/[redacted]"
+    assert "private" not in json.dumps(result)
 
 
 @patch("fsspec.filesystem")
@@ -1563,6 +1591,35 @@ def test_filter_scannable_cloud_files_reuses_partial_prefix_at_exact_zip_budget(
     expected = [] if expected_format is None else [{**files[0], "content_detected_format": expected_format}]
     assert _filter_scannable_cloud_files(files, fs=fs, sniff_budget=_CloudDownloadBudget(len(payload))) == expected
     assert transferred[0] <= len(payload)
+
+
+def test_cloud_zip_reader_reuses_joined_short_reads() -> None:
+    class ShortRead(_CountingBytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            return super().read(2 if size is None or size < 0 else min(2, size))
+
+    payload = bytes(range(64))
+    transferred = [0]
+    budget = _CloudDownloadBudget(len(payload))
+    reader = _BudgetedCloudContentReader(ShortRead(payload, transferred), budget, "sample", len(payload))
+    for offset, size in [(20, 12), (44, 20), (8, 48), (0, 10), (0, 64)]:
+        reader.seek(offset)
+        assert reader.read(size) == payload[offset : offset + size]
+    assert budget.remaining_bytes == 0
+    assert transferred == [len(payload)]
+
+
+def test_cloud_probe_rejects_a_provider_ignoring_the_read_limit() -> None:
+    class OverRead(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            return super().read()
+
+    fs = make_fs_mock()
+    fs.open.side_effect = lambda *_: OverRead(b"\x80\x04N." * 10)
+    files = [{"path": "s3://bucket/file.payload", "name": "file.payload", "size": 40}]
+    with pytest.raises(ValueError, match="cloud filesystem exceeded the requested read size"):
+        _filter_scannable_cloud_files(files, fs=fs, sniff_budget=_CloudDownloadBudget(16))
+    fs.open.assert_called_once()
 
 
 def test_filter_scannable_cloud_files_handles_short_remote_reads() -> None:
@@ -3213,6 +3270,19 @@ class TestCloudObjectSize:
         assert len(error) < 1200
         assert "secret" not in error
 
+    def test_listing_path_is_rendered_before_diagnostic_truncation(self) -> None:
+        class RedactedPath(str):
+            def __str__(self) -> str:
+                return "s3://bucket/[redacted]"
+
+        fs = MagicMock()
+        fs.info.return_value = {"type": "directory"}
+        fs.walk.side_effect = NotImplementedError
+        fs.ls.return_value = [{"name": RedactedPath("s3://bucket/private/" + "x" * 600)}]
+        with pytest.raises(ValueError, match=r"missing size metadata.*\[redacted\]") as error:
+            get_cloud_object_size(fs, "s3://bucket/", strict=True)
+        assert "private" not in str(error.value)
+
     def test_get_cloud_object_size_strict_bounds_top_level_provider_diagnostics(self) -> None:
         """Top-level info failures must not retain unbounded provider text."""
         fs = MagicMock()
@@ -3225,6 +3295,30 @@ class TestCloudObjectSize:
         error = str(excinfo.value)
         assert len(error) < 1200
         assert url in error
+
+    def test_successful_size_fallback_does_not_render_provider_url(self) -> None:
+        class OpaqueURL(str):
+            def __format__(self, spec: str) -> str:
+                raise ValueError("URL cannot appear in diagnostics")
+
+        fs = MagicMock()
+        fs.info.return_value = {"type": "directory"}
+        fs.ls.return_value = [{"name": "s3://bucket/file.pkl", "size": 4}]
+        assert get_cloud_object_size(fs, OpaqueURL("s3://bucket"), strict=True) == 4
+
+    def test_cloud_size_fallback_does_not_render_recovered_errors(self) -> None:
+        class UnprintableError(ValueError):
+            def __str__(self) -> str:
+                raise RuntimeError("provider diagnostics unavailable")
+
+        fs = MagicMock()
+        size = MagicMock()
+        size.__int__.side_effect = UnprintableError()
+        fs.info.return_value = {"type": "file", "size": size}
+        fs.walk.side_effect = UnprintableError()
+        fs.ls.return_value = [{"name": "s3://bucket/file.pkl", "size": 4}]
+
+        assert get_cloud_object_size(fs, "s3://bucket/file.pkl", strict=True) == 4
 
     def test_get_cloud_object_size_strict_bounds_walk_and_listing_diagnostics(self) -> None:
         """Combined traversal failures must retain bounded provider diagnostics."""
@@ -4589,3 +4683,15 @@ def test_cloud_unknown_size_progress_filters_controls(
     output = capsys.readouterr().out
     assert "disk check" in output
     assert "\x1b" not in output and "\x07" not in output
+
+
+def test_cloud_random_access_merges_ranges_without_recharging() -> None:
+    data = bytes(range(32))
+    budget = _CloudDownloadBudget(len(data))
+    reader = _BudgetedCloudContentReader(BytesIO(data), budget, "s3://bucket/a.zip", len(data))
+
+    # Disjoint segments, then bridge them with a read starting and ending in the gaps.
+    for offset, length, remaining in [(16, 4, 28), (8, 4, 24), (6, 16, 16), (0, 32, 0), (4, 24, 0)]:
+        reader.seek(offset)
+        assert reader.read(length) == data[offset : offset + length]
+        assert budget.remaining_bytes == remaining

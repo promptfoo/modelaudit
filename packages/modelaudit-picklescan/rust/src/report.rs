@@ -1,6 +1,6 @@
 use pyo3::conversion::IntoPyObjectExt;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::IntoPyDict;
 use std::borrow::Cow;
 
 pub(crate) type Detail = (&'static str, DetailValue);
@@ -17,23 +17,21 @@ pub(crate) enum DetailValue {
     None,
 }
 
-impl DetailValue {
-    fn to_py_object(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+impl<'py> IntoPyObject<'py> for &DetailValue {
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
         match self {
-            DetailValue::String(value) => value.into_py_any(py),
-            DetailValue::Int(value) => (*value).into_py_any(py),
-            DetailValue::UInt(value) => (*value).into_py_any(py),
-            DetailValue::Float(value) => (*value).into_py_any(py),
-            DetailValue::Bool(value) => (*value).into_py_any(py),
-            DetailValue::None => Ok(py.None()),
-            DetailValue::List(values) => {
-                let list = PyList::empty(py);
-                for value in values {
-                    list.append(value.to_py_object(py)?)?;
-                }
-                Ok(list.into_any().unbind())
-            }
-            DetailValue::Dict(values) => Ok(detail_dict_to_py(py, values)?.into_any().unbind()),
+            DetailValue::String(value) => value.into_bound_py_any(py),
+            DetailValue::Int(value) => value.into_bound_py_any(py),
+            DetailValue::UInt(value) => value.into_bound_py_any(py),
+            DetailValue::Float(value) => value.into_bound_py_any(py),
+            DetailValue::Bool(value) => value.into_bound_py_any(py),
+            DetailValue::None => Ok(py.None().into_bound(py)),
+            DetailValue::List(values) => values.into_bound_py_any(py),
+            DetailValue::Dict(values) => Ok(values.into_py_dict(py)?.into_any()),
         }
     }
 }
@@ -49,11 +47,43 @@ pub(crate) struct Finding {
     pub(crate) why: Option<&'static str>,
 }
 
-pub(crate) type FindingDedupeKey = (String, Option<String>, Option<&'static str>);
+type BudgetGlobal = (Option<String>, Option<String>, &'static str, Option<bool>);
+pub(crate) type FindingDedupeKey = (
+    String,
+    Option<String>,
+    Option<&'static str>,
+    Option<Box<BudgetGlobal>>,
+);
 
 impl Finding {
+    fn is_nested_budget_global(&self) -> bool {
+        self.rule_code == Some("POST_BUDGET_GLOBAL")
+            && self.details.iter().any(|(key, _)| *key == "nested_details")
+    }
+
     pub(crate) fn dedupe_key(&self) -> FindingDedupeKey {
-        (self.message.clone(), self.location.clone(), self.rule_code)
+        // Decoded streams in one literal can share a source and relative opcode offset.
+        let global = self.is_nested_budget_global().then(|| {
+            let mut details = self.details.as_slice();
+            while let Some(nested) = details.iter().find_map(|(key, value)| match value {
+                DetailValue::Dict(inner) if *key == "nested_details" => Some(inner.as_slice()),
+                _ => None,
+            }) {
+                details = nested;
+            }
+            Box::new((
+                detail_string(details, "module"),
+                detail_string(details, "name"),
+                self.severity,
+                detail_bool(details, "reduce_proximate"),
+            ))
+        });
+        (
+            self.message.clone(),
+            self.location.clone(),
+            self.rule_code,
+            global,
+        )
     }
 }
 
@@ -86,26 +116,17 @@ pub(crate) struct ScanError {
 }
 
 pub(crate) fn detail_string(details: &[Detail], key: &str) -> Option<String> {
-    details.iter().find_map(|(detail_key, value)| {
-        if *detail_key == key {
-            if let DetailValue::String(value) = value {
-                return Some(value.clone());
-            }
-        }
-        None
+    details.iter().find_map(|(name, value)| match value {
+        DetailValue::String(value) if *name == key => Some(value.clone()),
+        _ => None,
     })
 }
 
 pub(crate) fn detail_usize(details: &[Detail], key: &str) -> Option<usize> {
-    details.iter().find_map(|(detail_key, value)| {
-        if *detail_key == key {
-            match value {
-                DetailValue::UInt(value) => return Some(*value),
-                DetailValue::Int(value) if *value >= 0 => return Some(*value as usize),
-                _ => {}
-            }
-        }
-        None
+    details.iter().find_map(|(name, value)| match value {
+        DetailValue::UInt(value) if *name == key => Some(*value),
+        DetailValue::Int(value) if *name == key && *value >= 0 => Some(*value as usize),
+        _ => None,
     })
 }
 
@@ -147,18 +168,7 @@ fn detail_field_to_py<'py>(
     details: Cow<'_, [Detail]>,
     py: Python<'py>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    Ok(detail_dict_to_py(py, &details)?.into_any())
-}
-
-pub(crate) fn detail_dict_to_py<'py>(
-    py: Python<'py>,
-    details: &[Detail],
-) -> PyResult<Bound<'py, PyDict>> {
-    let dict = PyDict::new(py);
-    for (key, value) in details {
-        dict.set_item(key, value.to_py_object(py)?)?;
-    }
-    Ok(dict)
+    Ok(details.iter().into_py_dict(py)?.into_any())
 }
 
 #[cfg(test)]

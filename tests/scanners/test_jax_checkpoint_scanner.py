@@ -1075,6 +1075,15 @@ def test_stack_global_opcode_is_detected_after_interleaved_unhandled_stack_push(
     _assert_stack_global_system_detected(result)
 
 
+@pytest.mark.parametrize("temporary", [b"(N1", b"(Nt0", b"](Ne0"])
+def test_stack_global_survives_temporary_marked_values(tmp_path: Path, temporary: bytes) -> None:
+    path = tmp_path / "jax_marked_values.pickle"
+    # Pop a MARK slice, a tuple, or an extended list above the two global names.
+    path.write_bytes(b"\x80\x04" + _proto4_short_unicode("os") + _proto4_short_unicode("system") + temporary + b"\x93.")
+
+    _assert_stack_global_system_detected(JaxCheckpointScanner().scan(str(path)))
+
+
 def test_memoized_stack_global_opcode_is_detected(tmp_path: Path) -> None:
     pickle_path = tmp_path / "memoized_stack_global_state.pickle"
     payload = (
@@ -1255,6 +1264,39 @@ def test_many_memoize_events_keep_high_memo_index_resolution_bounded(tmp_path: P
     result = JaxCheckpointScanner().scan(str(pickle_path))
 
     _assert_stack_global_system_detected(result)
+
+
+def test_sticky_pickle_slots_refresh_and_forget_overwrites(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(JaxCheckpointScanner, "_PICKLE_MEMO_STATE_LIMIT", 1)
+    monkeypatch.setattr(JaxCheckpointScanner, "_PICKLE_STICKY_MEMO_STATE_LIMIT", 2)
+    path = tmp_path / "state.checkpoint"
+
+    def store(value: str, index: int) -> bytes:
+        return _proto4_short_unicode(value) + b"q" + bytes([index]) + b"0"
+
+    call = b"h\x00h\x02\x930"
+    path.write_bytes(
+        b"\x80\x04"
+        + store("os", 0)
+        + store("run", 1)
+        + store("os", 0)  # Refresh slot zero before evicting slot one.
+        + store("system", 2)
+        + b"h\x010h\x010"  # Repeated missing references should warn once.
+        + call
+        + store("safe", 0)
+        + store("safe", 3)  # The old sticky slot must not reappear after normal eviction.
+        + call
+        + b"N."
+    )
+    result = JaxCheckpointScanner().scan(str(path))
+    assert [check.name for check in result.checks if check.name.startswith("Pickle ")] == [
+        "Pickle Sticky Memo State Limit",
+        "Pickle Memo Reconstruction Gap",
+        "Pickle Opcode Security Check",
+    ]
+    assert [issue.details["global"] for issue in result.issues if issue.severity == IssueSeverity.CRITICAL] == [
+        "os.system"
+    ]
 
 
 def test_pickle_opcode_findings_are_capped_for_repeated_dangerous_globals(tmp_path: Path) -> None:
@@ -1675,6 +1717,25 @@ def test_oversized_jax_json_checkpoint_decodes_pattern_in_truncated_string_value
         and check.details["context"] == "json_checkpoint_bounded_prefix.payload"
         for check in _failed_checks(result, "JSON Pattern Security Check")
     )
+
+
+@pytest.mark.parametrize("suffix", ["\\", r"\u", r"\u0", r"\u00", r"\u002"])
+def test_bounded_jax_array_resumes_after_nested_values_and_recovers_partial_escape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    from modelaudit.scanners import jax_checkpoint_scanner
+
+    prefix = r'{"framework":"jax","data":[null,{},[1,2],{"run":"jax\u002edebug.callback' + suffix
+    monkeypatch.setattr(jax_checkpoint_scanner, "JAX_JSON_CHECKPOINT_STRUCTURE_READ_BYTES", len(prefix))
+    path = tmp_path / "partial.checkpoint"
+    path.write_text(prefix + r"\u0020"[len(suffix) :] + '"}]}', encoding="utf-8")
+
+    result = JaxCheckpointScanner().scan(str(path))
+
+    assert result.metadata["scan_outcome"] == "inconclusive"
+    assert [check.details["context"] for check in _failed_checks(result, "JSON Pattern Security Check")] == [
+        "json_checkpoint_bounded_prefix.data[3].run"
+    ]
 
 
 def test_oversized_jax_json_checkpoint_decodes_truncated_documentation_before_suppression(tmp_path: Path) -> None:

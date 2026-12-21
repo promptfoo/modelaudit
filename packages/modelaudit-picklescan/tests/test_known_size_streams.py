@@ -12,7 +12,7 @@ import pytest
 from framework_fixtures import SystemCommandPayload
 
 import modelaudit_picklescan.api as package_api
-from modelaudit_picklescan import PickleScanner, SafetyVerdict, ScanStatus, scan_file
+from modelaudit_picklescan import PickleScanner, SafetyVerdict, ScanOptions, ScanStatus, scan_file
 
 
 def test_scan_stream_declared_size_trailing_payload_fails_closed() -> None:
@@ -106,6 +106,26 @@ def test_scan_stream_nonseekable_declared_boundary_fails_closed_without_probe() 
     assert report.status == ScanStatus.INCONCLUSIVE
     assert report.verdict == SafetyVerdict.UNKNOWN
     assert any(notice.code == "known_stream_truncated" for notice in report.notices)
+
+
+@pytest.mark.parametrize("known_size", [True, False])
+def test_overlong_read_preserves_findings_without_a_boundary_probe(known_size: bool) -> None:
+    payload = pickle.dumps(SystemCommandPayload("noop", lambda: os.system), protocol=4)
+
+    class OverlongStream(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            if self.tell():
+                pytest.fail("Unexpected boundary read")
+            return super().read()
+
+    options = ScanOptions(max_unbounded_stream_read_bytes=len(payload))
+    report = PickleScanner(options).scan_stream(
+        OverlongStream(payload + b"x"), size=len(payload) if known_size else None
+    )
+    assert report.status == ScanStatus.INCONCLUSIVE
+    assert report.verdict == SafetyVerdict.MALICIOUS
+    assert not report.coverage.opcode_scan_complete
+    assert any(finding.rule_code == "DANGEROUS_CALL" for finding in report.findings)
 
 
 def test_scan_stream_probe_error_preserves_malicious_declared_payload() -> None:
@@ -212,3 +232,40 @@ def test_scan_file_keeps_zip_descriptor_after_path_replacement(
     assert report.verdict == SafetyVerdict.MALICIOUS
     assert any(finding.rule_code == "DANGEROUS_CALL" for finding in report.findings)
     assert report.coverage.bytes_total == original_size
+
+
+def test_empty_declared_stream_reports_short_read_without_native_parse() -> None:
+    report = PickleScanner().scan_stream(io.BytesIO(), size=16)
+    assert report.status == ScanStatus.ERROR
+    assert report.verdict == SafetyVerdict.UNKNOWN
+    assert [(error.category, error.exception_type) for error in report.errors] == [
+        ("short_read", "_StreamShortReadError")
+    ]
+    assert report.coverage.bytes_scanned == 0
+    assert report.coverage.bytes_total == 16
+    assert report.coverage.raw_scan_complete is False
+    assert report.coverage.opcode_scan_complete is False
+
+
+@pytest.mark.parametrize("early_eof", [True, False])
+def test_partial_malicious_prefix_distinguishes_early_eof_from_cap(early_eof: bool) -> None:
+    payload = pickle.dumps(SystemCommandPayload("echo never-run", lambda: os.system), protocol=4)
+    size = len(payload) + 8
+    limit = len(payload) + int(early_eof)
+    report = PickleScanner(ScanOptions(max_known_stream_read_bytes=limit)).scan_stream(io.BytesIO(payload), size=size)
+
+    assert report.status == (ScanStatus.ERROR if early_eof else ScanStatus.INCONCLUSIVE)
+    assert report.verdict == SafetyVerdict.MALICIOUS
+    assert any(finding.rule_code == "DANGEROUS_CALL" for finding in report.findings)
+    assert report.metadata["analysis_incomplete"] is True
+    assert report.coverage.bytes_scanned == len(payload)
+    assert report.coverage.bytes_total == size
+    assert report.coverage.raw_scan_complete is report.coverage.opcode_scan_complete is False
+    if early_eof:
+        assert report.errors[-1].category == "short_read"
+        assert report.metadata["stream_bytes_read"] == len(payload)
+        assert report.metadata["stream_expected_size"] == size
+    else:
+        assert report.errors == ()
+        assert report.notices[-1].code == "known_stream_truncated"
+        assert report.notices[-1].details["max_known_stream_read_bytes"] == limit
