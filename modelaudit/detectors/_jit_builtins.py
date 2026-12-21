@@ -5559,6 +5559,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         identity = self._slot_identity(item, capture=True) if isinstance(item, ast.Name) else None
         slots[item] = _EvaluatedCallable(self._resolve_builtin(item), self._function_summary_for_node(item), identity)
 
+    def _visit_mapping_argument(self, item: ast.expr) -> None:
+        # Freeze values in evaluation order, including nested dict literals
+        # and constructors, while keeping references to mutable objects live.
+        previous = self._capture_callback_slot
+        self._capture_callback_slot = previous or self.visit
+        try:
+            self._visit_argument_slot(item)
+            self._snapshot_literal_entry(item)
+        finally:
+            self._capture_callback_slot = previous
+
     def _visit_argument_key(self, key: ast.expr) -> None:
         self._visit_argument_slot(key)
         slots = self._evaluated_callables[-1]
@@ -6161,6 +6172,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # Bound methods select their object before any argument effects.
         # For list.insert(q, ...), capture q when the first argument is read.
         owner_argument = write_target = None
+        mapping_write = False
         if (
             (node.args or node.keywords)
             and isinstance(node.func, ast.Attribute)
@@ -6171,6 +6183,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 owner_argument = node.args[0]
             else:
                 write_target = self._named_list(owner, capture=True)
+            if node.func.attr in {"update", "__ior__", "__init__", "__setitem__"}:
+                mapping_write = (
+                    self._is_builtin_helper(owner, "dict")
+                    if owner_argument is not None
+                    else isinstance(write_target, ast.Name)
+                    and self._lookup_container_identity(write_target.id) in self.mutable_mapping_identities
+                )
         read = (
             self._container_accessor_call(node)
             if isinstance(node.func, ast.Attribute) and node.func.attr in self._MAPPING_READS
@@ -6206,12 +6225,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     self._visit_comprehension(argument, argument.generators, (argument.elt,), eager=True)
                 elif (
                     isinstance(node.func, ast.Attribute)
-                    and (node.func.attr == "pop" or (read and argument is read[1]))
+                    and (
+                        node.func.attr == "pop"
+                        or (mapping_write and node.func.attr == "__setitem__")
+                        or (read and argument is read[1])
+                    )
                     and len(node.args) >= 2
                     and argument is node.args[-2]
                     and argument is not owner_argument
                 ):
                     self._visit_argument_key(argument)
+                elif mapping_write and argument is not owner_argument:
+                    self._visit_mapping_argument(argument)
                 else:
                     self.visit(argument)
                 if argument is owner_argument:
@@ -6221,7 +6246,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             capture = bool(self._resolving_arguments or self._capture_callback_slot)
             visit = self._visit_argument_slot if capture and self._is_builtin_helper(node.func, "dict") else self.visit
             for keyword in node.keywords:
-                visit(keyword.value)
+                (self._visit_mapping_argument if mapping_write else visit)(keyword.value)
         if len(node.args) >= 2 and self._is_builtin_helper(node.func, "getattr"):
             self._escaped_write(node.args[0], self._constant_strings(node.args[1]))
         self._apply_function_effects(node.func)

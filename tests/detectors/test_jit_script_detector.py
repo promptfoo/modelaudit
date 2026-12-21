@@ -10214,6 +10214,26 @@ class TestJITScriptDetector:
                 assert found == ({"eval"} if callback == "eval" else set())
                 assert not limits
 
+    @pytest.mark.parametrize(
+        "write",
+        [
+            "dict.update(q[0], {'run': cb, 'pad': (cb := other)})",
+            "q[0].update(run=cb, pad=(cb := other))",
+            "q[0].__setitem__(k, (k := 'pad') and cb)",
+            "dict.__setitem__(q[0], k, (k := 'pad') and cb)",
+        ],
+    )
+    def test_mapping_writes_use_keys_and_values_evaluated_before_rebinding(self, write: str) -> None:
+        for callback, other in (("eval", "len"), ("len", "eval")):
+            tree = ast.parse(
+                f"cb = {callback}; other = {other}; d = {{'run': other}}; q = [d.copy()]; "
+                f"k = 'run'; {write}; q[0]['run']('0')"
+            )
+            limits: set[str] = set()
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+            assert found == ({"eval"} if callback == "eval" else set())
+            assert not limits
+
     def test_unresolved_conditional_mapping_write_warns_about_partial_coverage(self) -> None:
         limits: set[str] = set()
         tree = ast.parse("d = {'run': len}; (d if flag else {}).update(run=eval); d['run']('0')")
