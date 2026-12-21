@@ -171,6 +171,7 @@ SCANNER_REGISTRY_METADATA: dict[str, dict[str, Any]] = _with_scanner_defaults(
             "priority": 4,
         },
         "keras_h5": {
+            "version": "1.1",
             "class": "KerasH5Scanner",
             "description": "Scans Keras H5 model files for suspicious layer configurations",
             "extensions": [".h5", ".hdf5", ".keras"],
@@ -321,6 +322,7 @@ SCANNER_REGISTRY_METADATA: dict[str, dict[str, Any]] = _with_scanner_defaults(
             "priority": 12,
         },
         "weight_distribution": {
+            "version": "1.1",
             "class": "WeightDistributionScanner",
             "description": "Analyzes weight distributions for anomalies",
             "extensions": [
@@ -405,6 +407,7 @@ SCANNER_REGISTRY_METADATA: dict[str, dict[str, Any]] = _with_scanner_defaults(
             "priority": 98,
         },
         "jinja2_template": {
+            "version": "1.1",
             "class": "Jinja2TemplateScanner",
             "description": "Scans for Jinja2 template injection vulnerabilities in ML models",
             "extensions": [".gguf", ".json", ".yaml", ".yml", ".jinja", ".j2", ".template"],
@@ -445,8 +448,7 @@ SCANNER_REGISTRY_METADATA: dict[str, dict[str, Any]] = _with_scanner_defaults(
             # do not make selected remote scans download every extensionless object.
             "remote_excluded_extensions": [""],
             "priority": 7,
-            "dependencies": ["xgboost", "ubjson"],
-            "numpy_sensitive": True,
+            "dependencies": ["ubjson"],
         },
         "mxnet": {
             "class": "MXNetScanner",
@@ -461,6 +463,7 @@ SCANNER_REGISTRY_METADATA: dict[str, dict[str, Any]] = _with_scanner_defaults(
             "priority": 8,
         },
         "nemo": {
+            "version": "1.1",
             "class": "NemoScanner",
             "description": "Scans NVIDIA NeMo model files for Hydra _target_ injection",
             "extensions": [".nemo"],

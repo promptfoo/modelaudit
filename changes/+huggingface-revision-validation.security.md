@@ -1,0 +1,1 @@
+Hugging Face inventory and capped downloads now accept only full 40- or 64-character hexadecimal commit IDs as immutable revisions. Malformed IDs that Python accepted as integers now fail validation. Requested branches and tags can still resolve to a full commit ID.

@@ -88,7 +88,6 @@ from modelaudit.scanners.safetensors_scanner import MAX_HEADER_BYTES as SAFETENS
 from modelaudit.scanners.xgboost_scanner import (
     XGBOOST_CONTENT_ROUTED_UBJSON_CONFIG_KEY,
 )
-from modelaudit.telemetry import record_file_type_detected, record_scanner_used
 from modelaudit.utils import (
     DVC_ANALYSIS_INCOMPLETE_REASON,
     DvcResolution,
@@ -138,6 +137,7 @@ from modelaudit.utils.file.handlers import (
     MAX_RECORDED_MISSING_SHARD_INDICES,
     ShardedModelDetector,
     ValidatedShardTargets,
+    _excluded_shard_outcomes,
     _grouped_shard_boundary_error,
     _pinned_shard_scan_path,
     _preserve_findings_with_shard_boundary_failure,
@@ -164,7 +164,7 @@ from modelaudit.utils.helpers.types import (
     FilePath,
     ProgressCallback,
 )
-from modelaudit.utils.lfs import check_lfs_pointer, get_lfs_issue_details, get_lfs_remediation_steps
+from modelaudit.utils.lfs import check_lfs_pointer, get_lfs_issue_details, get_lfs_remediation_steps, is_lfs_pointer
 from modelaudit.utils.repository_context import (
     REPOSITORY_CURRENT_FILE_CONFIG_KEY,
     REPOSITORY_FILE_INVENTORY_CONFIG_KEY,
@@ -189,7 +189,6 @@ logger = logging.getLogger("modelaudit.core")
 
 _add_asset_to_results = core_results.add_asset_to_results
 _add_error_asset_to_results = core_results.add_error_asset_to_results
-_DIRECTORY_PRECOUNT_CHILD_LIMIT = 1000
 _COMPRESSED_TAR_STREAM_INCOMPLETE_REASON = "tar_compressed_stream_incomplete"
 _HDF5_TAR_PREFIX_OWNERSHIP_INCOMPLETE_REASON = "hdf5_tar_prefix_ownership_incomplete"
 _HDF5_COMPRESSED_PREFIX_OWNERSHIP_INCOMPLETE_REASON = "hdf5_compressed_prefix_ownership_incomplete"
@@ -211,17 +210,6 @@ def _repository_member_path_for_scan(scan_path: str, scan_root: Path | None) -> 
             if normalized_relative is not None:
                 return normalized_relative
     return normalize_repository_member_path(Path(scan_path).name)
-
-
-def _count_immediate_children_up_to(path: Path, limit: int) -> int:
-    """Count at most `limit` immediate children for directory-size heuristics."""
-    return sum(1 for _child in itertools.islice(path.iterdir(), limit))
-
-
-def _count_files_up_to(path: Path, limit: int) -> int | None:
-    """Return an exact recursive file count only while it stays within `limit`."""
-    count = sum(1 for candidate in itertools.islice((item for item in path.rglob("*") if item.is_file()), limit + 1))
-    return None if count > limit else count
 
 
 _add_issue_to_model = core_results.add_issue_to_model
@@ -1659,40 +1647,6 @@ def _ensure_streamed_shard_coverage_placeholder(scan_result: ScanResult, source_
     scan_result.finish(success=False)
 
 
-def _remaining_shard_coverage_outcome(details: dict[str, Any]) -> tuple[str, str] | None:
-    """Return the next visible incomplete-coverage reason after missing peers are disproven."""
-    out_of_scope_count = details.get("out_of_scope_shard_count")
-    if isinstance(out_of_scope_count, int) and out_of_scope_count > 0:
-        return (
-            "out_of_scope_model_shards",
-            f"Skipped {out_of_scope_count} model shard(s) resolving outside the direct scan directory; "
-            "scan coverage is incomplete.",
-        )
-
-    unreadable_count = details.get("unreadable_shard_count")
-    if isinstance(unreadable_count, int) and unreadable_count > 0:
-        return (
-            "unreadable_model_shards",
-            f"Unable to read {unreadable_count} model shard(s); scan coverage is incomplete.",
-        )
-
-    unvalidated_count = details.get("unvalidated_shard_count")
-    if isinstance(unvalidated_count, int) and unvalidated_count > 0:
-        return (
-            "unvalidated_model_shards",
-            f"Skipped {unvalidated_count} model shard(s) outside the validated family; scan coverage is incomplete.",
-        )
-
-    duplicate_count = details.get("duplicate_shard_count")
-    if isinstance(duplicate_count, int) and duplicate_count > 0:
-        return (
-            "duplicate_model_shard_targets",
-            f"Skipped {duplicate_count} model shard name(s) resolving to duplicate targets; "
-            "scan coverage is incomplete.",
-        )
-    return None
-
-
 def _update_missing_shard_coverage_record(record: Check | Issue, reason: str, message: str) -> None:
     """Replace a disproven missing-shard outcome with a remaining coverage failure."""
     details = dict(record.details) if isinstance(record.details, dict) else {}
@@ -1790,14 +1744,13 @@ def _reconcile_cross_directory_shard_coverage(
                 and (source := completed_source(record.location)) is not None
             ):
                 reconciled = True
-                replacement = _remaining_shard_coverage_outcome(record.details)
+                replacement = next(_excluded_shard_outcomes(record.details), None)
                 if replacement is None:
                     continue
-                reason, message = replacement
-                if (source, reason) in existing:
+                if (source, replacement.reason) in existing:
                     continue
-                _update_missing_shard_coverage_record(record, reason, message)
-                existing.add((source, reason))
+                _update_missing_shard_coverage_record(record, replacement.reason, replacement.message)
+                existing.add((source, replacement.reason))
             retained.append(record)
         return retained
 
@@ -3430,32 +3383,8 @@ class _ScanRun:
             if directory_owner_result is not None:
                 merge_directory_owner_result(directory_owner_result, dispatched=False)
 
-            # Scan all files in the directory. File counts are only needed for
-            # progress percentages, so avoid the extra tree walk when callers do
-            # not request progress updates.
-            total_files = None  # Will be set to actual count if directory is small
-            processed_files = 0
+            total_files = 0
             limit_reached = False
-
-            if progress_callback:
-                # Quick check: count files only if directory seems reasonable in size.
-                # This avoids the expensive rglob() on large directories.
-                try:
-                    directory_file_count_started_at = _start_phase_timing(phase_timings)
-                    # Do a quick count of immediate children first.
-                    immediate_children = _count_immediate_children_up_to(
-                        Path(path),
-                        _DIRECTORY_PRECOUNT_CHILD_LIMIT,
-                    )
-                    # Only run the recursive count for narrower roots.
-                    if immediate_children < _DIRECTORY_PRECOUNT_CHILD_LIMIT:
-                        total_files = _count_files_up_to(Path(path), _DIRECTORY_PRECOUNT_CHILD_LIMIT)
-                except (OSError, PermissionError):
-                    # If we can't count, just proceed without progress percentage.
-                    total_files = None
-                finally:
-                    _finish_phase_timing(phase_timings, "directory_file_count", directory_file_count_started_at)
-
             base_dir = Path(path).resolve()
             hf_cache_root = _find_hf_cache_root(base_dir)
             is_hf_cache = hf_cache_root is not None
@@ -3480,7 +3409,11 @@ class _ScanRun:
             shard_family_paths: dict[_ShardFamilyKey, set[str]] = {}
             shard_family_targets: dict[_ShardFamilyKey, ValidatedShardTargets] = {}
             complete_hf_shard_families: set[_ShardFamilyKey] = set()
-            dvc_directory_output_owners: list[tuple[Path, str]] = []
+            # Index roots as we discover them. Coverage is per pointer, including
+            # when one directory is declared by several overlapping pointers.
+            dvc_roots: dict[str, set[Path]] = {}
+            if isinstance(dvc.parent_file, str):
+                dvc_roots[dvc.parent_file] = dvc.roots or {base_dir}
             pending_dvc_output_limit_checks: list[tuple[str, DvcResolution]] = []
             directory_coverage_gaps: dict[tuple[str, str], set[str]] = {}
 
@@ -3532,77 +3465,51 @@ class _ScanRun:
                     return None
                 return resolved_target
 
-            def get_dvc_directory_roots_by_file() -> dict[str, set[Path]]:
-                roots_by_file: dict[str, set[Path]] = {}
-                if isinstance(dvc.parent_file, str):
-                    roots_by_file[dvc.parent_file] = dvc.roots or {base_dir}
-                for output_dir, owner_dvc_file in dvc_directory_output_owners:
-                    roots_by_file.setdefault(owner_dvc_file, set()).add(output_dir)
-                return roots_by_file
-
-            def record_dvc_directory_coverage_gap(dvc_file: str, reason: str, failed_path: str) -> None:
-                failed_paths = directory_coverage_gaps.setdefault((dvc_file, reason), set())
+            def record_dvc_gap(pointer: str, reason: str, failed_path: str) -> None:
+                failed_paths = directory_coverage_gaps.setdefault((pointer, reason), set())
                 if len(failed_paths) < _MAX_DVC_DIRECTORY_COVERAGE_GAPS:
                     failed_paths.add(failed_path)
 
             def collect_dvc_directory_walk_error(error: OSError) -> None:
                 failed_path = error.filename if isinstance(error.filename, str) else path
-                for affected_dvc_file, output_roots in get_dvc_directory_roots_by_file().items():
-                    if any(is_within_directory(str(output_root), failed_path) for output_root in output_roots):
-                        record_dvc_directory_coverage_gap(
-                            affected_dvc_file,
-                            _DVC_DIRECTORY_WALK_FAILED_REASON,
-                            failed_path,
-                        )
+                for pointer, roots in dvc_roots.items():
+                    if any(is_within_directory(str(root), failed_path) for root in roots):
+                        record_dvc_gap(pointer, _DVC_DIRECTORY_WALK_FAILED_REASON, failed_path)
 
-            def resolve_covered_dvc_file_symlink(file_path: Path) -> Path | None:
-                roots_by_file = get_dvc_directory_roots_by_file()
-                if not roots_by_file or not file_path.is_symlink():
-                    return None
-                try:
-                    resolved_target = file_path.resolve(strict=True)
-                except (OSError, RuntimeError):
-                    return None
-                absolute_symlink_path = Path(os.path.abspath(file_path))
-                for output_roots in roots_by_file.values():
-                    link_is_declared = any(absolute_symlink_path.is_relative_to(root) for root in output_roots)
-                    target_is_declared = any(
-                        is_within_directory(str(root), str(resolved_target)) for root in output_roots
-                    )
-                    if link_is_declared and target_is_declared:
-                        return resolved_target
-                return None
+            def dvc_owners(entry: Path) -> Iterator[tuple[str, set[Path]]]:
+                # Ownership follows the entry path, even when the link points elsewhere.
+                absolute = Path(os.path.abspath(entry))
+                for pointer, roots in dvc_roots.items():
+                    if any(absolute.is_relative_to(root) for root in roots):
+                        yield pointer, roots
 
-            def record_uncovered_dvc_file_symlink(file_path: Path, resolved_target: Path | None) -> None:
-                if not file_path.is_symlink():
-                    return
-                absolute_symlink_path = Path(os.path.abspath(file_path))
-                for affected_dvc_file, output_roots in get_dvc_directory_roots_by_file().items():
-                    if not any(absolute_symlink_path.is_relative_to(root) for root in output_roots):
-                        continue
-                    if resolved_target is not None and any(
-                        is_within_directory(str(root), str(resolved_target)) for root in output_roots
-                    ):
-                        continue
-                    record_dvc_directory_coverage_gap(
-                        affected_dvc_file,
-                        _DVC_DIRECTORY_SYMLINK_UNSCANNED_REASON,
-                        str(file_path),
-                    )
-
-            def record_dvc_directory_special_file(file_path: Path) -> bool:
-                absolute_path = Path(os.path.abspath(file_path))
+            def record_dvc_directory_special_file(entry: Path) -> bool:
                 recorded = False
-                for affected_dvc_file, output_roots in get_dvc_directory_roots_by_file().items():
-                    if not any(absolute_path.is_relative_to(root) for root in output_roots):
-                        continue
-                    record_dvc_directory_coverage_gap(
-                        affected_dvc_file,
-                        _DVC_DIRECTORY_SPECIAL_FILE_UNSCANNED_REASON,
-                        str(file_path),
-                    )
+                for pointer, _ in dvc_owners(entry):
+                    record_dvc_gap(pointer, _DVC_DIRECTORY_SPECIAL_FILE_UNSCANNED_REASON, str(entry))
                     recorded = True
                 return recorded
+
+            def dvc_link_target(entry: Path) -> Path | None:
+                try:
+                    return entry.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    return None
+
+            def dvc_covers(roots: set[Path], target: Path | None) -> bool:
+                return target is not None and any(is_within_directory(str(root), str(target)) for root in roots)
+
+            def resolve_covered_dvc_file_symlink(entry: Path) -> Path | None:
+                if not dvc_roots or not entry.is_symlink():
+                    return None
+                target = dvc_link_target(entry)
+                if target is not None and any(dvc_covers(roots, target) for _, roots in dvc_owners(entry)):
+                    return target
+                return None
+
+            def check_dvc_link(pointer: str, roots: set[Path], entry: Path, target: Path | None) -> None:
+                if not dvc_covers(roots, target):
+                    record_dvc_gap(pointer, _DVC_DIRECTORY_SYMLINK_UNSCANNED_REASON, str(entry))
 
             def record_non_regular_directory_entry(file_path: Path) -> None:
                 self.aggregate_hash_complete = False
@@ -3756,7 +3663,9 @@ class _ScanRun:
                         )
                         if entry_unavailable:
                             scan_metadata["has_operational_errors"] = True
-                    record_uncovered_dvc_file_symlink(file_path_obj, resolved_file)
+                    if file_path_obj.is_symlink():
+                        for pointer, roots in dvc_owners(file_path_obj):
+                            check_dvc_link(pointer, roots, file_path_obj, resolved_file)
                     if resolved_file is None:
                         if is_directory_owner_source:
                             if entry_unavailable:
@@ -3861,7 +3770,7 @@ class _ScanRun:
                         # directory outputs. Do not queue the directory as a file.
                         if not route_hf_compressed_alias and target_path.is_dir():
                             if dvc_pointer_file is not None:
-                                dvc_directory_output_owners.append((target_path, dvc_pointer_file))
+                                dvc_roots.setdefault(dvc_pointer_file, set()).add(target_path)
                             continue
 
                         target_str = str(target_path)
@@ -4018,31 +3927,13 @@ class _ScanRun:
 
                         files_to_scan.append(target_str)
 
-                if isinstance(dvc.parent_file, str) or dvc_directory_output_owners:
-                    dvc_directory_roots_by_file = get_dvc_directory_roots_by_file()
+                if dvc_roots:
                     for directory_name in tuple(dirs):
                         symlink_dir = Path(root) / directory_name
-                        if not _is_directory_link(symlink_dir):
-                            continue
-                        dirs.remove(directory_name)
-                        symlink_path = Path(os.path.abspath(symlink_dir))
-                        for affected_dvc_file, output_roots in dvc_directory_roots_by_file.items():
-                            if not any(symlink_path.is_relative_to(output_root) for output_root in output_roots):
-                                continue
-                            try:
-                                resolved_symlink = symlink_dir.resolve(strict=True)
-                            except (OSError, RuntimeError):
-                                resolved_symlink = None
-                            if resolved_symlink is not None and any(
-                                is_within_directory(str(output_root), str(resolved_symlink))
-                                for output_root in output_roots
-                            ):
-                                continue
-                            record_dvc_directory_coverage_gap(
-                                affected_dvc_file,
-                                _DVC_DIRECTORY_SYMLINK_UNSCANNED_REASON,
-                                str(symlink_dir),
-                            )
+                        if _is_directory_link(symlink_dir):
+                            dirs.remove(directory_name)
+                            for pointer, roots in dvc_owners(symlink_dir):
+                                check_dvc_link(pointer, roots, symlink_dir, dvc_link_target(symlink_dir))
 
             for (affected_dvc_file, incomplete_reason), failed_paths in directory_coverage_gaps.items():
                 self.aggregate_hash_complete = False
@@ -4560,7 +4451,6 @@ class _ScanRun:
                     else:
                         owner_config = dict(config)
                         owner_config["timeout"] = max(1, timeout - int(time.time() - start_time))
-                        directory_scan_started_at = time.time()
                         owner_scan_started = False
                         owner_scan_returned = False
                         try:
@@ -4592,11 +4482,6 @@ class _ScanRun:
                                     path,
                                 )
 
-                        record_scanner_used(
-                            directory_owner_class.name,
-                            "directory",
-                            time.time() - directory_scan_started_at,
-                        )
                         _, post_snapshot_reason, post_snapshot_details = capture_owner_snapshot(directory_owner_class)
 
                         owner_hashes_after_by_content_source = hash_owner_sources(
@@ -4663,7 +4548,6 @@ class _ScanRun:
                                     recorded_content_hashes.add(owner_content_hash)
                             results.bytes_scanned += sum(owner_sizes[source] for source in owner_only_sources)
                             results.files_scanned += len(owner_only_sources)
-                            processed_files += len(owner_only_sources)
                         merge_directory_owner_result(directory_owner_result, dispatched=owner_scan_started)
 
                 for family_targets in shard_family_targets.values():
@@ -4709,6 +4593,10 @@ class _ScanRun:
                 if len(scan_entries) > 1:
                     self.pickle_source_snapshot_stack.enter_context(shared_source_sensitive_caches())
 
+                if progress_callback:
+                    # Count scheduled paths, including groups of shards and owner-only sources.
+                    total_files = results.files_scanned + sum(len(paths) for _, paths, _, _ in scan_entries)
+
                 for file_entry in scan_entries:
                     representative_file, scanned_file_paths, _, _ = file_entry
                     # Check for interrupts
@@ -4723,14 +4611,14 @@ class _ScanRun:
                         scan_label = Path(representative_file).name
                         if len(scanned_file_paths) > 1:
                             scan_label = f"{scan_label} ({len(scanned_file_paths)} shards)"
-                        if total_files is not None and total_files > 0:
+                        if total_files > results.files_scanned:
                             progress_callback(
-                                f"Scanning file {processed_files + 1}/{total_files}: {scan_label}",
-                                processed_files / total_files * 100,
+                                f"Scanning file {results.files_scanned + 1}/{total_files}: {scan_label}",
+                                results.files_scanned / total_files * 100,
                             )
                         else:
                             progress_callback(
-                                f"Scanning file {processed_files + 1}: {scan_label}",
+                                f"Scanning file {results.files_scanned + 1}: {scan_label}",
                                 0.0,
                             )
 
@@ -4772,7 +4660,6 @@ class _ScanRun:
                             scan_metadata["has_operational_errors"] = True
                         results.bytes_scanned += file_result.bytes_scanned
                         results.files_scanned += len(scanned_file_paths)
-                        processed_files += len(scanned_file_paths)
                         hashes = itertools.chain(
                             (content_hashes.get(p) for p in scanned_file_paths),
                             (
@@ -4859,9 +4746,9 @@ class _ScanRun:
                         _record_dvc_output_limit_incomplete(results, dvc_path, dvc_resolution)
 
             # Final progress update for directory scan
-            if progress_callback and not limit_reached and total_files is not None and total_files > 0:
+            if progress_callback and not limit_reached and total_files:
                 progress_callback(
-                    f"Completed scanning {processed_files} files",
+                    f"Completed scanning {results.files_scanned} files",
                     100.0,
                 )
             # Stop scanning if size limit reached
@@ -5746,7 +5633,7 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
         if lfs_info:
             message = (
                 f"Git LFS pointer detected - file is {details['actual_size_bytes']} bytes "
-                f"but should be {lfs_info.format_expected_size()}"
+                f"but should be {details['expected_size_human']}"
             )
         else:
             message = "Git LFS pointer detected - this is a text pointer, not the actual model file"
@@ -5957,9 +5844,6 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
             if nested_xgboost_route == "xgboost":
                 config[XGBOOST_CONTENT_ROUTED_UBJSON_CONFIG_KEY] = True
     is_xgboost_pickle_spoof = ext in _XGBOOST_BINARY_EXTENSIONS and header_format == "pickle"
-    # Record telemetry for file type detection
-    detected_format = header_format if header_format != "unknown" else ext_format
-    record_file_type_detected(path, detected_format)
 
     # Either content probe can report a routing failure.
     formats = (header_format, magic_format)
@@ -6154,8 +6038,6 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
         scanner = scanner_class(config=scanner_config)
 
         try:
-            scan_start = time.time()
-
             if use_extreme_handler:
                 logger.debug(f"Large file optimization enabled: {path}")
                 result = scan_advanced_large_file(
@@ -6180,9 +6062,6 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
                 result = scanner.scan(path)
             else:
                 result = scanner.scan_with_cache(path)
-
-            scan_duration = time.time() - scan_start
-            record_scanner_used(scanner_class.name, detected_format, scan_duration)
         except TimeoutError as e:
             result = ScanResult(scanner_name=scanner_class.name)
             result.add_check(
@@ -7113,26 +6992,19 @@ def scan_model_streaming(
                 if scan_repository_inventory_context.files:
                     scan_config[REPOSITORY_FILE_INVENTORY_CONFIG_KEY] = scan_repository_inventory_context
 
-                openvino_sidecar_owner = _openvino_weights_companion_owner(scan_path)
-                if (
-                    openvino_sidecar_owner is not None
-                    and scanner_selection.allows("openvino")
-                    and not scanning_deferred_openvino_sidecars
-                ):
-                    is_lfs_sidecar, _lfs_info = check_lfs_pointer(str(scan_path))
-                    if not is_lfs_sidecar:
-                        preserve_source_after_scan = True
-                        deferred_openvino_sidecars.setdefault(Path(os.path.abspath(scan_path)), source_path)
-                        sidecar_snapshot = _snapshot_file_identity(scan_path)
-                        if sidecar_snapshot is not None:
-                            preserved_openvino_companion_snapshots[Path(os.path.abspath(scan_path))] = sidecar_snapshot
-                        continue
+                openvino_sidecar = _openvino_weights_companion_owner(
+                    scan_path
+                ) is not None and scanner_selection.allows("openvino")
+                if openvino_sidecar and not scanning_deferred_openvino_sidecars and not is_lfs_pointer(scan_path):
+                    preserve_source_after_scan = True
+                    sidecar_path = Path(os.path.abspath(scan_path))
+                    deferred_openvino_sidecars.setdefault(sidecar_path, source_path)
+                    sidecar_snapshot = _snapshot_file_identity(scan_path)
+                    if sidecar_snapshot is not None:
+                        preserved_openvino_companion_snapshots[sidecar_path] = sidecar_snapshot
+                    continue
 
-                scan_unconsumed_openvino_sidecar = (
-                    openvino_sidecar_owner is not None
-                    and scanner_selection.allows("openvino")
-                    and scanning_deferred_openvino_sidecars
-                )
+                scan_unconsumed_openvino_sidecar = openvino_sidecar and scanning_deferred_openvino_sidecars
                 if (
                     skip_file_types
                     and not scan_unconsumed_openvino_sidecar
