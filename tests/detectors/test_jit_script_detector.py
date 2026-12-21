@@ -9380,6 +9380,8 @@ class TestJITScriptDetector:
         "access",
         [
             "q.get('run')",
+            "{'run': p}.get('run')",
+            "dict(run=p).get('run')",
             "dict.get(q, 'run', [len])",
             "q.__getitem__('run')",
             "dict.__getitem__(q, 'run')",
@@ -9403,6 +9405,50 @@ class TestJITScriptDetector:
         for index in (0, 1):
             tree = ast.parse(f"{setup}; p[{index}]('0')")
             assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree) == ({"eval"} if index else set())
+
+    @pytest.mark.parametrize(
+        "read",
+        [
+            "(q if True else d).get('run', (q := replacement))",
+            "dict.get(d if False else q, 'run', (q := replacement))",
+        ],
+    )
+    def test_conditional_get_retains_receiver_before_rebinding(self, read: str) -> None:
+        for cb, other in (("eval", "len"), ("len", "eval")):
+            setup = f"d = {{'run': [{other}, {cb}]}}; q = d.copy(); replacement = {{'run': [{cb}, {other}]}}"
+            for name in ("d", "q"):
+                limits: set[str] = set()
+                tree = ast.parse(f"{setup}; {read}.reverse(); {name}['run'][0]('0')")
+                assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
+                    {"eval"} if cb == "eval" else set()
+                )
+                assert not limits
+
+    @pytest.mark.parametrize("read", ["q.get('absent', p)", "dict.get(q, 'absent', p)", "q.setdefault('absent', p)"])
+    def test_missing_mapping_key_returns_live_default(self, read: str) -> None:
+        for index in (0, 1):
+            limits: set[str] = set()
+            tree = ast.parse(
+                f"p = [eval, len]; d = {{'run': p}}; q = d.copy(); {read}.reverse(); q['run'][{index}]('0')"
+            )
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
+                {"eval"} if index else set()
+            )
+            assert not limits
+
+    @pytest.mark.parametrize(
+        "source", ["{unknown: len}", "{}; d[unknown] = len", "{**unknown}", "{'a': len, 'b': len, 'run': len}"]
+    )
+    def test_ambiguous_or_truncated_mapping_does_not_prove_absence(
+        self, source: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 2)
+        limits: set[str] = set()
+        tree = ast.parse(f"d = {source}; q = d.copy(); q.get('run', eval)('0')")
+        assert not JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+        assert limits == {"jit_sequence_work_limit"}
 
     @pytest.mark.parametrize("method", ["get", "setdefault"])
     def test_mapping_accessor_without_child_keeps_scalar_and_default(self, method: str) -> None:
