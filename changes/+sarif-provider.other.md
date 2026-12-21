@@ -1,0 +1,1 @@
+SARIF now reflects coverage and rule severity finalized while a custom provider supplies hashes and descriptions. This avoids reporting a successful invocation when the provider marks a scan incomplete. A deferred issue type now produces a consistent rule ID so that the report can be written with its help and suggested fix.

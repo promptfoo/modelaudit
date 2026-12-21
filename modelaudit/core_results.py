@@ -6,12 +6,14 @@ import logging
 import os
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
 from modelaudit.finding_identity import finding_identity, preserve_finding_identity
 from modelaudit.models import (
+    FileMetadataModel,
+    MLContextModel,
     ModelAuditResultModel,
     _details_have_incomplete_coverage,
     _file_metadata_reports_scanner_failure,
@@ -141,57 +143,38 @@ def records_have_incomplete_coverage(
     records: Iterable[Any] | None,
     *,
     allow_skipped_check_exemption: bool = False,
+    location_matches: Callable[[str], bool] | None = None,
 ) -> bool:
-    """Return True when any retained issue/check carries incomplete coverage details."""
+    """Incomplete records without a location affect every requested path."""
     if records is None:
         return False
     try:
-        return any(
-            record_details_have_incomplete_coverage(
-                record,
-                allow_skipped_check_exemption=allow_skipped_check_exemption,
-            )
-            for record in records
-        )
+        for record in records:
+            if not record_details_have_incomplete_coverage(
+                record, allow_skipped_check_exemption=allow_skipped_check_exemption
+            ):
+                continue
+            if location_matches is None:
+                return True
+            location = _metadata_value(record, "location")
+            if not isinstance(location, str) or not location or location_matches(location):
+                return True
     except TypeError:
         return False
-
-
-def record_has_incomplete_coverage_for_path(
-    record: Any,
-    file_path: str,
-    *,
-    allow_skipped_check_exemption: bool = False,
-) -> bool:
-    """Return True when a retained issue/check marks a specific file's coverage incomplete."""
-    if not record_details_have_incomplete_coverage(
-        record,
-        allow_skipped_check_exemption=allow_skipped_check_exemption,
-    ):
-        return False
-
-    location = _metadata_value(record, "location")
-    if not isinstance(location, str) or not location:
-        return True
-
-    file_path_str = str(file_path)
-    if _location_matches_file_path(location, file_path_str):
-        return True
-    file_name = Path(file_path_str).name
-    if file_name and _location_matches_file_path(location, file_name):
-        return True
-
-    try:
-        resolved_file_path = str(Path(file_path_str).resolve(strict=False))
-        if _location_matches_file_path(location, resolved_file_path):
-            return True
-        if Path(location).resolve(strict=False) == Path(file_path_str).resolve(strict=False):
-            return True
-    except (OSError, RuntimeError, ValueError):
-        # Malformed or unresolvable locations still use the lexical fallback below.
-        pass
-
     return False
+
+
+def _location_refers_to_file(location: str, file_path: str) -> bool:
+    if _location_matches_file_path(location, file_path):
+        return True
+    path = Path(file_path)
+    if path.name and _location_matches_file_path(location, path.name):
+        return True
+    try:
+        resolved = path.resolve(strict=False)
+        return _location_matches_file_path(location, str(resolved)) or Path(location).resolve(strict=False) == resolved
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def records_have_incomplete_coverage_for_path(
@@ -200,20 +183,11 @@ def records_have_incomplete_coverage_for_path(
     *,
     allow_skipped_check_exemption: bool = False,
 ) -> bool:
-    """Return True when retained issue/check details make a file unsafe to treat as covered."""
-    if records is None:
-        return False
-    try:
-        return any(
-            record_has_incomplete_coverage_for_path(
-                record,
-                file_path,
-                allow_skipped_check_exemption=allow_skipped_check_exemption,
-            )
-            for record in records
-        )
-    except TypeError:
-        return False
+    return records_have_incomplete_coverage(
+        records,
+        allow_skipped_check_exemption=allow_skipped_check_exemption,
+        location_matches=lambda location: _location_refers_to_file(location, str(file_path)),
+    )
 
 
 def _location_is_within_directory(location: str, directory_path: str) -> bool:
@@ -229,48 +203,6 @@ def _location_is_within_directory(location: str, directory_path: str) -> bool:
     try:
         return resolved_location == resolved_directory or resolved_location.is_relative_to(resolved_directory)
     except ValueError:
-        return False
-
-
-def record_has_incomplete_coverage_under_directory(
-    record: Any,
-    directory_path: str,
-    *,
-    allow_skipped_check_exemption: bool = False,
-) -> bool:
-    """Return True when a retained issue/check makes a directory unsafe to blanket-cover."""
-    if not record_details_have_incomplete_coverage(
-        record,
-        allow_skipped_check_exemption=allow_skipped_check_exemption,
-    ):
-        return False
-
-    location = _metadata_value(record, "location")
-    if not isinstance(location, str) or not location:
-        return True
-
-    return _location_is_within_directory(location, str(directory_path))
-
-
-def records_have_incomplete_coverage_under_directory(
-    records: Iterable[Any] | None,
-    directory_path: str,
-    *,
-    allow_skipped_check_exemption: bool = False,
-) -> bool:
-    """Return True when retained issue/check details make a directory unsafe to blanket-cover."""
-    if records is None:
-        return False
-    try:
-        return any(
-            record_has_incomplete_coverage_under_directory(
-                record,
-                directory_path,
-                allow_skipped_check_exemption=allow_skipped_check_exemption,
-            )
-            for record in records
-        )
-    except TypeError:
         return False
 
 
@@ -294,12 +226,13 @@ def results_have_incomplete_coverage_under_directory(
         ):
             return True
 
-    if records_have_incomplete_coverage_under_directory(results.issues, directory_path):
-        return True
-    return records_have_incomplete_coverage_under_directory(
-        results.checks,
-        directory_path,
-        allow_skipped_check_exemption=True,
+    def in_directory(location: str) -> bool:
+        return _location_is_within_directory(location, str(directory_path))
+
+    return records_have_incomplete_coverage(
+        results.issues, location_matches=in_directory
+    ) or records_have_incomplete_coverage(
+        results.checks, location_matches=in_directory, allow_skipped_check_exemption=True
     )
 
 
@@ -553,29 +486,21 @@ def add_scan_result_to_model(
     results: ModelAuditResultModel, scan_metadata: dict[str, Any], file_result: ScanResult, file_path: str
 ) -> None:
     """Add a single scan result to the aggregate results model."""
-    from .models import FileMetadataModel
-
     results.bytes_scanned += file_result.bytes_scanned
     normalize_unclassified_scan_failure(file_result)
 
-    if (
-        file_result.scanner_name
-        and file_result.scanner_name not in results.scanner_names
-        and file_result.scanner_name != "unknown"
-    ):
-        results.scanner_names.append(file_result.scanner_name)
+    results._add_scanner_name(file_result.scanner_name)
     if scan_result_has_operational_error(file_result):
         scan_metadata["has_operational_errors"] = True
 
     append_scan_records(results, file_result, file_path)
 
     if hasattr(file_result, "metadata") and file_result.metadata:
-        metadata_dict = file_metadata_for_path(file_result, file_path)
-        if "ml_context" in metadata_dict and isinstance(metadata_dict["ml_context"], dict):
-            from .models import MLContextModel
-
-            metadata_dict["ml_context"] = MLContextModel(**metadata_dict["ml_context"])
-        results.file_metadata[file_path] = FileMetadataModel(**metadata_dict)
+        metadata = file_metadata_for_path(file_result, file_path)
+        # A provider can finalize coverage reasons and hashes while resolving its ML context.
+        if "ml_context" in metadata and isinstance(metadata["ml_context"], dict):
+            metadata["ml_context"] = MLContextModel(**metadata["ml_context"])
+        results.file_metadata[file_path] = FileMetadataModel(**metadata)
 
 
 def add_issue_to_model(
@@ -650,22 +575,12 @@ def serialize_streamed_records(records: list[Any], report_path: str, resolved_pa
     return serialized
 
 
-def _extract_primary_asset_from_location(location: str) -> str:
+def _extract_primary_asset_from_location(location: object) -> str:
     """Extract primary asset path from location string."""
-    if not location or not isinstance(location, str):
+    if not isinstance(location, str):
         return "unknown"
-
-    primary_location = location.strip()
-
-    if not primary_location:
-        return "unknown"
-
-    drive, tail = os.path.splitdrive(primary_location)
-    if ":" in tail:
-        tail = tail.split(":", 1)[0]
-    primary_asset = f"{drive}{tail}"
-
-    return primary_asset.strip() if primary_asset.strip() else "unknown"
+    drive, tail = os.path.splitdrive(location.strip())
+    return (drive + tail.partition(":")[0]).strip() or "unknown"
 
 
 def _group_checks_by_asset(checks_list: list[Any]) -> dict[tuple[str, str], list[dict[str, Any]]]:
@@ -729,12 +644,7 @@ def _create_consolidated_message(
 def _collect_consolidated_details(group_checks: list[dict[str, Any]]) -> dict[str, Any]:
     """Collect details from failed checks in a consolidation group."""
     consolidated_details: dict[str, Any] = {"component_count": len(group_checks)}
-    failed_details: list[Any] = []
-
-    for check in group_checks:
-        if check.get("status") == "failed" and check.get("details"):
-            failed_details.append(check["details"])
-
+    failed_details = [c["details"] for c in group_checks if c.get("status") == "failed" and c.get("details")]
     if failed_details:
         consolidated_details["findings"] = failed_details
 
@@ -745,26 +655,6 @@ def _get_consolidated_timestamp(group_checks: list[dict[str, Any]]) -> float:
     """Get the most recent timestamp from a consolidation group."""
     timestamps = [c.get("timestamp", 0) for c in group_checks if isinstance(c.get("timestamp"), int | float)]
     return max(timestamps) if timestamps else time.time()
-
-
-def _update_result_counts(results: ModelAuditResultModel, original_count: int) -> None:
-    """Update aggregate check counts after consolidation."""
-    results._finalize_checks()
-    total_checks = results.total_checks
-    passed_checks = results.passed_checks
-    failed_checks = results.failed_checks
-    skipped_checks = total_checks - passed_checks - failed_checks
-    info_debug_excluded = len(results.checks) - total_checks
-    logger.debug(
-        f"Check statistics: {total_checks} total ({info_debug_excluded} INFO/DEBUG excluded), "
-        f"{passed_checks} passed, {failed_checks} failed"
-    )
-
-    reduction_count = original_count - total_checks
-    logger.debug(f"Check consolidation: {original_count} -> {total_checks} ({reduction_count} duplicates removed)")
-
-    if skipped_checks > 0:
-        logger.debug(f"Check status distribution: {passed_checks}P, {failed_checks}F, {skipped_checks}S")
 
 
 def consolidate_checks(results: ModelAuditResultModel) -> None:
@@ -779,7 +669,10 @@ def consolidate_checks(results: ModelAuditResultModel) -> None:
     consolidated_checks: list[dict[str, Any]] = []
 
     for (check_name, primary_asset), group_checks in check_groups.items():
-        if len(group_checks) == 1 or any((c.get("details") or {}).get("analysis_incomplete") for c in group_checks):
+        if len(group_checks) == 1 or any(
+            (c.get("details") or {}).get("analysis_incomplete") or record_details_have_incomplete_coverage(c)
+            for c in group_checks
+        ):
             # Coverage notices carry member-specific evidence even when the check passed.
             consolidated_checks.extend(group_checks)
             continue
@@ -839,10 +732,9 @@ def consolidate_checks(results: ModelAuditResultModel) -> None:
             f"({passed_count} passed, {failed_count} failed)"
         )
 
-    from .models import Check
-
-    results.checks = [Check(**check) if isinstance(check, dict) else check for check in consolidated_checks]
-    _update_result_counts(results, len(checks_list))
+    results.checks = [Check(**check) for check in consolidated_checks]
+    results._finalize_checks()
+    logger.debug("Consolidated %d checks into %d", len(checks_list), len(results.checks))
 
 
 def determine_exit_code(results: ModelAuditResultModel) -> int:
@@ -884,7 +776,9 @@ def merge_scan_result(
     """Merge a ScanResult object or dict into the aggregate results model."""
     if isinstance(scan_result, ScanResult):
         file_path = scan_result.file_path if hasattr(scan_result, "file_path") else None
-        for issue in scan_result.issues:
+        issues = scan_result.issues
+        # Leave one-shot iterators intact for the aggregator's evidence snapshot.
+        for issue in () if isinstance(issues, Iterator) else issues:
             issue_details = issue.details if isinstance(issue.details, dict) else {}
             record_issue_found(
                 issue.type or "unknown_issue",
@@ -898,7 +792,9 @@ def merge_scan_result(
         results.aggregate_scan_result_direct(scan_result)
     else:
         file_path = scan_result.get("file_path")
-        for issue in scan_result.get("issues", []):
+        legacy_issues = scan_result.get("issues", [])
+        # Leave one-shot iterators intact for the aggregator's evidence snapshot.
+        for issue in () if isinstance(legacy_issues, Iterator) else legacy_issues:
             raw_issue_details = issue.get("details") if isinstance(issue, dict) else None
             issue_details = raw_issue_details if isinstance(raw_issue_details, dict) else {}
             record_issue_found(
