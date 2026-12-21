@@ -24,14 +24,11 @@ from yaspin import yaspin
 from yaspin.spinners import Spinners
 
 from . import __version__
-from ._cli_interrupt import StartupInterrupted
 from .auth.client import auth_client
 from .auth.config import (
     cloud_config,
     config,
-    get_config_directory_path,
     get_user_email,
-    get_user_id,
     is_delegated_from_promptfoo,
     set_user_email,
 )
@@ -130,7 +127,6 @@ from .utils.sources.jfrog import (
     is_jfrog_url,
 )
 from .utils.sources.pytorch_hub import (
-    download_pytorch_hub_model,
     is_cleartext_pytorch_hub_url,
     is_pytorch_hub_url,
 )
@@ -1416,7 +1412,6 @@ class _ScanRuntimeConfig:
     scanner_selection: dict[str, Any] | None
     scanner_selection_metadata: dict[str, Any] | None
     scannable_extensions: frozenset[str] | None
-    pytorch_hub_scannable_extensions: frozenset[str] | None
     scannable_filenames: frozenset[str] | None
     scannable_scanner_ids: frozenset[str] | None
     hf_stream_include_all_files: bool
@@ -2241,16 +2236,6 @@ def _resolve_scan_runtime_config(
     scannable_extensions = (
         selected_scanner_extensions(scanner_policy, conservative=True) if scanner_policy.active else None
     )
-    pytorch_hub_scannable_extensions = scannable_extensions
-    # Header-routed and generic container scanners must see every supported Hub
-    # artifact; suffix filtering here would create selection-specific false negatives.
-    if (
-        scanner_policy.active
-        and pytorch_hub_scannable_extensions is None
-        and scanner_policy.exclude_scanner_ids
-        and not scanner_policy.exact_scanner_ids
-    ):
-        pytorch_hub_scannable_extensions = selected_scanner_extensions(scanner_policy)
     scannable_filenames = (
         selected_scanner_filenames(scanner_policy, conservative=True) if scanner_policy.active else None
     )
@@ -2280,7 +2265,6 @@ def _resolve_scan_runtime_config(
         scanner_selection=scanner_selection if isinstance(scanner_selection, dict) else None,
         scanner_selection_metadata=scanner_policy.to_metadata() if scanner_policy.active else None,
         scannable_extensions=scannable_extensions,
-        pytorch_hub_scannable_extensions=pytorch_hub_scannable_extensions,
         scannable_filenames=scannable_filenames,
         scannable_scanner_ids=scannable_scanner_ids,
         hf_stream_include_all_files=scannable_extensions is None,
@@ -2700,24 +2684,6 @@ def _record_scan_end_and_exit(audit_result: ModelAuditResultModel, scan_start_ti
     sys.exit(determine_exit_code(audit_result))
 
 
-def _emit_triage(audit_result: ModelAuditResultModel) -> None:
-    """Keep optional triage failures and output separate from scanner results."""
-    try:
-        from .triage import triage_findings
-
-        lines = triage_findings(audit_result)
-    except (Exception, KeyboardInterrupt, StartupInterrupted) as exc:
-        lines = [f"AI triage unavailable ({type(exc).__name__}: {exc}); scanner result unchanged."]
-    if lines:
-        with contextlib.suppress(Exception, KeyboardInterrupt, StartupInterrupted):
-            try:
-                click.echo("\n".join(_escape_terminal_text(line) for line in lines), err=True)
-            except OSError:
-                # Prevent Python's shutdown flush from replacing the scan exit code with 120.
-                with open(os.devnull, "w") as sink:
-                    os.dup2(sink.fileno(), sys.stderr.fileno())
-
-
 def _should_skip_non_model_file(scan_path: str, runtime: _ScanRuntimeConfig, *, verbose: bool) -> bool:
     """Return True when the local scan prefilter should skip a non-model file."""
     if _local_path_will_be_scanned(scan_path, skip_non_model_files=runtime.skip_non_model_files):
@@ -3010,6 +2976,15 @@ def _resolve_scan_source_for_path(
 
     if is_cleartext_pytorch_hub_url(path):
         click.echo(f"Error: Cleartext PyTorch Hub URL is not supported: {_display_path(path)}", err=True)
+        audit_result.has_errors = True
+        return None
+
+    if is_pytorch_hub_url(path):
+        click.echo(
+            f"Error: PyTorch Hub pages are no longer supported: {_display_path(path)}. "
+            "Download the model weights and scan the local files instead.",
+            err=True,
+        )
         audit_result.has_errors = True
         return None
 
@@ -3363,10 +3338,9 @@ def _resolve_scan_source_for_path(
             )
             return None
 
-    pytorch_hub = is_pytorch_hub_url(path)
-    if pytorch_hub or is_cloud_url(path):
+    if is_cloud_url(path):
         display_path = _display_path(path)
-        if dry_run and not pytorch_hub:
+        if dry_run:
             import asyncio
 
             from .utils.sources.cloud_storage import analyze_cloud_target
@@ -3403,46 +3377,30 @@ def _resolve_scan_source_for_path(
 
         download_spinner = None
         try:
-            provider = "pytorch_hub" if pytorch_hub else "cloud_storage"
+            provider = "cloud_storage"
             record_download_started(provider, path)
             record_feature_used(f"{provider}_download", cache_enabled=runtime.cache_enabled)
             download_start = time.time()
 
-            if not pytorch_hub:
-                cloud_download_kwargs = _download_filters(runtime)
-                if runtime.scanner_selection is not None:
-                    cloud_download_kwargs["scanner_selection"] = runtime.scanner_selection
+            cloud_download_kwargs = _download_filters(runtime)
+            if runtime.scanner_selection is not None:
+                cloud_download_kwargs["scanner_selection"] = runtime.scanner_selection
 
             if runtime.scan_and_delete:
                 from .core import scan_model_streaming
+                from .utils.sources.cloud_storage import download_from_cloud_streaming
 
-                if pytorch_hub:
-                    from .utils.sources.pytorch_hub import download_pytorch_hub_model_streaming
+                if runtime.show_styled_output:
+                    click.echo(style_text("🔄 Starting streaming scan from cloud storage...", fg="cyan"))
 
-                    if runtime.show_styled_output:
-                        click.echo(style_text("🔄 Starting streaming scan...", fg="cyan"))
-
-                    file_generator = download_pytorch_hub_model_streaming(
-                        path,
-                        show_progress=runtime.show_progress,
-                        max_size=runtime.max_download_bytes,
-                        scannable_extensions=runtime.pytorch_hub_scannable_extensions,
-                        timeout=runtime.timeout,
-                    )
-                else:
-                    from .utils.sources.cloud_storage import download_from_cloud_streaming
-
-                    if runtime.show_styled_output:
-                        click.echo(style_text("🔄 Starting streaming scan from cloud storage...", fg="cyan"))
-
-                    file_generator = download_from_cloud_streaming(
-                        path,
-                        cache_dir=Path(runtime.cache_dir) if runtime.cache_dir else None,
-                        max_size=runtime.max_download_bytes,
-                        show_progress=runtime.show_progress,
-                        selective=runtime.selective_download,
-                        **cloud_download_kwargs,
-                    )
+                file_generator = download_from_cloud_streaming(
+                    path,
+                    cache_dir=Path(runtime.cache_dir) if runtime.cache_dir else None,
+                    max_size=runtime.max_download_bytes,
+                    show_progress=runtime.show_progress,
+                    selective=runtime.selective_download,
+                    **cloud_download_kwargs,
+                )
                 streaming_result = scan_model_streaming(
                     file_generator=file_generator,
                     shard_family_group=f"stream-invocation:{id(file_generator):x}",
@@ -3465,28 +3423,20 @@ def _resolve_scan_source_for_path(
             elif runtime.show_styled_output:
                 click.echo(f"Downloading from {display_path}...")
 
-            if pytorch_hub:
-                download_path = download_pytorch_hub_model(
-                    path,
-                    cache_dir=Path(runtime.cache_dir) if runtime.cache_dir else None,
-                    max_size=runtime.max_download_bytes,
-                    scannable_extensions=runtime.pytorch_hub_scannable_extensions,
-                )
-            else:
-                download_path = download_from_cloud(  # type: ignore[assignment]
-                    path,
-                    cache_dir=Path(runtime.cache_dir) if runtime.cache_dir else None,
-                    max_size=runtime.max_download_bytes,
-                    use_cache=runtime.cache_enabled,
-                    show_progress=verbose,
-                    selective=runtime.selective_download,
-                    stream_analyze=runtime.stream_analysis,
-                    **cloud_download_kwargs,
-                )
+            cloud_path = download_from_cloud(
+                path,
+                cache_dir=Path(runtime.cache_dir) if runtime.cache_dir else None,
+                max_size=runtime.max_download_bytes,
+                use_cache=runtime.cache_enabled,
+                show_progress=verbose,
+                selective=runtime.selective_download,
+                stream_analyze=runtime.stream_analysis,
+                **cloud_download_kwargs,
+            )
             download_duration = time.time() - download_start
             try:
                 download_size = sum(
-                    file_path.stat().st_size for file_path in Path(download_path).rglob("*") if file_path.is_file()
+                    file_path.stat().st_size for file_path in Path(cloud_path).rglob("*") if file_path.is_file()
                 )
                 record_download_completed(provider, download_duration, download_size, path)
             except Exception:
@@ -3498,8 +3448,8 @@ def _resolve_scan_source_for_path(
                 click.echo("Downloaded successfully")
 
             return _SourceDispatchResult(
-                actual_path=str(download_path),
-                temp_path=str(download_path) if pytorch_hub or not runtime.cache_enabled else None,
+                actual_path=str(cloud_path),
+                temp_path=str(cloud_path) if not runtime.cache_enabled else None,
             )
         except Exception as exc:
             if download_spinner:
@@ -3519,9 +3469,8 @@ def _resolve_scan_source_for_path(
                     err=True,
                 )
             else:
-                subject = "model from" if pytorch_hub else "from"
-                logger.error(f"Failed to download {subject} {display_path}: {error_msg}")
-                click.echo(f"Error downloading {subject} {display_path}: {error_msg}", err=True)
+                logger.error(f"Failed to download from {display_path}: {error_msg}")
+                click.echo(f"Error downloading from {display_path}: {error_msg}", err=True)
 
             audit_result.has_errors = True
             return None
@@ -3652,6 +3601,11 @@ class DefaultCommandGroup(click.Group):
     """Select the default scan before Click consumes options or the `--` separator."""
 
     def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        # Never interpret the retired diagnostics command as a path to scan.
+        if args and args[0] == "debug":
+            raise click.UsageError(
+                "The debug command was removed. Use 'modelaudit doctor --show-failed' for scanner diagnostics.", ctx
+            )
         if args and self.get_command(ctx, args[0]) is None:
             option = args[0].partition("=")[0]
             if not any(option in param.opts or option in param.secondary_opts for param in self.get_params(ctx)):
@@ -4058,15 +4012,10 @@ def delegate_info() -> None:
 @click.option("--verbose", "-v", is_flag=True, help="Enable verbose output")
 @click.option("--quiet", "-q", is_flag=True, help="Silence detection messages")
 @click.option(
-    "--triage",
-    is_flag=True,
-    help="Send selected README/model-card findings and text, possibly including secrets, to OpenAI for advisory "
-    "triage (requires OPENAI_API_KEY).",
-)
-@click.option(
     "--no-triage",
     is_flag=True,
-    help="Skip advisory AI triage (default). Overrides --triage.",
+    expose_value=False,
+    help="Retained for compatibility. Scans no longer send documentation to OpenAI.",
 )
 # Security behavior
 @click.option(
@@ -4180,8 +4129,6 @@ def scan_command(
     output: str | None,
     verbose: bool,
     quiet: bool,
-    triage: bool,
-    no_triage: bool,
     blacklist: tuple[str, ...],
     strict: bool,
     no_whitelist: bool,
@@ -4518,14 +4465,6 @@ def scan_command(
         flush_telemetry()
         raise
 
-    if (
-        triage
-        and not no_triage
-        and not dry_run
-        and not interrupt_handler.is_interrupted()
-        and os.environ.get("OPENAI_API_KEY", "").strip()
-    ):
-        _emit_triage(audit_result)
     _record_scan_end_and_exit(audit_result, scan_start_time)
 
 
@@ -5430,337 +5369,6 @@ def rules_command(rule_code: str | None, list_rules: bool, category: str | None,
     else:
         rules = RuleRegistry.get_all_rules()
         display_rules(rules, output_format)
-
-
-def _get_platform_info() -> dict[str, Any]:
-    """Get platform information for debug output."""
-    return {
-        "os": sys.platform,
-        "release": platform.release(),
-        "arch": platform.machine(),
-        "pythonVersion": platform.python_version(),
-        "pythonExecutable": sys.executable,
-        "pythonRecursionLimit": sys.getrecursionlimit(),
-    }
-
-
-def _get_install_info() -> dict[str, Any]:
-    """Get ModelAudit installation information for debug output."""
-    from importlib.metadata import PackageNotFoundError
-
-    info: dict[str, Any] = {}
-
-    # Check if editable install
-    try:
-        from importlib.metadata import distribution
-
-        dist = distribution("modelaudit")
-
-        # Get install location using public API (locate_file returns install root)
-        with contextlib.suppress(Exception):
-            install_root = dist.locate_file("")
-            install_path = str(install_root)
-            home = str(Path.home())
-            if install_path.startswith(home):
-                install_path = "~" + install_path[len(home) :]
-            info["location"] = install_path
-
-        # Check for editable install via direct_url.json
-        direct_url_text = dist.read_text("direct_url.json")
-        if direct_url_text:
-            direct_url = json.loads(direct_url_text)
-            if direct_url.get("dir_info", {}).get("editable", False):
-                info["editable"] = True
-            else:
-                info["editable"] = False
-        else:
-            info["editable"] = False
-
-    except PackageNotFoundError:
-        info["editable"] = None
-        info["location"] = "not installed as package"
-    except Exception:
-        info["editable"] = None
-
-    return info
-
-
-def _get_env_info() -> dict[str, Any]:
-    """Get environment variable information for debug output."""
-    from .telemetry import is_telemetry_enabled
-
-    return {
-        "telemetryDisabled": not is_telemetry_enabled(),
-        "noColor": bool(os.getenv("NO_COLOR")),
-        "ciEnvironment": bool(os.getenv("CI")),
-        "jfrogConfigured": bool(os.getenv("JFROG_API_TOKEN") or os.getenv("JFROG_ACCESS_TOKEN")),
-        "mlflowConfigured": bool(os.getenv("MLFLOW_TRACKING_URI")),
-        "httpProxy": os.getenv("HTTP_PROXY") or os.getenv("http_proxy"),
-        "httpsProxy": os.getenv("HTTPS_PROXY") or os.getenv("https_proxy"),
-        "noProxy": os.getenv("NO_PROXY") or os.getenv("no_proxy") or None,
-    }
-
-
-def _get_dependency_versions() -> dict[str, Any]:
-    """Get versions of key dependencies for debug output.
-
-    Uses importlib.metadata to get versions WITHOUT importing modules.
-    This avoids mutex/threading issues from ML framework initialization.
-    """
-    from importlib.metadata import version
-
-    package_groups = {
-        # Core dependencies (should always be installed)
-        "core": ("click", "pyyaml", "requests", "platformdirs"),
-        # ML framework dependencies (optional, scanner-specific)
-        "mlFrameworks": ("numpy", "torch", "tensorflow", "onnx", "jax", "flax"),
-        # Format/serialization dependencies (optional)
-        "serialization": ("h5py", "safetensors", "msgpack", "joblib"),
-        # Utility dependencies (optional)
-        "utilities": ("huggingface_hub", "posthog", "jinja2", "py7zr", "xgboost"),
-    }
-    result: dict[str, Any] = {}
-    for group, package_names in package_groups.items():
-        result[group] = {}
-        for package_name in package_names:
-            distribution_name = "huggingface-hub" if package_name == "huggingface_hub" else package_name
-            try:
-                package_version = version(distribution_name)
-            except Exception:
-                continue
-            if package_version is not None:
-                result[group][package_name] = package_version
-    return result
-
-
-def _get_auth_info() -> dict[str, Any]:
-    """Get authentication information for debug output."""
-    return {
-        "authenticated": config.is_authenticated(),
-        "authSource": config.get_auth_source() if config.is_authenticated() else None,
-        "delegatedFromPromptfoo": is_delegated_from_promptfoo(),
-    }
-
-
-def _get_scanner_info(verbose: bool = False) -> dict[str, Any]:
-    """Get scanner information for debug output."""
-    from .scanners import _registry
-
-    summary = _registry.get_available_scanners_summary()
-
-    info: dict[str, Any] = {
-        "total": summary["total_scanners"],
-        "available": summary["loaded_scanners"],
-        "failed": summary["failed_scanners"],
-        "successRate": summary["success_rate"],
-        "availableList": summary.get("loaded_scanner_list", []),
-    }
-
-    # Only include failure details if there are failures
-    if summary["failed_scanners"] > 0:
-        info["failedList"] = list(summary["failed_scanner_details"].keys())
-
-        if verbose:
-            info["failedDetails"] = summary["failed_scanner_details"]
-            if summary["dependency_errors"]:
-                info["dependencyErrors"] = summary["dependency_errors"]
-            if summary["numpy_errors"]:
-                info["numpyErrors"] = summary["numpy_errors"]
-
-    return info
-
-
-def _get_cache_info() -> dict[str, Any]:
-    """Get cache information for debug output."""
-    try:
-        from .cache import get_cache_manager
-
-        cache_manager = get_cache_manager(enabled=True)
-        stats = cache_manager.get_stats()
-
-        cache_dir_path: str | None = None
-        if cache_manager.cache is not None:
-            cache_dir_path = str(cache_manager.cache.cache_dir)
-
-        return {
-            "enabled": True,
-            "directory": cache_dir_path,
-            "entries": stats.get("total_entries", 0),
-            "sizeMb": round(stats.get("total_size_mb", 0.0), 2),
-            "hitRate": round(stats.get("hit_rate", 0.0), 4),
-        }
-    except Exception as e:
-        return {
-            "enabled": False,
-            "error": str(e)[:100],
-        }
-
-
-def _get_config_info() -> dict[str, Any]:
-    """Get configuration information for debug output."""
-    # Shared config with promptfoo
-    shared_config_dir = get_config_directory_path()
-    shared_config_path = os.path.join(shared_config_dir, "promptfoo.yaml")
-
-    # ModelAudit-specific config
-    home = str(Path.home())
-    modelaudit_config_path = os.path.join(home, ".modelaudit", "user_config.json")
-
-    return {
-        "sharedConfigPath": shared_config_path,
-        "sharedConfigExists": os.path.exists(shared_config_path),
-        "modelauditConfigPath": modelaudit_config_path,
-        "modelauditConfigExists": os.path.exists(modelaudit_config_path),
-        "userIdGenerated": bool(get_user_id()),
-    }
-
-
-def _safe_get_section(func: Any, section_name: str) -> dict[str, Any]:
-    """Safely execute a debug info function, returning error on failure."""
-    try:
-        result = func()
-        return result if isinstance(result, dict) else {"value": result}
-    except Exception as e:
-        return {"error": f"Failed to retrieve {section_name}: {str(e)[:100]}"}
-
-
-def _format_debug_output(debug_info: dict[str, Any], verbose: bool) -> str:
-    """Format debug info as pretty-printed output with quick diagnosis."""
-    lines = []
-
-    # Header
-    border = "═" * 80
-    lines.append(border)
-    lines.append(style_text("ModelAudit Debug Information", fg="blue", bold=True))
-    lines.append(border)
-
-    # JSON output
-    lines.append(json.dumps(debug_info, indent=2, default=str))
-
-    lines.append(border)
-    lines.append(
-        style_text(
-            "Inspect this output and remove sensitive values before sharing it in an issue report:",
-            fg="yellow",
-        )
-    )
-    lines.append(style_text("https://github.com/promptfoo/modelaudit/issues", fg="cyan"))
-    lines.append("")
-
-    # Quick diagnosis section
-    lines.append(style_text("Quick diagnosis:", fg="white", bold=True))
-
-    # Platform status
-    platform_info = debug_info.get("platform", {})
-    python_ver = platform_info.get("pythonVersion", "unknown")
-    os_name = platform_info.get("os", "unknown")
-    arch = platform_info.get("arch", "unknown")
-    lines.append(f"  ✅ Python {python_ver} on {os_name} ({arch})")
-
-    # Dependencies summary
-    deps_info = debug_info.get("dependencies", {})
-    ml_frameworks = deps_info.get("mlFrameworks", {})
-    ml_installed = [k for k in ["torch", "tensorflow", "onnx", "jax"] if k in ml_frameworks]
-    if ml_installed:
-        lines.append(f"  ✅ ML frameworks: {', '.join(ml_installed)}")
-    else:
-        lines.append(style_text("  ⚠️  No ML frameworks installed (torch, tensorflow, onnx, jax)", fg="yellow"))
-
-    # Scanner status
-    scanner_info = debug_info.get("scanners", {})
-    available = scanner_info.get("available", 0)
-    total = scanner_info.get("total", 0)
-    failed = scanner_info.get("failed", 0)
-
-    if failed == 0:
-        lines.append(f"  ✅ {available}/{total} scanners available")
-    else:
-        lines.append(style_text(f"  ⚠️  {available}/{total} scanners available ({failed} unavailable)", fg="yellow"))
-        if not verbose:
-            lines.append(style_text("     Run with --verbose for failure details", dim=True))
-
-    # NumPy status (get from dependencies)
-    numpy_version = ml_frameworks.get("numpy")
-    if numpy_version:
-        lines.append(f"  ✅ NumPy {_escape_terminal_text(numpy_version)}")
-    else:
-        lines.append(style_text("  ⚠️  NumPy not installed", fg="yellow"))
-
-    # Cache status
-    cache_info = debug_info.get("cache", {})
-    if cache_info.get("enabled"):
-        entries = cache_info.get("entries", 0)
-        size_mb = cache_info.get("sizeMb", 0)
-        lines.append(f"  ✅ Cache enabled ({entries} entries, {size_mb} MB)")
-    else:
-        cache_error = cache_info.get("error", "disabled")
-        lines.append(style_text(f"  ⚠️  Cache: {cache_error}", fg="yellow"))
-
-    # Auth status
-    auth_info = debug_info.get("auth", {})
-    if auth_info.get("authenticated"):
-        source = auth_info.get("authSource", "unknown")
-        lines.append(f"  ✅ Authenticated via {source}")
-    else:
-        lines.append(style_text("  ⚠️  Not authenticated (enhanced scanning unavailable)", fg="yellow"))
-
-    # Telemetry status
-    env_info = debug_info.get("env", {})
-    if env_info.get("telemetryDisabled"):
-        lines.append("  [i] Telemetry disabled")
-
-    lines.append(border)
-
-    return "\n".join(lines)
-
-
-@cli.command()
-@click.option("--json", "output_json", is_flag=True, help="Output raw JSON without formatting")
-@click.option("--verbose", "-v", is_flag=True, help="Include additional diagnostic details")
-def debug(output_json: bool, verbose: bool) -> None:
-    """Display debug information for troubleshooting.
-
-    Output includes raw configuration values. Inspect it and remove sensitive
-    values before sharing it in an issue report.
-
-    Outputs comprehensive diagnostic information useful for:
-
-    \b
-    - Filing bug reports on GitHub
-    - Troubleshooting scanner issues
-    - Verifying configuration and authentication
-    - Checking environment setup
-
-    \b
-    Examples:
-        modelaudit debug                    # Pretty-printed output
-        modelaudit debug --json             # Raw JSON for scripting
-        modelaudit debug --verbose          # Include detailed scanner errors
-    """
-    start_time = time.time()
-    # Build debug info dictionary
-    debug_info: dict[str, Any] = {
-        "version": __version__,
-        "platform": _safe_get_section(_get_platform_info, "platform"),
-        "install": _safe_get_section(_get_install_info, "install"),
-        "dependencies": _safe_get_section(_get_dependency_versions, "dependencies"),
-        "env": _safe_get_section(_get_env_info, "env"),
-        "auth": _safe_get_section(_get_auth_info, "auth"),
-        "scanners": _safe_get_section(lambda: _get_scanner_info(verbose), "scanners"),
-        "cache": _safe_get_section(_get_cache_info, "cache"),
-        "config": _safe_get_section(_get_config_info, "config"),
-    }
-
-    if output_json:
-        # Raw JSON output for scripting
-        click.echo(json.dumps(debug_info, indent=2, default=str))
-    else:
-        # Pretty-printed output with quick diagnosis
-        click.echo(_format_debug_output(debug_info, verbose))
-
-    record_command_used(
-        "debug", duration=time.time() - start_time, success=True, output_json=output_json, verbose=verbose
-    )
 
 
 def main() -> None:

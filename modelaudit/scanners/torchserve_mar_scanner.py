@@ -13,6 +13,7 @@ import shlex
 import stat
 import tempfile
 import zipfile
+from collections import deque
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import PurePosixPath
@@ -332,6 +333,26 @@ def redact_manifest_url_reference(value: str) -> str:
     return urlunparse((parsed.scheme, netloc, parsed.path, "", "", ""))
 
 
+def _incomplete_check(
+    result: ScanResult,
+    reason: str,
+    *,
+    name: str,
+    message: str,
+    location: str,
+    details: dict[str, Any],
+) -> None:
+    mark_inconclusive_scan_result(result, reason)
+    result.add_check(
+        name=name,
+        passed=False,
+        message=message,
+        severity=IssueSeverity.INFO,
+        location=location,
+        details={**details, "analysis_incomplete": True, "scan_outcome_reason": reason},
+    )
+
+
 class TorchServeMarScanner(BaseScanner):
     """Scan TorchServe .mar archives and embedded payloads."""
 
@@ -371,12 +392,16 @@ class TorchServeMarScanner(BaseScanner):
     def _build_member_lookup(
         cls,
         member_infos: list[zipfile.ZipInfo],
+        *,
+        resolve_relative_paths: bool = False,
     ) -> dict[str, list[zipfile.ZipInfo]]:
         member_lookup: dict[str, list[zipfile.ZipInfo]] = {}
         for member_info in member_infos:
             if not member_info.filename or member_info.is_dir():
                 continue
             normalized_member = cls._normalize_member_name(member_info.filename)
+            if resolve_relative_paths:
+                normalized_member = posixpath.normpath(normalized_member)
             member_lookup.setdefault(normalized_member, []).append(member_info)
         return member_lookup
 
@@ -4433,60 +4458,67 @@ class TorchServeMarScanner(BaseScanner):
             )
             entries_to_process = member_infos
 
+        # Reserve the archive prefix before following any forward requirements
+        # references. An include cannot spend bytes reserved for earlier entries.
         processed_uncompressed = 0
-        analyzable_member_lookup: dict[str, list[zipfile.ZipInfo]] = {}
-        requirements_member_lookup = self._build_requirements_member_lookup(member_infos)
         for member_index, member_info in enumerate(entries_to_process):
-            self.check_interrupted()
-
-            member_name = member_info.filename
-            normalized_member = self._normalize_member_name(member_name)
-
-            if not member_name or member_name.endswith("/"):
+            if not member_info.filename or member_info.is_dir():
                 continue
-
-            named_executable_rule_code = (
-                executable_archive_member_name_rule_code(normalized_member)
-                if normalized_member in extra_file_refs
-                else None
-            )
-
-            if PurePosixPath(normalized_member).name == "requirements.txt":
-                self._analyze_requirements_txt(
-                    archive_path=archive_path,
-                    archive=archive,
-                    member_info=member_info,
-                    members_by_normalized=requirements_member_lookup,
-                    normalized_member=normalized_member,
-                    result=result,
-                )
-
             processed_uncompressed += max(member_info.file_size, 0)
             if processed_uncompressed > self.max_uncompressed_bytes:
-                result.add_check(
+                _incomplete_check(
+                    result,
+                    "torchserve_mar_uncompressed_budget",
                     name="TorchServe MAR Uncompressed Size Budget",
-                    passed=False,
                     message=(
                         "Archive uncompressed byte budget exceeded "
                         f"({processed_uncompressed} > {self.max_uncompressed_bytes})"
                     ),
-                    severity=IssueSeverity.INFO,
-                    location=f"{archive_path}:{member_name}",
+                    location=f"{archive_path}:{member_info.filename}",
                     details={
                         "processed_uncompressed": processed_uncompressed,
                         "max_uncompressed_bytes": self.max_uncompressed_bytes,
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": "torchserve_mar_uncompressed_budget",
                     },
                 )
-                mark_inconclusive_scan_result(result, "torchserve_mar_uncompressed_budget")
                 self._add_skipped_named_executable_extra_file_findings(
                     result,
                     archive_path=archive_path,
                     member_infos=entries_to_process[member_index:],
                     extra_file_refs=extra_file_refs,
                 )
+                entries_to_process = entries_to_process[:member_index]
                 break
+
+        analyzable_member_lookup: dict[str, list[zipfile.ZipInfo]] = {}
+        requirements_member_lookup = {
+            name: deque(matches)
+            for name, matches in self._build_member_lookup(member_infos, resolve_relative_paths=True).items()
+        }
+        admitted = set(entries_to_process)
+        visited_requirements: set[zipfile.ZipInfo] = set()
+        for member_info in entries_to_process:
+            self.check_interrupted()
+            member_name = member_info.filename
+            if not member_name or member_info.is_dir():
+                continue
+            normalized_member = self._normalize_member_name(member_name)
+            named_executable_rule_code = (
+                executable_archive_member_name_rule_code(normalized_member)
+                if normalized_member in extra_file_refs
+                else None
+            )
+
+            if PurePosixPath(normalized_member).name == "requirements.txt" and member_info not in visited_requirements:
+                self._analyze_requirements_txt(
+                    archive_path=archive_path,
+                    archive=archive,
+                    member_info=member_info,
+                    members_by_normalized=requirements_member_lookup,
+                    admitted=admitted,
+                    visited=visited_requirements,
+                    normalized_member=normalized_member,
+                    result=result,
+                )
 
             if member_info.compress_size > 0:
                 compression_ratio = member_info.file_size / member_info.compress_size
@@ -4716,7 +4748,9 @@ class TorchServeMarScanner(BaseScanner):
         archive_path: str,
         archive: zipfile.ZipFile,
         member_info: zipfile.ZipInfo,
-        members_by_normalized: dict[str, list[zipfile.ZipInfo]],
+        members_by_normalized: dict[str, deque[zipfile.ZipInfo]],
+        admitted: set[zipfile.ZipInfo],
+        visited: set[zipfile.ZipInfo],
         normalized_member: str,
         result: ScanResult,
     ) -> None:
@@ -4725,13 +4759,29 @@ class TorchServeMarScanner(BaseScanner):
             member_info=member_info,
             normalized_member=normalized_member,
         )
-        requirement_findings, incomplete_members = self._collect_requirements_findings(
-            archive,
-            members_by_normalized,
-            member_info,
-            normalized_member,
-            visited=set(),
-        )
+        requirement_findings: list[dict[str, Any]] = []
+        incomplete_members: list[dict[str, str]] = []
+        skipped = False
+        # Suspend each file at the include, preserving depth-first evidence order
+        # without tying the permitted include depth to Python's call stack.
+        pending: list[Iterator[zipfile.ZipInfo]] = [iter([member_info])]
+        while pending:
+            included = next(pending[-1], None)
+            if included is None:
+                pending.pop()
+                continue
+            if included not in admitted:
+                skipped = True
+                continue
+            if included in visited:
+                continue
+            visited.add(included)
+            self.check_interrupted()
+            pending.append(
+                self._requirements_includes(
+                    archive, members_by_normalized, admitted, included, requirement_findings, incomplete_members
+                )
+            )
 
         if requirement_findings:
             highest_severity = (
@@ -4749,48 +4799,38 @@ class TorchServeMarScanner(BaseScanner):
             )
 
         if incomplete_members:
-            mark_inconclusive_scan_result(result, "torchserve_requirements_size_limit")
-            result.add_check(
+            _incomplete_check(
+                result,
+                "torchserve_requirements_size_limit",
                 name="TorchServe Requirements Supply Chain Coverage",
-                passed=False,
                 message="requirements.txt analysis was incomplete because a referenced file exceeded the size limit",
-                severity=IssueSeverity.INFO,
                 location=location,
                 details={
                     **member_details,
                     "incomplete_requirements_members": incomplete_members,
-                    "analysis_incomplete": True,
-                    "scan_outcome_reason": "torchserve_requirements_size_limit",
                 },
             )
 
-        if requirement_findings or incomplete_members:
+        if skipped:
+            _incomplete_check(
+                result,
+                "torchserve_requirements_archive_limit",
+                name="TorchServe Requirements Supply Chain Coverage",
+                message="A referenced requirements file was outside the archive entry or uncompressed byte limit",
+                location=location,
+                details=member_details,
+            )
+
+        if requirement_findings or incomplete_members or skipped:
             return
 
         result.add_check(
             name="TorchServe Requirements Supply Chain Analysis",
             passed=True,
-            message="requirements.txt does not contain known supply-chain attack patterns",
+            message="No additional supply-chain attack patterns found in requirements.txt",
             location=location,
             details=member_details,
         )
-
-    @classmethod
-    def _build_requirements_member_lookup(
-        cls,
-        member_infos: list[zipfile.ZipInfo],
-    ) -> dict[str, list[zipfile.ZipInfo]]:
-        members_by_normalized: dict[str, list[zipfile.ZipInfo]] = {}
-        for member_info in member_infos:
-            if member_info.is_dir() or not member_info.filename:
-                continue
-            include_key = cls._normalize_archive_member_name(member_info.filename)
-            members_by_normalized.setdefault(include_key, []).append(member_info)
-        return members_by_normalized
-
-    @classmethod
-    def _normalize_archive_member_name(cls, member_name: str) -> str:
-        return posixpath.normpath(cls._normalize_member_name(member_name))
 
     def _resolve_local_requirements_reference(self, current_member: str, reference: str) -> str | None:
         stripped_reference = reference.strip().strip("'\"")
@@ -4870,267 +4910,130 @@ class TorchServeMarScanner(BaseScanner):
 
         return direct_url
 
-    def _build_requirements_finding(
-        self,
-        *,
-        requirements_file: str,
-        line_number: int,
-        line_content: str,
-        severity: IssueSeverity,
-        reason: str,
-        message: str,
-    ) -> dict[str, Any]:
-        return {
-            "line": line_number,
-            "line_content": line_content,
-            "requirements_file": requirements_file,
-            "severity": severity,
-            "reason": reason,
-            "message": message,
-        }
+    @staticmethod
+    def _pip_option(line: str) -> tuple[str, str]:
+        """Parse --option value, --option=value and concatenated short forms such as -rdeps.txt."""
+        try:
+            tokens = shlex.split(line)
+        except ValueError:
+            tokens = line.split()
+        if not tokens:
+            return "", ""
 
-    def _collect_requirements_findings(
+        first = tokens[0]
+        lowered = first.lower()
+        short = lowered[:2]
+        if short in {"-r", "-c", "-i", "-f", "-e"} and lowered[2:3] != "=" and (value := first[2:].strip()):
+            return short, value
+
+        option, sep, value = first.partition("=")
+        if sep:
+            return option.lower(), value.strip()
+        if len(tokens) > 1:
+            return option.lower(), tokens[1].strip()
+        return "", ""
+
+    @staticmethod
+    def _requirements_lines(data: bytes) -> Iterator[str]:
+        # Match str.splitlines() on UTF-8 without allocating a list of lines
+        # for every suspended include. Keep only the bounded input and current line.
+        start = 0
+        for match in re.finditer(rb"\r\n?|[\n\v\f\x1c-\x1e]|\xc2\x85|\xe2\x80[\xa8\xa9]", data):
+            yield data[start : match.start()].decode("utf-8", errors="replace")
+            start = match.end()
+        if start < len(data):
+            yield data[start:].decode("utf-8", errors="replace")
+
+    def _requirements_includes(
         self,
         archive: zipfile.ZipFile,
-        members_by_normalized: dict[str, list[zipfile.ZipInfo]],
+        members_by_normalized: dict[str, deque[zipfile.ZipInfo]],
+        admitted: set[zipfile.ZipInfo],
         member_info: zipfile.ZipInfo,
-        normalized_member: str,
-        *,
-        visited: set[tuple[str, int]],
-    ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-        visit_key = (member_info.filename, member_info.header_offset)
-        if visit_key in visited:
-            return [], []
-        visited.add(visit_key)
-
+        findings: list[dict[str, Any]],
+        incomplete_members: list[dict[str, str]],
+    ) -> Iterator[zipfile.ZipInfo]:
+        """Record supply-chain findings in one file, yielding local references as encountered."""
+        normalized_member = self._normalize_member_name(member_info.filename)
         try:
-            requirements_bytes = self._read_member_bounded(archive, member_info, self.MAX_REQUIREMENTS_TXT_BYTES)
+            data = self._read_member_bounded(
+                archive, member_info, min(self.MAX_REQUIREMENTS_TXT_BYTES, self.max_member_bytes)
+            )
         except ValueError as exc:
-            return [], [{"requirements_file": normalized_member, "message": str(exc)}]
+            incomplete_members.append({"requirements_file": normalized_member, "message": str(exc)})
+            return
 
-        try:
-            requirements_text = requirements_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            requirements_text = requirements_bytes.decode("utf-8", errors="replace")
+        def report(reason: str, message: str, severity: IssueSeverity = IssueSeverity.WARNING) -> None:
+            findings.append(
+                {
+                    **source,
+                    "severity": severity,
+                    "reason": reason,
+                    "message": message,
+                }
+            )
 
-        findings: list[dict[str, Any]] = []
-        incomplete_members: list[dict[str, str]] = []
-        for line_number, raw_line in enumerate(requirements_text.splitlines(), start=1):
+        for line_number, raw_line in enumerate(self._requirements_lines(data), start=1):
             line = self._strip_inline_requirement_comment(raw_line)
             if not line:
                 continue
 
-            lowered = line.lower()
-
-            include_target = self._extract_pip_option_value(
-                line,
-                long_options=("--requirement", "--constraint"),
-                short_options=("-r", "-c"),
-                allow_concatenated_short=True,
-            )
-            if include_target is not None:
-                if self._is_remote_requirement_url(include_target):
-                    findings.append(
-                        self._build_requirements_finding(
-                            requirements_file=normalized_member,
-                            line_number=line_number,
-                            line_content=line,
-                            severity=IssueSeverity.WARNING,
-                            reason="remote_requirements_include",
-                            message="requirements.txt includes a remote requirements file",
-                        )
+            source = {"line": line_number, "line_content": line, "requirements_file": normalized_member}
+            option, value = self._pip_option(line)
+            if option in {"--requirement", "--constraint", "-r", "-c"}:
+                if self._is_remote_requirement_url(value):
+                    report("remote_requirements_include", "requirements.txt includes a remote requirements file")
+                elif self._is_external_requirements_reference(value):
+                    report(
+                        "external_requirements_include",
+                        "requirements.txt includes a local requirements file outside the archive",
                     )
-                    continue
-
-                if self._is_external_requirements_reference(include_target):
-                    findings.append(
-                        self._build_requirements_finding(
-                            requirements_file=normalized_member,
-                            line_number=line_number,
-                            line_content=line,
-                            severity=IssueSeverity.WARNING,
-                            reason="external_requirements_include",
-                            message="requirements.txt includes a local requirements file outside the archive",
-                        )
-                    )
-                    continue
-
-                resolved_include = self._resolve_local_requirements_reference(normalized_member, include_target)
-                if resolved_include:
-                    for included_member_info in members_by_normalized.get(resolved_include, []):
-                        included_findings, included_incomplete_members = self._collect_requirements_findings(
-                            archive,
-                            members_by_normalized,
-                            included_member_info,
-                            self._normalize_member_name(included_member_info.filename),
-                            visited=visited,
-                        )
-                        findings.extend(included_findings)
-                        incomplete_members.extend(included_incomplete_members)
+                elif include := self._resolve_local_requirements_reference(normalized_member, value):
+                    # Consume aliases in archive order, including when a match
+                    # references its own name. Keep a blocked tail visible to every root.
+                    matches = members_by_normalized.get(include)
+                    while matches:
+                        if matches[0] not in admitted:
+                            yield matches[0]
+                            break
+                        yield matches.popleft()
                 continue
 
-            index_url = self._extract_pip_option_value(
-                line,
-                long_options=("--index-url", "--extra-index-url"),
-                short_options=("-i",),
-                allow_concatenated_short=True,
-            )
-            if index_url is not None:
-                if self._is_non_pypi_index(index_url):
-                    findings.append(
-                        self._build_requirements_finding(
-                            requirements_file=normalized_member,
-                            line_number=line_number,
-                            line_content=line,
-                            severity=IssueSeverity.CRITICAL,
-                            reason="non_pypi_index_url",
-                            message="requirements.txt redirects package resolution to a non-PyPI index",
-                        )
+            insecure_http = "http://" in line.lower()
+            if option in {"--index-url", "--extra-index-url", "-i"}:
+                if self._is_non_pypi_index(value):
+                    report(
+                        "non_pypi_index_url",
+                        "requirements.txt redirects package resolution to a non-PyPI index",
+                        IssueSeverity.CRITICAL,
                     )
-                if "http://" in lowered:
-                    findings.append(
-                        self._build_requirements_finding(
-                            requirements_file=normalized_member,
-                            line_number=line_number,
-                            line_content=line,
-                            severity=IssueSeverity.WARNING,
-                            reason="insecure_http_transport",
-                            message="requirements.txt uses insecure HTTP transport",
-                        )
+            elif option in {"--find-links", "-f"}:
+                if self._is_remote_requirement_url(value):
+                    report("remote_find_links", "requirements.txt uses remote --find-links source")
+                insecure_http = "http://" in value.lower()
+            else:
+                if option in {"--editable", "-e"}:
+                    report(
+                        "editable_install",
+                        "requirements.txt uses editable install, which can execute arbitrary setup code",
                     )
-                continue
+                if "git+" in line.lower():
+                    report(
+                        "git_install",
+                        "requirements.txt installs directly from git, which can execute arbitrary setup code",
+                    )
+                if self._extract_direct_requirement_url(line) is not None:
+                    report("direct_url_install", "requirements.txt installs package directly from a remote URL")
 
-            find_links_url = self._extract_pip_option_value(
-                line,
-                long_options=("--find-links",),
-                short_options=("-f",),
-                allow_concatenated_short=True,
-            )
-            if find_links_url is not None:
-                if self._is_remote_requirement_url(find_links_url):
-                    findings.append(
-                        self._build_requirements_finding(
-                            requirements_file=normalized_member,
-                            line_number=line_number,
-                            line_content=line,
-                            severity=IssueSeverity.WARNING,
-                            reason="remote_find_links",
-                            message="requirements.txt uses remote --find-links source",
-                        )
-                    )
-                if "http://" in find_links_url.lower():
-                    findings.append(
-                        self._build_requirements_finding(
-                            requirements_file=normalized_member,
-                            line_number=line_number,
-                            line_content=line,
-                            severity=IssueSeverity.WARNING,
-                            reason="insecure_http_transport",
-                            message="requirements.txt uses insecure HTTP transport",
-                        )
-                    )
-                continue
-
-            editable_target = self._extract_pip_option_value(
-                line,
-                long_options=("--editable",),
-                short_options=("-e",),
-                allow_concatenated_short=True,
-            )
-            if editable_target is not None:
-                findings.append(
-                    self._build_requirements_finding(
-                        requirements_file=normalized_member,
-                        line_number=line_number,
-                        line_content=line,
-                        severity=IssueSeverity.WARNING,
-                        reason="editable_install",
-                        message="requirements.txt uses editable install, which can execute arbitrary setup code",
-                    )
-                )
-
-            if "git+" in lowered:
-                findings.append(
-                    self._build_requirements_finding(
-                        requirements_file=normalized_member,
-                        line_number=line_number,
-                        line_content=line,
-                        severity=IssueSeverity.WARNING,
-                        reason="git_install",
-                        message="requirements.txt installs directly from git, which can execute arbitrary setup code",
-                    )
-                )
-
-            direct_url = self._extract_direct_requirement_url(line)
-            if direct_url is not None:
-                findings.append(
-                    self._build_requirements_finding(
-                        requirements_file=normalized_member,
-                        line_number=line_number,
-                        line_content=line,
-                        severity=IssueSeverity.WARNING,
-                        reason="direct_url_install",
-                        message="requirements.txt installs package directly from a remote URL",
-                    )
-                )
-
-            if "http://" in lowered:
-                findings.append(
-                    self._build_requirements_finding(
-                        requirements_file=normalized_member,
-                        line_number=line_number,
-                        line_content=line,
-                        severity=IssueSeverity.WARNING,
-                        reason="insecure_http_transport",
-                        message="requirements.txt uses insecure HTTP transport",
-                    )
-                )
+            if insecure_http:
+                report("insecure_http_transport", "requirements.txt uses insecure HTTP transport")
 
             package_name = self._extract_requirement_name(line)
-            typo_target = POPULAR_ML_PACKAGE_TYPOS.get(package_name)
-            if typo_target:
-                findings.append(
-                    self._build_requirements_finding(
-                        requirements_file=normalized_member,
-                        line_number=line_number,
-                        line_content=line,
-                        severity=IssueSeverity.WARNING,
-                        reason="typosquatting_pattern",
-                        message=f"Potential typosquatting package '{package_name}' (did you mean '{typo_target}'?)",
-                    )
+            if typo_target := POPULAR_ML_PACKAGE_TYPOS.get(package_name):
+                report(
+                    "typosquatting_pattern",
+                    f"Potential typosquatting package '{package_name}' (did you mean '{typo_target}'?)",
                 )
-
-        return findings, incomplete_members
-
-    def _extract_pip_option_value(
-        self,
-        line: str,
-        *,
-        long_options: tuple[str, ...],
-        short_options: tuple[str, ...] = (),
-        allow_concatenated_short: bool = False,
-    ) -> str | None:
-        try:
-            tokens = shlex.split(line, comments=False, posix=True)
-        except ValueError:
-            tokens = line.split()
-
-        if not tokens:
-            return None
-
-        first_token = tokens[0]
-        lowered_first = first_token.lower()
-        for option in (*long_options, *short_options):
-            option_prefix = f"{option}="
-            if lowered_first == option:
-                return tokens[1].strip() if len(tokens) > 1 else None
-            if lowered_first.startswith(option_prefix):
-                return first_token[len(option_prefix) :].strip()
-            if allow_concatenated_short and option in short_options and lowered_first.startswith(option):
-                value = first_token[len(option) :].strip()
-                if value:
-                    return value
-        return None
 
     def _is_non_pypi_index(self, url: str) -> bool:
         stripped_url = url.strip().strip("'\"")

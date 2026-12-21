@@ -215,7 +215,6 @@ modelaudit scan --list-scanners                 # List scanner IDs for targeted 
 modelaudit metadata [OPTIONS] PATH              # Extract model metadata safely (no deserialization by default)
 modelaudit doctor [--show-failed]               # Diagnose scanner/dependency availability
 modelaudit rules S206                           # Explain a rule by code
-modelaudit debug [--json] [--verbose]           # Environment and configuration diagnostics
 modelaudit cache [stats|clear|cleanup] [OPTIONS]
 ```
 
@@ -234,8 +233,7 @@ Common scan options:
 --verbose / --quiet          Control output detail
 --blacklist PATTERN          Additional patterns to flag
 --no-cache                   Disable result caching
---triage                     Send selected findings and document text to OpenAI (requires OPENAI_API_KEY)
---no-triage                  Skip advisory AI triage (default, overrides --triage)
+--no-triage                  Retained for compatibility. Scans no longer send documentation to OpenAI.
 --cache-dir DIR              Set cache directory for downloads and scan results
 --progress                   Force progress display
 --scanners LIST              Only run selected scanners (IDs/classes; comma-separated or repeated)
@@ -416,7 +414,7 @@ storage blocks is also inconclusive, **Pickle Discovery** lists them and identif
 dangerous loading call. Keep the checkpoint blocked even if all checks finish.
 
 - Run `modelaudit doctor --show-failed` to diagnose scanner imports. Check the optional dependency notices even if every scanner loads. For example, Keras HDF5 inspection requires `h5py`.
-- Run `modelaudit debug --json` to collect environment/config diagnostics for bug reports. Inspect the raw output and remove sensitive values before sharing it.
+- For bug reports, include `modelaudit --version`, `python --version` and the relevant `doctor` output. Remove sensitive values before sharing.
 - Use `modelaudit cache cleanup --max-age 30` to remove stale cache entries safely.
 - If `pip` installs an older release, check `python --version` against the supported range in [Quick Start](#quick-start).
 - For additional troubleshooting and cloud auth guidance, see:
@@ -433,7 +431,6 @@ dangerous loading call. Keep the checkpoint blocked even if all checks finish.
 - **[Compatibility matrix](https://github.com/promptfoo/modelaudit/blob/main/docs/user/compatibility-matrix.md)** — file formats vs optional dependencies
 - **[Scanner selection](https://github.com/promptfoo/modelaudit/blob/main/docs/user/scanner-selection.md)** — targeted scanner allowlists and exclusions
 - **[Metadata extraction guide](https://github.com/promptfoo/modelaudit/blob/main/docs/user/metadata-extraction.md)** — safe metadata workflows and `--trust-loaders` guidance
-- **[Optional AI triage](https://github.com/promptfoo/modelaudit/blob/main/docs/user/agent-review.md)** — use `--triage` with `OPENAI_API_KEY` to send selected README/model-card findings and document text to OpenAI. This can include secrets.
 - **[Offline/air-gapped guide](https://github.com/promptfoo/modelaudit/blob/main/docs/user/offline-air-gapped.md)** — secure operation without internet access
 - **Troubleshooting** — run `modelaudit doctor --show-failed` to check scanner availability
 
