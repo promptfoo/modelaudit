@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -1827,6 +1827,25 @@ def test_executorch_scanner_does_not_duplicate_member_path_in_pickle_locations(t
         for issue in result.issues
         if issue.details.get("pickle_source") == f"{model_path}:data.pkl"
     )
+
+
+def test_member_context_reads_issues_after_checks_finish() -> None:
+
+    from modelaudit.scanner_results import Check, Issue
+
+    result = ScanResult("pickle")
+    issue = Issue(message="Dangerous call", severity=IssueSeverity.CRITICAL, rule_code="S201")
+
+    class DeferredChecks(list[Check]):
+        def __iter__(self) -> Iterator[Check]:
+            yield from super().__iter__()
+            result.issues = [issue]
+
+    result.checks = DeferredChecks()
+    apply_pickle_member_context(result, archive_path="archive.pt", member_name="data.pkl")
+
+    assert issue.location == "archive.pt:data.pkl"
+    assert issue.details["pickle_filename"] == "data.pkl"
 
 
 def test_apply_pickle_member_context_prepends_member_location_without_position_markers() -> None:
