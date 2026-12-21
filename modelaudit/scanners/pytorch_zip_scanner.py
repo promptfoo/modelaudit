@@ -34,6 +34,7 @@ from modelaudit_picklescan._storage_literals import (
     normalize_continuations,
 )
 
+from ..detectors.jit_script import _builtin_work_scope
 from ..detectors.suspicious_symbols import CVE_COMBINED_PATTERNS, SUSPICIOUS_STRING_PATTERNS
 from ..scanner_results import (
     ACTIONABLE_FAILED_CHECKS_METADATA_KEY,
@@ -712,6 +713,7 @@ class PyTorchZipScanner(BaseScanner):
         # For .pt and .pth, always try to handle.
         return True
 
+    @_builtin_work_scope()
     def scan(self, path: str, timeout: int | None = None) -> ScanResult:
         """Scan a PyTorch model file for suspicious code"""
         # Override timeout if provided
