@@ -11,7 +11,7 @@ import socket
 import tempfile
 import unicodedata
 import zipfile
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from http.cookiejar import CookieJar
 from io import BytesIO
 from pathlib import Path, PurePosixPath
@@ -32,7 +32,6 @@ logger = logging.getLogger(__name__)
 # Constants
 MAX_RECURSION_DEPTH = 64  # Prevent runaway recursion in folder traversal
 JFROG_DOWNLOAD_CHUNK_SIZE = 8192
-_MAX_JFROG_PROBE_REDIRECTS = 5
 _MAX_JFROG_CONTENT_PROBES = 256
 _MAX_JFROG_REDIRECTS = 5
 _MAX_JFROG_LISTING_ENTRIES = 100_000
@@ -48,8 +47,6 @@ _JFROG_IPV6_TRANSITION_NETWORKS = (
     ipaddress.ip_network("2002::/16"),
 )
 _JFROG_CONTENT_SNIFF_BYTES = 64 * 1024
-_TFLITE_MAGIC_OFFSET = 4
-_TFLITE_MAGIC_BYTES = b"TFL3"
 _WINDOWS_RESERVED_LOCAL_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL"} | {f"COM{index}" for index in range(1, 10)} | {f"LPT{index}" for index in range(1, 10)}
 )
@@ -123,8 +120,7 @@ def _cleanup_failed_folder_download(
     download_dir: Path,
     *,
     owns_download_dir: bool,
-    downloaded_files: list[Path],
-    current_file_candidates: list[Path],
+    candidates: list[Path],
 ) -> None:
     """Remove partial folder-download artifacts after an abort."""
     if owns_download_dir:
@@ -132,11 +128,7 @@ def _cleanup_failed_folder_download(
             shutil.rmtree(download_dir, ignore_errors=True)
         return
 
-    cleanup_paths = {
-        path
-        for path in [*downloaded_files, *current_file_candidates]
-        if path.is_relative_to(download_dir) or path == download_dir
-    }
+    cleanup_paths = {path for path in candidates if path.is_relative_to(download_dir)}
 
     for path in sorted(cleanup_paths, key=lambda value: len(value.parts), reverse=True):
         if path.exists() and path.is_file():
@@ -288,40 +280,28 @@ def _get_requests_prepared_hostname(url: str) -> str:
     return _normalize_hostname(urlparse(prepared_url).hostname or "")
 
 
-def _normalized_url_port(parsed_url: ParseResult) -> int | None:
-    port = parsed_url.port
-    if port is not None:
-        return port
-    scheme = parsed_url.scheme.lower()
-    if scheme == "https":
-        return 443
-    if scheme == "http":
-        return 80
-    return None
+_Origin = tuple[str, str, int | None]
 
 
-def _get_jfrog_probe_origin(url: str) -> tuple[str, str, int | None] | None:
-    """Return one unambiguous effective origin for a probe URL."""
+def _origin(parsed: ParseResult) -> _Origin:
+    scheme = parsed.scheme.lower()
+    port = parsed.port if parsed.port is not None else {"https": 443, "http": 80}.get(scheme)
+    return scheme, _normalize_hostname(parsed.hostname or ""), port
+
+
+def _prepared_jfrog_target(url: str) -> tuple[_Origin | None, str]:
+    """Validate Requests' effective origin and reuse the same prepared path for containment checks."""
     try:
         parsed = urlparse(url)
-        prepared_url = requests.Request("GET", url).prepare().url
-        if not prepared_url:
-            return None
-        prepared = urlparse(prepared_url)
-        parsed_origin = (
-            parsed.scheme.lower(),
-            _normalize_hostname(parsed.hostname or ""),
-            _normalized_url_port(parsed),
-        )
-        prepared_origin = (
-            prepared.scheme.lower(),
-            _normalize_hostname(prepared.hostname or ""),
-            _normalized_url_port(prepared),
-        )
+        prepared = requests.Request("GET", url).prepare().url
+        if prepared:
+            target = urlparse(prepared)
+            origin = _origin(parsed)
+            if origin[1] and origin == _origin(target):
+                return origin, target.path
     except (requests.exceptions.RequestException, ValueError):
-        return None
-
-    return parsed_origin if parsed_origin == prepared_origin and parsed_origin[1] else None
+        pass
+    return None, ""
 
 
 def _decode_jfrog_path(path: str, error_message: str) -> str:
@@ -339,22 +319,16 @@ def _decode_jfrog_path(path: str, error_message: str) -> str:
     raise ValueError(error_message)
 
 
-def _canonical_jfrog_path(url: str) -> tuple[tuple[str, str, int | None], PurePosixPath]:
-    """Return an unambiguous origin and decoded path for a JFrog URL."""
-    origin = _get_jfrog_probe_origin(url)
-    try:
-        prepared_url = requests.Request("GET", url).prepare().url
-    except requests.exceptions.RequestException as exc:
-        raise ValueError(f"Unsafe JFrog artifact path: {url}") from exc
-    if origin is None or not prepared_url:
+def _canonical_jfrog_path(url: str) -> tuple[_Origin, PurePosixPath, PurePosixPath]:
+    """Return the origin and both decoded and wire paths. Folder identity uses only the decoded path and origin."""
+    origin, raw_path = _prepared_jfrog_target(url)
+    if origin is None:
         raise ValueError(f"Unsafe JFrog artifact path: {url}")
-
-    decoded_path = _decode_jfrog_path(urlparse(prepared_url).path, f"Unsafe JFrog artifact path: {url}")
-
+    decoded_path = _decode_jfrog_path(raw_path, f"Unsafe JFrog artifact path: {url}")
     path = PurePosixPath(decoded_path)
     if "\x00" in decoded_path or "\\" in decoded_path or any(part in {".", ".."} for part in path.parts):
         raise ValueError(f"Unsafe JFrog artifact path: {url}")
-    return origin, path
+    return origin, path, PurePosixPath(raw_path)
 
 
 def _safe_jfrog_child_name(uri: object, folder_url: str) -> str:
@@ -376,33 +350,25 @@ def _safe_jfrog_child_name(uri: object, folder_url: str) -> str:
 
 def _safe_jfrog_relative_path(base_url: str, artifact_url: str) -> str:
     """Return an artifact path only when it remains below the requested folder."""
-    base_origin, base_path = _canonical_jfrog_path(base_url)
-    artifact_origin, artifact_path = _canonical_jfrog_path(artifact_url)
-    if artifact_origin != base_origin:
+    base_origin, base, raw_base = _canonical_jfrog_path(base_url)
+    origin, artifact, raw_artifact = _canonical_jfrog_path(artifact_url)
+
+    def child_parts(parent: PurePosixPath, child: PurePosixPath) -> tuple[str, ...]:
+        # Compare once, without enumerating every ancestor of a deeply nested URL.
+        count = len(parent.parts)
+        return child.parts[count:] if child.parts[:count] == parent.parts else ()
+
+    relative = child_parts(base, artifact)
+    if origin != base_origin or not relative:
         raise ValueError(f"Unsafe JFrog artifact path: {artifact_url}")
 
-    base_parts = base_path.parts
-    artifact_parts = artifact_path.parts
-    if len(artifact_parts) <= len(base_parts) or artifact_parts[: len(base_parts)] != base_parts:
-        raise ValueError(f"Unsafe JFrog artifact path: {artifact_url}")
-
-    prepared_base_url = requests.Request("GET", base_url).prepare().url
-    prepared_artifact_url = requests.Request("GET", artifact_url).prepare().url
-    if prepared_base_url and prepared_artifact_url:
-        raw_base_parts = PurePosixPath(urlparse(prepared_base_url).path).parts
-        raw_artifact_parts = PurePosixPath(urlparse(prepared_artifact_url).path).parts
-        if (
-            len(raw_artifact_parts) > len(raw_base_parts)
-            and raw_artifact_parts[: len(raw_base_parts)] == raw_base_parts
-        ):
-            return PurePosixPath(*raw_artifact_parts[len(raw_base_parts) :]).as_posix()
-    return PurePosixPath(*artifact_parts[len(base_parts) :]).as_posix()
+    # Preserve the server's encoded filename when both URLs spell the base path identically.
+    return PurePosixPath(*(child_parts(raw_base, raw_artifact) or relative)).as_posix()
 
 
-def _is_safe_jfrog_download_target(url: str) -> bool:
+def _is_safe_jfrog_download_target(origin: _Origin) -> bool:
     """Return True for HTTPS targets with an explicit hostname trust decision."""
-    origin = _get_jfrog_probe_origin(url)
-    if origin is None or origin[0] != "https":
+    if origin[0] != "https":
         return False
 
     hostname = origin[1]
@@ -514,29 +480,28 @@ def _require_size_within_limit(
         )
 
 
+def _bounded_chunks(response: requests.Response, url: str, limit: int | None, description: str) -> Iterator[bytes]:
+    """Check Content-Length before staging, then enforce the same limit before yielding each chunk."""
+
+    def check(size: int | None) -> None:
+        _require_size_within_limit(size=size, limit=limit, display_url=url, description=description)
+
+    def chunks() -> Iterator[bytes]:
+        total = 0
+        for chunk in response.iter_content(chunk_size=JFROG_DOWNLOAD_CHUNK_SIZE):
+            if chunk:
+                total += len(chunk)
+                check(total)
+                yield chunk
+
+    check(_coerce_nonnegative_size(response.headers.get("Content-Length")))
+    return chunks()
+
+
 def _read_bounded_jfrog_json_response(response: requests.Response, *, display_url: str) -> dict[str, Any]:
-    """Read and decode one bounded JFrog JSON response."""
-    content_length = _coerce_nonnegative_size(response.headers.get("Content-Length"))
-    _require_size_within_limit(
-        size=content_length,
-        limit=_MAX_JFROG_STORAGE_RESPONSE_BYTES,
-        display_url=display_url,
-        description="Storage API response",
-    )
-
     payload = bytearray()
-    for chunk in response.iter_content(chunk_size=JFROG_DOWNLOAD_CHUNK_SIZE):
-        if not chunk:
-            continue
-        next_size = len(payload) + len(chunk)
-        _require_size_within_limit(
-            size=next_size,
-            limit=_MAX_JFROG_STORAGE_RESPONSE_BYTES,
-            display_url=display_url,
-            description="Storage API response",
-        )
+    for chunk in _bounded_chunks(response, display_url, _MAX_JFROG_STORAGE_RESPONSE_BYTES, "Storage API response"):
         payload.extend(chunk)
-
     try:
         decoded = json.loads(payload)
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -555,53 +520,61 @@ def _cleanup_failed_artifact_download(temp_dir: Path | None, partial_path: Path 
             partial_path.unlink()
 
 
-def _get_with_jfrog_redirect_policy(
-    url: str,
-    *,
-    headers: dict[str, str],
-    timeout: int,
-) -> requests.Response:
-    """GET a JFrog URL while isolating credentials from untrusted redirects."""
+def _get_jfrog_response(
+    url: str, *, headers: dict[str, str], timeout: int, same_origin: bool = False
+) -> tuple[requests.Response, str]:
+    """Pin probes and their downloads to the original origin. Other downloads may use trusted redirects."""
     current_url = url
-    current_headers = headers
-    credential_origin = _get_jfrog_probe_origin(url) if _is_trusted_jfrog_auth_target(url) else None
-    credentials_allowed = credential_origin is not None
-    redirect_cookie_jars: dict[tuple[str, str, int | None], requests.cookies.RequestsCookieJar] = {}
-    for _redirect_count in range(_MAX_JFROG_REDIRECTS + 1):
-        current_origin = _get_jfrog_probe_origin(current_url)
-        if current_origin is None or not _is_safe_jfrog_download_target(current_url):
+    origin, _ = _prepared_jfrog_target(url)
+    if same_origin and origin is None:
+        raise requests.exceptions.RequestException(f"Refusing parser-confused JFrog URL {url}")
+
+    credential_origin = origin if not same_origin and _is_trusted_jfrog_auth_target(url) else None
+    jars: dict[_Origin, requests.cookies.RequestsCookieJar] = {}
+    for _ in range(_MAX_JFROG_REDIRECTS + 1):
+        if origin is None or (not same_origin and not _is_safe_jfrog_download_target(origin)):
             raise requests.exceptions.RequestException(f"Refusing unsafe JFrog download target {current_url}")
-        current_cookies = redirect_cookie_jars.setdefault(current_origin, requests.cookies.RequestsCookieJar())
+        cookies = jars.setdefault(origin, requests.cookies.RequestsCookieJar())
         response = requests.get(
             current_url,
-            headers=current_headers,
-            cookies=current_cookies,
+            headers=headers,
+            cookies=cookies,
             auth=_JFROG_NO_NETRC_AUTH,
             timeout=timeout,
             stream=True,
             allow_redirects=False,
         )
         if response.status_code not in _JFROG_REDIRECT_STATUS_CODES:
-            return response
+            return response, current_url
 
-        location = response.headers.get("Location")
-        response_cookies = getattr(response, "cookies", None)
-        if isinstance(response_cookies, CookieJar):
-            requests.cookies.merge_cookies(current_cookies, response_cookies)
-        response.close()
+        with contextlib.closing(response):
+            location = response.headers.get("Location")
+            response_cookies = getattr(response, "cookies", None)
+            if isinstance(response_cookies, CookieJar):
+                requests.cookies.merge_cookies(cookies, response_cookies)
         if not location:
+            if same_origin:
+                raise requests.exceptions.TooManyRedirects(
+                    f"JFrog probe redirect from {current_url} did not include a Location header"
+                )
             raise requests.exceptions.RequestException(
                 f"JFrog redirect response missing Location header for {current_url}"
             )
 
-        current_url = urljoin(current_url, location)
-        next_is_trusted = _get_jfrog_probe_origin(current_url) == credential_origin and _is_trusted_jfrog_auth_target(
-            current_url
-        )
-        if credentials_allowed and not next_is_trusted:
-            redirect_cookie_jars.clear()
-        credentials_allowed = credentials_allowed and next_is_trusted
-        current_headers = headers if credentials_allowed else {}
+        target = urljoin(current_url, location)
+        next_origin, _ = _prepared_jfrog_target(target)
+        if same_origin:
+            if next_origin != origin:
+                raise requests.exceptions.RequestException(
+                    f"Refusing cross-origin JFrog redirect from {current_url} to {target}"
+                )
+        elif credential_origin is None or next_origin != credential_origin or not _is_trusted_jfrog_auth_target(target):
+            # Once a redirect leaves the trusted origin, never reattach its cookies or headers.
+            if credential_origin is not None:
+                jars.clear()
+            credential_origin = None
+            headers = {}
+        current_url, origin = target, next_origin
 
     raise requests.exceptions.TooManyRedirects(f"Exceeded {_MAX_JFROG_REDIRECTS} redirects for JFrog URL {url}")
 
@@ -618,35 +591,13 @@ def download_artifact(
     require_same_origin_redirects: bool = False,
     _destination_filename: str | None = None,
 ) -> Path:
+    """Stage and atomically replace an artifact, preferring explicit API/access tokens over the environment.
+
+    A positive max_size bounds both advertised and streamed bytes. For content-probed artifacts
+    require_same_origin_redirects pins the complete download to the same origin as the probe.
     """
-    Download an artifact from JFrog Artifactory with proper authentication.
-
-    Authentication methods (in order of precedence):
-    1. API Token via X-JFrog-Art-Api header (recommended)
-    2. Access Token via Authorization: Bearer header
-    3. Environment variables: JFROG_API_TOKEN, JFROG_ACCESS_TOKEN
-    4. .env file variables: JFROG_API_TOKEN, JFROG_ACCESS_TOKEN
-
-    Args:
-        url: JFrog Artifactory URL to download from
-        cache_dir: Optional directory to cache the download
-        api_token: JFrog API token (recommended)
-        access_token: JFrog access token
-        timeout: Request timeout in seconds
-        max_size: Maximum bytes to download (None = unlimited)
-        require_same_origin_redirects: Refuse redirects outside the original URL origin
-
-    Returns:
-        Path to the downloaded file
-
-    Raises:
-        ValueError: If URL is not a valid JFrog URL
-        requests.HTTPError: If authentication fails or download fails
-        Exception: For other download errors
-    """
-    display_url = url
     if not is_jfrog_url(url):
-        raise ValueError(f"Not a JFrog URL: {display_url}")
+        raise ValueError(f"Not a JFrog URL: {url}")
     max_download_size = (
         max_size if max_size is not None and (max_size > 0 or (_enforce_zero_max_size and max_size == 0)) else None
     )
@@ -679,33 +630,13 @@ def download_artifact(
 
     response: requests.Response | None = None
     try:
-        # Use requests for proper authentication and error handling
-        if require_same_origin_redirects:
-            response, _ = _get_jfrog_response_with_redirect_policy(
-                url,
-                headers=headers,
-                timeout=timeout,
-            )
-        else:
-            response = _get_with_jfrog_redirect_policy(
-                url,
-                headers=headers,
-                timeout=timeout,
-            )
-
-        # Raise an exception for HTTP error responses
+        response, _ = _get_jfrog_response(
+            url, headers=headers, timeout=timeout, same_origin=require_same_origin_redirects
+        )
         response.raise_for_status()
 
-        content_length = _coerce_nonnegative_size(response.headers.get("Content-Length"))
-        _require_size_within_limit(
-            size=content_length,
-            limit=max_download_size,
-            display_url=display_url,
-            description="artifact",
-        )
-
         # Download the file to a staging path so failed attempts never clobber caller-owned cache files.
-        bytes_written = 0
+        chunks = _bounded_chunks(response, url, max_download_size, "artifact")
         with tempfile.NamedTemporaryFile(
             prefix=f".{filename}.",
             suffix=".tmp",
@@ -713,16 +644,8 @@ def download_artifact(
             delete=False,
         ) as f:
             partial_path = Path(f.name)
-            for chunk in response.iter_content(chunk_size=JFROG_DOWNLOAD_CHUNK_SIZE):
-                if chunk:  # Filter out keep-alive chunks
-                    bytes_written += len(chunk)
-                    _require_size_within_limit(
-                        size=bytes_written,
-                        limit=max_download_size,
-                        display_url=display_url,
-                        description="artifact",
-                    )
-                    f.write(chunk)
+            for chunk in chunks:
+                f.write(chunk)
 
         partial_path.replace(dest_path)
         return dest_path
@@ -732,22 +655,22 @@ def download_artifact(
         error_msg = str(e)
         if e.response.status_code == 401:
             raise Exception(
-                f"Authentication failed for JFrog URL {display_url}. Please provide a valid API token or access token."
+                f"Authentication failed for JFrog URL {url}. Please provide a valid API token or access token."
             ) from e
         if e.response.status_code == 403:
-            raise Exception(f"Access denied for JFrog URL {display_url}. Please check your permissions.") from e
+            raise Exception(f"Access denied for JFrog URL {url}. Please check your permissions.") from e
         if e.response.status_code == 404:
-            raise Exception(f"Artifact not found at {display_url}") from e
+            raise Exception(f"Artifact not found at {url}") from e
 
-        raise Exception(f"HTTP error {e.response.status_code} downloading from {display_url}: {error_msg}") from e
+        raise Exception(f"HTTP error {e.response.status_code} downloading from {url}: {error_msg}") from e
     except requests.exceptions.RequestException as e:  # type: ignore[attr-defined]
         _cleanup_failed_artifact_download(temp_dir, partial_path)
         error_msg = str(e)
-        raise Exception(f"Network error downloading from {display_url}: {error_msg}") from e
+        raise Exception(f"Network error downloading from {url}: {error_msg}") from e
     except Exception as e:
         _cleanup_failed_artifact_download(temp_dir, partial_path)
         error_msg = str(e)
-        raise Exception(f"Failed to download artifact from {display_url}: {error_msg}") from e
+        raise Exception(f"Failed to download artifact from {url}: {error_msg}") from e
     except BaseException:
         _cleanup_failed_artifact_download(temp_dir, partial_path)
         raise
@@ -756,34 +679,26 @@ def download_artifact(
             response.close()
 
 
-def get_jfrog_base_url(url: str) -> str:
-    """Extract the base JFrog URL from an artifact URL."""
+def _artifactory_paths(url: str) -> tuple[str, list[str]]:
     parsed = urlparse(url)
-
-    # Find the artifactory part in the path
-    path_parts = parsed.path.split("/")
+    parts = parsed.path.split("/")
     try:
-        artifactory_index = path_parts.index("artifactory")
-        # Base URL includes scheme, netloc, and path up to artifactory
-        base_path = "/".join(path_parts[: artifactory_index + 1])
-        return f"{parsed.scheme}://{parsed.netloc}{base_path}"
+        end = parts.index("artifactory") + 1
     except ValueError as e:
         raise ValueError(f"Invalid JFrog Artifactory URL format: {url}") from e
+    base_path = "/".join(parts[:end])
+    return f"{parsed.scheme}://{parsed.netloc}{base_path}", parts[end:]
+
+
+def get_jfrog_base_url(url: str) -> str:
+    """Extract the base JFrog URL from an artifact URL."""
+    return _artifactory_paths(url)[0]
 
 
 def get_storage_api_url(url: str) -> str:
     """Convert a JFrog artifact URL to its Storage API equivalent."""
-    parsed = urlparse(url)
-    path_parts = parsed.path.split("/")
-
-    try:
-        artifactory_index = path_parts.index("artifactory")
-        # Keep 'artifactory' and append 'api/storage' after it
-        api_parts = [*path_parts[: artifactory_index + 1], "api", "storage", *path_parts[artifactory_index + 1 :]]
-        api_path = "/".join(api_parts)
-        return f"{parsed.scheme}://{parsed.netloc}{api_path}"
-    except (ValueError, IndexError) as e:
-        raise ValueError(f"Invalid JFrog Artifactory URL format: {url}") from e
+    base, tail = _artifactory_paths(url)
+    return "/".join([base, "api", "storage", *tail])
 
 
 def format_size(size_bytes: int) -> str:
@@ -821,53 +736,6 @@ def _build_jfrog_probe_auth_headers(
     return {}
 
 
-def _get_jfrog_response_with_redirect_policy(
-    url: str,
-    *,
-    headers: dict[str, str],
-    timeout: int,
-) -> tuple[requests.Response, str]:
-    """GET a JFrog URL while refusing ambiguous or cross-origin redirects."""
-    current_url = url
-    original_origin = _get_jfrog_probe_origin(url)
-    if original_origin is None:
-        raise requests.exceptions.RequestException(f"Refusing parser-confused JFrog URL {url}")
-
-    redirect_cookies = requests.cookies.RequestsCookieJar()
-    for _redirect_count in range(_MAX_JFROG_PROBE_REDIRECTS + 1):
-        response = requests.get(
-            current_url,
-            headers=headers,
-            cookies=redirect_cookies,
-            auth=_JFROG_NO_NETRC_AUTH,
-            stream=True,
-            timeout=timeout,
-            allow_redirects=False,
-        )
-        if response.status_code not in _JFROG_REDIRECT_STATUS_CODES:
-            return response, current_url
-
-        location = response.headers.get("Location")
-        response_cookies = getattr(response, "cookies", None)
-        if isinstance(response_cookies, CookieJar):
-            requests.cookies.merge_cookies(redirect_cookies, response_cookies)
-        if not location:
-            response.close()
-            raise requests.exceptions.TooManyRedirects(
-                f"JFrog probe redirect from {current_url} did not include a Location header"
-            )
-
-        response.close()
-        redirected_url = urljoin(current_url, location)
-        if _get_jfrog_probe_origin(redirected_url) != original_origin:
-            raise requests.exceptions.RequestException(
-                f"Refusing cross-origin JFrog redirect from {current_url} to {redirected_url}"
-            )
-        current_url = redirected_url
-
-    raise requests.exceptions.TooManyRedirects(f"Exceeded {_MAX_JFROG_PROBE_REDIRECTS} redirects for JFrog URL {url}")
-
-
 def _read_jfrog_content_prefix(
     file_url: str,
     *,
@@ -883,10 +751,8 @@ def _read_jfrog_content_prefix(
     }
     response: requests.Response | None = None
     try:
-        response, probe_download_url = _get_jfrog_response_with_redirect_policy(
-            file_url,
-            headers=request_headers,
-            timeout=timeout,
+        response, probe_download_url = _get_jfrog_response(
+            file_url, headers=request_headers, timeout=timeout, same_origin=True
         )
         response.raise_for_status()
         chunks: list[bytes] = []
@@ -916,7 +782,7 @@ def _detect_jfrog_mxnet_symbol_route(
     """Return a bounded MXNet/XGBoost JSON route for a suffix-skipped JFrog artifact."""
     from modelaudit.utils.file.detection import MXNET_SYMBOL_SIGNATURE_READ_BYTES, _detect_mxnet_symbol_prefix_route
 
-    normalized_prefix = prefix[3:] if prefix.startswith(b"\xef\xbb\xbf") else prefix
+    normalized_prefix = prefix.removeprefix(b"\xef\xbb\xbf")
     if not normalized_prefix.lstrip().startswith(b"{"):
         return None
 
@@ -956,7 +822,7 @@ def _detect_jfrog_extensionless_xgboost_ubjson_route(file_url: str, prefix: byte
 def _detect_jfrog_jax_json_checkpoint_route(prefix: bytes, size_hint: int) -> str | None:
     from modelaudit.utils.file.detection import has_jax_json_checkpoint_structure
 
-    normalized_prefix = prefix[3:] if prefix.startswith(b"\xef\xbb\xbf") else prefix
+    normalized_prefix = prefix.removeprefix(b"\xef\xbb\xbf")
     sample_is_prefix = (size_hint > len(prefix)) or (size_hint <= 0 and len(prefix) >= _JFROG_CONTENT_SNIFF_BYTES)
     trimmed_prefix = normalized_prefix.lstrip()
     if not trimmed_prefix:
@@ -1104,7 +970,7 @@ def _detect_jfrog_content_route_format(
     except (TypeError, ValueError):
         size_hint = 0
 
-    from ._routing import _is_remote_safetensors_candidate
+    from ._routing import _detect_remote_magic, _is_remote_safetensors_candidate
 
     if _is_remote_safetensors_candidate(prefix, size_hint if size_hint > 0 else None, read_prefix=None):
         return "safetensors", probe_download_url
@@ -1120,8 +986,8 @@ def _detect_jfrog_content_route_format(
         _looks_like_onnx_model_proto_stream,
         _looks_like_proto0_or_1_pickle,
         _looks_like_proto_message_prefix,
+        _looks_like_tflite_header,
         _looks_like_uncompressed_tar_header,
-        detect_format_from_magic_bytes,
     )
 
     if _is_cntk_signature(prefix):
@@ -1129,84 +995,55 @@ def _detect_jfrog_content_route_format(
     if _is_content_routed_lightgbm_signature(prefix):
         return "lightgbm", probe_download_url
 
-    xgboost_ubjson_route = _detect_jfrog_extensionless_xgboost_ubjson_route(file_url, prefix)
-    if xgboost_ubjson_route is not None:
-        return xgboost_ubjson_route, probe_download_url
-    mxnet_route = _detect_jfrog_mxnet_symbol_route(
-        prefix,
-        size_hint,
-        file_url,
+    route = (
+        _detect_jfrog_extensionless_xgboost_ubjson_route(file_url, prefix)
+        or _detect_jfrog_mxnet_symbol_route(prefix, size_hint, file_url)
+        or _detect_jfrog_jax_json_checkpoint_route(prefix, size_hint)
+        or _detect_jfrog_llamafile_route(prefix, size_hint)
     )
-    if mxnet_route is not None:
-        return mxnet_route, probe_download_url
-    jax_route = _detect_jfrog_jax_json_checkpoint_route(prefix, size_hint)
-    if jax_route is not None:
-        return jax_route, probe_download_url
-    llamafile_route = _detect_jfrog_llamafile_route(prefix, size_hint)
-    if llamafile_route is not None:
-        return llamafile_route, probe_download_url
+    if route is not None:
+        return route, probe_download_url
     if _is_executorch_binary_signature(prefix):
         return "executorch", probe_download_url
 
-    detected_format = detect_format_from_magic_bytes(
-        prefix[:4],
-        prefix[:8],
-        prefix[:16],
-        max(size_hint, len(prefix), 1),
-        None,
-        pickle_probe_sample=prefix,
-        pickle_probe_is_prefix=size_hint > len(prefix) or (size_hint <= 0 and len(prefix) >= probe_limit),
+    detected_format = _detect_remote_magic(
+        prefix,
+        size_hint=size_hint,
+        sample_is_prefix=size_hint > len(prefix) or (size_hint <= 0 and len(prefix) >= probe_limit),
     )
-    if (
-        detected_format == "unknown"
-        and prefix[_TFLITE_MAGIC_OFFSET : _TFLITE_MAGIC_OFFSET + len(_TFLITE_MAGIC_BYTES)] == _TFLITE_MAGIC_BYTES
-    ):
+    if detected_format == "zip":
+        route = _detect_jfrog_zip_route(prefix, size_hint=size_hint, probe_limit=probe_limit, file_url=file_url)
+        return route, probe_download_url
+    if detected_format != "unknown":
+        return detected_format, probe_download_url
+
+    if _looks_like_tflite_header(prefix):
         return "tflite", probe_download_url
-    if (
-        detected_format == "unknown"
-        and _could_start_proto0_or_1_pickle(prefix)
-        and _looks_like_proto0_or_1_pickle(
-            prefix,
-            sample_is_prefix=size_hint > len(prefix) or len(prefix) >= _JFROG_CONTENT_SNIFF_BYTES,
-        )
+    if _could_start_proto0_or_1_pickle(prefix) and _looks_like_proto0_or_1_pickle(
+        prefix, sample_is_prefix=size_hint > len(prefix) or len(prefix) >= _JFROG_CONTENT_SNIFF_BYTES
     ):
         return "pickle", probe_download_url
-    if detected_format == "unknown" and _looks_like_uncompressed_tar_header(prefix):
+    if _looks_like_uncompressed_tar_header(prefix):
         return "tar", probe_download_url
-    if detected_format == "unknown" and _is_torch7_signature(prefix):
+    if _is_torch7_signature(prefix):
         return "torch7", probe_download_url
-    if detected_format == "zip":
-        return (
-            _detect_jfrog_zip_route(
-                prefix,
-                size_hint=size_hint,
-                probe_limit=probe_limit,
-                file_url=file_url,
-            ),
-            probe_download_url,
-        )
-    if detected_format == "unknown":
-        xml_route = _detect_jfrog_xml_model_route(prefix, size_hint)
-        if xml_route is not None:
-            return xml_route, probe_download_url
-        sample_is_prefix = size_hint <= 0 or size_hint > len(prefix) or len(prefix) >= _JFROG_CONTENT_SNIFF_BYTES
-        coreml_status = _looks_like_coreml_model_proto_prefix(prefix, sample_is_prefix=sample_is_prefix)
-        if coreml_status is True:
-            return "coreml", probe_download_url
-        onnx_status = _looks_like_onnx_model_proto_stream(BytesIO(prefix), len(prefix))
-        if onnx_status is True:
-            return "onnx", probe_download_url
-        tensorflow_route = _detect_jfrog_tensorflow_protobuf_route(prefix)
-        if tensorflow_route is not None:
-            return tensorflow_route, probe_download_url
-        flax_route = _detect_jfrog_flax_msgpack_route(prefix, size_hint)
-        if flax_route is not None:
-            return flax_route, probe_download_url
-        if sample_is_prefix and (
-            coreml_status is None or onnx_status is None or _looks_like_proto_message_prefix(prefix)
-        ):
-            return PROTOBUF_MODEL_CANDIDATE_FORMAT, probe_download_url
-    return (None if detected_format == "unknown" else detected_format), probe_download_url
+
+    xml_route = _detect_jfrog_xml_model_route(prefix, size_hint)
+    if xml_route is not None:
+        return xml_route, probe_download_url
+    sample_is_prefix = size_hint <= 0 or size_hint > len(prefix) or len(prefix) >= _JFROG_CONTENT_SNIFF_BYTES
+    coreml_status = _looks_like_coreml_model_proto_prefix(prefix, sample_is_prefix=sample_is_prefix)
+    if coreml_status is True:
+        return "coreml", probe_download_url
+    onnx_status = _looks_like_onnx_model_proto_stream(BytesIO(prefix), len(prefix))
+    if onnx_status is True:
+        return "onnx", probe_download_url
+    route = _detect_jfrog_tensorflow_protobuf_route(prefix) or _detect_jfrog_flax_msgpack_route(prefix, size_hint)
+    if route is not None:
+        return route, probe_download_url
+    if sample_is_prefix and (coreml_status is None or onnx_status is None or _looks_like_proto_message_prefix(prefix)):
+        return PROTOBUF_MODEL_CANDIDATE_FORMAT, probe_download_url
+    return None, probe_download_url
 
 
 def _filter_scannable_jfrog_files(
@@ -1312,43 +1149,27 @@ def _filter_scannable_jfrog_files(
 def detect_jfrog_target_type(
     url: str, api_token: str | None = None, access_token: str | None = None, timeout: int = 30
 ) -> JFrogFileInfo | JFrogFolderInfo:
-    """Detect if a JFrog URL points to a file or folder using Storage API.
-
-    Args:
-        url: JFrog Artifactory URL
-        api_token: JFrog API token
-        access_token: JFrog access token
-        timeout: Request timeout in seconds
-
-    Returns:
-        JFrogFileInfo for files or JFrogFolderInfo for folders
-
-    Raises:
-        ValueError: If URL is not a valid JFrog URL
-        Exception: If API request fails
-    """
-    display_url = url
+    """Classify the target using a bounded Storage API response and retain unknown sizes explicitly."""
     if not is_jfrog_url(url):
-        raise ValueError(f"Not a JFrog URL: {display_url}")
+        raise ValueError(f"Not a JFrog URL: {url}")
 
     storage_api_url = get_storage_api_url(url)
-    display_storage_api_url = storage_api_url
 
     headers = _build_jfrog_auth_headers(storage_api_url, api_token=api_token, access_token=access_token)
 
     response: requests.Response | None = None
     try:
-        response = _get_with_jfrog_redirect_policy(storage_api_url, headers=headers, timeout=timeout)
+        response, _ = _get_jfrog_response(storage_api_url, headers=headers, timeout=timeout)
         response.raise_for_status()
 
-        data = _read_bounded_jfrog_json_response(response, display_url=display_storage_api_url)
+        data = _read_bounded_jfrog_json_response(response, display_url=storage_api_url)
 
         # If it has children, it's a folder
         if "children" in data:
             children = data["children"]
             if not isinstance(children, list):
                 raise ValueError(
-                    f"Invalid JFrog Storage API response from {display_storage_api_url}: expected children to be a list"
+                    f"Invalid JFrog Storage API response from {storage_api_url}: expected children to be a list"
                 )
             return JFrogFolderInfo(
                 type="folder",
@@ -1370,18 +1191,14 @@ def detect_jfrog_target_type(
     except requests.exceptions.HTTPError as e:
         error_msg = str(e)
         if e.response.status_code == 404:
-            raise Exception(f"JFrog artifact not found at {display_url}") from e
+            raise Exception(f"JFrog artifact not found at {url}") from e
         elif e.response.status_code in {401, 403}:
-            raise Exception(
-                f"Authentication failed for JFrog URL {display_url}. Please provide valid credentials."
-            ) from e
+            raise Exception(f"Authentication failed for JFrog URL {url}. Please provide valid credentials.") from e
         else:
-            raise Exception(
-                f"HTTP error {e.response.status_code} accessing {display_storage_api_url}: {error_msg}"
-            ) from e
+            raise Exception(f"HTTP error {e.response.status_code} accessing {storage_api_url}: {error_msg}") from e
     except requests.exceptions.RequestException as e:
         error_msg = str(e)
-        raise Exception(f"Network error accessing {display_storage_api_url}: {error_msg}") from e
+        raise Exception(f"Network error accessing {storage_api_url}: {error_msg}") from e
     finally:
         if response is not None:
             response.close()
@@ -1398,23 +1215,9 @@ def list_jfrog_folder_contents(
     scannable_extensions: Collection[str] | None = None,
     scannable_filenames: Collection[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Recursively list all files in a JFrog folder.
+    """List name, path and size information. Fail on traversal errors instead of returning a partial listing.
 
-    Args:
-        url: JFrog folder URL
-        api_token: JFrog API token
-        access_token: JFrog access token
-        timeout: Request timeout in seconds
-        recursive: Whether to traverse subfolders
-        selective: Whether to filter only scannable model files
-        fetch_sizes: Whether to fetch accurate file sizes (slower but more accurate progress)
-
-    Returns:
-        List of file dictionaries with keys: name, path, size, human_size
-
-    Raises:
-        ValueError: If URL is not a JFrog folder
-        Exception: If API requests fail
+    Set fetch_sizes to look up missing or zero sizes, and selective to filter by scannable names.
     """
     target_info = detect_jfrog_target_type(url, api_token, access_token, timeout)
 
@@ -1423,7 +1226,7 @@ def list_jfrog_folder_contents(
 
     files = []
     base_url = url.rstrip("/")
-    visited_folders: set[tuple[tuple[str, str, int | None], PurePosixPath]] = set()
+    visited_folders: set[tuple[_Origin, PurePosixPath]] = set()
     listing_entry_count = 0
 
     def _collect_files(folder_url: str, depth: int = 0) -> None:
@@ -1433,14 +1236,13 @@ def list_jfrog_folder_contents(
         on a partial file listing.
         """
         if depth > MAX_RECURSION_DEPTH:
-            display_folder_url = folder_url
             raise Exception(
-                f"Maximum recursion depth ({MAX_RECURSION_DEPTH}) exceeded listing {display_folder_url}. "
+                f"Maximum recursion depth ({MAX_RECURSION_DEPTH}) exceeded listing {folder_url}. "
                 "Aborting to avoid incomplete file listing."
             )
 
         nonlocal listing_entry_count
-        folder_identity = _canonical_jfrog_path(folder_url)
+        folder_identity = _canonical_jfrog_path(folder_url)[:2]
         if folder_identity in visited_folders:
             return
         if len(visited_folders) >= _MAX_JFROG_LISTED_FOLDERS:
@@ -1453,9 +1255,8 @@ def list_jfrog_folder_contents(
         folder_info = detect_jfrog_target_type(folder_url, api_token, access_token, timeout)
 
         if folder_info["type"] != "folder":
-            display_folder_url = folder_url
             raise Exception(
-                f"Expected JFrog folder while listing {display_folder_url}, got {folder_info['type']}. "
+                f"Expected JFrog folder while listing {folder_url}, got {folder_info['type']}. "
                 "Aborting to avoid incomplete file listing."
             )
 
@@ -1530,32 +1331,13 @@ def download_jfrog_folder(
     scanner_selection: Mapping[str, Any] | None = None,
     scannable_filenames: Collection[str] | None = None,
 ) -> Path:
-    """Download all files from a JFrog folder.
+    """Recursively download a folder, optionally filtering by name and bounded content probes.
 
-    Args:
-        url: JFrog folder URL
-        cache_dir: Directory to download files to
-        api_token: JFrog API token
-        access_token: JFrog access token
-        timeout: Request timeout in seconds
-        selective: Whether to filter only scannable model files
-        show_progress: Whether to show download progress
-        fetch_sizes: Whether to fetch accurate file sizes for progress reporting
-        max_size: Maximum cumulative bytes to download (None or 0 = unlimited)
-        max_file_size: Maximum bytes for any single selected file (None or 0 = unlimited)
-        max_total_size: Maximum cumulative bytes to download (None or 0 = unlimited)
-        scanner_selection: Optional normalized scanner-selection policy for content-routed filtering
-
-    Returns:
-        Path to directory containing downloaded files
-
-    Raises:
-        ValueError: If URL is not a valid JFrog folder
-        Exception: If downloads fail
+    max_size and max_total_size limit cumulative bytes including probes. max_file_size limits each
+    artifact. Zero or None disables that limit. Fetch missing sizes for progress or enforced limits.
     """
-    display_url = url
     if not is_jfrog_url(url):
-        raise ValueError(f"Not a JFrog URL: {display_url}")
+        raise ValueError(f"Not a JFrog URL: {url}")
 
     total_limit = _positive_limit(max_size, max_total_size)
     per_file_limit = _positive_limit(max_file_size)
@@ -1599,28 +1381,17 @@ def download_jfrog_folder(
     declared_total_size = probe_bytes_counter[0]
     for file_info in files:
         file_url = str(file_info["path"])
-        display_file_url = file_url
         file_size = _listed_file_known_size(file_info)
-        _require_size_within_limit(
-            require_known=True,
-            size=file_size,
-            limit=per_file_limit,
-            display_url=display_file_url,
-            description="artifact",
-        )
-        _require_size_within_limit(
-            require_known=True,
-            size=file_size,
-            limit=total_limit,
-            display_url=display_file_url,
-            description="selected artifact",
-        )
+        for limit, description in ((per_file_limit, "artifact"), (total_limit, "selected artifact")):
+            _require_size_within_limit(
+                require_known=True, size=file_size, limit=limit, display_url=file_url, description=description
+            )
         if file_size is not None:
             declared_total_size += file_size
         _require_size_within_limit(
             size=declared_total_size,
             limit=total_limit,
-            display_url=display_url,
+            display_url=url,
             description="folder selected-file total",
         )
 
@@ -1687,12 +1458,7 @@ def download_jfrog_folder(
     try:
         local_files = _prepare_jfrog_folder_download_targets(download_dir, url, files)
     except Exception:
-        _cleanup_failed_folder_download(
-            download_dir,
-            owns_download_dir=owns_download_dir,
-            downloaded_files=[],
-            current_file_candidates=[],
-        )
+        _cleanup_failed_folder_download(download_dir, owns_download_dir=owns_download_dir, candidates=[])
         raise
 
     try:
@@ -1736,7 +1502,7 @@ def download_jfrog_folder(
                 _require_size_within_limit(
                     size=actual_downloaded_size,
                     limit=total_limit,
-                    display_url=display_url,
+                    display_url=url,
                     description="folder selected-file total",
                 )
                 completed_downloads += 1
@@ -1747,18 +1513,13 @@ def download_jfrog_folder(
                 logger.warning(format_terminal_text(error_msg))
                 if show_progress:
                     click.echo("❌ Aborting JFrog folder download to avoid scanning a partial dataset")
-                current_file_candidates = [
-                    path for path in (local_file,) if path not in backup_paths and path not in protected_existing_paths
-                ]
+                # Include the partially written file. Never delete an existing entry, even if its backup failed.
                 _cleanup_failed_folder_download(
                     download_dir,
                     owns_download_dir=owns_download_dir,
-                    downloaded_files=[
-                        path
-                        for path in local_files[:completed_downloads]
-                        if path not in backup_paths and path not in protected_existing_paths
+                    candidates=[
+                        path for path in local_files[: completed_downloads + 1] if path not in protected_existing_paths
                     ],
-                    current_file_candidates=current_file_candidates,
                 )
                 _restore_backups()
                 if not isinstance(e, Exception):

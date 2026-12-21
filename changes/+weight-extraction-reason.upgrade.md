@@ -1,0 +1,1 @@
+Custom weight extractors can still read `WeightDistributionScanner.extraction_unsafe`. To mark extraction unsafe, assign a reason string to `extraction_unsafe_reason`. Set it to `None` to clear the flag. Direct assignment to `extraction_unsafe` now raises `AttributeError`.

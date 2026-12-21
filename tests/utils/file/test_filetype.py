@@ -827,6 +827,18 @@ def test_detect_flax_stream_preserves_unpickler_permitted_binary_pickle_overlap(
     assert "pickle" in detect_flax_msgpack_overlap_routes(str(checkpoint))
 
 
+@pytest.mark.parametrize(("leaf", "reachable"), [(b"N", True), (b"]", False)], ids=["none", "list"])
+def test_nested_tuple_key_controls_reachability_of_pickle_global(leaf: bytes, reachable: bool) -> None:
+    # Memoize the nested tuple, then reuse it as a dictionary key before GLOBAL.
+    payload = b"}" + leaf + b"\x85" * 2000 + b"q\x00Ns" + b"h\x00Ns" * 50 + b"cos\nsystem\n."
+    assert (
+        file_detection._classify_initial_pickle_security_signal(
+            payload, sample_is_prefix=False, available_stream_length=len(payload)
+        )
+        is reachable
+    )
+
+
 def test_detect_dangerous_list_setitem_binary_pickle_preserves_flax_overlap(tmp_path: Path) -> None:
     msgpack = pytest.importorskip("msgpack")
     checkpoint = tmp_path / "list-setitem-overlap.jpg"
@@ -1276,6 +1288,29 @@ def test_large_static_library_does_not_claim_protobuf_analysis(tmp_path: Path) -
         assert detect(str(archive)) == "pickle"
 
 
+def test_coreml_group_must_not_supply_model_or_description_evidence() -> None:
+    probe = file_detection._looks_like_coreml_model_proto_prefix
+    description = _coreml_field_bytes(100, b"")
+    model = _coreml_field_varint(1, 8) + _coreml_field_bytes(2, description) + _coreml_field_bytes(500, b"\x08\x01")
+    start, end = b"\x1b\x23", b"\x24\x1c"
+    assert probe(start + model + end) is False
+    assert probe(start + model + end + model) is True
+    assert probe(start + model + b"\x1c", sample_is_prefix=True) is False
+    assert probe(start + model, sample_is_prefix=True) is None
+    assert file_detection._looks_like_coreml_description_proto_prefix(start + description + end) is False
+
+
+def test_coreml_group_end_consumes_the_last_description_field() -> None:
+    probe = file_detection._looks_like_coreml_description_proto_prefix
+    # An unknown group with 510 varints fills the 512-field budget when closed.
+    body = b"\x1b" + b"\x08\x01" * 510
+    hint = _coreml_field_bytes(100, b"")
+    assert probe(body + b"\x1c" + hint) is False
+    assert probe(body + b"\x1c" + hint, sample_is_prefix=True) is None
+    assert probe(body + b"\x08\x01\x1c" + hint) is None
+    assert probe(body[:-2] + b"\x1c" + hint) is True
+
+
 def test_detect_file_format_routes_renamed_coreml_structure_and_rejects_near_match(tmp_path: Path) -> None:
     model_path = create_mock_coreml(tmp_path / "model.jpg")
     prefixed_model_path = create_mock_coreml(tmp_path / "prefixed-model.jpg")
@@ -1379,6 +1414,24 @@ def test_detect_file_format_retains_oversized_unknown_coreml_prefix_candidate(tm
     )
 
     _assert_full_magic_and_skip_format(model_path, PROTOBUF_MODEL_CANDIDATE_FORMAT)
+
+
+@pytest.mark.parametrize(("padding", "expected"), [(510, True), (511, None)])
+def test_onnx_nested_node_budget(padding: int, expected: bool | None) -> None:
+    # Unknown varints, then input and op_type. A partial node cannot prove a graph.
+    node = b"\x48\x01" * padding + b'\x0a\x01x"\x03Add'
+    graph = b"\x0a" + _encode_proto_varint(len(node)) + node + b"\x5a\x00"
+    budget = [4096]
+    assert file_detection._looks_like_onnx_graph_proto_stream(io.BytesIO(graph), len(graph), budget) is expected
+    assert budget == [4096 - 512 - (2 if expected else 1)]
+
+
+def test_onnx_graph_initializer_requires_finishing_probe() -> None:
+    graph = b"\x2a\x00\x5a\x00"  # initializer and input
+    probe = file_detection._looks_like_onnx_graph_proto_stream
+    assert probe(io.BytesIO(graph), len(graph), [2]) is True
+    assert probe(io.BytesIO(graph + b"\x00"), len(graph) + 1, [2]) is None
+    assert probe(io.BytesIO(graph + b"\x00"), len(graph) + 1, [3]) is False
 
 
 def test_detect_file_format_onnx_pb_content_hint_preempts_protobuf_extension(tmp_path: Path) -> None:
@@ -1795,6 +1848,57 @@ def test_tokenizer_stream_recognizes_split_template_escapes(
     assert file_detection._hf_tokenizer_json_eof_proves_ownership(path) is not template
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (rb'prefix \u006a\u0061x"', True),
+        (b"\xc2\xa0orbax\xef\xbb\xbf" + b'"', True),
+        (b"ajax" + b"." * 60 + b'"', False),
+        (b"ajax" + b"." * 61 + b'"', True),
+        (rb'jax \u123"', False),
+        (b'flax \xc2"', False),
+        (b"flax ", False),
+    ],
+)
+def test_tokenizer_jax_window_validates_through_end_of_string(
+    value: bytes, expected: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class OneEOF(io.BytesIO):
+        at_eof = False
+
+        def read(self, size: int | None = -1) -> bytes:
+            assert not self.at_eof
+            data = super().read(size)
+            self.at_eof = not data
+            return data
+
+    for width in (1, 3, 12, 4096):
+        monkeypatch.setattr(file_detection, "_HF_TOKENIZER_STREAM_CHUNK_BYTES", width)
+        stream = OneEOF(b'{"framework":"' + value)
+        assert (
+            file_detection._hf_tokenizer_stream_has_structural_route_key(
+                stream, file_detection._HF_TOKENIZER_JAX_ROUTE_KEYS, require_jax_identity_value=True
+            )
+            is expected
+        )
+
+
+def test_tokenizer_stream_retains_only_the_routing_prefix() -> None:
+    nested = b'{"x":' * 2048 + b'{"template":1}' + b"}" * 2048
+    vocab = b'{"model":{"vocab":' + nested + b"}}"
+    keys = frozenset({"template"})
+
+    tracemalloc.start()
+    try:
+        assert not file_detection._hf_tokenizer_stream_has_structural_route_key(io.BytesIO(vocab), keys)
+        assert file_detection._hf_tokenizer_stream_has_structural_route_key(io.BytesIO(nested), keys)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 1024 * 1024
+
+
 def test_hf_tokenizer_json_decodes_escaped_template_route_evidence(tmp_path: Path) -> None:
     tokenizer_path = tmp_path / "tokenizer.json"
     malicious_template = "{{ ''.__class__.__mro__[1].__subclasses__() }}"
@@ -1873,6 +1977,26 @@ def test_hf_tokenizer_json_malformed_schema_evidence_fails_closed_for_routing(tm
 
     assert is_huggingface_tokenizer_json_file(tokenizer_path) is False
     _assert_full_magic_and_skip_format(tokenizer_path, MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT)
+
+
+@pytest.mark.parametrize(
+    ("depth", "value", "owned", "template"),
+    [(31, "0", True, False), (32, "", True, False), (32, "0", False, False), (31, '"{{x}}"', False, True)],
+)
+def test_hf_tokenizer_bounded_schema_depth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, depth: int, value: str, owned: bool, template: bool
+) -> None:
+    # Force the bounded fallback, distinct from the streaming EOF proof.
+    monkeypatch.setattr(file_detection, "TOKENIZER_JSON_EOF_PROOF_READ_BYTES", 0)
+    path = tmp_path / "tokenizer.json"
+    nested = "[" * depth + value + "]" * depth
+    path.write_text(
+        '{"version":"1","added_tokens":[],"model":{"type":"BPE","vocab":{"{{":0}},"extra":' + nested + "}",
+        encoding="utf-8-sig",
+    )
+
+    assert is_huggingface_tokenizer_json_file(path) is owned
+    assert file_detection.huggingface_tokenizer_json_has_template_route_evidence(path) is template
 
 
 def test_hf_tokenizer_json_allows_vocab_jinja_markers_when_schema_is_bounded(
@@ -2542,6 +2666,45 @@ def test_detect_generic_depth_budget_without_mxnet_hint_fails_closed(
     _assert_full_and_magic_format(model_path, MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT)
 
 
+@pytest.mark.parametrize(
+    ("members", "expected"),
+    [
+        (b'"metadata":{}', None),
+        (b'"nodes":[{"op":"Custom","name":"load"}],"arg_nodes":[],"heads":[]', "mxnet"),
+        (
+            b'"nodes":[{"op":"Custom","name":"load"}],"nodes":[],"arg_nodes":[],"heads":[]',
+            MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT,
+        ),
+    ],
+)
+def test_mxnet_local_json_continues_past_padding_once(
+    monkeypatch: pytest.MonkeyPatch, members: bytes, expected: str | None
+) -> None:
+    monkeypatch.setattr(file_detection, "_MXNET_SYMBOL_PREFIX_MAX_VALUES", 3)
+    probe = b'{"padding":[0,1,2,3],' + members + b"}"
+    diagnostics: dict[str, Any] = {}
+    skip_string = file_detection._json_probe_skip_string
+    padding_reads = 0
+
+    def count_padding_reads(data: bytes, offset: int, *, strict: bool = True) -> int | None:
+        nonlocal padding_reads
+        if offset == 1:
+            padding_reads += 1
+        return skip_string(data, offset, strict=strict)
+
+    monkeypatch.setattr(file_detection, "_json_probe_skip_string", count_padding_reads)
+    route = file_detection._detect_mxnet_symbol_prefix_route(probe, sample_is_prefix=False, diagnostics=diagnostics)
+    assert route == expected
+    assert diagnostics == {
+        "probe_stop": "value_limit",
+        "probe_bytes": len(probe),
+        "probe_limit": 3,
+        "values_visited": 4,
+        "mxnet_hint_seen": False,
+    }
+    assert padding_reads == 1
+
+
 def test_detect_generic_json_value_budget_without_mxnet_hint_remains_unclaimed(tmp_path: Path) -> None:
     model_path = tmp_path / "many-values.json"
     model_path.write_text('{"metadata":[' + ",".join('""' for _ in range(5000)) + "]}", encoding="utf-8")
@@ -2864,14 +3027,17 @@ def test_detect_oversized_tf_flax_overlap_reports_inconclusive_route(
     _assert_magic_skip_and_full_format(oversized_overlap, TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT)
 
 
+@pytest.mark.parametrize("first, second", [(2, 2), (2, 4), (4, 2), (4, 4)])
 def test_detect_renamed_tf_candidate_payload_budget_reports_inconclusive_route(
+    first: int,
+    second: int,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(file_detection, "_TF_METAGRAPH_MAX_ROUTING_PAYLOAD_BYTES", 16)
     candidate = tmp_path / "repeated-candidates.jpg"
     candidate.write_bytes(
-        _proto_varint_field(1, 1) + _proto_length_field(2, b"\x00" * 12) + _proto_length_field(2, b"\x00" * 12)
+        _proto_varint_field(1, 1) + _proto_length_field(first, b"\x00" * 12) + _proto_length_field(second, b"\x00" * 12)
     )
 
     _assert_magic_skip_and_full_format(candidate, TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT)

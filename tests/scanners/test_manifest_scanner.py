@@ -669,7 +669,7 @@ def test_manifest_scanner_nested_chat_template_collection_enforces_timeout(monke
     monkeypatch.setattr(scanner, "_check_timeout", raise_during_nested_collection)
 
     with pytest.raises(TimeoutError, match="embedded Jinja collection timed out"):
-        scanner._collect_jinja_template_fields({"chat_template": {"default": "{{ harmless }}"}})
+        scanner._collect_jinja_templates({"chat_template": {"default": "{{ harmless }}"}})
 
 
 def test_manifest_scanner_deep_jinja_collection_budget_fails_closed(tmp_path: Path) -> None:
@@ -732,7 +732,7 @@ def test_manifest_scanner_shared_jinja_aliases_expand_once_per_mode() -> None:
     )
     shared = {"chat_template": {"default": "{{ message['content'] }}"}}
 
-    collection = scanner._collect_jinja_template_fields_with_budget({"metadata": [shared] * 1000})
+    collection = scanner._collect_jinja_templates({"metadata": [shared] * 1000})
 
     assert collection.budget_exceeded is False
     assert collection.items_visited == 1004
@@ -751,7 +751,7 @@ def test_manifest_scanner_recursive_jinja_alias_preserves_sibling_template() -> 
     recursive["loop"] = recursive
     recursive["chat_template"] = malicious
 
-    collection = scanner._collect_jinja_template_fields_with_budget(recursive)
+    collection = scanner._collect_jinja_templates(recursive)
 
     assert collection.budget_exceeded is False
     assert collection.items_visited == 3
@@ -799,7 +799,7 @@ def test_manifest_scanner_bounds_jinja_collection_paths_before_concatenation() -
     for _ in range(9):
         nested = {long_key: nested}
 
-    collection = scanner._collect_jinja_template_fields_with_budget(nested)
+    collection = scanner._collect_jinja_templates(nested)
 
     assert collection.budget_exceeded is True
     assert collection.limit_type == "depth"
@@ -811,7 +811,7 @@ def test_manifest_scanner_alias_identity_is_scoped_to_collection_mode() -> None:
     malicious = "{{ ''.__class__.__mro__[1].__subclasses__() }}"
     shared = {"chat_template": malicious}
 
-    collection = scanner._collect_jinja_template_fields_with_budget(
+    collection = scanner._collect_jinja_templates(
         {
             "chat_template": shared,
             "metadata": shared,
@@ -914,7 +914,7 @@ def test_manifest_scanner_invalid_jinja_budget_values_use_defaults() -> None:
         }
     )
 
-    collection = scanner._collect_jinja_template_fields_with_budget({"chat_template": "{{ message }}"})
+    collection = scanner._collect_jinja_templates({"chat_template": "{{ message }}"})
 
     assert collection.budget_exceeded is False
     assert collection.templates == {"chat_template": "{{ message }}"}
@@ -1045,11 +1045,11 @@ def test_manifest_scanner_ignores_plain_nested_template_metadata() -> None:
     scanner = ManifestScanner()
     payload = "{{ message['content'] }}"
 
-    assert scanner._collect_jinja_template_fields({"chat_template": "plain template text"}) == {
+    assert scanner._collect_jinja_templates({"chat_template": "plain template text"}).templates == {
         "chat_template": "plain template text"
     }
 
-    templates = scanner._collect_jinja_template_fields(
+    collection = scanner._collect_jinja_templates(
         {
             "chat_template": {
                 "default": payload,
@@ -1058,7 +1058,7 @@ def test_manifest_scanner_ignores_plain_nested_template_metadata() -> None:
         }
     )
 
-    assert templates == {"chat_template.default": payload}
+    assert collection.templates == {"chat_template.default": payload}
 
 
 def test_manifest_scanner_nested_oversized_chat_template_fails_closed(tmp_path: Path) -> None:
