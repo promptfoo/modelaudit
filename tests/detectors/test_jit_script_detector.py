@@ -8911,6 +8911,14 @@ class TestJITScriptDetector:
             assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == expected
             assert not limits
 
+    @pytest.mark.parametrize("write", ["f().append(p.pop(0))", "list.insert(f(), 0, p.pop())"])
+    def test_helper_receiver_sees_mutations_during_argument_evaluation(self, write: str) -> None:
+        for slots, expected in (("len, eval", {"eval"}), ("eval, len", set())):
+            source = f"p = [{slots}]\ndef f(): return p\n{write}; p[0]('0')"
+            limits: set[str] = set()
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == expected
+            assert not limits
+
     @pytest.mark.parametrize("iterable", ["range(1)", "range(2)", "[0, 1]"])
     def test_copied_comprehension_children_have_independent_mutable_slots(self, iterable: str) -> None:
         source = f"p = [eval, len]; q = [p.copy() for _ in {iterable}]; q[0].reverse()"

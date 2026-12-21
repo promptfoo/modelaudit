@@ -826,6 +826,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.work.sequence_entries -= size
         call.returned_sequence = binding
         call.return_identity = identity if identity is not None else self._container_expression_identity(returned)
+        if call.return_identity is not None:
+            # A later argument can mutate the returned object through another name.
+            self._argument_contents[call.return_identity] = binding[2:4]
 
     def _copy_identity(self, source: int) -> int:
         return self._new_container_identity(
@@ -1343,7 +1346,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if not self._track_nested_write(identity):
                     return node
                 key = f"<list:{identity}>"
-                if returned is not None:
+                if identity in self._argument_contents:
+                    aliases, functions = self._argument_contents[identity]
+                elif returned is not None:
                     aliases, functions = self._live_list_binding(returned, identity)[2:4]
                 else:
                     aliases, functions = self._resolve_builtin_container(node), self._resolve_function_container(node)
