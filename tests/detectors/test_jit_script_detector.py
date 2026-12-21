@@ -12536,6 +12536,25 @@ def _assert_late_prefix_typed_alias(case_alias_source: bytes) -> None:
     assert aliases["alias"] == frozenset({("webbrowser", "open", False)})
 
 
+@pytest.mark.parametrize(
+    ("data", "kind", "include_builtin"),
+    [
+        (b"torch.ops.aten.system", "dangerous_operation", True),
+        (b"torch.jit.save exec(", "torchscript_serialization_injection", True),
+        (b"torch.jit.freeze add_module", "torchscript_graph_manipulation", False),
+    ],
+)
+def test_jit_explicit_nulls_in_sparse_reports(data: bytes, kind: str, include_builtin: bool) -> None:
+    findings = JITScriptDetector().scan_model(data, "pytorch")
+    finding = next(f for f in findings if f.type == kind)
+    sparse = finding.model_dump(exclude_unset=True, by_alias=True)
+
+    assert sparse["code_snippet"] is None
+    assert ("builtin" in sparse) == include_builtin
+    assert ("import" in sparse) == include_builtin
+    assert "details" not in sparse
+
+
 @pytest.mark.parametrize("later", [b"eval", b"len"])
 def test_incomplete_framed_snippet_keeps_later_findings(monkeypatch: pytest.MonkeyPatch, later: bytes) -> None:
     from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
@@ -12546,3 +12565,38 @@ def test_incomplete_framed_snippet_keeps_later_findings(monkeypatch: pytest.Monk
     findings = JITScriptDetector().scan_model(first + second, "onnx")
     assert any(f.details.get("reason") == "jit_sequence_work_limit" for f in findings)
     assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in findings) == (later == b"eval")
+
+
+@pytest.mark.parametrize("prefix", ["", "(x := 1),"])
+def test_many_calls_share_assignment_analysis(monkeypatch: pytest.MonkeyPatch, prefix: str) -> None:
+    source = "import webbrowser as wb\n(" + prefix + "print(1)," * 64 + "wb.open('payload'))"
+    original = jit_script_module._deterministic_named_expressions
+    visits = 0
+
+    def counted(expression: ast.AST, **kwargs: Any) -> list[ast.NamedExpr]:
+        nonlocal visits
+        if isinstance(expression, ast.Tuple):
+            visits += 1
+        return original(expression, **kwargs)
+
+    monkeypatch.setattr(jit_script_module, "_deterministic_named_expressions", counted)
+    _, detected = jit_script_module._compact_snippet_typed_print_overwrite_replay(source)
+
+    assert ("webbrowser.open", "S109") in detected
+    assert visits <= 2  # The number of replays must not grow with the number of calls.
+
+
+@pytest.mark.parametrize("member", ["webbrowser.open", "ctypes.CDLL", "runpy.run_path"])
+@pytest.mark.parametrize("rebind", [False, True])
+def test_nested_reload_alias_can_be_shadowed(member: str, rebind: bool) -> None:
+    module, operation = member.split(".")
+    shadow = "restore: object = print\n" if rebind else ""
+    source = (
+        f"import importlib, {module} as m\n"
+        f"m.{operation} = print\n"
+        "_, [alias, restore] = 0, [m, importlib.reload]\n"
+        f"{shadow}restore(alias)\n"
+        f"m.{operation}('marker')"
+    )
+    findings = JITScriptDetector().scan_model(source.encode(), "pytorch")
+    assert any(f.type == "code_execution_pattern" for f in findings) is (not rebind)
