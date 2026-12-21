@@ -324,6 +324,27 @@ class TestJITScriptDetector:
         assert any("exec" in getattr(f, "builtin", "") for f in findings)
         assert any("__import__" in getattr(f, "builtin", "") for f in findings)
 
+    @pytest.mark.parametrize("later", [b"eval", b"len"])
+    def test_framed_probe_keeps_later_snippets(self, detector: JITScriptDetector, later: bytes) -> None:
+        first = b"\x00def first(v): return [exec][0](v)\n"
+        second = b"\x00def second(v): return [" + later + b"][0](v)\n"
+        findings = detector.scan_model(first + second, "onnx")
+        critical = {f.builtin for f in findings if f.severity == "CRITICAL" and f.builtin}
+        assert critical == ({"exec", "eval"} if later == b"eval" else {"exec"})
+
+    def test_framed_probe_keeps_snippet_omissions(
+        self, detector: JITScriptDetector, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(jit_script_module, "_MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPETS", 1)
+        monkeypatch.setattr(jit_script_module, "_MAX_DEFAULT_EMBEDDED_PYTHON_SNIPPETS", 1)
+        data = b"\x00def first(v): return [exec][0](v)\n\x00def second(v): return [eval][0](v)\n"
+        findings = detector.scan_model(data, "onnx")
+        assert any(f.builtin == "exec" and f.severity == "CRITICAL" for f in findings)
+        assert any(
+            f.details.get("reason") == "jit_embedded_python_snippet_limit" and f.details.get("analysis_incomplete")
+            for f in findings
+        )
+
     def test_embedded_python_code_snippets_preserve_secret_assignments(self, detector: JITScriptDetector) -> None:
         secret = "SECRETKEY1234567890"
         fallback_secret = "FALLBACKSECRET1234567890"
