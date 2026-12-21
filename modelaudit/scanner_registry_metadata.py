@@ -200,6 +200,7 @@ SCANNER_REGISTRY_METADATA: dict[str, dict[str, Any]] = _with_scanner_defaults(
             "priority": 6,
         },
         "tokenizer_privacy": {
+            "version": "1.1",
             "class": "TokenizerPrivacyScanner",
             "description": "Checks tokenizer vocabularies and merges for privacy indicators",
             "extensions": [".vocab"],

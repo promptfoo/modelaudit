@@ -7,9 +7,14 @@ from typing import Any
 
 import pytest
 
-from modelaudit.core import determine_exit_code, scan_model_directory_or_file
+from modelaudit.core import (
+    _hf_cache_alias_route,
+    determine_exit_code,
+    scan_model_directory_or_file,
+    scan_model_streaming,
+)
 from modelaudit.utils.file import detection
-from modelaudit.utils.tokenizer import is_tokenizer_artifact
+from modelaudit.utils.tokenizer import is_tokenizer_artifact, read_tokenizer
 
 
 def _tokenizer() -> dict[str, Any]:
@@ -37,6 +42,74 @@ def _tokenizer() -> dict[str, Any]:
             "transcription_format": "streaming",
         },
     }
+
+
+def test_legacy_tekken_decodes_text_and_byte_only_tokens(tmp_path: Path) -> None:
+    data = _tokenizer()
+    path = tmp_path / "tekken.json"
+    path.write_text(json.dumps({"config": data["config"], "vocab": data["vocab"]}))
+    entries: list[tuple[str, str]] = []
+    read_tokenizer(path, lambda text, section: entries.append((text, section)))
+    assert entries == [("a", "vocab"), (r"\xff", "vocab")]
+
+
+@pytest.mark.usefixtures("requires_symlinks")
+@pytest.mark.parametrize("name", ["tekken.json", "v7.tekken.json"])
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("case", ["trusted", "outside", "graph"])
+def test_audio_tokenizer_cache_alias_requires_a_trusted_blob(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, streaming: bool, case: str
+) -> None:
+    monkeypatch.setenv("HF_HOME", str(tmp_path))
+    repo = tmp_path / "hub" / "models--test--model"
+    snapshot = repo / "snapshots" / ("a" * 40)
+    snapshot.mkdir(parents=True)
+    (repo / "blobs").mkdir()
+    trusted = case != "outside"
+    blob = (repo / "blobs" if trusted else tmp_path) / ("b" * 40)
+    data = _tokenizer()
+    token = "sample@example.org"
+    data["vocab"][0].update(token_bytes=base64.b64encode(token.encode()).decode(), token_str=token)
+    if case == "graph":
+        data.update(
+            nodes=[{"op": "Custom", "name": "load", "attrs": {"library": "../lib.so"}}],
+            arg_nodes=[0],
+            heads=[[0, 0, 0]],
+        )
+    blob.write_text(json.dumps(data))
+    alias = snapshot / name
+    alias.symlink_to(Path("../../blobs") / blob.name if trusted else blob)
+    if streaming:
+        result = scan_model_streaming(
+            iter([(alias, False)]), scan_root=str(snapshot), delete_after_scan=False, cache_enabled=False
+        )
+    else:
+        result = scan_model_directory_or_file(str(snapshot), cache_enabled=False)
+    emails = [c for c in result.checks if c.details.get("indicator") == "email"]
+    if case == "graph":
+        assert not emails
+        assert any(issue.details.get("attribute") == "library" for issue in result.issues)
+    elif trusted:
+        assert determine_exit_code(result) == 1
+        assert len(emails) == 1 and emails[0].location == str(alias)
+        assert emails[0].details["examples"] == [{"token": token, "source": "vocab"}]
+    else:
+        assert not emails
+        assert any(issue.details.get("resolved_path") == str(blob) for issue in result.issues)
+
+
+@pytest.mark.usefixtures("requires_symlinks")
+def test_tekken_alias_retargeted_after_discovery_is_rejected(tmp_path: Path) -> None:
+    snapshot = tmp_path / "snapshots" / ("a" * 40)
+    snapshot.mkdir(parents=True)
+    discovered = tmp_path / "original"
+    discovered.touch()
+    replacement = tmp_path / "replacement"
+    replacement.write_text(json.dumps(_tokenizer()))
+    alias = snapshot / "tekken.json"
+    alias.symlink_to(replacement)
+    with pytest.raises(OSError, match="tokenizer alias changed"):
+        _hf_cache_alias_route(alias, tmp_path, discovered)
 
 
 @pytest.mark.parametrize("name", ["tekken.json", "v7.tekken.json"])
