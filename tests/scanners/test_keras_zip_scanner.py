@@ -160,6 +160,29 @@ def test_keras_zip_layer_counts_preserve_colliding_redacted_classes(tmp_path: Pa
     assert second_secret not in result.to_json()
 
 
+@pytest.mark.parametrize(
+    "notes",
+    [
+        "x+" * 1030 + "f'{x}'",
+        "env" + ".x" * 1030 + "[token] = 'test'",
+        "f'{x" + ".x" * 1030 + "}'",
+        "f'{x" + ".x" * 1030 + "}token={y}'",
+    ],
+    ids=["addition", "subscript", "formatted", "formatted-prefix"],
+)
+def test_deep_metadata_keeps_lambda_detection(tmp_path: Path, notes: str) -> None:
+    code = base64.b64encode(b"exec('pass')").decode()
+    config = _sequential_layer_config("Lambda", "layer", {"function": [code, None, None], "function_type": "lambda"})
+    model_path = create_configured_keras_zip(tmp_path, config, keras_version=None)
+    with zipfile.ZipFile(model_path, "a") as archive:
+        archive.writestr("metadata.json", json.dumps({"keras_version": _DEFAULT_KERAS_VERSION, "notes": notes}))
+
+    result = KerasZipScanner().scan(str(model_path))
+
+    assert any(issue.rule_code == "S810" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+    assert result.metadata["keras_version"] == _DEFAULT_KERAS_VERSION
+
+
 def test_keras_zip_non_string_model_class_preserves_nested_cve_detection(tmp_path: Path) -> None:
     """Malformed root metadata must not suppress scanning of nested layers."""
     raw_secret = "sk-proj-CAND061ZIPMODELCLASSSECRET000000000000"
