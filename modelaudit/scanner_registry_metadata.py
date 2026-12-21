@@ -461,6 +461,7 @@ SCANNER_REGISTRY_METADATA: dict[str, dict[str, Any]] = _with_scanner_defaults(
             "priority": 8,
         },
         "nemo": {
+            "version": "1.1",
             "class": "NemoScanner",
             "description": "Scans NVIDIA NeMo model files for Hydra _target_ injection",
             "extensions": [".nemo"],
