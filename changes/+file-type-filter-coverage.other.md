@@ -1,0 +1,1 @@
+Show skipped and unrecognized files in the default scan summary and include per-file coverage in streaming results. Report an incomplete scan when a model index names weights that could not be analyzed.

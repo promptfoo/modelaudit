@@ -51,11 +51,15 @@ from .core import (
     scan_model_directory_or_file,
 )
 from .core_results import (
+    UNCHECKED_WEIGHTS,
+    check_weight_file_coverage,
     details_have_incomplete_coverage,
     metadata_has_incomplete_coverage,
     record_details_have_incomplete_coverage,
+    record_file_type_skip,
     results_have_incomplete_coverage_under_directory,
     results_have_inconclusive_outcome,
+    results_should_be_unsuccessful,
 )
 from .finding_identity import finding_identity, preserve_finding_identity
 from .integrations._sarif_baseline import SarifBaseline, load_sarif_baseline
@@ -2820,6 +2824,7 @@ def _scan_local_or_downloaded_path(
         else {}
     )
     if _should_skip_non_model_file(actual_path, runtime, verbose=verbose):
+        record_file_type_skip(audit_result, actual_path)
         return
 
     spinner = None
@@ -2896,6 +2901,11 @@ def _scan_local_or_downloaded_path(
             progress_callback=progress_callback,
             **config_overrides,
         )
+        # A later argument can supply the weights. Check the combined inventory below.
+        pending_weights = any(issue.type == UNCHECKED_WEIGHTS for issue in scan_results.issues)
+        if pending_weights:
+            scan_results.issues = [issue for issue in scan_results.issues if issue.type != UNCHECKED_WEIGHTS]
+            scan_results.success = not results_should_be_unsuccessful(scan_results)
         path_state.record_validated_shard_targets(
             scan_results,
             pre_scan_target=pre_scan_shard_target,
@@ -2915,11 +2925,16 @@ def _scan_local_or_downloaded_path(
         issue_count = len(visible_issues)
         has_critical = any(issue.severity == IssueSeverity.CRITICAL for issue in visible_issues)
         has_incomplete_coverage = results_have_inconclusive_outcome(scan_results)
+        has_unanalyzed = pending_weights or any(
+            _analysis_status(m) == "none" for m in scan_results.file_metadata.values()
+        )
 
         if spinner:
             spinner.text = f"Scanned {style_text(display_path, fg='cyan')}"
             if issue_count == 0 and has_incomplete_coverage:
                 spinner.fail(style_text("❔ Inconclusive (coverage incomplete)", fg="yellow", bold=True))
+            elif issue_count == 0 and has_unanalyzed:
+                spinner.ok(style_text("⚠️  See file coverage below", fg="yellow"))
             elif issue_count == 0:
                 spinner.ok(style_text("✅ Clean", fg="green", bold=True))
             elif has_critical:
@@ -2947,6 +2962,8 @@ def _scan_local_or_downloaded_path(
         elif runtime.show_styled_output:
             if issue_count == 0 and has_incomplete_coverage:
                 click.echo(f"Scanned {display_path}: Inconclusive (coverage incomplete)")
+            elif issue_count == 0 and has_unanalyzed:
+                click.echo(f"Scanned {display_path}: See file coverage below")
             elif issue_count == 0:
                 click.echo(f"Scanned {display_path}: Clean")
             else:
@@ -4421,6 +4438,7 @@ def scan_command(
 
     _complete_progress_tracking(progress_tracker, verbose=verbose)
     _reconcile_cross_directory_shard_coverage(audit_result, path_state.validated_shard_targets)
+    check_weight_file_coverage(audit_result)
     if (
         tokenizer_audit
         and not dry_run
@@ -4511,11 +4529,22 @@ def scan_command(
     _record_scan_end_and_exit(audit_result, scan_start_time)
 
 
+def _analysis_status(metadata: Any) -> str | None:
+    analysis = _get_issue_attr(metadata, "analysis")
+    status = analysis.get("status") if isinstance(analysis, dict) else None
+    return status if isinstance(status, str) else None
+
+
 def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
     """Format scan results as human-readable text with colors"""
     output_lines = []
     incomplete_summaries = _incomplete_coverage_summaries(results)
     has_incomplete_coverage = results.get("incomplete_coverage") is True or bool(incomplete_summaries)
+    coverage: dict[str, list[str]] = {}
+    for path, metadata in (results.get("file_metadata") or {}).items():
+        if status := _analysis_status(metadata):
+            coverage.setdefault(status, []).append(path)
+    unanalyzed = coverage.get("none", [])
 
     # Add scan summary header
     output_lines.append(style_text("\n📊 SCAN SUMMARY", fg="white", bold=True))
@@ -4539,7 +4568,7 @@ def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
         metrics.append(("Duration", duration_str, "cyan"))
 
     # Files scanned
-    if "files_scanned" in results:
+    if "files_scanned" in results and not unanalyzed:
         metrics.append(("Files", str(results["files_scanned"]), "cyan"))
 
     # Data size
@@ -4564,6 +4593,25 @@ def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
         label_str = style_text(f"  {label}:", fg="bright_black")
         value_str = style_text(_escape_terminal_text(value), fg=color, bold=True)
         output_lines.append(f"{label_str} {value_str}")
+
+    if unanalyzed:
+        output_lines.append("")
+        for status, label in (
+            ("full", "analyzed"),
+            ("partial", "partially analyzed"),
+            ("unverified", "with unverified coverage"),
+            ("none", "not analyzed"),
+        ):
+            count = len(coverage.get(status, []))
+            if count:
+                color = "yellow" if status == "none" else "cyan"
+                output_lines.append(
+                    style_text(f"  {count} file{'s' if count != 1 else ''} {label}", fg=color, bold=True)
+                )
+        for path in unanalyzed[:5]:
+            output_lines.append(f"    • {_escape_terminal_text(path)}")
+        if len(unanalyzed) > 5:
+            output_lines.append(f"    … and {len(unanalyzed) - 5} more")
 
     # Add authentication status (inspired by semgrep's approach)
     from .scanners import _registry
@@ -4658,7 +4706,7 @@ def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
         check_str += f" (Total: {total})"
         output_lines.append(check_str)
 
-        if not has_incomplete_coverage:
+        if not has_incomplete_coverage and not unanalyzed:
             success_rate = passed / total * 100
             if success_rate >= 95:
                 rate_color = "green"
@@ -4774,6 +4822,12 @@ def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
             output_lines.append(
                 "  " + style_text("⚠️  Security coverage incomplete", fg="yellow", bold=True),
             )
+        elif unanalyzed:
+            output_lines.append(
+                "  No security issues detected in the analyzed files."
+                if len(coverage) > 1
+                else "  No files were analyzed."
+            )
         else:
             output_lines.append(
                 "  " + style_text("✅ No security issues detected", fg="green", bold=True),
@@ -4825,6 +4879,9 @@ def format_text_output(results: dict[str, Any], verbose: bool = False) -> str:
         status_msg = "⚠️ SCAN COVERAGE INCOMPLETE"
         status_color = "yellow"
         guidance = "Some selected files could not be fully analyzed."
+    elif unanalyzed:
+        status_msg = "⚠️ SOME FILES WERE NOT ANALYZED" if len(coverage) > 1 else "⚠️ NO FILES ANALYZED"
+        status_color = "yellow"
     elif visible_issues:
         # Only info/debug issues
         status_msg = "[i] INFORMATIONAL FINDINGS"

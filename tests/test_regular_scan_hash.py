@@ -1328,7 +1328,10 @@ class TestOnnxExternalDataContentHash:
 
         assert result.bytes_scanned == model_path.stat().st_size
         assert result.content_hash == compute_aggregate_hash([_path_sha256(model_path)])
-        assert str(stale_sidecar) not in result.file_metadata
+        assert result.files_scanned == 1
+        analysis = result.file_metadata[str(stale_sidecar)]["analysis"]
+        assert analysis["status"] == "none"
+        assert analysis["reason"] == "file_type_filter"
 
     def test_directory_hash_includes_renamed_onnx_external_data_sidecar(
         self,
@@ -1356,7 +1359,10 @@ class TestOnnxExternalDataContentHash:
 
         assert result.bytes_scanned == model_path.stat().st_size + sidecar.stat().st_size
         assert result.content_hash == compute_aggregate_hash([_path_sha256(model_path), _path_sha256(sidecar)])
-        assert str(sidecar) not in result.file_metadata
+        assert result.files_scanned == 1
+        analysis = result.file_metadata[str(sidecar)]["analysis"]
+        assert analysis["status"] == "none"
+        assert analysis["reason"] == "file_type_filter"
 
     def test_directory_hash_does_not_double_count_top_level_onnx_sidecar(self, tmp_path: Path) -> None:
         """External data sidecars that are scanned as entries should not be added again as ONNX context."""
