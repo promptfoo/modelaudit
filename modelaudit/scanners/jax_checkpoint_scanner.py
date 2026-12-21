@@ -11,12 +11,13 @@ from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import suppress
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from ..core_results import mark_operational_scan_error
 from ..scanner_results import INCONCLUSIVE_SCAN_OUTCOME, _add_inconclusive_format_check, mark_inconclusive_scan_result
-from ..scanner_selection import add_scanner_selection_skip_check, policy_from_config
+from ..scanner_selection import policy_from_config
 from ..utils.file.detection import (
     _JAX_JSON_CHECKPOINT_PREFIX_UNAVAILABLE,
     _JAX_JSON_CHECKPOINT_PROBE_AMBIGUOUS,
@@ -94,14 +95,13 @@ class _MetadataPath:
         return "".join(self.parts)
 
 
-@dataclass
+@dataclass(slots=True)
 class _BoundedJsonPrefixFrame:
     """Track visible JSON container position while a bounded prefix is walked."""
 
-    kind: str
+    opener: str
     context: _MetadataPath
-    state: str
-    pending_key: str | None = None
+    needs_separator: bool = False
     next_index: int = 0
 
 
@@ -457,28 +457,16 @@ class JaxCheckpointScanner(BaseScanner):
     @staticmethod
     def _decode_truncated_json_string_fragment(fragment: str) -> str | None:
         """Decode visible string content cut off by the bounded prefix read."""
-        candidate = fragment
         try:
-            decoded = json.loads(f'"{candidate}"')
+            decoded = json.loads(f'"{fragment}"')
         except json.JSONDecodeError:
-            escape_start = candidate.rfind("\\")
-            if escape_start < 0:
+            # A cut can leave a backslash or part of a Unicode escape. Retry
+            # only that suffix. The decoder still rejects unpaired backslashes.
+            escape = fragment.rfind("\\", -5)
+            if escape < 0 or re.fullmatch(r"\\(?:u[0-9a-fA-F]{0,3})?", fragment[escape:]) is None:
                 return None
-
-            preceding_backslashes = 0
-            for character in reversed(candidate[:escape_start]):
-                if character != "\\":
-                    break
-                preceding_backslashes += 1
-            if preceding_backslashes % 2 != 0:
-                return None
-
-            incomplete_escape = candidate[escape_start:]
-            if incomplete_escape != "\\" and re.fullmatch(r"\\u[0-9a-fA-F]{0,3}", incomplete_escape) is None:
-                return None
-
             try:
-                decoded = json.loads(f'"{candidate[:escape_start]}"')
+                decoded = json.loads(f'"{fragment[:escape]}"')
             except json.JSONDecodeError:
                 return None
 
@@ -521,129 +509,80 @@ class JaxCheckpointScanner(BaseScanner):
         *,
         root_context: str = "json_checkpoint_bounded_prefix",
     ) -> Iterator[tuple[_MetadataPath, str | None]]:
-        """Yield visible strings and depth-limit markers even when the JSON is incomplete."""
+        """Recover string values from a prefix without recursing or requiring valid trailing JSON."""
         decoder = json.JSONDecoder()
-        frames: list[_BoundedJsonPrefixFrame] = []
-        offset = 0
-        root_complete = False
+        size = len(prefix_text)
 
-        def finish_value() -> None:
-            if not frames:
-                return
-            parent = frames[-1]
-            parent.state = "separator"
-            parent.pending_key = None
-            if parent.kind == "array":
-                parent.next_index += 1
-
-        def value_context(frame: _BoundedJsonPrefixFrame) -> _MetadataPath | None:
-            if frame.kind == "object":
-                return frame.context.child(frame.pending_key) if frame.pending_key is not None else None
-            return frame.context.child(frame.next_index)
-
-        while offset < len(prefix_text):
-            if prefix_text[offset].isspace():
+        def skip_space(offset: int) -> int:
+            while offset < size and prefix_text[offset].isspace():
                 offset += 1
-                continue
+            return offset
 
-            if not frames:
-                if root_complete:
-                    return
-                if prefix_text[offset] not in "{[":
-                    return
-                kind = "object" if prefix_text[offset] == "{" else "array"
-                state = "key" if kind == "object" else "value"
-                frames.append(_BoundedJsonPrefixFrame(kind, _MetadataPath((root_context,)), state))
-                offset += 1
-                continue
-
+        offset = skip_space(0)
+        if offset == size or prefix_text[offset] not in "{[":
+            return
+        frames = [_BoundedJsonPrefixFrame(prefix_text[offset], _MetadataPath((root_context,)))]
+        offset += 1
+        while frames:
             frame = frames[-1]
-            marker = prefix_text[offset]
-            if frame.kind == "object" and frame.state == "key":
-                if marker == "}":
-                    frames.pop()
-                    offset += 1
-                    root_complete = not frames
-                    finish_value()
-                    continue
-                if marker != '"':
+            offset = skip_space(offset)
+            if offset == size:
+                return
+            if prefix_text[offset] == ("}" if frame.opener == "{" else "]"):
+                frames.pop()
+                offset += 1
+                continue
+            if frame.needs_separator:
+                if prefix_text[offset] != ",":
+                    return
+                frame.needs_separator = False
+                offset += 1
+                continue
+
+            if frame.opener == "{":
+                if prefix_text[offset] != '"':
                     return
                 try:
                     key, offset = decoder.raw_decode(prefix_text, offset)
                 except json.JSONDecodeError:
                     return
-                if not isinstance(key, str):
+                offset = skip_space(offset)
+                if offset == size or prefix_text[offset] != ":":
                     return
-                frame.pending_key = key
-                frame.state = "colon"
-                continue
+                offset = skip_space(offset + 1)
+                if offset == size:
+                    return
+                context = frame.context.child(key)
+            else:
+                context = frame.context.child(frame.next_index)
+                frame.next_index += 1
 
-            if frame.kind == "object" and frame.state == "colon":
-                if marker != ":":
+            # Advance the parent before descending, so closing any container simply pops it.
+            frame.needs_separator = True
+            marker = prefix_text[offset]
+            if marker == '"':
+                try:
+                    value, offset = decoder.raw_decode(prefix_text, offset)
+                except json.JSONDecodeError:
+                    visible = cls._decode_truncated_json_string_fragment(prefix_text[offset + 1 :])
+                    if visible:
+                        yield context, visible
                     return
-                frame.state = "value"
-                offset += 1
-                continue
-
-            if frame.state == "value":
-                if frame.kind == "array" and marker == "]":
-                    frames.pop()
-                    offset += 1
-                    root_complete = not frames
-                    finish_value()
-                    continue
-                context = value_context(frame)
-                if context is None:
-                    return
-                if marker == '"':
-                    try:
-                        text_value, offset = decoder.raw_decode(prefix_text, offset)
-                    except json.JSONDecodeError:
-                        text_value = cls._decode_truncated_json_string_fragment(prefix_text[offset + 1 :])
-                        if text_value:
-                            yield context, text_value
+                yield context, value
+            elif marker in "{[":
+                if len(frames) >= cls._MAX_METADATA_TRAVERSAL_DEPTH:
+                    yield context, None
+                    end = cls._skip_bounded_json_prefix_container(prefix_text, offset)
+                    if end is None:
                         return
-                    if not isinstance(text_value, str):
-                        return
-                    yield context, text_value
-                    finish_value()
-                    continue
-                if marker in "{[":
-                    if len(frames) >= cls._MAX_METADATA_TRAVERSAL_DEPTH:
-                        yield context, None
-                        skipped_offset = cls._skip_bounded_json_prefix_container(prefix_text, offset)
-                        if skipped_offset is None:
-                            return
-                        offset = skipped_offset
-                        finish_value()
-                        continue
-                    kind = "object" if marker == "{" else "array"
-                    state = "key" if kind == "object" else "value"
-                    frames.append(_BoundedJsonPrefixFrame(kind, context, state))
+                    offset = end
+                else:
+                    frames.append(_BoundedJsonPrefixFrame(marker, context))
                     offset += 1
-                    continue
-                scalar_end = offset
-                while scalar_end < len(prefix_text) and prefix_text[scalar_end] not in ",}]":
-                    scalar_end += 1
-                if scalar_end == len(prefix_text):
-                    return
-                offset = scalar_end
-                finish_value()
-                continue
-
-            if frame.state != "separator":
-                return
-            closing_marker = "}" if frame.kind == "object" else "]"
-            if marker == closing_marker:
-                frames.pop()
-                offset += 1
-                root_complete = not frames
-                finish_value()
-                continue
-            if marker != ",":
-                return
-            frame.state = "key" if frame.kind == "object" else "value"
-            offset += 1
+            else:
+                # As in the full scan, non-string scalar values have no pattern evidence.
+                while offset < size and prefix_text[offset] not in ",}]":
+                    offset += 1
 
     def _scan_bounded_json_prefix_patterns(self, path: str, result: ScanResult, *, orbax: bool = False) -> None:
         """Recover visible metadata even when a bounded read ends mid-value."""
@@ -1084,6 +1023,41 @@ class JaxCheckpointScanner(BaseScanner):
             or ("expected " in message and " bytes " in message and "remain" in message)
         )
 
+    def _apply_pickle_stack_effect(self, stack: list[Any], opcode: Any, *, probe: bool) -> bool:
+        """Apply generic pickletools effects without executing any opcodes.
+
+        A structural probe rejects underflow. The bounded scanner can lose old
+        entries and must continue looking for threats after such a gap.
+        """
+        before = opcode.stack_before
+        pop_count = len(before)
+        push_count = len(opcode.stack_after)
+        if pickletools.markobject in before:
+            # A MARK delimits a variable-length slice. Items below it that
+            # survive the operation retain their modeled values.
+            preserved = before.index(pickletools.markobject)
+            while stack:
+                if stack.pop() is self._PICKLE_MARKER:
+                    break
+            else:
+                if probe:
+                    return False
+            if probe and len(stack) < preserved:
+                return False
+            pop_count = max(0, preserved - push_count)
+            push_count = max(0, push_count - preserved)
+
+        if probe and pop_count > len(stack):
+            return False
+        if pop_count:
+            del stack[-pop_count:]
+        if push_count:
+            value = self._PICKLE_MARKER if opcode.name == "MARK" else self._PICKLE_PLACEHOLDER
+            stack.extend([value] * push_count)
+            if not probe and len(stack) > self._PICKLE_STACK_STATE_LIMIT:
+                del stack[: -self._PICKLE_STACK_STATE_LIMIT]
+        return True
+
     def _has_structural_legacy_pickle_prefix(self, path: str, header: bytes) -> bool:
         if not self._header_starts_with_legacy_pickle_opcode(header):
             return False
@@ -1094,44 +1068,11 @@ class JaxCheckpointScanner(BaseScanner):
             with open(path, "rb") as source:
                 data = source.read(read_limit)
 
-            marker = object()
             stack: list[object] = []
             memo_indices: set[int] = set()
             next_memo_index = 0
             parsed_opcode = False
             observed_security_relevant_opcode = False
-
-            def _apply_probe_stack_effect(opcode_info: Any) -> bool:
-                if opcode_info.name == "MARK":
-                    stack.append(marker)
-                    return True
-
-                stack_before = list(getattr(opcode_info, "stack_before", ()))
-                stack_after = list(getattr(opcode_info, "stack_after", ()))
-
-                if pickletools.markobject in stack_before:
-                    preserved_items_before_mark = stack_before.index(pickletools.markobject)
-                    if marker not in stack:
-                        return False
-                    marker_index = len(stack) - 1 - stack[::-1].index(marker)
-                    if marker_index < preserved_items_before_mark:
-                        return False
-                    del stack[marker_index:]
-                    if len(stack_after) > preserved_items_before_mark:
-                        stack.extend(object() for _ in range(len(stack_after) - preserved_items_before_mark))
-                    elif len(stack_after) < preserved_items_before_mark:
-                        remove_count = preserved_items_before_mark - len(stack_after)
-                        if len(stack) < remove_count:
-                            return False
-                        del stack[-remove_count:]
-                    return True
-
-                if len(stack) < len(stack_before):
-                    return False
-                if stack_before:
-                    del stack[-len(stack_before) :]
-                stack.extend(object() for _ in stack_after)
-                return True
 
             try:
                 for opcode, arg, _pos in pickletools.genops(data):
@@ -1158,7 +1099,7 @@ class JaxCheckpointScanner(BaseScanner):
                         memo_index = _coerce_memo_key(arg)
                         if memo_index is None or memo_index not in memo_indices:
                             return False
-                    if not _apply_probe_stack_effect(opcode):
+                    if not self._apply_pickle_stack_effect(stack, opcode, probe=True):
                         return False
                     if opcode.name == "STOP":
                         return True
@@ -1261,50 +1202,20 @@ class JaxCheckpointScanner(BaseScanner):
             if text_value is not None
         )
 
-    def _add_orbax_metadata_read_failure(
-        self,
-        *,
-        result: ScanResult,
-        metadata_path: Path,
-        metadata_file: str,
-        error: Exception | str,
-    ) -> None:
-        """Record incomplete Orbax metadata coverage without treating it as a security finding."""
+    @staticmethod
+    def _add_orbax_metadata_read_failure(result: ScanResult, path: Path, error: Exception | str) -> None:
+        """Record incomplete coverage without treating it as a security finding."""
         error_message = str(error)
         _add_inconclusive_format_check(
             result,
-            str(metadata_path),
+            str(path),
             name="Orbax Metadata Read Check",
             reason="jax_orbax_metadata_read_failed",
             message=f"Error reading Orbax metadata: {error_message}",
-            context={"error": error_message, "file": metadata_file},
+            context={"error": error_message, "file": path.name},
         )
 
-    def _add_uninspected_orbax_checkpoint_entry(
-        self,
-        *,
-        result: ScanResult,
-        entry_path: Path,
-        entry_type: str,
-    ) -> None:
-        """Fail closed when a recognized checkpoint entry is not a regular file."""
-        _add_inconclusive_format_check(
-            result,
-            str(entry_path),
-            name="Orbax Checkpoint Entry Coverage",
-            reason=self._ORBAX_CHECKPOINT_ENTRY_UNINSPECTED_REASON,
-            message="Recognized Orbax/JAX checkpoint entry is not a regular file and was not inspected",
-            context={"entry": entry_path.name, "entry_type": entry_type},
-        )
-
-    def _handle_oversized_orbax_metadata(
-        self,
-        *,
-        metadata_path: Path,
-        metadata_file: str,
-        file_size: int,
-        result: ScanResult,
-    ) -> None:
+    def _handle_oversized_orbax_metadata(self, result: ScanResult, metadata_path: Path, file_size: int) -> None:
         """Fail closed on oversized Orbax metadata while scanning a bounded visible prefix."""
         _add_inconclusive_format_check(
             result,
@@ -1313,7 +1224,7 @@ class JaxCheckpointScanner(BaseScanner):
             reason=self._ORBAX_METADATA_ANALYSIS_SIZE_LIMIT_REASON,
             message="Orbax metadata analysis incomplete because the file exceeds the bounded parsing limit",
             context={
-                "file": metadata_file,
+                "file": metadata_path.name,
                 "file_size": file_size,
                 "max_json_analysis_bytes": JAX_JSON_CHECKPOINT_STRUCTURE_READ_BYTES,
             },
@@ -1329,7 +1240,7 @@ class JaxCheckpointScanner(BaseScanner):
                 severity=IssueSeverity.INFO,
                 location=str(metadata_path),
                 details={
-                    "file": metadata_file,
+                    "file": metadata_path.name,
                     "error_type": type(e).__name__,
                     "analysis_incomplete": True,
                     "scan_outcome_reason": self._ORBAX_METADATA_PREFIX_PATTERN_READ_FAILED_REASON,
@@ -1352,20 +1263,10 @@ class JaxCheckpointScanner(BaseScanner):
             except FileNotFoundError:
                 continue
             except OSError as e:
-                self._add_orbax_metadata_read_failure(
-                    result=result,
-                    metadata_path=metadata_path,
-                    metadata_file=metadata_file,
-                    error=e,
-                )
+                self._add_orbax_metadata_read_failure(result, metadata_path, e)
                 continue
             if not self._is_regular_file(metadata_stat):
-                self._add_orbax_metadata_read_failure(
-                    result=result,
-                    metadata_path=metadata_path,
-                    metadata_file=metadata_file,
-                    error="metadata path is not a regular file",
-                )
+                self._add_orbax_metadata_read_failure(result, metadata_path, "metadata path is not a regular file")
                 continue
 
             file_size = metadata_stat.st_size
@@ -1373,12 +1274,7 @@ class JaxCheckpointScanner(BaseScanner):
             accounting.bytes_scanned += min(file_size, JAX_JSON_CHECKPOINT_STRUCTURE_READ_BYTES)
 
             if file_size > JAX_JSON_CHECKPOINT_STRUCTURE_READ_BYTES:
-                self._handle_oversized_orbax_metadata(
-                    metadata_path=metadata_path,
-                    metadata_file=metadata_file,
-                    file_size=file_size,
-                    result=result,
-                )
+                self._handle_oversized_orbax_metadata(result, metadata_path, file_size)
                 continue
 
             try:
@@ -1395,22 +1291,15 @@ class JaxCheckpointScanner(BaseScanner):
                     name="Orbax Metadata JSON Validation",
                     reason="jax_orbax_metadata_parse_failed",
                     message=f"Invalid JSON in Orbax metadata: {e}",
-                    context={"error": str(e), "file": metadata_file},
+                    context={"error": str(e), "file": metadata_path.name},
                 )
             except Exception as e:
-                self._add_orbax_metadata_read_failure(
-                    result=result,
-                    metadata_path=metadata_path,
-                    metadata_file=metadata_file,
-                    error=e,
-                )
+                self._add_orbax_metadata_read_failure(result, metadata_path, e)
 
         # Scan checkpoint files
-        directory_entries_seen = 0
         checkpoint_files_seen = 0
         uninspected_checkpoint_entry_reported = False
-        for checkpoint_file in path_obj.iterdir():
-            directory_entries_seen += 1
+        for directory_entries_seen, checkpoint_file in enumerate(path_obj.iterdir(), start=1):
             if directory_entries_seen > self.max_orbax_directory_entries:
                 _add_inconclusive_format_check(
                     result,
@@ -1435,10 +1324,13 @@ class JaxCheckpointScanner(BaseScanner):
                         if checkpoint_file.is_dir()
                         else "non_regular"
                     )
-                    self._add_uninspected_orbax_checkpoint_entry(
-                        result=result,
-                        entry_path=checkpoint_file,
-                        entry_type=entry_type,
+                    _add_inconclusive_format_check(
+                        result,
+                        str(checkpoint_file),
+                        name="Orbax Checkpoint Entry Coverage",
+                        reason=self._ORBAX_CHECKPOINT_ENTRY_UNINSPECTED_REASON,
+                        message="Recognized Orbax/JAX checkpoint entry is not a regular file and was not inspected",
+                        context={"entry": checkpoint_file.name, "entry_type": entry_type},
                     )
                     uninspected_checkpoint_entry_reported = True
                 continue
@@ -1543,6 +1435,8 @@ class JaxCheckpointScanner(BaseScanner):
                 self._scan_numpy_checkpoint(path, result)
             elif self._header_looks_like_json(header) or is_jax_json_checkpoint_file(path):  # JSON format
                 self._scan_json_checkpoint(path, result)
+                self._scan_jinja_json_overlap(path, result)
+                self._scan_xgboost_json_overlap(path, result)
             else:
                 result.add_check(
                     name="Checkpoint Format Detection",
@@ -1569,10 +1463,9 @@ class JaxCheckpointScanner(BaseScanner):
             with open(path, "rb") as f:
                 data = f.read(self.max_pickle_scan_bytes + 1)
 
-            pickle_prefix_truncated = False
-            if len(data) > self.max_pickle_scan_bytes:
+            pickle_prefix_truncated = len(data) > self.max_pickle_scan_bytes
+            if pickle_prefix_truncated:
                 data = data[: self.max_pickle_scan_bytes]
-                pickle_prefix_truncated = True
                 _add_inconclusive_format_check(
                     result,
                     path,
@@ -1585,214 +1478,134 @@ class JaxCheckpointScanner(BaseScanner):
                     context={"max_pickle_scan_bytes": self.max_pickle_scan_bytes},
                 )
 
-            pickle_stack: list[Any] = []
-            pickle_memo: OrderedDict[int, Any] = OrderedDict()
-            sticky_pickle_memo: OrderedDict[int, Any] = OrderedDict()
-            next_pickle_memo_index = 0
-            dangerous_pickle_memo_tokens = frozenset(
-                token
-                for module_name, global_name in self._DANGEROUS_PICKLE_GLOBALS
-                for token in (module_name, global_name)
-            )
+            stack: list[Any] = []
+            memo: OrderedDict[int, Any] = OrderedDict()
+            sticky: OrderedDict[int, Any] = OrderedDict()
+            next_index = 0
+            dangerous_tokens = {token for pair in self._DANGEROUS_PICKLE_GLOBALS for token in pair}
             dangerous_opcode_findings = 0
-            finding_limit_reported = False
-            sticky_memo_limit_reported = False
-            memo_lookup_gap_reported = False
+            finding_limit_reported = sticky_limit_reported = gap_reported = False
+            warn = partial(
+                result.add_check, passed=False, severity=IssueSeverity.WARNING, location=path, rule_code="S902"
+            )
 
-            def _push_pickle_value(value: Any) -> None:
-                """Push one modeled pickle stack value while bounding stack state."""
-                pickle_stack.append(value)
-                if len(pickle_stack) > self._PICKLE_STACK_STATE_LIMIT:
-                    del pickle_stack[: -self._PICKLE_STACK_STATE_LIMIT]
+            def push(value: Any) -> None:
+                stack.append(value)
+                if len(stack) > self._PICKLE_STACK_STATE_LIMIT:
+                    del stack[: -self._PICKLE_STACK_STATE_LIMIT]
 
-            def _memoize_pickle_value(memo_index: int) -> None:
-                """Store the current stack top in the bounded pickle memo model."""
-                nonlocal next_pickle_memo_index, sticky_memo_limit_reported
-
-                if not pickle_stack:
-                    return
-                memo_value = pickle_stack[-1]
-                next_pickle_memo_index = max(next_pickle_memo_index, memo_index + 1)
-                if memo_index in pickle_memo:
-                    pickle_memo.move_to_end(memo_index)
-                elif len(pickle_memo) >= self._PICKLE_MEMO_STATE_LIMIT:
-                    pickle_memo.popitem(last=False)
-                pickle_memo[memo_index] = memo_value
-                if (isinstance(memo_value, str) and memo_value.lower() in dangerous_pickle_memo_tokens) or (
-                    isinstance(memo_value, tuple)
-                    and len(memo_value) == 2
-                    and isinstance(memo_value[0], str)
-                    and isinstance(memo_value[1], str)
-                    and self._is_dangerous_pickle_global(memo_value[0], memo_value[1])
-                ):
-                    if memo_index in sticky_pickle_memo:
-                        sticky_pickle_memo.move_to_end(memo_index)
-                    elif len(sticky_pickle_memo) >= self._PICKLE_STICKY_MEMO_STATE_LIMIT:
-                        sticky_pickle_memo.popitem(last=False)
-                        if not sticky_memo_limit_reported:
-                            result.add_check(
-                                name="Pickle Sticky Memo State Limit",
-                                passed=False,
-                                message=(
-                                    "Reached the maximum sticky pickle memo size for preserving dangerous memo "
-                                    "values; older dangerous memo slots may require reconstruction-gap warnings"
-                                ),
-                                rule_code="S902",
-                                severity=IssueSeverity.WARNING,
-                                location=path,
-                                details={
-                                    "max_pickle_sticky_memo_state": self._PICKLE_STICKY_MEMO_STATE_LIMIT,
-                                },
-                            )
-                            sticky_memo_limit_reported = True
-                    sticky_pickle_memo[memo_index] = memo_value
-                else:
-                    sticky_pickle_memo.pop(memo_index, None)
-
-            def _pop_pickle_mark() -> None:
-                """Pop modeled stack values until the most recent MARK sentinel."""
-                while pickle_stack:
-                    value = pickle_stack.pop()
-                    if value is self._PICKLE_MARKER:
-                        return
-
-            def _pop_pickle_values(count: int) -> None:
-                """Pop up to ``count`` modeled stack values."""
-                for _ in range(min(count, len(pickle_stack))):
-                    pickle_stack.pop()
-
-            def _sync_unhandled_pickle_stack_effect(opcode_info: Any) -> None:
-                """Apply generic stack effects for opcodes not modeled explicitly."""
-                stack_before = list(getattr(opcode_info, "stack_before", ()))
-                stack_after = list(getattr(opcode_info, "stack_after", ()))
-                if not stack_before and not stack_after:
-                    return
-
-                if pickletools.markobject in stack_before:
-                    preserved_items_before_mark = stack_before.index(pickletools.markobject)
-                    _pop_pickle_mark()
-                    if len(stack_after) > preserved_items_before_mark:
-                        for _ in range(len(stack_after) - preserved_items_before_mark):
-                            _push_pickle_value(self._PICKLE_PLACEHOLDER)
-                    elif len(stack_after) < preserved_items_before_mark:
-                        _pop_pickle_values(preserved_items_before_mark - len(stack_after))
-                    return
-
-                _pop_pickle_values(len(stack_before))
-                for _ in stack_after:
-                    _push_pickle_value(self._PICKLE_PLACEHOLDER)
+            def store(entries: OrderedDict[int, Any], index: int, value: Any, limit: int) -> bool:
+                """Refresh overwritten slots, evicting only for a new index at capacity."""
+                evicted = False
+                if index in entries:
+                    entries.move_to_end(index)
+                elif len(entries) >= limit:
+                    entries.popitem(last=False)
+                    evicted = True
+                entries[index] = value
+                return evicted
 
             try:
                 for opcode, arg, pos in pickletools.genops(data):
                     if opcode.name in self._PICKLE_STRING_OPCODES and isinstance(arg, str):
-                        _push_pickle_value(arg)
-                        continue
-                    if opcode.name == "MARK":
-                        _push_pickle_value(self._PICKLE_MARKER)
-                        continue
-                    if opcode.name == "POP":
-                        if pickle_stack:
-                            pickle_stack.pop()
-                        continue
-                    if opcode.name == "POP_MARK":
-                        _pop_pickle_mark()
+                        push(arg)
                         continue
                     if opcode.name == "DUP":
-                        if pickle_stack:
-                            _push_pickle_value(pickle_stack[-1])
+                        if stack:
+                            push(stack[-1])
                         continue
-                    if opcode.name == "MEMOIZE":
-                        _memoize_pickle_value(next_pickle_memo_index)
-                        continue
-                    if opcode.name in {"BINPUT", "LONG_BINPUT", "PUT"}:
-                        memo_index = _coerce_memo_key(arg)
-                        if memo_index is not None:
-                            _memoize_pickle_value(memo_index)
+                    if opcode.name in {"MEMOIZE", "BINPUT", "LONG_BINPUT", "PUT"}:
+                        index = next_index if opcode.name == "MEMOIZE" else _coerce_memo_key(arg)
+                        if index is None or not stack:
+                            continue
+                        value = stack[-1]
+                        next_index = max(next_index, index + 1)
+                        store(memo, index, value, self._PICKLE_MEMO_STATE_LIMIT)
+                        # Only resolved GLOBAL pairs enter the stack as tuples.
+                        if (isinstance(value, str) and value.lower() in dangerous_tokens) or (
+                            isinstance(value, tuple) and self._is_dangerous_pickle_global(*value)
+                        ):
+                            evicted = store(sticky, index, value, self._PICKLE_STICKY_MEMO_STATE_LIMIT)
+                            if evicted and not sticky_limit_reported:
+                                warn(
+                                    "Pickle Sticky Memo State Limit",
+                                    message=(
+                                        "Reached the maximum sticky pickle memo size for preserving dangerous memo "
+                                        "values; older dangerous memo slots may require reconstruction-gap warnings"
+                                    ),
+                                    details={"max_pickle_sticky_memo_state": self._PICKLE_STICKY_MEMO_STATE_LIMIT},
+                                )
+                                sticky_limit_reported = True
+                        else:
+                            sticky.pop(index, None)
                         continue
                     if opcode.name in {"BINGET", "LONG_BINGET", "GET"}:
-                        memo_index = _coerce_memo_key(arg)
-                        if memo_index is None:
+                        index = _coerce_memo_key(arg)
+                        if index is None:
                             continue
-                        if memo_index in pickle_memo:
-                            _push_pickle_value(pickle_memo[memo_index])
-                        elif memo_index in sticky_pickle_memo:
-                            _push_pickle_value(sticky_pickle_memo[memo_index])
+                        if index in memo:
+                            push(memo[index])
+                        elif index in sticky:
+                            push(sticky[index])
                         else:
-                            _push_pickle_value(self._PICKLE_PLACEHOLDER)
-                            if memo_index < next_pickle_memo_index and not memo_lookup_gap_reported:
-                                result.add_check(
-                                    name="Pickle Memo Reconstruction Gap",
-                                    passed=False,
+                            push(self._PICKLE_PLACEHOLDER)
+                            if index < next_index and not gap_reported:
+                                warn(
+                                    "Pickle Memo Reconstruction Gap",
                                     message=(
                                         "Unable to resolve a pickle memo reference from the bounded scanner state; "
                                         "STACK_GLOBAL reconstruction may be incomplete for evicted memo slots"
                                     ),
-                                    rule_code="S902",
-                                    severity=IssueSeverity.WARNING,
-                                    location=path,
                                     details={
                                         "opcode": opcode.name,
                                         "position": pos,
-                                        "memo_index": memo_index,
+                                        "memo_index": index,
                                         "max_pickle_memo_state": self._PICKLE_MEMO_STATE_LIMIT,
                                     },
                                 )
-                                memo_lookup_gap_reported = True
+                                gap_reported = True
                         continue
 
                     parsed_global = None
                     if opcode.name in {"GLOBAL", "INST"} and isinstance(arg, str):
                         parsed_global = self._parse_pickle_global_reference(arg)
-                        if parsed_global is not None:
-                            _push_pickle_value(parsed_global)
-                    elif opcode.name == "STACK_GLOBAL" and len(pickle_stack) >= 2:
-                        global_name = pickle_stack.pop()
-                        module_name = pickle_stack.pop()
+                    elif opcode.name == "STACK_GLOBAL" and len(stack) >= 2:
+                        global_name = stack.pop()
+                        module_name = stack.pop()
                         if isinstance(module_name, str) and isinstance(global_name, str):
                             parsed_global = (module_name, global_name)
-                            _push_pickle_value(parsed_global)
 
-                    if parsed_global is not None and self._is_dangerous_pickle_global(*parsed_global):
-                        module_name, global_name = parsed_global
-                        if dangerous_opcode_findings >= self.max_pickle_opcode_findings:
-                            if not finding_limit_reported:
-                                result.add_check(
-                                    name="Pickle Opcode Finding Limit",
-                                    passed=False,
-                                    message=(
-                                        "Reached the maximum number of recorded dangerous pickle opcode findings; "
-                                        "additional matches were suppressed"
-                                    ),
-                                    rule_code="S902",
-                                    severity=IssueSeverity.WARNING,
-                                    location=path,
-                                    details={
-                                        "max_pickle_opcode_findings": self.max_pickle_opcode_findings,
-                                    },
-                                )
-                                finding_limit_reported = True
-                            continue
-
-                        result.add_check(
-                            name="Pickle Opcode Security Check",
-                            passed=False,
-                            message=(f"Dangerous pickle opcode detected: {opcode.name} {module_name}.{global_name}"),
-                            rule_code="S902",
-                            severity=IssueSeverity.CRITICAL,
-                            location=path,
-                            details={
-                                "opcode": opcode.name,
-                                "position": pos,
-                                "global": f"{module_name}.{global_name}",
-                            },
-                        )
-                        dangerous_opcode_findings += 1
+                    if parsed_global is None:
+                        self._apply_pickle_stack_effect(stack, opcode, probe=False)
                         continue
 
-                    if parsed_global is not None:
+                    push(parsed_global)
+                    if not self._is_dangerous_pickle_global(*parsed_global):
+                        continue
+                    if dangerous_opcode_findings >= self.max_pickle_opcode_findings:
+                        if not finding_limit_reported:
+                            warn(
+                                "Pickle Opcode Finding Limit",
+                                message=(
+                                    "Reached the maximum number of recorded dangerous pickle opcode findings; "
+                                    "additional matches were suppressed"
+                                ),
+                                details={"max_pickle_opcode_findings": self.max_pickle_opcode_findings},
+                            )
+                            finding_limit_reported = True
                         continue
 
-                    _sync_unhandled_pickle_stack_effect(opcode)
+                    target = ".".join(parsed_global)
+                    result.add_check(
+                        name="Pickle Opcode Security Check",
+                        passed=False,
+                        message=f"Dangerous pickle opcode detected: {opcode.name} {target}",
+                        rule_code="S902",
+                        severity=IssueSeverity.CRITICAL,
+                        location=path,
+                        details={"opcode": opcode.name, "position": pos, "global": target},
+                    )
+                    dangerous_opcode_findings += 1
             except ValueError:
                 if not pickle_prefix_truncated:
                     raise
@@ -1893,8 +1706,6 @@ class JaxCheckpointScanner(BaseScanner):
                     },
                     rule_code="S902",
                 )
-            self._scan_jinja_json_overlap(path, result)
-            self._scan_xgboost_json_overlap(path, result)
             return
 
         try:
@@ -1936,11 +1747,19 @@ class JaxCheckpointScanner(BaseScanner):
                 message=f"Error scanning JSON checkpoint: {e}",
                 context={"error": str(e), "error_type": type(e).__name__},
             )
-        self._scan_jinja_json_overlap(path, result)
-        self._scan_xgboost_json_overlap(path, result)
 
-    def _merge_filename_owned_result(self, result: ScanResult, owner_result: ScanResult) -> None:
-        """Merge an owner scan without dropping existing incomplete-coverage reasons."""
+    def _scan_json_owner(
+        self, path: str, result: ScanResult, owner: type[BaseScanner], label: str, *skip_keys: str
+    ) -> None:
+        """Honor scanner selection and disable recursive overlaps for a secondary JSON owner."""
+        if not owner.can_handle(path):
+            return
+        policy = policy_from_config(self.config)
+        if not policy.allows_embedded(owner.name, result, path, context=f"overlapping {label} JSON analysis"):
+            return
+
+        config = {**self.config, **dict.fromkeys(skip_keys, True)}
+        owner_result = owner(config=config).scan(path)
         existing_reasons = list(result.metadata.get("scan_outcome_reasons", []))
         result.merge(owner_result)
         for reason in existing_reasons:
@@ -1964,22 +1783,7 @@ class JaxCheckpointScanner(BaseScanner):
 
         from .jinja2_template_scanner import JINJA_SKIP_JAX_JSON_OVERLAP_CONFIG_KEY, Jinja2TemplateScanner
 
-        if not Jinja2TemplateScanner.can_handle(path):
-            return
-
-        scanner_selection = policy_from_config(self.config)
-        if scanner_selection.allows("jinja2_template"):
-            jinja_config = dict(self.config)
-            jinja_config[JINJA_SKIP_JAX_JSON_OVERLAP_CONFIG_KEY] = True
-            self._merge_filename_owned_result(result, Jinja2TemplateScanner(config=jinja_config).scan(path))
-        elif scanner_selection.active:
-            add_scanner_selection_skip_check(
-                result,
-                path,
-                "jinja2_template",
-                scanner_selection,
-                context="overlapping Jinja JSON analysis",
-            )
+        self._scan_json_owner(path, result, Jinja2TemplateScanner, "Jinja", JINJA_SKIP_JAX_JSON_OVERLAP_CONFIG_KEY)
 
     def _scan_xgboost_json_overlap(self, path: str, result: ScanResult) -> None:
         """Preserve XGBoost JSON analysis when JAX evidence overlaps."""
@@ -1994,23 +1798,14 @@ class JaxCheckpointScanner(BaseScanner):
             XGBoostScanner,
         )
 
-        if not XGBoostScanner.can_handle(path):
-            return
-
-        scanner_selection = policy_from_config(self.config)
-        if scanner_selection.allows("xgboost"):
-            xgboost_config = dict(self.config)
-            xgboost_config[XGBOOST_SKIP_JAX_JSON_OVERLAP_CONFIG_KEY] = True
-            xgboost_config[XGBOOST_SKIP_JINJA_JSON_OVERLAP_CONFIG_KEY] = True
-            self._merge_filename_owned_result(result, XGBoostScanner(config=xgboost_config).scan(path))
-        elif scanner_selection.active:
-            add_scanner_selection_skip_check(
-                result,
-                path,
-                "xgboost",
-                scanner_selection,
-                context="overlapping XGBoost JSON analysis",
-            )
+        self._scan_json_owner(
+            path,
+            result,
+            XGBoostScanner,
+            "XGBoost",
+            XGBOOST_SKIP_JAX_JSON_OVERLAP_CONFIG_KEY,
+            XGBOOST_SKIP_JINJA_JSON_OVERLAP_CONFIG_KEY,
+        )
 
     def scan(self, path: str) -> ScanResult:
         """Scan JAX checkpoint file or directory."""
