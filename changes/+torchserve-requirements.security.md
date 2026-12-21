@@ -1,0 +1,1 @@
+TorchServe scans follow deep requirements chains within the MAR entry and byte limits. They read shared dependencies once, retain earlier findings and report incomplete coverage when an include falls outside those limits.
