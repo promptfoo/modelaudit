@@ -1,0 +1,1 @@
+7-Zip scans index member metadata during bounded enumeration and reject ambiguous names. Members without a declared size can now finish bounded extraction when py7zr rewinds its output. File and cumulative byte limits still apply.

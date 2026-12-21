@@ -12,7 +12,7 @@
 - `packages/modelaudit-picklescan/`: Standalone Rust-backed pickle byte scanner used by root pickle and wrapper scanners
 - `utils/file/detection.py`: File type and content detection utilities
 - `utils/sources/huggingface_paths.py`: Leaf HuggingFace URL/cache provenance parsing
-- `version.py`: Leaf package-version lookup used by package init and telemetry
+- `version.py`: Leaf package-version lookup used by package init
 
 ## Routing & Coverage Invariants
 
@@ -52,11 +52,10 @@ class MyScanner(BaseScanner):
 
 ## Scanner Registration
 
-Scanners are registered lazily via `ScannerRegistry` in `modelaudit/scanners/__init__.py`. Add static metadata to `modelaudit/scanner_registry_metadata.py`:
+Scanners are registered lazily via `ScannerRegistry` in `modelaudit/scanners/__init__.py`. Add a typed descriptor to `modelaudit/scanner_registry_metadata.py`. By default, ID `my` loads `modelaudit.scanners.my_scanner`. Set the `module` field for exceptions.
 
 ```python
-"my_scanner": {
-    "module": "modelaudit.scanners.my_scanner",
+"my": {
     "class": "MyScanner",
     "description": "Scans My format",
     "extensions": [".my"],
@@ -65,8 +64,6 @@ Scanners are registered lazily via `ScannerRegistry` in `modelaudit/scanners/__i
     "scanner_only_extensions": [".alt"],  # Optional intentional class-vs-routing differences
     "content_routed_filenames": ["readme"],  # Optional extensionless filename routes
     "priority": 10,
-    "dependencies": [],
-    "numpy_sensitive": False,
 }
 ```
 
@@ -94,6 +91,14 @@ result.add_check(
     details={"format": "pytorch"}
 )
 ```
+
+Scanners collect issues and checks in lists. For a single-use stream, set
+`issues` or `checks` in the report passed to `merge_scan_result` to the iterator.
+The aggregator snapshots iterators to preserve record order and repeated
+findings. Other iterables must support repeated reads because resolving
+metadata can reveal a later page. A wrapper exposing only `__iter__` over
+a shared cursor can lose records during that pass. Return the cursor itself
+for these streams and keep deferred pages re-iterable.
 
 ### Source Identity and Evidence
 
