@@ -13,6 +13,8 @@ import ast
 import builtins
 import codecs
 import codeop
+import contextlib
+import contextvars
 import re
 import textwrap
 from bisect import bisect_left, bisect_right
@@ -21,6 +23,8 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
 
 from modelaudit.detectors._jit_builtins import (
     _BUILTINS_MODULE_NAMES,
+    _SEQUENCE_LIMIT_REASON,
+    _BuiltinWork,
     _ClassInstanceBuiltinVisitor,
     _DangerousBuiltinCallVisitor,
     _visit_callable_defaults,
@@ -33,6 +37,30 @@ if TYPE_CHECKING:
 _ContainerValue = TypeVar("_ContainerValue")
 _TypedMemberCallableValue = frozenset[tuple[str, str, bool]]
 _RunpyMutatorOwner = Literal["mapping", "dict", "builtins.dict", "inactive"]
+
+
+class _BuiltinBudgets(NamedTuple):
+    analysis: _BuiltinWork
+    probes: _BuiltinWork
+
+
+_BUILTIN_BUDGETS: contextvars.ContextVar[_BuiltinBudgets | None] = contextvars.ContextVar(
+    "jit_builtin_budgets", default=None
+)
+
+
+@contextlib.contextmanager
+def _builtin_work_scope(*, new_scan: bool = False) -> Iterator[None]:
+    """Share work across source windows without letting selection probes starve analysis."""
+    if not new_scan and _BUILTIN_BUDGETS.get() is not None:
+        yield
+        return
+    budgets = _BuiltinBudgets(_DangerousBuiltinCallVisitor.new_work(), _DangerousBuiltinCallVisitor.new_work())
+    token = _BUILTIN_BUDGETS.set(budgets)
+    try:
+        yield
+    finally:
+        _BUILTIN_BUDGETS.reset(token)
 
 
 def create_jit_finding(**kwargs: Any) -> "JITScriptFinding":
@@ -9054,9 +9082,11 @@ def _is_priority_assignment_context(context: bytes, statement: bytes, statement_
     except (RecursionError, SyntaxError, ValueError):
         return False
     try:
+        limits: set[str] = set()
         return bool(
             _resolve_alias_aware_high_risk_calls(probe_tree)
-            or JITScriptDetector._dangerous_builtin_calls_in_tree(probe_tree)
+            or JITScriptDetector._dangerous_builtin_calls_in_tree(probe_tree, limits=limits, probe=True)
+            or limits
         )
     except RecursionError:
         return True
@@ -14651,31 +14681,24 @@ class JITScriptDetector:
             return False
         windows = extraction_windows if extraction_windows is not None else _embedded_python_extraction_windows(data)
         for window_index, (window, include_full_source) in enumerate(windows):
-            bounded = window if include_full_source else window[:1000000]
+            bounded = window if include_full_source else window[:_EMBEDDED_PYTHON_EXTRACT_BYTE_LIMIT]
             candidates = _candidate_embedded_python_snippets(bounded, include_full_source=include_full_source)
-            prioritized_snippets = _select_prioritized_embedded_python_snippets(candidates, bounded)[0]
-            if prioritized_snippets_by_window is not None:
+            prioritized_snippets, omitted = _select_prioritized_embedded_python_snippets(candidates, bounded)
+            # Keep the whole window selection. If snippets were omitted, let
+            # extraction recompute the selection to report incomplete coverage.
+            if prioritized_snippets_by_window is not None and not omitted:
                 prioritized_snippets_by_window[window_index] = prioritized_snippets
-            for candidate, span, real_ranges in prioritized_snippets:
-                if any(probe in candidate for _name, probe in _PROVEN_HIGH_RISK_CALL_PROBES.values()):
-                    if prioritized_snippets_by_window is not None:
-                        prioritized_snippets_by_window[window_index] = [(candidate, span, real_ranges)]
-                    return True
-                code_str = candidate.decode("utf-8", errors="ignore")
-                parsed_snippet = _parse_embedded_python_snippet(code_str)
-                if parsed_snippet is None:
-                    continue
-                snippet_tree, _parsed_chars = parsed_snippet
-                try:
-                    if JITScriptDetector._ast_contains_dangerous_python(snippet_tree):
-                        if prioritized_snippets_by_window is not None:
-                            prioritized_snippets_by_window[window_index] = [(candidate, span, real_ranges)]
-                        return True
-                except RecursionError:
-                    if any(probe in candidate for _name, probe in _PROVEN_HIGH_RISK_CALL_PROBES.values()):
-                        if prioritized_snippets_by_window is not None:
-                            prioritized_snippets_by_window[window_index] = [(candidate, span, real_ranges)]
-                        return True
+            for candidate, _, _ in prioritized_snippets:
+                if not any(probe in candidate for _name, probe in _PROVEN_HIGH_RISK_CALL_PROBES.values()):
+                    parsed = _parse_embedded_python_snippet(candidate.decode("utf-8", errors="ignore"))
+                    if parsed is None:
+                        continue
+                    try:
+                        if not JITScriptDetector._ast_contains_dangerous_python(parsed[0]):
+                            continue
+                    except RecursionError:
+                        continue
+                return True
         return False
 
     @staticmethod
@@ -14683,7 +14706,9 @@ class JITScriptDetector:
         """Return whether parsed Python contains modeled dangerous operations."""
         if _resolve_alias_aware_high_risk_calls(tree):
             return True
-        if JITScriptDetector._dangerous_builtin_calls_in_tree(tree):
+        # Retain source without a marker when the alias pass needs to report a limit.
+        limits: set[str] = set()
+        if JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits, probe=True) or limits:
             return True
 
         def is_dangerous_import(module_name: str) -> bool:
@@ -14736,25 +14761,23 @@ class JITScriptDetector:
         return import_pattern.search(source) is not None or from_pattern.search(source) is not None
 
     @staticmethod
-    def _dangerous_builtin_calls_in_tree(tree: ast.AST) -> set[str]:
-        dangerous_builtins = set(DANGEROUS_BUILTINS)
-
-        visitor = _DangerousBuiltinCallVisitor(dangerous_builtins)
-        try:
-            visitor.visit(tree)
-        except RecursionError:
-            return visitor.findings
-        class_visitor = _ClassInstanceBuiltinVisitor(dangerous_builtins)
-        try:
-            class_visitor.visit(tree)
-        except RecursionError:
-            visitor.findings.update(class_visitor.findings)
-            return visitor.findings
-        visitor.findings.update(class_visitor.findings)
-        return visitor.findings
+    def _dangerous_builtin_calls_in_tree(
+        tree: ast.AST, *, limits: set[str] | None = None, probe: bool = False
+    ) -> set[str]:
+        budgets = _BUILTIN_BUDGETS.get()
+        work = None if budgets is None else budgets.probes if probe else budgets.analysis
+        visitor = _DangerousBuiltinCallVisitor(set(DANGEROUS_BUILTINS), limits=limits, work=work)
+        class_visitor = _ClassInstanceBuiltinVisitor(visitor)
+        for analysis in (visitor, class_visitor):
+            try:
+                analysis.visit(tree)
+            except RecursionError:
+                if limits is not None:
+                    limits.add(_SEQUENCE_LIMIT_REASON)
+        return visitor.findings | class_visitor.findings
 
     @staticmethod
-    def _contextual_dangerous_builtin_sources(data: bytes) -> dict[str, str]:
+    def _contextual_dangerous_builtin_sources(data: bytes, *, limits: set[str] | None = None) -> dict[str, str]:
         """Return builtin calls that require framed prefix alias context."""
         sources: dict[str, str] = {}
         if not any(builtin.encode("utf-8") in data for builtin in DANGEROUS_BUILTINS):
@@ -14766,7 +14789,7 @@ class JITScriptDetector:
             parsed_snippet = _parse_embedded_python_snippet(code_str)
             if parsed_snippet is None:
                 continue
-            for builtin in JITScriptDetector._dangerous_builtin_calls_in_tree(parsed_snippet[0]):
+            for builtin in JITScriptDetector._dangerous_builtin_calls_in_tree(parsed_snippet[0], limits=limits):
                 sources.setdefault(builtin, code_str)
         return sources
 
@@ -15040,6 +15063,7 @@ class JITScriptDetector:
 
         return findings
 
+    @_builtin_work_scope()
     def _extract_and_check_python_code(
         self,
         data: bytes,
@@ -15115,8 +15139,11 @@ class JITScriptDetector:
             for match, _span, _real_ranges in prioritized_matches
             for _name, probe in _PROVEN_HIGH_RISK_CALL_PROBES.values()
         )
+        builtin_limits: set[str] = set()
         contextual_builtin_sources = (
-            {} if has_proven_priority_candidate else self._contextual_dangerous_builtin_sources(bounded)
+            {}
+            if has_proven_priority_candidate
+            else self._contextual_dangerous_builtin_sources(bounded, limits=builtin_limits)
         )
         parsed_snippet_spans: list[tuple[int, int]] = []
         skips_unbounded_ast_prepass = len(bounded) > _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES and (
@@ -15147,7 +15174,7 @@ class JITScriptDetector:
                     }
                 bounded_high_risk_calls.difference_update(bounded_suppressed_calls)
                 bounded_high_risk_calls.update(bounded_explicit_high_risk_calls)
-                bounded_builtin_calls = self._dangerous_builtin_calls_in_tree(bounded_tree)
+                bounded_builtin_calls = self._dangerous_builtin_calls_in_tree(bounded_tree, limits=builtin_limits)
             except (SyntaxError, UnicodeDecodeError, ValueError):
                 # Binary model blobs commonly contain non-Python framing bytes; keep
                 # raw pattern detection active and fall back to extracted snippets.
@@ -15182,7 +15209,7 @@ class JITScriptDetector:
                     self._dangerous_imports_in_tree(parsed_snippet[0]) if parsed_snippet is not None else None
                 )
                 parsed_builtin_calls = (
-                    self._dangerous_builtin_calls_in_tree(parsed_snippet[0])
+                    self._dangerous_builtin_calls_in_tree(parsed_snippet[0], limits=builtin_limits)
                     if parsed_snippet is not None and not proven_high_risk_calls
                     else set()
                     if parsed_snippet is not None
@@ -15300,6 +15327,11 @@ class JITScriptDetector:
                 # Failed to process this code snippet
                 continue
 
+        # Snippet replay can run out of work after the whole-source pass proved a call.
+        if builtin_limits and bounded_builtin_calls:
+            for builtin in bounded_builtin_calls:
+                contextual_builtin_sources.setdefault(builtin, bounded_source)
+
         reported_builtins = {
             finding.builtin
             for finding in findings
@@ -15323,6 +15355,16 @@ class JITScriptDetector:
                     operation=None,
                     builtin=builtin,
                     import_=None,
+                )
+            )
+
+        if _SEQUENCE_LIMIT_REASON in builtin_limits:
+            findings.append(
+                _embedded_python_analysis_incomplete_finding(
+                    framework=framework,
+                    context=context,
+                    reason=_SEQUENCE_LIMIT_REASON,
+                    message="Embedded Python alias analysis exceeded its work or recursion limit",
                 )
             )
 
@@ -15653,6 +15695,7 @@ class JITScriptDetector:
         )
         return findings
 
+    @_builtin_work_scope(new_scan=True)
     def scan_model(self, data: bytes, model_type: str = "unknown", context: str = "") -> list["JITScriptFinding"]:
         """Main entry point to scan a model for JIT/Script code execution risks.
 

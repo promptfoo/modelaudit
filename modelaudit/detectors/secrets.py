@@ -429,6 +429,15 @@ BASIC_AUTH_XML_HEADER_PREFIX_PATTERN = re.compile(
     r"<\s*(?:authorization|proxy-authorization)(?:\s+[^<>]*)?>\s*$",
     re.IGNORECASE,
 )
+# Match bounded header strings, including escapes and unfinished quotes.
+# No extra Python generator frame when scanning deeply nested weights.
+_HEADER_STRING = (
+    r'"(?:[^"\\]|\\.)*+"?'
+    r"|'(?:[^'\\]|\\.)*+'?"
+    r"|`(?:[^`\\]|\\.)*+`?"
+)
+_HEADER_OBJECT_TOKENS = re.compile(_HEADER_STRING + r"""|[^"'`{},\r\n]++|.""", re.DOTALL)
+_HEADER_DELIMITERS = re.compile(_HEADER_STRING + r"|[\[\]()]", re.DOTALL)
 BASIC_AUTH_HEADERS_CONSTRUCTOR_START_PATTERN = re.compile(
     r"(?:^|[^\w$])(?:new\s+)?Headers\s*\(\s*\[",
     re.IGNORECASE,
@@ -803,20 +812,17 @@ class SecretsDetector:
             return True
         if BASIC_AUTH_HEADER_PROPERTY_APPEND_PREFIX_PATTERN.search(bounded_prefix) is not None:
             return True
-        if SecretsDetector._basic_auth_prefix_has_headers_constructor_context(bounded_prefix):
-            return True
-        if SecretsDetector._basic_auth_prefix_has_headers_init_context(bounded_prefix):
-            return True
-        if BASIC_AUTH_HEADERS_CONSTRUCTOR_TUPLE_PREFIX_PATTERN.search(bounded_prefix) is not None:
-            collection_search_start = max(0, position - BASIC_AUTH_HEADER_COLLECTION_CONTEXT_MAX_CHARS)
-            if collection_search_start < search_start:
-                collection_prefix = text[collection_search_start:position]
-                if SecretsDetector._basic_auth_prefix_has_headers_constructor_context(collection_prefix):
+        collection_start = max(0, position - BASIC_AUTH_HEADER_COLLECTION_CONTEXT_MAX_CHARS)
+        collection_prefix = text[collection_start:position]
+        # Only widen the search if the key itself fits in the short window.
+        pair = BASIC_AUTH_HEADERS_CONSTRUCTOR_TUPLE_PREFIX_PATTERN.search(bounded_prefix)
+        if pair is not None:
+            if SecretsDetector._in_headers_collection(bounded_prefix[: pair.start()]):
+                return True
+            if collection_start < search_start:
+                pair = BASIC_AUTH_HEADERS_CONSTRUCTOR_TUPLE_PREFIX_PATTERN.search(collection_prefix)
+                if pair is not None and SecretsDetector._in_headers_collection(collection_prefix[: pair.start()]):
                     return True
-                if SecretsDetector._basic_auth_prefix_has_headers_init_context(collection_prefix):
-                    return True
-        collection_search_start = max(0, position - BASIC_AUTH_HEADER_COLLECTION_CONTEXT_MAX_CHARS)
-        collection_prefix = text[collection_search_start:position]
         collection_suffix = (
             text[match_end : min(len(text), match_end + BASIC_AUTH_HEADER_COLLECTION_CONTEXT_MAX_CHARS)]
             if match_end is not None
@@ -1104,7 +1110,7 @@ class SecretsDetector:
         if SecretsDetector._basic_auth_prefix_has_header_value_yaml_list_context(prefix):
             return True
         for match in BASIC_AUTH_HEADER_VALUE_ARRAY_START_PATTERN.finditer(prefix):
-            if SecretsDetector._basic_auth_headers_init_array_remains_open(prefix[match.end() :]):
+            if SecretsDetector._header_collection_open(prefix[match.end() :]):
                 return True
         return False
 
@@ -1121,7 +1127,7 @@ class SecretsDetector:
     @staticmethod
     def _basic_auth_prefix_has_header_object_value_array_context(prefix: str) -> bool:
         for match in BASIC_AUTH_HEADER_OBJECT_VALUE_ARRAY_START_PATTERN.finditer(prefix):
-            if SecretsDetector._basic_auth_headers_init_array_remains_open(prefix[match.end() :]):
+            if SecretsDetector._header_collection_open(prefix[match.end() :]):
                 return True
         return False
 
@@ -1256,73 +1262,39 @@ class SecretsDetector:
                     direct_lines.append(line)
             return "".join(direct_lines)
 
-        direct_chars: list[str] = []
-        brace_depth = 0
-        quote: str | None = None
-        escaped = False
-        for character in value:
-            include = brace_depth <= 1
-            if escaped:
-                escaped = False
-                if include:
-                    direct_chars.append(character)
-                continue
-            if quote is not None:
-                if character == "\\":
-                    escaped = True
-                elif character == quote:
-                    quote = None
-                if include:
-                    direct_chars.append(character)
-                continue
-            if character in {"'", '"', "`"}:
-                quote = character
-                if include:
-                    direct_chars.append(character)
-            elif character == "{":
-                brace_depth += 1
-                if brace_depth <= 1:
-                    direct_chars.append(character)
-            elif character == "}":
-                if brace_depth <= 1:
-                    direct_chars.append(character)
-                brace_depth = max(0, brace_depth - 1)
-            elif include or character in {",", "\n", "\r"}:
-                direct_chars.append(character)
-        return "".join(direct_chars)
+        direct: list[str] = []
+        depth = 0
+        for match in _HEADER_OBJECT_TOKENS.finditer(value):
+            token = match[0]
+            if token == "{":
+                depth += 1
+            if depth <= 1 or token in {",", "\n", "\r"}:
+                direct.append(token)
+            if token == "}":
+                depth = max(0, depth - 1)
+        return "".join(direct)
 
     @staticmethod
     def _basic_auth_header_object_item_suffix(item_prefix: str, suffix: str) -> str:
         if not suffix:
             return ""
 
-        brace_depth, quote, escaped = SecretsDetector._basic_auth_brace_state(item_prefix)
-        if brace_depth > 0:
-            for index, character in enumerate(suffix):
-                if escaped:
-                    escaped = False
-                    continue
-                if quote is not None:
-                    if character == "\\":
-                        escaped = True
-                    elif character == quote:
-                        quote = None
-                    continue
-                if character in {"'", '"', "`"}:
-                    quote = character
-                elif character == "{":
-                    brace_depth += 1
-                elif character == "}":
-                    brace_depth -= 1
-                    if brace_depth <= 0:
-                        return suffix[:index]
+        # Scan across the boundary so escaped quotes in the prefix carry over.
+        depth = 0
+        boundary = len(item_prefix)
+        for match in _HEADER_OBJECT_TOKENS.finditer(item_prefix + suffix):
+            if match.start() >= boundary and not depth:
+                break
+            if match[0] == "{":
+                depth += 1
+            elif match[0] == "}":
+                depth = max(0, depth - 1)
+                if match.start() >= boundary and not depth:
+                    return suffix[: match.start() - boundary]
+        if depth:
             return suffix
-
-        end = len(suffix)
-        item_match = BASIC_AUTH_HEADER_OBJECT_ITEM_START_PATTERN.search(suffix)
-        if item_match is not None:
-            end = min(end, item_match.start())
-        return suffix[:end]
+        item = BASIC_AUTH_HEADER_OBJECT_ITEM_START_PATTERN.search(suffix)
+        return suffix[: item.start()] if item else suffix
 
     @staticmethod
     def _basic_auth_prefix_may_have_header_value_array_context(prefix: str, line_prefix: str) -> bool:
@@ -1342,116 +1314,32 @@ class SecretsDetector:
         )
 
     @staticmethod
-    def _basic_auth_brace_state(value: str) -> tuple[int, str | None, bool]:
-        brace_depth = 0
-        quote: str | None = None
-        escaped = False
-        for character in value:
-            if escaped:
-                escaped = False
-                continue
-            if quote is not None:
-                if character == "\\":
-                    escaped = True
-                elif character == quote:
-                    quote = None
-                continue
-            if character in {"'", '"', "`"}:
-                quote = character
-            elif character == "{":
-                brace_depth += 1
-            elif character == "}":
-                brace_depth = max(0, brace_depth - 1)
-        return brace_depth, quote, escaped
-
-    @staticmethod
-    def _basic_auth_prefix_has_headers_constructor_context(prefix: str) -> bool:
-        tuple_match = BASIC_AUTH_HEADERS_CONSTRUCTOR_TUPLE_PREFIX_PATTERN.search(prefix)
-        if tuple_match is None:
-            return False
-
-        for constructor_match in BASIC_AUTH_HEADERS_CONSTRUCTOR_START_PATTERN.finditer(prefix[: tuple_match.start()]):
-            if SecretsDetector._basic_auth_headers_constructor_remains_open(
-                prefix[constructor_match.end() : tuple_match.start()]
-            ):
+    def _in_headers_collection(prefix: str) -> bool:
+        for match in BASIC_AUTH_HEADERS_CONSTRUCTOR_START_PATTERN.finditer(prefix):
+            if SecretsDetector._header_collection_open(prefix[match.end() :], "(["):
+                return True
+        for match in BASIC_AUTH_HEADERS_INIT_START_PATTERN.finditer(prefix):
+            if SecretsDetector._header_collection_open(prefix[match.end() :], match.group("opener")):
                 return True
         return False
 
     @staticmethod
-    def _basic_auth_prefix_has_headers_init_context(prefix: str) -> bool:
-        tuple_match = BASIC_AUTH_HEADERS_CONSTRUCTOR_TUPLE_PREFIX_PATTERN.search(prefix)
-        if tuple_match is None:
-            return False
-
-        for headers_match in BASIC_AUTH_HEADERS_INIT_START_PATTERN.finditer(prefix[: tuple_match.start()]):
-            if SecretsDetector._basic_auth_headers_init_array_remains_open(
-                prefix[headers_match.end() : tuple_match.start()],
-                headers_match.group("opener"),
-            ):
-                return True
-        return False
-
-    @staticmethod
-    def _basic_auth_headers_constructor_remains_open(value: str) -> bool:
-        paren_depth = 1
-        bracket_depth = 1
-        quote: str | None = None
-        escaped = False
-
-        for character in value:
-            if escaped:
-                escaped = False
-                continue
-            if quote is not None:
-                if character == "\\":
-                    escaped = True
-                elif character == quote:
-                    quote = None
-                continue
-            if character in {"'", '"', "`"}:
-                quote = character
-            elif character == "(":
-                paren_depth += 1
-            elif character == ")":
-                paren_depth -= 1
-                if paren_depth <= 0:
+    def _header_collection_open(value: str, openers: str = "[") -> bool:
+        # Headers([...]) requires both delimiters to stay open. Assignment
+        # syntax only requires the delimiter introducing the collection.
+        depth = dict.fromkeys(openers, 1)
+        closing = {"]": "[", ")": "("}
+        # Stop at the first close. Repeated closed headers share a long suffix.
+        for match in _HEADER_DELIMITERS.finditer(value):
+            token = value[match.start()]
+            if token in depth:
+                depth[token] += 1
+            elif token in closing and closing[token] in depth:
+                opener = closing[token]
+                depth[opener] -= 1
+                if depth[opener] == 0:
                     return False
-            elif character == "[":
-                bracket_depth += 1
-            elif character == "]":
-                bracket_depth -= 1
-                if bracket_depth <= 0:
-                    return False
-
-        return paren_depth > 0 and bracket_depth > 0
-
-    @staticmethod
-    def _basic_auth_headers_init_array_remains_open(value: str, opener: str = "[") -> bool:
-        opening, closing = ("(", ")") if opener == "(" else ("[", "]")
-        depth = 1
-        quote: str | None = None
-        escaped = False
-
-        for character in value:
-            if escaped:
-                escaped = False
-                continue
-            if quote is not None:
-                if character == "\\":
-                    escaped = True
-                elif character == quote:
-                    quote = None
-                continue
-            if character in {"'", '"', "`"}:
-                quote = character
-            elif character == opening:
-                depth += 1
-            elif character == closing:
-                depth -= 1
-                if depth <= 0:
-                    return False
-
-        return depth > 0
+        return True
 
     @staticmethod
     def _basic_auth_token_decodes_to_credentials(token: str) -> bool:

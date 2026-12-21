@@ -496,3 +496,35 @@ def _assert_tflite_directory_route(tmp_path: Path, filename: str) -> None:
     directory = core.scan_model_directory_or_file(str(tmp_path), cache_scan_results=False)
     assert directory.files_scanned == 1
     assert "tflite" in directory.scanner_names
+
+
+def test_tflite_metadata_keeps_tensor_names_and_operator_types(tmp_path: Path) -> None:
+    path = tmp_path / "metadata.tflite"
+    path.write_bytes(b"\0\0\0\0TFL3")
+    with (
+        patch("modelaudit.scanners.tflite_scanner.HAS_TFLITE", True),
+        patch("modelaudit.scanners.tflite_scanner.tflite", create=True) as mock_tflite,
+        patch.dict(sys.modules, {"tflite": mock_tflite}),
+    ):
+        opcode = _mock_tflite_operator_model(mock_tflite, tensors=2, operators=2)
+        mock_tflite.BuiltinOperator.CUSTOM = 32
+        opcode.BuiltinCode.side_effect = [0, 32]
+        opcode.CustomCode.return_value = b"custom"
+        graph = mock_tflite.Model.GetRootAsModel.return_value.Subgraphs.return_value
+        graph.InputsLength.return_value = graph.OutputsLength.return_value = 1
+        inputs, outputs = MagicMock(), MagicMock()
+        graph.Tensors.side_effect = [inputs, outputs]
+        inputs.Name.return_value = b"features"
+        outputs.Name.return_value = None
+        for tensor in (inputs, outputs):
+            tensor.ShapeLength.return_value = 1
+            tensor.Shape.return_value = 1
+            tensor.Type.return_value = 0
+
+        metadata = TFLiteScanner().extract_metadata(str(path))
+
+    assert metadata["inputs"] == [{"name": "features", "shape": [1], "type": 0}]
+    assert metadata["outputs"] == [{"name": "output_0", "shape": [1], "type": 0}]
+    assert metadata["operator_types"] == [0]
+    assert metadata["custom_operators"] == ["custom"]
+    assert metadata["has_custom_operators"] is True
