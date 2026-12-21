@@ -2307,7 +2307,7 @@ def test_onnx_scanner_subgraph_snake_python_op_still_flagged(tmp_path: Path) -> 
 def test_onnx_scanner_function_default_graph_python_op_still_flagged(tmp_path: Path) -> None:
     """A Python op in a graph-valued function default must be inspected."""
     then_branch = helper.make_graph(
-        [helper.make_node("Python_Op", ["X"], ["Y"])],
+        [helper.make_node("Python_Op", ["X"], ["Y"], domain="com.test")],
         "then",
         [],
         [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1])],
@@ -2339,7 +2339,7 @@ def test_onnx_scanner_function_default_graph_python_op_still_flagged(tmp_path: P
         ["cond", "X"],
         ["Y"],
         [if_node],
-        [helper.make_opsetid("", 13)],
+        [helper.make_opsetid("", 13), helper.make_opsetid("com.test", 1)],
         attribute_protos=[
             helper.make_attribute("then_graph", then_branch),
             helper.make_attribute("else_graph", else_branch),
