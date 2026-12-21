@@ -1,0 +1,1 @@
+Custom scanners that return dictionary subclasses for metadata or details, or collection subclasses for findings, now skip cache storage. Return plain dictionaries and lists to retain caching. Plugin accessors may recycle a buffer and hide earlier incomplete findings.
