@@ -234,8 +234,7 @@ Common scan options:
 --verbose / --quiet          Control output detail
 --blacklist PATTERN          Additional patterns to flag
 --no-cache                   Disable result caching
---triage                     Send selected findings and document text to OpenAI (requires OPENAI_API_KEY)
---no-triage                  Skip advisory AI triage (default, overrides --triage)
+--no-triage                  Retained for compatibility. Scans no longer send documentation to OpenAI.
 --cache-dir DIR              Set cache directory for downloads and scan results
 --progress                   Force progress display
 --scanners LIST              Only run selected scanners (IDs/classes; comma-separated or repeated)
@@ -433,7 +432,6 @@ dangerous loading call. Keep the checkpoint blocked even if all checks finish.
 - **[Compatibility matrix](https://github.com/promptfoo/modelaudit/blob/main/docs/user/compatibility-matrix.md)** — file formats vs optional dependencies
 - **[Scanner selection](https://github.com/promptfoo/modelaudit/blob/main/docs/user/scanner-selection.md)** — targeted scanner allowlists and exclusions
 - **[Metadata extraction guide](https://github.com/promptfoo/modelaudit/blob/main/docs/user/metadata-extraction.md)** — safe metadata workflows and `--trust-loaders` guidance
-- **[Optional AI triage](https://github.com/promptfoo/modelaudit/blob/main/docs/user/agent-review.md)** — use `--triage` with `OPENAI_API_KEY` to send selected README/model-card findings and document text to OpenAI. This can include secrets.
 - **[Offline/air-gapped guide](https://github.com/promptfoo/modelaudit/blob/main/docs/user/offline-air-gapped.md)** — secure operation without internet access
 - **Troubleshooting** — run `modelaudit doctor --show-failed` to check scanner availability
 
