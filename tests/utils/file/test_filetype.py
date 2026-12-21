@@ -827,6 +827,18 @@ def test_detect_flax_stream_preserves_unpickler_permitted_binary_pickle_overlap(
     assert "pickle" in detect_flax_msgpack_overlap_routes(str(checkpoint))
 
 
+@pytest.mark.parametrize(("leaf", "reachable"), [(b"N", True), (b"]", False)], ids=["none", "list"])
+def test_nested_tuple_key_controls_reachability_of_pickle_global(leaf: bytes, reachable: bool) -> None:
+    # Memoize the nested tuple, then reuse it as a dictionary key before GLOBAL.
+    payload = b"}" + leaf + b"\x85" * 2000 + b"q\x00Ns" + b"h\x00Ns" * 50 + b"cos\nsystem\n."
+    assert (
+        file_detection._classify_initial_pickle_security_signal(
+            payload, sample_is_prefix=False, available_stream_length=len(payload)
+        )
+        is reachable
+    )
+
+
 def test_detect_dangerous_list_setitem_binary_pickle_preserves_flax_overlap(tmp_path: Path) -> None:
     msgpack = pytest.importorskip("msgpack")
     checkpoint = tmp_path / "list-setitem-overlap.jpg"

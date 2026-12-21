@@ -719,3 +719,14 @@ def _assert_namespaced_layer(tmp_path: Path, xml_path: Path, weights_filename: s
 
     assert any(check.name == "Suspicious Layer Type Detection" for check in result.checks)
     assert any(check.name == "External Library Reference Check" for check in result.checks)
+
+
+@pytest.mark.parametrize(("root", "routed"), [("net", True), ("networks", False)])
+def test_openvino_partial_root_is_only_a_candidate(tmp_path: Path, root: str, routed: bool) -> None:
+    """Generic detection needs a complete tag. The scanner can still flag a broken model."""
+    xml_path = tmp_path / "incomplete.xml"
+    xml_path.write_text(f'<!DOCTYPE ns:{root} [<!ENTITY x "x">', encoding="utf-8")
+    assert detect_file_format_from_magic(str(xml_path)) != "openvino"
+    assert OpenVinoScanner.can_handle(str(xml_path)) is routed
+    if routed:
+        assert not OpenVinoScanner().scan(str(xml_path)).success
