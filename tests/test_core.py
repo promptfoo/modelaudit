@@ -8824,6 +8824,32 @@ def test_scan_file_benign_llamafile_zip_polyglot_has_no_high_severity(tmp_path: 
     assert not any(issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL} for issue in result.issues)
 
 
+@pytest.mark.parametrize("scan", [scan_file, archive_dispatch.scan_nested_file])
+@pytest.mark.parametrize("malicious", [True, False])
+def test_inconclusive_llamafile_probe_retains_zip_member_analysis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scan: Callable[[str, dict[str, Any]], ScanResult], malicious: bool
+) -> None:
+    path = tmp_path / "bundle.jpg"
+    member = _build_malicious_pickle() if malicious else pickle.dumps({"safe": True})
+    _create_misnamed_zip(path, {"payload.pkl": member})
+    _prepend_stub(path, b"\x7fELF" + b"\x00" * 60 + b"llamafile runtime\n")
+
+    def fail_probe(_path: Path, _marker: bytes, _limit: int) -> bool:
+        raise OSError("synthetic marker probe failure")
+
+    monkeypatch.setattr(file_detection, "_contains_casefolded_marker_in_prefix", fail_probe)
+    result = scan(str(path), {"cache_scan_results": False})
+
+    assert not result.success
+    assert result.metadata["scan_outcome"] == "inconclusive"
+    assert result.metadata["operational_error_reason"] == "llamafile_routing_incomplete"
+    assert any(check.details.get("zip_entry") == "payload.pkl" for check in result.checks)
+    assert (
+        any(issue.severity == IssueSeverity.CRITICAL and "system" in issue.message for issue in result.issues)
+        is malicious
+    )
+
+
 def test_scan_file_fails_closed_when_disguised_llamafile_route_probe_cannot_read(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -15175,61 +15201,37 @@ def test_scan_file_routes_model_config_json_to_manifest_scanner(tmp_path: Path) 
     assert result.success is True
 
 
-def test_directory_child_probe_stops_at_limit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    def bounded_iterdir(self: Path) -> Iterator[Path]:
-        for index in range(core_module._DIRECTORY_PRECOUNT_CHILD_LIMIT):
-            yield self / f"child_{index}"
-        raise AssertionError("directory child probe consumed past its limit")
-
-    monkeypatch.setattr(Path, "iterdir", bounded_iterdir)
-
-    assert (
-        core_module._count_immediate_children_up_to(
-            tmp_path,
-            core_module._DIRECTORY_PRECOUNT_CHILD_LIMIT,
-        )
-        == core_module._DIRECTORY_PRECOUNT_CHILD_LIMIT
-    )
-
-
-def test_directory_file_probe_stops_after_limit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    def bounded_rglob(self: Path, pattern: str) -> Iterator[Path]:
-        assert pattern == "*"
-        for index in range(core_module._DIRECTORY_PRECOUNT_CHILD_LIMIT + 1):
-            child = self / f"child_{index}.pkl"
-            child.touch()
-            yield child
-        raise AssertionError("directory file probe consumed past its limit")
-
-    monkeypatch.setattr(Path, "rglob", bounded_rglob)
-
-    assert (
-        core_module._count_files_up_to(
-            tmp_path,
-            core_module._DIRECTORY_PRECOUNT_CHILD_LIMIT,
-        )
-        is None
-    )
-
-
-def test_scan_directory_without_progress_skips_file_counting(
+@pytest.mark.parametrize("show_progress", [True, False])
+def test_directory_progress_uses_scheduled_files_without_an_extra_walk(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    show_progress: bool,
 ) -> None:
-    model_path = tmp_path / "model.pkl"
-    model_path.write_bytes(b"\x80\x04N.")
+    (tmp_path / "a.pkl").write_bytes(b"\x80\x04N.")
+    (tmp_path / "b.pkl").write_bytes(b"\x80\x04N.")
+    (tmp_path / "preview.png").write_bytes(valid_png_bytes())
+    updates: list[tuple[str, float]] = []
+
+    def record(message: str, percentage: float) -> None:
+        updates.append((message, percentage))
 
     def fail_rglob(self: Path, pattern: str) -> Iterator[Path]:
         raise AssertionError(f"unexpected rglob({pattern!r}) for {self}")
 
     monkeypatch.setattr(Path, "rglob", fail_rglob)
-
     result = scan_model_directory_or_file(
-        str(tmp_path),
-        cache_scan_results=False,
+        str(tmp_path), cache_scan_results=False, progress_callback=record if show_progress else None
     )
 
-    assert result.files_scanned == 1
+    assert result.files_scanned == 2
+    if show_progress:
+        assert updates[1:] == [
+            ("Scanning file 1/2: a.pkl", 0.0),
+            ("Scanning file 2/2: b.pkl", 50.0),
+            ("Completed scanning 2 files", 100.0),
+        ]
+    else:
+        assert not updates
 
 
 def test_scan_file_routes_manifest_owned_chat_templates_through_jinja_analysis(tmp_path: Path) -> None:

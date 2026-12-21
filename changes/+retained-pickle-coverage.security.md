@@ -1,0 +1,1 @@
+When a PickleScan provider returns a string or integer subclass, ModelAudit checks the underlying source name, import module and pickle end position before treating a parse failure as a benign serialization tail.

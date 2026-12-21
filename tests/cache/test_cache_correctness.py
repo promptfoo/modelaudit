@@ -4455,6 +4455,52 @@ def test_scan_cache_validates_private_fingerprints_without_public_metadata(tmp_p
     assert cache.get_cached_result(str(file_path), version_context=version_context) is None
 
 
+@pytest.mark.parametrize("with_path", [True, False])
+def test_cache_by_key_rejects_previous_schema(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_path: bool) -> None:
+    path = str(_make_cacheable_file(tmp_path))
+    cache = ScanResultsCache(str(tmp_path / "cache"))
+    context = {"plugin": "custom"}
+    expected = {"checks": [], "issues": [], "metadata": {}, "scanner": "test", "success": True}
+    source = path if with_path else None
+    with monkeypatch.context() as old:
+        old.setattr(scan_results_cache_module, "CACHE_SCHEMA_VERSION", "legacy")
+        assert cache.store_result(path, expected, version_context=context, **_identity_kwargs(cache, path))
+        key = cache.generate_cache_key(path, version_context=context)
+        assert key is not None
+        assert cache.get_cached_result_by_key(key, file_path=source, version_context=context) == expected
+
+    assert cache.get_cached_result(path, version_context=context) is None
+    assert cache.get_cached_result_by_key(key, file_path=source, version_context=context) is None
+
+
+@pytest.mark.parametrize("with_path", [True, False])
+@pytest.mark.parametrize(
+    "changed", ["modelaudit", "picklescan", "nemo", "jinja2_template", "keras_h5", "weight_distribution"]
+)
+def test_cache_by_key_rejects_previous_scanner_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_path: bool, changed: str
+) -> None:
+    path = str(_make_cacheable_file(tmp_path))
+    cache = ScanResultsCache(str(tmp_path / "cache"))
+    context = {"plugin": "custom"}
+    expected = {"checks": [], "issues": [], "metadata": {}, "scanner": "test", "success": True}
+    key = cache.generate_cache_key(path, version_context=context)
+    assert key is not None
+    assert cache.store_result(path, expected, version_context=context, **_identity_kwargs(cache, path))
+    source = path if with_path else None
+    assert cache.get_cached_result_by_key(key, file_path=source) == expected
+    if changed == "modelaudit":
+        monkeypatch.setattr("modelaudit.__version__", "updated")
+    elif changed == "picklescan":
+        monkeypatch.setattr(scan_results_cache_module, "_picklescan_version", lambda: "updated")
+    else:
+        versions = cache._get_scanner_versions()
+        versions[changed] = "updated"
+        monkeypatch.setattr(cache, "_get_scanner_versions", lambda: versions)
+    assert cache.get_cached_result(path, version_context=context) is None
+    assert cache.get_cached_result_by_key(key, file_path=source) is None
+
+
 def test_scan_cache_by_key_invalidates_private_call_graph_source_fingerprint_change(tmp_path: Path) -> None:
     source_path = tmp_path / "helper.py"
     source_path.write_text("def entrypoint():\n    return 1\n")
@@ -5589,3 +5635,99 @@ def test_darwin_read_attribute_queue_tracks_new_descriptor_after_capture_retry(
     assert injected_changes == 1
     assert len(monitor_descriptors) >= 2
     assert monitor_descriptors[0] != monitor_descriptors[1]
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"shard_family_incomplete": True},
+        {"findings": [{"findings": [], "details": {"analysis_incomplete": True}}]},
+    ],
+)
+def test_cached_scan_rechecks_incomplete_members(tmp_path: Path, details: dict[str, Any]) -> None:
+    record = {"status": "skipped", "details": details, "message": "Incomplete probe"}
+    _assert_dict_result_cacheability(tmp_path, {"success": True, "checks": [record]}, cacheable=False)
+
+
+def test_cache_rejects_incomplete_findings_with_copied_details(tmp_path: Path) -> None:
+    class Finding(dict[str, Any]):
+        def get(self, key: str, default: Any = None, /) -> Any:
+            value = super().get(key, default)
+            return value.copy() if key == "details" else value
+
+    # Earlier temporary copies can release their IDs before the next lookup.
+    findings = [Finding(details={"analysis_incomplete": True}), Finding(details={})]
+    _assert_dict_result_cacheability(tmp_path, {"success": True, "metadata": {"findings": findings}}, cacheable=False)
+
+
+def test_cache_declines_dynamic_metadata_without_reading_it() -> None:
+    from modelaudit.cache.cache_policy import should_cache_scan_result
+
+    class Snapshot(dict[str, Any]):
+        def get(self, key: str, default: Any = None, /) -> Any:
+            raise AssertionError("A plugin could return a new copy on every read")
+
+    class NoComparison(type):
+        def __eq__(cls, other: object) -> bool:
+            raise AssertionError("Collection type checks must not dispatch to plugin equality")
+
+    class Findings(list[dict[str, Any]], metaclass=NoComparison):
+        def __iter__(self) -> Iterator[dict[str, Any]]:
+            raise AssertionError("A plugin iterator may be unbounded")
+
+    assert not should_cache_scan_result(Snapshot())
+    for field in ("checks", "issues"):
+        assert not should_cache_scan_result({field: Findings()})
+        assert not should_cache_scan_result({field: [Snapshot()]})
+        assert not should_cache_scan_result({field: [{"details": Snapshot()}]})
+        assert not should_cache_scan_result({field: ({"details": {"analysis_incomplete": True}},)})
+        assert should_cache_scan_result({field: ({},)})
+    assert not should_cache_scan_result({"metadata": Snapshot()})
+    assert not should_cache_scan_result({"metadata": {"details": Snapshot()}})
+    assert not should_cache_scan_result({"metadata": {"findings": Findings()}})
+
+
+def test_cache_checks_shared_plain_collections_once() -> None:
+    from modelaudit.cache.cache_policy import should_cache_scan_result
+
+    records: list[dict[str, Any]] = [{}]
+    records.extend({"findings": records} for _ in range(128))
+    report = {"metadata": {"findings": records}}
+    assert should_cache_scan_result(report)
+    records[0]["analysis_incomplete"] = True
+    assert not should_cache_scan_result(report)
+
+
+def test_cache_accepts_large_plain_findings() -> None:
+    from modelaudit.cache.cache_policy import should_cache_scan_result
+
+    records: list[dict[str, Any]] = [{} for _ in range(4097)]
+    assert should_cache_scan_result({"success": True, "metadata": {"findings": records}})
+
+
+def test_cache_rechecks_findings_with_a_reused_iterator_buffer(tmp_path: Path) -> None:
+    class Findings(list[dict[str, Any]]):
+        def __iter__(self) -> Iterator[dict[str, Any]]:
+            current: dict[str, Any] = {}
+            for row in super().__iter__():
+                current.clear()
+                current.update(row)
+                yield current
+
+    findings = Findings([{"details": {"analysis_incomplete": True}}, {}])
+    _assert_dict_result_cacheability(tmp_path, {"success": True, "metadata": {"findings": findings}}, cacheable=False)
+
+
+def test_cache_rechecks_findings_with_a_reused_details_buffer(tmp_path: Path) -> None:
+    current: dict[str, Any] = {}
+
+    class Finding(dict[str, Any]):
+        def get(self, key: str, default: Any = None, /) -> Any:
+            if key != "details":
+                return super().get(key, default)
+            current.clear()
+            current.update(self[key])
+            return current
+
+    findings = [Finding(details={"analysis_incomplete": True}), Finding(details={})]
+    _assert_dict_result_cacheability(tmp_path, {"success": True, "metadata": {"findings": findings}}, cacheable=False)
