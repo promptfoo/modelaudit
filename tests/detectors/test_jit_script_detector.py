@@ -9376,6 +9376,45 @@ class TestJITScriptDetector:
             )
             assert not limits
 
+    @pytest.mark.parametrize(
+        "access",
+        [
+            "q.get('run')",
+            "dict.get(q, 'run', [len])",
+            "q.__getitem__('run')",
+            "dict.__getitem__(q, 'run')",
+            "q.setdefault('run', [len])",
+            "dict.setdefault(q, 'run')",
+        ],
+    )
+    def test_mapping_accessor_mutations_reach_shared_child(self, access: str) -> None:
+        setup = f"p = [eval, len]; d = {{'run': p}}; q = d.copy(); {access}.reverse()"
+        for receiver in ("q['run']", "d['run']", access):
+            for index in (0, 1):
+                limits: set[str] = set()
+                tree = ast.parse(f"{setup}; {receiver}[{index}]('0')")
+                assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
+                    {"eval"} if index else set()
+                )
+                assert not limits
+
+    def test_mapping_get_captures_receiver_and_key_before_default(self) -> None:
+        setup = "p = [eval, len]; q = {'run': p}; k = 'run'; dict.get(q, k, (q := {(k := 'pad'): []})).reverse()"
+        for index in (0, 1):
+            tree = ast.parse(f"{setup}; p[{index}]('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree) == ({"eval"} if index else set())
+
+    @pytest.mark.parametrize("method", ["get", "setdefault"])
+    def test_mapping_accessor_without_child_keeps_scalar_and_default(self, method: str) -> None:
+        setup = "d = {'run': len, 'child': [eval]}; q = d.copy()"
+        for key in ("run", "missing"):
+            limits: set[str] = set()
+            tree = ast.parse(f"{setup}; q.{method}('{key}', eval)('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
+                {"eval"} if key == "missing" else set()
+            )
+            assert not limits
+
     def test_popped_mapping_child_remains_live(self) -> None:
         setup = "p = [eval, len]; d = {'run': len, 'last': p}; q = d.copy(); q['run'] = [len]; pair = q.popitem()"
         for index in (0, 1):
