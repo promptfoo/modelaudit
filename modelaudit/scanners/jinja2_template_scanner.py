@@ -45,7 +45,7 @@ except ImportError:
 
 from modelaudit.detectors.suspicious_symbols import JINJA2_SSTI_PATTERNS
 from modelaudit.scanner_results import mark_inconclusive_scan_result
-from modelaudit.scanner_selection import add_scanner_selection_skip_check, policy_from_config
+from modelaudit.scanner_selection import policy_from_config
 from modelaudit.utils.file.detection import (
     huggingface_tokenizer_json_has_jax_route_evidence,
     huggingface_tokenizer_json_has_template_route_evidence,
@@ -972,18 +972,10 @@ class Jinja2TemplateScanner(BaseScanner):
         from .jax_checkpoint_scanner import JAX_SKIP_JINJA_JSON_OVERLAP_CONFIG_KEY, JaxCheckpointScanner
 
         scanner_selection = policy_from_config(self.config)
-        if scanner_selection.allows("jax_checkpoint"):
+        if scanner_selection.allows_embedded("jax_checkpoint", result, path, context="overlapping JAX JSON analysis"):
             jax_config = dict(self.config)
             jax_config[JAX_SKIP_JINJA_JSON_OVERLAP_CONFIG_KEY] = True
             self._merge_filename_owned_result(result, JaxCheckpointScanner(config=jax_config).scan(path))
-        elif scanner_selection.active:
-            add_scanner_selection_skip_check(
-                result,
-                path,
-                "jax_checkpoint",
-                scanner_selection,
-                context="overlapping JAX JSON analysis",
-            )
 
     def _determine_context(self, path: str) -> MLContext:
         """Determine ML context and file type"""
