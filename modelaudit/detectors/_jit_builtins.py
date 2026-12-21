@@ -1316,11 +1316,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.container_identity_scopes[0][f"<children:{parent}>"] = positions
 
     def _named_list(self, node: ast.expr) -> ast.expr:
-        # Route projected or rebound receivers through their saved identity.
-        if isinstance(node, (ast.Subscript, ast.Attribute, ast.BoolOp)) or (
-            isinstance(node, ast.Name)
-            and (saved := self._slot_identity(node)) is not None
-            and saved != self._lookup_container_identity(node.id)
+        # Route captured returns without replaying the helper or its arguments.
+        call = self._evaluated_calls[-1].get(node)
+        returned = call.returned_sequence if call is not None else None
+        if (
+            returned is not None
+            or isinstance(node, (ast.Subscript, ast.Attribute, ast.BoolOp, ast.IfExp, ast.NamedExpr, ast.Await))
+            or (
+                isinstance(node, ast.Name)
+                and (saved := self._slot_identity(node)) is not None
+                and saved != self._lookup_container_identity(node.id)
+            )
         ):
             identity = self._container_expression_identity(node)
             if identity is None and (
@@ -1337,7 +1343,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if not self._track_nested_write(identity):
                     return node
                 key = f"<list:{identity}>"
-                aliases, functions = self._resolve_builtin_container(node), self._resolve_function_container(node)
+                if returned is not None:
+                    aliases, functions = self._live_list_binding(returned, identity)[2:4]
+                else:
+                    aliases, functions = self._resolve_builtin_container(node), self._resolve_function_container(node)
                 self._bind_name(
                     key,
                     None,

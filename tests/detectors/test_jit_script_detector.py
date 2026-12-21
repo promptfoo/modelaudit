@@ -8894,8 +8894,17 @@ class TestJITScriptDetector:
     @pytest.mark.parametrize(
         "helper", ["def child(x): return x[0]", "def child(x): y = x; return y[-1]", "child = lambda x: x[0]"]
     )
-    def test_returning_a_projected_list_preserves_the_live_child(self, helper: str) -> None:
-        setup = f"{helper}\np = [eval, len]; q = [p.copy()]; r = child(q); r.reverse()"
+    @pytest.mark.parametrize(
+        "write",
+        [
+            "r = child(q); r.reverse()",
+            "child(q).reverse()",
+            "list.reverse(child(q))",
+            "(child(q) if flag else q[0]).reverse()",
+        ],
+    )
+    def test_returning_a_projected_list_preserves_the_live_child(self, helper: str, write: str) -> None:
+        setup = f"{helper}\np = [eval, len]; q = [p.copy()]; {write}"
         for index, expected in ((0, set()), (1, {"eval"})):
             limits: set[str] = set()
             tree = ast.parse(f"{setup}\nq[0][{index}]('0')")
