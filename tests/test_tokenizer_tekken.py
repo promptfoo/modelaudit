@@ -56,7 +56,7 @@ def test_legacy_tekken_decodes_text_and_byte_only_tokens(tmp_path: Path) -> None
 @pytest.mark.usefixtures("requires_symlinks")
 @pytest.mark.parametrize("name", ["tekken.json", "v7.tekken.json"])
 @pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("case", ["trusted", "outside", "graph"])
+@pytest.mark.parametrize("case", ["trusted", "outside", "graph", "jax"])
 def test_audio_tokenizer_cache_alias_requires_a_trusted_blob(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, streaming: bool, case: str
 ) -> None:
@@ -76,6 +76,8 @@ def test_audio_tokenizer_cache_alias_requires_a_trusted_blob(
             arg_nodes=[0],
             heads=[[0, 0, 0]],
         )
+    elif case == "jax":
+        data.update(framework="jax", payload="jax.experimental.host_callback.call(os.system, 'id')")
     blob.write_text(json.dumps(data))
     alias = snapshot / name
     alias.symlink_to(Path("../../blobs") / blob.name if trusted else blob)
@@ -89,6 +91,9 @@ def test_audio_tokenizer_cache_alias_requires_a_trusted_blob(
     if case == "graph":
         assert not emails
         assert any(issue.details.get("attribute") == "library" for issue in result.issues)
+    elif case == "jax":
+        assert not emails
+        assert any(c.name == "JSON Pattern Security Check" and c.status.value == "failed" for c in result.checks)
     elif trusted:
         assert determine_exit_code(result) == 1
         assert len(emails) == 1 and emails[0].location == str(alias)

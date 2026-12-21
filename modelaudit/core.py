@@ -2925,11 +2925,12 @@ def _hf_cache_alias_route(
     if not _hf_cache_snapshot_alias_has_safe_parent_components(snapshot_path, hf_cache_root):
         return None
     if snapshot_path.name.lower() in TEKKEN_V7_FILENAMES:
-        # Preserve the name for the normal JSON routing and bounded Tekken
-        # schema check. A hash-named blob cannot prove tokenizer ownership.
+        # Only a proven Tekken tokenizer needs the snapshot name. Competing
+        # formats such as JAX must keep their validated blob route.
         if not snapshot_path.samefile(resolved_path):
             raise OSError("Hugging Face tokenizer alias changed during scan")
-        return "lexical"
+        if is_huggingface_tokenizer_json_file(snapshot_path):
+            return "lexical"
     if snapshot_path.name.lower() == "tokenizer.json" or suffix == ".vocab":
         from .utils.tokenizer import is_tokenizer_artifact
 
