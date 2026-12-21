@@ -24,9 +24,12 @@ def verify(path: Path) -> None:
     oid(manifest["source"])  # The original monolith is not needed to reconstruct the revised queue.
     rows = manifest["pull_requests"]
     heads = {row["number"]: oid(row["head"]) for row in rows}
-    expected_numbers = set(range(2240, 2246)) | set(range(2251, 2356))
+    companion = 2357
+    expected_numbers = set(range(2240, 2246)) | set(range(2251, 2356)) | {companion}
     if heads.keys() != expected_numbers or len(rows) != len(set(heads.values())):
-        raise SystemExit("Expected one distinct head for each of the 111 split PRs")
+        raise SystemExit(f"Expected one distinct head for each of the 111 original PRs and #{companion}")
+    if rows[-1]["number"] != companion or rows[-1]["steps"] != [] or rows[-1]["prerequisites"] != [2279]:
+        raise SystemExit(f"Expected #{companion} last, based on #2279, without any original steps")
     steps = [step for row in rows for step in row["steps"]]
     if sorted(steps) != list(range(1, 175)):
         raise SystemExit("Expected exactly one occurrence of every follow-up step")
@@ -87,6 +90,15 @@ def verify(path: Path) -> None:
     if tree != expected:
         print(git("diff", "--stat", tree, expected))
         raise SystemExit("PRs do not reconstruct the expected tree")
+
+    # The landing guide places the companion immediately after #2279.
+    boundary = next(i for i, row in enumerate(rows) if row["number"] == 2279)
+    early = oid(rows[boundary]["replay"])
+    for row in [rows[-1], *rows[boundary + 1 : -1]]:
+        replay = oid(row["replay"])
+        early = git("merge-tree", "--write-tree", f"--merge-base={replay}^", early, replay)
+    if early != expected:
+        raise SystemExit(f"Applying #{companion} immediately after #2279 changed the final tree")
     print(
         f"Verified {len(rows)} PR diffs and replay commits, {len(seen_commits)} distinct non-merge commits, "
         f"{len(steps)} follow-up steps and tree {tree}"
