@@ -5999,7 +5999,7 @@ impl<'a> ScanState<'a> {
             && !self.non_allowlisted_global_imports_truncated
     }
 
-    pub(crate) fn to_py_report(&self, py: Python<'_>, duration_s: f64) -> PyResult<Py<PyDict>> {
+    pub(crate) fn build_py_report(&self, py: Python<'_>, duration_s: f64) -> PyResult<Py<PyDict>> {
         let report = PyDict::new(py);
         report.set_item("source", &self.source)?;
         report.set_item("status", self.status.as_str())?;
