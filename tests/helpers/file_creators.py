@@ -563,8 +563,7 @@ def trust_joblib_array_references(monkeypatch: pytest.MonkeyPatch) -> None:
     def requires_review(module: str, name: str) -> bool:
         return not trusted(module, name)
 
-    for scanner in ("modelaudit.scanners.pickle_scanner", "modelaudit.scanners.joblib_scanner"):
-        monkeypatch.setattr(f"{scanner}.import_only_reference_is_proven_trusted", trusted)
+    monkeypatch.setattr("modelaudit.scanners.pickle_scanner.import_only_reference_is_proven_trusted", trusted)
     for module in ("modelaudit_picklescan.api", "modelaudit_picklescan.call_graph"):
         monkeypatch.setattr(f"{module}.import_only_reference_is_proven_trusted", trusted)
         monkeypatch.setattr(f"{module}.import_only_reference_is_proven_trusted_for_pickle_invocation", trusted)
