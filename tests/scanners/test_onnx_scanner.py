@@ -1026,6 +1026,34 @@ def test_onnx_scanner_repeated_custom_domain_nodes_emit_one_domain_check(tmp_pat
     assert len([issue for issue in result.issues if issue.rule_code == "S1111"]) == 1
 
 
+def test_onnx_mixed_operator_groups_preserve_python_findings_at_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(onnx_scanner_module, "_ONNX_RESULT_MAX_DISTINCT_GROUPS", 2)
+    path = create_onnx_model_with_explicit_custom_operator_identities(
+        tmp_path,
+        [
+            ("", "custom_op", "fast", "first"),
+            ("com.vendor", "Kernel", "", "second"),
+            ("other.vendor", "PythonOp", "", "beyond_limit"),
+            ("", "custom_op", "fast", "repeat"),
+        ],
+    )
+
+    result = OnnxScanner(config={"onnx_raw_detector_max_bytes": 1}).scan(str(path))
+
+    domain, explicit = _failed_checks(result, "Custom Operator Domain Check")
+    assert domain.details["domain"] == "com.vendor"
+    assert explicit.details["operator_identity"] == {"domain": "", "op_type": "custom_op", "overload": "fast"}
+    assert explicit.details["occurrence_count"] == 2
+    assert result.metadata["custom_domains"] == ["com.vendor"]
+    assert _failed_checks(result, "ONNX Result Reporting Coverage")[0].details["omitted_count"] == 1
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    python_check = _failed_checks(result, "Python Operator Detection")[0]
+    assert python_check.severity == IssueSeverity.CRITICAL
+    assert python_check.details["op_type"] == "PythonOp"
+
+
 def test_onnx_scanner_custom_domain_aggregate_reports_distinct_operator_identities(tmp_path: Path) -> None:
     custom_nodes = [
         ("com.vendor", "KernelA", "fast", "kernel_a_fast"),
@@ -4725,7 +4753,7 @@ class TestRawDetectorCoverage:
 
         detector_input = collector.finish()
         assert detector_input.field_count == 0
-        assert detector_input.data == b""
+        assert detector_input.sections == ()
 
     def test_structured_network_extraction_bounds_empty_repeated_messages(self) -> None:
         iterations: list[int] = []
@@ -4849,9 +4877,8 @@ class TestRawDetectorCoverage:
         assert detector_input.truncated is True
         assert detector_input.omitted_field_count == 1
         assert detector_input.field_count == 2
-        assert b"alpha" in detector_input.data
-        assert b"beta" in detector_input.data
-        assert b"gamma" not in detector_input.data
+        (section,) = detector_input.sections
+        assert section.data == b"model.graph.node[0].input[0]: alpha\nmodel.graph.node[0].input[1]: beta\n"
 
     def test_hasfield_value_error_falls_back_to_attribute_traversal(self) -> None:
         graph = object()
@@ -4959,7 +4986,8 @@ class TestRawDetectorCoverage:
         assert detector_input.truncated is False
         assert detector_input.omitted_field_count == 0
         assert detector_input.field_count == 1
-        assert detector_input.data == b"model.graph.doc_string: documentation text\n"
+        (section,) = detector_input.sections
+        assert section.data == b"model.graph.doc_string: documentation text\n"
 
     def test_structured_network_extraction_skips_repeated_numeric_fields_before_iteration(self) -> None:
         class RepeatedNumericField:
@@ -5019,7 +5047,8 @@ class TestRawDetectorCoverage:
 
         detector_input = collector.finish()
         assert detector_input.field_count == 1
-        assert b"model.graph.node[0].input[0]: https://docs.ultralytics.com/" in detector_input.data
+        (section,) = detector_input.sections
+        assert section.data == b"model.graph.node[0].input[0]: https://docs.ultralytics.com/\n"
 
     def test_network_detector_ignores_onnx_raw_tensor_bytes(self, tmp_path: Path) -> None:
         payload = b"quantized calibration bytes 8.8.8.8 are tensor data"
@@ -5976,3 +6005,42 @@ def test_inline_tensors_require_exact_payload_sizes(tmp_path: Path, location: st
         if count != 1:
             assert ONNX_STRUCTURE_INCONCLUSIVE_REASON in result.metadata["scan_outcome_reasons"]
             assert not should_cache_scan_result(result.to_dict())
+
+
+@pytest.mark.parametrize("valid_version", [True, False])
+@pytest.mark.parametrize("file_backed", [False, True])
+def test_tensor_traversal_stack_exhaustion_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, valid_version: bool, file_backed: bool
+) -> None:
+    from modelaudit.cache.cache_policy import should_cache_scan_result
+    from modelaudit.core_results import results_have_inconclusive_outcome
+    from modelaudit.models import create_initial_audit_result
+    from tests.helpers.file_creators import create_mock_onnx
+
+    path = create_mock_onnx(tmp_path / "bounded.onnx", op_type="PythonOp", domain="custom")
+    if not valid_version:
+        # An invalid IR version skips schema validation but still runs operator and tensor checks.
+        model = onnx.load_model_from_string(path.read_bytes())
+        model.ir_version = 0
+        path.write_bytes(model.SerializeToString())
+
+    def exhaust_stack(*args: Any) -> None:
+        raise RecursionError("insufficient stack during tensor traversal")
+
+    monkeypatch.setattr(onnx_scanner_module, "_iter_model_external_data_tensor_groups", exhaust_stack)
+    result = OnnxScanner(config={"onnx_raw_detector_max_bytes": 1} if file_backed else {}).scan(str(path))
+
+    aggregate = create_initial_audit_result()
+    aggregate.aggregate_scan_result_direct(result)
+    assert results_have_inconclusive_outcome(aggregate)
+    assert determine_exit_code(aggregate) == 1
+    assert not should_cache_scan_result(result.to_dict())
+    assert not result.success
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    failure = next(issue for issue in result.issues if issue.details.get("exception_type") == "RecursionError")
+    assert failure.severity == IssueSeverity.CRITICAL
+    assert failure.rule_code == "S902"
+    assert "recursion limit" in failure.message
+    assert failure.details["scan_outcome_reason"] == ONNX_STRUCTURE_INCONCLUSIVE_REASON
+    if not valid_version:
+        assert any(issue.details.get("op_type") == "PythonOp" for issue in result.issues)
