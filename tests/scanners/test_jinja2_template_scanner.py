@@ -2382,6 +2382,23 @@ class TestJinja2TemplateScannerEdgeCases:
 
         assert scanner._template_has_static_render_budget_risk(template_content) is True
 
+    @pytest.mark.parametrize(
+        ("template", "expected"),
+        [
+            ("{{ range(2, -2, -1)|list }}", "[2, 1, 0, -1]"),
+            ("{{ range(2, -2, -1)|join(' -> ') }}", "2 -> 1 -> 0 -> -1"),
+            ("{% set d={'items':range} %}{{ d['items'](0)|list }}", "[]"),
+            ("{% set d={} %}{{ d.get('items', range)(10, 13)|join }}", "101112"),
+        ],
+    )
+    def test_static_preflight_range_output_limit(self, template: str, expected: str) -> None:
+        pytest.importorskip("jinja2.sandbox")
+        at_limit = Jinja2TemplateScanner({"sandbox_render_max_output_chars": len(expected)})
+        over_limit = Jinja2TemplateScanner({"sandbox_render_max_output_chars": len(expected) - 1})
+
+        assert not at_limit._template_has_static_preflight_render_budget_risk(template)
+        assert over_limit._template_has_static_preflight_render_budget_risk(template)
+
     def test_static_preflight_blocks_range_join_before_worker_start(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -2433,6 +2450,9 @@ class TestJinja2TemplateScannerEdgeCases:
             "{{ range(2 * 10 ** 13, 10 ** 13, -1)|list }}",
             "{{ range(10 ** 101, 2 * 10 ** 101)|list }}",
             "{{ range(10 ** 1000 - 10 ** 101)|list }}",
+            "{{ range(100001 + 2 ** 400 - 2 ** 400)|list }}",
+            "{{ range(2 ** 400 - (2 ** 400 + -100001))|list }}",
+            "{{ range(-((2 ** 400) % -999983))|list }}",
             "{{ range(+(10 ** 8))|list }}",
             "{{ range(10 ** 8 // 1)|list }}",
             "{{ range((10 ** 8) % 100000001)|list }}",
@@ -2459,6 +2479,15 @@ class TestJinja2TemplateScannerEdgeCases:
         scanner = Jinja2TemplateScanner({"sandbox_render_max_output_chars": 16})
 
         assert scanner._test_template_safety_with_budget(template_content) == ("budget_exceeded", "output")
+
+    def test_nested_subtraction_reuses_static_range_operands(self) -> None:
+        pytest.importorskip("jinja2.sandbox")
+        scanner = Jinja2TemplateScanner()
+        bound = "(1 + 1) - (" * 8 + "3 ** 400" + ")" * 8
+        with patch.object(scanner, "_constant_int_result", wraps=scanner._constant_int_result) as evaluate:
+            assert scanner._template_has_static_preflight_render_budget_risk("{{ range(" + bound + ")|list }}")
+        # Re-evaluating the entire right operand at each subtraction doubles work at every level.
+        assert sum(call.args[0] == 400 for call in evaluate.call_args_list) <= 8
 
     @pytest.mark.parametrize(
         "template_content",
