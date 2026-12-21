@@ -751,6 +751,28 @@ class TestSkopsScannerEdgeCases:
         )
         assert determine_exit_code(result) == 1
 
+    def test_duplicate_unreadable_members_keep_all_offsets_but_one_diagnostic(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / "duplicate.skops"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("schema.json", "{}")
+            with pytest.warns(UserWarning, match="Duplicate name"):
+                archive.writestr("schema.json", "{}")
+            offsets = [entry.header_offset for entry in archive.filelist]
+
+        install_zip_open_failure(
+            monkeypatch,
+            zipfile.ZipFile.open,
+            lambda name: isinstance(name, zipfile.ZipInfo),
+            lambda: zipfile.BadZipFile("CRC mismatch"),
+        )
+        result = SkopsScanner({"_skip_composed_archive_member_scan": True}).scan(str(path))
+        _assert_inconclusive_reason(result.metadata, "skops_zip_entry_read_failed")
+        assert result.metadata["_known_unreadable_archive_entry_offsets"] == offsets
+        assert result.metadata["unreadable_zip_entries"] == ["schema.json"]
+        assert [check.name for check in result.checks].count("Skops ZIP Entry Read") == 1
+
     def test_unreadable_member_alias_does_not_suppress_readable_pickle_finding(
         self,
         tmp_path: Path,

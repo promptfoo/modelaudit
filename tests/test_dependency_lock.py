@@ -151,15 +151,18 @@ def test_root_requires_hardened_picklescan_release() -> None:
     (dependency,) = [req for req in map(Requirement, project["dependencies"]) if req.name == "modelaudit-picklescan"]
 
     assert dependency.marker is None
-    # Root upgrades must receive these fixes, while later floor increases remain valid.
+    # Older ModelAudit releases can merge distinct critical findings in duplicate archive members.
+    # Keep the new reporting format outside their dependency range.
     bounds = {specifier.operator: specifier.version for specifier in dependency.specifier}
     assert len(dependency.specifier) == 2
     assert set(bounds) == {">=", "<"}
-    assert Version(bounds[">="]) >= Version("0.2.0")
-    assert Version(bounds["<"]) == Version("0.3.0")
+    assert Version(bounds[">="]) >= Version("0.3.0")
+    assert Version(bounds["<"]) == Version("0.4.0")
     (sibling,) = _locked("modelaudit-picklescan")
     assert len(_locked_version(sibling)) == 3
     assert sibling["version"] in dependency.specifier
+    assert sibling["version"] == _toml(PICKLESCAN_PYPROJECT)["project"]["version"]
+    assert sibling["version"] not in SpecifierSet(">=0.2.1,<0.3.0")
 
 
 def test_py7zr_extras_require_patched_release() -> None:
@@ -175,12 +178,12 @@ def test_numpy_requirements_follow_supported_python_versions() -> None:
     assert root_requirements == NUMPY_REQUIREMENTS
 
 
-def test_xgboost_requirements_follow_supported_python_versions() -> None:
-    optional_dependencies = _toml(ROOT_PYPROJECT)["project"]["optional-dependencies"]["xgboost"]
-
-    requirements = {requirement for requirement in optional_dependencies if requirement.startswith("xgboost")}
-
-    assert requirements == XGBOOST_REQUIREMENTS
+def test_native_xgboost_is_only_installed_for_ci_fixtures() -> None:
+    (root,) = _locked("modelaudit")
+    for extra in ("xgboost", "all", "all-ci"):
+        names = {entry["name"] for entry in root["optional-dependencies"][extra]}
+        assert "py-ubjson" in names
+        assert ("xgboost" in names) == (extra == "all-ci")
 
 
 def test_renovate_keeps_legacy_xgboost_cohort_compatible() -> None:
@@ -206,7 +209,7 @@ def test_optional_bundles_reuse_framework_constraints() -> None:
     extras = _toml(ROOT_PYPROJECT)["project"]["optional-dependencies"]
     assert "modelaudit[dill,joblib,onnx,pytorch,safetensors,tflite]" in extras["numpy1"]
     assert extras["all"] == ["modelaudit[mlflow,numpy1,sevenzip,xgboost]"]
-    assert extras["all-ci"] == ["modelaudit[all]"]
+    assert set(extras["all-ci"]) == {"modelaudit[all]", *XGBOOST_REQUIREMENTS}
 
 
 @pytest.mark.parametrize("extra", ["h5", "numpy1"])

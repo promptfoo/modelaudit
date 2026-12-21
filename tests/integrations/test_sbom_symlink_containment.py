@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,8 @@ from modelaudit.integrations.sbom_generator import (
     generate_sbom,
     generate_sbom_pydantic,
 )
-from modelaudit.models import FileHashesModel, FileMetadataModel, create_initial_audit_result
+from modelaudit.models import AssetModel, FileHashesModel, FileMetadataModel, create_initial_audit_result
+from modelaudit.scanner_results import Issue, IssueSeverity
 
 
 def _generate_empty_sbom(path: Path, use_pydantic: bool) -> str:
@@ -453,6 +455,102 @@ def test_sbom_omits_partial_sha256_prefix_for_remote_identifier() -> None:
     assert _property_value(component, "size") == "2048"
 
 
+@pytest.mark.parametrize("source", ["directory", "file", "streamed", "new_parent", "schemeless"])
+def test_sbom_hashes_local_bytes_after_metadata_lookup(tmp_path: Path, source: str) -> None:
+    local = (tmp_path / "new" if source == "new_parent" else tmp_path) / "model.bin"
+    streamed = source in {"streamed", "new_parent"}
+    if source == "schemeless":
+        if os.name == "nt":
+            pytest.skip("UNC paths are always remote on Windows")
+        local = Path("/" + str(local))
+    elif not streamed:
+        local.write_bytes(b"old")
+
+    class LazyMetadata:
+        def model_dump(self) -> dict[str, Any]:
+            local.parent.mkdir(exist_ok=True)
+            local.write_bytes(b"resolved")
+            return {"file_size": 123, "file_hashes": {"sha256": "a" * 64}}
+
+    assets = [{"path": str(local), "is_streamed": streamed}]
+    results = {"assets": assets, "file_metadata": {str(local): LazyMetadata()}}
+    paths = [str(tmp_path if source == "directory" else local)]
+    component = _component_named(json.loads(generate_sbom(paths, results)), local.name)
+
+    assert _sha256_values(component) == [hashlib.sha256(b"resolved").hexdigest()]
+    assert _property_value(component, "size") == "8"
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_sbom_rejects_stream_link_swapped_after_stat(
+    tmp_path: Path, requires_symlinks: None, monkeypatch: pytest.MonkeyPatch, fallback: bool
+) -> None:
+    if fallback:
+        monkeypatch.setattr("modelaudit.integrations.sbom_generator._supports_descriptor_walk", lambda: False)
+    local = tmp_path / "model.bin"
+    target = tmp_path / "other.bin"
+    is_regular = stat.S_ISREG
+
+    def replace_after_stat(mode: int) -> bool:
+        # Renaming keeps the inode identical even though the final path is now a link.
+        monkeypatch.setattr(stat, "S_ISREG", is_regular)
+        local.rename(target)
+        local.symlink_to(target.name)
+        return is_regular(mode)
+
+    class LazyMetadata:
+        def model_dump(self) -> dict[str, Any]:
+            local.write_bytes(b"resolved")
+            monkeypatch.setattr(stat, "S_ISREG", replace_after_stat)
+            return {}
+
+    assets = [{"path": str(local), "is_streamed": True}]
+    results = {"assets": assets, "file_metadata": {str(local): LazyMetadata()}}
+    component = _component_named(json.loads(generate_sbom([str(local)], results)), local.name)
+    assert local.is_symlink()
+    assert _sha256_values(component) == []
+
+
+def test_sbom_does_not_follow_a_link_replacing_a_missing_stream(tmp_path: Path) -> None:
+    local = tmp_path / "model.bin"
+    target = tmp_path / "other.bin"
+    target.write_bytes(b"different bytes")
+
+    class LazyMetadata:
+        def model_dump(self) -> dict[str, Any]:
+            try:
+                local.symlink_to(target.name)
+            except OSError:
+                pytest.skip("symlinks unavailable")
+            return {"file_hashes": {"sha256": "a" * 64}}
+
+    assets = [{"path": str(local), "is_streamed": True}]
+    results = {"assets": assets, "file_metadata": {str(local): LazyMetadata()}}
+    component = _component_named(json.loads(generate_sbom([str(local)], results)), local.name)
+    assert _sha256_values(component) == []
+    assert _property_value(component, "size") == str(local.lstat().st_size)
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_sbom_checks_streaming_status_after_resolving_asset_path(tmp_path: Path, streamed: bool) -> None:
+    missing = tmp_path / "asset.bin"
+
+    class LazyAsset:
+        is_streamed = not streamed
+
+        @property
+        def path(self) -> str:
+            self.is_streamed = streamed
+            return str(missing)
+
+    metadata = {"file_size": 123, "file_hashes": {"sha256": "a" * 64}}
+    results = {"assets": [LazyAsset()], "file_metadata": {str(missing): metadata}}
+    component = _component_named(json.loads(generate_sbom([str(missing)], results)), missing.name)
+
+    assert _sha256_values(component) == (["a" * 64] if streamed else [])
+    assert _property_value(component, "size") == ("123" if streamed else "0")
+
+
 def test_sbom_preserves_recorded_hash_for_trusted_streamed_asset(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -569,3 +667,106 @@ def test_sbom_hashes_beneath_execute_only_parent(
     component = _component_named(json.loads(sbom_text), model_file.name)
     assert _sha256_values(component) == [hashlib.sha256(content).hexdigest()]
     assert _property_value(component, "size") == str(len(content))
+
+
+@pytest.mark.skipif(not _supports_descriptor_walk(), reason="requires descriptor-relative containment")
+@pytest.mark.parametrize("directory", [True, False])
+def test_sbom_failed_root_pin_never_falls_back_to_path_or_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, directory: bool
+) -> None:
+    path = tmp_path / "weights.bin"
+    path.write_bytes(b"local bytes")
+    metadata = {"file_size": 10, "file_hashes": {"sha256": "a" * 64}}
+    monkeypatch.setattr("modelaudit.integrations.sbom_generator._open_scan_root_fd", lambda *a, **kw: None)
+    source = tmp_path if directory else path
+    report = json.loads(generate_sbom([str(source)], {"file_metadata": {str(path): metadata}}))
+    if directory:
+        assert not report.get("components")
+    else:
+        component = _component_named(report, path.name)
+        assert _sha256_values(component) == []
+        assert _property_value(component, "size") == "0"
+
+
+@pytest.mark.parametrize("appears", [True, False])
+def test_sbom_decides_stream_fallback_before_opening_parent(
+    tmp_path: Path, requires_symlinks: None, monkeypatch: pytest.MonkeyPatch, appears: bool
+) -> None:
+    local = tmp_path / "model.bin"
+    sibling = tmp_path / "other.bin"
+    sibling.write_bytes(b"not scanned")
+    if not appears:
+        local.write_bytes(b"local")
+
+    from modelaudit.integrations import sbom_generator
+
+    original = sbom_generator._open_scan_root_fd
+
+    def change_path(root: str, *, readable: bool = False) -> int | None:
+        if appears:
+            local.symlink_to(sibling.name)
+        else:
+            local.unlink()
+        return original(root, readable=readable)
+
+    monkeypatch.setattr(sbom_generator, "_open_scan_root_fd", change_path)
+    results = {
+        "assets": [{"path": str(local), "is_streamed": True}],
+        "file_metadata": {str(local): {"file_size": 6, "file_hashes": {"sha256": "a" * 64}}},
+    }
+    component = _component_named(json.loads(generate_sbom([str(local)], results)), local.name)
+    assert _sha256_values(component) == []
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_sbom_keeps_risk_without_a_digest_for_a_stream_beneath_a_parent_loop(
+    tmp_path: Path, requires_symlinks: None, legacy: bool
+) -> None:
+    parent = tmp_path / "stage"
+    parent.symlink_to(parent.name, target_is_directory=True)
+    path = str(parent / "model.bin")
+    report = create_initial_audit_result()
+    report.assets = [AssetModel(path=path, type="streaming", size=123)]
+    report.issues = [Issue(message="unsafe", severity=IssueSeverity.CRITICAL, location=path)]
+    report.file_metadata[path] = FileMetadataModel(file_size=123, file_hashes=FileHashesModel(sha256="a" * 64))
+
+    output = generate_sbom([path], report.model_dump()) if legacy else generate_sbom_pydantic([path], report)
+    component = _component_named(json.loads(output), "model.bin")
+    assert _sha256_values(component) == []
+    assert _property_value(component, "size") == "0"
+    assert _property_value(component, "risk_score") == "5"
+
+
+def test_sbom_rechecks_stream_absence_after_resolving_metadata(tmp_path: Path, requires_symlinks: None) -> None:
+    parent = tmp_path / "stage"
+    path = str(parent / "model.bin")
+
+    class LazyMetadata:
+        def model_dump(self) -> dict[str, Any]:
+            parent.symlink_to(parent.name, target_is_directory=True)
+            return {"file_size": 123, "file_hashes": {"sha256": "a" * 64}}
+
+    results = {"assets": [{"path": path, "is_streamed": True}], "file_metadata": {path: LazyMetadata()}}
+    component = _component_named(json.loads(generate_sbom([path], results)), "model.bin")
+    assert _sha256_values(component) == []
+    assert _property_value(component, "size") == "0"
+
+
+def test_sbom_rejects_stream_materialized_after_parent_loop(tmp_path: Path, requires_symlinks: None) -> None:
+    parent = tmp_path / "stage"
+    parent.symlink_to(parent.name, target_is_directory=True)
+    local = parent / "model.bin"
+
+    class LazyMetadata:
+        def model_dump(self) -> dict[str, Any]:
+            parent.unlink()
+            parent.mkdir()
+            local.write_bytes(b"unverified")
+            return {"file_size": 123, "file_hashes": {"sha256": "a" * 64}}
+
+    assets = [{"path": str(local), "is_streamed": True}]
+    results = {"assets": assets, "file_metadata": {str(local): LazyMetadata()}}
+    component = _component_named(json.loads(generate_sbom([str(local)], results)), local.name)
+    assert local.is_file()
+    assert _sha256_values(component) == []
+    assert _property_value(component, "size") == "0"

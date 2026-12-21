@@ -16,12 +16,12 @@ from modelaudit.core import determine_exit_code, scan_model_directory_or_file
 from modelaudit.integrations.mlflow import (
     _capture_mlflow_download_root,
     _copy_local_mlflow_artifact,
-    _download_trusted_mlflow_artifacts,
     _local_mlflow_artifact_root,
     _mlflow_artifact_uri_matches_prefix,
     _mlflow_budget_failure_result,
     _mlflow_download_safety_failure_result,
     _MlflowArtifact,
+    _MlflowArtifactListingExceededError,
     _MlflowArtifactSizeChangedError,
     _MlflowDelegatedDownloadTarget,
     _MlflowDownloadPlan,
@@ -151,16 +151,10 @@ def _assert_staging_rejected(mock_mlflow: MagicMock, download_dir: Path, reason:
 
 
 def _download_trusted_plan_for_test(plan: _MlflowDownloadPlan, download_dir: Path) -> Any:
-    captured_root = _capture_mlflow_download_root("models:/TestModel/1", str(download_dir))
+    captured_root = _capture_mlflow_download_root("models:/TestModel/1", str(download_dir), 1_000)
     assert isinstance(captured_root, _MlflowDownloadRoot)
     try:
-        return _download_trusted_mlflow_artifacts(
-            plan,
-            "models:/TestModel/1",
-            str(download_dir),
-            1_000,
-            captured_root,
-        )
+        return captured_root.download_remote(plan.targets)
     finally:
         if captured_root.file_descriptor is not None:
             os.close(captured_root.file_descriptor)
@@ -873,6 +867,60 @@ def test_delegated_mlflow_single_file_listing_uses_parent_metadata(artifact_path
     assert _validate_mlflow_delegated_artifact_listing(repository, artifact_path, 1) == (artifact_path,)
     parent_path = "nested" if "/" in artifact_path else None
     assert [call.args for call in repository.list_artifacts.call_args_list] == [(artifact_path,), (parent_path,)]
+
+
+def test_delegated_single_file_rechecks_kind_after_parent_lookup() -> None:
+    class DeferredEntry:
+        path = "model.pkl"
+        kinds = iter((False, True))
+
+        @property
+        def is_dir(self) -> bool:
+            return next(self.kinds)
+
+    repository = MagicMock()
+    repository.list_artifacts.side_effect = [[], [DeferredEntry()]]
+
+    assert _validate_mlflow_delegated_artifact_listing(repository, "nested/model.pkl", 1) == ()
+
+
+def test_delegated_listing_counts_siblings_even_after_finding_requested_file() -> None:
+    def parent_listing() -> Iterator[SimpleNamespace]:
+        yield SimpleNamespace(path="model.pkl", is_dir=False)
+        yield SimpleNamespace(path="other.pkl", is_dir=False)
+        pytest.fail("Parent lookup consumed more than the budget plus one entry")
+
+    repository = MagicMock()
+    # The directory uses one of two entries, leaving only one for its parent lookup.
+    repository.list_artifacts.side_effect = [
+        [SimpleNamespace(path="nested/model.pkl", is_dir=True)],
+        [],
+        parent_listing(),
+    ]
+    with pytest.raises(_MlflowArtifactListingExceededError):
+        _validate_mlflow_delegated_artifact_listing(repository, "nested", 2)
+    assert [call.args for call in repository.list_artifacts.call_args_list] == [
+        ("nested",),
+        ("nested/model.pkl",),
+        ("nested",),
+    ]
+
+
+def test_repository_cannot_become_local_after_delegation(
+    tmp_path: Path, local_artifact_repository: type[_LocalArtifactRepository], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A directory appearing after target selection cannot exempt a delegated download."""
+    monkeypatch.delenv("MODELAUDIT_MLFLOW_ALLOWED_ARTIFACT_URIS", raising=False)
+    mlflow = MagicMock()
+    repository = local_artifact_repository(tmp_path)
+    mlflow.artifacts.get_artifact_repository.return_value = repository
+    with patch("modelaudit.integrations.mlflow._local_mlflow_artifact_root", side_effect=[None, None, tmp_path]):
+        result = _scan_with_mock_mlflow(mlflow)
+
+    assert determine_exit_code(result) == 2
+    assert result.checks[0].details["reason"] == "artifact_uri_not_allowlisted"
+    repository.list_artifacts.assert_not_called()
+    repository.download_artifacts.assert_not_called()
 
 
 def test_empty_local_directory_fits_a_finite_download_budget(
@@ -2198,6 +2246,25 @@ def test_scan_mlflow_model_direct_local_file_does_not_enumerate_siblings(tmp_pat
     mock_scan.assert_called_once()
 
 
+def test_mlflow_rechecks_listing_budget_after_loading_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    class GrowingListing(list[SimpleNamespace]):
+        def __getitem__(self, key: Any) -> Any:
+            page = super().__getitem__(key)
+            if isinstance(key, slice):
+                self.append(SimpleNamespace(path="second.pkl", is_dir=False))
+            return page
+
+    mlflow = MagicMock()
+    repository = _configure_trusted_remote_repository(mlflow, monkeypatch)
+    repository.list_artifacts.return_value = GrowingListing([SimpleNamespace(path="first.pkl", is_dir=False)])
+    repository.download_artifacts.side_effect = AssertionError("listing exceeded budget before download")
+
+    result = _scan_with_mock_mlflow(mlflow, max_mlflow_artifact_entries=1)
+
+    repository.download_artifacts.assert_not_called()
+    assert result.checks[0].details["reason"] == "artifact_listing_budget_exceeded"
+
+
 @_patch_mlflow_scan()
 def test_scan_mlflow_model_bounds_generator_listing_before_download(
     mock_scan: MagicMock,
@@ -2259,6 +2326,23 @@ def test_single_file_return_scans_its_staged_siblings(tmp_path: Path, monkeypatc
     mlflow.artifacts.download_artifacts.assert_not_called()
     assert {Path(name).name for name in result.file_metadata} == {"model.pkl", "other.pkl"}
     assert list((tmp_path / "mlflow").iterdir()) == [previous]
+
+
+def test_staged_symlink_does_not_count_as_a_hardlink(
+    tmp_path: Path, requires_symlinks: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mlflow = _new_trusted_remote_mlflow(monkeypatch)
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    artifact = staging / "model.pkl"
+    artifact.write_bytes(b"data")
+    try:
+        (tmp_path / "external.pkl").hardlink_to(artifact)
+    except OSError as exc:
+        pytest.skip(f"hardlinks unavailable: {exc}")
+    (staging / "link.pkl").symlink_to(artifact)
+    mlflow.artifacts.download_artifacts.return_value = str(staging)
+    _assert_staging_rejected(mlflow, staging, "artifact_download_hardlink_escape")
 
 
 def test_scan_mlflow_model_rejects_download_return_outside_staging(

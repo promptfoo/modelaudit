@@ -29,9 +29,8 @@ ModelAudit performs static analysis on model files before they are loaded into a
 | HuggingFace Hub / S3 / GCS downloads | Untrusted             | Supply chain risk; provenance is caller's responsibility                              |
 | ModelAudit process itself            | Trusted               | Runs with the invoking user's privileges                                              |
 | ModelAudit dependencies              | Conditionally trusted | Monitored via PR CI audit, GitHub dependency alerts, Renovate security PRs, and Trivy |
-| Telemetry endpoint                   | External service      | Receives sanitized usage events unless telemetry is disabled                          |
 
-The core scanners do not upload model contents. The CLI may download model files from remote sources (for example Hugging Face Hub, S3, GCS, MLflow, JFrog, or DVC remotes) before invoking scanners, and telemetry may submit sanitized command and scan metadata unless disabled.
+The core scanners do not upload model contents. The CLI may download model files from remote sources (for example Hugging Face Hub, S3, GCS, MLflow, JFrog, or DVC remotes) before invoking scanners.
 
 ---
 

@@ -6,7 +6,9 @@ from modelaudit.rules import RuleRegistry
 from modelaudit.scanners.rule_mapper import (
     get_embedded_code_rule_code,
     get_generic_rule_code,
+    get_import_rule_code,
     get_network_rule_code,
+    get_pickle_opcode_rule_code,
     get_secret_rule_code,
 )
 
@@ -94,3 +96,45 @@ def test_generic_rule_ignores_internal_operational_messages(message: str) -> Non
 def test_generic_rule_maps_unknown_opcodes_to_internal_fallback_rule() -> None:
     """Unknown opcode diagnostics should map to the generic internal fallback rule."""
     assert get_generic_rule_code("Unknown opcode FOO encountered while parsing") == "S999"
+
+
+@pytest.mark.parametrize(
+    ("module", "function", "expected"),
+    [
+        ("__PTY__", None, "S111"),
+        ("__types__", None, None),
+        ("types", None, "S113"),
+        ("os.path", None, None),
+        ("__builtins__", "__lazy_import__", "S106"),
+        ("builtins", "eval", "S104"),
+        ("__builtin__", "other", "S115"),
+        ("cpickle", "exec", "S213"),
+    ],
+)
+def test_module_names_are_exact_and_only_builtins_use_the_function(
+    module: str, function: str | None, expected: str | None
+) -> None:
+    assert get_import_rule_code(module, function) == expected
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("archive path traversal with a socket", "S405"),
+        ("cc_pattern with an IP address", "S308"),
+        ("cc_pattern https://example.org", "S310"),
+        ("cc_pattern\thttps://example.org", "S309"),
+        ("custom encoded b64 with URL", "S309"),
+        ("hex with base64", "S601"),
+        ("obfuscated zlib", "S603"),
+    ],
+)
+def test_description_precedence(message: str, expected: str | None) -> None:
+    assert get_generic_rule_code(message) == expected
+
+
+def test_opcode_alternatives_require_exact_names() -> None:
+    assert get_pickle_opcode_rule_code("newobj_ex") == "S204"
+    assert get_pickle_opcode_rule_code("EXT4") == "S211"
+    assert get_pickle_opcode_rule_code("EXT3") is None
+    assert get_pickle_opcode_rule_code("REDUCE with args") is None

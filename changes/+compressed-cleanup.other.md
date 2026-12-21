@@ -1,0 +1,1 @@
+Compressed scans now discard temporary payloads if allocation, writing, or tokenizer routing fails. When scanning a partial compressed prefix, a failed tokenizer rename now reports an incomplete scan instead of propagating an I/O exception.

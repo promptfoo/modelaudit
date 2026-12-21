@@ -16,7 +16,7 @@ from modelaudit.rules import Severity
 from modelaudit.scanners.base import INCONCLUSIVE_SCAN_OUTCOME, IssueSeverity
 from modelaudit.scanners.weight_distribution_scanner import WeightDistributionScanner
 from modelaudit.utils.tensorflow_compat import DataType, tensor_proto_to_ndarray
-from tests.helpers import create_mock_pytorch_zip
+from tests.helpers import create_mock_pytorch_zip, write_mock_pytorch_zip_metadata
 from tests.helpers.frameworks import has_tensorflow_runtime as has_tensorflow
 from tests.helpers.scanners import install_zip_open_failure
 
@@ -968,9 +968,12 @@ def test_pytorch_load_budget_ignores_incidental_eocd_in_legacy_file(
         raise AssertionError("legacy non-ZIP files must not enter ZIP parsing")
 
     monkeypatch.setattr(zipfile, "ZipFile", fail_zipfile_open)
-    scanner = WeightDistributionScanner()
+    loaded: list[bytes] = []
+    _install_fake_torch(monkeypatch, lambda handle, **_kwargs: loaded.append(handle.read()), version=None)
+    scanner = WeightDistributionScanner({"enable_unsafe_torch_load": True})
 
-    assert scanner._pytorch_load_within_budget(str(path)) is True
+    scanner._extract_pytorch_weights(str(path))
+    assert loaded == [path.read_bytes()]
     assert scanner.extraction_incomplete is False
 
 
@@ -1910,17 +1913,22 @@ class TestWeightDistributionScanner:
                 "pickle_members": expected_members,
             }
 
+    @pytest.mark.parametrize("marker", ["version", "byteorder", "data/0"])
     def test_pytorch_zip_marked_root_beats_decoy_pickle(
         self,
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
+        marker: str,
     ) -> None:
         _install_fake_torch(monkeypatch)
         model_path = tmp_path / "marked-root.pt"
         with zipfile.ZipFile(model_path, "w") as archive:
             archive.writestr("decoy/data.pkl", pickle.dumps({"decoy.weight": [[9.0, 9.0], [9.0, 9.0]]}))
             archive.writestr("model/data.pkl", pickle.dumps({"layer.weight": [[1.0, 2.0], [3.0, 4.0]]}))
-            archive.writestr("model/version", "3")
+            archive.writestr(f"model/{marker}", "3")
+            # A nested or nonnumeric entry does not identify a direct storage member.
+            archive.writestr("decoy/data/1/2", "3")
+            archive.writestr("decoy/data/cache", "3")
 
         scanner = WeightDistributionScanner()
         weights = scanner._extract_pytorch_weights(str(model_path))
@@ -2302,15 +2310,21 @@ class TestWeightDistributionScanner:
         assert scanner.extraction_unsafe is False
         assert load_call == {"map_location": "cpu"}
 
+    @pytest.mark.parametrize("has_extension", [False, True], ids=["missing_pickle", "extension"])
     def test_blocked_torch_load_is_inconclusive_and_not_cached(
         self,
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
+        has_extension: bool,
     ) -> None:
         fake_load = _RecordingAnyTorchLoad()
 
         _install_fake_torch(monkeypatch, fake_load)
         model_path = create_mock_pytorch_zip(tmp_path / "blocked.pt", with_pickle=False)
+
+        if has_extension:
+            with zipfile.ZipFile(model_path, "a") as archive:
+                archive.writestr("data.pkl", b"\x80\x02}U\x0clayer.weight\x82\x01s.")
 
         direct = WeightDistributionScanner().scan(str(model_path))
 
@@ -2321,7 +2335,8 @@ class TestWeightDistributionScanner:
         assert analysis_check.severity == IssueSeverity.INFO
         assert analysis_check.rule_code is None
         assert analysis_check.details["extraction_incomplete_reasons"] == ["unsafe_pytorch_weight_extraction"]
-        assert "not a trust boundary" in analysis_check.details["unsafe_reason"]
+        reason = "Unsafe to extract weights from data.pkl" if has_extension else "not a trust boundary"
+        assert reason in analysis_check.details["unsafe_reason"]
         assert not any(check.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL} for check in direct.checks)
         assert fake_load.called is False
 
@@ -2395,3 +2410,75 @@ def _assert_keras_weight_names(path: Path, expected_names: list[str]) -> None:
 
     assert list(weights) == expected_names
     assert scanner.extraction_incomplete is False
+
+
+def test_single_pytorch_pickle_needs_no_storage_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "singleton.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("model/data.pkl", pickle.dumps({}))
+        archive.writestr("unrelated/data/1", b"unused")
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("A unique data.pkl needs no storage lookup")
+
+    scanner = WeightDistributionScanner()
+    monkeypatch.setattr(scanner, "_pytorch_root", unexpected)
+    with zipfile.ZipFile(path) as archive:
+        assert scanner._select_pytorch_data_pickle(archive) == ("model", archive.getinfo("model/data.pkl"))
+
+
+def test_output_blocks_preserve_partial_tail_indices(monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+
+    from modelaudit.scanners import weight_distribution_scanner
+
+    # Three outputs per block, with two left at each prefix boundary.
+    monkeypatch.setattr(weight_distribution_scanner, "_EXTREME_WEIGHT_ANALYSIS_CHUNK_BYTES", 3 * 50 * 8)
+    weights = np.zeros((5, 50, 2), dtype=np.float32)
+    weights[4, 0:5, 0] = 1e6
+    weights[0, 12, 1] = np.inf
+    weights[4, 20:25, 1] = 1e6
+    findings = WeightDistributionScanner()._analyze_tensor_weight_extremes("uneven", weights, output_axes=(2, 0))
+    assert findings[0]["details"]["affected_neurons"] == [4, 5, 9]
+
+
+@pytest.mark.parametrize("reference", [b"\x82\x01", b"\x83\x01\x00", b"\x84\x01\x00\x00\x00"])
+def test_weight_extensions_rejected_before_decoding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, reference: bytes
+) -> None:
+    _install_fake_torch(monkeypatch)
+    path = tmp_path / "extension.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        write_mock_pytorch_zip_metadata(archive)
+        archive.writestr("data.pkl", b"\x80\x02}U\x0clayer.weight" + reference + b"s.")
+
+    class NoDecoder:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pytest.fail("Extension reached the restricted reader")
+
+    monkeypatch.setattr(pickle, "Unpickler", NoDecoder)
+    scanner = WeightDistributionScanner()
+    assert scanner._extract_pytorch_weights(str(path)) == {}
+    assert scanner.extraction_unsafe
+
+
+def test_weight_frame_split_preserves_anomaly_without_claiming_complete(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import pickletools
+
+    _install_fake_torch(monkeypatch)
+    matrix = [[1_000_000.0, 0.0]] * 5 + [[0.0, 0.0]] * 45
+    data = pickle.dumps({"head.weight": matrix}, protocol=4)
+    assert data[2:3] == pickle.FRAME
+    start = next(pos for op, _, pos in pickletools.genops(data) if op.name == "BINFLOAT" and pos is not None)
+    # End the frame halfway through a floating-point value.
+    payload = data[:3] + (start + 5 - 11).to_bytes(8, "little") + data[11:]
+    path = tmp_path / "misaligned.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        write_mock_pytorch_zip_metadata(archive)
+        archive.writestr("data.pkl", payload)
+    result = WeightDistributionScanner().scan(str(path))
+    assert not result.success
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert any(c.rule_code == "S801" and c.details.get("affected_neurons") == [0] for c in result.checks)
