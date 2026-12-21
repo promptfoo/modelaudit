@@ -6076,9 +6076,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # Bound methods select their object before any argument effects.
         # For list.insert(q, ...), capture q when the first argument is read.
         owner_argument = None
-        if node.args and isinstance(node.func, ast.Attribute) and node.func.attr in self._LIST_WRITES:
+        if (
+            (node.args or node.keywords)
+            and isinstance(node.func, ast.Attribute)
+            and (node.func.attr in self._LIST_WRITES or node.func.attr == "update")
+        ):
             owner = node.func.value
-            if self._is_builtin_helper(owner, "list") or self._is_builtin_helper(owner, "dict"):
+            if node.args and (self._is_builtin_helper(owner, "list") or self._is_builtin_helper(owner, "dict")):
                 owner_argument = node.args[0]
             else:
                 self._snapshot_literal_entry(owner)

@@ -10021,6 +10021,20 @@ class TestJITScriptDetector:
                 assert found == ({"eval"} if callback == "eval" else set())
                 assert not limits
 
+    @pytest.mark.parametrize("write", ["q[0].update(run=swap())", "dict.update(q[0], {'run': swap()})"])
+    def test_mapping_update_selects_receiver_before_argument_replaces_it(self, write: str) -> None:
+        for before, after in (("eval", "len"), ("len", "eval")):
+            prefix = (
+                f"d = {{'run': {before}}}; q = [d.copy()]; original = q[0]\n"
+                f"def swap(): q[0] = {{'run': {before}}}; return {after}\n{write}\n"
+            )
+            for lookup, callback in (("q[0]", before), ("original", after)):
+                limits: set[str] = set()
+                tree = ast.parse(f"{prefix}{lookup}['run']('0')")
+                found = JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+                assert found == ({"eval"} if callback == "eval" else set())
+                assert not limits
+
     @pytest.mark.parametrize("expression", ["(r := p)", "select(p)", "p if True else []"])
     def test_unpacked_references_follow_writes_even_when_the_name_is_rebound(self, expression: str) -> None:
         setup = f"def select(x): return x\n    p = [len]\n    p[0], p, q = eval, [], {expression}\n    "
