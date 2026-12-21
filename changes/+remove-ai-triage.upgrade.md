@@ -1,0 +1,1 @@
+Remove `--triage` from scan commands. ModelAudit no longer sends README or model-card text and findings to OpenAI or prints advisory classifications on stderr. It ignores `OPENAI_API_KEY` and `MODELAUDIT_TRIAGE_MODEL` for scans. Existing `--no-triage` commands still work. Review static findings in the usual text, JSON or SARIF report.

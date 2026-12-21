@@ -6,12 +6,14 @@ import logging
 import os
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
 from modelaudit.finding_identity import finding_identity, preserve_finding_identity
 from modelaudit.models import (
+    FileMetadataModel,
+    MLContextModel,
     ModelAuditResultModel,
     _details_have_incomplete_coverage,
     _file_metadata_reports_scanner_failure,
@@ -553,29 +555,21 @@ def add_scan_result_to_model(
     results: ModelAuditResultModel, scan_metadata: dict[str, Any], file_result: ScanResult, file_path: str
 ) -> None:
     """Add a single scan result to the aggregate results model."""
-    from .models import FileMetadataModel
-
     results.bytes_scanned += file_result.bytes_scanned
     normalize_unclassified_scan_failure(file_result)
 
-    if (
-        file_result.scanner_name
-        and file_result.scanner_name not in results.scanner_names
-        and file_result.scanner_name != "unknown"
-    ):
-        results.scanner_names.append(file_result.scanner_name)
+    results._add_scanner_name(file_result.scanner_name)
     if scan_result_has_operational_error(file_result):
         scan_metadata["has_operational_errors"] = True
 
     append_scan_records(results, file_result, file_path)
 
     if hasattr(file_result, "metadata") and file_result.metadata:
-        metadata_dict = file_metadata_for_path(file_result, file_path)
-        if "ml_context" in metadata_dict and isinstance(metadata_dict["ml_context"], dict):
-            from .models import MLContextModel
-
-            metadata_dict["ml_context"] = MLContextModel(**metadata_dict["ml_context"])
-        results.file_metadata[file_path] = FileMetadataModel(**metadata_dict)
+        metadata = file_metadata_for_path(file_result, file_path)
+        # A provider can finalize coverage reasons and hashes while resolving its ML context.
+        if "ml_context" in metadata and isinstance(metadata["ml_context"], dict):
+            metadata["ml_context"] = MLContextModel(**metadata["ml_context"])
+        results.file_metadata[file_path] = FileMetadataModel(**metadata)
 
 
 def add_issue_to_model(
@@ -887,7 +881,9 @@ def merge_scan_result(
     """Merge a ScanResult object or dict into the aggregate results model."""
     if isinstance(scan_result, ScanResult):
         file_path = scan_result.file_path if hasattr(scan_result, "file_path") else None
-        for issue in scan_result.issues:
+        issues = scan_result.issues
+        # Leave one-shot iterators intact for the aggregator's evidence snapshot.
+        for issue in () if isinstance(issues, Iterator) else issues:
             issue_details = issue.details if isinstance(issue.details, dict) else {}
             record_issue_found(
                 issue.type or "unknown_issue",
@@ -901,7 +897,9 @@ def merge_scan_result(
         results.aggregate_scan_result_direct(scan_result)
     else:
         file_path = scan_result.get("file_path")
-        for issue in scan_result.get("issues", []):
+        legacy_issues = scan_result.get("issues", [])
+        # Leave one-shot iterators intact for the aggregator's evidence snapshot.
+        for issue in () if isinstance(legacy_issues, Iterator) else legacy_issues:
             raw_issue_details = issue.get("details") if isinstance(issue, dict) else None
             issue_details = raw_issue_details if isinstance(raw_issue_details, dict) else {}
             record_issue_found(
