@@ -17,11 +17,11 @@ import unicodedata
 import zipfile
 import zlib
 from array import array
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 from io import BufferedReader, BytesIO, FileIO, StringIO
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, ClassVar, Literal, cast
@@ -97,10 +97,9 @@ _GzipTarTrailingStatus = Literal["entry_limit", "invalid", "nonzero"]
 _GZIP_TAR_STATUS_UNSET = object()
 _TORCH7_SIGNATURE_READ_BYTES = 4096
 _TORCH7_ASCII_HEADER_MAX_LINE_BYTES = 4096
+_TORCH7_ASCII_VERSION = re.compile(rb"V [+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 _LIGHTGBM_SIGNATURE_READ_BYTES = 8192
-_ONNX_MODEL_MAX_ROUTING_FIELDS = 4096
-_ONNX_GRAPH_MAX_ROUTING_FIELDS = 4096
-_ONNX_NODE_MAX_ROUTING_FIELDS = 512
+_ONNX_FIELD_LIMITS = {"model": 4096, "graph": 4096, "node": 512}
 _ONNX_MAX_ROUTING_TEXT_BYTES = 1024
 _ONNX_MODEL_FIELD_WIRE_TYPES = {
     1: 0,
@@ -325,10 +324,9 @@ _JAX_JSON_CHECKPOINT_SCANNER_SUFFIXES = frozenset({".ckpt", ".checkpoint", ".orb
 _JAX_JSON_CHECKPOINT_CONTENT_ROUTE_EXCLUDED_SUFFIXES = frozenset({".json", ".py", ".pyw"})
 # A .vocab suffix needs tokenizer content evidence and cannot preclude a renamed checkpoint.
 _JAX_JSON_CHECKPOINT_DECLARED_SUFFIXES = frozenset(get_registered_scanner_extensions()) - {".vocab"}
-_JAX_JSON_CHECKPOINT_IDENTITY_RE = re.compile(
-    r"(?<![a-z0-9])(?:jax|flax|haiku|orbax|jaxlib|arrayimpl|device_array)(?![a-z0-9])",
-    re.IGNORECASE,
-)
+_JAX_JSON_CHECKPOINT_SUFFIX = r"(?:jax|flax|haiku|orbax|jaxlib|arrayimpl|device_array)(?![a-z0-9])"
+_JAX_JSON_CHECKPOINT_SUFFIX_RE = re.compile(_JAX_JSON_CHECKPOINT_SUFFIX, re.IGNORECASE)
+_JAX_JSON_CHECKPOINT_IDENTITY_RE = re.compile(r"(?<![a-z0-9])" + _JAX_JSON_CHECKPOINT_SUFFIX, re.IGNORECASE)
 _STRUCTURED_JSON_TRAILING_READ_BYTES = 64 * 1024
 FLAX_MSGPACK_STRUCTURE_READ_BYTES = 1024 * 1024
 _FLAX_MSGPACK_ROUTING_KEYS = frozenset({"params", "opt_state", "model_state"})
@@ -901,8 +899,6 @@ class _JSONStreamContext:
     path: tuple[str, ...]
     mode: str
     pending_key: str | None = None
-    pending_route_key: str | None = None
-    skip_templates: bool = False
     seen_keys: set[str] | None = None
 
 
@@ -945,7 +941,8 @@ def _json_probe_skip_value_with_template_scan(
     depth: int = 0,
     scan_string_template_indicators: bool = True,
 ) -> int:
-    if depth > 64:
+    # Root values can open 32 containers. The innermost one must be empty.
+    if depth >= 32:
         raise _JSONProbeInvalid
 
     offset = _json_probe_skip_whitespace(probe, offset)
@@ -959,31 +956,11 @@ def _json_probe_skip_value_with_template_scan(
             state.has_template_evidence = True
         return end
 
-    if first in b"[{":
-        return _json_probe_skip_container_with_template_scan(
-            probe,
-            offset,
-            state,
-            depth=depth + 1,
-            scan_string_template_indicators=scan_string_template_indicators,
-        )
-
-    next_offset = _json_probe_skip_value(probe, offset)
-    if next_offset is None:
-        raise _JSONProbeIncomplete
-    return next_offset
-
-
-def _json_probe_skip_container_with_template_scan(
-    probe: bytes,
-    offset: int,
-    state: _HFTokenizerJSONProbeState,
-    *,
-    depth: int,
-    scan_string_template_indicators: bool,
-) -> int:
-    if depth > 64:
-        raise _JSONProbeInvalid
+    if first not in b"[{":
+        next_offset = _json_probe_skip_primitive(probe, offset)
+        if next_offset is None:
+            raise _JSONProbeIncomplete
+        return next_offset
 
     is_object = probe[offset] == ord("{")
     closing = ord("}") if is_object else ord("]")
@@ -1073,33 +1050,19 @@ def _hf_tokenizer_probe_model_object(
             model_type = _json_probe_decode_string(probe, value_offset, value_end)
             model_type_value = model_type in _HF_TOKENIZER_MODEL_TYPES
 
-        if key in _HF_TOKENIZER_MODEL_TOKEN_DATA_KEYS:
+        token_data = key in _HF_TOKENIZER_MODEL_TOKEN_DATA_KEYS
+        if token_data:
             if probe[value_offset] not in {ord("{"), ord("[")}:
                 raise _JSONProbeInvalid
             if key == "vocab":
                 saw_vocab = True
-            try:
-                next_offset = _json_probe_skip_value_with_template_scan(
-                    probe,
-                    value_offset,
-                    state,
-                    depth=1,
-                    scan_string_template_indicators=False,
-                )
-            except _JSONProbeIncomplete:
-                state.incomplete_model_member_key = key
-                return None, saw_model_type and saw_vocab
-        else:
-            try:
-                next_offset = _json_probe_skip_value_with_template_scan(
-                    probe,
-                    value_offset,
-                    state,
-                    depth=1,
-                )
-            except _JSONProbeIncomplete:
-                state.incomplete_model_member_key = key
-                return None, saw_model_type and saw_vocab
+        try:
+            next_offset = _json_probe_skip_value_with_template_scan(
+                probe, value_offset, state, scan_string_template_indicators=not token_data
+            )
+        except _JSONProbeIncomplete:
+            state.incomplete_model_member_key = key
+            return None, saw_model_type and saw_vocab
         if key == "type":
             saw_model_type = model_type_value
 
@@ -1190,6 +1153,121 @@ def _hf_tokenizer_stream_path_skips_templates(path: tuple[str, ...]) -> bool:
     )
 
 
+_ROUTE_DELIMITER = re.compile(rb"[,}\] \t\r\n]")
+
+
+@dataclass
+class _RouteReader:
+    """A bounded cursor. Strings can be arbitrarily longer than a read."""
+
+    stream: BinaryIO
+    remaining: int
+    chunk: bytes = b""
+    pos: int = 0
+
+    def refill(self) -> None:
+        if self.remaining <= 0:
+            raise _JSONProbeIncomplete
+        chunk = self.stream.read(min(_HF_TOKENIZER_STREAM_CHUNK_BYTES, self.remaining))
+        if not chunk:
+            raise _JSONProbeIncomplete
+        self.pos = len(_UTF8_BOM) if not self.chunk and chunk.startswith(_UTF8_BOM) else 0
+        self.chunk = chunk
+        self.remaining -= len(chunk)
+
+    def skip_primitive(self) -> None:
+        """Leave the next value delimiter for the container parser."""
+        while not (delimiter := _ROUTE_DELIMITER.search(self.chunk, self.pos)):
+            self.refill()
+        self.pos = delimiter.start()
+
+    def string_parts(self) -> Iterator[bytes]:
+        """Yield raw content up to the unescaped closing quote, including partial escapes."""
+        escaped = False
+        while True:
+            if self.pos == len(self.chunk):
+                self.refill()
+            start = self.pos
+            end = min(len(self.chunk), start + 4096)
+            if escaped:
+                self.pos += 1
+            while match := _MXNET_STRING_PART.match(self.chunk, self.pos, end):
+                self.pos = match.end()
+            if self.pos < end and self.chunk[self.pos] == ord('"'):
+                yield self.chunk[start : self.pos]
+                self.pos += 1
+                return
+            escaped = self.pos < end
+            self.pos = end
+            yield self.chunk[start:end]
+
+
+def _route_key(parts: Iterator[bytes], *, capture: bool) -> str | None:
+    raw = bytearray(b'"')
+    for part in parts:
+        if capture:
+            capture = len(raw) + len(part) < _HF_TOKENIZER_STREAM_MAX_KEY_BYTES
+            if capture:
+                raw.extend(part)
+    if not capture:
+        return None
+    raw.append(ord('"'))
+    return _json_probe_decode_string(bytes(raw), 0, len(raw))
+
+
+def _route_jax_text(parts: Iterator[bytes]) -> Iterator[str]:
+    """Decode complete runs and escapes. Carry at most one partial code point or escape."""
+    pending = b""
+    for part in parts:
+        pieces = []
+        data = pending + part
+        pos = 0
+        while match := _JSON_STRING_PART.match(data, pos):
+            raw = match.group()
+            if raw.startswith(b"\\"):
+                pieces.append(
+                    chr(int(raw[2:], 16)) if raw[1] == ord("u") else _JSON_SIMPLE_ESCAPE_DECODED_CHARS[raw[1]]
+                )
+                pos = match.end()
+            else:
+                text, consumed = codecs.utf_8_decode(raw, "strict", match.end() < len(data))
+                pieces.append(text)
+                pos += consumed
+                if consumed < len(raw):
+                    break
+        # A split six-byte Unicode escape may lack its last digit.
+        if len(data) - pos > 5:
+            raise _JSONProbeInvalid
+        pending = data[pos:]
+        yield "".join(pieces)
+    if pending:
+        raise _JSONProbeInvalid
+    yield '"'
+
+
+def _route_has_jax_identity(parts: Iterator[bytes]) -> bool:
+    tail = ""
+    found = False
+    try:
+        for text in _route_jax_text(parts):
+            if found or not text:
+                continue  # Keep validating the remainder of a positive string.
+            combined = tail + text
+            # Preserve the original sliding window. Every position that leaves
+            # its 64-character tail was once tested with no preceding character.
+            width = _HF_TOKENIZER_STREAM_DECODED_TAIL_CHARS
+            suffix = _JAX_JSON_CHECKPOINT_SUFFIX_RE.search(combined) if len(combined) > width else None
+            found = _decoded_tail_has_complete_jax_identity(combined) or (
+                suffix is not None and suffix.start() < len(combined) - width
+            )
+            tail = combined[-width:]
+    except (UnicodeDecodeError, _JSONProbeInvalid):
+        for _ in parts:
+            pass
+        return False
+    return found
+
+
 def _hf_tokenizer_stream_has_structural_route_key(
     file_path: Path | BinaryIO,
     keys: frozenset[str],
@@ -1198,303 +1276,119 @@ def _hf_tokenizer_stream_has_structural_route_key(
     parent_path: tuple[str, ...] = (),
     read_limit: int | None = None,
 ) -> bool:
-    """Return whether a bounded-memory structural scan finds tokenizer route evidence."""
-    scan_template_values = bool(keys & _HF_TOKENIZER_TEMPLATE_KEYS) and not require_jax_identity_value
-    stack: list[_JSONStreamContext] = []
-    in_string = False
-    string_is_key = False
-    string_skip_templates = False
-    string_route_key: str | None = None
-    string_key_bytes = bytearray()
-    string_value_bytes = bytearray()
-    string_tail = b""
-    string_jax_identity_tail = ""
-    string_jax_unicode_escape: bytearray | None = None
-    string_jax_utf8_decoder: codecs.IncrementalDecoder | None = None
-    string_jax_escape_pending = False
-    string_jax_decode_invalid = False
-    string_value_has_jax_identity = False
-    escaped = False
-    in_primitive = False
-    primitive_done = False
-
-    def current_value_path() -> tuple[str, ...]:
-        if not stack:
-            return ()
-        context = stack[-1]
-        if context.kind == "object" and context.mode == "value" and context.pending_key is not None:
-            return (*context.path, context.pending_key)
-        return context.path
-
-    def current_value_skips_templates() -> bool:
-        inherited = bool(stack and stack[-1].skip_templates)
-        path = current_value_path()
-        return inherited or _hf_tokenizer_stream_path_skips_templates(path)
-
-    def mark_value_complete() -> None:
-        if not stack:
-            return
-        context = stack[-1]
-        context.mode = "after_value"
-        context.pending_key = None
-        context.pending_route_key = None
-
-    def push_context(kind: str) -> None:
-        path = current_value_path()
-        stack.append(
-            _JSONStreamContext(
-                kind=kind,
-                path=path,
-                mode="key" if kind == "object" else "value",
-                skip_templates=current_value_skips_templates(),
-            )
-        )
-
-    def append_jax_identity_text(text: str) -> None:
-        nonlocal string_jax_identity_tail, string_value_has_jax_identity
-        if not text:
-            return
-        combined_identity = string_jax_identity_tail + text
-        if _decoded_tail_has_complete_jax_identity(combined_identity):
-            string_value_has_jax_identity = True
-        string_jax_identity_tail = combined_identity[-_HF_TOKENIZER_STREAM_DECODED_TAIL_CHARS:]
-
-    def jax_identity_utf8_boundary_is_clean() -> bool:
-        nonlocal string_jax_decode_invalid
-        if string_jax_utf8_decoder is None:
-            string_jax_decode_invalid = True
-            return False
-        if string_jax_utf8_decoder.getstate()[0]:
-            string_jax_decode_invalid = True
-            return False
-        return True
-
-    def feed_jax_identity_byte(byte: int) -> None:
-        nonlocal string_jax_decode_invalid, string_jax_escape_pending, string_jax_unicode_escape
-        if string_jax_decode_invalid:
-            return
-        if string_jax_unicode_escape is not None:
-            if byte not in _JSON_HEX_BYTES:
-                string_jax_decode_invalid = True
-                return
-            string_jax_unicode_escape.append(byte)
-            if len(string_jax_unicode_escape) == 4:
-                append_jax_identity_text(chr(int(bytes(string_jax_unicode_escape), 16)))
-                string_jax_unicode_escape = None
-            return
-        if string_jax_escape_pending:
-            string_jax_escape_pending = False
-            if byte == ord("u"):
-                string_jax_unicode_escape = bytearray()
-                return
-            decoded_char = _JSON_SIMPLE_ESCAPE_DECODED_CHARS.get(byte)
-            if decoded_char is None:
-                string_jax_decode_invalid = True
-                return
-            append_jax_identity_text(decoded_char)
-            return
-        if byte == ord("\\"):
-            if jax_identity_utf8_boundary_is_clean():
-                string_jax_escape_pending = True
-            return
-        if byte < 0x20 or string_jax_utf8_decoder is None:
-            string_jax_decode_invalid = True
-            return
-        try:
-            append_jax_identity_text(string_jax_utf8_decoder.decode(bytes((byte,)), final=False))
-        except UnicodeDecodeError:
-            string_jax_decode_invalid = True
-
-    def finish_jax_identity_string() -> None:
-        nonlocal string_jax_decode_invalid, string_value_has_jax_identity
-        if string_jax_decode_invalid or string_jax_escape_pending or string_jax_unicode_escape is not None:
-            string_jax_decode_invalid = True
-            return
-        if string_jax_utf8_decoder is not None:
-            try:
-                append_jax_identity_text(string_jax_utf8_decoder.decode(b"", final=True))
-            except UnicodeDecodeError:
-                string_jax_decode_invalid = True
-                return
-        if _decoded_tail_has_complete_jax_identity(f'{string_jax_identity_tail}"'):
-            string_value_has_jax_identity = True
-
-    def handle_structural_byte(byte: int) -> None:
-        nonlocal in_primitive, primitive_done
-        if byte in b" \t\r\n":
-            return
-        if byte == ord("{"):
-            push_context("object")
-            return
-        if byte == ord("["):
-            push_context("array")
-            return
-        if byte in {ord("}"), ord("]")}:
-            if stack:
-                stack.pop()
-                mark_value_complete()
-            return
-        if not stack:
-            return
-        context = stack[-1]
-        if byte == ord(":"):
-            if context.kind == "object" and context.mode == "colon":
-                context.mode = "value"
-            return
-        if byte == ord(","):
-            if context.kind == "object" and context.mode == "after_value":
-                context.mode = "key"
-                context.pending_key = None
-            elif context.kind == "array" and context.mode == "after_value":
-                context.mode = "value"
-            return
-        if (context.kind == "object" and context.mode == "value") or (
-            context.kind == "array" and context.mode == "value"
-        ):
-            in_primitive = True
-            primitive_done = False
-
+    """Probe selected keys without building a parse tree or copying every enclosing path."""
+    templates = bool(keys & _HF_TOKENIZER_TEMPLATE_KEYS) and not require_jax_identity_value
+    # All containers resume in the same after-value state. Only the prefix
+    # that distinguishes a parent match and the first two template keys matter.
+    stack = bytearray()
+    prefix_limit = max(2, len(parent_path) + 1)
+    path: tuple[str, ...] = ()
+    depths: list[int] = []
+    pending: str | None = None
+    skip_string = False
+    mode = "after"
     try:
         budget = TOKENIZER_JSON_ROUTING_STREAM_READ_BYTES if read_limit is None else read_limit
         with file_path.open("rb") if isinstance(file_path, Path) else nullcontext(file_path) as stream:
-            first_chunk = True
-            bytes_read = 0
-            while bytes_read < budget:
-                remaining = budget - bytes_read
-                chunk = stream.read(min(_HF_TOKENIZER_STREAM_CHUNK_BYTES, remaining))
-                if not chunk:
+            reader = _RouteReader(stream, budget)
+            while True:
+                if reader.pos == len(reader.chunk):
+                    reader.refill()
+                    continue
+                byte = reader.chunk[reader.pos]
+                reader.pos += 1
+                if byte in b" \t\r\n":
+                    continue
+                if mode == "separator" and byte not in b",}]":
                     return False
-                bytes_read += len(chunk)
-                if first_chunk:
-                    first_chunk = False
-                    if chunk.startswith(_UTF8_BOM):
-                        chunk = chunk[len(_UTF8_BOM) :]
-                for byte in chunk:
-                    if in_string:
-                        if string_is_key and len(string_key_bytes) <= _HF_TOKENIZER_STREAM_MAX_KEY_BYTES:
-                            string_key_bytes.append(byte)
-                        if (
-                            not string_is_key
-                            and string_route_key is not None
-                            and len(string_value_bytes) <= _HF_TOKENIZER_STREAM_MAX_KEY_BYTES
-                        ):
-                            string_value_bytes.append(byte)
-                        if not string_is_key and string_route_key in _JAX_JSON_CHECKPOINT_IDENTITY_KEYS:
-                            if byte == ord('"') and not escaped:
-                                finish_jax_identity_string()
-                            else:
-                                feed_jax_identity_byte(byte)
-                        if scan_template_values and not string_is_key and not string_skip_templates:
-                            string_tail = (string_tail + bytes((byte,)))[-_TEMPLATE_WINDOW:]
-                            if _JSON_PROBE_TEMPLATE_RE.search(string_tail):
-                                return True
-                        if escaped:
-                            escaped = False
-                            continue
-                        if byte == ord("\\"):
-                            escaped = True
-                            continue
-                        if byte != ord('"'):
-                            continue
-
-                        in_string = False
-                        if string_is_key:
-                            key_bytes = bytes(string_key_bytes)
-                            key = (
-                                _json_probe_decode_string(key_bytes, 0, len(key_bytes))
-                                if len(key_bytes) <= _HF_TOKENIZER_STREAM_MAX_KEY_BYTES
-                                else None
-                            )
-                            context = stack[-1] if stack else None
-                            if context and context.kind == "object" and context.mode == "key":
-                                route_key_is_template = key in _HF_TOKENIZER_TEMPLATE_KEYS
-                                parent_matches = context.path == parent_path and (
-                                    not parent_path or len(stack) == len(parent_path) + 1
-                                )
-                                if (
-                                    route_key_is_template
-                                    and key in keys
-                                    and not require_jax_identity_value
-                                    and not context.skip_templates
-                                ):
-                                    return True
-                                if key in keys and parent_matches:
-                                    if require_jax_identity_value:
-                                        if key in _JAX_JSON_CHECKPOINT_MARKER_KEYS:
-                                            return True
-                                        if key in _JAX_JSON_CHECKPOINT_IDENTITY_KEYS:
-                                            context.pending_route_key = key
-                                    else:
-                                        return True
-                                context.pending_key = key
-                                context.mode = "colon"
-                        else:
-                            if string_route_key in _JAX_JSON_CHECKPOINT_IDENTITY_KEYS:
-                                if string_value_has_jax_identity and not string_jax_decode_invalid:
-                                    return True
-                                value_bytes = bytes(string_value_bytes)
-                                value = (
-                                    _json_probe_decode_string(value_bytes, 0, len(value_bytes))
-                                    if len(value_bytes) <= _HF_TOKENIZER_STREAM_MAX_KEY_BYTES
-                                    else None
-                                )
-                                if value and _JAX_JSON_CHECKPOINT_IDENTITY_RE.search(value):
-                                    return True
-                            mark_value_complete()
-                        continue
-
-                    if in_primitive:
-                        if byte in b" \t\r\n":
-                            primitive_done = True
-                            continue
-                        if byte in b",}]":
-                            in_primitive = False
-                            primitive_done = False
-                            mark_value_complete()
-                            handle_structural_byte(byte)
-                            continue
-                        if primitive_done:
-                            return False
-                        continue
-
-                    context = stack[-1] if stack else None
-                    if byte == ord('"') and (
-                        context is None
-                        or (context.kind == "object" and context.mode in {"key", "value"})
-                        or (context.kind == "array" and context.mode == "value")
-                    ):
-                        in_string = True
-                        escaped = False
-                        string_is_key = bool(context and context.kind == "object" and context.mode == "key")
-                        string_skip_templates = current_value_skips_templates()
-                        string_route_key = (
-                            context.pending_route_key
-                            if context and context.kind == "object" and context.mode == "value"
-                            else None
-                        )
-                        string_key_bytes = bytearray(b'"') if string_is_key else bytearray()
-                        string_value_bytes = bytearray(b'"') if string_route_key is not None else bytearray()
-                        string_tail = b""
-                        string_jax_identity_tail = ""
-                        string_jax_unicode_escape = None
-                        string_jax_utf8_decoder = (
-                            codecs.getincrementaldecoder("utf-8")("strict")
-                            if string_route_key in _JAX_JSON_CHECKPOINT_IDENTITY_KEYS
-                            else None
-                        )
-                        string_jax_escape_pending = False
-                        string_jax_decode_invalid = False
-                        string_value_has_jax_identity = False
-                        continue
-
-                    handle_structural_byte(byte)
+                if byte in b"[{":
+                    if mode == "value" and pending is not None and len(path) < prefix_limit:
+                        path = (*path, pending)
+                        depths.append(len(stack))
+                    stack.append(byte)
                     if parent_path and len(stack) > MAX_JSON_NESTING_DEPTH:
                         return True
-            return not (
-                scan_template_values and (string_skip_templates or any(context.skip_templates for context in stack))
-            )
+                    pending = None
+                    mode = "key" if byte == ord("{") else "value"
+                elif byte in b"]}":
+                    if stack:
+                        stack.pop()
+                        if depths and depths[-1] == len(stack):
+                            depths.pop()
+                            path = path[:-1]
+                    mode = "after"
+                    pending = None
+                elif byte == ord(","):
+                    if stack and mode in {"after", "separator"}:
+                        mode = "key" if stack[-1] == ord("{") else "value"
+                elif byte == ord(":"):
+                    if mode == "colon":
+                        mode = "value"
+                elif byte == ord('"') and (not stack or mode in {"key", "value"}):
+                    parts = reader.string_parts()
+                    current = (*path, pending) if pending is not None else path
+                    skip_string = _hf_tokenizer_stream_path_skips_templates(current)
+                    at_parent = path == parent_path and (not parent_path or len(stack) == len(parent_path) + 1)
+                    if mode == "key":
+                        # Token spellings inside a known vocabulary cannot select a route.
+                        capture = len(path) < prefix_limit or (templates and not skip_string)
+                        pending = _route_key(parts, capture=capture)
+                        mode = "colon"
+                        if pending in keys:
+                            if templates and not skip_string and pending in _HF_TOKENIZER_TEMPLATE_KEYS:
+                                return True
+                            if at_parent and (
+                                not require_jax_identity_value or pending in _JAX_JSON_CHECKPOINT_MARKER_KEYS
+                            ):
+                                return True
+                        continue
+                    if (
+                        require_jax_identity_value
+                        and at_parent
+                        and pending in keys
+                        and pending in _JAX_JSON_CHECKPOINT_IDENTITY_KEYS
+                    ):
+                        if _route_has_jax_identity(parts):
+                            return True
+                    else:
+                        tail = b""
+                        for part in parts:
+                            if templates and not skip_string:
+                                raw = tail + part
+                                if _JSON_PROBE_TEMPLATE_RE.search(raw):
+                                    return True
+                                tail = raw[-_TEMPLATE_WINDOW:]
+                    mode = "after"
+                    pending = None
+                elif mode == "value":
+                    reader.skip_primitive()
+                    mode = "separator"
+                    pending = None
+    except _JSONProbeIncomplete:
+        # Exhausting the budget is ambiguous. Genuine EOF and read errors are not.
+        return reader.remaining <= 0 and not (
+            templates and (skip_string or _hf_tokenizer_stream_path_skips_templates(path))
+        )
     except OSError:
         return False
+
+
+def _hf_tokenizer_object_prefix(file_path: Path, budget: int) -> tuple[int, bytes, int] | None:
+    """Return the file size, bounded sample and first root member offset."""
+    try:
+        if not file_path.is_file():
+            return None
+        file_size = file_path.stat().st_size
+        if file_size < 4:
+            return None
+        with file_path.open("rb") as stream:
+            probe = stream.read(min(file_size, budget))
+    except OSError:
+        return None
+    offset = _json_probe_skip_whitespace(probe, len(_UTF8_BOM) if probe.startswith(_UTF8_BOM) else 0)
+    if offset >= len(probe) or probe[offset] != ord("{"):
+        return None
+    return file_size, probe, offset + 1
 
 
 def _hf_tokenizer_json_has_decoded_route_evidence(
@@ -1508,43 +1402,33 @@ def _hf_tokenizer_json_has_decoded_route_evidence(
     file_path = Path(path)
     if not _is_hf_tokenizer_json_route_candidate_path(file_path):
         return False
-    try:
-        if not file_path.is_file():
-            return False
-        file_size = file_path.stat().st_size
-        if file_size < 4:
-            return False
-        read_size = min(
-            file_size,
-            max(TOKENIZER_JSON_ROUTING_READ_BYTES, TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES),
-        )
-        probe = read_magic_bytes(str(file_path), read_size)
-    except OSError:
+    prefix = _hf_tokenizer_object_prefix(
+        file_path, max(TOKENIZER_JSON_ROUTING_READ_BYTES, TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES)
+    )
+    if prefix is None:
         return False
-
+    file_size, probe, offset = prefix
     sample_is_prefix = file_size > len(probe)
-    probe = probe[len(_UTF8_BOM) :] if probe.startswith(_UTF8_BOM) else probe
-    offset = _json_probe_skip_whitespace(probe, 0)
-    if offset >= len(probe) or probe[offset] != ord("{"):
-        return False
 
-    offset += 1
+    def suffix_matches(*, any_value: bool = False, vocab_array: bool = False) -> bool:
+        return _hf_tokenizer_suffix_has_structural_route_key(
+            file_path,
+            file_size,
+            keys,
+            allow_after_any_value=any_value,
+            allow_after_vocab_array=vocab_array,
+            require_jax_identity_value=require_jax_identity_value,
+        )
+
     while offset < len(probe):
         offset = _json_probe_skip_whitespace(probe, offset)
-        if offset >= len(probe) or probe[offset] == ord("}"):
-            return False
-        if probe[offset] != ord('"'):
+        if offset >= len(probe) or probe[offset] != ord('"'):
             return False
 
         key_start = offset
         key_end = _json_probe_skip_string(probe, offset)
         if key_end is None:
-            return _hf_tokenizer_suffix_has_structural_route_key(
-                file_path,
-                file_size,
-                keys,
-                require_jax_identity_value=require_jax_identity_value,
-            )
+            return suffix_matches()
         key = _json_probe_decode_string(probe, key_start, key_end)
         if key is None:
             return False
@@ -1555,15 +1439,9 @@ def _hf_tokenizer_json_has_decoded_route_evidence(
         if offset >= len(probe) or probe[offset] != ord(":"):
             return False
         value_offset = _json_probe_skip_whitespace(probe, offset + 1)
+        nested_model = scan_nested_templates and key == "model"
         if value_offset >= len(probe):
-            return _hf_tokenizer_suffix_has_structural_route_key(
-                file_path,
-                file_size,
-                keys,
-                allow_after_any_value=key != "model",
-                allow_after_vocab_array=scan_nested_templates and key == "model",
-                require_jax_identity_value=require_jax_identity_value,
-            )
+            return suffix_matches(any_value=key != "model", vocab_array=nested_model)
         if key in keys and require_jax_identity_value:
             if key in _JAX_JSON_CHECKPOINT_MARKER_KEYS:
                 return True
@@ -1580,60 +1458,30 @@ def _hf_tokenizer_json_has_decoded_route_evidence(
                         probe,
                         value_offset,
                         state,
-                        depth=1,
                         scan_string_template_indicators=key not in _HF_TOKENIZER_ROOT_TOKEN_DATA_KEYS,
                     )
             except (_JSONProbeIncomplete, _JSONProbeInvalid):
-                model_member_key = state.incomplete_model_member_key if key == "model" else None
-                return sample_is_prefix and _hf_tokenizer_suffix_has_structural_route_key(
-                    file_path,
-                    file_size,
-                    keys,
-                    allow_after_any_value=key != "model"
-                    or (scan_nested_templates and key == "model" and model_member_key not in {None, "vocab"}),
-                    allow_after_vocab_array=scan_nested_templates and key == "model" and model_member_key == "vocab",
-                    require_jax_identity_value=require_jax_identity_value,
-                )
-            if state.has_template_evidence:
-                return True
+                next_offset = None
+            else:
+                if state.has_template_evidence:
+                    return True
             if next_offset is None:
-                model_member_key = state.incomplete_model_member_key if key == "model" else None
-                return sample_is_prefix and _hf_tokenizer_suffix_has_structural_route_key(
-                    file_path,
-                    file_size,
-                    keys,
-                    allow_after_any_value=key != "model"
-                    or (scan_nested_templates and key == "model" and model_member_key not in {None, "vocab"}),
-                    allow_after_vocab_array=scan_nested_templates and key == "model" and model_member_key == "vocab",
-                    require_jax_identity_value=require_jax_identity_value,
+                # Only a cut inside the model vocab admits a closing array.
+                member = state.incomplete_model_member_key if nested_model else None
+                return sample_is_prefix and suffix_matches(
+                    any_value=key != "model" or member not in {None, "vocab"}, vocab_array=member == "vocab"
                 )
         else:
             next_offset = _json_probe_skip_value(probe, value_offset)
             if next_offset is None:
-                return sample_is_prefix and _hf_tokenizer_suffix_has_structural_route_key(
-                    file_path,
-                    file_size,
-                    keys,
-                    allow_after_any_value=key != "model",
-                    require_jax_identity_value=require_jax_identity_value,
-                )
+                return sample_is_prefix and suffix_matches(any_value=key != "model")
 
         offset = _json_probe_skip_whitespace(probe, next_offset)
         if offset >= len(probe):
-            return sample_is_prefix and _hf_tokenizer_suffix_has_structural_route_key(
-                file_path,
-                file_size,
-                keys,
-                allow_after_any_value=key != "model",
-                allow_after_vocab_array=scan_nested_templates and key == "model",
-                require_jax_identity_value=require_jax_identity_value,
-            )
-        if probe[offset] == ord(","):
-            offset += 1
-            continue
-        if probe[offset] == ord("}"):
+            return sample_is_prefix and suffix_matches(any_value=key != "model", vocab_array=nested_model)
+        if probe[offset] != ord(","):
             return False
-        return False
+        offset += 1
 
     return False
 
@@ -1646,109 +1494,90 @@ def _is_hf_tokenizer_json_route_candidate_path(file_path: Path) -> bool:
     return file_path.name.lower() in _HF_TOKENIZER_JSON_ROUTE_FILENAMES
 
 
-def _malformed_hf_tokenizer_json_has_schema_evidence(
-    path: str | Path,
-    *,
-    accept_complete_prefix: bool = False,
-    complete_prefix_only: bool = False,
+def _hf_tokenizer_schema_matches(
+    file_path: Path, *, check: Literal["ownership", "malformed", "ambiguous", "complete_prefix"]
 ) -> bool:
-    """Return whether exact tokenizer.json has tokenizer evidence but malformed JSON."""
-    file_path = Path(path)
+    """Walk the root once per probe. Only ownership requires a full, conflict-free schema."""
     if not _is_hf_tokenizer_json_schema_path(file_path):
         return False
-    try:
-        if not file_path.is_file():
-            return False
-        file_size = file_path.stat().st_size
-        if file_size < 4:
-            return False
-        read_size = min(file_size, TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES)
-        probe = read_magic_bytes(str(file_path), read_size)
-    except OSError:
+    prefix = _hf_tokenizer_object_prefix(file_path, TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES)
+    if prefix is None:
         return False
-
+    file_size, probe, offset = prefix
     sample_is_prefix = file_size > len(probe)
-    probe = probe[len(_UTF8_BOM) :] if probe.startswith(_UTF8_BOM) else probe
-    offset = _json_probe_skip_whitespace(probe, 0)
-    if offset >= len(probe) or probe[offset] != ord("{"):
-        return False
-
+    ownership = check == "ownership"
     root_keys: set[str] = set()
     saw_model_key = False
     saw_model_schema = False
     state = _HFTokenizerJSONProbeState()
 
-    def has_tokenizer_root_evidence() -> bool:
-        return saw_model_schema or saw_model_key or root_keys >= _HF_TOKENIZER_ROOT_KEYS
+    def incomplete() -> bool:
+        return check in {"malformed", "ambiguous"} and (saw_model_key or root_keys >= _HF_TOKENIZER_ROOT_KEYS)
 
-    def incomplete_schema_evidence() -> bool:
-        return not complete_prefix_only and has_tokenizer_root_evidence()
-
-    offset += 1
-    while offset < len(probe):
+    while True:
         offset = _json_probe_skip_whitespace(probe, offset)
         if offset >= len(probe):
-            return sample_is_prefix and incomplete_schema_evidence()
+            return sample_is_prefix and incomplete()
         if probe[offset] == ord("}"):
-            return has_tokenizer_root_evidence() and (
+            if ownership:
+                return (
+                    not sample_is_prefix
+                    and saw_model_schema
+                    and root_keys >= _HF_TOKENIZER_ROOT_KEYS
+                    and _json_probe_has_only_trailing_whitespace(probe, offset + 1)
+                )
+            return (saw_model_key or root_keys >= _HF_TOKENIZER_ROOT_KEYS) and (
                 not _json_probe_has_only_trailing_whitespace(probe, offset + 1)
-                or (accept_complete_prefix and sample_is_prefix)
+                or (check != "malformed" and sample_is_prefix)
             )
-        if probe[offset] != ord('"'):
-            return incomplete_schema_evidence()
 
-        key_start = offset
         key_end = _json_probe_skip_string(probe, offset)
         if key_end is None:
-            return incomplete_schema_evidence()
-        key = _json_probe_decode_string(probe, key_start, key_end)
+            return incomplete()
+        key = _json_probe_decode_string(probe, offset, key_end)
         if key is None:
-            return incomplete_schema_evidence()
-
+            return incomplete()
         offset = _json_probe_skip_whitespace(probe, key_end)
         if offset >= len(probe) or probe[offset] != ord(":"):
-            return incomplete_schema_evidence()
+            return incomplete()
         value_offset = _json_probe_skip_whitespace(probe, offset + 1)
         if value_offset >= len(probe):
-            return sample_is_prefix and incomplete_schema_evidence()
+            return sample_is_prefix and incomplete()
 
+        if ownership and (
+            key in _MXNET_SYMBOL_ROOT_KEYS
+            or key == "learner"
+            or key in _HF_TOKENIZER_TEMPLATE_KEYS
+            or key in _JAX_JSON_CHECKPOINT_MARKER_KEYS
+            or _json_probe_root_string_value_has_jax_identity(probe, key, value_offset)
+        ):
+            return False
         if key in _HF_TOKENIZER_ROOT_KEYS:
             root_keys.add(key)
-        if key == "model":
-            saw_model_key = True
-            try:
+        try:
+            if key == "model":
+                saw_model_key = True
                 next_offset, model_schema = _hf_tokenizer_probe_model_object(probe, value_offset, state)
-            except (_JSONProbeIncomplete, _JSONProbeInvalid):
-                return incomplete_schema_evidence()
-            saw_model_schema = saw_model_schema or model_schema
-            if next_offset is None:
-                return sample_is_prefix and incomplete_schema_evidence()
-        else:
-            try:
+                saw_model_schema = saw_model_schema or model_schema
+                if next_offset is None:
+                    return sample_is_prefix and incomplete()
+            else:
                 next_offset = _json_probe_skip_value_with_template_scan(
                     probe,
                     value_offset,
                     state,
-                    depth=1,
                     scan_string_template_indicators=key not in _HF_TOKENIZER_ROOT_TOKEN_DATA_KEYS,
                 )
-            except (_JSONProbeIncomplete, _JSONProbeInvalid):
-                return incomplete_schema_evidence()
+        except (_JSONProbeIncomplete, _JSONProbeInvalid):
+            return incomplete()
+        if ownership and state.has_template_evidence:
+            return False
 
         offset = _json_probe_skip_whitespace(probe, next_offset)
-        if offset >= len(probe):
-            return sample_is_prefix and incomplete_schema_evidence()
-        if probe[offset] == ord(","):
+        if offset < len(probe) and probe[offset] != ord("}"):
+            if probe[offset] != ord(","):
+                return incomplete()
             offset += 1
-            continue
-        if probe[offset] == ord("}"):
-            return has_tokenizer_root_evidence() and (
-                not _json_probe_has_only_trailing_whitespace(probe, offset + 1)
-                or (accept_complete_prefix and sample_is_prefix)
-            )
-        return incomplete_schema_evidence()
-
-    return sample_is_prefix and incomplete_schema_evidence()
 
 
 def _hf_tokenizer_json_ownership_is_inconclusive(path: str | Path) -> bool:
@@ -1764,10 +1593,8 @@ def _hf_tokenizer_json_ownership_is_inconclusive(path: str | Path) -> bool:
             return False
     except OSError:
         return False
-    return _malformed_hf_tokenizer_json_has_schema_evidence(
-        file_path,
-        accept_complete_prefix=True,
-        complete_prefix_only=file_size <= TOKENIZER_JSON_EOF_PROOF_READ_BYTES,
+    return _hf_tokenizer_schema_matches(
+        file_path, check="complete_prefix" if file_size <= TOKENIZER_JSON_EOF_PROOF_READ_BYTES else "ambiguous"
     )
 
 
@@ -2329,118 +2156,9 @@ def is_huggingface_tokenizer_json_file(path: str | Path) -> bool:
         return _hf_tokenizer_json_eof_proves_ownership(file_path)
     if not _is_hf_tokenizer_json_schema_path(file_path):
         return False
-    if _hf_tokenizer_json_eof_proves_ownership(file_path):
-        return True
-    try:
-        if not file_path.is_file():
-            return False
-        file_size = file_path.stat().st_size
-        if file_size < 4:
-            return False
-        read_size = min(file_size, TOKENIZER_JSON_ROUTING_STRUCTURE_READ_BYTES)
-        probe = read_magic_bytes(str(file_path), read_size)
-    except OSError:
-        return False
-
-    sample_is_prefix = file_size > len(probe)
-    probe = probe[len(_UTF8_BOM) :] if probe.startswith(_UTF8_BOM) else probe
-    offset = _json_probe_skip_whitespace(probe, 0)
-    if offset >= len(probe) or probe[offset] != ord("{"):
-        return False
-
-    root_keys: set[str] = set()
-    saw_model_schema = False
-    state = _HFTokenizerJSONProbeState()
-    offset += 1
-    while offset < len(probe):
-        offset = _json_probe_skip_whitespace(probe, offset)
-        if offset >= len(probe):
-            return False
-        if probe[offset] == ord("}"):
-            return (
-                not sample_is_prefix
-                and root_keys >= _HF_TOKENIZER_ROOT_KEYS
-                and saw_model_schema
-                and not state.has_template_evidence
-                and _json_probe_has_only_trailing_whitespace(
-                    probe,
-                    offset + 1,
-                )
-            )
-        if probe[offset] != ord('"'):
-            return False
-
-        key_start = offset
-        key_end = _json_probe_skip_string(probe, offset)
-        if key_end is None:
-            return False
-        key = _json_probe_decode_string(probe, key_start, key_end)
-        if key is None:
-            return False
-
-        offset = _json_probe_skip_whitespace(probe, key_end)
-        if offset >= len(probe) or probe[offset] != ord(":"):
-            return False
-        value_offset = _json_probe_skip_whitespace(probe, offset + 1)
-        if value_offset >= len(probe):
-            return False
-
-        if (
-            key in _MXNET_SYMBOL_ROOT_KEYS
-            or key == "learner"
-            or key in _HF_TOKENIZER_TEMPLATE_KEYS
-            or key in _JAX_JSON_CHECKPOINT_MARKER_KEYS
-            or _json_probe_root_string_value_has_jax_identity(probe, key, value_offset)
-        ):
-            return False
-        if key in _HF_TOKENIZER_ROOT_KEYS:
-            root_keys.add(key)
-        if key == "model":
-            try:
-                next_offset, model_schema = _hf_tokenizer_probe_model_object(probe, value_offset, state)
-            except (_JSONProbeIncomplete, _JSONProbeInvalid):
-                return False
-            saw_model_schema = saw_model_schema or model_schema
-            if state.has_template_evidence:
-                return False
-            if next_offset is None:
-                return False
-        else:
-            try:
-                next_offset = _json_probe_skip_value_with_template_scan(
-                    probe,
-                    value_offset,
-                    state,
-                    depth=1,
-                    scan_string_template_indicators=key not in _HF_TOKENIZER_ROOT_TOKEN_DATA_KEYS,
-                )
-            except _JSONProbeIncomplete:
-                return False
-            except _JSONProbeInvalid:
-                return False
-            if state.has_template_evidence:
-                return False
-
-        offset = _json_probe_skip_whitespace(probe, next_offset)
-        if offset >= len(probe):
-            return False
-        if probe[offset] == ord(","):
-            offset += 1
-            continue
-        if probe[offset] == ord("}"):
-            return (
-                not sample_is_prefix
-                and root_keys >= _HF_TOKENIZER_ROOT_KEYS
-                and saw_model_schema
-                and not state.has_template_evidence
-                and _json_probe_has_only_trailing_whitespace(
-                    probe,
-                    offset + 1,
-                )
-            )
-        return False
-
-    return False
+    return _hf_tokenizer_json_eof_proves_ownership(file_path) or _hf_tokenizer_schema_matches(
+        file_path, check="ownership"
+    )
 
 
 def _detect_mxnet_symbol_prefix_route(
@@ -2786,7 +2504,7 @@ def _detect_content_routed_mxnet_symbol(file_path: Path, prefix: bytes) -> str |
         return None
     if not tokenizer_has_mxnet_or_xgboost and _hf_tokenizer_json_ownership_is_inconclusive(file_path):
         return TOKENIZER_JSON_ROUTING_INCONCLUSIVE_FORMAT
-    if not tokenizer_has_mxnet_or_xgboost and _malformed_hf_tokenizer_json_has_schema_evidence(file_path):
+    if not tokenizer_has_mxnet_or_xgboost and _hf_tokenizer_schema_matches(file_path, check="malformed"):
         return MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT
     if file_path.name.lower().endswith("-symbol.json"):
         # Canonical symbol names already belong to MXNetScanner; do not let a
@@ -4144,180 +3862,94 @@ def _skip_coreml_proto_group(
     return offset, fields_seen
 
 
-def _looks_like_onnx_node_proto_stream(
+def _probe_onnx_message(
     stream: BinaryIO,
     end_offset: int,
-    routing_fields_remaining: list[int],
+    routing_fields_remaining: list[int] | None = None,
+    *,
+    message: Literal["model", "graph", "node"],
 ) -> bool | None:
-    """Return whether a bounded message resembles an ONNX NodeProto, or is unresolved."""
-    fields_seen = 0
-    has_input_or_output = False
-    has_op_type = False
-    while stream.tell() < end_offset and fields_seen < _ONNX_NODE_MAX_ROUTING_FIELDS:
-        if routing_fields_remaining[0] <= 0:
-            return None
-        routing_fields_remaining[0] -= 1
-        tag = _read_proto_varint_stream(stream, end_offset)
-        if tag is None:
-            return False
-        field_number = tag >> 3
-        wire_type = tag & 0x07
-        if field_number == 0:
-            return False
-
-        if wire_type == 2 and field_number in {1, 2, 4}:
-            bounds = _read_proto_length_delimited_bounds_stream(stream, end_offset)
-            if bounds is None:
-                return False
-            length, _value_start, value_end = bounds
-            if field_number in {1, 2} and 0 < length <= _ONNX_MAX_ROUTING_TEXT_BYTES:
-                has_input_or_output = True
-            elif field_number == 4 and 0 < length <= _ONNX_MAX_ROUTING_TEXT_BYTES:
-                op_type = stream.read(length)
-                has_op_type = bool(op_type) and all(32 <= byte < 127 for byte in op_type)
-            stream.seek(value_end)
-        else:
-            skip_status = _skip_proto_stream_value(
-                stream,
-                wire_type,
-                end_offset,
-                field_number=field_number,
-                routing_fields_remaining=routing_fields_remaining,
-            )
-            if skip_status is None:
-                return None
-            if not skip_status:
-                return False
-
-        fields_seen += 1
-        if has_input_or_output and has_op_type:
-            return True
-
-    if stream.tell() < end_offset:
-        return None
-    return False
-
-
-def _looks_like_onnx_graph_proto_stream(
-    stream: BinaryIO,
-    end_offset: int,
-    routing_fields_remaining: list[int],
-) -> bool | None:
-    """Return whether a bounded message resembles an ONNX GraphProto, or is unresolved."""
-    fields_seen = 0
-    has_node = False
-    has_initializer = False
+    """Probe ModelProto → GraphProto → NodeProto with a shared field budget, including skipped groups."""
+    field_limit = _ONNX_FIELD_LIMITS[message]
+    budget = [field_limit] if routing_fields_remaining is None else routing_fields_remaining
+    has_ir_version = has_graph = False
+    has_node = has_initializer = False
     value_info_fields: set[int] = set()
+    has_input_or_output = has_op_type = False
 
-    while stream.tell() < end_offset and fields_seen < _ONNX_GRAPH_MAX_ROUTING_FIELDS:
-        if routing_fields_remaining[0] <= 0:
+    for _ in range(field_limit):
+        if stream.tell() >= end_offset:
+            break
+        if budget[0] <= 0:
             return None
-        routing_fields_remaining[0] -= 1
+        budget[0] -= 1
         tag = _read_proto_varint_stream(stream, end_offset)
-        if tag is None:
+        if tag is None or tag < 8:
             return False
-        field_number = tag >> 3
-        wire_type = tag & 0x07
-        if field_number == 0:
-            return False
-
-        if wire_type == 2:
-            bounds = _read_proto_length_delimited_bounds_stream(stream, end_offset)
-            if bounds is None:
+        number, wire = tag >> 3, tag & 7
+        if message == "model":
+            if _ONNX_MODEL_FIELD_WIRE_TYPES.get(number, wire) != wire:
                 return False
-            length, _value_start, value_end = bounds
-            if field_number == 1 and length > 0:
-                node_status = _looks_like_onnx_node_proto_stream(stream, value_end, routing_fields_remaining)
-                if node_status is None:
-                    return None
-                has_node = has_node or node_status
-            elif field_number == 5:
-                has_initializer = True
-            elif field_number in {11, 12, 13}:
-                value_info_fields.add(field_number)
-            stream.seek(value_end)
-        else:
-            skip_status = _skip_proto_stream_value(
-                stream,
-                wire_type,
-                end_offset,
-                field_number=field_number,
-                routing_fields_remaining=routing_fields_remaining,
+            if number == 1:
+                version = _read_proto_varint_stream(stream, end_offset)
+                if version is None:
+                    return False
+                has_ir_version = 0 < version <= 1000
+                if has_ir_version and has_graph:
+                    return True
+                continue
+
+        if wire != 2 or (message == "model" and number != 7) or (message == "node" and number not in {1, 2, 4}):
+            skipped = _skip_proto_stream_value(
+                stream, wire, end_offset, field_number=number, routing_fields_remaining=budget
             )
-            if skip_status is None:
-                return None
-            if not skip_status:
-                return False
+            if skipped is not True:
+                return skipped
+            continue
 
-        fields_seen += 1
-        if (has_node and value_info_fields) or len(value_info_fields) >= 2:
+        bounds = _read_proto_length_delimited_bounds_stream(stream, end_offset)
+        if bounds is None:
+            return False
+        length, _, value_end = bounds
+        if message == "model":
+            if length:
+                graph = _probe_onnx_message(stream, value_end, budget, message="graph")
+                if graph is None:
+                    return None
+                has_graph |= graph
+            matched = has_graph and has_ir_version
+        elif message == "graph":
+            if number == 1 and length:
+                node = _probe_onnx_message(stream, value_end, budget, message="node")
+                if node is None:
+                    return None
+                has_node |= node
+            elif number == 5:
+                has_initializer = True
+            elif number in {11, 12, 13}:
+                value_info_fields.add(number)
+            matched = (has_node and bool(value_info_fields)) or len(value_info_fields) >= 2
+        else:
+            if 0 < length <= _ONNX_MAX_ROUTING_TEXT_BYTES:
+                if number == 4:
+                    op_type = stream.read(length)
+                    has_op_type = bool(op_type) and all(32 <= byte < 127 for byte in op_type)
+                else:
+                    has_input_or_output = True
+            matched = has_input_or_output and has_op_type
+        stream.seek(value_end)
+        if matched:
             return True
 
+    # Initializers alone corroborate value info only after the graph probe finishes.
     if has_initializer and value_info_fields:
         return True
-    if stream.tell() < end_offset:
-        return None
-    return False
+    return None if stream.tell() < end_offset else False
 
 
-def _looks_like_onnx_model_proto_stream(stream: BinaryIO, end_offset: int) -> bool | None:
-    """Return whether a bounded message resembles an ONNX ModelProto, or is unresolved."""
-    fields_seen = 0
-    has_plausible_ir_version = False
-    has_graph = False
-    routing_fields_remaining = [_ONNX_MODEL_MAX_ROUTING_FIELDS]
-
-    while stream.tell() < end_offset and fields_seen < _ONNX_MODEL_MAX_ROUTING_FIELDS:
-        if routing_fields_remaining[0] <= 0:
-            return None
-        routing_fields_remaining[0] -= 1
-        tag = _read_proto_varint_stream(stream, end_offset)
-        if tag is None:
-            return False
-        field_number = tag >> 3
-        wire_type = tag & 0x07
-        if field_number == 0:
-            return False
-
-        if field_number == 1 and wire_type == 0:
-            ir_version = _read_proto_varint_stream(stream, end_offset)
-            if ir_version is None:
-                return False
-            has_plausible_ir_version = 0 < ir_version <= 1000
-        elif field_number == 7 and wire_type == 2:
-            bounds = _read_proto_length_delimited_bounds_stream(stream, end_offset)
-            if bounds is None:
-                return False
-            length, _value_start, value_end = bounds
-            if length > 0:
-                graph_status = _looks_like_onnx_graph_proto_stream(stream, value_end, routing_fields_remaining)
-                if graph_status is None:
-                    return None
-                has_graph = has_graph or graph_status
-            stream.seek(value_end)
-        else:
-            expected_wire_type = _ONNX_MODEL_FIELD_WIRE_TYPES.get(field_number)
-            if expected_wire_type is not None and wire_type != expected_wire_type:
-                return False
-            skip_status = _skip_proto_stream_value(
-                stream,
-                wire_type,
-                end_offset,
-                field_number=field_number,
-                routing_fields_remaining=routing_fields_remaining,
-            )
-            if skip_status is None:
-                return None
-            if not skip_status:
-                return False
-
-        fields_seen += 1
-        if has_plausible_ir_version and has_graph:
-            return True
-
-    if stream.tell() < end_offset:
-        return None
-    return False
+# Bind the two entry points without adding a stack frame on nested scans.
+_looks_like_onnx_graph_proto_stream = partial(_probe_onnx_message, message="graph")
+_looks_like_onnx_model_proto_stream = partial(_probe_onnx_message, message="model")
 
 
 def _looks_like_onnx_model_file(path: Path, size: int) -> bool | None:
@@ -7057,61 +6689,40 @@ def _is_cntk_signature(prefix: bytes) -> bool:
     return _looks_like_cntk_v2_signature(prefix)
 
 
-def _is_tensorflow_metagraph_file(path: str) -> bool:
+def _has_tensorflow_structure(path: str, *, saved_model: bool = False) -> bool:
+    """Validate a complete MetaGraphDef or the MetaGraphDefs inside a SavedModel."""
     file_path = Path(path)
     if not file_path.is_file():
         return False
-
     try:
         size = file_path.stat().st_size
-        if size < _TF_METAGRAPH_MIN_BYTES or size > _TF_METAGRAPH_MAX_VALIDATE_BYTES:
+        if not _TF_METAGRAPH_MIN_BYTES <= size <= _TF_METAGRAPH_MAX_VALIDATE_BYTES:
             return False
 
-        # Import vendored protos module (sets up sys.path for tensorflow.* imports)
-        # Order matters: modelaudit.protos must be imported first to set up sys.path
-        import modelaudit.protos  # noqa: F401, I001
+        # Configure trusted protobuf imports before importing any tensorflow.* module.
+        import modelaudit.protos  # noqa: F401
 
-        from tensorflow.core.protobuf.meta_graph_pb2 import MetaGraphDef
+        if not saved_model:
+            from tensorflow.core.protobuf.meta_graph_pb2 import MetaGraphDef
 
-        content = file_path.read_bytes()
-        metagraph = MetaGraphDef()
-        metagraph.ParseFromString(content)
+            metagraph = MetaGraphDef()
+            metagraph.ParseFromString(file_path.read_bytes())
+            metagraphs: Iterable[MetaGraphDef] = (metagraph,)
+        else:
+            from tensorflow.core.protobuf.saved_model_pb2 import SavedModel
 
-        graph_node_count = len(metagraph.graph_def.node)
-        function_node_count = sum(len(function.node_def) for function in metagraph.graph_def.library.function)
-        collection_count = len(metagraph.collection_def)
-        return graph_node_count > 0 or function_node_count > 0 or collection_count > 0
-    except Exception:
+            model = SavedModel()
+            model.ParseFromString(file_path.read_bytes())
+            metagraphs = model.meta_graphs
+
+        for graph in metagraphs:
+            if graph.collection_def:
+                return True
+            if graph.HasField("graph_def") and (
+                graph.graph_def.node or any(function.node_def for function in graph.graph_def.library.function)
+            ):
+                return True
         return False
-
-
-def _is_tensorflow_saved_model_file(path: str) -> bool:
-    file_path = Path(path)
-    if not file_path.is_file():
-        return False
-
-    try:
-        size = file_path.stat().st_size
-        if size < _TF_METAGRAPH_MIN_BYTES or size > _TF_METAGRAPH_MAX_VALIDATE_BYTES:
-            return False
-
-        import modelaudit.protos  # noqa: F401, I001
-
-        from tensorflow.core.protobuf.saved_model_pb2 import SavedModel
-
-        saved_model = SavedModel()
-        saved_model.ParseFromString(file_path.read_bytes())
-        return any(
-            len(metagraph.collection_def) > 0
-            or (
-                metagraph.HasField("graph_def")
-                and (
-                    len(metagraph.graph_def.node) > 0
-                    or any(function.node_def for function in metagraph.graph_def.library.function)
-                )
-            )
-            for metagraph in saved_model.meta_graphs
-        )
     except Exception:
         return False
 
@@ -7188,47 +6799,27 @@ def _classify_tensorflow_field_two_payload(
         # Raw GraphDef payloads are expected here; preserve the graph signal above.
         pass
 
-    if outer_hint == "tf_metagraph" and graph_signal:
-        return "tf_metagraph"
-    if outer_hint == "tf_savedmodel" and saved_model_signal:
-        return "tf_savedmodel"
-    if graph_signal and not saved_model_signal:
-        return "tf_metagraph"
-    if saved_model_signal and not graph_signal:
-        return "tf_savedmodel"
     if graph_signal and saved_model_signal:
-        return "inconclusive"
-    return "unknown"
+        return "inconclusive" if outer_hint == "unknown" else outer_hint
+    if graph_signal:
+        return "tf_metagraph"
+    return "tf_savedmodel" if saved_model_signal else "unknown"
 
 
-def _is_tensorflow_collection_payload(payload: bytes) -> bool:
-    """Return whether a bounded field looks like a TensorFlow collection entry."""
+def _has_tensorflow_wrapper_signal(payload: bytes, field_number: int) -> bool:
+    """Check MetaGraph metadata (field 1) or a collection entry (field 4)."""
     try:
         import modelaudit.protos  # noqa: F401, I001
 
         from tensorflow.core.protobuf.meta_graph_pb2 import MetaGraphDef
-    except Exception:
-        return False
-    try:
-        collection_entry = MetaGraphDef.CollectionDefEntry()
-        collection_entry.ParseFromString(payload)
-        return bool(collection_entry.key and collection_entry.value.WhichOneof("kind"))
-    except Exception:
-        return False
 
-
-def _is_tensorflow_metainfo_payload(payload: bytes) -> bool:
-    """Return whether field 1 contains recognizable MetaGraph metadata."""
-    try:
-        import modelaudit.protos  # noqa: F401, I001
-
-        from tensorflow.core.protobuf.meta_graph_pb2 import MetaGraphDef
-    except Exception:
-        return False
-    try:
-        metainfo = MetaGraphDef.MetaInfoDef()
-        metainfo.ParseFromString(payload)
-        return bool(metainfo.meta_graph_version or metainfo.tags)
+        if field_number == 1:
+            metainfo = MetaGraphDef.MetaInfoDef()
+            metainfo.ParseFromString(payload)
+            return bool(metainfo.meta_graph_version or metainfo.tags)
+        entry = MetaGraphDef.CollectionDefEntry()
+        entry.ParseFromString(payload)
+        return bool(entry.key and entry.value.WhichOneof("kind"))
     except Exception:
         return False
 
@@ -7317,9 +6908,8 @@ def _classify_bounded_tensorflow_protobuf_stream(stream: BinaryIO, file_size: in
     remaining_fields = [_TF_METAGRAPH_MAX_ROUTING_FIELDS]
     parsed_payload_bytes = 0
     outer_hint: _TensorFlowOuterHint = "unknown"
-    saw_tensorflow_wrapper_hint = False
-    saw_tensorflow_candidate = False
-    saw_structured_unknown = False
+    saw_metainfo = False
+    saw_structure = False
     while remaining_fields[0] > 0:
         remaining_fields[0] -= 1
         if stream.tell() >= file_size:
@@ -7332,61 +6922,40 @@ def _classify_bounded_tensorflow_protobuf_stream(stream: BinaryIO, file_size: in
         if field_number == 0:
             return "unknown"
         if wire_type in {2, 3}:
-            saw_structured_unknown = True
+            saw_structure = True
         if field_number == 1 and wire_type == 0:
             if _read_proto_varint_stream(stream) is None:
                 return "unknown"
             # SavedModel stores its version here, but field 1 varints
             # are common in unrelated protobuf messages. Keep this as
             # an interpretation hint until a TensorFlow structure is seen.
-            saw_tensorflow_wrapper_hint = True
             outer_hint = "tf_savedmodel"
             continue
-        if field_number == 1 and wire_type == 2:
+        if wire_type == 2 and field_number in {1, 2, 4}:
             length = _read_proto_varint_stream(stream)
             if length is None or stream.tell() + length > file_size:
                 return "unknown"
             if length > _TF_METAGRAPH_MAX_VALIDATE_BYTES:
-                return "oversized" if saw_tensorflow_candidate else "inconclusive"
+                if saw_metainfo:
+                    return "oversized"
+                return "inconclusive" if field_number == 1 else "oversized_candidate"
+            # Only graph and collection payloads share the cumulative parse budget.
+            if field_number != 1:
+                parsed_payload_bytes += length
+                if parsed_payload_bytes > _TF_METAGRAPH_MAX_ROUTING_PAYLOAD_BYTES:
+                    return "inconclusive"
             payload = stream.read(length)
             if len(payload) != length:
                 return "unknown"
-            if _is_tensorflow_metainfo_payload(payload):
-                saw_tensorflow_wrapper_hint = True
-                saw_tensorflow_candidate = True
+            if field_number == 2:
+                route = _classify_tensorflow_field_two_payload(payload, outer_hint=outer_hint)
+                if route != "unknown":
+                    return route
+            elif _has_tensorflow_wrapper_signal(payload, field_number):
+                if field_number == 4:
+                    return "tf_metagraph"
+                saw_metainfo = True
                 outer_hint = "tf_metagraph"
-            continue
-        if field_number == 2 and wire_type == 2:
-            length = _read_proto_varint_stream(stream)
-            if length is None or stream.tell() + length > file_size:
-                return "unknown"
-            if length > _TF_METAGRAPH_MAX_VALIDATE_BYTES:
-                # Field 2 is graph_def on MetaGraphDef and meta_graphs on SavedModel.
-                return "oversized" if saw_tensorflow_candidate else "oversized_candidate"
-            if parsed_payload_bytes + length > _TF_METAGRAPH_MAX_ROUTING_PAYLOAD_BYTES:
-                return "inconclusive"
-            parsed_payload_bytes += length
-            payload = stream.read(length)
-            if len(payload) != length:
-                return "unknown"
-            payload_route = _classify_tensorflow_field_two_payload(payload, outer_hint=outer_hint)
-            if payload_route != "unknown":
-                return payload_route
-            continue
-        if field_number == 4 and wire_type == 2:
-            length = _read_proto_varint_stream(stream)
-            if length is None or stream.tell() + length > file_size:
-                return "unknown"
-            if length > _TF_METAGRAPH_MAX_VALIDATE_BYTES:
-                return "oversized" if saw_tensorflow_candidate else "oversized_candidate"
-            if parsed_payload_bytes + length > _TF_METAGRAPH_MAX_ROUTING_PAYLOAD_BYTES:
-                return "inconclusive"
-            parsed_payload_bytes += length
-            payload = stream.read(length)
-            if len(payload) != length:
-                return "unknown"
-            if _is_tensorflow_collection_payload(payload):
-                return "tf_metagraph"
             continue
         if not _skip_proto_stream_value(
             stream,
@@ -7395,18 +6964,10 @@ def _classify_bounded_tensorflow_protobuf_stream(stream: BinaryIO, file_size: in
             field_number=field_number,
             remaining_fields=remaining_fields,
         ):
-            if remaining_fields[0] <= 0:
-                return (
-                    "inconclusive"
-                    if saw_tensorflow_wrapper_hint or saw_tensorflow_candidate or saw_structured_unknown
-                    else "unknown"
-                )
-            return "unknown"
-    return (
-        "inconclusive"
-        if saw_tensorflow_wrapper_hint or saw_tensorflow_candidate or saw_structured_unknown
-        else "unknown"
-    )
+            if remaining_fields[0] > 0:
+                return "unknown"
+            break
+    return "inconclusive" if outer_hint != "unknown" or saw_structure else "unknown"
 
 
 def _classify_bounded_tensorflow_protobuf(path: Path, file_size: int) -> _TensorFlowProtoRoute:
@@ -7468,8 +7029,8 @@ def _resolve_inconclusive_tensorflow_flax_overlap(file_path: Path, file_size: in
     """Use bounded strict parsing when an ambiguous protobuf also routes as Flax."""
     if file_size > _TF_METAGRAPH_MAX_VALIDATE_BYTES:
         return TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
-    is_metagraph = _is_tensorflow_metagraph_file(str(file_path))
-    is_saved_model = _is_tensorflow_saved_model_file(str(file_path))
+    is_metagraph = _has_tensorflow_structure(str(file_path))
+    is_saved_model = _has_tensorflow_structure(str(file_path), saved_model=True)
     if is_metagraph and is_saved_model:
         return TENSORFLOW_PROTOBUF_ROUTING_INCONCLUSIVE_FORMAT
     if is_metagraph:
@@ -7479,8 +7040,8 @@ def _resolve_inconclusive_tensorflow_flax_overlap(file_path: Path, file_size: in
     return "flax_msgpack"
 
 
-def _read_torch7_ascii_header_fields(prefix: bytes, offset: int) -> list[bytes] | None:
-    """Read the first six Torch7 ASCII header fields without splitting the suffix."""
+def _is_torch7_ascii_object_at(prefix: bytes, offset: int = 0) -> bool:
+    """Validate six fields at a candidate already matched by the ASCII Torch7 marker."""
     fields: list[bytes] = []
     position = offset
     while len(fields) < 6 and position < len(prefix):
@@ -7490,7 +7051,7 @@ def _read_torch7_ascii_header_fields(prefix: bytes, offset: int) -> list[bytes] 
         line_end_candidates = [index for index in (newline, carriage_return) if index != -1]
         if not line_end_candidates:
             if line_limit < len(prefix):
-                return None
+                return False
             fields.append(prefix[position:line_limit])
             break
 
@@ -7498,29 +7059,30 @@ def _read_torch7_ascii_header_fields(prefix: bytes, offset: int) -> list[bytes] 
         fields.append(prefix[position:line_end])
         position = line_end + 2 if prefix[line_end : line_end + 2] == b"\r\n" else line_end + 1
 
-    return fields if len(fields) >= 6 else None
+    if len(fields) < 6:
+        return False
+    try:
+        object_index = int(fields[1])
+        version_length = int(fields[2])
+        class_name_length = int(fields[4])
+    except ValueError:
+        return False
+
+    version = fields[3]
+    class_name = fields[5]
+    return (
+        object_index > 0
+        and version_length == len(version)
+        and class_name_length == len(class_name)
+        and _TORCH7_ASCII_VERSION.fullmatch(version) is not None
+        and class_name.startswith((b"torch.", b"nn.", b"cunn.", b"cutorch."))
+    )
 
 
 def _find_torch7_ascii_object_signature_offset(prefix: bytes) -> int | None:
     """Return the offset of a Torch7 ASCII serialized Torch object header."""
     for match in re.finditer(rb"4(?:\r\n|[\r\n])", prefix):
-        fields = _read_torch7_ascii_header_fields(prefix, match.start())
-        if fields is None:
-            continue
-        try:
-            object_index = int(fields[1])
-            version_length = int(fields[2])
-            class_name_length = int(fields[4])
-        except ValueError:
-            continue
-
-        version = fields[3]
-        class_name = fields[5]
-        if object_index <= 0 or version_length != len(version) or class_name_length != len(class_name):
-            continue
-        if re.fullmatch(rb"V [+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", version) is None:
-            continue
-        if class_name.startswith((b"torch.", b"nn.", b"cunn.", b"cutorch.")):
+        if _is_torch7_ascii_object_at(prefix, match.start()):
             return match.start()
     return None
 
@@ -8770,151 +8332,84 @@ def _has_content_route_text_owner_structure(text: str) -> bool:
     return ordinary_text_lines > suspicious_scalar_lines
 
 
-def _looks_like_onnx_opset_import_proto_prefix(data: bytes) -> bool:
-    """Return whether a value resembles ONNX OperatorSetIdProto."""
+def _looks_like_onnx_entry(data: bytes, *, opset: bool) -> bool:
+    """OperatorSetIdProto and StringStringEntryProto differ only in the second field."""
     offset = 0
-    fields_seen = 0
-    while offset < len(data) and fields_seen < 16:
+    for _ in range(16):
+        if offset >= len(data):
+            break
         tag_result = _read_proto_varint(data, offset)
         if tag_result is None:
             return False
         tag, value_offset = tag_result
-        field_number = tag >> 3
-        wire_type = tag & 0x07
-        if field_number == 1 and wire_type == 2:
+        field_number, wire_type = tag >> 3, tag & 7
+        if wire_type == 2 and (field_number == 1 or (not opset and field_number == 2)):
             bounds = _read_length_delimited_proto_value(data, value_offset)
             if bounds is None:
                 return False
-            length, _value_start, _value_end, actual_value_end = bounds
-            return 0 < length <= _ONNX_MAX_ROUTING_TEXT_BYTES and actual_value_end <= len(data)
-        if field_number == 2 and wire_type == 0:
-            value_result = _read_proto_varint(data, value_offset)
-            return value_result is not None and 0 < value_result[0] <= 10000
-
+            length, _, _, value_end = bounds
+            return 0 < length <= _ONNX_MAX_ROUTING_TEXT_BYTES and value_end <= len(data)
+        if opset and field_number == 2 and wire_type == 0:
+            value = _read_proto_varint(data, value_offset)
+            return value is not None and 0 < value[0] <= 10000
         next_offset = _skip_proto_value(data, value_offset, wire_type)
         if next_offset is None:
             return False
         offset = next_offset
-        fields_seen += 1
     return False
 
 
-def _looks_like_onnx_string_entry_proto_prefix(data: bytes) -> bool:
-    """Return whether a value resembles ONNX StringStringEntryProto."""
-    offset = 0
-    fields_seen = 0
-    while offset < len(data) and fields_seen < 16:
-        tag_result = _read_proto_varint(data, offset)
-        if tag_result is None:
-            return False
-        tag, value_offset = tag_result
-        field_number = tag >> 3
-        wire_type = tag & 0x07
-        if field_number in {1, 2} and wire_type == 2:
-            bounds = _read_length_delimited_proto_value(data, value_offset)
-            if bounds is None:
-                return False
-            length, _value_start, _value_end, actual_value_end = bounds
-            return 0 < length <= _ONNX_MAX_ROUTING_TEXT_BYTES and actual_value_end <= len(data)
-
-        next_offset = _skip_proto_value(data, value_offset, wire_type)
-        if next_offset is None:
-            return False
-        offset = next_offset
-        fields_seen += 1
-    return False
-
-
-def _has_bounded_onnx_model_text_candidate_field_signal(
-    payload: bytes,
-    field_number: int,
-    wire_type: int,
-    value_offset: int,
-) -> bool:
-    """Return whether a known ONNX field has a model-like value."""
-    expected_wire_type = _ONNX_MODEL_FIELD_WIRE_TYPES.get(field_number)
-    if expected_wire_type != wire_type:
-        return False
-    if wire_type == 0:
-        value_result = _read_proto_varint(payload, value_offset)
-        return value_result is not None and field_number in {1, 5} and 0 < value_result[0] <= 10000
-    if wire_type != 2:
-        return _skip_proto_value(payload, value_offset, wire_type) is not None
-
-    bounds = _read_length_delimited_proto_value(payload, value_offset)
-    if bounds is None:
-        return False
-    length, value_start, value_end, actual_value_end = bounds
-    if length <= 0 or actual_value_end > len(payload):
-        return False
-    value = payload[value_start:value_end]
+def _has_model_message_signal(field_number: int, value: bytes) -> bool:
+    """Check complete, nonempty submessages. Keep inconclusive graph and description probes."""
+    if field_number == 2:
+        return _looks_like_coreml_description_proto_prefix(value) is not False
     if field_number == 7:
-        graph_status = _looks_like_onnx_graph_proto_stream(
-            BytesIO(value),
-            len(value),
-            [_ONNX_GRAPH_MAX_ROUTING_FIELDS],
-        )
-        return graph_status is not False
-    if field_number == 8:
-        return _looks_like_onnx_opset_import_proto_prefix(value)
-    if field_number == 14:
-        return _looks_like_onnx_string_entry_proto_prefix(value)
-    if field_number in {20, 25, 26}:
+        return _looks_like_onnx_graph_proto_stream(BytesIO(value), len(value)) is not False
+    if field_number in {8, 14}:
+        return _looks_like_onnx_entry(value, opset=field_number == 8)
+    if field_number in {20, 25, 26} or field_number in _COREML_MODEL_TYPE_FIELDS:
         return _looks_like_proto_message_prefix(value) and bool(
             value.translate(None, _CONTENT_ROUTE_PRINTABLE_TEXT_BYTES)
         )
     return False
 
 
-def _has_bounded_coreml_model_text_candidate_field_signal(
-    payload: bytes,
-    field_number: int,
-    wire_type: int,
-    value_offset: int,
-) -> bool:
-    """Return whether a known CoreML field has a model-like value."""
-    if field_number == 1 and wire_type == 0:
-        value_result = _read_proto_varint(payload, value_offset)
-        return value_result is not None and 0 < value_result[0] <= _COREML_MAX_SPECIFICATION_VERSION
-    if not ((field_number == 2 or field_number in _COREML_MODEL_TYPE_FIELDS) and wire_type == 2):
-        return False
-
-    bounds = _read_length_delimited_proto_value(payload, value_offset)
-    if bounds is None:
-        return False
-    length, value_start, value_end, actual_value_end = bounds
-    if length <= 0 or actual_value_end > len(payload):
-        return False
-    value = payload[value_start:value_end]
-    if field_number == 2:
-        return _looks_like_coreml_description_proto_prefix(value) is not False
-    return _looks_like_proto_message_prefix(value) and bool(value.translate(None, _CONTENT_ROUTE_PRINTABLE_TEXT_BYTES))
-
-
 def _has_bounded_protobuf_model_text_candidate_signal_bytes(payload: bytes) -> bool:
-    """Return whether text-like bytes use known protobuf model fields."""
+    """Check a text-like prefix for ONNX or CoreML fields, decoding each value only once."""
     offset = 0
-    fields_seen = 0
-    while offset < len(payload) and fields_seen < 64:
+    for _ in range(64):
         tag_result = _read_proto_varint(payload, offset)
         if tag_result is None:
             return False
         tag, value_offset = tag_result
-        field_number = tag >> 3
-        wire_type = tag & 0x07
+        field_number, wire_type = tag >> 3, tag & 7
         if field_number == 0:
             return False
 
-        if _has_bounded_onnx_model_text_candidate_field_signal(payload, field_number, wire_type, value_offset):
-            return True
-        if _has_bounded_coreml_model_text_candidate_field_signal(payload, field_number, wire_type, value_offset):
-            return True
-
-        next_offset = _skip_proto_value(payload, value_offset, wire_type)
-        if next_offset is None:
-            return False
-        offset = next_offset
-        fields_seen += 1
+        if wire_type == 0:
+            scalar = _read_proto_varint(payload, value_offset)
+            if scalar is None:
+                return False
+            number, offset = scalar
+            # ONNX ir_version and model_version. CoreML specificationVersion
+            # shares field 1 and the same upper bound.
+            if field_number in {1, 5} and 0 < number <= 10000:
+                return True
+        elif wire_type == 2:
+            bounds = _read_length_delimited_proto_value(payload, value_offset)
+            if bounds is None:
+                return False
+            length, start, _, offset = bounds
+            if offset > len(payload):
+                return False
+            known = _ONNX_MODEL_FIELD_WIRE_TYPES.get(field_number) == 2 or field_number in _COREML_MODEL_TYPE_FIELDS
+            if known and length and _has_model_message_signal(field_number, payload[start:offset]):
+                return True
+        else:
+            next_offset = _skip_proto_value(payload, value_offset, wire_type)
+            if next_offset is None:
+                return False
+            offset = next_offset
     return False
 
 
@@ -9655,7 +9150,7 @@ def detect_file_format_from_magic(path: str) -> str:
             return "unknown"
 
         if file_path.suffix.lower() == ".meta":
-            if _is_tensorflow_metagraph_file(path):
+            if _has_tensorflow_structure(path):
                 return "tf_metagraph"
             mxnet_route = _detect_content_routed_mxnet_symbol(file_path, b"{")
             if mxnet_route is not None:
@@ -10066,7 +9561,7 @@ def detect_file_format(path: str) -> str:
         return "pickle"
     if ext in _SUFFIX_FALLBACKS:
         return _EXTENSION_FORMAT_MAP[ext]
-    if ext == ".meta" and _is_tensorflow_metagraph_file(path):
+    if ext == ".meta" and _has_tensorflow_structure(path):
         return "tf_metagraph"
     if ext in (".dnn", ".cmf", ".t7", ".th", ".net"):
         return "unknown"
@@ -10236,7 +9731,7 @@ def validate_file_type_with_formats(
         if ext_format == "tf_metagraph":
             if header_format == "tf_savedmodel":
                 return True
-            return _is_tensorflow_metagraph_file(path)
+            return _has_tensorflow_structure(path)
 
         if ext_format == "openvino":
             return header_format in {"openvino", "unknown"}

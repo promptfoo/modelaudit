@@ -41,7 +41,7 @@ from modelaudit.scanners.weight_distribution_scanner import WeightDistributionSc
 from modelaudit.utils.file.detection import PROTOBUF_MODEL_CANDIDATE_FORMAT
 from modelaudit.utils.helpers.file_hash import compute_sha256_hash
 from modelaudit.utils.helpers.secure_hasher import compute_aggregate_hash
-from tests.helpers import is_huggingface_rate_limit_error
+from tests.helpers import is_huggingface_rate_limit_error, prefix_mock_onnx_with_unknown_group
 from tests.helpers.assertions import _failed_checks
 from tests.helpers.file_creators import _encode_protobuf_varint
 from tests.helpers.file_creators import write_binary_fixture as _write_onnx_payload
@@ -888,6 +888,24 @@ def test_directory_scan_hashes_external_data_for_content_routed_onnx_bin(tmp_pat
         ]
     )
     assert not any(check.name == "Format Validation" for check in result.checks)
+
+
+@pytest.mark.parametrize("python_op", [True, False])
+@pytest.mark.parametrize("unknown_group", [True, False])
+def test_directory_scan_routes_renamed_onnx(tmp_path: Path, python_op: bool, unknown_group: bool) -> None:
+    model = create_python_onnx_model(tmp_path) if python_op else create_onnx_model(tmp_path)
+    path = model.rename(tmp_path / "model.jpg")
+    if unknown_group:
+        prefix_mock_onnx_with_unknown_group(path, nested_field_count=1)
+
+    result = scan_model_directory_or_file(str(tmp_path), cache_scan_results=False)
+
+    assert "onnx" in result.scanner_names
+    assert any(issue.details.get("op_type") == "PythonOp" for issue in result.issues) is python_op
+    # Pure Python protobuf can discard unknown groups during parsing.
+    gaps = _failed_checks(result, "ONNX Structure Parse Coverage")
+    assert not gaps or unknown_group
+    assert determine_exit_code(result) == (1 if python_op else 2 if gaps else 0)
 
 
 def test_directory_scan_accepts_content_routed_onnx_bin_without_format_validation(tmp_path: Path) -> None:
