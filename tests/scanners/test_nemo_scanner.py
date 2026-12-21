@@ -2019,19 +2019,19 @@ class TestNemoArchiveVulnerabilityCoverage:
         def track_replay(
             cls: type[NemoScanner],
             archive_members: list[tarfile.TarInfo],
+            members_by_normalized_name: dict[str, list[tarfile.TarInfo]],
             member_visit_budget: list[int],
             *,
-            additional_loaded_member_names: set[str] | None = None,
-            include_default_loaded_member_names: bool = True,
+            referenced_member_names: set[str] | None = None,
         ) -> bool:
             _ = cls
-            if additional_loaded_member_names is not None:
-                scoped_replays.append(set(additional_loaded_member_names))
+            if referenced_member_names is not None:
+                scoped_replays.append(set(referenced_member_names))
             return original_replay(
                 archive_members,
+                members_by_normalized_name,
                 member_visit_budget,
-                additional_loaded_member_names=additional_loaded_member_names,
-                include_default_loaded_member_names=include_default_loaded_member_names,
+                referenced_member_names=referenced_member_names,
             )
 
         monkeypatch.setattr(NemoScanner, "_archive_has_link_mediated_loaded_path", classmethod(track_replay))
@@ -2044,6 +2044,51 @@ class TestNemoArchiveVulnerabilityCoverage:
 
         assert result.success is True
         assert scoped_replays == [referenced_names]
+
+    def test_repeated_config_references_keep_first_path_and_dispatch_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        counters = _track_nested_work(monkeypatch)
+        path = tmp_path / "aliases.nemo"
+        config = b"first: &ref nemo:weights.bin\nsecond: *ref\nthird: nemo:./weights.bin\n"
+        with _open_nemo_with_root_config(path, config) as tar:
+            _add_tar_bytes(tar, "weights.bin", _build_malicious_pickle())
+
+        result = NemoScanner().scan(str(path))
+
+        assert _single_checkpoint_cve_check(result, "weights.bin").details["config_path"] == "first"
+        assert counters.reference_dispatches == 1
+
+    def test_incomplete_config_keeps_hydra_findings_without_dispatching_partial_references(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        counters = _track_nested_work(monkeypatch)
+        path = tmp_path / "recursive.nemo"
+        config = b"_target_: os.system\nartifact: nemo:weights.bin\ncycle: &loop [*loop]\n"
+        with _open_nemo_with_root_config(path, config) as tar:
+            _add_tar_bytes(tar, "weights.bin", _build_malicious_pickle())
+
+        result = NemoScanner().scan(str(path))
+
+        assert "nemo_config_recursive_alias" in result.metadata["scan_outcome_reasons"]
+        assert any(issue.details.get("cve_id") == "CVE-2025-23304" for issue in result.issues)
+        assert counters.reference_dispatches == 0
+
+    @pytest.mark.parametrize("name", ["inner.tar", "model_weights.ckpt"])
+    def test_nested_members_share_tar_depth(self, tmp_path: Path, name: str) -> None:
+        path = tmp_path / "depth.nemo"
+        config = b"model:\n  _target_: nemo.Model\n"
+        if name.endswith(".tar"):
+            config += b"tokenizer:\n  model: nemo:inner.tar\n"
+        with _open_nemo_with_root_config(path, config) as tar:
+            _add_tar_bytes(tar, name, _build_nemo_tar_bytes(b"model:\n  _target_: os.system\n", mode="w"))
+
+        limited = NemoScanner(config={"max_tar_depth": 1}).scan(str(path))
+        assert not limited.success
+        assert "tar_depth_limit" in limited.metadata["scan_outcome_reasons"]
+        allowed = NemoScanner(config={"max_tar_depth": 2}).scan(str(path))
+        assert any("os.system" in issue.message for issue in allowed.issues)
+        assert "tar_depth_limit" not in allowed.metadata.get("scan_outcome_reasons", [])
 
     def test_config_referenced_checkpoint_suffix_is_not_scanned_twice(self, tmp_path: Path) -> None:
         nemo_path = tmp_path / "referenced-checkpoint.nemo"
@@ -4484,6 +4529,37 @@ class TestCVE202523304HydraTarget:
         checks = [check for check in result.checks if check.name == "CVE-2025-23304: Dangerous Hydra helper argument"]
 
         assert bool(checks) is expected_finding
+
+    @pytest.mark.parametrize(
+        ("count", "last", "expected_exit"),
+        [(1021, "safe", 0), (1021, "${oc.create:value}", 1), (1022, "safe", 2)],
+    )
+    def test_flat_helper_chain_respects_node_budget(
+        self, tmp_path: Path, count: int, last: str, expected_exit: int
+    ) -> None:
+        # Charge the config mapping, its first reference and all referenced values.
+        chain = {f"x{i}": f"${{x{i + 1}}}" for i in range(count)}
+        model = {"_target_": "hydra.utils.instantiate", "config": {"value": "${x0}"}}
+        path = _create_nemo_file(tmp_path, {"model": model, **chain, f"x{count}": last})
+
+        result = scan_model_directory_or_file(str(path), cache_enabled=False)
+
+        assert determine_exit_code(result) == expected_exit
+        if expected_exit == 1:
+            assert any(
+                check.name == "CVE-2025-23304: Dangerous Hydra helper argument"
+                and check.severity == IssueSeverity.CRITICAL
+                and check.details["argument"] == "model.config.value"
+                and check.details["reason"] == "interpolated_helper_argument"
+                for check in result.checks
+            )
+        elif expected_exit == 2:
+            assert any(
+                check.details.get("scan_outcome_reason") == "nemo_helper_config_traversal_node_limit"
+                for check in result.checks
+            )
+        else:
+            assert any(check.name == "Hydra _target_ Safety Check" for check in result.checks)
 
     def test_nested_dangerous_target_under_hydra_helper_remains_detected(self, tmp_path: Path) -> None:
         """Nested configs remain covered by normal recursive _target_ traversal."""

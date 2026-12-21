@@ -41,7 +41,7 @@ from modelaudit.scanners.weight_distribution_scanner import WeightDistributionSc
 from modelaudit.utils.file.detection import PROTOBUF_MODEL_CANDIDATE_FORMAT
 from modelaudit.utils.helpers.file_hash import compute_sha256_hash
 from modelaudit.utils.helpers.secure_hasher import compute_aggregate_hash
-from tests.helpers import is_huggingface_rate_limit_error
+from tests.helpers import is_huggingface_rate_limit_error, prefix_mock_onnx_with_unknown_group
 from tests.helpers.assertions import _failed_checks
 from tests.helpers.file_creators import _encode_protobuf_varint
 from tests.helpers.file_creators import write_binary_fixture as _write_onnx_payload
@@ -888,6 +888,24 @@ def test_directory_scan_hashes_external_data_for_content_routed_onnx_bin(tmp_pat
         ]
     )
     assert not any(check.name == "Format Validation" for check in result.checks)
+
+
+@pytest.mark.parametrize("python_op", [True, False])
+@pytest.mark.parametrize("unknown_group", [True, False])
+def test_directory_scan_routes_renamed_onnx(tmp_path: Path, python_op: bool, unknown_group: bool) -> None:
+    model = create_python_onnx_model(tmp_path) if python_op else create_onnx_model(tmp_path)
+    path = model.rename(tmp_path / "model.jpg")
+    if unknown_group:
+        prefix_mock_onnx_with_unknown_group(path, nested_field_count=1)
+
+    result = scan_model_directory_or_file(str(tmp_path), cache_scan_results=False)
+
+    assert "onnx" in result.scanner_names
+    assert any(issue.details.get("op_type") == "PythonOp" for issue in result.issues) is python_op
+    # Pure Python protobuf can discard unknown groups during parsing.
+    gaps = _failed_checks(result, "ONNX Structure Parse Coverage")
+    assert not gaps or unknown_group
+    assert determine_exit_code(result) == (1 if python_op else 2 if gaps else 0)
 
 
 def test_directory_scan_accepts_content_routed_onnx_bin_without_format_validation(tmp_path: Path) -> None:
@@ -5853,6 +5871,47 @@ def _raw_control_model_with_tensor_fragments(*fragments: bytes) -> bytes:
     node = _raw_control_bytes_field(5, attribute)
     graph = _raw_control_bytes_field(1, node)
     return _raw_control_bytes_field(7, graph)
+
+
+def test_file_backed_schema_matches_onnx_descriptors() -> None:
+    """Catch field-number, cardinality and type drift in the bounded structural reader."""
+    schema = onnx_scanner_module._onnx_structure_schema()
+    for kind, (name, fields) in schema.items():
+        descriptor = getattr(onnx, name.removeprefix("onnx.")).DESCRIPTOR
+        instance = kind()
+        for number, spec in fields.items():
+            proto = descriptor.fields_by_number[number]
+            assert proto.name == spec.name.lstrip("_")
+            assert hasattr(instance, spec.name)
+            assert onnx_scanner_module._onnx_proto_field_is_repeated(proto) == (spec.limit is not None)
+            if spec.kind is str:
+                assert proto.type == proto.TYPE_STRING
+            elif spec.kind is int:
+                assert proto.type == proto.TYPE_INT64
+            else:
+                assert proto.message_type.full_name == schema[spec.kind][0]
+
+
+def test_file_backed_parser_returns_to_sibling_after_max_depth() -> None:
+    # Graph -> Node -> Attribute -> Graph adds three levels. The leaf node is at depth 128.
+    sibling = _proto_bytes(1, _proto_bytes(4, b"PythonOp"))
+    data = _proto_bytes(7, _nested_graph_payload(42) + sibling)
+    state = onnx_scanner_module._OnnxStructureParseState()
+    model = onnx_scanner_module._parse_onnx_model(io.BytesIO(data), len(data), state, 0)
+    assert state.graph_count == 43
+    assert [node.op_type for node in model.graph.node] == ["If", "PythonOp"]
+
+
+@pytest.mark.parametrize("wire", [1, 2, 5])
+def test_file_backed_parser_cannot_read_past_child_into_sibling(wire: int) -> None:
+    # The bytes needed to complete the first node exist only outside that node.
+    truncated = _proto_key(4, wire) + b"\x08"
+    sibling = _proto_bytes(1, _proto_bytes(4, b"PythonOp"))
+    data = _proto_bytes(7, _proto_bytes(1, truncated) + sibling)
+    state = onnx_scanner_module._OnnxStructureParseState()
+    with pytest.raises(onnx_scanner_module._OnnxStructureParseError) as caught:
+        onnx_scanner_module._parse_onnx_model(io.BytesIO(data), len(data), state, 0)
+    assert caught.value.reason == "declared_length_out_of_bounds"
 
 
 def test_file_backed_parser_rejects_duplicate_tensor() -> None:

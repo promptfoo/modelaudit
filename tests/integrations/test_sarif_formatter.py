@@ -428,6 +428,28 @@ class TestCreateRun:
 class TestCreateResults:
     """Tests for _create_results function."""
 
+    def test_region_lookup_materializes_line_and_coverage(self) -> None:
+        result = create_initial_audit_result()
+        result.files_scanned = 1
+        path = "weights.pkl"
+
+        class LazyDetails(dict[str, Any]):
+            def get(self, key: str, default: Any = None) -> Any:
+                if key == "line":
+                    self[key] = 84
+                    result.file_metadata[path] = FileMetadataModel(scan_outcome="inconclusive")
+                return super().get(key, default)
+
+        issue = Issue(message="Location", severity=IssueSeverity.INFO, location=path)
+        result.issues = [issue.model_copy(update={"details": LazyDetails(line=1, column=3)})]
+
+        (run,) = json.loads(format_sarif_output(result, [path]))["runs"]
+        (invocation,) = run["invocations"]
+        assert invocation["executionSuccessful"] is False
+        assert invocation["exitCode"] == 2
+        (row,) = run["results"]
+        assert row["locations"][0]["physicalLocation"]["region"] == {"startLine": 84, "startColumn": 3}
+
     def test_result_properties_prefer_issue_identity_fields(self) -> None:
         """Canonical issue identity fields should override stale details."""
         issue = Issue(
@@ -527,6 +549,25 @@ class TestCreateResults:
 
 class TestCreateArtifacts:
     """Tests for _create_artifacts function."""
+
+    def test_artifact_lookup_materializes_coverage_before_reporting_success(self) -> None:
+        class LazyMetadata(dict[str, FileMetadataModel]):
+            def __getitem__(self, key: str) -> FileMetadataModel:
+                self[key] = FileMetadataModel(scan_outcome="inconclusive", file_hashes=FileHashesModel(sha256="a" * 64))
+                return super().__getitem__(key)
+
+        path = "model.pkl"
+        result = create_initial_audit_result()
+        result.files_scanned = 1
+        result.assets = [AssetModel(path=path, type="pickle")]
+        result.file_metadata = LazyMetadata({path: FileMetadataModel()})
+
+        (run,) = json.loads(format_sarif_output(result, [path]))["runs"]
+        (invocation,) = run["invocations"]
+        assert invocation["executionSuccessful"] is False
+        assert invocation["exitCode"] == 2
+        assert invocation["properties"]["incompleteCoverage"] is True
+        assert run["artifacts"][0]["hashes"] == {"sha-256": "a" * 64}
 
     def test_artifact_reports_full_hashes_with_the_correct_algorithms(self) -> None:
         result = create_initial_audit_result()
@@ -2258,3 +2299,66 @@ def test_baseline_cli_rejects_invalid_input(tmp_path: Path, invalid: str) -> Non
     assert result.exit_code == 2
     assert "--sarif-baseline" in result.output
     assert not result.stdout
+
+
+def test_sarif_resolves_pending_hashes_before_reporting_coverage() -> None:
+    class PendingMetadata(FileMetadataModel):
+        def __getattribute__(self, name: str) -> Any:
+            if name == "file_hashes":
+                if super().__getattribute__(name) is None:
+                    self.file_hashes = FileHashesModel(sha256="b" * 64)
+                    return None
+                self.scan_outcome = "inconclusive"
+            return super().__getattribute__(name)
+
+    result = create_initial_audit_result()
+    result.files_scanned = 1
+    result.assets = [AssetModel(path="model.pkl", type="pickle")]
+    result.file_metadata["model.pkl"] = PendingMetadata()
+    (run,) = json.loads(format_sarif_output(result, ["model.pkl"]))["runs"]
+    (invocation,) = run["invocations"]
+    assert invocation["exitCode"] == 2
+    assert invocation["executionSuccessful"] is False
+    assert invocation["properties"]["incompleteCoverage"] is True
+    assert run["artifacts"][0]["hashes"] == {"sha-256": "b" * 64}
+
+
+@pytest.mark.parametrize("field", ["type", "message", "why"])
+def test_rule_defaults_reflect_severity_resolved_by_the_description(field: str) -> None:
+    class DeferredIssue(Issue):
+        def __getattribute__(self, name: str) -> Any:
+            if name == field:
+                self.severity = IssueSeverity.CRITICAL
+            return super().__getattribute__(name)
+
+    result = create_initial_audit_result()
+    result.issues = [DeferredIssue(message="Unsafe pickle", rule_code="S201", severity=IssueSeverity.INFO)]
+    run = json.loads(format_sarif_output(result, ["model.pkl"]))["runs"][0]
+
+    finding = run["results"][0]
+    rule = run["tool"]["driver"]["rules"][finding["ruleIndex"]]
+    assert (
+        finding["level"] == rule["defaultConfiguration"]["level"] == rule["properties"]["problem.severity"] == "error"
+    )
+    assert finding["rank"] == rule["defaultConfiguration"]["rank"] == 90
+    assert run["invocations"][0]["exitCode"] == 1
+
+
+def test_sarif_uses_resolved_issue_fields_for_rule_identity_and_remediation() -> None:
+    class PendingIssue(Issue):
+        recommendation: str | None = None
+
+        def __getattribute__(self, name: str) -> Any:
+            current = super().__getattribute__(name)
+            if current is None and name in {"type", "why", "recommendation"}:
+                setattr(self, name, {"type": "pickle", "why": "Unsafe", "recommendation": "Remove"}[name])
+            return current
+
+    result = create_initial_audit_result()
+    result.issues = [PendingIssue(message="Dangerous import", severity=IssueSeverity.CRITICAL)]
+    (run,) = json.loads(format_sarif_output(result, ["model.pkl"]))["runs"]
+    (finding,) = run["results"]
+    rule = run["tool"]["driver"]["rules"][finding["ruleIndex"]]
+    assert finding["ruleId"] == rule["id"] == "MAPICKLE"
+    assert rule["help"]["text"] == "Unsafe"
+    assert finding["fixes"][0]["description"]["text"] == "Remove"
