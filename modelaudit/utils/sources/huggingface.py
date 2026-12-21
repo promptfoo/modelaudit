@@ -62,8 +62,6 @@ _HF_INSTALL_MESSAGE = (
 _HF_CONTENT_SNIFF_BYTES = 8 * 1024
 _HF_CONTENT_SNIFF_MAX_FILES = 256
 _HF_CONTENT_SNIFF_MAX_TOTAL_BYTES = 64 * 1024 * 1024
-_TFLITE_MAGIC_OFFSET = 4
-_TFLITE_MAGIC_BYTES = b"TFL3"
 _MAX_HF_STREAMING_EXTENSIONLESS_FILES = 128
 _HF_SAFETENSORS_STRICT_RANGE_REDIRECTS = 5
 _HF_SAFETENSORS_RANGE_ATTEMPTS = 3
@@ -1911,13 +1909,13 @@ def _detect_huggingface_mxnet_symbol_route(member: _HuggingFaceProbe, prefix: by
     """Return a bounded MXNet JSON route for a suffix-skipped remote file."""
     from modelaudit.utils.file.detection import MXNET_SYMBOL_SIGNATURE_READ_BYTES, _detect_mxnet_symbol_prefix_route
 
-    normalized_prefix = prefix[3:] if prefix.startswith(b"\xef\xbb\xbf") else prefix
+    normalized_prefix = prefix.removeprefix(b"\xef\xbb\xbf")
     if not normalized_prefix.lstrip().startswith(b"{"):
         return None
 
     max_probe_size = MXNET_SYMBOL_SIGNATURE_READ_BYTES + 1
     mxnet_probe = member.expand(prefix, max_probe_size)
-    mxnet_probe = mxnet_probe[3:] if mxnet_probe.startswith(b"\xef\xbb\xbf") else mxnet_probe
+    mxnet_probe = mxnet_probe.removeprefix(b"\xef\xbb\xbf")
     return _detect_mxnet_symbol_prefix_route(
         mxnet_probe[:MXNET_SYMBOL_SIGNATURE_READ_BYTES],
         sample_is_prefix=len(mxnet_probe) > MXNET_SYMBOL_SIGNATURE_READ_BYTES,
@@ -2178,8 +2176,9 @@ def _detect_huggingface_text_owner_embedded_binary_route(member: _HuggingFacePro
         _has_bounded_protobuf_model_text_candidate_signal_bytes,
         _looks_like_proto0_or_1_pickle,
         _probe_flax_msgpack_checkpoint_stream,
-        detect_format_from_magic_bytes,
     )
+
+    from ._routing import _detect_remote_magic
 
     def detect_sample_route(sample: bytes) -> str | None:
         if not sample:
@@ -2198,15 +2197,7 @@ def _detect_huggingface_text_owner_embedded_binary_route(member: _HuggingFacePro
             return PROTOBUF_MODEL_CANDIDATE_FORMAT
         if _looks_like_proto0_or_1_pickle(sample, sample_is_prefix=True):
             return "pickle"
-        detected_format = detect_format_from_magic_bytes(
-            sample[:4],
-            sample[:8],
-            sample[:16],
-            max(len(sample), 1),
-            None,
-            pickle_probe_sample=sample,
-            pickle_probe_is_prefix=True,
-        )
+        detected_format = _detect_remote_magic(sample, sample_is_prefix=True)
         return None if detected_format == "unknown" else detected_format
 
     sample_size = FLAX_MSGPACK_STRUCTURE_READ_BYTES
@@ -2407,8 +2398,8 @@ def _detect_huggingface_content_route_format(
         _is_content_routed_lightgbm_signature,
         _is_torch7_signature,
         _looks_like_proto0_or_1_pickle,
+        _looks_like_tflite_header,
         _looks_like_uncompressed_tar_header,
-        detect_format_from_magic_bytes,
     )
 
     llamafile_route = _detect_huggingface_llamafile_route(member, prefix)
@@ -2420,7 +2411,7 @@ def _detect_huggingface_content_route_format(
     if is_zlib_header(prefix[:2]) and prefix[1] & 0x20:
         return "zlib"
 
-    from ._routing import _is_remote_safetensors_candidate
+    from ._routing import _detect_remote_magic, _is_remote_safetensors_candidate
 
     if prefix[8:9] == b"{" and _is_remote_safetensors_candidate(
         prefix,
@@ -2497,14 +2488,8 @@ def _detect_huggingface_content_route_format(
     if prefix[:4] == b"RKNN":
         return "rknn" if allow_binary else None
 
-    detected_format = detect_format_from_magic_bytes(
-        prefix[:4],
-        prefix[:8],
-        prefix[:16],
-        max(len(prefix), 1),
-        None,
-        pickle_probe_sample=prefix,
-        pickle_probe_is_prefix=member.sample_is_prefix(prefix, _HF_CONTENT_SNIFF_BYTES),
+    detected_format = _detect_remote_magic(
+        prefix, sample_is_prefix=member.sample_is_prefix(prefix, _HF_CONTENT_SNIFF_BYTES)
     )
     if detected_format in {"rknn", "torch7"} and not allow_binary:
         detected_format = "unknown"
@@ -2517,11 +2502,7 @@ def _detect_huggingface_content_route_format(
     tflite_route_blocked = suffix in _TFLITE_CONTENT_ROUTE_BLOCKED_EXTENSIONS
     if detected_format == "tflite" and tflite_route_blocked:
         detected_format = "unknown"
-    if (
-        detected_format == "unknown"
-        and not tflite_route_blocked
-        and prefix[_TFLITE_MAGIC_OFFSET : _TFLITE_MAGIC_OFFSET + len(_TFLITE_MAGIC_BYTES)] == _TFLITE_MAGIC_BYTES
-    ):
+    if detected_format == "unknown" and not tflite_route_blocked and _looks_like_tflite_header(prefix):
         return "tflite"
     if detected_format != "unknown":
         return detected_format
