@@ -98,3 +98,15 @@ def test_sigint_stops_cli_directory_scan_after_first_file(tmp_path: Path, monkey
     assert result.exit_code == 2, result.output
     assert "Files: 1" in result.stdout
     assert "Scan interrupted by user" in result.stdout
+
+
+def test_nested_scan_cannot_clear_pending_interrupt() -> None:
+    original = signal.getsignal(signal.SIGINT)
+    with pytest.raises(KeyboardInterrupt, match="Scan interrupted by user"), interruptible_scan():
+        signal.raise_signal(signal.SIGINT)
+        with interruptible_scan():
+            assert is_interrupted()
+        check_interrupted()
+    assert signal.getsignal(signal.SIGINT) == original
+    with interruptible_scan():
+        assert not is_interrupted()

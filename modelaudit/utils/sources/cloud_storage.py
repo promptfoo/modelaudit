@@ -8,26 +8,19 @@ import shutil
 import tempfile
 import unicodedata
 import zipfile
+from bisect import bisect_right
 from collections.abc import Callable, Collection, Iterator, Mapping
 from datetime import datetime, timedelta
+from operator import itemgetter
 from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import unquote, urlparse, urlsplit, urlunsplit
+from urllib.parse import ParseResult, unquote, urlparse, urlsplit, urlunsplit
 
 import click
 from yaspin import yaspin
 
 from modelaudit._size_format import _format_size_scaled
-from modelaudit.utils.helpers.auto_defaults import (
-    _S3_ACCELERATE_VIRTUAL_HOSTED_HTTPS_HOST_RE,
-    _S3_FIPS_PATH_STYLE_HTTPS_HOST_RE,
-    _S3_FIPS_VIRTUAL_HOSTED_HTTPS_HOST_RE,
-    _S3_PATH_STYLE_HTTPS_HOST_RE,
-    _S3_VIRTUAL_HOSTED_HTTPS_HOST_RE,
-    _is_gcs_https_host,
-    _is_r2_https_host,
-    _is_s3_https_host,
-)
+from modelaudit.utils.helpers.auto_defaults import _S3_PATH, _S3_VIRTUAL, _cloud_host_protocol
 from modelaudit.utils.helpers.evidence import format_terminal_text
 from modelaudit.utils.helpers.retry import retry_with_backoff
 
@@ -67,42 +60,25 @@ class _CloudObjectMetadataSizeError(ValueError):
     """Raised when strict directory sizing finds an unmeasurable listed object."""
 
 
-def _http_cloud_protocol(url: str) -> str | None:
-    """Return the provider protocol for a recognized HTTP(S) cloud URL."""
+def _http_cloud_protocol(parsed: ParseResult) -> str | None:
+    """Classify HTTP for cleartext rejection. Require an unambiguous authority for HTTPS."""
     try:
-        parsed = urlparse(url)
-        scheme = parsed.scheme.casefold()
-        if scheme not in {"http", "https"}:
+        if parsed.scheme.casefold() == "https" and (
+            parsed.username is not None or parsed.password is not None or parsed.port not in {None, 443}
+        ):
             return None
-        if scheme == "https":
-            if parsed.username is not None or parsed.password is not None:
-                return None
-            if parsed.port not in {None, 443}:
-                return None
-        hostname = (parsed.hostname or "").casefold().rstrip(".")
+        return _cloud_host_protocol((parsed.hostname or "").casefold().rstrip("."))
     except ValueError:
         return None
-
-    if _is_s3_https_host(hostname):
-        return "s3"
-    if _is_gcs_https_host(hostname):
-        return "gcs"
-    if _is_r2_https_host(hostname):
-        return "s3"
-    return None
 
 
 def is_cleartext_cloud_url(url: str) -> bool:
     """Return True for HTTP URLs targeting a supported cloud provider."""
     try:
         parsed = urlparse(url)
-        if parsed.scheme.casefold() != "http":
-            return False
-        hostname = (parsed.hostname or "").casefold().rstrip(".")
     except ValueError:
         return False
-
-    return _is_s3_https_host(hostname) or _is_gcs_https_host(hostname) or _is_r2_https_host(hostname)
+    return parsed.scheme.casefold() == "http" and _http_cloud_protocol(parsed) is not None
 
 
 def is_cloud_url(url: str) -> bool:
@@ -115,21 +91,17 @@ def is_cloud_url(url: str) -> bool:
     scheme = parsed.scheme.casefold()
     if scheme in {"s3", "gs", "gcs", "r2"}:
         return bool(parsed.netloc or parsed.path)
-    if scheme != "https" or _http_cloud_protocol(url) is None:
+    if scheme != "https" or _http_cloud_protocol(parsed) is None:
         return False
     if parsed.path.lstrip("/"):
         return True
 
     hostname = (parsed.hostname or "").casefold().rstrip(".")
-    if (
-        _S3_VIRTUAL_HOSTED_HTTPS_HOST_RE.fullmatch(hostname)
-        or _S3_FIPS_VIRTUAL_HOSTED_HTTPS_HOST_RE.fullmatch(hostname)
-        or _S3_ACCELERATE_VIRTUAL_HOSTED_HTTPS_HOST_RE.fullmatch(hostname)
-    ):
+    if _S3_VIRTUAL.fullmatch(hostname):
         return True
     if hostname.endswith(".storage.googleapis.com"):
         return bool(hostname[: -len(".storage.googleapis.com")])
-    if _is_r2_https_host(hostname):
+    if hostname.endswith(".r2.cloudflarestorage.com"):
         host_prefix = hostname[: -len(".r2.cloudflarestorage.com")]
         return "." in host_prefix
     return False
@@ -140,19 +112,20 @@ def is_stream_url(url: str) -> bool:
     return url[:9].casefold() == "stream://"
 
 
-def _bound_cloud_metadata_error_display(message: str) -> str:
+def _bound_cloud_metadata_error_display(value: object) -> str:
     """Limit model-controlled cloud metadata diagnostics retained in memory."""
+    # Slicing a provider path can discard its redacted display.
+    message = str(value)
     if len(message) <= _MAX_CLOUD_METADATA_ERROR_DISPLAY_CHARS:
         return message
     return f"{message[: _MAX_CLOUD_METADATA_ERROR_DISPLAY_CHARS - 3]}..."
 
 
-def _cloud_metadata_error_sample(path: object, error: object) -> dict[str, str]:
+def _cloud_metadata_error_sample(path: str, error: object) -> dict[str, str]:
     """Return a bounded metadata failure sample."""
-    path_text = str(path)
     return {
-        "path": _bound_cloud_metadata_error_display(str(path_text)),
-        "error": _bound_cloud_metadata_error_display(str(error)),
+        "path": _bound_cloud_metadata_error_display(path),
+        "error": _bound_cloud_metadata_error_display(error),
     }
 
 
@@ -302,11 +275,11 @@ def _cloud_object_relative_path(base_url: str, file_url: str) -> str:
         relative_path = _cloud_url_local_basename(file_url)
     else:
         file_parts = urlsplit(normalized_file_url)
-        file_scheme = file_parts.scheme.casefold()
-        structured_file_url = file_scheme in {"s3", "gs", "gcs", "r2"} or (
-            file_scheme in {"http", "https"} and _http_cloud_protocol(file_url) is not None
-        )
-        if structured_file_url or file_parts.netloc or "://" in normalized_file_url:
+        if (
+            file_parts.scheme.casefold() in {"s3", "gs", "gcs", "r2"}
+            or file_parts.netloc
+            or "://" in normalized_file_url
+        ):
             raise ValueError(f"Cloud object path is outside requested target: {file_url}")
         relative_path = _protocol_less_cloud_relative_path(normalized_base, file_url)
 
@@ -409,7 +382,7 @@ def get_fs_protocol(url: str) -> str:
         raise ValueError(f"Unsupported cloud storage URL: {url}") from exc
     scheme = parsed.scheme.casefold()
     if scheme in {"http", "https"}:
-        protocol = _http_cloud_protocol(url)
+        protocol = _http_cloud_protocol(parsed)
         if protocol is None:
             raise ValueError(f"Unsupported cloud storage URL: {url}")
         if scheme == "http":
@@ -445,26 +418,19 @@ def get_cloud_filesystem_config(url: str) -> tuple[str, str, dict[str, Any]]:
     bucket = ""
     key = ""
     endpoint_host: str | None = None
-    if _is_r2_https_host(hostname):
+    if hostname.endswith(".r2.cloudflarestorage.com"):
         host_prefix = hostname[: -len(".r2.cloudflarestorage.com")]
-        host_parts = host_prefix.split(".")
-        account = host_parts[-1]
-        if len(host_parts) > 1:
-            bucket = ".".join(host_parts[:-1])
-            key = path
-        else:
+        bucket, separator, account = host_prefix.rpartition(".")
+        key = path
+        if not separator:
             bucket, _, key = path.partition("/")
         endpoint_host = f"{account}.r2.cloudflarestorage.com"
         if parsed.port is not None:
             endpoint_host = f"{endpoint_host}:{parsed.port}"
-    elif _S3_PATH_STYLE_HTTPS_HOST_RE.fullmatch(hostname) or _S3_FIPS_PATH_STYLE_HTTPS_HOST_RE.fullmatch(hostname):
+    elif _S3_PATH.fullmatch(hostname):
         bucket, _, key = path.partition("/")
         endpoint_host = hostname
-    elif (
-        _S3_VIRTUAL_HOSTED_HTTPS_HOST_RE.fullmatch(hostname)
-        or _S3_FIPS_VIRTUAL_HOSTED_HTTPS_HOST_RE.fullmatch(hostname)
-        or _S3_ACCELERATE_VIRTUAL_HOSTED_HTTPS_HOST_RE.fullmatch(hostname)
-    ):
+    elif _S3_VIRTUAL.fullmatch(hostname):
         endpoint_boundary = hostname.rfind(".s3")
         bucket = hostname[:endpoint_boundary]
         endpoint_host = hostname[endpoint_boundary + 1 :]
@@ -492,16 +458,13 @@ def estimate_download_time(size_bytes: int, bandwidth_mbps: float = 10.0) -> str
     if size_bytes == 0:
         return "instant"
 
-    # Convert to seconds
-    bandwidth_bps = bandwidth_mbps * 1_000_000 / 8  # Convert Mbps to bytes/second
-    seconds = size_bytes / bandwidth_bps
+    seconds = size_bytes / (bandwidth_mbps * 1_000_000 / 8)
 
     if seconds < 60:
         return f"{int(seconds)} seconds"
-    elif seconds < 3600:
+    if seconds < 3600:
         return f"{int(seconds / 60)} minutes"
-    else:
-        return f"{seconds / 3600:.1f} hours"
+    return f"{seconds / 3600:.1f} hours"
 
 
 def format_size(size_bytes: int) -> str:
@@ -549,58 +512,54 @@ def _parse_size_value(size_value: Any) -> int:
     return parsed_size
 
 
+def _walk_path(root: object, item: object) -> str:
+    """fsspec.walk may return basenames, full URLs or paths without a scheme."""
+    path = str(item)
+    if "://" not in path and "/" not in path.strip("/"):
+        return f"{str(root).rstrip('/')}/{path}"
+    return path
+
+
 def get_cloud_object_size(fs: Any, url: str, strict: bool = False) -> int | None:
-    """Get the size of a cloud storage object or directory.
-
-    Args:
-        fs: fsspec filesystem instance
-        url: Cloud storage URL
-
-    Returns:
-        Total size in bytes, or None if size cannot be determined
-    """
+    """Sum distinct objects. Strict callers must have consistent metadata for every entry."""
     try:
         info = fs.info(url)
     except Exception as exc:
         if strict:
-            display_error = _bound_cloud_metadata_error_display(str(exc))
+            display_error = _bound_cloud_metadata_error_display(exc)
             raise ValueError(f"Unable to read cloud object info for {url}: {display_error}") from exc
         return None
 
-    top_level_size_error: Exception | None = None
+    # A provider error may be expensive or unsafe to format. Wait until every fallback failed.
+    errors: list[tuple[str, Exception]] = []
     if info.get("type") != "directory" and "size" in info:
         try:
             return _parse_size_value(info["size"])
         except (TypeError, ValueError) as exc:
-            top_level_size_error = exc
+            if strict:
+                errors.append(("invalid size from info()", exc))
 
     measured_sizes: dict[str, int] = {}
-    walk_observed = False
-    walk_error: Exception | None = None
-    ls_error: Exception | None = None
-    ls_error_path: str | None = None
+
+    def problem() -> str:
+        return f"Unable to determine cloud object size for {url}: "
 
     def _record_size(path: object, raw_size: object) -> None:
         path_key = str(path)
         parsed_size = _parse_size_value(raw_size)
         previous_size = measured_sizes.get(path_key)
-        if previous_size is not None:
-            if previous_size == parsed_size:
-                return
+        if previous_size is not None and previous_size != parsed_size:
             if strict:
                 raise ValueError(f"inconsistent size metadata for duplicate listed object {path_key}")
             parsed_size = max(previous_size, parsed_size)
         measured_sizes[path_key] = parsed_size
 
-    # Try using fs.walk to traverse directories
+    walk_observed = False
     try:
         for root, _, files in fs.walk(url):
             walk_observed = True
             for file_path in files:
-                listed_path = str(file_path)
-                if "://" not in listed_path and "/" not in listed_path.strip("/"):
-                    listed_path = f"{str(root).rstrip('/')}/{listed_path}"
-                resolved_file_path = _normalize_cloud_listing_path(url, listed_path)
+                resolved_file_path = _normalize_cloud_listing_path(url, _walk_path(root, file_path))
                 try:
                     file_info = fs.info(resolved_file_path)
                     if "size" in file_info:
@@ -609,12 +568,9 @@ def get_cloud_object_size(fs: Any, url: str, strict: bool = False) -> int | None
                         raise ValueError("cloud provider did not return file size")
                 except Exception as exc:
                     if strict:
-                        safe_path = _bound_cloud_metadata_error_display(str(resolved_file_path))
-                        safe_error = _bound_cloud_metadata_error_display(str(exc))
+                        sample = _cloud_metadata_error_sample(resolved_file_path, exc)
                         raise _CloudObjectMetadataSizeError(
-                            "Unable to determine cloud object size for "
-                            f"{url}: metadata lookup failed for listed object "
-                            f"{safe_path}: {safe_error}"
+                            f"{problem()}metadata lookup failed for listed object {sample['path']}: {sample['error']}"
                         ) from exc
                     continue
         if walk_observed and (info.get("type") == "directory" or measured_sizes):
@@ -622,87 +578,67 @@ def get_cloud_object_size(fs: Any, url: str, strict: bool = False) -> int | None
     except _CloudObjectMetadataSizeError:
         raise
     except Exception as exc:
-        walk_error = exc
+        if strict:
+            errors.append(("walk() failed", exc))
         measured_sizes.clear()
 
-    # Fallback to recursive ls if walk is unavailable
+    # Fall back to recursive ls if walk is unavailable or failed mid-listing.
+    visited: set[str] = set()
     ls_observed = False
-    visited_listing_paths: set[str] = set()
+    listing_error: tuple[str, Exception] | None = None
 
-    def _collect(path: str) -> None:
-        nonlocal ls_error, ls_error_path, ls_observed
-        if path in visited_listing_paths:
+    def collect(path: str) -> None:
+        nonlocal listing_error, ls_observed
+        if path in visited:
             if strict:
                 raise ValueError(
-                    "Unable to determine cloud object size for "
-                    f"{url}: duplicate or cyclic directory listing at "
-                    f"{_bound_cloud_metadata_error_display(str(path))}"
+                    f"{problem()}duplicate or cyclic directory listing at {_bound_cloud_metadata_error_display(path)}"
                 )
             return
-        visited_listing_paths.add(path)
+        visited.add(path)
         try:
             entries = fs.ls(path, detail=True)
             ls_observed = True
         except Exception as exc:
-            if ls_error is None:
-                ls_error = exc
-                ls_error_path = path
+            if strict and listing_error is None:
+                listing_error = (f"recursive listing failed for {_bound_cloud_metadata_error_display(path)}", exc)
             return
         for entry in entries:
             if not isinstance(entry, dict):
                 if strict:
-                    raise ValueError(
-                        "Unable to determine cloud object size for "
-                        f"{url}: cloud provider returned an invalid detailed listing entry"
-                    )
+                    raise ValueError(f"{problem()}cloud provider returned an invalid detailed listing entry")
                 continue
             name = entry.get("name") or entry.get("path")
             if not isinstance(name, str) or not name:
                 if strict:
-                    raise ValueError(
-                        "Unable to determine cloud object size for "
-                        f"{url}: cloud provider returned a listed object without a valid path"
-                    )
+                    raise ValueError(f"{problem()}cloud provider returned a listed object without a valid path")
                 continue
-            if entry.get("type") == "directory" or (name and name.endswith("/")):
-                _collect(name)
+            if entry.get("type") == "directory" or name.endswith("/"):
+                collect(name)
             elif "size" in entry:
                 try:
                     _record_size(name, entry["size"])
                 except Exception as exc:
                     if strict:
+                        sample = _cloud_metadata_error_sample(name, exc)
                         raise ValueError(
-                            "Unable to determine cloud object size for "
-                            f"{url}: invalid size metadata for listed object "
-                            f"{_bound_cloud_metadata_error_display(str(name))}: "
-                            f"{_bound_cloud_metadata_error_display(str(exc))}"
+                            f"{problem()}invalid size metadata for listed object {sample['path']}: {sample['error']}"
                         ) from exc
-                    continue
-            elif strict and name:
+            elif strict:
                 raise ValueError(
-                    "Unable to determine cloud object size for "
-                    f"{url}: missing size metadata for listed object "
-                    f"{_bound_cloud_metadata_error_display(str(name))}"
+                    f"{problem()}missing size metadata for listed object {_bound_cloud_metadata_error_display(name)}"
                 )
 
-    _collect(url)
-    if (not strict or ls_error is None) and ls_observed and (info.get("type") == "directory" or measured_sizes):
+    collect(url)
+    if ls_observed and listing_error is None and (info.get("type") == "directory" or measured_sizes):
         return sum(measured_sizes.values())
-
     if strict:
-        error_parts = []
-        if top_level_size_error is not None:
-            error_parts.append(f"invalid size from info(): {top_level_size_error}")
-        if walk_error:
-            error_parts.append(f"walk() failed: {walk_error!s}")
-        if ls_error:
-            safe_path = _bound_cloud_metadata_error_display(str(ls_error_path or url))
-            error_parts.append(f"recursive listing failed for {safe_path}: {ls_error!s}")
-        if not error_parts:
-            error_parts.append("cloud provider did not return file sizes")
-        bounded_errors = _bound_cloud_metadata_error_display("; ".join(error_parts))
-        raise ValueError(f"Unable to determine cloud object size for {url}: {bounded_errors}")
-
+        if listing_error:
+            errors.append(listing_error)
+        message = "; ".join(f"{source}: {error!s}" for source, error in errors)
+        if not message:
+            message = "cloud provider did not return file sizes"
+        raise ValueError(problem() + _bound_cloud_metadata_error_display(message))
     return None
 
 
@@ -714,10 +650,7 @@ def _iter_cloud_directory_items(fs: Any, url: str) -> Iterator[object]:
             walk_observed = True
             entries = files.keys() if isinstance(files, Mapping) else files
             for item in entries:
-                listed_path = str(item)
-                if "://" not in listed_path and "/" not in listed_path.strip("/"):
-                    listed_path = f"{str(root).rstrip('/')}/{listed_path}"
-                yield listed_path
+                yield _walk_path(root, item)
     except (AttributeError, NotImplementedError, TypeError):
         if walk_observed:
             raise
@@ -738,6 +671,36 @@ async def analyze_cloud_target(
     return _analyze_cloud_target(url, max_size=max_size, max_objects=max_objects)
 
 
+def _file_metadata(url: str, size: int, info: Mapping[str, Any], *, listed: bool) -> dict[str, Any]:
+    metadata: dict[str, Any]
+    if listed:
+        metadata = {"path": url, "name": _cloud_url_basename(url), "size": size}
+    else:
+        metadata = {
+            "type": "file",
+            "size": size,
+            "name": _cloud_url_basename(url),
+            "estimated_time": estimate_download_time(size),
+        }
+    metadata["human_size"] = format_size(size)
+    if (etag := _metadata_etag(info)) is not None:
+        metadata["etag"] = etag
+    return metadata
+
+
+def _require_fsspec(*, streaming: bool = False) -> Any:
+    try:
+        import fsspec
+    except ImportError as exc:
+        hint = (
+            "Install with 'pip install modelaudit[cloud]'"
+            if streaming
+            else "Try reinstalling modelaudit: 'pip install --force-reinstall modelaudit'"
+        )
+        raise ImportError(f"fsspec package is required for cloud storage URL support. {hint}") from exc
+    return fsspec
+
+
 def _analyze_cloud_target(
     url: str,
     *,
@@ -745,13 +708,7 @@ def _analyze_cloud_target(
     max_objects: int = _MAX_CLOUD_DIRECTORY_ANALYSIS_OBJECTS,
 ) -> dict[str, Any]:
     """Use fsspec's synchronous interface for metadata and directory listing."""
-    try:
-        import fsspec
-    except ImportError as e:
-        raise ImportError(
-            "fsspec package is required for cloud storage URL support. "
-            "Try reinstalling modelaudit: 'pip install --force-reinstall modelaudit'"
-        ) from e
+    fsspec = _require_fsspec()
 
     fs_protocol, fs_url, fs_args = get_cloud_filesystem_config(url)
 
@@ -759,39 +716,23 @@ def _analyze_cloud_target(
         # fsspec filesystems don't need explicit cleanup - use directly without 'with' statement
         fs = fsspec.filesystem(fs_protocol, **fs_args)
 
-        # Get info about the target with retry
-        @retry_with_backoff(
-            max_retries=3,
-            verbose=True,
-        )
-        def get_info():
+        @retry_with_backoff(max_retries=3, verbose=True)
+        def get_info() -> Any:
             return fs.info(fs_url)
 
         info = get_info()
 
         # Check if it's a file or directory
         if info.get("type") == "file" or (info.get("type") != "directory" and "size" in info):
-            file_metadata: dict[str, Any] = {
-                "type": "file",
-                "size": info.get("size", 0),
-                "name": _cloud_url_basename(url),
-                "estimated_time": estimate_download_time(info.get("size", 0)),
-                "human_size": format_size(info.get("size", 0)),
-            }
-            etag = _metadata_etag(info)
-            if etag is not None:
-                file_metadata["etag"] = etag
-            return file_metadata
+            return _file_metadata(url, info.get("size", 0), info, listed=False)
 
         # It's a directory, list contents
         files = []
         total_size = 0
-        listed_object_count = 0
         metadata_error_count = 0
         metadata_errors: list[dict[str, str]] = []
 
-        for item in _iter_cloud_directory_items(fs, fs_url):
-            listed_object_count += 1
+        for listed_object_count, item in enumerate(_iter_cloud_directory_items(fs, fs_url), 1):
             if listed_object_count > max_objects:
                 raise ValueError(f"Cloud directory analysis exceeds the maximum object count ({max_objects}) for {url}")
             item_url = _normalize_cloud_listing_path(fs_url, item)
@@ -800,25 +741,15 @@ def _analyze_cloud_target(
                 item_type = item_info.get("type")
                 if item_type == "directory":
                     continue
-                if item_type == "file" or "size" in item_info:
-                    size = _parse_size_value(item_info.get("size", 0))
-                    file_metadata = {
-                        "path": item_url,
-                        "name": _cloud_url_basename(item_url),
-                        "size": size,
-                        "human_size": format_size(size),
-                    }
-                    etag = _metadata_etag(item_info)
-                    if etag is not None:
-                        file_metadata["etag"] = etag
-                    files.append(file_metadata)
-                    total_size += size
-                else:
+                if item_type != "file" and "size" not in item_info:
                     raise ValueError("cloud provider returned incomplete metadata for listed object")
+                size = _parse_size_value(item_info.get("size", 0))
+                files.append(_file_metadata(item_url, size, item_info, listed=True))
+                total_size += size
             except Exception as exc:
                 metadata_error_count += 1
                 if len(metadata_errors) < _MAX_CLOUD_METADATA_ERROR_SAMPLES:
-                    metadata_errors.append(_cloud_metadata_error_sample(item, exc))
+                    metadata_errors.append(_cloud_metadata_error_sample(str(item), exc))
             if max_size is not None and total_size > max_size:
                 raise ValueError(
                     f"Cloud directory size ({format_size(total_size)}) exceeds maximum allowed size "
@@ -878,11 +809,7 @@ class GCSCache:
     """Cache-aware download handling for cloud sources."""
 
     def __init__(self, cache_dir: Path | None = None):
-        if cache_dir is None:
-            self.cache_dir = Path.home() / ".modelaudit" / "cache"
-        else:
-            self.cache_dir = Path(cache_dir)
-
+        self.cache_dir = Path.home() / ".modelaudit" / "cache" if cache_dir is None else Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         if os.name != "nt":
             self.cache_dir.chmod(0o700)
@@ -890,21 +817,17 @@ class GCSCache:
         self.metadata = self._load_metadata()
 
     def _load_metadata(self) -> dict[str, Any]:
-        """Load cache metadata from disk."""
-        if self.metadata_file.exists():
-            try:
-                with open(self.metadata_file, encoding="utf-8") as f:
-                    data = json.load(f)
-                    if not isinstance(data, dict):
-                        return {}
-                    return {
-                        str(cache_key): self._normalize_metadata_entry(entry)
-                        for cache_key, entry in data.items()
-                        if isinstance(entry, dict)
-                    }
-            except Exception:
-                return {}
-        return {}
+        try:
+            with self.metadata_file.open(encoding="utf-8") as f:
+                data = json.load(f)
+                return self._normalize_metadata(data) if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _normalize_metadata(self, data: dict[str, Any]) -> dict[str, Any]:
+        return {
+            str(key): self._normalize_metadata_entry(entry) for key, entry in data.items() if isinstance(entry, dict)
+        }
 
     def _url_metadata(self, url: str) -> dict[str, str]:
         """Return URL metadata with a query-sensitive cache identity."""
@@ -928,11 +851,7 @@ class GCSCache:
 
     def _save_metadata(self) -> None:
         """Save cache metadata to disk."""
-        self.metadata = {
-            str(cache_key): self._normalize_metadata_entry(entry)
-            for cache_key, entry in self.metadata.items()
-            if isinstance(entry, dict)
-        }
+        self.metadata = self._normalize_metadata(self.metadata)
         fd, temp_name = tempfile.mkstemp(
             prefix=f".{self.metadata_file.name}.",
             suffix=".tmp",
@@ -965,42 +884,33 @@ class GCSCache:
         """Return cached file if still valid."""
         cache_key = self.get_cache_key(url, cache_scope=cache_scope)
 
-        if cache_key in self.metadata:
-            cached = self.metadata[cache_key]
-            cached_path = Path(cached["path"])
+        if cache_key not in self.metadata:
+            return None
 
-            if not _is_within_directory(self.cache_dir, cached_path):
-                logger.warning(
-                    "Dropping cache entry for %s because cached path %s is outside cache dir %s",
-                    format_terminal_text(url),
-                    cached_path,
-                    self.cache_dir,
-                )
-                del self.metadata[cache_key]
-                self._save_metadata()
-                return None
-
-            # Check if file still exists
-            if not cached_path.exists():
-                del self.metadata[cache_key]
-                self._save_metadata()
-                return None
-
-            cached_etag = cached.get("etag")
-            if etag is None or not cached_etag:
-                self._save_metadata()
-                return None
-
-            if cached_etag != etag:
-                return None
-
-            # Update last accessed time
-            cached["last_accessed"] = datetime.now().isoformat()
+        cached = self.metadata[cache_key]
+        path = Path(cached["path"])
+        safe = _is_within_directory(self.cache_dir, path)
+        if not safe:
+            logger.warning(
+                "Dropping cache entry for %s because cached path %s is outside cache dir %s",
+                format_terminal_text(url),
+                path,
+                self.cache_dir,
+            )
+        if not safe or not path.exists():
+            del self.metadata[cache_key]
             self._save_metadata()
+            return None
 
-            return cached_path
+        if etag is None or not cached.get("etag"):
+            self._save_metadata()
+            return None
+        if cached["etag"] != etag:
+            return None
 
-        return None
+        cached["last_accessed"] = datetime.now().isoformat()
+        self._save_metadata()
+        return path
 
     def cache_file(
         self,
@@ -1041,34 +951,29 @@ class GCSCache:
     def clean_old_cache(self, max_age_days: int = 7) -> None:
         """Clean cache entries older than max_age_days."""
         now = datetime.now()
-        keys_to_remove = []
-
-        for key, cached in self.metadata.items():
-            last_accessed = datetime.fromisoformat(cached["last_accessed"])
-            if now - last_accessed > timedelta(days=max_age_days):
-                # Remove cached file
-                cached_path = Path(cached["path"])
-                if _is_within_directory(self.cache_dir, cached_path):
-                    if cached_path.exists():
-                        if cached_path.is_file():
-                            cached_path.unlink()
-                        else:
-                            shutil.rmtree(cached_path)
+        expired = [
+            key
+            for key, entry in self.metadata.items()
+            if now - datetime.fromisoformat(entry["last_accessed"]) > timedelta(days=max_age_days)
+        ]
+        for key in expired:
+            path = Path(self.metadata[key]["path"])
+            if not _is_within_directory(self.cache_dir, path):
+                logger.warning(
+                    "Skipping deletion for cache metadata path %s because it is outside cache dir %s",
+                    path,
+                    self.cache_dir,
+                )
+            elif path.exists():
+                if path.is_file():
+                    path.unlink()
                 else:
-                    logger.warning(
-                        "Skipping deletion for cache metadata path %s because it is outside cache dir %s",
-                        cached_path,
-                        self.cache_dir,
-                    )
-                keys_to_remove.append(key)
-
-        # Update metadata
-        for key in keys_to_remove:
+                    shutil.rmtree(path)
+        for key in expired:
             del self.metadata[key]
-
-        if keys_to_remove:
+        if expired:
             self._save_metadata()
-            click.echo(f"Cleaned {len(keys_to_remove)} old cache entries")
+            click.echo(f"Cleaned {len(expired)} old cache entries")
 
 
 def _cloud_listing_path(path: str) -> Path:
@@ -1098,43 +1003,29 @@ def _cloud_directory_cache_scope(
         return None
     payload: dict[str, Any] = {"selective": selective}
     if selective:
+
+        def normalized(names: Collection[str] | None) -> list[str] | None:
+            return None if names is None else sorted(str(name).lower() for name in names)
+
         payload.update(
-            {
-                "routing_version": 2,
-                "extensions": (
-                    None
-                    if scannable_extensions is None
-                    else sorted(str(extension).lower() for extension in scannable_extensions)
-                ),
-                "filenames": (
-                    None
-                    if scannable_filenames is None
-                    else sorted(str(filename).lower() for filename in scannable_filenames)
-                ),
-                "scanner_selection": (
-                    None if scanner_selection is None else _selection_policy(scanner_selection).to_config()
-                ),
-            }
+            routing_version=2,
+            extensions=normalized(scannable_extensions),
+            filenames=normalized(scannable_filenames),
+            scanner_selection=None if scanner_selection is None else _selection_policy(scanner_selection).to_config(),
         )
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
-def _read_bounded_cloud_content(
-    remote_file: Any, max_bytes: int, budget: "_CloudDownloadBudget | None" = None
-) -> bytes:
-    """Read through short transport reads without exceeding the requested bound."""
-    payload = bytearray()
-    while len(payload) < max_bytes:
-        chunk = remote_file.read(max_bytes - len(payload))
-        if not isinstance(chunk, bytes):
-            raise TypeError("cloud filesystem returned non-bytes content")
-        if not chunk:
-            break
-        payload.extend(chunk)
-        # Charge each transferred chunk before a later transport read can fail.
-        if budget is not None:
-            budget.remaining_bytes -= len(chunk)
-    return bytes(payload)
+def _read_cloud_chunk(remote_file: Any, size: int, budget: "_CloudDownloadBudget | None") -> bytes:
+    """Charge each probe read immediately, including before a later transport failure."""
+    chunk = remote_file.read(size)
+    if not isinstance(chunk, bytes):
+        raise TypeError("cloud filesystem returned non-bytes content")
+    if budget is not None:
+        budget.remaining_bytes -= len(chunk)
+    if len(chunk) > size:
+        raise ValueError("cloud filesystem exceeded the requested read size")
+    return chunk
 
 
 class _CloudContentSniffBudgetExceeded(ValueError):
@@ -1209,45 +1100,6 @@ class _CloudDownloadBudget:
             self._check_size(size)
         return size
 
-    def read_prefix(self, fs: Any, file_url: str, max_bytes: int) -> bytes:
-        """Return a cached prefix, extending it without rereading transferred bytes."""
-        prefix = self._prefixes.get(file_url, b"")
-        if len(prefix) >= max_bytes or file_url in self._complete_prefixes:
-            return prefix[:max_bytes]
-
-        read_size = min(max_bytes - len(prefix), self.remaining_bytes)
-        if read_size <= 0:
-            return prefix
-
-        with fs.open(file_url, "rb") as remote_file:
-            if prefix:
-                remote_file.seek(len(prefix))
-            chunk = _read_bounded_cloud_content(remote_file, read_size, self)
-
-        prefix += chunk
-        self._prefixes[file_url] = prefix
-        if len(chunk) < read_size:
-            self._complete_prefixes.add(file_url)
-        return prefix[:max_bytes]
-
-    def read_range(self, fs: Any, file_url: str, offset: int, max_bytes: int) -> bytes:
-        """Read a bounded range while reusing overlapping cached prefix bytes."""
-        prefix = self._prefixes.get(file_url, b"")
-        cached = prefix[offset : offset + max_bytes] if offset < len(prefix) else b""
-        if len(cached) >= max_bytes:
-            return cached
-
-        range_offset = offset + len(cached)
-        read_size = min(max_bytes - len(cached), self.remaining_bytes)
-        if read_size <= 0:
-            return cached
-
-        with fs.open(file_url, "rb") as remote_file:
-            remote_file.seek(range_offset)
-            chunk = _read_bounded_cloud_content(remote_file, read_size, self)
-
-        return cached + chunk
-
     def classification_error(self, file_url: str) -> ValueError:
         """Build an error for an inconclusive budget-limited probe."""
         return ValueError(
@@ -1277,49 +1129,7 @@ class _BudgetedCloudContentReader:
         self._budget = budget
         self._file_size = file_size
         prefix = budget._prefixes.get(file_url, b"")
-        self._cached_ranges = [(0, prefix)] if prefix else []
-
-    def _cache_range(self, offset: int, data: bytes) -> None:
-        if not data:
-            return
-
-        new_start = offset
-        new_data = data
-        merged: list[tuple[int, bytes]] = []
-        inserted = False
-        for start, cached in self._cached_ranges:
-            end = start + len(cached)
-            new_end = new_start + len(new_data)
-            if end < new_start:
-                merged.append((start, cached))
-                continue
-            if new_end < start:
-                if not inserted:
-                    merged.append((new_start, new_data))
-                    inserted = True
-                merged.append((start, cached))
-                continue
-
-            merged_start = min(start, new_start)
-            merged_end = max(end, new_end)
-            combined = bytearray(merged_end - merged_start)
-            combined[start - merged_start : end - merged_start] = cached
-            combined[new_start - merged_start : new_end - merged_start] = new_data
-            new_start = merged_start
-            new_data = bytes(combined)
-
-        if not inserted:
-            merged.append((new_start, new_data))
-        self._cached_ranges = merged
-
-    def _read_cached(self, offset: int, max_bytes: int) -> bytes:
-        for start, cached in self._cached_ranges:
-            end = start + len(cached)
-            if start <= offset < end:
-                return cached[offset - start : offset - start + max_bytes]
-            if start > offset:
-                break
-        return b""
+        self._cached_ranges = [(0, bytearray(prefix))] if prefix else []
 
     def read(self, size: int | None = -1) -> bytes:
         if size == 0:
@@ -1331,30 +1141,37 @@ class _BudgetedCloudContentReader:
         result = bytearray()
         while remaining > 0:
             offset = self.tell()
-            cached = self._read_cached(offset, remaining)
-            if cached:
+            # Read only gaps between sorted ranges. Sequential short reads extend the
+            # preceding bytearray in place instead of recopying the entire prefix.
+            ranges = self._cached_ranges
+            index = bisect_right(ranges, offset, key=itemgetter(0))
+            start, data = ranges[index - 1] if index else (0, None)
+            pos = offset - start
+            if data is not None and pos < len(data):
+                cached = data[pos : pos + remaining]
                 result.extend(cached)
                 self._remote_file.seek(offset + len(cached))
                 remaining -= len(cached)
                 continue
 
-            read_size = remaining
-            next_cached_offset = next((start for start, _cached in self._cached_ranges if start > offset), None)
-            if next_cached_offset is not None:
-                read_size = min(read_size, next_cached_offset - offset)
+            read_size = min(remaining, ranges[index][0] - offset) if index < len(ranges) else remaining
             if self._budget.remaining_bytes <= 0:
                 raise _CloudContentSniffBudgetExceeded
             was_capped = read_size > self._budget.remaining_bytes
             read_size = min(read_size, self._budget.remaining_bytes)
-            chunk = self._remote_file.read(read_size)
-            if not isinstance(chunk, bytes):
-                raise TypeError("cloud filesystem returned non-bytes content")
-            self._budget.remaining_bytes -= len(chunk)
+            chunk = _read_cloud_chunk(self._remote_file, read_size, self._budget)
             if was_capped and len(chunk) == read_size:
                 self._budget.incomplete_stream_reads += 1
             if not chunk:
                 break
-            self._cache_range(offset, chunk)
+            if data is not None and pos == len(data):
+                data.extend(chunk)
+            else:
+                data = bytearray(chunk)
+                ranges.insert(index, (offset, data))
+                index += 1
+            if index < len(ranges) and ranges[index][0] == offset + len(chunk):
+                data.extend(ranges.pop(index)[1])
             result.extend(chunk)
             remaining -= len(chunk)
 
@@ -1370,38 +1187,43 @@ class _BudgetedCloudContentReader:
         return True
 
 
-def _read_cloud_content_prefix(
+def _read_cloud_content(
     fs: Any,
     file_url: str,
     max_bytes: int,
-    sniff_budget: _CloudDownloadBudget | None = None,
+    budget: _CloudDownloadBudget | None,
+    *,
+    offset: int = 0,
 ) -> bytes:
-    """Read a bounded remote prefix or fail closed with an error."""
+    """Read a bounded probe, reusing prefix bytes for both header and tail reads."""
     try:
-        if sniff_budget is not None:
-            return sniff_budget.read_prefix(fs, file_url, max_bytes)
-        with fs.open(file_url, "rb") as remote_file:
-            return _read_bounded_cloud_content(remote_file, max_bytes)
-    except Exception as exc:
-        raise ValueError(
-            f"Cloud directory selective filtering incomplete: unable to inspect skipped object {file_url!s}: {exc!s}"
-        ) from exc
+        cached = b""
+        read_size = max_bytes
+        if budget is not None:
+            prefix = budget._prefixes.get(file_url, b"")
+            cached = prefix[offset : offset + max_bytes]
+            read_size = min(max_bytes - len(cached), budget.remaining_bytes)
+            if read_size <= 0 or (offset == 0 and file_url in budget._complete_prefixes):
+                return cached
 
-
-def _read_cloud_content_range(
-    fs: Any,
-    file_url: str,
-    offset: int,
-    max_bytes: int,
-    sniff_budget: _CloudDownloadBudget | None = None,
-) -> bytes:
-    """Read a bounded remote byte range or fail closed with an error."""
-    try:
-        if sniff_budget is not None:
-            return sniff_budget.read_range(fs, file_url, offset, max_bytes)
         with fs.open(file_url, "rb") as remote_file:
-            remote_file.seek(offset)
-            return _read_bounded_cloud_content(remote_file, max_bytes)
+            if offset or cached:
+                remote_file.seek(offset + len(cached))
+            payload = bytearray()
+            while len(payload) < read_size:
+                chunk = _read_cloud_chunk(remote_file, read_size - len(payload), budget)
+                if not chunk:
+                    break
+                payload.extend(chunk)
+
+        data = cached + payload
+        # Only a short read extending the contiguous prefix proves its size.
+        if budget is not None and offset == 0:
+            budget._prefixes[file_url] = data
+            if len(payload) < read_size:
+                budget._complete_prefixes.add(file_url)
+            return data[:max_bytes]
+        return data
     except Exception as exc:
         raise ValueError(
             f"Cloud directory selective filtering incomplete: unable to inspect skipped object {file_url!s}: {exc!s}"
@@ -1477,7 +1299,7 @@ def _detect_cloud_shared_skip_filter_route(
     probe_read_size = probe_size if size_is_known else probe_size + 1
     probe = prefix
     if len(probe) < probe_read_size:
-        probe = _read_cloud_content_prefix(fs, file_url, probe_read_size, sniff_budget)
+        probe = _read_cloud_content(fs, file_url, probe_read_size, sniff_budget)
     if (
         not size_is_known
         and len(probe) < probe_read_size
@@ -1491,7 +1313,7 @@ def _detect_cloud_shared_skip_filter_route(
     if size_is_known and size > LLAMAFILE_ROUTE_SCAN_BYTES and is_llamafile_candidate:
         tail_size = min(size, LLAMAFILE_ROUTE_TAIL_SCAN_BYTES)
         tail_offset = size - tail_size
-        tail = _read_cloud_content_range(fs, file_url, tail_offset, tail_size, sniff_budget)
+        tail = _read_cloud_content(fs, file_url, tail_size, sniff_budget, offset=tail_offset)
 
     basename = _cloud_probe_basename(file_url)
     with tempfile.TemporaryDirectory(prefix="modelaudit_cloud_probe_") as temp_dir:
@@ -1527,7 +1349,7 @@ def _detect_cloud_mxnet_symbol_route(
     max_probe_size = MXNET_SYMBOL_SIGNATURE_READ_BYTES + 1
     if size_is_known:
         max_probe_size = min(size, max_probe_size)
-    mxnet_probe = _read_cloud_content_prefix(fs, file_url, max_probe_size, sniff_budget)
+    mxnet_probe = _read_cloud_content(fs, file_url, max_probe_size, sniff_budget)
     mxnet_probe = mxnet_probe[3:] if mxnet_probe.startswith(b"\xef\xbb\xbf") else mxnet_probe
     if len(mxnet_probe) > MXNET_SYMBOL_SIGNATURE_READ_BYTES:
         return _detect_mxnet_symbol_prefix_route(
@@ -1556,7 +1378,7 @@ def _detect_cloud_content_route_format(
     """Return a content-routed model format for a remote object, if cheaply identifiable."""
     file_url = str(file_info["path"])
     prefix_limit = _CLOUD_CONTENT_SNIFF_BYTES
-    prefix = _read_cloud_content_prefix(fs, file_url, prefix_limit, sniff_budget)
+    prefix = _read_cloud_content(fs, file_url, prefix_limit, sniff_budget)
     if not prefix:
         if sniff_budget is not None:
             sniff_budget.require_classification_capacity(file_url)
@@ -1602,13 +1424,13 @@ def _detect_cloud_content_route_format(
     if _is_remote_safetensors_candidate(
         prefix,
         size if size_is_known else None,
-        lambda max_bytes: _read_cloud_content_prefix(fs, file_url, max_bytes, sniff_budget),
+        lambda max_bytes: _read_cloud_content(fs, file_url, max_bytes, sniff_budget),
     ):
         return "safetensors"
 
     if _could_start_proto0_or_1_pickle(prefix):
         max_probe_size = min(size, PROTO0_1_MAX_PROBE_BYTES) if size_is_known else PROTO0_1_MAX_PROBE_BYTES
-        pickle_probe = _read_cloud_content_prefix(fs, file_url, max_probe_size, sniff_budget)
+        pickle_probe = _read_cloud_content(fs, file_url, max_probe_size, sniff_budget)
         if _looks_like_proto0_or_1_pickle(
             pickle_probe,
             sample_is_prefix=(not size_is_known and len(pickle_probe) >= max_probe_size) or size > len(pickle_probe),
@@ -1650,7 +1472,7 @@ def _detect_cloud_content_route_format(
                 remaining_probe_bytes = proven_size - len(cached_prefix)
                 complete_probe_limit = proven_size + int(remaining_probe_bytes < sniff_budget.remaining_bytes)
                 try:
-                    complete_probe = _read_cloud_content_prefix(fs, file_url, complete_probe_limit, sniff_budget)
+                    complete_probe = _read_cloud_content(fs, file_url, complete_probe_limit, sniff_budget)
                 except ValueError:
                     if detected_format != "pickle":
                         raise
@@ -2115,15 +1937,8 @@ def download_from_cloud(
         ValueError: If the cloud target cannot be analyzed or its type is unknown.
         ValueError: If the object exceeds ``max_size``.
     """
-    try:
-        import fsspec
-    except ImportError as e:
-        raise ImportError(
-            "fsspec package is required for cloud storage URL support. "
-            "Try reinstalling modelaudit: 'pip install --force-reinstall modelaudit'"
-        ) from e
+    fsspec = _require_fsspec()
 
-    # Initialize cache
     cache = GCSCache(cache_dir) if use_cache else None
 
     metadata = _cloud_download_metadata(url, max_size, selective)
@@ -2156,8 +1971,6 @@ def download_from_cloud(
     if size > 100_000_000 and show_progress:  # 100MB
         click.echo(f"⚠️  Downloading {metadata['human_size']} (estimated time: {metadata['estimated_time']})")
 
-    # Get filesystem before any acquisition, including stream previews, so size
-    # enforcement does not rely only on provider summary metadata.
     fs_protocol, fs_url, fs_args = get_cloud_filesystem_config(url)
     fs = fsspec.filesystem(fs_protocol, **fs_args)
 
@@ -2178,9 +1991,7 @@ def download_from_cloud(
         # Return a special marker path (string to preserve prefix).
         return f"stream://{url}"
 
-    # Create download directory
     if cache:
-        # When using cache, download directly to cache location
         cache_key = cache.get_cache_key(url, cache_scope=cache_scope)
         download_path = _prepare_cache_subdirectory(cache.cache_dir, cache_key)
     elif cache_dir is None:
@@ -2219,22 +2030,15 @@ def download_from_cloud(
             try:
                 object_size = get_cloud_object_size(fs, fs_url, strict=True)
             except ValueError as exc:
-                # Fall back to metadata-derived size when available. If no reliable size is
-                # available, continue without a pre-download disk check (legacy behavior).
-                if size > 0:
-                    object_size = int(size)
-                    if show_progress:
-                        click.echo(
-                            format_terminal_text(f"⚠️  Falling back to metadata size estimate for disk check: {exc}")
-                        )
-                else:
-                    object_size = None
-                    if show_progress:
-                        click.echo(
-                            format_terminal_text(
-                                f"⚠️  Unable to determine download size for {url}; continuing without disk check: {exc}",
-                            )
-                        )
+                # Without a transfer cap, a failed disk estimate is advisory.
+                object_size = size or None
+                if show_progress:
+                    warning = (
+                        f"⚠️  Falling back to metadata size estimate for disk check: {exc}"
+                        if size
+                        else f"⚠️  Unable to determine download size for {url}; continuing without disk check: {exc}"
+                    )
+                    click.echo(format_terminal_text(warning))
 
         if object_size is not None:
             has_space, message = check_disk_space(download_path, object_size)
@@ -2250,15 +2054,13 @@ def download_from_cloud(
                     _build_cloud_download_plan(fs_url, files, Path(preflight_dir))
                 _clear_directory_contents(download_path)
 
-            # Complete every transfer before publishing the directory to the cache.
+            result = download_path
             for _ in _download_cloud_files(
                 fs, fs_url, files, download_path, budget, show_progress=show_progress, streaming=False
             ):
                 pass
         else:
-            # Single file download
             local_file = _build_safe_local_path(url, url, download_path)
-            file_name = local_file.name
             local_file.parent.mkdir(parents=True, exist_ok=True)
             if cache:
                 _remove_path(local_file)
@@ -2273,23 +2075,18 @@ def download_from_cloud(
                 _download_cloud_object(fs, fs_url, local_file, budget, download_path)
 
             if show_progress and size > 100 * 1024 * 1024 * 1024:  # Show progress for files > 100GB
-                with yaspin(text=f"Downloading {file_name}") as spinner:
+                with yaspin(text=f"Downloading {local_file.name}") as spinner:
                     download_single_file()
                     spinner.ok("✓")
             else:
                 download_single_file()
 
-            # Cache the download
-            if cache:
-                cache.cache_file(url, local_file, etag=etag)  # Cache the actual file, not the directory
+            result = local_file
 
-            return local_file  # Return the actual file path for single files
-
-        # Cache the download (for directories)
+        # Publish only after every transfer and destination check succeeded.
         if cache:
-            cache.cache_file(url, download_path, etag=etag, cache_scope=cache_scope)
-
-        return download_path
+            cache.cache_file(url, result, etag=etag, cache_scope=cache_scope)
+        return result
     except Exception:
         if should_cleanup_temp_dir and download_path.exists():
             shutil.rmtree(download_path, ignore_errors=True)
@@ -2306,29 +2103,13 @@ def download_from_cloud_streaming(
     scanner_selection: Mapping[str, Any] | None = None,
     scannable_filenames: Collection[str] | None = None,
 ) -> Iterator[tuple[Path, bool]]:
+    """Yield (temporary path, is_last) for one object at a time.
+
+    Streaming ignores cache_dir. The iterator owns the temporary directory, so
+    scan each file before exhausting or closing it. When set, max_size applies
+    across both content probes and selected transfers.
     """
-    Download files from cloud storage one at a time (streaming mode).
-
-    Yields (file_path, is_last) tuples for each downloaded file.
-    Files are downloaded to temporary locations for immediate scanning.
-
-    Args:
-        url: Cloud storage URL (s3://, gs://, etc.)
-        cache_dir: Optional cache directory (not used in streaming mode)
-        max_size: Maximum total size allowed
-        show_progress: Whether to show progress messages
-        selective: Whether to filter to only scannable files
-
-    Yields:
-        Tuples of (file_path, is_last) for each downloaded file
-    """
-    try:
-        import fsspec
-    except ImportError as e:
-        raise ImportError(
-            "fsspec package is required for cloud storage URL support. Install with 'pip install modelaudit[cloud]'"
-        ) from e
-
+    fsspec = _require_fsspec(streaming=True)
     metadata = _cloud_download_metadata(url, max_size, selective)
     _check_cloud_summary_size(metadata, url, max_size, selective, "Total")
 

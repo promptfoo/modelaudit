@@ -17,6 +17,7 @@ from modelaudit.config.constants import SCANNABLE_MODEL_EXTENSIONS
 from modelaudit.core import scan_file
 from modelaudit.scanner_registry_metadata import (
     SCANNER_REGISTRY_METADATA,
+    _ScannerDescriptor,
     _with_scanner_defaults,
     get_extension_format_map,
     get_registered_scanner_extensions,
@@ -261,7 +262,12 @@ def test_numpy_compatibility_detection():
 
 @pytest.mark.parametrize("module", [None, "custom.scanner"])
 def test_scanner_module_defaults_preserve_overrides(module: str | None) -> None:
-    scanner_info = {"class": "CustomScanner"}
+    scanner_info: _ScannerDescriptor = {
+        "class": "CustomScanner",
+        "description": "Custom",
+        "extensions": [],
+        "priority": 1,
+    }
     if module is not None:
         scanner_info["module"] = module
     metadata = _with_scanner_defaults({"custom": scanner_info})
@@ -295,6 +301,31 @@ def test_scanner_descriptors_match_class_extension_metadata(scanner_id: str) -> 
     assert not (scanner_only_extensions & explicitly_routed_extensions)
     assert not (scanner_only_extensions & content_routed_extensions)
     assert not (content_routed_extensions & explicitly_routed_extensions)
+
+
+def test_registry_instances_have_independent_descriptor_lists() -> None:
+    registry = ScannerRegistry()
+    info = registry.get_scanner_info("pickle")
+    assert info is not None
+    info["scanner_only_extensions"].clear()
+    assert SCANNER_REGISTRY_METADATA["pickle"]["scanner_only_extensions"] == [".joblib"]
+
+
+@pytest.mark.parametrize("dangerous", [True, False])
+def test_compound_pickle_suffix_respects_selection_and_distinguishes_data(tmp_path: Path, dangerous: bool) -> None:
+    path = tmp_path / "weights.v1.pkl"
+    payload = b"cposix\nsystem\n." if dangerous else pickle.dumps({"platform": "posix", "role": "system"})
+    path.write_bytes(payload)
+
+    assert get_scanner_for_file(str(path), {"exclude_scanners": ["pickle"]}) is None
+    scanner = get_scanner_for_file(str(path), {"scanners": ["pickle"]})
+    assert scanner is not None and scanner.name == "pickle"
+    result = scanner.scan(str(path))
+    assert result.success
+    if dangerous:
+        assert any(issue.rule_code == "S206" and issue.severity == IssueSeverity.CRITICAL for issue in result.issues)
+    else:
+        assert not result.issues
 
 
 def test_extension_format_map_is_backed_by_scanner_descriptors() -> None:

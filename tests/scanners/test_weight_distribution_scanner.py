@@ -16,7 +16,7 @@ from modelaudit.rules import Severity
 from modelaudit.scanners.base import INCONCLUSIVE_SCAN_OUTCOME, IssueSeverity
 from modelaudit.scanners.weight_distribution_scanner import WeightDistributionScanner
 from modelaudit.utils.tensorflow_compat import DataType, tensor_proto_to_ndarray
-from tests.helpers import create_mock_pytorch_zip
+from tests.helpers import create_mock_pytorch_zip, write_mock_pytorch_zip_metadata
 from tests.helpers.frameworks import has_tensorflow_runtime as has_tensorflow
 from tests.helpers.scanners import install_zip_open_failure
 
@@ -2302,15 +2302,21 @@ class TestWeightDistributionScanner:
         assert scanner.extraction_unsafe is False
         assert load_call == {"map_location": "cpu"}
 
+    @pytest.mark.parametrize("has_extension", [False, True], ids=["missing_pickle", "extension"])
     def test_blocked_torch_load_is_inconclusive_and_not_cached(
         self,
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
+        has_extension: bool,
     ) -> None:
         fake_load = _RecordingAnyTorchLoad()
 
         _install_fake_torch(monkeypatch, fake_load)
         model_path = create_mock_pytorch_zip(tmp_path / "blocked.pt", with_pickle=False)
+
+        if has_extension:
+            with zipfile.ZipFile(model_path, "a") as archive:
+                archive.writestr("data.pkl", b"\x80\x02}U\x0clayer.weight\x82\x01s.")
 
         direct = WeightDistributionScanner().scan(str(model_path))
 
@@ -2321,7 +2327,8 @@ class TestWeightDistributionScanner:
         assert analysis_check.severity == IssueSeverity.INFO
         assert analysis_check.rule_code is None
         assert analysis_check.details["extraction_incomplete_reasons"] == ["unsafe_pytorch_weight_extraction"]
-        assert "not a trust boundary" in analysis_check.details["unsafe_reason"]
+        reason = "Unsafe to extract weights from data.pkl" if has_extension else "not a trust boundary"
+        assert reason in analysis_check.details["unsafe_reason"]
         assert not any(check.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL} for check in direct.checks)
         assert fake_load.called is False
 
@@ -2395,3 +2402,45 @@ def _assert_keras_weight_names(path: Path, expected_names: list[str]) -> None:
 
     assert list(weights) == expected_names
     assert scanner.extraction_incomplete is False
+
+
+@pytest.mark.parametrize("reference", [b"\x82\x01", b"\x83\x01\x00", b"\x84\x01\x00\x00\x00"])
+def test_weight_extensions_rejected_before_decoding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, reference: bytes
+) -> None:
+    _install_fake_torch(monkeypatch)
+    path = tmp_path / "extension.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        write_mock_pytorch_zip_metadata(archive)
+        archive.writestr("data.pkl", b"\x80\x02}U\x0clayer.weight" + reference + b"s.")
+
+    class NoDecoder:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pytest.fail("Extension reached the restricted reader")
+
+    monkeypatch.setattr(pickle, "Unpickler", NoDecoder)
+    scanner = WeightDistributionScanner()
+    assert scanner._extract_pytorch_weights(str(path)) == {}
+    assert scanner.extraction_unsafe
+
+
+def test_weight_frame_split_preserves_anomaly_without_claiming_complete(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import pickletools
+
+    _install_fake_torch(monkeypatch)
+    matrix = [[1_000_000.0, 0.0]] * 5 + [[0.0, 0.0]] * 45
+    data = pickle.dumps({"head.weight": matrix}, protocol=4)
+    assert data[2:3] == pickle.FRAME
+    start = next(pos for op, _, pos in pickletools.genops(data) if op.name == "BINFLOAT" and pos is not None)
+    # End the frame halfway through a floating-point value.
+    payload = data[:3] + (start + 5 - 11).to_bytes(8, "little") + data[11:]
+    path = tmp_path / "misaligned.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        write_mock_pytorch_zip_metadata(archive)
+        archive.writestr("data.pkl", payload)
+    result = WeightDistributionScanner().scan(str(path))
+    assert not result.success
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert any(c.rule_code == "S801" and c.details.get("affected_neurons") == [0] for c in result.checks)
