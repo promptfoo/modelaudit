@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Iterator
+from typing import Any, NotRequired, TypedDict
 
 TOKENIZER_VOCABULARY_CONTENT_FILENAMES = [
     "tokenizer-vocab.txt",
@@ -97,13 +98,38 @@ EXTENSION_FORMAT_MAP: dict[str, str] = {
 }
 
 
-def _with_scanner_defaults(metadata: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    for scanner_id, scanner_info in metadata.items():
-        scanner_info = {"module": f"modelaudit.scanners.{scanner_id}_scanner", **scanner_info}
-        scanner_info.setdefault("dependencies", [])
-        scanner_info.setdefault("numpy_sensitive", False)
-        metadata[scanner_id] = scanner_info
-    return metadata
+# Functional syntax allows the required "class" key.
+_ScannerDescriptor = TypedDict(
+    "_ScannerDescriptor",
+    {
+        "class": str,
+        "description": str,
+        "extensions": list[str],
+        "priority": int,
+        "module": NotRequired[str],
+        "version": NotRequired[str],
+        "header_formats": NotRequired[list[str]],
+        "content_routed_extensions": NotRequired[list[str]],
+        "scanner_only_extensions": NotRequired[list[str]],
+        "content_routed_filenames": NotRequired[list[str]],
+        "content_routed_filename_prefixes": NotRequired[list[str]],
+        "remote_excluded_extensions": NotRequired[list[str]],
+        "dependencies": NotRequired[list[str]],
+        "numpy_sensitive": NotRequired[bool],
+    },
+)
+
+
+def _with_scanner_defaults(metadata: dict[str, _ScannerDescriptor]) -> dict[str, dict[str, Any]]:
+    return {
+        scanner_id: {
+            "module": f"modelaudit.scanners.{scanner_id}_scanner",
+            "dependencies": [],
+            "numpy_sensitive": False,
+            **info,
+        }
+        for scanner_id, info in metadata.items()
+    }
 
 
 SCANNER_REGISTRY_METADATA: dict[str, dict[str, Any]] = _with_scanner_defaults(
@@ -436,6 +462,7 @@ SCANNER_REGISTRY_METADATA: dict[str, dict[str, Any]] = _with_scanner_defaults(
             "priority": 8,
         },
         "nemo": {
+            "version": "1.1",
             "class": "NemoScanner",
             "description": "Scans NVIDIA NeMo model files for Hydra _target_ injection",
             "extensions": [".nemo"],
@@ -473,40 +500,23 @@ SCANNER_REGISTRY_METADATA: dict[str, dict[str, Any]] = _with_scanner_defaults(
 
 def get_scanner_registry_metadata() -> dict[str, dict[str, Any]]:
     """Return a mutable copy of the static scanner registry metadata."""
-    metadata: dict[str, dict[str, Any]] = {}
-    for scanner_id, scanner_info in SCANNER_REGISTRY_METADATA.items():
-        copied_info = dict(scanner_info)
+    # Lists are the only mutable fields in a descriptor.
+    return {
+        name: {key: value.copy() if isinstance(value, list) else value for key, value in info.items()}
+        for name, info in SCANNER_REGISTRY_METADATA.items()
+    }
 
-        for list_key in (
-            "content_routed_extensions",
-            "content_routed_filename_prefixes",
-            "content_routed_filenames",
-            "dependencies",
-            "extensions",
-            "header_formats",
-            "remote_excluded_extensions",
-            "scanner_only_extensions",
-        ):
-            values = copied_info.get(list_key)
-            if isinstance(values, list):
-                copied_info[list_key] = list(values)
 
-        metadata[scanner_id] = copied_info
-
-    return metadata
+def declared_extensions(info: dict[str, Any]) -> Iterator[str]:
+    """Yield all catalog extensions, including the empty suffix for extensionless files."""
+    for key in ("extensions", "content_routed_extensions", "scanner_only_extensions"):
+        for extension in info.get(key, ()):
+            yield str(extension)
 
 
 def get_registered_scanner_extensions() -> set[str]:
-    """Return every scanner-declared extension from descriptor metadata."""
-    extensions: set[str] = set()
-    for scanner_info in SCANNER_REGISTRY_METADATA.values():
-        for list_key in ("extensions", "content_routed_extensions", "scanner_only_extensions"):
-            for extension in scanner_info.get(list_key, []):
-                extension_text = str(extension).lower()
-                if extension_text:
-                    extensions.add(extension_text)
-
-    return extensions
+    """Return every non-empty scanner-declared extension from descriptor metadata."""
+    return {ext.lower() for info in SCANNER_REGISTRY_METADATA.values() for ext in declared_extensions(info) if ext}
 
 
 def get_extension_format_map() -> dict[str, str]:
