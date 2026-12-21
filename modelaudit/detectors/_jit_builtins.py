@@ -809,9 +809,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             call.returned_sequence = inner.returned_sequence
             call.return_identity = inner.return_identity
             return
+        if identity is None and isinstance(returned, ast.Name):
+            owner = self._lookup_container_identity(returned.id)
+            if owner in self.mutable_mapping_identities:
+                identity = owner
+        mapping = identity in self.mutable_mapping_identities
         summary = call.returned_sequence
         if summary is None:
-            if identity not in self.mutable_sequence_identities:
+            if not mapping and identity not in self.mutable_sequence_identities:
                 return
         elif not isinstance(returned, ast.Name) and len(summary[2]) + len(summary[3]) > self.work.sequence_entries:
             self._report_work_limit()
@@ -820,7 +825,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         size = 0 if summary is not None and binding[2] is summary[2] else len(binding[2])
         if summary is None or binding[3] is not summary[3]:
             size += len(binding[3])
-        if size > self.work.sequence_entries or self._sequence_container_length(binding[2]) is None:
+        if size > self.work.sequence_entries or (not mapping and self._sequence_container_length(binding[2]) is None):
             self._report_work_limit()
             return
         self.work.sequence_entries -= size
@@ -1321,6 +1326,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # Route captured returns without replaying the helper or its arguments.
         call = self._evaluated_calls[-1].get(node)
         returned = call.returned_sequence if call is not None else None
+        if isinstance(node, ast.Call) and call is not None and (returned is None or call.return_identity is None):
+            # A write through an unresolved helper return may affect an alias.
+            self._report_work_limit()
         if (
             returned is not None
             or isinstance(node, (ast.Subscript, ast.Attribute, ast.BoolOp, ast.IfExp, ast.NamedExpr, ast.Await))

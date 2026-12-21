@@ -8919,6 +8919,23 @@ class TestJITScriptDetector:
             assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == expected
             assert not limits
 
+    def test_returned_mapping_update_follows_argument_effects(self) -> None:
+        for callback in ("eval", "len"):
+            tree = ast.parse(
+                "p = {'run': eval}; q = [p]\ndef get(): return p\n"
+                f"def reset(): p.clear(); return {callback}\nget().update(run=reset()); q[0]['run']('0')"
+            )
+            limits: set[str] = set()
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+            assert found == ({"eval"} if callback == "eval" else set())
+            assert not limits
+
+    def test_returned_mapping_update_warns_about_an_unknown_receiver(self) -> None:
+        limits: set[str] = set()
+        tree = ast.parse("p = {}; q = {}\ndef get(): return p if flag else q\nget().update(run=eval)")
+        JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+        assert "jit_sequence_work_limit" in limits
+
     @pytest.mark.parametrize("iterable", ["range(1)", "range(2)", "[0, 1]"])
     def test_copied_comprehension_children_have_independent_mutable_slots(self, iterable: str) -> None:
         source = f"p = [eval, len]; q = [p.copy() for _ in {iterable}]; q[0].reverse()"
