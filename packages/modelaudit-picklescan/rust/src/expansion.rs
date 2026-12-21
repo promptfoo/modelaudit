@@ -14,9 +14,11 @@ const EXPANSION_MEMO_GROWTH_STEPS_THRESHOLD: usize = 32;
 const EXPANSION_RATIO_SUPPORTING_DUP_THRESHOLD: usize = 64;
 const EXPANSION_RATIO_SUPPORTING_GROWTH_THRESHOLD: usize = 16;
 
-#[derive(Clone)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum ExpansionEvent {
-    Op(&'static str),
+    #[default]
+    Other,
+    Builder,
     Read(i64),
 }
 
@@ -32,7 +34,7 @@ pub(crate) struct ExpansionHeuristicState {
     next_memo_index: i64,
     last_written_index: Option<i64>,
     last_position: usize,
-    event_window: Vec<ExpansionEvent>,
+    event_window: [ExpansionEvent; EXPANSION_EVENT_WINDOW],
 }
 
 #[derive(Clone)]
@@ -58,6 +60,20 @@ impl ExpansionHeuristicState {
             ..Self::default()
         }
     }
+
+    fn is_growth_step(&self, index: i64) -> bool {
+        let Some(previous) = self.last_written_index else {
+            return false;
+        };
+        index == previous.saturating_add(1)
+            && self.event_window.contains(&ExpansionEvent::Builder)
+            && self
+                .event_window
+                .iter()
+                .filter(|&&event| event == ExpansionEvent::Read(previous))
+                .count()
+                >= 2
+    }
 }
 
 pub(crate) fn record_expansion_state_opcode(
@@ -68,64 +84,42 @@ pub(crate) fn record_expansion_state_opcode(
     state.opcode_count += 1;
     state.last_position = position;
 
-    if opcode.name == "DUP" {
-        state.dup_count += 1;
-    }
-
-    let is_memo_read = is_memo_read_opcode(opcode.name);
-    if is_memo_read {
-        state.memo_reads += 1;
-    } else if is_memo_write_opcode(opcode.name) {
-        state.memo_writes += 1;
-        let memo_index = if opcode.name == "MEMOIZE" {
-            let index = state.next_memo_index;
-            state.next_memo_index += 1;
-            Some(index)
-        } else {
-            let index = opcode.arg.as_i64();
+    let event = match opcode.name {
+        "GET" | "BINGET" | "LONG_BINGET" => {
+            state.memo_reads += 1;
+            ExpansionEvent::Read(opcode.arg.as_i64().unwrap_or(-1))
+        }
+        "PUT" | "BINPUT" | "LONG_BINPUT" | "MEMOIZE" => {
+            state.memo_writes += 1;
+            let index = if opcode.name == "MEMOIZE" {
+                let index = state.next_memo_index;
+                state.next_memo_index += 1;
+                Some(index)
+            } else {
+                let index = opcode.arg.as_i64();
+                if let Some(index) = index {
+                    state.next_memo_index = state.next_memo_index.max(index.saturating_add(1));
+                }
+                index
+            };
             if let Some(index) = index {
-                state.next_memo_index = state.next_memo_index.max(index.saturating_add(1));
+                if state.is_growth_step(index) {
+                    state.memo_growth_steps += 1;
+                }
+                state.max_memo_index = state.max_memo_index.max(index);
+                state.last_written_index = Some(index);
             }
-            index
-        };
-
-        let previous_memo_index = state.last_written_index;
-        let repeated_previous_read = previous_memo_index.is_some_and(|index| {
-            state
-                .event_window
-                .iter()
-                .filter(|event| {
-                    matches!(event, ExpansionEvent::Read(read_index) if *read_index == index)
-                })
-                .count()
-                >= 2
-        });
-        let has_growth_builder = state.event_window.iter().any(|event| {
-            matches!(event, ExpansionEvent::Op(op_name) if EXPANSION_GROWTH_BUILDERS.contains(op_name))
-        });
-        let is_sequential_growth = previous_memo_index
-            .zip(memo_index)
-            .is_some_and(|(previous, current)| current == previous.saturating_add(1));
-        if is_sequential_growth && repeated_previous_read && has_growth_builder {
-            state.memo_growth_steps += 1;
+            ExpansionEvent::Other
         }
-
-        if let Some(index) = memo_index {
-            state.max_memo_index = state.max_memo_index.max(index);
-            state.last_written_index = Some(index);
+        "DUP" => {
+            state.dup_count += 1;
+            ExpansionEvent::Other
         }
-    }
-
-    if is_memo_read {
-        state
-            .event_window
-            .push(ExpansionEvent::Read(opcode.arg.as_i64().unwrap_or(-1)));
-    } else {
-        state.event_window.push(ExpansionEvent::Op(opcode.name));
-    }
-    if state.event_window.len() > EXPANSION_EVENT_WINDOW {
-        state.event_window.remove(0);
-    }
+        name if EXPANSION_GROWTH_BUILDERS.contains(&name) => ExpansionEvent::Builder,
+        _ => ExpansionEvent::Other,
+    };
+    // Only membership and read counts matter, not the order of the last six events.
+    state.event_window[(state.opcode_count - 1) % EXPANSION_EVENT_WINDOW] = event;
 
     opcode.name == "STOP"
 }
@@ -266,14 +260,28 @@ fn build_expansion_heuristic_finding(
     })
 }
 
-fn is_memo_read_opcode(name: &str) -> bool {
-    matches!(name, "GET" | "BINGET" | "LONG_BINGET")
-}
-
-fn is_memo_write_opcode(name: &str) -> bool {
-    matches!(name, "PUT" | "BINPUT" | "LONG_BINPUT" | "MEMOIZE")
-}
-
 fn round_float(value: f64, factor: f64) -> f64 {
     (value * factor).round() / factor
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn growth_requires_two_previous_reads_and_builder_within_last_six_events() {
+        for (padding, expected) in [(3, 1), (4, 0)] {
+            let mut payload = b"q\x00h\x00h\x00\x86".to_vec();
+            payload.extend(std::iter::repeat_n(b'N', padding));
+            payload.extend(b"q\x01");
+            let mut state = ExpansionHeuristicState::new(0);
+            let mut index = 0;
+            while index < payload.len() {
+                let op = parse_opcode(&payload, index, payload.len()).unwrap();
+                record_expansion_state_opcode(&mut state, &op, index);
+                index = op.next;
+            }
+            assert_eq!(state.memo_growth_steps, expected);
+        }
+    }
 }
