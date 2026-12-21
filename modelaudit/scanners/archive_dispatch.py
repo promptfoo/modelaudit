@@ -325,14 +325,7 @@ def merge_supplemental_scanner_analysis(
     """Merge findings from a trusted overlapping content route."""
     if supplemental_scanner_id is None:
         return
-    if not scanner_selection.allows(supplemental_scanner_id):
-        add_scanner_selection_skip_check(
-            result,
-            path,
-            supplemental_scanner_id,
-            scanner_selection,
-            context=context,
-        )
+    if not scanner_selection.allows_embedded(supplemental_scanner_id, result, path, context=context):
         return
 
     from . import _registry
@@ -433,14 +426,9 @@ def merge_safetensors_overlap_analysis(
 
     for scanner_id in sorted(pending_scanner_ids):
         zip_analysis_allowed = scanner_id == "zip" and allows_zip_content_analysis(scanner_selection)
-        if not zip_analysis_allowed and not scanner_selection.allows(scanner_id):
-            add_scanner_selection_skip_check(
-                result,
-                path,
-                scanner_id,
-                scanner_selection,
-                context="validated SafeTensors overlapping content analysis",
-            )
+        if not zip_analysis_allowed and not scanner_selection.allows_embedded(
+            scanner_id, result, path, context="validated SafeTensors overlapping content analysis"
+        ):
             continue
 
         if scanner_id == "zip":
@@ -641,62 +629,34 @@ def incomplete_routing_result(path: str, format_: str, config: dict[str, Any] | 
         from .manifest_scanner import ManifestScanner
         from .mxnet_scanner import MXNetScanner
 
-        scanner_selection = policy_from_config(config)
+        selection = policy_from_config(config)
 
-        if os.path.splitext(path)[1].lower() == ".params":
-            if scanner_selection.allows("mxnet"):
-                MXNetScanner(config=config).scan_params_file_security(path, result)
-            elif scanner_selection.active:
-                add_scanner_selection_skip_check(
-                    result,
-                    path,
-                    "mxnet",
-                    scanner_selection,
-                    context="inconclusive MXNet params byte analysis",
-                )
+        if os.path.splitext(path)[1].lower() == ".params" and selection.allows_embedded(
+            "mxnet", result, path, context="inconclusive MXNet params byte analysis"
+        ):
+            MXNetScanner(config=config).scan_params_file_security(path, result)
 
         # Oversized files can still contain actionable JAX evidence within the bounded prefix.
         file_size = os.path.getsize(path)
         if (
             file_size <= JAX_JSON_CHECKPOINT_STRUCTURE_READ_BYTES
             or JaxCheckpointScanner.should_analyze_inconclusive_json_overlap(path)
-        ):
-            if scanner_selection.allows("jax_checkpoint"):
-                _merge_inconclusive_owner_result(result, JaxCheckpointScanner(config=config).scan(path))
-            elif scanner_selection.active:
-                add_scanner_selection_skip_check(
-                    result,
-                    path,
-                    "jax_checkpoint",
-                    scanner_selection,
-                    context="overlapping JAX JSON analysis",
-                )
+        ) and selection.allows_embedded("jax_checkpoint", result, path, context="overlapping JAX JSON analysis"):
+            _merge_inconclusive_owner_result(result, JaxCheckpointScanner(config=config).scan(path))
 
         manifest_covered_templates = False
-        if ManifestScanner.can_handle(path):
-            if scanner_selection.allows("manifest"):
-                manifest_result = ManifestScanner(config=config).scan(path)
-                _merge_inconclusive_owner_result(result, manifest_result)
-                manifest_covered_templates = manifest_result.metadata.get("analysis_incomplete") is not True
-            elif scanner_selection.active:
-                add_scanner_selection_skip_check(
-                    result,
-                    path,
-                    "manifest",
-                    scanner_selection,
-                    context="overlapping manifest JSON analysis",
-                )
-        if not manifest_covered_templates and Jinja2TemplateScanner.can_handle(path):
-            if scanner_selection.allows("jinja2_template"):
-                _merge_inconclusive_owner_result(result, Jinja2TemplateScanner(config=config).scan(path))
-            elif scanner_selection.active:
-                add_scanner_selection_skip_check(
-                    result,
-                    path,
-                    "jinja2_template",
-                    scanner_selection,
-                    context="overlapping Jinja JSON analysis",
-                )
+        if ManifestScanner.can_handle(path) and selection.allows_embedded(
+            "manifest", result, path, context="overlapping manifest JSON analysis"
+        ):
+            manifest_result = ManifestScanner(config=config).scan(path)
+            _merge_inconclusive_owner_result(result, manifest_result)
+            manifest_covered_templates = manifest_result.metadata.get("analysis_incomplete") is not True
+        if (
+            not manifest_covered_templates
+            and Jinja2TemplateScanner.can_handle(path)
+            and selection.allows_embedded("jinja2_template", result, path, context="overlapping Jinja JSON analysis")
+        ):
+            _merge_inconclusive_owner_result(result, Jinja2TemplateScanner(config=config).scan(path))
         # Supplemental JSON scanners all inspect the same file.
         result.bytes_scanned = file_size
     result.finish(success=False)
@@ -805,7 +765,7 @@ def merge_executable_zip_container_findings(
     zip_config = dict(config or {})
     known_unreadable_offsets: set[int] = set()
     for subtype_id in subtype_ids:
-        if scanner_selection.allows(subtype_id):
+        if scanner_selection.allows_embedded(subtype_id, result, path, context=f"{context} subtype analysis"):
             subtype_scanner = _registry.load_scanner_by_id(subtype_id)
             if subtype_scanner is None:
                 subtype_result = _make_unavailable_recognized_format_result(path, subtype_id, subtype_id)
@@ -817,27 +777,11 @@ def merge_executable_zip_container_findings(
                         offset for offset in raw_offsets if isinstance(offset, int) and not isinstance(offset, bool)
                     )
             _merge_composed_scan_result(result, subtype_result)
-        else:
-            add_scanner_selection_skip_check(
-                result,
-                path,
-                subtype_id,
-                scanner_selection,
-                context=f"{context} subtype analysis",
-            )
 
-    if scanner_selection.allows("zip"):
+    if scanner_selection.allows_embedded("zip", result, path, context=f"{context} ZIP member analysis"):
         if known_unreadable_offsets:
             zip_config[KNOWN_UNREADABLE_ARCHIVE_ENTRY_OFFSETS_CONFIG_KEY] = sorted(known_unreadable_offsets)
         _merge_composed_scan_result(result, ZipScanner(config=zip_config).scan_archive_members(path))
-    else:
-        add_scanner_selection_skip_check(
-            result,
-            path,
-            "zip",
-            scanner_selection,
-            context=f"{context} ZIP member analysis",
-        )
 
     _deduplicate_exact_merged_findings(result)
     _mark_zip_container_dispatched(result, path)
@@ -1179,8 +1123,7 @@ def merge_flax_overlaps(
     for scanner_id in candidates:
         if scanner_id == result.scanner_name:
             continue
-        if not selection.allows(scanner_id):
-            add_scanner_selection_skip_check(result, path, scanner_id, selection, context=context)
+        if not selection.allows_embedded(scanner_id, result, path, context=context):
             continue
 
         scanner_class = _registry.load_scanner_by_id(scanner_id)
