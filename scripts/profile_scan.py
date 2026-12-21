@@ -28,6 +28,7 @@ from modelaudit.core_results import (
 )
 from modelaudit.models import FileMetadataModel, ModelAuditResultModel
 from modelaudit.scanner_results import Check, CheckStatus, IssueSeverity
+from modelaudit.utils.file import handlers
 
 
 @dataclass(frozen=True)
@@ -59,28 +60,39 @@ def _max_rss_bytes() -> int:
 def _extraction_root() -> Iterator[str]:
     # Preserve the normal prefix and filename budget for long archive entries.
     previous = tempfile.tempdir
-    with tempfile.TemporaryDirectory() as root:
+    # CI uses this harness in the baseline checkout, which can predate the helper.
+    directory = getattr(handlers, "private_scan_directory", tempfile.TemporaryDirectory)
+    with directory(dir=os.path.realpath(tempfile.gettempdir())) as root:
         try:
-            tempfile.tempdir = os.path.realpath(root)
+            tempfile.tempdir = root
             yield tempfile.tempdir
         finally:
             tempfile.tempdir = previous
 
 
-_TEMP_NAME = r"(?:tmp|modelaudit_(?:tar|7z)_|modelaudit-xgb-|llamafile-payload-)[a-z0-9_]{8}"
+_TEMP_NAME = r"(?:tmp|cp_|modelaudit_(?:tar|7z)_|modelaudit-xgb-|llamafile-payload-)[a-z0-9_]{8}"
 
 
 class _RecordNormalizer:
     def __init__(self, result: ModelAuditResultModel, root: str | None) -> None:
         self.root = root
+        # Compressed payloads use a private cp_ directory, an optional companion
+        # directory and a generated file. Archive extractors can retain real member names.
+        sep = re.escape(os.sep)
+        # The baseline wrote these files directly under the extraction root.
+        payload = rf"{sep}cp_[a-z0-9_]{{8}}((?:{sep}tmp[a-z0-9_]{{8}}){{1,2}})"
+        self.nested = re.compile(re.escape(root) + payload) if root else None
         self.generated: set[str] = set()
         if root:
             # Compressed wrappers may repeat an extraction basename without
             # the directory. Only mask names observed under this run's root.
             prefix = re.escape(json.dumps(root + os.sep)[1:-1])
-            pattern = re.compile(prefix + f"({_TEMP_NAME})")
+            json_sep = re.escape(json.dumps(os.sep)[1:-1])
+            nested = rf"cp_[a-z0-9_]{{8}}(?:{json_sep}tmp[a-z0-9_]{{8}}){{1,2}}"
+            pattern = re.compile(prefix + f"({nested}|{_TEMP_NAME})")
             for record in chain(result.checks, result.issues, result.assets, result.file_metadata.values()):
-                self.generated.update(pattern.findall(json.dumps(record.model_dump(), default=str)))
+                for path in pattern.findall(json.dumps(record.model_dump(), default=str)):
+                    self.generated.update(re.findall(_TEMP_NAME, path))
 
         shards = {
             name
@@ -106,8 +118,14 @@ class _RecordNormalizer:
             value = self.pinned.sub("<pinned>", value)
         if not self.root:
             return value
+        if self.nested:
+            value = self.nested.sub(lambda m: "<extracted>" + re.sub(_TEMP_NAME, "<temp>", m[1]), value)
         if self.generated:
-            value = re.sub(_TEMP_NAME, lambda m: "<temp>" if m[0] in self.generated else m[0], value)
+            # A real member can even have the same basename as its staging directory.
+            value = re.sub(
+                re.escape(self.root + os.sep) + _TEMP_NAME, lambda _: "<extracted>" + os.sep + "<temp>", value
+            )
+            value = re.sub(rf"(?<![/\\]){_TEMP_NAME}", lambda m: "<temp>" if m[0] in self.generated else m[0], value)
         return value.replace(self.root, "<extracted>")
 
     def _stable(self, value: Any, depth: int = 0) -> Any:
