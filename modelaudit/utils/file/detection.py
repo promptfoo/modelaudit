@@ -9501,6 +9501,7 @@ def is_compressed_tokenizer_name(path: str | Path) -> bool:
     while name.suffix.lower() in _COMPRESSED_EXTENSION_CODECS:
         name = name.with_suffix("")
     return name.suffix.lower() in {".vocab", ".model", ".proto"} or name.name.lower() in {
+        *TEKKEN_V7_FILENAMES,
         "tokenizer.json",
         "tokenizer",
         "spiece",
