@@ -247,6 +247,26 @@ def test_discovery_stops_at_malformed_explicit_config(tmp_path: Path, monkeypatc
     assert ModelAuditConfig.load(explicit, discover_local=True).suppress == set()
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        'suppress = ["S101" "S104"]\n[severity]\nS902 = "CRITICAL"\n',
+        'suppress = ["S1-S50000"]\n[severity]\nS902 = "CRITICAL"\n',
+    ],
+    ids=["invalid-toml", "oversized-range"],
+)
+def test_load_warns_when_config_is_ignored(tmp_path: Path, caplog: pytest.LogCaptureFixture, content: str) -> None:
+    """A config that cannot be loaded must not look like an applied one."""
+    config_path = tmp_path / ".modelaudit.toml"
+    config_path.write_text(content)
+
+    with caplog.at_level(logging.WARNING, logger="modelaudit.config.rule_config"):
+        config = ModelAuditConfig.load(config_path)
+
+    assert config == ModelAuditConfig()
+    assert f"Ignoring all rules in config {config_path}" in caplog.text
+
+
 def test_failed_range_does_not_partially_apply_ignores(tmp_path: Path) -> None:
     limit = sys.get_int_max_str_digits()
     if not 0 < limit <= 10000:

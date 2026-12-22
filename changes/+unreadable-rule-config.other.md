@@ -1,0 +1,1 @@
+ModelAudit now warns when a local rule config cannot be loaded, for example because of a TOML syntax error. Before, none of its suppressions and severity overrides were applied, but the scan reported the config as in use.

@@ -84,7 +84,7 @@ class ModelAuditConfig:
                 if isinstance(data, dict):
                     config._parse_config(data)
             except Exception as exc:
-                logger.debug("Failed to load config from %s: %s", candidate, exc)
+                logger.warning("Ignoring all rules in config %s: %s", candidate, exc)
                 # Never return suppressions that were set before a parse failure.
                 return cls()
             # A malformed higher-priority config must not enable local fallback.
