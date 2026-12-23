@@ -10900,7 +10900,35 @@ class TestJITScriptDetector:
             )
         assert _analyze_aliases(f"{setup} saved={cell}{read}") == ({"eval"}, {"jit_unresolved_property"})
 
-    @pytest.mark.parametrize("args", ["None, globals()", "None, ns=ns", "*(None, ns)", "None, **{'ns': ns}", "*packed"])
+    @pytest.mark.parametrize("args", ["None, globals()", "None, ns=ns", "*(None, ns)", "ns=vars(), _=None"])
+    def test_single_module_dictionary_store_updates_getter(self, args: str) -> None:
+        setup = "cb=eval\nclass Box:\n @property\n def child(self):return cb\n"
+        source = setup + f"def change(_,ns):ns['cb']=VALUE\ncb=len;ns=globals()\nchange({args})\nBox().child('1')"
+        assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, set())
+        assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
+
+    @pytest.mark.parametrize(
+        "mutation",
+        [
+            "if flag: ns={}\nalias=ns; ns=alias",
+            "if flag: change=unknown",
+            "g = True and globals(); g['change']=other",
+            "class C: g=globals\nC.g()['len']=eval",
+            "change.__code__=other.__code__",
+            "len=eval",
+            "__builtins__={'len':eval}\ndef change(_,ns):ns['cb']=len",
+            "def change(_,ns): ns['cb']=len; other(_, ns)",
+        ],
+    )
+    def test_uncertain_namespace_writer_cannot_establish_replacement(self, mutation: str) -> None:
+        source = (
+            "cb=eval\nclass Box:\n @property\n def child(self):return cb\n"
+            "def other(_,ns):ns['cb']=eval\ndef change(_,ns):ns['cb']=len\n"
+            f"ns=globals()\n{mutation}\nchange(None,ns)\nBox().child('1')"
+        )
+        assert "jit_unresolved_property" in _analyze_aliases(source)[1]
+
+    @pytest.mark.parametrize("args", ["None, **{'ns': ns}", "*packed", "(len:=eval), ns"])
     def test_escaped_namespace_arguments_prevent_unsupported_getter_replay(self, args: str) -> None:
         setup = "cb=eval\nclass Box:\n @property\n def child(self):return cb\n"
         packed = "packed=(None, ns)\n" if args == "*packed" else ""

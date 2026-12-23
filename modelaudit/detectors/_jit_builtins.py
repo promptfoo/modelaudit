@@ -4514,10 +4514,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     )
 
     def visit_Module(self, node: ast.Module) -> None:
+        declarations_only = True
         for statement in node.body:
             self._argument_children.clear()
             self._argument_contents.clear()
             self._evaluated_calls[-1].clear()
+            if declarations_only and not self._plain_declaration(statement):
+                declarations_only = False
+                if isinstance(statement, ast.Expr) and self._forward_namespace_write(statement.value):
+                    continue
             if not self._replace_getter_default(statement):
                 self.visit(statement)
 
@@ -4526,6 +4531,71 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 alternate.visit(node)
             finally:
                 self.findings.update(alternate.findings)
+
+    def _plain_declaration(self, node: ast.stmt) -> bool:
+        # An opaque earlier write can change the function, the dictionary or
+        # the function's builtins without changing our recorded aliases.
+        if getattr(node, "type_params", ()):
+            return False
+        match node:
+            case ast.Assign(targets=[ast.Name(id=name)], value=value):
+                plain = isinstance(value, (ast.Name, ast.Constant)) or self._plain_module_dict(value)
+            case ast.FunctionDef(name=name, args=args, decorator_list=decorators):
+                if args.posonlyargs or args.defaults or args.kwonlyargs or args.vararg or args.kwarg:
+                    return False
+                plain = not any(_function_annotations(node)) and all(
+                    isinstance(d, ast.Name) and d.id == "property" for d in decorators
+                )
+            case ast.ClassDef(name=name, bases=[], keywords=[], decorator_list=[]):
+                plain = all(isinstance(s, ast.FunctionDef) and self._plain_declaration(s) for s in node.body)
+            case _:
+                return False
+        return plain and name not in _PYTHON_BUILTIN_NAMES and not name.startswith("__")
+
+    def _plain_module_dict(self, node: ast.expr) -> bool:
+        match node:
+            case ast.Name():
+                return self._resolve_operator_helper(node) == "globals()"
+            case ast.Call(func=ast.Name(id="globals" | "locals" | "vars"), args=[], keywords=[]):
+                return True
+        return False
+
+    def _forward_namespace_write(self, call: ast.expr) -> bool:
+        # No other argument or statement may consume the namespace.
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+            return False
+        summary = self._lookup_function_summary(call.func.id)[1]
+        if not summary or len(summary[2]) != 1:
+            return False
+        method = self.function_nodes[summary[2][0][0]]
+        if not isinstance(method, ast.FunctionDef) or method.decorator_list or len(method.body) != 1:
+            return False
+        match method.body[0]:
+            case ast.Assign(
+                targets=[ast.Subscript(value=ast.Name(id=param), slice=ast.Constant(value=str() as key))],
+                value=ast.Name() as source,
+            ):
+                pass
+            case _:
+                return False
+        if key.startswith("__") or key in _PYTHON_BUILTIN_NAMES or source.id not in _PYTHON_BUILTIN_NAMES:
+            return False
+        args = call.args
+        if len(args) == 1 and isinstance(args[0], ast.Starred) and isinstance(args[0].value, (ast.Tuple, ast.List)):
+            args = args[0].value.elts
+        params = method.args.args
+        if len(params) != len(args) + len(call.keywords) or not key.isidentifier():
+            return False
+        supplied = {p.arg: arg for p, arg in zip(params, args, strict=False)}
+        supplied.update((kw.arg, kw.value) for kw in call.keywords if kw.arg is not None)
+        if set(supplied) != {p.arg for p in params} or source.id in supplied:
+            return False
+        owner = supplied.pop(param, None)
+        if owner is None or not all(isinstance(arg, ast.Constant) for arg in supplied.values()):
+            return False
+        if not self._plain_module_dict(owner):
+            return False
+        return self._reserve_call_expansion() and self._bind_namespace_value(owner, key, self._assignment_value(source))
 
     def _replace_getter_default(self, statement: ast.stmt) -> bool:
         # A definite replacement on a known getter changes only the default,
