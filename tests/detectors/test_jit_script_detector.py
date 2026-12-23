@@ -10598,7 +10598,10 @@ class TestJITScriptDetector:
             "def outer():\n cb=eval\n class Box:\n  def __init__(self): nonlocal cb; cb=VALUE\n"
             "  @property\n  def child(self):return cb\n cb=len\n return Box().child('1')\nouter()"
         )
-        assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, {"jit_unresolved_property"})
+        assert _analyze_aliases(source.replace("VALUE", "eval")) == (
+            {"eval"},
+            {"jit_unresolved_property", "jit_unresolved_method"},
+        )
         assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
 
     @pytest.mark.parametrize(
