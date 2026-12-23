@@ -10903,6 +10903,21 @@ class TestJITScriptDetector:
         assert _analyze_aliases(source.replace("MODULE", "eval").replace("ARG", "len")) == ({"eval"}, set())
         assert _analyze_aliases(source.replace("MODULE", "len").replace("ARG", "eval")) == (set(), set())
 
+    def test_nested_writer_reads_its_captured_value(self) -> None:
+        source = (
+            "def outer():\n value=CAPTURED\n cb=len\n def change():nonlocal cb;cb=value\n"
+            " def run(value):change();return cb('1+1')\n return run(ARG)\nouter()"
+        )
+        assert _analyze_aliases(source.replace("CAPTURED", "eval").replace("ARG", "len")) == ({"eval"}, set())
+        assert _analyze_aliases(source.replace("CAPTURED", "len").replace("ARG", "eval")) == (set(), set())
+
+    @pytest.mark.parametrize("owner", ["[globals()][0]", "ns=(globals(),)[-1];ns"])
+    def test_selected_namespace_slot_keeps_module_identity(self, owner: str) -> None:
+        setup = "cb=eval\nclass Box:\n @property\n def child(self):return cb\ncb=len\n"
+        source = setup + owner + "['cb']=VALUE\nBox().child('1')"
+        assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, set())
+        assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
+
     def test_class_deletion_obeys_global_declaration(self) -> None:
         source = (
             "class Box:\n @property\n def child(self):return eval\neval=len\n"
