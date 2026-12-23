@@ -39,6 +39,7 @@ from modelaudit.scanner_results import (
     ACTIONABLE_FAILED_CHECKS_METADATA_KEY,
     INCONCLUSIVE_SCAN_OUTCOME,
     OPERATIONAL_ERROR_METADATA_KEY,
+    SCAN_DEADLINE,
     SCAN_OUTCOME_METADATA_KEY,
     SUPPRESSED_FAILED_CHECKS_METADATA_KEY,
     VALIDATED_FORMAT_METADATA_KEY,
@@ -46,6 +47,7 @@ from modelaudit.scanner_results import (
     Issue,
     IssueSeverity,
     ScanResult,
+    within_scan_deadline,
 )
 from modelaudit.scanner_selection import (
     SCANNER_SELECTION_PREFERRED_KIND,
@@ -675,7 +677,7 @@ def _capture_directory_owner_namespace_by_descriptor(
         frames.append((root_descriptor, os.scandir(root_descriptor), root_stat, ()))
         root_descriptor = -1
         while frames:
-            if time.time() > deadline:
+            if time.monotonic() >= deadline:
                 raise TimeoutError("Directory owner namespace snapshot timed out")
 
             directory_descriptor, entries, expected_directory_stat, parent_parts = frames[-1]
@@ -782,7 +784,7 @@ def _capture_directory_owner_namespace(
         child_directories: list[tuple[Path, tuple[str, ...], os.stat_result]] = []
         with os.scandir(root) as entries:
             for lexical_entry in entries:
-                if time.time() > deadline:
+                if time.monotonic() >= deadline:
                     raise TimeoutError("Directory owner namespace snapshot timed out")
                 entries_seen += 1
                 if entries_seen > max_entries:
@@ -1236,7 +1238,7 @@ def _streamed_onnx_external_data_hash_paths(
 
     def check_discovery_interrupted() -> None:
         check_interrupted()
-        if deadline is not None and time.time() > deadline:
+        if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("ONNX external_data discovery exceeded the scan deadline")
 
     try:
@@ -2331,7 +2333,7 @@ def _find_onnx_weight_hardlinks(
 ) -> dict[tuple[int, int], _OnnxWeightHardlinks]:
     groups: dict[tuple[int, int], _OnnxWeightHardlinks] = {}
     for name in paths:
-        if deadline is not None and deadline - time.time() <= _DEADLINE_HASH_FINE_READ_WINDOW_SECONDS:
+        if deadline is not None and deadline - time.monotonic() <= _DEADLINE_HASH_FINE_READ_WINDOW_SECONDS:
             break
         path = Path(name)
         alias = aliases.get(name)
@@ -2400,7 +2402,7 @@ def _calculate_file_hash(
                         and weight_hardlinks.identity.matches(weight_path)
                     )
                 )
-                and (deadline is None or deadline - time.time() > _DEADLINE_HASH_FINE_READ_WINDOW_SECONDS)
+                and (deadline is None or deadline - time.monotonic() > _DEADLINE_HASH_FINE_READ_WINDOW_SECONDS)
                 and (onnx_weight_alias is None or _weight_snapshot_alias_matches_blob(weight_path, onnx_weight_alias))
             ):
                 proof_identity = OnnxWeightProofIdentity.capture(Path(file_path), path_stat_before)
@@ -2415,8 +2417,8 @@ def _calculate_file_hash(
             while True:
                 read_chunk_size = DEFAULT_READ_CHUNK_SIZE
                 if deadline is not None:
-                    remaining_seconds = deadline - time.time()
-                    if remaining_seconds < 0:
+                    remaining_seconds = deadline - time.monotonic()
+                    if remaining_seconds <= 0:
                         raise TimeoutError(f"File hashing timed out: {file_path}")
                     if remaining_seconds <= fine_read_window:
                         read_chunk_size = _DEADLINE_HASH_FINE_READ_CHUNK_SIZE
@@ -2451,7 +2453,7 @@ def _calculate_file_hash(
                 and key_probe is not None
                 and key_probe.excludes_keys(final_stat.st_size)
                 and proof_identity.matches(Path(file_path))
-                and (deadline is None or time.time() <= deadline)
+                and (deadline is None or time.monotonic() < deadline)
             ):
                 onnx_weight_proofs[(final_stat.st_dev, final_stat.st_ino)] = proof_identity
             return hash_sha256.hexdigest()
@@ -2575,7 +2577,7 @@ def _hash_files_by_path(
     hashed_bytes = 0
 
     for file_path in file_paths:
-        if deadline is not None and time.time() > deadline:
+        if deadline is not None and time.monotonic() >= deadline:
             content_hashes[file_path] = f"unhashable_timeout_{id(file_path)}"
             continue
         hash_config = config or {}
@@ -3026,7 +3028,7 @@ def scan_model_directory_or_file(
         ModelAuditResultModel with scan results
     """
     # Start timer for timeout
-    start_time = time.time()
+    deadline = min(SCAN_DEADLINE.get(), time.monotonic() + timeout)
     dvc = _DvcCoverage(kwargs)
     options = {
         "blacklist_patterns": blacklist_patterns,
@@ -3037,12 +3039,21 @@ def scan_model_directory_or_file(
         "strict_license": strict_license,
         **kwargs,
     }
-    scan = _ScanRun(options, start_time, progress_callback)
+    scan = _ScanRun(options, deadline, progress_callback)
+    with within_scan_deadline(scan.deadline):
+        return _dispatch_scan_run(scan, path, dvc, kwargs)
+
+
+def _dispatch_scan_run(
+    scan: "_ScanRun", path: str, dvc: "_DvcCoverage", kwargs: dict[str, Any]
+) -> ModelAuditResultModel:
+    stream = False
     try:
         if is_stream_url(path):
             scan.scan_stream(path[9:])
-            return scan.finish(stream=True)
-        scan.scan_local(path, dvc, kwargs)
+            stream = True
+        else:
+            scan.scan_local(path, dvc, kwargs)
     except KeyboardInterrupt:
         logger.debug("Scan interrupted by user")
         scan.metadata["has_operational_errors"] = True
@@ -3075,7 +3086,7 @@ def scan_model_directory_or_file(
         _add_error_asset_to_results(scan.results, report_path)
     finally:
         scan.pickle_source_snapshot_stack.close()
-    return scan.finish()
+    return scan.finish(stream=stream)
 
 
 def _dvc_paths(value: Any) -> Iterator[Path]:
@@ -3249,10 +3260,10 @@ def _add_directory_asset(
 class _ScanRun:
     """Per-invocation budgets, identity proofs and partial results retained on interruption."""
 
-    def __init__(self, options: dict[str, Any], start_time: float, progress_callback: ProgressCallback | None) -> None:
-        self.start_time = start_time
+    def __init__(self, options: dict[str, Any], deadline: float, progress_callback: ProgressCallback | None) -> None:
         self.progress_callback = progress_callback
         self.timeout: int = options["timeout"]
+        self.deadline = deadline
         self.max_total_size: int = options["max_total_size"]
         self.results = create_initial_audit_result()
         self.metadata: dict[str, Any] = {"has_operational_errors": False}
@@ -3321,7 +3332,7 @@ class _ScanRun:
             )
             preserve_finding_identity(results.issues[-1], "stream", location=identity_source)
 
-    def scan_local(self, path: str, dvc: _DvcCoverage, kwargs: dict[str, Any]) -> None:
+    def scan_local(self, path: str, dvc: "_DvcCoverage", kwargs: dict[str, Any]) -> None:
         if not os.path.exists(path):
             raise FileNotFoundError(f"Path does not exist: {path}")
 
@@ -3333,7 +3344,7 @@ class _ScanRun:
             results, scan_metadata = self.results, self.metadata
             config, phase_timings = self.config, self.phase_timings
             progress_callback = self.progress_callback
-            start_time, timeout = self.start_time, self.timeout
+            deadline, timeout = self.deadline, self.timeout
             max_file_size, max_total_size = config["max_file_size"], self.max_total_size
             skip_file_types = config["skip_file_types"]
             scanner_selection = self.selection
@@ -3566,7 +3577,7 @@ class _ScanRun:
                     snapshot = _capture_directory_owner_namespace(
                         owner_root_path,
                         owner,
-                        deadline=start_time + timeout,
+                        deadline=deadline,
                         max_entries=self.owner_snapshot_max_entries,
                     )
                 except (OSError, RuntimeError) as error:
@@ -4146,7 +4157,7 @@ class _ScanRun:
                         "max_total_size": max_total_size,
                         "owner_source_bytes": owner_budget_total_size,
                     }
-                if owner_block_reason is None and time.time() - start_time > timeout:
+                if owner_block_reason is None and time.monotonic() >= deadline:
                     owner_block_reason = "directory_owner_timeout"
                     owner_block_details = {"timeout": timeout}
                 if owner_block_reason is None:
@@ -4235,7 +4246,7 @@ class _ScanRun:
                         representative_external_bytes = 0
                         discovered_external_data_paths = _streamed_onnx_external_data_hash_paths(
                             Path(content_source(representative_file)),
-                            deadline=start_time + timeout,
+                            deadline=deadline,
                         )
                         if discovered_external_data_paths is None:
                             self.aggregate_hash_complete = False
@@ -4329,7 +4340,7 @@ class _ScanRun:
                     config=config,
                     routing_paths=routing_paths_by_source,
                     hashed_identities=hashed_identities_by_source,
-                    deadline=start_time + timeout,
+                    deadline=deadline,
                 )
 
                 recorded_content_hashes: set[str] = set()
@@ -4370,7 +4381,7 @@ class _ScanRun:
                             config=owner_hash_config,
                             routing_paths={source: owner_routing_paths[source] for source in content_paths},
                             hashed_identities=identities,
-                            deadline=start_time + timeout,
+                            deadline=deadline,
                         )
                         hashes_by_source.update(hashes)
                         hashed_identities_by_source.update(identities)
@@ -4457,7 +4468,7 @@ class _ScanRun:
                         merge_directory_owner_result(directory_owner_result, dispatched=False)
                     else:
                         owner_config = dict(config)
-                        owner_config["timeout"] = max(1, timeout - int(time.time() - start_time))
+                        owner_config["timeout"] = max(1, math.ceil(deadline - time.monotonic()))
                         owner_scan_started = False
                         owner_scan_returned = False
                         try:
@@ -4466,7 +4477,7 @@ class _ScanRun:
                                 owner_snapshot_before_dispatch,
                                 owner_hashes_before,
                                 config=owner_hash_config,
-                                deadline=start_time + timeout,
+                                deadline=deadline,
                                 force_staged=bool(directory_owner_content_source_paths),
                                 require_bound=allow_file_backed_hdf5_owner_hashes,
                                 source_paths_by_owner_path=directory_owner_content_source_paths,
@@ -4610,7 +4621,7 @@ class _ScanRun:
                     check_interrupted()
 
                     # Check timeout
-                    if time.time() - start_time > timeout:
+                    if time.monotonic() >= deadline:
                         raise TimeoutError(f"Scan timeout after {timeout} seconds")
 
                     # Update progress
@@ -4787,12 +4798,12 @@ class _ScanRun:
             },
         )
 
-    def scan_file_targets(self, path: str, dvc: _DvcCoverage, kwargs: dict[str, Any]) -> None:
+    def scan_file_targets(self, path: str, dvc: "_DvcCoverage", kwargs: dict[str, Any]) -> None:
         """Scan the file or expand its DVC outputs under the parent's remaining budget."""
         results, scan_metadata = self.results, self.metadata
         config, phase_timings = self.config, self.phase_timings
         progress_callback = self.progress_callback
-        start_time, timeout = self.start_time, self.timeout
+        deadline, timeout = self.deadline, self.timeout
         max_file_size, max_total_size = config["max_file_size"], self.max_total_size
         skip_file_types = config["skip_file_types"]
         blacklist_patterns, strict_license = config["blacklist_patterns"], config["strict_license"]
@@ -4826,7 +4837,7 @@ class _ScanRun:
             target_max_total_size = max_total_size
             target_config = config
             if is_dvc_pointer:
-                target_timeout = timeout - int(time.time() - start_time)
+                target_timeout = math.ceil(deadline - time.monotonic())
                 if target_timeout <= 0:
                     self.aggregate_hash_complete = False
                     self.record_dvc_budget_error(path, "timeout", timeout)
@@ -4904,7 +4915,7 @@ class _ScanRun:
                 if is_dvc_pointer and max_total_size > 0 and results.bytes_scanned > max_total_size:
                     self.record_dvc_budget_error(path, "total_size", max_total_size)
                     break
-                if is_dvc_pointer and time.time() - start_time > timeout:
+                if is_dvc_pointer and time.monotonic() >= deadline:
                     self.aggregate_hash_complete = False
                     self.record_dvc_budget_error(path, "timeout", timeout)
                     break
@@ -4984,7 +4995,7 @@ class _ScanRun:
                     scan_metadata["has_operational_errors"] = True
                 break
 
-            if is_dvc_pointer and time.time() - start_time > timeout:
+            if is_dvc_pointer and time.monotonic() >= deadline:
                 self.aggregate_hash_complete = False
                 self.record_dvc_budget_error(path, "timeout", timeout)
                 break
@@ -5057,10 +5068,10 @@ class _ScanRun:
                 _should_defer_hash_for_max_total_size(target_config, hashed_bytes=self.top_level_hashed_bytes)
             ):
                 file_hash = _calculate_file_hash(
-                    target, deadline=self.start_time + self.timeout, onnx_weight_proofs=self.onnx_weight_proofs
+                    target, deadline=self.deadline, onnx_weight_proofs=self.onnx_weight_proofs
                 )
             else:
-                file_hash = _calculate_file_hash(target)
+                file_hash = _calculate_file_hash(target, deadline=self.deadline)
             if not is_dvc_pointer or file_hash not in self.file_hashes:
                 self.file_hashes.append(file_hash)
         except Exception as e:
@@ -5070,8 +5081,9 @@ class _ScanRun:
         return target_config
 
     def dispatch_file(self, path: str, config: dict[str, Any], weight_alias: Path | None = None) -> ScanResult:
-        result = _scan_with_onnx_weight_proof(path, config, self.onnx_weight_proofs, onnx_weight_alias=weight_alias)
-        return scan_file(path, config) if result is None else result
+        with within_scan_deadline(self.deadline):
+            result = _scan_with_onnx_weight_proof(path, config, self.onnx_weight_proofs, onnx_weight_alias=weight_alias)
+            return scan_file(path, config) if result is None else result
 
     def collect_license(self, path: str, result: ScanResult, config: dict[str, Any]) -> dict[str, Any]:
         started = _start_phase_timing(self.phase_timings)
@@ -5136,6 +5148,7 @@ class _ScanRun:
         if not stream:
             results.deduplicate_issues()
         _attach_phase_timings(results, phase_timings)
+        results.enforce_deadline(self.deadline)
         return results
 
 
@@ -5548,9 +5561,21 @@ def _scan_with_onnx_weight_proof(
     return result
 
 
+def scan_file(path: str, config: dict[str, Any] | None = None) -> ScanResult:
+    """Scan a file within its configured timeout, including cache and routing work."""
+    budget = (config or {}).get("timeout", 3600)
+    deadline = SCAN_DEADLINE.get()
+    if isinstance(budget, (float, int)) and budget > 0:
+        deadline = min(deadline, time.monotonic() + budget)
+    with within_scan_deadline(deadline):
+        result = _cached_scan_file(path, config=config)
+        result.enforce_deadline(deadline)
+        return result
+
+
 @cached_scan()
 @tokenizer_audit_scope()
-def scan_file(path: str, config: dict[str, Any] | None = None) -> ScanResult:
+def _cached_scan_file(path: str, config: dict[str, Any] | None = None) -> ScanResult:
     """
     Scan a single file with the appropriate scanner.
 
@@ -6430,7 +6455,7 @@ def scan_model_streaming(
     from .utils.helpers.file_hash import compute_sha256_hash
     from .utils.helpers.secure_hasher import compute_aggregate_hash
 
-    start_time = time.time()
+    deadline = min(SCAN_DEADLINE.get(), time.monotonic() + timeout)
     results = create_initial_audit_result()
     file_hashes: list[str] = []
     hashed_stream_file_instances: set[tuple[Path, _FileIdentitySnapshot]] = set()
@@ -6707,12 +6732,13 @@ def scan_model_streaming(
         ):
             file_hash = _calculate_file_hash(
                 str(scan_path),
-                deadline=start_time + timeout,
+                deadline=deadline,
                 onnx_weight_proofs=onnx_weight_proofs,
                 onnx_weight_alias=onnx_weight_alias,
             )
         else:
-            file_hash = compute_sha256_hash(scan_path)
+            with within_scan_deadline(deadline):
+                file_hash = compute_sha256_hash(scan_path)
         file_hashes.append(file_hash)
         if scan_path_identity is not None:
             hashed_stream_file_instances.add((scan_path_key, scan_path_identity))
@@ -6777,7 +6803,12 @@ def scan_model_streaming(
         scanning_deferred_openvino_sidecars = False
         while True:
             try:
-                streamed_item = next(file_iterator)
+                if time.monotonic() >= deadline:
+                    results.has_errors = True
+                    aggregate_hash_complete = False
+                    break
+                with within_scan_deadline(deadline):
+                    streamed_item = next(file_iterator)
                 stream_started = True
             except StopIteration:
                 if not scanning_deferred_openvino_sidecars and deferred_openvino_sidecars:
@@ -6881,13 +6912,14 @@ def scan_model_streaming(
                     delete_streamed_source(source_path, "after streaming interruption")
                 raise
 
-            # Check timeout
-            if time.time() - start_time > timeout:
+            # A completed result already yielded by the provider may hold
+            # the only copy of a finding. Account for it before stopping.
+            expired = time.monotonic() >= deadline
+            if expired and not is_precomputed_streamed_result:
                 results.has_errors = True
                 aggregate_hash_complete = False
                 logger.error(f"Streaming scan timeout after {timeout}s")
-                if not is_precomputed_streamed_result:
-                    delete_streamed_source(source_path, "after streaming timeout")
+                delete_streamed_source(source_path, "after streaming timeout")
                 break
 
             try:
@@ -6925,6 +6957,9 @@ def scan_model_streaming(
                     )
                     files_processed += 1
                     if record_max_total_size_failure(report_path):
+                        break
+                    if expired:
+                        results.has_errors = True
                         break
                     continue
 
@@ -6992,7 +7027,7 @@ def scan_model_streaming(
                 # Build config before skip filtering so bin-first OpenVINO
                 # sidecars can wait for their selected XML owner.
                 scan_config = {
-                    "timeout": timeout - int(time.time() - start_time),
+                    "timeout": math.ceil(deadline - time.monotonic()),
                     **scan_kwargs,
                 }
                 scan_repository_inventory_context = streaming_repository_inventory_context()
@@ -7060,7 +7095,7 @@ def scan_model_streaming(
 
                 # Build config dict for scan_file
                 scan_config = {
-                    "timeout": timeout - int(time.time() - start_time),
+                    "timeout": math.ceil(deadline - time.monotonic()),
                     **scan_kwargs,
                 }
                 if compressed_source_alias is not None:
@@ -7141,7 +7176,7 @@ def scan_model_streaming(
                 ):
                     discovered_external_data_paths = _streamed_onnx_external_data_hash_paths(
                         scan_path,
-                        deadline=start_time + timeout,
+                        deadline=deadline,
                     )
                     if discovered_external_data_paths is None:
                         aggregate_hash_complete = False
@@ -7220,11 +7255,12 @@ def scan_model_streaming(
                 if progress_callback:
                     progress_callback(f"Scanning {source_path.name}", (files_processed / (files_processed + 1)) * 100)
 
-                scan_result = _scan_with_onnx_weight_proof(
-                    str(scan_path), scan_config, onnx_weight_proofs, onnx_weight_alias=onnx_weight_alias
-                )
-                if scan_result is None:
-                    scan_result = scan_file(str(scan_path), config=scan_config)
+                with within_scan_deadline(deadline):
+                    scan_result = _scan_with_onnx_weight_proof(
+                        str(scan_path), scan_config, onnx_weight_proofs, onnx_weight_alias=onnx_weight_alias
+                    )
+                    if scan_result is None:
+                        scan_result = scan_file(str(scan_path), config=scan_config)
                 if suppress_consumed_onnx_external_data_accounting:
                     scan_result.bytes_scanned = 0
                 openvino_sidecar_needs_independent_scan = (
@@ -7255,10 +7291,11 @@ def scan_model_streaming(
                     aggregate_hash_complete = False
                 if openvino_sidecar_needs_independent_scan and openvino_scan_companion_path is not None:
                     independent_openvino_sidecar_path = openvino_scan_companion_path
-                    independent_openvino_sidecar_result = scan_file(
-                        str(openvino_scan_companion_path),
-                        config=scan_config,
-                    )
+                    with within_scan_deadline(deadline):
+                        independent_openvino_sidecar_result = scan_file(
+                            str(openvino_scan_companion_path),
+                            config=scan_config,
+                        )
                 if materialized_shard_details is not None and huggingface_shard_source is not None:
                     from modelaudit.utils.sources.huggingface import _record_remote_shard_coverage
 
@@ -7417,4 +7454,5 @@ def scan_model_streaming(
                 },
             )
 
+    results.enforce_deadline(deadline)
     return results

@@ -19,6 +19,7 @@ import contextlib
 import errno
 import json
 import logging
+import math
 import os
 import platform
 import re
@@ -30,7 +31,7 @@ import time
 import unicodedata
 from collections import Counter
 from collections.abc import Generator, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PureWindowsPath
 from typing import Any, TypedDict, TypeGuard, cast
 
@@ -74,10 +75,12 @@ from .models import FileMetadataModel, ModelAuditResultModel
 from .rules import Rule, RuleRegistry, Severity
 from .scanner_results import (
     INCONCLUSIVE_SCAN_OUTCOME,
+    SCAN_DEADLINE,
     SCAN_OUTCOME_METADATA_KEY,
     SCAN_OUTCOME_REASONS_METADATA_KEY,
     Issue,
     IssueSeverity,
+    within_scan_deadline,
 )
 from .scanner_selection import (
     SCANNER_SELECTION_CONFIG_KEY,
@@ -3487,7 +3490,7 @@ def stats(cache_dir: str | None) -> None:
     "--timeout",
     "-t",
     type=int,
-    help="Override auto-detected timeout in seconds",
+    help="Override the scan timeout in seconds, shared across all inputs",
 )
 @click.option(
     "--max-size",
@@ -3602,6 +3605,7 @@ def scan_command(
 
     for output_path in dict.fromkeys(path for path in (output, sbom) if path is not None):
         _preflight_output_text_file(output_path)
+    scan_started = time.monotonic()
     expanded_paths = _resolve_scan_paths(paths)
     huggingface_preview_paths: list[str] = []
     if dry_run:
@@ -3657,6 +3661,7 @@ def scan_command(
     # Aggregated results using Pydantic model from the start
     from .models import create_initial_audit_result
 
+    scan_deadline = min(SCAN_DEADLINE.get(), scan_started + runtime.timeout)
     audit_result = create_initial_audit_result()
     if dry_run:
         cast(Any, audit_result).dry_run = True
@@ -3668,8 +3673,25 @@ def scan_command(
     )
 
     # Scan each path with interrupt handling
-    with interruptible_scan() as interrupt_handler:
-        for path in expanded_paths:
+    with within_scan_deadline(scan_deadline), interruptible_scan() as interrupt_handler:
+        for index, path in enumerate(expanded_paths):
+            if not dry_run:
+                remaining = scan_deadline - time.monotonic()
+                if remaining <= 0:
+                    audit_result.issues.append(
+                        Issue(
+                            message=f"Shared scan deadline expired before input {index + 1} of {len(expanded_paths)}",
+                            severity=IssueSeverity.INFO,
+                            details={
+                                "analysis_incomplete": True,
+                                "operational_error": True,
+                                "scan_outcome_reason": "scan_timeout",
+                                "skipped_inputs": len(expanded_paths) - index,
+                            },
+                        )
+                    )
+                    break
+                runtime = replace(runtime, timeout=math.ceil(remaining))
             source_result = _SourceDispatchResult(actual_path=path)
             should_break = False
 
@@ -3751,6 +3773,7 @@ def scan_command(
         )
     audit_result.finalize_statistics()
     audit_result.deduplicate_issues()
+    expired = not dry_run and audit_result.enforce_deadline(scan_deadline)
 
     if dry_run and huggingface_preview_paths and path_state.has_no_scan_content(audit_result):
         try:
@@ -3784,13 +3807,24 @@ def scan_command(
     suppressions = _record_suppressed_preferred_scanners(audit_result)
     if suppressions:
         _announce_suppressed_preferred_scanners(suppressions)
-    output_text = _format_scan_output(
-        audit_result,
-        expanded_paths,
-        output_format=runtime.output_format,
-        verbose=verbose,
-        baseline=baseline,
-    )
+
+    def render() -> tuple[str, int]:
+        text = _format_scan_output(
+            audit_result,
+            expanded_paths,
+            output_format=runtime.output_format,
+            verbose=verbose,
+            baseline=baseline,
+        )
+        return text, determine_exit_code(audit_result)
+
+    if not dry_run and not expired:
+        expired = audit_result.enforce_deadline(scan_deadline)
+    output_text, exit_code = render()
+    # Serialization and coverage assessment can themselves exhaust the
+    # budget. Never emit a stale clean report when either finished late.
+    if not dry_run and not expired and audit_result.enforce_deadline(scan_deadline):
+        output_text, exit_code = render()
     _emit_scan_output(
         output_text,
         audit_result,
@@ -3799,7 +3833,7 @@ def scan_command(
         verbose=verbose,
     )
 
-    sys.exit(determine_exit_code(audit_result))
+    sys.exit(exit_code)
 
 
 def _analysis_status(metadata: Any) -> str | None:

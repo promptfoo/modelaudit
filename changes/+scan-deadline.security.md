@@ -1,0 +1,1 @@
+Share the scan timeout across input discovery, all inputs, aggregation and report preparation. Preserve completed findings and report incomplete coverage on expiry. This is a cooperative deadline. Stalled system calls or output writes can take longer.
