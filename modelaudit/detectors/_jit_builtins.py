@@ -1102,7 +1102,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             # argument again could read an entirely different class or object.
             if isinstance(item, ast.Name) and item.id in uncaptured:
                 return False
-            if (
+            if (isinstance(item, ast.Attribute) and f".{item.attr}" in self._replaced_properties) or (
                 isinstance(item, ast.Name)
                 and item.id in self.alias_scopes[0]
                 and ("*" in self._uncertain_descriptors or f"<rebound:{item.id}>" in self.container_identity_scopes[0])
@@ -5145,28 +5145,40 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             and f"<escaped-instance:{identity}>" in self.container_identity_scopes[0]
         )
 
+    def _independent_of_field(self, fid: str, changed: str) -> bool:
+        if not changed or changed.startswith("__"):
+            return False
+        # Even differently named attributes can depend on this field through
+        # another descriptor. Only bare name returns avoid attribute lookup.
+        getter = self.function_nodes.get(fid)
+        if not isinstance(getter, ast.FunctionDef) or len(getter.body) > 2:
+            return False
+        ret = _simple_return(getter.body)
+        return ret is not None and isinstance(ret.value, ast.Name)
+
     def _invalidate_class_properties(self, owner: str, scope: int, changed: str = "") -> None:
         # Invalidate getter summaries copied to existing instances, class
         # aliases and subclasses without changing other classes' getters.
-        if not changed or changed in {"__getattribute__", "__bases__", "__class__"}:
-            # Use declaration identities so rebinding a class name cannot
-            # detach the getters of an existing subclass or instance.
-            root = self.container_identity_scopes[scope].get(self._class_marker(owner))
-            if root is None or root == _AMBIGUOUS_CLASS:
-                if not self._reserve_index_work(len(self._subclasses)):
+        # Use declaration identities so rebinding a class name cannot
+        # detach the getters of an existing subclass or instance.
+        root = self.container_identity_scopes[scope].get(self._class_marker(owner))
+        if root is None or root == _AMBIGUOUS_CLASS:
+            if not self._reserve_index_work(len(self._subclasses)):
+                return
+            pending = list(self._subclasses)
+        else:
+            pending = [root]
+        visited = set(pending)
+        for base in pending:
+            for subclass, getters in self._subclasses.get(base, {}).items():
+                if not self._reserve_index_work(1 + len(getters)):
                     return
-                pending = list(self._subclasses)
-            else:
-                pending = [root]
-            visited = set(pending)
-            for base in pending:
-                for subclass, getters in self._subclasses.get(base, {}).items():
-                    if not self._reserve_index_work(1 + len(getters)):
-                        return
-                    self._replaced_properties.update(dict.fromkeys(getters))
-                    if subclass not in visited:
-                        pending.append(subclass)
-                        visited.add(subclass)
+                for fid in getters:
+                    if not self._independent_of_field(fid, changed):
+                        self._replaced_properties[fid] = None
+                if subclass not in visited:
+                    pending.append(subclass)
+                    visited.add(subclass)
         names = self.attribute_function_names[scope]
         if not self._reserve_index_work(len(names)):
             return
@@ -5174,19 +5186,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             path = self._attribute_function_key(name)
             method = self.function_summary_scopes[scope].get(name)
             if path and path[0] == owner and method:
-                if (
-                    changed
-                    and not changed.startswith("__")
-                    and changed != path[1]
-                    and all(
-                        isinstance(getter := self.function_nodes.get(fid), ast.FunctionDef)
-                        and len(getter.body) == 1
-                        and isinstance(getter.body[0], ast.Return)
-                        and isinstance(getter.body[0].value, ast.Name)
-                        for fid, _ in method[2]
-                    )
-                ):
-                    continue  # A direct name lookup cannot depend on an unrelated field.
+                if changed != path[1] and all(self._independent_of_field(fid, changed) for fid, _ in method[2]):
+                    continue
                 self._invalidate_getters(method)
 
     def _invalidate_getters(self, summary: _FunctionAliasSummary) -> None:

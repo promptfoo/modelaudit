@@ -9923,6 +9923,22 @@ class TestJITScriptDetector:
                 set(),
             )
 
+    @pytest.mark.parametrize("owner", ["Base", "Alias", "[Base][0]"])
+    def test_base_data_descriptor_overrides_a_captured_instance_field(self, owner: str) -> None:
+        setup = (
+            "class Base: pass\nAlias = Base\nclass Box(Base):\n"
+            "    def __init__(self, q): self.slots = q\n    @property\n    def child(self): return self.slots\n"
+        )
+        for before, after in (("len", "eval"), ("eval", "len")):
+            source = (
+                setup + f"q = [{before}]; box = Box(q); {owner}.slots = property(lambda self: [len])\n"
+                f"box.child[0] = {after}; q[0]('1+1')"
+            )
+            assert _analyze_aliases(source) == ({"eval"} if before == "eval" else set(), {"jit_unresolved_property"})
+        control = setup.replace("return self.slots", "return q")
+        control += f"q = [len]; box = Box(q); {owner}.version = 1; box.child[0] = eval; q[0]('1+1')"
+        assert _analyze_aliases(control) == ({"eval"}, set())
+
     def test_subclass_installation_can_replace_a_declared_property(self) -> None:
         source = (
             "cb = eval\nclass Base:\n    def __init_subclass__(cls): cls.child = property(lambda self: eval)\n"
