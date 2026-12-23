@@ -2587,11 +2587,12 @@ def _methods_stay_dormant(tree: ast.AST) -> bool:
 
 def _indexed_property(node: ast.stmt) -> ast.Subscript | None:
     match node:
-        case ast.FunctionDef(
-            decorator_list=[ast.Name(id="property")],
-            body=[ast.Return(value=ast.Subscript(value=ast.Name(), slice=ast.Constant()) as item)],
-        ):
-            return item
+        case ast.FunctionDef(decorator_list=[ast.Name(id="property")], body=[ast.Return(value=ast.expr() as result)]):
+            from ..detectors._jit_builtins import _selected_expression
+
+            match _selected_expression(result):
+                case ast.Subscript(value=ast.Name(), slice=ast.Constant()) as item:
+                    return item
     return None
 
 

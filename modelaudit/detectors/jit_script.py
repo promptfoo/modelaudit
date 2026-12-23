@@ -14565,7 +14565,7 @@ class JITScriptDetector:
             (_UNRESOLVED_METHOD_REASON, "A method may have used a dangerous callback while its binding changed"),
             (
                 _UNRESOLVED_PROPERTY_REASON,
-                "Embedded Python analysis could not resolve a property or instance attribute read",
+                "Embedded Python analysis could not resolve an attribute read or function metadata",
             ),
             (
                 _INDIRECT_GETITEM_REASON,

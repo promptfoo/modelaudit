@@ -4223,8 +4223,11 @@ def test_torch_package_method_can_replace_captured_resolver(mutation: str, looku
 
 
 @pytest.mark.parametrize("callback", ["len", "eval"])
-def test_torch_package_indexed_property_reference_requires_call_evidence(tmp_path: Path, callback: str) -> None:
-    setup = "q=[eval]\nclass Box:\n @property\n def child(self):return q[0]\n"
+@pytest.mark.parametrize("result_expr", ["q[0]", "q[0] if True else len", "len if False else q[0]"])
+def test_torch_package_indexed_property_reference_requires_call_evidence(
+    tmp_path: Path, callback: str, result_expr: str
+) -> None:
+    setup = f"q=[eval]\nclass Box:\n @property\n def child(self):return {result_expr}\n"
     change = f"class Other:\n def __getitem__(self,key):return {callback}\nq=Other()\n"
     call = "answer=Box().child('1+1')\n"
     source = setup + change + call

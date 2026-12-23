@@ -10655,9 +10655,10 @@ class TestJITScriptDetector:
         assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
 
     @pytest.mark.parametrize("callback", ["eval", "len"])
-    def test_property_index_may_use_custom_dispatch(self, callback: str) -> None:
+    @pytest.mark.parametrize("returned", ["q[0]", "q[0] if True else len", "len if False else q[0]"])
+    def test_property_index_may_use_custom_dispatch(self, callback: str, returned: str) -> None:
         source = (
-            "q=[eval]\nclass Box:\n @property\n def child(self): return q[0]\n"
+            f"q=[eval]\nclass Box:\n @property\n def child(self):return {returned}\n"
             f"class Fake:\n def __getitem__(self, key): return {callback}\nq=Fake()\nBox().child('1')"
         )
         assert _analyze_aliases(source) == ({"eval"} if callback == "eval" else set(), {"jit_unresolved_property"})
@@ -10673,6 +10674,31 @@ class TestJITScriptDetector:
         ordinary = "eval" if hook == "__getattr__" else "object.__getattribute__(self, key)"
         field = source.replace("class Fake:", "class Fake:\n cb=len").replace("VALUE", ordinary)
         assert _analyze_aliases(field) == (set(), set())
+
+    def test_nested_hook_does_not_establish_the_enclosing_expression_result(self) -> None:
+        source = (
+            "q=[eval]\nclass Box:\n @property\n def child(self):return q[0] if enabled else len\n"
+            "class Fake:\n def __getitem__(self,key):return eval\nq=Fake()\nBox().child('1')"
+        )
+        assert "jit_unresolved_property" in _analyze_aliases(source)[1]
+
+    @pytest.mark.parametrize(
+        ("param", "write"),
+        [
+            ("arg=len", "saved.__defaults__=(VALUE,)"),
+            ("*,arg=len", "setattr(saved,'__kwdefaults__',{'arg':VALUE})"),
+            ("arg=len", "saved.__code__=replacement.__code__"),
+            ("*,arg=len", "getattr(saved,'__kwdefaults__')['arg']=VALUE"),
+        ],
+    )
+    def test_function_metadata_change_invalidates_aliased_writer(self, param: str, write: str) -> None:
+        source = (
+            "cb=eval\nclass Box:\n @property\n def child(self):return cb\n"
+            f"def writer({param}):global cb;cb=arg\ndef replacement(arg):global cb;cb=VALUE\n"
+            f"saved=writer\n{write}\ncb=len\nwriter()\nBox().child('1')"
+        )
+        for callback in ("eval", "len"):
+            assert _analyze_aliases(source.replace("VALUE", callback)) == (set(), {"jit_unresolved_property"})
 
     def test_property_cell_escape_preserves_live_binding_without_trusting_it(self) -> None:
         setup = "def outer():\n cb=eval\n class Box:\n  @property\n  def child(self):return cb\n"
