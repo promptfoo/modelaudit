@@ -113,10 +113,22 @@ def test_class_snippets_keep_closed_module_bindings(calls: str) -> None:
             "del eval",
         ),
         (
-            "__builtins__={{'eval':len}}\nclass C:\n def run(self):return __builtins__['eval']('1+1')\n"
-            "{}\nvars(C)['run'](C())\n__builtins__['eval']=len",
-            "__builtins__['eval']=eval",
+            "eval=len\nclass C:\n @property\n def payload(self):return sorted(['1+1','10'],key=eval)[1]\n"
+            "{}\nC().payload\neval=len",
+            "del eval",
         ),
+        *[
+            (
+                "__builtins__={{'eval':len}}\nclass C:\n def run(self):" + lookup + "('1+1')\n"
+                "{}\nvars(C)['run'](C())\n__builtins__['eval']=len",
+                "__builtins__['eval']=eval",
+            )
+            for lookup in (
+                "return __builtins__['eval']",
+                "return __builtins__.get('eval')",
+                "d=__builtins__;return d['eval']",
+            )
+        ],
     ],
 )
 def test_methods_reading_temporarily_exposed_builtins(source: str, change: str, exposed: bool) -> None:

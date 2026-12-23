@@ -465,6 +465,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._late_writes: dict[int, dict[str, _LateWrite]] = {}
         self._unknown_calls = 0
         self._protocol_reads: set[str] = set()
+        self._method_uses: set[str] = set()
         self.global_name_scopes: list[set[str]] = [set()]
         self.next_container_identity = 1
         self.mutable_sequence_identities: set[int] = set()
@@ -5876,12 +5877,20 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             nested_globals: set[str] = set()
             for method in retained:
                 declared = self._method_globals.get(method, ())
-                implicit = bool(method.decorator_list) or (method.name.startswith("__") and method.name.endswith("__"))
+                special = method.name.startswith("__") and method.name.endswith("__")
+                match method.body:
+                    # A bare return reads the binding without calling it or indexing it.
+                    case [ast.Return(value=ast.Name(id=name))] if not special:
+                        names.add(name)
+                        continue
+                parameters = {arg.arg for arg in ast.iter_child_nodes(method.args) if isinstance(arg, ast.arg)}
                 for stmt in method.body:
                     for ref in ast.walk(stmt):
                         if isinstance(ref, ast.Name) and isinstance(ref.ctx, ast.Load):
                             (global_reads if ref.id in declared else names).add(ref.id)
-                            if implicit:
+                            if ref.id not in parameters:
+                                self._method_uses.add(ref.id)
+                            if special or method.decorator_list:
                                 self._protocol_reads.add(ref.id)
                         elif isinstance(ref, ast.Global):
                             # A nested helper can read the global while its
@@ -6972,7 +6981,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         for scope, name in self._aliases_of(container_identity):
             # An enclosing cell's contents can change without a nonlocal
             # declaration. Check newly reachable slots once across all aliases.
-            if (scope == 0 and self._late_methods.get(scope)) or (
+            if (scope == 0 and name in self._method_uses) or (
                 self.scope_kinds[scope] == "function" and scope < len(self.scope_kinds) - 1
             ):
                 if exposed is None:

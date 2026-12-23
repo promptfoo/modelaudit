@@ -514,6 +514,8 @@ def _constant_module_shadow(tree: ast.Module) -> bool:
                 if key.startswith("__") or key in vars(builtins):
                     return False
                 defined.add(key)
+            case ast.Subscript(slice=ast.Constant(value=int()), ctx=ast.Load()):
+                continue
             case ast.Return() | ast.Expr() | ast.Global() | ast.Call() | ast.List() | ast.Constant():
                 continue
             case ast.Module() | ast.arguments() | ast.Load() | ast.Store() | ast.keyword():
@@ -521,13 +523,6 @@ def _constant_module_shadow(tree: ast.Module) -> bool:
             case _:
                 return False
     return used <= defined
-
-
-def _builtin_slot(node: ast.AST) -> str | None:
-    match node:
-        case ast.Subscript(value=ast.Name(id="__builtins__"), slice=ast.Constant(value=str() as key)):
-            return key
-    return None
 
 
 def _stable_class_shadow(data: bytes) -> bool:
@@ -559,9 +554,10 @@ def _stable_class_shadow(data: bytes) -> bool:
                 slot = key
                 bound.add("__builtins__")
                 continue
-            case ast.Assign(targets=[item], value=ast.Name(id=helper)) if (
-                slot and _builtin_slot(item) == slot and helper in _SCALAR_SHADOWS
-            ):
+            case ast.Assign(
+                targets=[ast.Subscript(value=ast.Name(id="__builtins__"), slice=ast.Constant(value=key))],
+                value=ast.Name(id=helper),
+            ) if slot and key == slot and helper in _SCALAR_SHADOWS:
                 continue
         if isinstance(stmt, ast.Assign) and isinstance(target := stmt.targets[0], ast.Name):
             if target.id in protected or target.id.startswith("__"):
@@ -577,18 +573,35 @@ def _stable_class_shadow(data: bytes) -> bool:
                 bound.remove(name)
             case ast.ClassDef(bases=[], keywords=[], decorator_list=[]) if cls is None and bound:
                 cls = stmt
-                for node in ast.walk(cls):
-                    if isinstance(node, ast.FunctionDef):
-                        if node.name.startswith("__") or node.decorator_list:
-                            return False
-                    elif slot and _builtin_slot(node) == slot:
-                        continue
-                    elif isinstance(node, ast.Name):
-                        reads.add(node.id)
-                    elif node is not cls and not isinstance(
-                        node, (ast.arguments, ast.arg, ast.Return, ast.Call, ast.Constant, ast.Load)
-                    ):
+                if getattr(cls, "type_params", ()):
+                    return False
+                for method in cls.body:
+                    if not isinstance(method, ast.FunctionDef):
                         return False
+                    aliases = {"__builtins__"} if slot else set()
+                    for node in ast.walk(method):
+                        match node:
+                            case ast.FunctionDef(name=name, decorator_list=[]) if not name.startswith("__"):
+                                if slot and node is not method:
+                                    return False
+                            case ast.Assign(targets=[ast.Name(id=name)], value=ast.Name(id="__builtins__")) if slot:
+                                if name.startswith("__") or name in vars(builtins):
+                                    return False
+                                aliases.add(name)
+                            case ast.Subscript(value=ast.Name(id=name), slice=ast.Constant(value=key)) if (
+                                name in aliases and key == slot
+                            ):
+                                continue
+                            case ast.Attribute(value=ast.Name(id=name), attr="get") if name in aliases:
+                                continue
+                            case ast.Name(id=name):
+                                reads.add("__builtins__" if name in aliases else name)
+                            case ast.arguments() | ast.arg() | ast.Load() | ast.Store():
+                                continue
+                            case ast.Return() | ast.Call() | ast.Constant():
+                                continue
+                            case _:
+                                return False
                 if not reads or not reads <= bound or cls.name in bound | protected:
                     return False
                 protected.add(cls.name)
