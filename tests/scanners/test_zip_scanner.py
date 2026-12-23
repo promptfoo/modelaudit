@@ -4712,6 +4712,25 @@ def test_torch_package_imported_callback_matches_exact_peer(
     assert not any(issue.rule_code == "S104" for issue in result.issues)
 
 
+@pytest.mark.parametrize("callback", ["eval", "len"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_torch_package_parent_import(tmp_path: Path, callback: str, reverse: bool) -> None:
+    path = tmp_path / "bundle.pt"
+    _write_torch_package(path)
+    modules = [
+        ("bundle/lib/callbacks.py", f"from builtins import {callback} as reader"),
+        ("bundle/lib/sub/entry.py", "from ..callbacks import reader as eval\nanswer=eval('1+1')"),
+    ]
+    with zipfile.ZipFile(path, "a") as archive:
+        for name, source in reversed(modules) if reverse else modules:
+            archive.writestr(name, source)
+    result = ZipScanner().scan(str(path))
+    assert any("jit_unresolved_method" in check.details.get("reasons", []) for check in result.checks) == (
+        callback == "eval"
+    )
+    assert not any(issue.rule_code == "S104" for issue in result.issues)
+
+
 def test_torch_package_imported_iterator_can_be_consumed(tmp_path: Path) -> None:
     path = tmp_path / "bundle.pt"
     _write_torch_package(path, "answer = map(eval, ['0'])", "from .entry0 import answer; list(answer)")

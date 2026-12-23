@@ -21,6 +21,7 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
+from importlib.util import resolve_name
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
 
 from modelaudit._package_budget import PackageImports, package_work
@@ -14097,25 +14098,31 @@ class JITScriptDetector:
         except RecursionError:
             limits.add(_SEQUENCE_LIMIT_REASON)
         if peer and isinstance(tree, ast.Module):
-            # Index a file once under its absolute and sibling names. Use
-            # archive roots to keep unrelated packages separate in either order.
+            # Canonical module names keep imports and exports comparable in
+            # either order. resolve_name is a string operation, never an import.
             member, links = peer
             root, _, path = member.partition("/")
-            directory, _, filename = member.rpartition("/")
-            module = filename.removesuffix(".py")
+            package = path.rpartition("/")[0].replace("/", ".")
             absolute = path.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
-            imports = {
-                (directory if stmt.level else root, stmt.module, alias.name)
-                for stmt in ast.walk(tree)
-                if isinstance(stmt, ast.ImportFrom) and stmt.level <= 1 and stmt.module
-                for alias in stmt.names
-                if (alias.asname or alias.name) in reads
-            }
+            imports: set[tuple[str, str, str]] = set()
+            for stmt in ast.walk(tree):
+                if not isinstance(stmt, ast.ImportFrom):
+                    continue
+                module = stmt.module or ""
+                if stmt.level:
+                    if not visitor._reserve_index_work(len(package) + stmt.level):
+                        break
+                    try:
+                        module = resolve_name("." * stmt.level + module, package)
+                    except ImportError:
+                        continue  # Cannot resolve beyond the top-level package.
+                imports.update(
+                    (root, module, alias.name) for alias in stmt.names if (alias.asname or alias.name) in reads
+                )
             risky = {
-                (base, source, name)
+                (root, absolute, name)
                 for name, value in visitor.alias_scopes[0].items()
                 if value in visitor.dangerous_builtins
-                for base, source in ((directory, module), (root, absolute))
             }
             if not imports.isdisjoint(links.exports) or not risky.isdisjoint(links.reads):
                 limits.add(_UNRESOLVED_METHOD_REASON)
