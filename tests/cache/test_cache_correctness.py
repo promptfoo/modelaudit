@@ -97,7 +97,7 @@ def _call_graph_fingerprint_metadata(
     package_paths = loaded_package_paths or {}
     return {
         "reusable": True,
-        "search_context": [str(Path(entry or os.getcwd()).absolute()) for entry in sys.path],
+        "search_context": list(picklescan_call_graph._source_search_context()),
         "resolution_context": _source_resolution_context(),
         "module_sources": module_sources or {},
         "loaded_module_sources": loaded_module_sources or {},
@@ -3199,18 +3199,27 @@ def test_scan_cache_invalidates_symlink_sensitive_parent_search_context(
     monkeypatch.setattr(sys, "path", [str(clean_entry), *original_search_path])
 
     file_path, cache, version_context = _pickle_cache_context(tmp_path)
-    clean_source_path = str(clean_source.absolute())
+    clean_source_path = str(clean_entry / clean_source.name)
     fingerprint_metadata = _call_graph_fingerprint_metadata(
         {clean_source_path: ScanResultsCache._bounded_source_fingerprint(clean_source)},
         module_sources={"cache_switch_module": clean_source_path},
     )
-    fingerprint_metadata["search_context"] = cache._source_search_context()
     scan_result = _private_fingerprint_result(fingerprint_metadata)
 
     assert _store_and_lookup(cache, file_path, scan_result, version_context) is not None
 
     monkeypatch.setattr(sys, "path", [str(poisoned_entry), *original_search_path])
 
+    assert cache.get_cached_result(str(file_path), version_context=version_context) is None
+
+
+def test_scan_cache_honors_relative_import_search_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    file_path, cache, version_context = _pickle_cache_context(tmp_path)
+    monkeypatch.syspath_prepend(".")
+    result = _private_fingerprint_result(_call_graph_fingerprint_metadata())
+    assert _store_and_lookup(cache, file_path, result, version_context) is not None
+
+    monkeypatch.chdir(tmp_path)
     assert cache.get_cached_result(str(file_path), version_context=version_context) is None
 
 

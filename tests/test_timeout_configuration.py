@@ -35,7 +35,7 @@ def test_cli_timeout_reaches_scanner_and_fails_as_incomplete(tmp_path: Path, mon
 def test_directory_timeout_stops_between_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / "a.pkl").write_bytes(b"I1\n.")
     (tmp_path / "b.pkl").write_bytes(b"I2\n.")
-    now = 0.0
+    now = time.monotonic()
     scan_file = core.scan_file
 
     def scan(path: str, config: dict[str, Any] | None = None) -> ScanResult:
@@ -45,7 +45,7 @@ def test_directory_timeout_stops_between_files(tmp_path: Path, monkeypatch: pyte
         return result
 
     monkeypatch.setattr(core, "scan_file", scan)
-    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(time, "monotonic", lambda: now)
     result = core.scan_model_directory_or_file(str(tmp_path), timeout=1, cache_enabled=False)
 
     assert core.determine_exit_code(result) == 2
