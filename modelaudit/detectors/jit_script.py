@@ -14104,7 +14104,7 @@ class JITScriptDetector:
             module = filename.removesuffix(".py")
             imports = {
                 (directory, stmt.module, alias.name)
-                for stmt in tree.body
+                for stmt in ast.walk(tree)
                 if isinstance(stmt, ast.ImportFrom) and stmt.level == 1 and stmt.module
                 for alias in stmt.names
                 if (alias.asname or alias.name) in reads

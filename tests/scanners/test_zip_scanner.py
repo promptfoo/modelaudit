@@ -4690,11 +4690,17 @@ def test_torch_package_importer_can_change_peer_shadows(tmp_path: Path, write: s
 
 @pytest.mark.parametrize("exporter", [0, 1])
 @pytest.mark.parametrize("callback", ["eval", "len"])
-def test_torch_package_imported_callback_matches_exact_peer(tmp_path: Path, exporter: int, callback: str) -> None:
+@pytest.mark.parametrize("nested", [False, True])
+def test_torch_package_imported_callback_matches_exact_peer(
+    tmp_path: Path, exporter: int, callback: str, nested: bool
+) -> None:
     modules = ["", "", "from builtins import eval as reader"]
     modules[exporter] = f"from builtins import {callback} as reader"
+    statement = f"from .entry{exporter} import reader as eval"
     modules[1 - exporter] = (
-        f"from .entry{exporter} import reader as eval\nclass C:\n def run(self):return eval('1+1')\nanswer=C().run()"
+        f"def run():\n {statement}\n return eval('1+1')\nanswer=run()"
+        if nested
+        else f"{statement}\nclass C:\n def run(self):return eval('1+1')\nanswer=C().run()"
     )
     path = tmp_path / "bundle.pt"
     _write_torch_package(path, *modules)
