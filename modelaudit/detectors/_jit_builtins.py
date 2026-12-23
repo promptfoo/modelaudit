@@ -977,12 +977,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         ):
             override = ast.Attribute(value=node.value, attr="__getattribute__", ctx=ast.Load())
             escaped = isinstance(node.value, ast.Name) and self._instance_escaped(node.value.id)
-            if not escaped and self._function_summary_for_node(override) is None:
+            if not escaped and not self.work.index_limited and self._function_summary_for_node(override) is None:
                 return summary
         if any(fid.startswith(("property:", "wrapped_property:")) for fid, _ in summary[2]):
             # A stack or branch may have replaced the descriptor. Applying its
             # effects unconditionally could erase a live callback.
-            self._unresolved_property(node)
+            self._unresolved_property(node, summary[1][0] if summary[1] else None)
         return None
 
     def _unresolved_property(self, node: ast.Attribute, builtin: str | None = None) -> None:
@@ -3123,8 +3123,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             {(*key, *path): nested_builtin for path, nested_builtin in (attribute_aliases or {}).items()}
         )
         function_name = self._attribute_function_name(key)
-        if self._class_marker(key[0]) in self.builtins_module_aliases[scope_index]:
-            previous = self.function_summary_scopes[scope_index].get(function_name)
+        class_scope = next(self._visible_scope_indexes(key[0]), scope_index)
+        if self._class_marker(key[0]) in self.builtins_module_aliases[class_scope]:
+            if key[-1] in {"__getattribute__", "__bases__", "__class__"}:
+                self._invalidate_class_properties(key[0], class_scope)
+            previous = self.function_summary_scopes[class_scope].get(function_name)
             if previous and previous is not function_summary:
                 # Instance names may still carry a copied method summary.
                 self._replaced_properties.update(fid for fid, _ in previous[2] if fid.startswith("property:"))
@@ -3621,7 +3624,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         methods = self._resolve_attribute_function_summaries(value)
         slots = self._instance_slots(value) if methods and not self._is_class_name(value) else None
         identity = None if unknown_sum else self._container_expression_identity(value)
-        if slots and identity is None and isinstance(value, ast.Call) and self._is_class_name(value.func):
+        if (
+            identity is None
+            and isinstance(value, ast.Call)
+            and self._is_class_name(value.func)
+            and (slots or any(fid.startswith("property:") for method in methods.values() for fid, _ in method[2]))
+        ):
             # Instances can share the same list while owning independent attributes.
             identity = self._new_container_identity()
             self._instance_identities.add(identity)
@@ -4870,8 +4878,23 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             and f"<escaped-instance:{identity}>" in self.container_identity_scopes[0]
         )
 
+    def _invalidate_class_properties(self, owner: str, scope: int) -> None:
+        # Invalidate getter summaries copied to existing instances, class
+        # aliases and subclasses without changing other classes' getters.
+        names = self.attribute_function_names[scope]
+        if not self._reserve_index_work(len(names)):
+            return
+        for name in names:
+            path = self._attribute_function_key(name)
+            method = self.function_summary_scopes[scope].get(name)
+            if path and path[0] == owner and method:
+                self._replaced_properties.update(fid for fid, _ in method[2] if fid.startswith("property:"))
+
     def _invalidate_instance_slots(self, owner: ast.AST) -> None:
         if not isinstance(owner, ast.Name):
+            return
+        if self._is_class_name(owner):
+            self._invalidate_class_properties(owner.id, next(self._visible_scope_indexes(owner.id)))
             return
         instance = self._lookup_container_identity(owner.id)
         if instance is None or instance not in self._instance_identities:
@@ -5026,7 +5049,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             for statement in node.body
             if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef))
         }
-        class_functions = {
+        class_functions: dict[tuple[str, ...], _FunctionAliasSummary] = {
             (name,): (
                 summary[0],
                 summary[1],
@@ -5047,9 +5070,30 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if (summary := self._lookup_function_summary(name)[1]) is not None
         }
         self._pop_scope()
+        if (
+            len(node.bases) > 1
+            or node.keywords
+            or node.decorator_list
+            or any(not self._is_class_name(base) and not self._is_builtin_helper(base, "object") for base in node.bases)
+        ):
+            # Merged attributes do not establish the runtime descriptor order.
+            # Keep possible callbacks but never write through these getters.
+            for methods in (inherited_functions, class_functions):
+                for path, (effects, result, targets) in methods.items():
+                    if any(fid.startswith("property:") for fid, _ in targets):
+                        methods[path] = (
+                            effects,
+                            result,
+                            tuple(
+                                (f"wrapped_{fid}" if fid.startswith("property:") else fid, offset)
+                                for fid, offset in targets
+                            ),
+                        )
         self._bind_name(node.name, None)
         self.builtins_module_aliases[-1].add(self._class_marker(node.name))
         for key in inherited_aliases.keys() | inherited_containers.keys() | inherited_functions.keys():
+            if len(key) == 1 and key[0] in class_aliases:
+                continue  # A local override must not invalidate the base class descriptor.
             self._bind_attribute_key(
                 (node.name, *key),
                 inherited_aliases.get(key),
@@ -6140,12 +6184,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     _CONTAINER_WRITES = _LIST_WRITES | _MAPPING_WRITES
     _CONTAINER_CALLS = _CONTAINER_WRITES | _MAPPING_READS
 
+    _NAMESPACE_WRITES = _MAPPING_WRITES | {"__setattr__", "__delattr__"}
     _INSTANCE_ESCAPES = frozenset({"__dict__", "__delattr__", "__setattr__"})
 
     def _escaped_container_method(self, owner: ast.expr, methods: set[str]) -> None:
         if methods & self._INSTANCE_ESCAPES:
             self._invalidate_instance_slots(owner)
-        if methods & self._MAPPING_WRITES and self._is_module_namespace(owner):
+        if methods & self._NAMESPACE_WRITES and self._is_module_namespace(owner):
             self._invalidate_namespace_descriptor(None)
         if not methods & self._CONTAINER_WRITES and "__getitem__" not in methods:
             return
@@ -6515,11 +6560,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._invalidate_namespace_descriptor(None)
         if not (
             isinstance(node.func, ast.Attribute)
-            and node.func.attr in self._MAPPING_WRITES
+            and node.func.attr in self._NAMESPACE_WRITES
             and self._is_module_namespace(node.func.value)
         ):
             return
-        if node.func.attr == "__setitem__" and len(node.args) == 2:
+        if node.func.attr in {"__setitem__", "__setattr__"} and len(node.args) == 2:
             name = self._constant_string(node.args[0])
             if (
                 name in {"list", "tuple"}
