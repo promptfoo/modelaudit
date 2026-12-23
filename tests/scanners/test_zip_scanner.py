@@ -3861,6 +3861,37 @@ def test_torch_package_python_aliases(tmp_path: Path, source: str, expected: set
     assert core.determine_exit_code(result) == (1 if expected else 0)
 
 
+def test_torch_package_bounds_scalar_aliases_without_losing_generic_findings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from modelaudit.detectors.jit_script import JITScriptDetector
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("oversized module reached the alias visitor")
+
+    monkeypatch.setattr(JITScriptDetector, "_dangerous_builtin_calls_in_tree", unexpected)
+    path = tmp_path / "bundle.pt"
+    source = "x=eval\n" + "".join(f"x{i}=x\n" for i in range(1000)) + "eval('0')"
+    _write_torch_package(path, source)
+    result = ZipScanner().scan(str(path))
+    assert not result.success
+    assert any(issue.rule_code == "S104" for issue in result.issues)
+    assert any("torch_package_ast_limit" in check.details.get("reasons", []) for check in result.checks)
+
+
+def test_torch_package_node_budget_is_shared_and_reset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("modelaudit.detectors.jit_script._MAX_PACKAGE_NODES", 5)
+    path = tmp_path / "bundle.pt"
+    _write_torch_package(path, "x=1", "y=2")
+    result = ZipScanner().scan(str(path))
+    assert not result.success
+    assert {
+        check.location for check in result.checks if "torch_package_ast_limit" in check.details.get("reasons", [])
+    } == {f"{path}:bundle/lib/entry1.py"}
+    _write_torch_package(path, "x=1")
+    assert ZipScanner().scan(str(path)).success
+
+
 @pytest.mark.parametrize(("builtin", "exit_code"), [("len", 2), ("eval", 1)])
 def test_torch_package_shares_alias_budget_across_modules(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, builtin: str, exit_code: int

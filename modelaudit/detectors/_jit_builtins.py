@@ -300,6 +300,7 @@ class _BuiltinWork:
     sequence_entries: int
     index_entries: int
     index_limited: bool = False
+    package_nodes: int = 0
 
 
 class _DangerousBuiltinCallVisitor(ast.NodeVisitor):

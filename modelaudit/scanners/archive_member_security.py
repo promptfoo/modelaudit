@@ -6055,7 +6055,7 @@ def high_risk_python_calls_in_source(
         if builtin_limits is not None:
             from ..detectors.jit_script import JITScriptDetector
 
-            for name in JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=builtin_limits):
+            for name in JITScriptDetector._package_builtin_calls_in_tree(tree, builtin_limits):
                 if name in _HIGH_RISK_PYTHON_CALLS:
                     calls.add(HighRiskPythonCall(name=name, rule_code=_rule_code_for_high_risk_call(name)))
         return calls

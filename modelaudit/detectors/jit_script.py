@@ -44,6 +44,12 @@ _TypedMemberCallableValue = frozenset[tuple[str, str, bool]]
 _RunpyMutatorOwner = Literal["mapping", "dict", "builtins.dict", "inactive"]
 
 
+# The package pass visits entire modules. Scalar alias bookkeeping can be
+# quadratic even if no sequence entries or helper expansions are consumed.
+_MAX_PACKAGE_MODULE_NODES = 4096
+_MAX_PACKAGE_NODES = 65536
+
+
 class _BuiltinBudgets(NamedTuple):
     analysis: _BuiltinWork
     probes: _BuiltinWork
@@ -13801,6 +13807,27 @@ class JITScriptDetector:
         patterns = _DANGEROUS_IMPORT_PATTERNS.get(dangerous_import)
         import_pattern, from_pattern = patterns or _compile_dangerous_import_patterns(dangerous_import)
         return import_pattern.search(source) is not None or from_pattern.search(source) is not None
+
+    @staticmethod
+    def _package_builtin_calls_in_tree(tree: ast.AST, limits: set[str]) -> set[str]:
+        """Bound whole-module analysis separately from the generic archive checks."""
+        budgets = _BUILTIN_BUDGETS.get()
+        work = budgets.analysis if budgets else _DangerousBuiltinCallVisitor.new_work()
+        remaining = min(_MAX_PACKAGE_MODULE_NODES, _MAX_PACKAGE_NODES - work.package_nodes)
+        # Walk lazily so a wide module can't enqueue its whole body before the limit.
+        stack = [iter((tree,))]
+        while stack:
+            node = next(stack[-1], None)
+            if node is None:
+                stack.pop()
+                continue
+            if remaining <= 0:
+                limits.add("torch_package_ast_limit")
+                return set()
+            remaining -= 1
+            work.package_nodes += 1
+            stack.append(ast.iter_child_nodes(node))
+        return JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
 
     @staticmethod
     def _dangerous_builtin_calls_in_tree(
