@@ -3534,17 +3534,21 @@ def test_lambda_deep_unary_number_fails_closed_without_aborting_scan(tmp_path: P
 
     result = KerasH5Scanner().scan(str(model_path))
 
-    assert any(
-        check.severity == IssueSeverity.WARNING
-        and (
-            check.details.get("allowlist_status") == "not_allowlisted"
-            or check.details.get("validation_status") == "invalid_python"
+    deep, sibling = _failed_checks(result, "Lambda Layer Code Analysis")
+    # Some Python versions hit the compiler's recursion limit before checking the allowlist.
+    if deep.details.get("validation_status") == "unavailable":
+        assert not result.success
+        assert deep.rule_code == "S902"
+        assert deep.details["analysis_incomplete"]
+        assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+        assert "isolated_model_parser_unavailable" in result.metadata["scan_outcome_reasons"]
+    else:
+        assert deep.severity == IssueSeverity.WARNING
+        assert (
+            deep.details.get("allowlist_status") == "not_allowlisted"
+            or deep.details.get("validation_status") == "invalid_python"
         )
-        for check in _failed_checks(result, "Lambda Layer Code Analysis")
-    )
-    assert any(
-        check.severity == IssueSeverity.CRITICAL for check in _failed_checks(result, "Lambda Layer Code Analysis")
-    )
+    assert sibling.severity == IssueSeverity.CRITICAL
     assert not _failed_checks(result, "Scan Completion")
 
 
