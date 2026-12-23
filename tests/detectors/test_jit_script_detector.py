@@ -95,6 +95,7 @@ def test_class_snippets_preserve_method_scope_in_simple_wrapper(prefix: str) -> 
         "class Box:\n def run(self):return eval('1+1')\nsorted([Box()], key=Box.run)",
         "class Box:\n def __str__(self):return str(eval('1+1'))\nint(str(Box()))",
         "class Box:\n def run(self):return eval('1+1')\n __len__=run\nlen(Box())",
+        "class Box:\n def run(self,cb):return cb('1+1')\ngetattr(Box(),'run')(eval)",
         "def make():\n class Box:\n  def run(self):\n   def f():\n    global eval\n"
         "    return eval('1+1')\n   return f()\n return Box()\nmake().run()",
     ],
@@ -103,6 +104,16 @@ def test_class_snippets_keep_closed_module_bindings(calls: str) -> None:
     for prefix, risk in (("eval=len", False), ("eval=len; del eval", True), ("eval=len; globals().pop('eval')", True)):
         findings = JITScriptDetector().scan_model(f"{prefix}\n{calls}".encode(), "pytorch", "model.pt")
         assert any(f.severity == "CRITICAL" for f in findings) is risk
+
+
+@pytest.mark.parametrize("target", ["exc", "eval"])
+def test_exception_cleanup_can_remove_a_builtin_shadow(target: str) -> None:
+    source = (
+        "eval=len\nclass Box:\n def run(self):return eval('1+1')\n"
+        f"try:1/0\nexcept Exception as {target}:pass\nBox().run()\neval=len"
+    )
+    findings = JITScriptDetector().scan_model(source.encode(), "pytorch", "model.pt")
+    assert any(f.severity == "CRITICAL" for f in findings) is (target == "eval")
 
 
 @pytest.mark.parametrize("change", ["", "del eval", "globals().pop('eval')"])

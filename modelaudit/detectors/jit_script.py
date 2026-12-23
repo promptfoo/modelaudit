@@ -512,11 +512,18 @@ def _constant_module_shadow(tree: ast.Module) -> bool:
             name = "__builtins__"
         case _:
             return False
-    defined = {name, "property", "sorted", "next", "iter", *_SCALAR_SHADOWS, *aliases}
+    defined = {name, "property", "sorted", "next", "iter", "Exception", *_SCALAR_SHADOWS, *aliases}
     class_reads = set()
     used = set()
     for node in ast.walk(tree):
         match node:
+            case ast.Call(
+                func=ast.Name(id="getattr") as access,
+                args=[ast.Call(func=ast.Name(), args=[], keywords=[]), ast.Constant(value=str() as key)],
+                keywords=[],
+            ) if not key.startswith("__"):
+                class_reads.add(access)
+                used.add(key)
             case ast.Subscript(
                 value=ast.Call(func=ast.Name(id="vars") as access, args=[ast.Name()], keywords=[]),
                 slice=ast.Constant(value=str() as key),
@@ -559,11 +566,16 @@ def _constant_module_shadow(tree: ast.Module) -> bool:
                 | ast.FunctionDef(name=key, decorator_list=[] | [ast.Name(id="property")])
                 | ast.ClassDef(name=key, bases=[], keywords=[], decorator_list=[])
                 | ast.arg(arg=key)
+                | ast.ExceptHandler(name=str() as key)
             ):
                 if key in aliases or key.startswith("__") or key in vars(builtins):
                     return False
                 defined.add(key)
             case ast.Subscript(slice=ast.Constant(value=int()), ctx=ast.Load()):
+                continue
+            case ast.Try() | ast.ExceptHandler(name=None) | ast.Pass():
+                continue
+            case ast.BinOp(left=ast.Constant(value=int()), right=ast.Constant(value=int())) | ast.operator():
                 continue
             case ast.Return() | ast.Expr() | ast.Global() | ast.Call() | ast.List() | ast.Constant() | ast.Yield():
                 continue
