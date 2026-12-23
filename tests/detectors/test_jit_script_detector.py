@@ -10233,6 +10233,17 @@ class TestJITScriptDetector:
         assert _analyze_aliases(setup + read) == (set(), set())
         assert _analyze_aliases(setup + call + "; " + read)[1] == {"jit_unresolved_property"}
 
+    def test_uncertain_property_reports_live_global_without_guessing_replacement(self) -> None:
+        source = (
+            "cb = eval\nclass Box:\n    @property\n    def child(self): return cb\n"
+            "def replace(dummy, k): k.child = property(lambda self: len)\n"
+            "replace(dummy=0, k=Box)\ncb = len\nBox().child('1+1')"
+        )
+        assert _analyze_aliases(source) == (set(), {"jit_unresolved_property"})
+        # An unknown helper can leave the dangerous getter in place.
+        source = source.replace("k.child = property(lambda self: len)", "pass").replace("cb = len", "cb = eval")
+        assert "eval" in _analyze_aliases(source)[0]
+
     def test_scalar_descriptor_distinguishes_metadata_and_getter_changes(self) -> None:
         setup = (
             "class Descriptor:\n    def __init__(self, fn): pass\n"

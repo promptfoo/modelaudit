@@ -414,6 +414,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         ] = {}
         self._ambiguous_returns: set[str] = set()
         self._replaced_properties: dict[str, None] = {}
+        self._getter_globals: dict[str, ast.Name] = {}
         self._uncertain_descriptors: set[str] = set()
         self._descriptor_getters: dict[str, _FunctionAliasSummary] = {}
         self.return_binding_stack: list[list[_BuiltinAliasBinding]] = []
@@ -1001,6 +1002,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         )
         uncertain = replaced
         builtin = summary[1][0] if summary[1] else None
+        if replaced and len(summary[2]) == 1 and self.scope_kinds == ["module"]:
+            # The old getter remains a possibility, but its global is read now.
+            # An unknown replacement must still mark coverage incomplete.
+            source = self._getter_globals.get(summary[2][0][0])
+            if (
+                source
+                and self._reserve_index_work(len(self.builtins_module_aliases[0]))
+                and self._resolve_builtin_helper(source) in _PYTHON_BUILTIN_NAMES
+            ):
+                builtin = self._resolve_builtin(source)
         if not replaced and summary[2] and all(fid.startswith("property:") for fid, _ in summary[2]):
             override = ast.Attribute(value=node.value, attr="__getattribute__", ctx=ast.Load())
             lookup = self._function_summary_for_node(override)
@@ -4542,6 +4553,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         getter = self._descriptor_getters.get(decorators[0] or "") if len(decorators) == 1 else None
         if (getter or decorators == ["property"]) and "property" not in self._uncertain_descriptors:
             function_id = f"property:{function_id}"
+            if not getter and self.scope_kinds == ["module", "class"]:
+                match node:
+                    case ast.FunctionDef(
+                        args=ast.arguments(posonlyargs=[], args=[receiver], kwonlyargs=[], vararg=None, kwarg=None),
+                        body=[ast.Return(value=ast.Name() as global_name)],
+                    ) if receiver.arg != global_name.id and not global_name.id.startswith("__"):
+                        self._getter_globals[function_id] = global_name
         elif (
             any(d == "property" or d in self._descriptor_getters for d in decorators)
             and decorators[0] != "staticmethod"
