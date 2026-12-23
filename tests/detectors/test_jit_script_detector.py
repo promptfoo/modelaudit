@@ -15,6 +15,12 @@ from modelaudit.detectors.jit_script import JITScriptDetector, detect_jit_script
 _PRIORITY_USAGE_STRESS_LINES = 10
 
 
+def _analyze_aliases(source: str) -> tuple[set[str], set[str]]:
+    limits: set[str] = set()
+    calls = JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+    return calls, limits
+
+
 @pytest.mark.parametrize(
     ("alternative", "argument", "expected"),
     [
@@ -9479,12 +9485,7 @@ class TestJITScriptDetector:
                 f"p[0] = str; child = {access}; child[0] = cb; q[0][0]('0')",
                 f"p[0] = str; {access}[0] = cb; q[0][0]('0')",
             ):
-                limits: set[str] = set()
-                tree = ast.parse(f"{setup}; {call}")
-                assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
-                    {"eval"} if cb == "eval" else set()
-                )
-                assert not limits
+                assert _analyze_aliases(f"{setup}; {call}") == ({"eval"} if cb == "eval" else set(), set())
 
     @pytest.mark.parametrize(
         "source",
@@ -9543,9 +9544,7 @@ class TestJITScriptDetector:
     )
     def test_namespace_guard_only_affects_uncertain_descriptors(self, write: str, read: str) -> None:
         source = f"q = [[len]]; {write}; child = {read}; child[0] = eval; q[0][0]('0')"
-        limits: set[str] = set()
-        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == {"eval"}
-        assert not limits
+        assert _analyze_aliases(source) == ({"eval"}, set())
 
     def test_sequence_getitem_keeps_the_selected_object_after_replacement(self) -> None:
         source = b"q = [[eval]]; child = list.__getitem__(q, 0); q[0] = [len]; "
@@ -9563,26 +9562,18 @@ class TestJITScriptDetector:
             and "indirect __getitem__" in finding.message
             for finding in findings
         )
-        limits: set[str] = set()
-        tree = ast.parse(f"q = [len]; take = {indirect}; take(0)('0'); unused = eval")
-        assert not JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
-        assert not limits
+        assert _analyze_aliases(f"q = [len]; take = {indirect}; take(0)('0'); unused = eval") == (set(), set())
 
     def test_unresolved_sequence_getitem_reports_only_known_nested_containers(self) -> None:
         for items, expected in (("[[eval]]", {"jit_indirect_getitem"}), ("[len]", set())):
-            limits: set[str] = set()
-            tree = ast.parse(f"q = {items}; k = 0; child = q.__getitem__(k)")
-            assert not JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
-            assert limits == expected
+            assert _analyze_aliases(f"q = {items}; k = 0; child = q.__getitem__(k)") == (set(), expected)
 
     def test_sequence_getitem_charges_retained_slots(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
 
         monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
         source = "q = [[len] * 8]\n" + "child = q.__getitem__(0)\n" * 10 + "eval('0')"
-        limits: set[str] = set()
-        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == {"eval"}
-        assert limits == {"jit_sequence_work_limit"}
+        assert _analyze_aliases(source) == ({"eval"}, {"jit_sequence_work_limit"})
 
     @pytest.mark.parametrize("access", ["Box(q).child", "box.child", "alias.child"])
     def test_property_child_belongs_to_the_current_instance(self, access: str) -> None:
@@ -9597,11 +9588,7 @@ class TestJITScriptDetector:
         _assert_no_critical_builtin_findings((setup + "other.child[0]('0')").encode())
         for cb in ("eval", "len"):
             source = setup + f"q[0] = [str]; child = {access}; child[0] = {cb}; q[0][0]('0')"
-            limits: set[str] = set()
-            assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == (
-                {"eval"} if cb == "eval" else set()
-            )
-            assert not limits
+            assert _analyze_aliases(source) == ({"eval"} if cb == "eval" else set(), set())
 
     @pytest.mark.parametrize(
         "write",
@@ -9632,12 +9619,10 @@ class TestJITScriptDetector:
                 ("other.child", before),
                 ("original", before),
             ):
-                limits: set[str] = set()
-                tree = ast.parse(source + f"{receiver}[0]('0')")
-                assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
-                    {"eval"} if callback == "eval" else set()
+                assert _analyze_aliases(source + f"{receiver}[0]('0')") == (
+                    {"eval"} if callback == "eval" else set(),
+                    set(),
                 )
-                assert not limits
 
     @pytest.mark.parametrize(
         "remove",
@@ -9673,14 +9658,14 @@ class TestJITScriptDetector:
             f"{remove}\n"
         )
         for name in ("box", "other"):
-            limits: set[str] = set()
             if name == "other":
                 # The independent instance must still propagate constructive writes.
                 source = source.replace("q = [eval]", "q = [len]")
             value = "len" if name == "box" else "eval"
-            tree = ast.parse(source + f"{name}.{access}[0] = {value}; q[0]('0')")
-            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == {"eval"}
-            assert limits == ({"jit_unresolved_property"} if name == "box" else set())
+            assert _analyze_aliases(source + f"{name}.{access}[0] = {value}; q[0]('0')") == (
+                {"eval"},
+                {"jit_unresolved_property"} if name == "box" else set(),
+            )
 
     @pytest.mark.parametrize("access", ["Box().child", "box.child", "[box.child][0]", "box.child.__call__"])
     def test_scalar_property_uses_current_global_binding(self, access: str) -> None:
@@ -9721,11 +9706,7 @@ class TestJITScriptDetector:
                 f"    def child(self): {body}\n{rebind}\nbox = Box(); {read}; q[0]('0')"
             )
             callback = after if invoked else before
-            limits: set[str] = set()
-            assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == (
-                {"eval"} if callback == "eval" else set()
-            )
-            assert not limits
+            assert _analyze_aliases(source) == ({"eval"} if callback == "eval" else set(), set())
 
     @pytest.mark.parametrize(
         ("prefix", "read", "uncertain"),
@@ -9741,9 +9722,7 @@ class TestJITScriptDetector:
             f"q = [eval]\nclass Box:\n{prefix}    @property\n"
             f"    def child(self): q[0] = len\nbox = Box(); {read}; q[0]('0')"
         )
-        limits: set[str] = set()
-        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == {"eval"}
-        assert limits == ({"jit_unresolved_property"} if uncertain else set())
+        assert _analyze_aliases(source) == ({"eval"}, {"jit_unresolved_property"} if uncertain else set())
 
     @pytest.mark.parametrize(
         "change",
@@ -9760,9 +9739,7 @@ class TestJITScriptDetector:
             "class Other:\n    child = [len]\nbox = Box()\n"
             f"{change}\nbox.child[0] = len; q[0]('0')"
         )
-        limits: set[str] = set()
-        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == {"eval"}
-        assert limits == {"jit_unresolved_property"}
+        assert _analyze_aliases(source) == ({"eval"}, {"jit_unresolved_property"})
 
     def test_property_shadowing_in_multiple_inheritance_cannot_erase_callbacks(self) -> None:
         for bases in ("Shadow, Getter", "Getter, Shadow"):
@@ -9771,9 +9748,7 @@ class TestJITScriptDetector:
                 "class Getter:\n    @property\n    def child(self): return q\n"
                 f"class Box({bases}): pass\nbox = Box(); box.child[0] = len; q[0]('0')"
             )
-            limits: set[str] = set()
-            assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == {"eval"}
-            assert limits == {"jit_unresolved_property"}
+            assert _analyze_aliases(source) == ({"eval"}, {"jit_unresolved_property"})
 
     def test_single_inheritance_shadowing_leaves_base_property_intact(self) -> None:
         setup = (
@@ -9781,12 +9756,10 @@ class TestJITScriptDetector:
             "class Shadow(Base): child = [len]\nclass Inherits(Base): pass\n"
         )
         for owner in ("Shadow", "Inherits", "Base"):
-            limits: set[str] = set()
-            tree = ast.parse(setup + f"box = {owner}(); box.child[0] = eval; q[0]('0')")
-            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
-                set() if owner == "Shadow" else {"eval"}
+            assert _analyze_aliases(setup + f"box = {owner}(); box.child[0] = eval; q[0]('0')") == (
+                set() if owner == "Shadow" else {"eval"},
+                set(),
             )
-            assert not limits
 
     @pytest.mark.parametrize(
         "change",
@@ -9801,9 +9774,7 @@ class TestJITScriptDetector:
             "q = [eval]\nclass Base:\n    @property\n    def child(self): return q\n"
             f"class Other: child = [len]\n{change}\nbox.child[0] = len; q[0]('0')"
         )
-        limits: set[str] = set()
-        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == {"eval"}
-        assert limits == {"jit_unresolved_property"}
+        assert _analyze_aliases(source) == ({"eval"}, {"jit_unresolved_property"})
 
     def test_property_with_custom_lookup_preserves_possible_scalar_callback(self) -> None:
         source = (
@@ -9820,9 +9791,7 @@ class TestJITScriptDetector:
             "q = [eval]\nclass Box:\n    @property\n    def child(self): return q\n"
             "box = Box(); box.child; q[0]('0')"
         )
-        limits: set[str] = set()
-        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == {"eval"}
-        assert limits == {"jit_unresolved_property"}
+        assert _analyze_aliases(source) == ({"eval"}, {"jit_unresolved_property"})
 
     @pytest.mark.parametrize("method", ["async def child(self): q[0] = len", "def child(self): q[0] = len; yield 1"])
     def test_deferred_getter_cannot_erase_callbacks(self, method: str) -> None:
@@ -9846,11 +9815,7 @@ class TestJITScriptDetector:
                 f"q = [[str, eval]]; r = {access}; r[0] = {cb}; q[0][0]('0')",
                 f"q = [[str, eval]]; {access}[0] = {cb}; q[0][0]('0')",
             ):
-                limits: set[str] = set()
-                assert JITScriptDetector._dangerous_builtin_calls_in_tree(
-                    ast.parse(getter + source), limits=limits
-                ) == ({"eval"} if cb == "eval" else set())
-                assert not limits
+                assert _analyze_aliases(getter + source) == ({"eval"} if cb == "eval" else set(), set())
 
     @pytest.mark.parametrize(
         "source",
@@ -9919,11 +9884,7 @@ class TestJITScriptDetector:
                 f"p = [{before}]; q = [p]; old = p; inferred = {read}; cb = {after}; {write}\n"
                 "q[0][0]('0'); inferred[0]('0')"
             )
-            limits: set[str] = set()
-            assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == (
-                {"eval"} if after == "eval" else set()
-            )
-            assert not limits
+            assert _analyze_aliases(source) == ({"eval"} if after == "eval" else set(), set())
 
     @pytest.mark.parametrize(
         "select",
@@ -9936,10 +9897,9 @@ class TestJITScriptDetector:
         ],
     )
     def test_projected_or_merged_reference_keeps_inferred_write_guard(self, select: str) -> None:
-        tree = ast.parse(f"p = [eval]; q = [[p]]; inferred = q.__getitem__(0)\n{select}\nalias[0] = len; p[0]('0')")
-        limits: set[str] = set()
-        assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == {"eval"}
-        assert limits == {"jit_inferred_alias_write"}
+        assert _analyze_aliases(
+            f"p = [eval]; q = [[p]]; inferred = q.__getitem__(0)\n{select}\nalias[0] = len; p[0]('0')"
+        ) == ({"eval"}, {"jit_inferred_alias_write"})
 
     @pytest.mark.parametrize("read", ["list.__getitem__(q, 0)", "Box().child"])
     def test_inferred_alias_write_preserves_possible_callback(self, read: str) -> None:
@@ -9973,11 +9933,7 @@ class TestJITScriptDetector:
             "box = Box(); box.child[0] = len; q[0]({}, '0')"
         )
         for cb in ("eval", "len"):
-            limits: set[str] = set()
-            assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source.format(cb)), limits=limits) == (
-                {"eval"} if cb == "eval" else set()
-            )
-            assert limits == {reason}
+            assert _analyze_aliases(source.format(cb)) == ({"eval"} if cb == "eval" else set(), {reason})
 
     @pytest.mark.parametrize(
         "expose",
@@ -10000,27 +9956,21 @@ class TestJITScriptDetector:
             "r = list.__getitem__(q, 0); r[0] = [len]\n"
         )
         for callback in ("eval", "len"):
-            limits: set[str] = set()
-            tree = ast.parse(setup + f"leaf[0] = {callback}; q[0][0][0]('0')")
-            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
-                {"eval"} if callback == "eval" else set()
+            assert _analyze_aliases(setup + f"leaf[0] = {callback}; q[0][0][0]('0')") == (
+                {"eval"} if callback == "eval" else set(),
+                {"jit_indirect_getitem"} if expose else {"jit_inferred_alias_write"},
             )
-            assert limits == ({"jit_indirect_getitem"} if expose else {"jit_inferred_alias_write"})
 
     @pytest.mark.parametrize("namespace", ["globals()", "vars()"])
     @pytest.mark.parametrize("receiver", ["q", "alias"])
     def test_namespace_rebinding_cannot_erase_callback_via_bound_getitem(self, namespace: str, receiver: str) -> None:
         for before, after in (("eval", "len"), ("len", "eval")):
-            limits: set[str] = set()
             source = (
                 "class Fake:\n    def __getitem__(self, index): return [len]\n"
                 f"q = [[{before}]]; original = q; ns = {namespace}; ns['q'] = Fake()\n"
                 f"alias = q; child = {receiver}.__getitem__(0); child[0] = {after}; original[0][0]('0')"
             )
-            assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == (
-                {"eval"} if before == "eval" else set()
-            )
-            assert limits == {"jit_indirect_getitem"}
+            assert _analyze_aliases(source) == ({"eval"} if before == "eval" else set(), {"jit_indirect_getitem"})
 
     @pytest.mark.parametrize("override", ["", "box.replace = lambda value: None"])
     def test_instance_method_write_invalidates_only_its_own_property_slots(self, override: str) -> None:
@@ -10032,18 +9982,16 @@ class TestJITScriptDetector:
             "    def child(self): return self.slots\n"
         )
         for before, after in (("eval", "len"), ("len", "eval")):
-            limits: set[str] = set()
             source = (
                 setup + f"q = [{before}]; box = Box(q); other = Box(q); alias = box\n"
                 f"{override}\nalias.replace([{after}])\n"
             )
             expected = {"eval"} if before == "eval" else set()
-            tree = ast.parse(source + "other.child[0]('0')")
-            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == expected
-            assert not limits
-            tree = ast.parse(source + f"box.child[0] = {after}; q[0]('0')")
-            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == expected
-            assert limits == {"jit_unresolved_property"}
+            assert _analyze_aliases(source + "other.child[0]('0')") == (expected, set())
+            assert _analyze_aliases(source + f"box.child[0] = {after}; q[0]('0')") == (
+                expected,
+                {"jit_unresolved_property"},
+            )
 
     @pytest.mark.parametrize("lookup", ["alias.{method}", "getattr(alias, '{method}')"])
     def test_escaped_instance_method_can_replace_property_slots(self, lookup: str) -> None:
@@ -10057,23 +10005,20 @@ class TestJITScriptDetector:
             "box = Box([len]); alias = box\n"
         )
         for method in ("replace", "read"):
-            limits: set[str] = set()
             source = setup + f"change = {lookup.format(method=method)}; change([eval]); box.child[0]('0')"
-            assert not JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
-            assert limits == ({"jit_unresolved_property"} if method == "replace" else set())
+            assert _analyze_aliases(source) == (set(), {"jit_unresolved_property"} if method == "replace" else set())
 
     def test_bound_getitem_protects_callbacks_after_indirect_receiver_rebinding(self) -> None:
         for callback in ("eval", "len"):
-            limits: set[str] = set()
             source = (
                 "import warnings\nclass Fake:\n    def __getitem__(self, index): return [len]\n"
                 f"q = [[{callback}]]; original = q; warnings.sys.modules[__name__].q = Fake()\n"
                 "child = q.__getitem__(0); child[0] = len; original[0][0]('0')"
             )
-            assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == (
-                {"eval"} if callback == "eval" else set()
+            assert _analyze_aliases(source) == (
+                {"eval"} if callback == "eval" else set(),
+                {"jit_inferred_alias_write"} if callback == "eval" else set(),
             )
-            assert limits == ({"jit_inferred_alias_write"} if callback == "eval" else set())
 
     @pytest.mark.parametrize(
         ("write", "decorator"),
@@ -10093,15 +10038,13 @@ class TestJITScriptDetector:
             f"{write}\nclass Box:\n    @{decorator}\n    def child(self): return q\n"
         )
         for before, after in (("len", "eval"), ("eval", "len")):
-            tree = ast.parse(setup + f"q = [{before}]; box = Box(); box.child[0] = {after}; q[0]('1+1')")
-            limits: set[str] = set()
-            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
-                {"eval"} if before == "eval" else set()
+            assert _analyze_aliases(setup + f"q = [{before}]; box = Box(); box.child[0] = {after}; q[0]('1+1')") == (
+                {"eval"} if before == "eval" else set(),
+                set(),
             )
-            assert not limits
-        tree = ast.parse(setup.replace("return [len]", "return [eval]") + "q = [len]; Box().child[0]('1+1')")
-        assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == {"eval"}
-        assert not limits
+        assert _analyze_aliases(
+            setup.replace("return [len]", "return [eval]") + "q = [len]; Box().child[0]('1+1')"
+        ) == ({"eval"}, set())
 
     @pytest.mark.parametrize(
         "write",
@@ -10120,12 +10063,10 @@ class TestJITScriptDetector:
             "class Box:\n    @property\n    def child(self): return q\n"
         )
         for before, after in (("len", "eval"), ("eval", "len")):
-            tree = ast.parse(setup + f"q = [{before}]; Box().child[0] = {after}; q[0]('1+1')")
-            limits: set[str] = set()
-            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
-                {"eval"} if before == "eval" else set()
+            assert _analyze_aliases(setup + f"q = [{before}]; Box().child[0] = {after}; q[0]('1+1')") == (
+                {"eval"} if before == "eval" else set(),
+                {"jit_unresolved_property"},
             )
-            assert limits == {"jit_unresolved_property"}
 
     @pytest.mark.parametrize(
         "replace",
@@ -10134,6 +10075,11 @@ class TestJITScriptDetector:
             "ns['Descriptor'].__get__ = lambda *args: q",
             "setter = type.__setattr__; setter(Descriptor, '__get__', lambda *args: q)",
             "setattr(ns['Descriptor'], '__get__', lambda *args: q)",
+            "setter = [setattr]; setter[0](Descriptor, '__get__', lambda *args: q)",
+            "Descriptor.__get__.__code__ = (lambda *args: q).__code__",
+            "d = ns['Descriptor']; d.__get__ = lambda *args: q",
+            "def replace(k): k.__get__ = lambda *args: q\nreplace(Descriptor)",
+            "class Benign: pass\nd = Benign(); d.__get__ = len",
         ],
     )
     def test_replacing_descriptor_getter_invalidates_the_original_dispatch(self, replace: str) -> None:
@@ -10144,36 +10090,61 @@ class TestJITScriptDetector:
             "class Box:\n    @property\n    def child(self): return q\n"
             f"{replace}\nq = [len]; Box().child[0] = eval; q[0]('1+1')"
         )
-        limits: set[str] = set()
-        JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
-        assert limits == {"jit_unresolved_property"}
+        assert _analyze_aliases(source) == (set(), set() if "Benign" in replace else {"jit_unresolved_property"})
 
-    @pytest.mark.parametrize("decorator", ["original", "b.property"])
-    def test_restored_builtin_decorator_reads_original_property(self, decorator: str) -> None:
+    def test_scalar_descriptor_distinguishes_metadata_and_getter_changes(self) -> None:
+        setup = (
+            "class Descriptor:\n    def __init__(self, fn): pass\n"
+            "    def __get__(self, obj, cls): return len\n"
+            "ns = globals(); ns['property'] = Descriptor\n"
+            "class Box:\n    @property\n    def child(self): return len\n"
+        )
+        call = "; Box().child('1+1')"
+        assert _analyze_aliases(setup + "Box.version = 1" + call) == (set(), set())
+        assert _analyze_aliases(setup + "Descriptor.__get__ = lambda *args: eval" + call)[1] == {
+            "jit_unresolved_property"
+        }
+
+    @pytest.mark.parametrize("owner", ["Box", "globals()['Box']"])
+    def test_unresolved_replacement_is_visible_on_new_instances(self, owner: str) -> None:
+        for result, call in (("q", "Box().child[0] = eval; q[0]('1+1')"), ("eval", "Box().child('1+1')")):
+            source = (
+                "class Box:\n    @property\n    def child(self): return len\n"
+                f"{owner}.child = property(lambda self: {result}); {call}"
+            )
+            if result == "q":
+                source = "q = [len]\n" + source
+            assert _analyze_aliases(source)[1] == {"jit_unresolved_property"}
+
+    @pytest.mark.parametrize(
+        ("setup", "decorator"),
+        [
+            ("original = property; b.__setattr__('property', Descriptor)", "original"),
+            (
+                "original = property; b.__setattr__('property', Descriptor); setattr(b, 'property', original)",
+                "b.property",
+            ),
+            ("ns['property'] = Descriptor; del ns['property']", "property"),
+            ("ns['property'] = Descriptor; ns.pop('property')", "property"),
+        ],
+    )
+    def test_restored_builtin_decorator_reads_original_property(self, setup: str, decorator: str) -> None:
         setup = (
             "class Descriptor:\n    def __init__(self, fn): pass\n"
             "    def __get__(self, obj, cls): return [len]\n"
-            "import builtins as b; original = property; b.__setattr__('property', Descriptor)\n"
+            f"ns = globals(); import builtins as b; {setup}\n"
         )
-        if decorator == "b.property":
-            setup += "setattr(b, 'property', original)\n"
-        tree = ast.parse(
+        assert _analyze_aliases(
             setup + f"class Box:\n    @{decorator}\n    def child(self): return q\n"
             "q = [len]; Box().child[0] = eval; q[0]('1+1')"
-        )
-        limits: set[str] = set()
-        assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == {"eval"}
-        assert not limits
+        ) == ({"eval"}, set())
 
     @pytest.mark.parametrize("mutation", ["Box.child = [len]", "len.__self__.property = lambda fn: fn"])
     def test_unused_descriptor_mutation_leaves_live_getters_intact(self, mutation: str) -> None:
         getter = "class Box:\n    @property\n    def child(self): return q\n"
         unused = f"def unused(): {mutation}\n"
         setup = getter + unused if mutation.startswith("Box") else unused + getter
-        limits: set[str] = set()
-        tree = ast.parse(setup + "q = [len]; Box().child[0] = eval; q[0]('0')")
-        assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == {"eval"}
-        assert not limits
+        assert _analyze_aliases(setup + "q = [len]; Box().child[0] = eval; q[0]('0')") == ({"eval"}, set())
 
     @pytest.mark.parametrize(
         "definition",
@@ -10190,12 +10161,10 @@ class TestJITScriptDetector:
             "    @property\n    def child(self): return self.slots\n"
         )
         for before, after in (("eval", "len"), ("len", "eval")):
-            limits: set[str] = set()
-            tree = ast.parse(setup + f"q = [{before}]; box = Box(q); box.child[0] = {after}; q[0]('0')")
-            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
-                {"eval"} if before == "eval" else set()
+            assert _analyze_aliases(setup + f"q = [{before}]; box = Box(q); box.child[0] = {after}; q[0]('0')") == (
+                {"eval"} if before == "eval" else set(),
+                {"jit_unresolved_property"},
             )
-            assert limits == {"jit_unresolved_property"}
 
     def test_inferred_append_keeps_original_and_new_child(self) -> None:
         setup = "leaf = [len]; q = [[leaf]]; r = list.__getitem__(q, 0); r.append([eval]); "
@@ -10204,11 +10173,7 @@ class TestJITScriptDetector:
             ("q[0][1][0]('0')", {"eval"}),
             ("leaf[0] = eval; q[0][0][0]('0')", {"eval"}),
         ):
-            limits: set[str] = set()
-            assert (
-                JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(setup + call), limits=limits) == expected
-            )
-            assert not limits
+            assert _analyze_aliases(setup + call) == (expected, set())
 
     @pytest.mark.parametrize(
         "definition",
@@ -10232,9 +10197,7 @@ class TestJITScriptDetector:
             "class Box:\n @property\n def child(self): return q\n"
             "q = [eval]; box = Box()\ndef unused(): return box.child\nq[0] = len; q[0]('0')"
         )
-        limits: set[str] = set()
-        assert not JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
-        assert not limits
+        assert _analyze_aliases(source) == (set(), set())
 
     @pytest.mark.parametrize("write", ["r[0] = [len]", "r.clear()", "r[:1] = []", "r.pop(0)", "r *= 0"])
     def test_inferred_reshape_preserves_live_descendants(self, write: str) -> None:
@@ -10242,9 +10205,7 @@ class TestJITScriptDetector:
             "class Box:\n @property\n def child(self): return q\n"
             f"p = [len]; q = [p]; p[0] = eval; r = Box().child; {write}; q[0][0]('0')"
         )
-        limits: set[str] = set()
-        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == {"eval"}
-        assert limits == {"jit_inferred_alias_write"}
+        assert _analyze_aliases(source) == ({"eval"}, {"jit_inferred_alias_write"})
 
     def test_mapping_get_captures_receiver_and_key_before_default(self) -> None:
         setup = "p = [eval, len]; q = {'run': p}; k = 'run'; dict.get(q, k, (q := {(k := 'pad'): []})).reverse()"
