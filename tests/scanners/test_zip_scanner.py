@@ -4215,7 +4215,7 @@ def test_torch_package_bounds_scalar_aliases_without_losing_generic_findings(
     assert any("torch_package_ast_limit" in check.details.get("reasons", []) for check in result.checks)
 
 
-@pytest.mark.parametrize("outer_type", ["zip", "tar.gz", "manifest", "mar"])
+@pytest.mark.parametrize("outer_type", ["zip", "tar.gz", "manifest", "mar", "pt", "keras"])
 def test_nested_torch_packages_share_outer_archive_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outer_type: str
 ) -> None:
@@ -4226,11 +4226,17 @@ def test_nested_torch_packages_share_outer_archive_budget(
     _write_torch_package(a, "x=1")
     _write_torch_package(b, "y=2")
     outer = tmp_path / f"outer.{outer_type}"
-    if outer_type in {"zip", "mar"}:
+    if outer_type in {"zip", "mar", "pt", "keras"}:
         with zipfile.ZipFile(outer, "w") as archive:
             if outer_type == "mar":
                 archive.writestr("MAR-INF/MANIFEST.json", '{"model":{"handler":"handler.py","serializedFile":"a.zip"}}')
                 archive.writestr("handler.py", "def handle(data, context): return data")
+            elif outer_type == "pt":
+                archive.writestr("data.pkl", b"N.")
+                archive.writestr("version", "3")
+            elif outer_type == "keras":
+                archive.writestr("config.json", '{"class_name":"Sequential","config":{}}')
+                archive.writestr("metadata.json", "{}")
             archive.write(a, a.name)
             archive.write(b, b.name)
     else:
@@ -4240,10 +4246,13 @@ def test_nested_torch_packages_share_outer_archive_budget(
             tar.add(b, b.name)
         if outer_type == "manifest":
             outer.write_text('{"layers": ["outer.tar.gz"]}', encoding="utf-8")
-    if outer_type == "mar":
+    if outer_type in {"mar", "pt", "keras"}:
+        from modelaudit.scanners.keras_zip_scanner import KerasZipScanner
+        from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner
         from modelaudit.scanners.torchserve_mar_scanner import TorchServeMarScanner
 
-        direct = TorchServeMarScanner().scan(str(outer))
+        scanner = {"mar": TorchServeMarScanner, "pt": PyTorchZipScanner, "keras": KerasZipScanner}[outer_type]
+        direct = scanner().scan(str(outer))
         assert not direct.success
         checks = direct.checks
     else:
