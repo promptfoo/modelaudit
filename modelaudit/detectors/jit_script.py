@@ -485,14 +485,14 @@ def _priority_sample(starts: set[int], budget: int) -> list[int]:
 
 
 def _constant_module_shadow(tree: ast.Module) -> bool:
-    """A tiny closed module may call a shadow through nested methods or eager callbacks."""
+    """A tiny closed module may call a shadow through methods, generators or eager callbacks."""
     match tree.body[0]:
         case ast.Assign(targets=[ast.Name(id=name)], value=ast.Name(id=helper)):
             if name not in DANGEROUS_BUILTINS or helper not in _SCALAR_SHADOWS:
                 return False
         case _:
             return False
-    defined = {name, "property", "sorted", *_SCALAR_SHADOWS}
+    defined = {name, "property", "sorted", "next", *_SCALAR_SHADOWS}
     used = set()
     for node in ast.walk(tree):
         match node:
@@ -521,7 +521,7 @@ def _constant_module_shadow(tree: ast.Module) -> bool:
                 defined.add(key)
             case ast.Subscript(slice=ast.Constant(value=int()), ctx=ast.Load()):
                 continue
-            case ast.Return() | ast.Expr() | ast.Global() | ast.Call() | ast.List() | ast.Constant():
+            case ast.Return() | ast.Expr() | ast.Global() | ast.Call() | ast.List() | ast.Constant() | ast.Yield():
                 continue
             case ast.Module() | ast.arguments() | ast.Load() | ast.Store() | ast.keyword():
                 continue
@@ -530,9 +530,13 @@ def _constant_module_shadow(tree: ast.Module) -> bool:
     return used <= defined
 
 
-def _stable_class_shadow(data: bytes) -> bool:
+def _stable_builtin_shadow(data: bytes) -> bool:
     """Keep a whole module if splitting or synthesizing windows could lose a stable binding."""
-    if len(data) > _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES or b"class " not in data or b"=" not in data:
+    if (
+        len(data) > _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES
+        or (b"class " not in data and b"yield" not in data)
+        or b"=" not in data
+    ):
         return False
     try:
         tree = parse_model_text(data.decode("utf-8"))
@@ -670,7 +674,7 @@ def _candidate_embedded_python_snippets(
     *,
     include_full_source: bool = False,
 ) -> list[_EmbeddedPythonCandidate]:
-    if _stable_class_shadow(bounded):
+    if _stable_builtin_shadow(bounded):
         span = (0, len(bounded))
         return [(bounded, span, (span,))]
     candidates: list[_EmbeddedPythonCandidate] = []
@@ -9067,7 +9071,7 @@ def _append_single_window_prefix_context_windows(
 
 def _embedded_python_extraction_windows(data: bytes) -> list[tuple[bytes, bool]]:
     """Build analysis windows, preserving the first copy of each exact window."""
-    if _stable_class_shadow(data):
+    if _stable_builtin_shadow(data):
         return [(data, True)]
     windows = _embedded_python_scan_windows(data)
     if len(windows) == 1:

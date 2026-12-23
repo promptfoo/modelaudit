@@ -104,6 +104,13 @@ def test_class_snippets_keep_closed_module_bindings(calls: str) -> None:
         assert any(f.severity == "CRITICAL" for f in findings) is risk
 
 
+@pytest.mark.parametrize("change", ["", "del eval", "globals().pop('eval')"])
+def test_generator_snippets_keep_stable_builtin_shadows(change: str) -> None:
+    source = f"eval=len\ndef values():yield eval('1+1')\ng=values()\n{change}\nnext(g)\neval=len"
+    findings = JITScriptDetector().scan_model(source.encode(), "pytorch", "model.pt")
+    assert any(f.severity == "CRITICAL" for f in findings) is bool(change)
+
+
 @pytest.mark.parametrize("exposed", [False, True])
 @pytest.mark.parametrize(
     ("source", "change"),
