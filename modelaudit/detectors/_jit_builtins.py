@@ -40,7 +40,9 @@ _Method = ast.FunctionDef | ast.AsyncFunctionDef
 _BUILTINS_MODULE_NAMES = frozenset({"builtins", "__builtin__", "__builtins__"})
 _PYTHON_BUILTIN_NAMES = frozenset(dir(builtins))
 _CALLBACK_BUILTINS = frozenset({"filter", "map", "max", "min", "sorted"})
-_BUILTIN_RESOLVERS = frozenset({"getattr", "vars", "globals", "locals", "object", "next", "iter", "staticmethod"})
+_SCALAR_SHADOWS = frozenset({"len", "str", "int", "bool"})
+# A builtin can recover a callback by name or retain it in a container.
+_BUILTIN_RESOLVERS = _PYTHON_BUILTIN_NAMES - _SCALAR_SHADOWS
 _AMBIGUOUS_CLASS = -1
 
 
@@ -3252,7 +3254,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             resolver: str | frozenset[str] | None = builtin or resolver_marker or callback_invoker or operator_helper
             if builtins_module:
                 resolver = "builtins"
-            elif helper in self.dangerous_builtins or helper in _BUILTIN_RESOLVERS or helper in _CALLBACK_BUILTINS:
+            elif helper in self.dangerous_builtins or helper in _BUILTIN_RESOLVERS:
                 resolver = helper
             elif constant_strings:
                 resolver = frozenset(self.dangerous_builtins & constant_strings) or resolver

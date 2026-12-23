@@ -4146,6 +4146,20 @@ def test_torch_package_method_callback_keeps_its_own_closure(inner: str) -> None
     _assert_package_calls(source, {"eval"})
 
 
+@pytest.mark.parametrize("constructor", ["list", "tuple"])
+def test_torch_package_constructor_can_restore_a_callback(constructor: str) -> None:
+    source = (
+        f"def make():\n {constructor}=lambda x: [len]\n class C:\n"
+        f"  def enable(self):\n   nonlocal {constructor}\n   from builtins import {constructor}\n"
+        f"  def run(self):return {constructor}([eval])[0]('1+1')\n return C()\n"
+        "obj=make()\nobj.enable()\nanswer=obj.run()"
+    )
+    limits: set[str] = set()
+    high_risk_python_calls_in_source(source.encode(), builtin_limits=limits)
+    assert limits == {"jit_unresolved_method"}
+    _assert_package_calls(source.replace(f"from builtins import {constructor}", "pass"), set())
+
+
 def test_torch_package_method_can_replace_a_captured_cell_after_factory_exit() -> None:
     source = (
         "def make():\n eval=len\n class C:\n"

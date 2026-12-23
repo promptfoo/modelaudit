@@ -28,6 +28,7 @@ from modelaudit.detectors._jit_builtins import (
     _BUILTINS_MODULE_NAMES,
     _INDIRECT_GETITEM_REASON,
     _INFERRED_WRITE_REASON,
+    _SCALAR_SHADOWS,
     _SEQUENCE_LIMIT_REASON,
     _UNRESOLVED_METHOD_REASON,
     _UNRESOLVED_PROPERTY_REASON,
@@ -493,8 +494,7 @@ def _stable_class_shadow(data: bytes) -> bool:
         return False
     if not isinstance(tree, ast.Module) or len(tree.body) < 3:
         return False
-    helpers = {"len", "str", "int", "bool"}
-    protected = helpers | {"getattr", "vars"}
+    protected = {"getattr", "vars", *_SCALAR_SHADOWS}
     bound: set[str] = set()
     reads: set[str] = set()
     cls = None
@@ -509,7 +509,7 @@ def _stable_class_shadow(data: bytes) -> bool:
         match stmt:
             case ast.Assign(targets=[ast.Name(id=name)], value=ast.Name(id=value)):
                 if name in DANGEROUS_BUILTINS:
-                    if value not in helpers:
+                    if value not in _SCALAR_SHADOWS:
                         return False
                     bound.add(name)
             case ast.Delete(targets=[ast.Name(id=name)]) if name in bound:
