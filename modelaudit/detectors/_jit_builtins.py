@@ -2876,10 +2876,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return {node.value}
         if isinstance(node, ast.Name):
             return self._lookup_constant_strings(node.id)
-        if isinstance(node, ast.JoinedStr):
+        if isinstance(node, ast.JoinedStr) or (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add)):
             candidates = {""}
-            for value in node.values:
-                if isinstance(value, ast.Constant) and isinstance(value.value, str):
+            for value in node.values if isinstance(node, ast.JoinedStr) else _add_operands(node):
+                if isinstance(node, ast.BinOp):
+                    parts = self._constant_strings(value)
+                elif isinstance(value, ast.Constant) and isinstance(value.value, str):
                     parts = {value.value}
                 elif isinstance(value, ast.FormattedValue) and value.conversion == -1 and value.format_spec is None:
                     parts = self._constant_strings(value.value)
@@ -2891,16 +2893,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if not candidates or len(candidates) > self._MAX_CONSTANT_STRING_CANDIDATES:
                     return set(sorted(candidates)[: self._MAX_CONSTANT_STRING_CANDIDATES])
             return candidates
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            combined = {""}
-            for part_node in _add_operands(node):
-                parts = self._constant_strings(part_node)
-                if not self._reserve_string_product(combined, parts):
-                    return set()
-                combined = {prefix + part for prefix in combined for part in parts}
-                if not combined or len(combined) > self._MAX_CONSTANT_STRING_CANDIDATES:
-                    return set(sorted(combined)[: self._MAX_CONSTANT_STRING_CANDIDATES])
-            return combined
         if isinstance(node, ast.IfExp):
             truth = self._constant_truth(node.test)
             if truth is True:
