@@ -1,6 +1,7 @@
 """Static ownership and privacy checks for streaming audio tokenizer JSON."""
 
 import base64
+import gzip
 import json
 from pathlib import Path
 from typing import Any
@@ -238,3 +239,83 @@ def test_audio_with_jax_identity_preserves_checkpoint_checks(tmp_path: Path) -> 
     assert any(
         check.name == "JSON Pattern Security Check" and check.status.value == "failed" for check in result.checks
     )
+
+
+@pytest.mark.parametrize("name", ["tekken.json", "v7.tekken.json"])
+@pytest.mark.parametrize("layers", [1, 2])
+@pytest.mark.parametrize("case", ["email", "benign", "graph", "near_match"])
+def test_compressed_tekken_preserves_privacy_and_content_routes(
+    tmp_path: Path, name: str, layers: int, case: str
+) -> None:
+    data = _tokenizer()
+    token = "sample@example.org" if case != "benign" else "hello"
+    data["vocab"][0].update(token_bytes=base64.b64encode(token.encode()).decode(), token_str=token)
+    if case == "graph":
+        data.update(
+            nodes=[{"op": "Custom", "name": "load", "attrs": {"library": "../lib.so"}}],
+            arg_nodes=[0],
+            heads=[[0, 0, 0]],
+        )
+    elif case == "near_match":
+        del data["config"]["num_vocab_tokens"]
+    payload = json.dumps(data).encode()
+    for _ in range(layers):
+        payload = gzip.compress(payload, mtime=0)
+    path = tmp_path / (name + ".gz" * layers)
+    path.write_bytes(payload)
+
+    result = scan_model_directory_or_file(str(path), cache_enabled=False)
+
+    assert result.success
+    emails = [check for check in result.checks if check.details.get("indicator") == "email"]
+    assert len(emails) == int(case == "email")
+    if case == "email":
+        assert emails[0].details["examples"] == [{"token": token, "source": "vocab"}]
+        assert (emails[0].location or "").startswith(str(path))
+    if case in {"email", "benign"}:
+        assert [
+            check.details["entries_examined"] for check in result.checks if "entries_examined" in check.details
+        ] == [3]
+    else:
+        assert not any("entries_examined" in check.details for check in result.checks)
+    if case == "graph":
+        assert any(issue.details.get("attribute") == "library" for issue in result.issues)
+    assert determine_exit_code(result) == int(case in {"email", "graph"})
+
+
+@pytest.mark.usefixtures("requires_symlinks")
+@pytest.mark.parametrize("name", ["tekken.json", "v7.tekken.json"])
+@pytest.mark.parametrize("layers", [1, 2])
+@pytest.mark.parametrize("streaming", [False, True])
+def test_compressed_tekken_cache_alias_preserves_privacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, layers: int, streaming: bool
+) -> None:
+    monkeypatch.setenv("HF_HOME", str(tmp_path))
+    repo = tmp_path / "hub" / "models--test--model"
+    snapshot = repo / "snapshots" / ("a" * 40)
+    snapshot.mkdir(parents=True)
+    (repo / "blobs").mkdir()
+    data = _tokenizer()
+    token = "sample@example.org"
+    data["vocab"][0].update(token_bytes=base64.b64encode(token.encode()).decode(), token_str=token)
+    payload = json.dumps(data).encode()
+    for _ in range(layers):
+        payload = gzip.compress(payload, mtime=0)
+    blob = repo / "blobs" / ("b" * 40)
+    blob.write_bytes(payload)
+    alias = snapshot / (name + ".gz" * layers)
+    alias.symlink_to(Path("../../blobs") / blob.name)
+
+    if streaming:
+        result = scan_model_streaming(
+            iter([(alias, False)]), scan_root=str(snapshot), delete_after_scan=False, cache_enabled=False
+        )
+    else:
+        result = scan_model_directory_or_file(str(snapshot), cache_enabled=False)
+
+    assert result.success
+    assert determine_exit_code(result) == 1
+    emails = [check for check in result.checks if check.details.get("indicator") == "email"]
+    assert len(emails) == 1
+    assert emails[0].details["examples"] == [{"token": token, "source": "vocab"}]
+    assert (emails[0].location or "").startswith(str(alias))

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import IO, Any, ClassVar, Literal
 
 from .. import core
+from ..scanner_registry_metadata import TEKKEN_V7_FILENAMES
 from ..scanner_results import INCONCLUSIVE_SCAN_OUTCOME, mark_inconclusive_scan_result
 from ..utils.file._compression import COMPRESSED_WRAPPER_NAME_CONFIG_KEY, compressed_wrapper_name, is_zlib_header
 from ..utils.file.detection import (
@@ -668,7 +669,7 @@ class CompressedScanner(BaseScanner):
 
     @classmethod
     def _tokenizer_filename(cls, path: str, name: str, binary_format: str | None) -> str | None:
-        if name == "tokenizer.json":
+        if name == "tokenizer.json" or name in TEKKEN_V7_FILENAMES:
             if binary_format is not None:
                 # A protocol-0 pickle can look like plain text. Reserve canonical
                 # JSON routing (including mixed model formats) for object candidates.
@@ -676,7 +677,7 @@ class CompressedScanner(BaseScanner):
                     prefix = source.read(1024).removeprefix(b"\xef\xbb\xbf").lstrip()
                 if prefix and not prefix.startswith(b"{"):
                     return None
-            return "tokenizer.json"
+            return name
         if name.endswith(".vocab") and binary_format in {"unknown", "pytorch_binary"}:
             return "spiece.vocab"
         if (
@@ -688,7 +689,7 @@ class CompressedScanner(BaseScanner):
     @classmethod
     def _scan_decompressed_file(cls, path: str, name: str, config: dict[str, Any]) -> ScanResult:
         binary = path.endswith(".bin")
-        if not binary and name.lower() != "tokenizer.json":
+        if not binary and name.lower() != "tokenizer.json" and name.lower() not in TEKKEN_V7_FILENAMES:
             return core.scan_file(path, {**config, COMPRESSED_WRAPPER_NAME_CONFIG_KEY: {path: name}})
 
         # Keep companion lookup private and avoid a predictable self-reference.
