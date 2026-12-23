@@ -17,6 +17,7 @@ from time import monotonic
 from typing import Any, NamedTuple, cast
 
 _WORKER = os.path.abspath(__file__)
+_FSDECODE = os.fsdecode
 _MAX_SOURCE_CHARS = 1 << 20
 _MAX_TERMS = 1 << 17
 _MAX_LINES = 1 << 15
@@ -303,6 +304,9 @@ def _analyze(operation: str, source: str, filename: str, argument: Any) -> Any:
 
 
 def _command() -> list[str]:
+    # Popen's Windows argument quoting invokes os.fsdecode even on strings.
+    if os.fsdecode is not _FSDECODE:
+        raise ValueError("untrusted process argument decoder")
     int_limit = f"int_max_str_digits={sys.get_int_max_str_digits()}"
     return [sys.executable, "-I", "-S", "-B", "-Wignore", "-X", int_limit, *_DEBUG_FLAGS, _WORKER]
 
