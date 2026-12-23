@@ -10604,6 +10604,35 @@ class TestJITScriptDetector:
         assert "eval" in _analyze_aliases(source.replace("VALUE", "eval"))[0]
         assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
 
+    @pytest.mark.parametrize("call", ["[change][0]()", "globals()['change']()", "fn=change;fn()"])
+    def test_indirect_global_writes_reach_property(self, call: str) -> None:
+        source = (
+            "cb=eval\nclass Box:\n @property\n def child(self):return cb\n"
+            f"def change():global cb;cb=VALUE\ncb=len\n{call}\nBox().child('1')"
+        )
+        assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
+        assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, set())
+
+    @pytest.mark.parametrize("write", ["if flag:cb=len", "if flag:del cb"])
+    def test_indefinite_write_cannot_erase_original_callback(self, write: str) -> None:
+        source = f"cb=eval\ndef f():\n global cb\n {write}\nflag=False\n[f][0]()\ncb('1')"
+        assert "eval" in _analyze_aliases(source)[0]
+        dormant = "cb=eval\ndef f():global cb;cb=len\ndef dormant():[f][0]()\ncb('1')"
+        assert _analyze_aliases(dormant)[0] == {"eval"}
+
+    def test_alternative_deferred_callee_preserves_synchronous_effects(self) -> None:
+        source = (
+            "cb=len\ndef change():global cb;cb=VALUE\nasync def later():pass\n"
+            "if bool('yes'):f=change\nelse:f=later\nf()\ncb('1')"
+        )
+        assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
+        assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, set())
+
+    def test_deferred_reads_cannot_rely_on_creation_time_globals(self) -> None:
+        source = "eval=len\ndef f():yield eval('1+1')\ng=f()\n{}\nnext(g)\neval=len"
+        assert _analyze_aliases(source.format("eval=len")) == (set(), set())
+        assert _analyze_aliases(source.format("del eval")) == (set(), {"jit_unresolved_property"})
+
     def test_getter_operator_cannot_establish_a_callback(self) -> None:
         source = (
             "q=[eval]\nclass Box:\n @property\n def child(self):return (q+[])[0]\n"
