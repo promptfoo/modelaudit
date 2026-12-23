@@ -5861,7 +5861,25 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def visit_DictComp(self, node: ast.DictComp) -> None:
         self._visit_comprehension(node, node.generators, (node.key, node.value))
 
+    @staticmethod
+    def _empty_callback_input(node: ast.Call, invoker: str | None) -> bool:
+        if invoker in {"min", "max", "sorted"} and len(node.args) == 1:
+            inputs = node.args
+        elif invoker in {"map", "filter", "functools.reduce"}:
+            inputs = node.args[1:] if invoker == "map" else node.args[1:2]
+        else:
+            return False
+        return any(
+            (isinstance(arg, (ast.List, ast.Tuple)) and not arg.elts)
+            or (isinstance(arg, ast.Dict) and not arg.keys)
+            or (isinstance(arg, ast.Constant) and arg.value in ("", b""))
+            for arg in inputs
+        )
+
     def _dangerous_callback_builtins(self, node: ast.Call, callback_invoker: str | None) -> set[str]:
+        if self.package_closures is not None and self._empty_callback_input(node, callback_invoker):
+            # Argument expressions still run and are analyzed by visit_Call.
+            return set()
         callbacks: list[ast.AST] = []
         if callback_invoker in {"filter", "map", "operator.call", "functools.reduce"} and node.args:
             callbacks.append(node.args[0])

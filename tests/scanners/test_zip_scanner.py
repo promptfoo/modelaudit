@@ -3999,6 +3999,26 @@ def test_torch_package_bounds_nested_definition_replay(definition: str) -> None:
     assert limits == {"torch_package_ast_limit"}
 
 
+@pytest.mark.parametrize(
+    ("call", "unsafe"),
+    [
+        ("sorted([], key=eval)", False),
+        ("list(map(eval, []))", False),
+        ("list(filter(eval, ()))", False),
+        ("min({}, key=eval, default=None)", False),
+        ("sorted([], key=eval('len'))", True),
+        ("sorted(['0'], key=eval)", True),
+        ("list(map(eval, ['0']))", True),
+        ("list(map(eval, items))", True),
+    ],
+)
+def test_torch_package_callbacks_on_empty_inputs(tmp_path: Path, call: str, unsafe: bool) -> None:
+    path = tmp_path / "bundle.pt"
+    _write_torch_package(path, "answer = " + call)
+    result = ZipScanner().scan(str(path))
+    assert any(issue.rule_code == "S104" for issue in result.issues) == unsafe
+
+
 def test_torch_package_bounds_scalar_aliases_without_losing_generic_findings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
