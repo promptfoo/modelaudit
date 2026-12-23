@@ -4787,6 +4787,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if index:
                 self._immediate_test = self._immediate_boolean(node.body[index - 1], statement)
             if self._plain_fields:
+                if (
+                    self._possible_field_calls
+                    and index + 1 == len(node.body)
+                    and not self.package_has_peers
+                    and self._final_field_read(node)
+                ):
+                    # No earlier observer. Replay the final getter against
+                    # its own instance, retaining all actual findings.
+                    self._possible_field_calls.clear()
                 self._plain_fields = self._plain_field_statement(statement)
             self._observe_implicit_dispatch(statement)
             if self._method_fields and index + 1 < len(node.body):
@@ -4864,6 +4873,33 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 ):
                     return field
         return None
+
+    def _final_field_read(self, module: ast.Module) -> bool:
+        final = module.body[-1]
+        match final.value if isinstance(final, (ast.Expr, ast.Assign)) else None:
+            case ast.Call(func=ast.Attribute(value=ast.Call(func=constructor))):
+                identity = self._class_identity(constructor)
+            case _:
+                return False
+        cls = next((node for node in module.body if id(node) == identity), None)
+        if not isinstance(cls, ast.ClassDef) or len(cls.body) != 1:
+            return False
+        match cls.body[0]:
+            case ast.FunctionDef(
+                name=name,
+                args=ast.arguments(args=[arg]),
+                decorator_list=[ast.Name(id="property")],
+                body=[ast.Return(value=ast.Attribute(value=ast.Name(id=owner), attr=key) as field)],
+            ):
+                return (
+                    name == _fresh_instance_method(cls, final, literal_args=True)
+                    and owner != arg.arg
+                    and self._method_fields == {key}
+                    and self._lookup_container_identity(owner) in self._plain_instances
+                    and self._definite_getter_value(field)
+                    and self._lookup_attribute_alias(field) == (True, None)
+                )
+        return False
 
     def _plain_field_statement(self, node: ast.stmt) -> bool:
         # Arbitrary intervening code could replace the receiver, its setter,
