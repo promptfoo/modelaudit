@@ -10744,8 +10744,9 @@ class TestJITScriptDetector:
         assert _analyze_aliases(other_cell.replace("VALUE", "eval")) == (set(), set())
 
     @pytest.mark.parametrize(("before", "after"), [("len", "eval"), ("eval", "len")])
-    def test_saved_bound_method_publishes_live_global_effect(self, before: str, after: str) -> None:
-        source = f"cb={before}\nclass C:\n def change(self):global cb;cb={after}\nf=C().change\nf()\ncb('1')"
+    @pytest.mark.parametrize("select", ["f=C().change", "b=C();f=getattr(b,'change')"])
+    def test_saved_bound_method_publishes_live_global_effect(self, before: str, after: str, select: str) -> None:
+        source = f"cb={before}\nclass C:\n def change(self):global cb;cb={after}\n{select}\nf()\ncb('1')"
         assert _analyze_aliases(source) == ({"eval"} if after == "eval" else set(), set())
 
     @pytest.mark.parametrize("override", ["alias=b;alias.change=lambda:None", "vars(b)['change']=lambda:None"])

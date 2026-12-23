@@ -8253,8 +8253,20 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 for name in names:
                     target = ast.Attribute(value=owner, attr=name, ctx=ast.Load())
                     if summary := self._function_summary_for_node(target):
-                        for fid, _ in summary[2]:
-                            self._guard_method_writes(fid, implicit=True)
+                        if (
+                            len(node.args) == 2
+                            and isinstance(node.args[0], ast.Name)
+                            and self._lookup_container_identity(node.args[0].id) in self._instance_identities
+                            and isinstance(node.args[1], ast.Constant)
+                            and len(summary[2]) == 1
+                            and summary[2][0][1]
+                            and id(self.function_nodes.get(summary[2][0][0])) in self._fixed_writes
+                            and not self._custom_lookup(target)
+                        ):
+                            self._evaluated_callables[-1][node] = _EvaluatedCallable(None, summary)
+                        else:
+                            for fid, _ in summary[2]:
+                                self._guard_method_writes(fid, implicit=True)
         self._apply_function_effects(node.func)
         if self._bind_namespace_call(node):
             return
