@@ -4757,8 +4757,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._report_work_limit()
         self._bind_target(target, None)
 
+    def _capture_callable(self, node: ast.expr, value: ast.expr) -> None:
+        # Later operands and arguments may rebind the selected name.
+        if summary := self._function_summary_for_node(value):
+            self._evaluated_callables[-1][node] = _EvaluatedCallable(self._resolve_builtin(value), summary)
+
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        self._evaluated_callables[-1].pop(node, None)
         self.visit(node.value)
+        self._capture_callable(node, node.value)
         scope_index = len(self.scope_kinds) - 1
         while scope_index > 0 and self.scope_kinds[scope_index] == "comprehension":
             scope_index -= 1
@@ -5866,6 +5873,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return any(self._arm_can_write(child) for child in ast.iter_child_nodes(node))
 
     def visit_IfExp(self, node: ast.IfExp) -> None:
+        self._evaluated_callables[-1].pop(node, None)
         truth = self._visit_condition(node.test)
         if (
             truth is None
@@ -5876,7 +5884,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             # with fresh aliases, so neither arm sees writes from the other.
             truth = self._choose_sequence_branch(node.test)
         if truth is not None:
-            self.visit(node.body if truth else node.orelse)
+            value = node.body if truth else node.orelse
+            self.visit(value)
+            self._capture_callable(node, value)
         else:
             self._visit_optional(node.body)
             self._visit_optional(node.orelse)
@@ -5927,6 +5937,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         self._resolve_function_container(value),
                     )
                     self._evaluated_callables[-1][node] = _EvaluatedCallable(None, None, identity)
+                elif not optional:
+                    self._capture_callable(node, value)
                 break
             if truth is None:
                 optional = True

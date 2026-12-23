@@ -10730,6 +10730,9 @@ class TestJITScriptDetector:
         "call",
         [
             "(change if True else len)()",
+            "(True and change)()",
+            "(False or change)()",
+            "(writer := change)()",
             "[change][0]()",
             "globals()['change']()",
             "fn=change;fn()",
