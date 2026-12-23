@@ -4106,6 +4106,29 @@ def test_torch_package_limits_copied_string_characters(tmp_path: Path) -> None:
     assert any("torch_package_string_limit" in check.details.get("reasons", []) for check in result.checks)
 
 
+def test_torch_package_budget_covers_a_scan_and_resets_for_the_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from click.testing import CliRunner
+
+    from modelaudit.cli import cli
+
+    monkeypatch.setattr("modelaudit.detectors.jit_script._MAX_PACKAGE_NODES", 5)
+    a, b = tmp_path / "a.zip", tmp_path / "b.zip"
+    _write_torch_package(a, "x=1")
+    _write_torch_package(b, "y=2")
+
+    directory = core.scan_model_directory_or_file(str(tmp_path), cache_enabled=False)
+    assert core.determine_exit_code(directory) == 2
+    assert any("torch_package_ast_limit" in check.details.get("reasons", []) for check in directory.checks)
+    stream = core.scan_model_streaming(iter([(a, False), (b, False)]), delete_after_scan=False, cache_enabled=False)
+    assert core.determine_exit_code(stream) == 2
+    cli_result = CliRunner().invoke(cli, ["scan", "--no-cache", "--format", "json", str(a), str(b)])
+    assert cli_result.exit_code == 2, cli_result.output
+    assert "torch_package_ast_limit" in cli_result.output
+    assert core.determine_exit_code(core.scan_model_directory_or_file(str(b), cache_enabled=False)) == 0
+
+
 def test_torch_package_node_budget_is_shared_and_reset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("modelaudit.detectors.jit_script._MAX_PACKAGE_NODES", 5)
     path = tmp_path / "bundle.pt"

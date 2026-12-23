@@ -1,4 +1,4 @@
-"""Share PyTorch package analysis work across nested scans of the same artifact."""
+"""Share PyTorch package analysis work across files and nested archives in one scan."""
 
 from __future__ import annotations
 

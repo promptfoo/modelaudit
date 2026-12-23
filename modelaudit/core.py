@@ -3041,7 +3041,7 @@ def scan_model_directory_or_file(
         **kwargs,
     }
     scan = _ScanRun(options, deadline, progress_callback)
-    with within_scan_deadline(scan.deadline):
+    with within_scan_deadline(scan.deadline), package_work_scope():
         return _dispatch_scan_run(scan, path, dvc, kwargs)
 
 
@@ -6418,6 +6418,7 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
 
 
 @tokenizer_audit_scope()
+@package_work_scope()
 def scan_model_streaming(
     file_generator: Iterator[
         tuple[Path, bool]
