@@ -1491,7 +1491,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             callback_invoker,
             callable_functions,
         ) = binding
-        self._bind_name(
+        scope_index = self._bind_name(
             name,
             builtin,
             builtins_module=builtins_module,
@@ -3398,7 +3398,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         container_functions: dict[tuple[object, ...], tuple[tuple[str, int], ...]] | None = None,
         defined: bool = True,
         scope_index: int = -1,
-    ) -> None:
+    ) -> int:
+        # Eager class bodies share module globals, including their write history.
+        # Speculative definitions record exposures without altering live state.
+        if (
+            self.scope_kinds[scope_index] == "class"
+            and name in self.global_name_scopes[scope_index]
+            and not self._definition_scopes
+        ):
+            scope_index = 0
         if name in _PYTHON_BUILTIN_NAMES:
             self._shadowed_builtins.add(name)
         scope = scope_index % len(self.scope_kinds)
@@ -3530,6 +3538,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         else:
             self.builtins_module_aliases[scope_index].discard(name)
 
+        return scope_index
+
     def _bind_attribute_key(
         self,
         key: tuple[str, ...],
@@ -3578,7 +3588,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.function_summary_scopes[scope_index][function_name] = function_summary
 
     def _remove_name_binding(self, name: str, *, scope_index: int = -1) -> None:
-        self._bind_name(name, None, defined=False, scope_index=scope_index)
+        scope_index = self._bind_name(name, None, defined=False, scope_index=scope_index)
         self.alias_scopes[scope_index].pop(name, None)
         self.container_alias_scopes[scope_index].pop(name, None)
         self.container_identity_scopes[scope_index].pop(name, None)
@@ -3724,13 +3734,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if isinstance(target, ast.Subscript) and self._is_module_namespace(target.value):
             name = self._constant_string(target.slice)
             if name is not None and self._is_runtime_namespace(target.value):
-                if self.scope_kinds[-1] != "module":
+                if self.scope_kinds[-1] == "class" and not self._definition_scopes:
+                    scope_index = 0
+                elif self.scope_kinds[-1] != "module":
                     self.global_name_scopes[scope_index].add(name)
                 target = ast.Name(id=name, ctx=ast.Store())
             else:
                 self._invalidate_namespace_descriptor(name)
         if isinstance(target, ast.Name):
-            self._bind_name(
+            scope_index = self._bind_name(
                 target.id,
                 builtin,
                 builtins_module=builtins_module,
@@ -6095,6 +6107,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             _AMBIGUOUS_CLASS in parents or ("__init_subclass__",) in members or ("__init_subclass__",) in methods
         )
         self._push_scope(kind="class")
+        self.global_name_scopes[-1].update(_ScopeBindings(node.body).global_names)
         previous = self._method_aliases
         self._method_aliases = {}
         self._visit_statements(node.body)

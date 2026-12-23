@@ -4562,6 +4562,23 @@ def test_torch_package_implicit_dispatch_can_delegate(entry: str, operation: str
     assert "jit_unresolved_method" in limits
 
 
+@pytest.mark.parametrize(
+    ("entry", "operation"),
+    [("def __len__(self):return self.run()", "len(C())"), ("payload=property(run)", "C().payload")],
+)
+def test_torch_package_eager_class_global_writes(entry: str, operation: str) -> None:
+    source = (
+        f"eval=len\nclass C:\n def run(self):return eval('1+1')\n {entry}\n"
+        f"class Trigger:\n {{}}\n answer={operation}\n eval=len"
+    )
+    _assert_package_calls(source.format("from builtins import eval"), set())
+    _assert_package_calls(source.format("global eval; eval=len"), set())
+    for mutate in ("del eval", "from builtins import eval"):
+        limits: set[str] = set()
+        high_risk_python_calls_in_source(source.format(f"global eval; {mutate}").encode(), builtin_limits=limits)
+        assert "jit_unresolved_method" in limits
+
+
 def test_immediate_plain_field_overwrite_needs_no_abstention() -> None:
     source = "class Q:pass\nq=Q()\nq.cb=len\nclass C:\n def run(self):return q.cb('1+1')\nq.cb=eval\n"
     _assert_package_calls(source + "q.cb=len\nC().run()", set())
