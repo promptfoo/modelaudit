@@ -10593,6 +10593,18 @@ class TestJITScriptDetector:
         shadowed = source.replace("VALUE", "len").replace("(self):", "(self, len=eval):", 1)
         assert _analyze_aliases(shadowed) == ({"eval"}, {"jit_unresolved_property"})
 
+    @pytest.mark.parametrize("install", ["Trigger.__bool__=Writer.install", "setattr(Trigger, '__bool__', install)"])
+    def test_special_method_replacement_can_write_getter_globals(self, install: str) -> None:
+        writer = "def install(self): global cb; cb=VALUE; return True"
+        if "Writer" in install:
+            writer = f"class Writer:\n {writer}"
+        source = (
+            f"cb=eval\nclass Trigger: pass\n{writer}\nclass Box:\n @property\n def child(self): return cb\n"
+            f"obj=Trigger()\n{install}\ncb=len\nif obj: pass\nBox().child('1')"
+        )
+        assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, {"jit_unresolved_property"})
+        assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
+
     def test_constructor_writing_getters_nonlocal_cell(self) -> None:
         source = (
             "def outer():\n cb=eval\n class Box:\n  def __init__(self): nonlocal cb; cb=VALUE\n"
