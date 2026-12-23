@@ -345,7 +345,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.findings: set[str] = set()
         self._capture_callback_slot: Callable[[ast.expr], None] | None = None
         self._evaluated_callables: list[dict[ast.AST, _EvaluatedCallable]] = [{}]
-        self._definition_scopes: list[tuple[int, _BuiltinAliasState | None]] = []
+        self._definition_scopes: list[tuple[int, _BuiltinAliasState | None, set[str]]] = []
         self._optional_mutation = False
         self._sequence_conditions: set[ast.AST] = set()
         self._sequence_branch = True
@@ -4425,7 +4425,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _finish_definition(self) -> None:
         self._pop_scope()
-        _, state = self._definition_scopes.pop()
+        _, state, self._uncertain_descriptors = self._definition_scopes.pop()
         if state is not None:
             depth = len(self.scope_kinds)
             self.container_alias_scopes = state.containers[:depth]
@@ -4453,7 +4453,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         default_bindings = self._argument_default_bindings(node.args, defining=True)
         self._bind_name(node.name, None)
         nonlocal_names = self._push_function_scope(node, default_bindings)
-        self._definition_scopes.append((self.next_container_identity, None))
+        self._definition_scopes.append((self.next_container_identity, None, self._uncertain_descriptors.copy()))
         self.return_binding_stack.append([])
         self.yield_binding_stack.append([])
         self._visit_statements(node.body)
@@ -4905,7 +4905,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def visit_Lambda(self, node: ast.Lambda) -> None:
         default_bindings = self._argument_default_bindings(node.args, defining=True)
         self._push_function_scope(node, default_bindings)
-        self._definition_scopes.append((self.next_container_identity, None))
+        self._definition_scopes.append((self.next_container_identity, None, self._uncertain_descriptors.copy()))
         self.visit(node.body)
         return_binding = self._binding_from_expression(node.body)
         self._finish_definition()
@@ -5158,6 +5158,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if (
             len(node.bases) > 1
             or node.keywords
+            # An initializer assignment can invoke a setter without storing its input.
+            or any(self._has_named_decorator(method, "setter") for method in method_nodes.values())
             or any(name in class_aliases or (name,) in inherited_functions for name in ("__new__", "__setattr__"))
             or node.decorator_list
             or any(not self._is_class_name(base) and not self._is_builtin_helper(base, "object") for base in node.bases)
@@ -6181,14 +6183,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _snapshot_definition_write(self, container_identity: int) -> bool:
         if self._definition_scopes:
-            first_local, snapshot = self._definition_scopes[-1]
+            first_local, snapshot, descriptors = self._definition_scopes[-1]
             if snapshot is None and container_identity < first_local:
                 # Analyze writes inside a definition, but apply them to the
                 # enclosing objects only when the function is actually called.
                 state = self._alias_state()
                 if not self._reserve_index_work(sum(len(scope) for scopes in state for scope in scopes)):
                     return False
-                self._definition_scopes[-1] = first_local, state.copy()
+                self._definition_scopes[-1] = first_local, state.copy(), descriptors
         return True
 
     def _is_inferred_alias(self, identity: int) -> bool:
@@ -6217,54 +6219,41 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         functions: _ContainerFunctions,
         replacement: dict[object, int | None] | None,
     ) -> bool:
-        # A child can have newer contents than the parent's flattened slots.
-        # Include live snapshots of children whose positions may change.
+        # A shared child can receive a callback later through another name.
+        # Even an empty child cannot safely be detached by an inferred write.
         children = self._child_ids(identity, read=True)
         if not self._reserve_index_work(len(children) + sum(map(len, self.container_identity_scopes))):
             return False
-        affected = {identity}
-        pending = [
-            child for key, child in children.items() if replacement is None or replacement.get(key, child) != child
-        ]
-        while pending:
-            current = pending.pop()
-            if current in affected:
-                continue
-            affected.add(current)
-            children = self._child_ids(current, read=True)
-            if not self._reserve_index_work(len(children)):
-                return False
-            pending.extend(children.values())
+        if children and (
+            replacement is None or any(replacement.get(key, child) != child for key, child in children.items())
+        ):
+            if self.limits is not None:
+                self.limits.add(_INFERRED_WRITE_REASON)
+            return False
 
-        snapshots: dict[tuple[int, int, int], tuple[_ContainerAliases, _ContainerFunctions]] = {}
+        snapshots: dict[tuple[int, int], tuple[_ContainerAliases, _ContainerFunctions]] = {}
 
-        def capture(owner: int, slots: _ContainerAliases | None, targets: _ContainerFunctions | None) -> None:
+        def capture(slots: _ContainerAliases | None, targets: _ContainerFunctions | None) -> None:
             if slots or targets:
-                snapshots[owner, id(slots or None), id(targets or None)] = slots or {}, targets or {}
+                snapshots[id(slots or None), id(targets or None)] = slots or {}, targets or {}
 
-        for current in affected:
-            if contents := self._argument_contents.get(current):
-                capture(current, *contents)
-            name = f"<list:{current}>"
-            capture(current, self.container_alias_scopes[0].get(name), self.container_function_scopes[0].get(name))
+        if contents := self._argument_contents.get(identity):
+            capture(*contents)
+        name = f"<list:{identity}>"
+        capture(self.container_alias_scopes[0].get(name), self.container_function_scopes[0].get(name))
         for scope, identities in enumerate(self.container_identity_scopes):
             for name, candidate in identities.items():
-                if candidate in affected:
+                if candidate == identity:
                     capture(
-                        candidate,
-                        self.container_alias_scopes[scope].get(name),
-                        self.container_function_scopes[scope].get(name),
+                        self.container_alias_scopes[scope].get(name), self.container_function_scopes[scope].get(name)
                     )
-        for (owner, _, _), (old, targets) in snapshots.items():
+        for old, targets in snapshots.values():
             if not self._reserve_index_work(len(old) + len(targets)):
                 return False
             # A local function can receive a dangerous callback only at invocation.
             if any(
-                value in self.dangerous_builtins and (owner != identity or updated.get(path) != value)
-                for path, value in old.items()
-            ) or any(
-                callees and (owner != identity or functions.get(path) != callees) for path, callees in targets.items()
-            ):
+                value in self.dangerous_builtins and updated.get(path) != value for path, value in old.items()
+            ) or any(callees and functions.get(path) != callees for path, callees in targets.items()):
                 if self.limits is not None:
                     self.limits.add(_INFERRED_WRITE_REASON)
                 return False
@@ -6375,9 +6364,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     _CONTAINER_CALLS = _CONTAINER_WRITES | _MAPPING_READS
 
     _NAMESPACE_WRITES = _MAPPING_WRITES | {"__setattr__", "__delattr__"}
+    _NAMESPACE_ESCAPES = frozenset({"__builtins__", "__globals__"})
     _INSTANCE_ESCAPES = frozenset({"__dict__", "__delattr__", "__setattr__"})
 
     def _escaped_container_method(self, owner: ast.expr, methods: set[str]) -> None:
+        # Reflective dictionaries can escape through arbitrary names, helpers
+        # or containers. Later unbound sequence descriptors are no longer proven.
+        if methods & self._NAMESPACE_ESCAPES or ("__dict__" in methods and self._is_module_namespace(owner)):
+            self._invalidate_namespace_descriptor(None)
         if methods & self._INSTANCE_ESCAPES:
             self._invalidate_instance_slots(owner)
         if methods & self._NAMESPACE_WRITES and self._is_module_namespace(owner):
@@ -6402,6 +6396,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         elif methods & self._MAPPING_WRITES and self._is_builtin_helper(owner, "dict"):
             self._report_work_limit()
 
+    def visit_Name(self, node: ast.Name) -> None:
+        if node.id == "__builtins__" and isinstance(node.ctx, ast.Load) and self._is_module_namespace(node):
+            self._invalidate_namespace_descriptor(None)
+
     def visit_Attribute(self, node: ast.Attribute) -> None:
         self.visit(node.value)
         if isinstance(node.ctx, ast.Load) and (getter := self._property_summary(node)):
@@ -6420,7 +6418,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._evaluated_calls[-1][node] = result
                 self._evaluated_callables[-1][node] = _EvaluatedCallable(None, None)
         if isinstance(node.ctx, ast.Load) and (
-            node.attr in self._CONTAINER_WRITES or node.attr in self._INSTANCE_ESCAPES or node.attr == "__getitem__"
+            node.attr in self._CONTAINER_WRITES
+            or node.attr in self._NAMESPACE_ESCAPES
+            or node.attr in self._INSTANCE_ESCAPES
+            or node.attr == "__getitem__"
         ):
             self._escaped_container_method(node.value, {node.attr})
 
@@ -6727,7 +6728,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if bindings.length is not None and bindings.length > sys.maxsize:
             return False
         updated = self._slot_binding(bindings)
-        if self._replace_container_identity_contents(identity, updated[2], updated[3]):
+        # Appending preserves existing child references at positive indices.
+        # Still check prior callback slots before publishing the new positions.
+        preserved = method == "append" and bool(parts) and self._is_inferred_alias(identity)
+        if self._replace_container_identity_contents(
+            identity, updated[2], updated[3], replacement={} if preserved else None
+        ):
             self._reposition_children(identity, parts)
         return True
 
@@ -6750,7 +6756,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             helper = self._resolve_builtin_helper(node.func)
             if helper == "setattr" and len(node.args) == 3:
                 self._invalidate_namespace_descriptor(self._constant_string(node.args[1]))
-            elif helper not in {"len", "print", "dict", "list", "tuple", "type", "isinstance", "vars", "getattr"}:
+            elif helper not in {"len", "print", "dict", "list", "tuple", "type", "isinstance", "getattr"}:
                 # The namespace can escape to another writer such as operator.setitem.
                 self._invalidate_namespace_descriptor(None)
         if not (
