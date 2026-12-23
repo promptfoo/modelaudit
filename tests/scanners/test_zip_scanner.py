@@ -3844,6 +3844,10 @@ def _write_torch_package(path: Path, *modules: str, marker_root: str = "bundle")
     ("source", "expected"),
     [
         ("eval = len\nclass Box:\n    def run(self): return eval('x')", set()),
+        (
+            "def build():\n    eval = len\n    class Box:\n        def run(self): return eval('x')\n    return Box()",
+            set(),
+        ),
         ("def eval(x): return x\nclass Box:\n    def run(self): return eval('x')", set()),
         ("from builtins import len as eval\nclass Box:\n    def run(self): return [[eval]][0][0]('x')", set()),
         ("len = eval\nclass Box:\n    def run(self): return [[len]][0][0]('1+1')", {"S104"}),
@@ -3891,6 +3895,53 @@ def test_torch_package_cross_method_call_in_module_context(
     assert core.determine_exit_code(result) == (1 if dangerous else 0)
 
 
+@pytest.mark.parametrize(
+    ("callback", "invocations", "expected"),
+    [
+        ("eval", "build(len).run()", set()),
+        ("eval", "build(exec).run(); build(len).run()", {"exec"}),
+        ("exec", "build(len).run()", {"exec"}),
+    ],
+)
+def test_torch_package_factory_preserves_independent_cross_method_calls(
+    callback: str, invocations: str, expected: set[str]
+) -> None:
+    source = (
+        "def build(eval):\n"
+        "    class Box:\n"
+        f"        def __init__(self): self.callback = {callback}\n"
+        "        def run(self): return self.callback('1+1')\n"
+        "    return Box()\n"
+        f"{invocations}\n"
+    )
+    limits: set[str] = set()
+    calls = high_risk_python_calls_in_source(source.encode(), builtin_limits=limits)
+    assert {call.name for call in calls} == expected
+    assert not limits
+
+
+def test_torch_package_factory_can_rebind_a_captured_builtin() -> None:
+    source = (
+        b"import builtins\ndef build():\n"
+        b"    eval = len\n    class Box:\n"
+        b"        def __init__(self): self.callback = eval\n"
+        b"        def run(self): return self.callback('1+1')\n"
+        b"    eval = builtins.eval\n    return Box()\nbuild().run()"
+    )
+    limits: set[str] = set()
+    assert {call.name for call in high_risk_python_calls_in_source(source, builtin_limits=limits)} == {"eval"}
+    assert not limits
+
+
+@pytest.mark.parametrize("definition", ["class Box:", "def factory():"])
+def test_torch_package_bounds_nested_definition_replay(definition: str) -> None:
+    nested = "".join(" " * level + definition + "\n" for level in range(99))
+    source = "eval('1+1')\n" + nested + " " * 99 + "pass"
+    limits: set[str] = set()
+    assert {call.name for call in high_risk_python_calls_in_source(source.encode(), builtin_limits=limits)} == {"eval"}
+    assert limits == {"torch_package_ast_limit"}
+
+
 def test_torch_package_bounds_scalar_aliases_without_losing_generic_findings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3920,6 +3971,9 @@ def test_torch_package_node_budget_is_shared_and_reset(tmp_path: Path, monkeypat
     } == {f"{path}:bundle/lib/entry1.py"}
     _write_torch_package(path, "x=1")
     assert ZipScanner().scan(str(path)).success
+    # Four AST nodes cost six units because the inner definition is replayed.
+    _write_torch_package(path, "class Box:\n    class Item:\n        pass")
+    assert not ZipScanner().scan(str(path)).success
 
 
 @pytest.mark.parametrize(("builtin", "exit_code"), [("len", 2), ("eval", 1)])

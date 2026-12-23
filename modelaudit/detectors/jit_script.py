@@ -48,6 +48,7 @@ _RunpyMutatorOwner = Literal["mapping", "dict", "builtins.dict", "inactive"]
 # quadratic even if no sequence entries or helper expansions are consumed.
 _MAX_PACKAGE_MODULE_NODES = 4096
 _MAX_PACKAGE_NODES = 65536
+_MAX_PACKAGE_SCOPE_DEPTH = 8
 
 
 class _BuiltinBudgets(NamedTuple):
@@ -13815,19 +13816,25 @@ class JITScriptDetector:
         work = budgets.analysis if budgets else _DangerousBuiltinCallVisitor.new_work()
         remaining = min(_MAX_PACKAGE_MODULE_NODES, _MAX_PACKAGE_NODES - work.package_nodes)
         # Walk lazily so a wide module can't enqueue its whole body before the limit.
-        stack = [iter((tree,))]
+        stack = [(iter((tree,)), 0)]
         while stack:
-            node = next(stack[-1], None)
+            siblings, depth = stack[-1]
+            node = next(siblings, None)
             if node is None:
                 stack.pop()
                 continue
-            if remaining <= 0:
+            # Nested definitions can replay the same subtree at each level.
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                depth += 1
+            cost = 1 << max(0, depth - 1)
+            if depth > _MAX_PACKAGE_SCOPE_DEPTH or cost > remaining:
                 limits.add("torch_package_ast_limit")
                 return set()
-            remaining -= 1
-            work.package_nodes += 1
-            stack.append(ast.iter_child_nodes(node))
+            remaining -= cost
+            work.package_nodes += cost
+            stack.append((ast.iter_child_nodes(node), depth))
         visitor = _DangerousBuiltinCallVisitor(set(DANGEROUS_BUILTINS), limits=limits, work=work)
+        visitor.package_closures = {}
         classes = _ClassInstanceBuiltinVisitor(visitor)
         for analyze in (visitor.visit, classes.visit_package):
             try:

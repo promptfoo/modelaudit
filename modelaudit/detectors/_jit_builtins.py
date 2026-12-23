@@ -365,6 +365,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.attribute_container_names: list[set[str]] = [set()]
         self.attribute_function_names: list[set[str]] = [set()]
         self.scope_kinds = ["module"]
+        self.package_closures: dict[ast.ClassDef, dict[str, str | None]] | None = None
+        self._closure_reads: dict[int, set[tuple[ast.ClassDef, str]]] = {}
         self.global_name_scopes: list[set[str]] = [set()]
         self.next_container_identity = 1
         self.mutable_sequence_identities: set[int] = set()
@@ -456,6 +458,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return bindings.nonlocal_names
 
     def _pop_scope(self) -> None:
+        if self.package_closures is not None:
+            # Captured locals may be rebound before the factory returns.
+            for cls, name in self._closure_reads.pop(len(self.alias_scopes) - 1, ()):
+                if builtin := self.alias_scopes[-1].get(name):
+                    self.package_closures[cls][name] = builtin
         self._evaluated_callables.pop()
         self._evaluated_calls.pop()
         self.alias_scopes.pop()
@@ -5014,6 +5021,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return result
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        if self.package_closures is not None and len(self.scope_kinds) > 1:
+            # Methods close over enclosing functions, skipping class namespaces.
+            # A factory can run repeatedly. Keep any observed dangerous binding.
+            closure = self.package_closures.setdefault(node, {})
+            for name in self.dangerous_builtins:
+                for scope in range(len(self.scope_kinds) - 1, 0, -1):
+                    if self.scope_kinds[scope] == "function" and name in self.alias_scopes[scope]:
+                        self._closure_reads.setdefault(scope, set()).add((node, name))
+                        closure[name] = self.alias_scopes[scope][name] or closure.get(name)
+                        break
         for base in node.bases:
             self.visit(base)
         for keyword in node.keywords:
@@ -6788,6 +6805,7 @@ class _ClassInstanceBuiltinVisitor(ast.NodeVisitor):
         self.primary = primary
         self.findings: set[str] = set()
         self._module_shadows: set[str] = set()
+        self._closure: dict[str, str | None] = {}
 
     def visit_package(self, tree: ast.AST) -> None:
         # Method replay normally lacks surrounding source. For a whole module,
@@ -6813,6 +6831,9 @@ class _ClassInstanceBuiltinVisitor(ast.NodeVisitor):
                 builtins_module=name in self.primary.builtins_module_aliases[0],
             )
 
+        for name, builtin in self._closure.items():
+            visitor._bind_name(name, builtin)
+
     def _visitors(self) -> Iterator[_DangerousBuiltinCallVisitor]:
         visitor = _DangerousBuiltinCallVisitor(
             self.primary.dangerous_builtins, limits=self.primary.limits, work=self.primary.work
@@ -6824,6 +6845,8 @@ class _ClassInstanceBuiltinVisitor(ast.NodeVisitor):
             yield alternate
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        if self.primary.package_closures is not None:
+            self._closure = self.primary.package_closures.get(node, {})
         self.findings.update(self._class_instance_builtin_findings(node))
         self.generic_visit(node)
 
