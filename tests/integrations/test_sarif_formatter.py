@@ -5,6 +5,7 @@ import io
 import json
 import os
 import sys
+import tarfile
 import time
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -2256,6 +2257,24 @@ def test_baseline_cli_retains_security_exit_and_findings(tmp_path: Path) -> None
     assert changed.exit_code == 1, changed.output
     findings = json.loads(changed.stdout)["runs"][0]["results"]
     assert any(r["ruleId"] == "S201" and r["level"] == "warning" and r["baselineState"] == "updated" for r in findings)
+
+
+def test_sarif_reports_findings_in_members_with_undecodable_names(tmp_path: Path) -> None:
+    """TAR stores raw bytes, so a member name need not be valid UTF-8."""
+    payload = b"cos\nsystem\n(S'id'\ntR."
+    archive = tmp_path / "models.tar"
+    with tarfile.open(archive, "w") as tar:
+        for raw_name in (b"mod\xe8le.pkl", b"mod\xe9le.pkl"):
+            member = tarfile.TarInfo(raw_name.decode("utf-8", "surrogateescape"))
+            member.size = len(payload)
+            tar.addfile(member, io.BytesIO(payload))
+
+    result = CliRunner().invoke(cli, [str(archive), "--no-cache", "--format", "sarif"], catch_exceptions=False)
+
+    assert result.exit_code == 1, result.output
+    rows = json.loads(result.stdout)["runs"][0]["results"]
+    fingerprints = {row["partialFingerprints"]["primaryLocationLineHash"] for row in rows}
+    assert len(fingerprints) == len(rows) >= 2
 
 
 def test_empty_baseline_marks_first_finding_new(tmp_path: Path) -> None:
