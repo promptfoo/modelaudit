@@ -1473,12 +1473,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if deleted:
                 self._remove_name_binding(name, scope_index=owner)
             else:
-                self._apply_binding(
-                    name,
-                    self._binding_from_name(name, -1),
-                    scope_index=owner,
-                    container_identity=self.container_identity_scopes[-1].get(name),
-                )
+                # Transfer methods and slot identities along with the scalar.
+                source = ast.Name(id=name, ctx=ast.Load())
+                self._assign_value(source, self._assignment_value(source), owner)
             # A caller's pending write to this same location is now stale.
             for caller in range(owner + 1, frame):
                 same = (
@@ -4489,7 +4486,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._argument_children.clear()
             self._argument_contents.clear()
             self._evaluated_calls[-1].clear()
-            if not (isinstance(statement, ast.Assign) and self._replace_getter_default(statement)):
+            if not self._replace_getter_default(statement):
                 self.visit(statement)
 
         if alternate := self._alternate_sequence_pass():
@@ -4498,15 +4495,31 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             finally:
                 self.findings.update(alternate.findings)
 
-    def _replace_getter_default(self, assignment: ast.Assign) -> bool:
+    def _replace_getter_default(self, statement: ast.stmt) -> bool:
         # A definite replacement on a known getter changes only the default,
         # not the identity or contents of the object it used to reference.
-        match assignment.targets:
-            case [ast.Attribute(value=ast.Attribute(value=ast.Attribute() as prop, attr="fget"), attr=attr)]:
-                if not self._is_class_name(prop.value) or attr not in {"__defaults__", "__kwdefaults__"}:
-                    return False
+        match statement:
+            case ast.Assign(targets=[ast.Attribute(value=owner, attr=attr)], value=replacement):
+                pass
+            case ast.Expr(
+                value=ast.Call(
+                    func=ast.Attribute(value=owner, attr="__setattr__"),
+                    args=[ast.Constant(value=str() as attr), replacement],
+                    keywords=[],
+                )
+            ):
+                pass
             case _:
                 return False
+        if (
+            attr not in {"__defaults__", "__kwdefaults__"}
+            or not isinstance(owner, ast.Attribute)
+            or owner.attr != "fget"
+        ):
+            return False
+        prop = owner.value
+        if not isinstance(prop, ast.Attribute) or not self._is_class_name(prop.value) or self._custom_lookup(prop):
+            return False
         summary = self._function_summary_for_node(prop)
         if not summary or len(summary[2]) != 1 or not (fid := summary[2][0][0]).startswith("property:"):
             return False
@@ -4514,7 +4527,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if not isinstance(getter, ast.FunctionDef) or getter not in self._declared_methods[0]:
             return False
         args = getter.args
-        match attr, assignment.value:
+        match attr, replacement:
             case "__defaults__", ast.Tuple(elts=[value]) if len(args.defaults) == 1:
                 default = args.defaults[0]
             case "__kwdefaults__", ast.Dict(keys=[ast.Constant(value=name)], values=[value]):
@@ -5745,7 +5758,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         methods: dict[tuple[str, ...], _FunctionAliasSummary] = {}
         parents = dict.fromkeys(self._class_identity(base) for base in node.bases)
         if any(parent in self._custom_metaclasses for parent in parents) or any(
-            kw.arg == "metaclass" and not self._is_builtin_helper(kw.value, "type") for kw in node.keywords
+            kw.arg is None or (kw.arg == "metaclass" and not self._is_builtin_helper(kw.value, "type"))
+            for kw in node.keywords
         ):
             self._custom_metaclasses.add(id(node))
         for base in reversed(node.bases):
@@ -6755,6 +6769,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return self._resolve_builtin(builder.args[0])
         return None
 
+    def _reflective_members(self, owner: ast.expr, key: ast.expr) -> set[str]:
+        names = self._constant_strings(key)
+        # A computed function attribute may expose globals or replace code.
+        if (
+            not names
+            and self.limits is not None
+            and ((isinstance(owner, ast.Attribute) and owner.attr == "fget") or self._function_summary_for_node(owner))
+        ):
+            self.limits.add(_UNRESOLVED_PROPERTY_REASON)
+        return names
+
     def _bind_attribute_setter_call(self, node: ast.Call) -> None:
         func, args = node.func, node.args
         helper = self._resolve_builtin_helper(func)
@@ -6785,16 +6810,23 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if helper == "delattr" and (member := self._constant_string(args[1])):
                 self._written_attribute(ast.Attribute(value=args[0], attr=member, ctx=ast.Del()))
         elif isinstance(func, ast.Attribute) and args:
-            if (
-                func.attr == "__getattribute__" and "__dict__" in self._constant_strings(args[-1])
-            ) or func.attr == "__delattr__":
-                self._invalidate_instance_slots(args[0] if len(args) == 2 else func.value)
-            elif func.attr == "__setattr__" and helper != "setattr":
-                self._invalidate_instance_slots(args[0] if len(args) == 3 else func.value)
+            if func.attr == "__getattribute__":
+                owner = args[0] if len(args) == 2 else func.value
+                names = self._reflective_members(owner, args[-1])
+                self._escaped_container_method(owner, names)
+                for name in names.intersection(self._MUTABLE_METADATA):
+                    self._written_attribute(ast.Attribute(value=owner, attr=name, ctx=ast.Load()))
+            elif func.attr in {"__setattr__", "__delattr__"} and helper not in {"setattr", "delattr"}:
+                width = 2 if func.attr == "__setattr__" else 1
+                if len(args) >= width:
+                    owner = args[0] if len(args) > width else func.value
+                    self._invalidate_instance_slots(owner)
+                    for name in self._reflective_members(owner, args[-width]):
+                        self._written_attribute(ast.Attribute(value=owner, attr=name, ctx=ast.Store()))
         if helper != "setattr" or len(args) < 3:
             return
         target, name_node, value = args[:3]
-        names = self._constant_strings(name_node)
+        names = self._reflective_members(target, name_node)
         if len(names) != 1:
             self._invalidate_instance_slots(target)
         if names:
