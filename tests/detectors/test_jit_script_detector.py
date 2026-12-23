@@ -10927,6 +10927,36 @@ class TestJITScriptDetector:
         )
         assert _analyze_aliases(source.replace("INITIAL", "eval").replace("VALUE", "len")) == (set(), set())
 
+    @pytest.mark.parametrize("marker", ["cb: change()", "class C: marker: change() = 1"])
+    def test_variable_annotation_may_write_a_live_getter_global(self, marker: str) -> None:
+        source = (
+            "cb = len\nclass Box:\n @property\n def child(self): return cb\n"
+            f"def change(): global cb; cb = eval\n{marker}\nBox().child('1+1')"
+        )
+        assert _analyze_aliases(source) == ({"eval"}, set())
+        assert _analyze_aliases(source.replace("cb = eval", "cb = len")) == (set(), set())
+        assert _analyze_aliases("from __future__ import annotations\n" + source) == (set(), set())
+        assert _analyze_aliases(source.replace(marker, "def f(): marker: change()\nf()")) == (set(), set())
+
+    @pytest.mark.parametrize("operand", ["change()", "ValueError from change()"])
+    def test_raise_operands_can_write_a_handler_getter_global(self, operand: str) -> None:
+        source = (
+            "cb = len\nclass Box:\n @property\n def child(self): return cb\n"
+            "def change(): global cb; cb = eval; return 1\n"
+            f"try: raise {operand}\nexcept TypeError: Box().child('1+1')"
+        )
+        assert _analyze_aliases(source) == ({"eval"}, set())
+        assert _analyze_aliases(source.replace("cb = eval", "cb = len")) == (set(), set())
+
+    @pytest.mark.parametrize("effect", ["marker: change(0)", "try: raise change(1/0)\nexcept ZeroDivisionError: pass"])
+    def test_skipped_writer_cannot_shadow_a_live_getter_builtin(self, effect: str) -> None:
+        source = (
+            "class Box:\n @property\n def child(self): return eval\n"
+            f"def change(_): global eval; eval = len\n{effect}\nBox().child('1+1')"
+        )
+        assert _analyze_aliases(source) == ({"eval"}, set())
+        assert _analyze_aliases("eval = len\n" + source) == (set(), set())
+
     def test_free_container_and_replacement_use_same_scope(self) -> None:
         source = "q=[eval];value=CB\ndef change():q[0]=value\ndef f(q,value):change()\nf([len],len)\nq[0]('1')"
         assert _analyze_aliases(source.replace("CB", "eval")) == ({"eval"}, set())
@@ -14652,6 +14682,33 @@ def test_optional_writer_argument_cannot_erase_the_skipped_callback() -> None:
     source = "cb=eval\ndef change(x):pass\nflag and change(cb:=len)\ncb('0')"
     calls, limits = _analyze_aliases(source)
     assert "eval" in calls or "jit_unresolved_property" in limits
+
+
+def test_decorator_can_replace_a_writer_with_an_inert_callable() -> None:
+    source = (
+        "cb=INITIAL\nclass Box:\n @property\n def child(self):return cb\n"
+        "def deco(f):return TARGET\n@deco\ndef change():global cb;cb=VALUE\n"
+        "change()\nBox().child('0')"
+    )
+    for initial, value in [("eval", "len"), ("len", "eval")]:
+        program = source.replace("INITIAL", initial).replace("VALUE", value)
+        assert _analyze_aliases(program.replace("TARGET", "lambda:None")) == ({initial} & {"eval"}, set())
+        assert _analyze_aliases(program.replace("TARGET", "f")) == ({value} & {"eval"}, set())
+        assert "eval" in _analyze_aliases(program.replace("TARGET", "unknown"))[0]
+
+
+def test_writer_publishes_effects_when_both_branches_return() -> None:
+    source = (
+        "cb=eval\nclass Box:\n @property\n def child(self):return cb\ncb=INITIAL\n"
+        "def change(flag):\n global cb\n if flag:cb=LEFT;return\n else:cb=RIGHT;return\n"
+        "change(bool())\nBox().child('0')"
+    )
+    for left, right in [("eval", "eval"), ("len", "eval"), ("len", "len")]:
+        program = source.replace("INITIAL", "len" if right == "eval" else "eval")
+        assert _analyze_aliases(program.replace("LEFT", left).replace("RIGHT", right)) == (
+            {left, right} & {"eval"},
+            set(),
+        )
 
 
 @pytest.mark.parametrize(

@@ -498,6 +498,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._method_scopes = [(0, 0)]
         self._method_writes: dict[str, set[str]] = {}
         self._declared_writers: set[str] = set()
+        self._uncertain_decorated_writers: set[str] = set()
+        self._plain_writer_def: ast.FunctionDef | None = None
         self._writer_owners: dict[ast.AST, tuple[int, object]] = {}
         self._deferred_bodies: set[str] = set()
         self._deferred_reads: set[str] = set()
@@ -4744,6 +4746,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         ) = state.copy()
         self._sync_argument_contents()
 
+    def _retain_builtin_fallbacks(self, skipped: _BuiltinAliasState, applied: _BuiltinAliasState) -> None:
+        # Without a module shadow, the skipped path still sees the builtin.
+        for name in self.dangerous_builtins & applied.aliases[0].keys():
+            skipped.aliases[0].setdefault(name, name)
+
     def _merge_alias_state_variants(self, original: _BuiltinAliasState, variants: list[_BuiltinAliasState]) -> None:
         def first_alias(*aliases: str | None) -> str | None:
             for alias in aliases:
@@ -4850,6 +4857,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if declarations_only and not self._plain_declaration(statement):
                 declarations_only = False
                 match statement:
+                    case ast.FunctionDef(
+                        decorator_list=[ast.Name()], args=ast.arguments(defaults=[], kw_defaults=[])
+                    ) if not any(_function_annotations(statement)) and not getattr(statement, "type_params", ()):
+                        self._plain_writer_def = statement
                     case ast.Expr(value=ast.Call(func=selected)) | ast.Assign(targets=[ast.Name()], value=selected):
                         match selected:
                             case (
@@ -5269,10 +5280,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if node.value is not None:
             self.visit(node.value)
             self._bind_targets_from_value((node.target,), node.value)
-        elif not self.work.package_nodes:
-            self._bind_target(node.target, None)
-        if self.work.package_nodes and not self.deferred_annotations and self.scope_kinds[-1] != "function":
-            self.visit(node.annotation)
+        else:
+            self.visit(node.target)
+        if self.scope_kinds[-1] in {"module", "class"} and not self.deferred_annotations:
+            # Eager annotations run after the store. Lazy annotations can
+            # leave the same callback untouched until a later read.
+            self._visit_optional(node.annotation)
 
     def _extend_sequence(self, target: ast.AST, value: ast.AST) -> bool:
         if not isinstance(target, ast.Name):
@@ -5675,6 +5688,19 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             decorator_binding = self._binding_from_expression(decorator_call)
             if self._binding_has_tracked_value(decorator_binding):
                 self._apply_binding(node.name, decorator_binding, scope_index=-1)
+            elif str(id(node)) in self._method_writes and self.scope_kinds[-1] != "class":
+                # The lambda summary is created after its return binding.
+                # Trust it only if it is the decorator's sole possible result.
+                target = self._function_summary_for_node(decorator) if node is self._plain_writer_def else None
+                if target and len(target[2]) == 1:
+                    match self.function_nodes.get(target[2][0][0]):
+                        case ast.FunctionDef(
+                            decorator_list=[],
+                            body=[ast.Return(value=ast.Lambda(body=ast.Constant()) as replacement)],
+                        ) if not (replacement.args.defaults or replacement.args.kw_defaults):
+                            self._apply_binding(node.name, self._binding_from_expression(replacement), scope_index=-1)
+                            continue
+                self._uncertain_decorated_writers.add(str(id(node)))
 
     def _sequence_binding(self, bindings: list[_BuiltinAliasBinding]) -> _BuiltinAliasBinding:
         if not bindings:
@@ -5972,9 +5998,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         _effects, result, functions = summary
         original = None
         variants: list[_BuiltinAliasState] = []
-        # An unresolved short-circuit can skip a writer altogether. Include
+        # A short-circuit or unknown decorator may skip the writer. Include
         # that path in the same bounded join as alternative call targets.
-        optional = self._optional_mutation and any(fid in self._method_writes for fid, _ in functions)
+        optional = bool(self._optional_mutation or self._uncertain_decorated_writers) and any(
+            fid in self._uncertain_decorated_writers or (self._optional_mutation and fid in self._method_writes)
+            for fid, _ in functions
+        )
         if optional or len(functions) > 1:
             # All possible callees start after the same argument effects.
             arguments = self._call_arguments(node).arguments
@@ -6156,6 +6185,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 variants.append(self._snapshot_alias_state())
         if original is not None and variants:
             if optional or len(variants) < len(functions):
+                for variant in variants:
+                    self._retain_builtin_fallbacks(original, variant)
                 variants.append(original)
             self._merge_alias_state_variants(original, variants)
 
@@ -6968,7 +6999,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if variants:
             self._merge_alias_state_variants(original, variants)
             return None
-        self._restore_alias_state(original)
+        if (
+            isinstance(body_terminal, ast.Return)
+            and isinstance(orelse_terminal, ast.Return)
+            and (self.global_name_scopes[-1] or self._nonlocal_names.get(len(self.scope_kinds) - 1))
+            and self._reserve_index_work(body.size() + orelse.size())
+        ):
+            # Neither arm falls through, but their writes do reach the caller.
+            self._merge_alias_state_variants(original, [body, orelse])
+        else:
+            self._restore_alias_state(original)
         return body_terminal or orelse_terminal
 
     def _bind_match_pattern_from_aliases(
@@ -7255,6 +7295,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 body_terminal = visit_result
                 break
         body_state = self._snapshot_alias_state()
+        if isinstance(body_terminal, ast.Raise) and node.handlers:
+            # The exception or cause can write callbacks before control
+            # reaches a handler. Operand evaluation can itself fail early.
+            before, args = handler_entry_states[-1]
+            if before != body_state and self._reserve_index_work(before.size() + body_state.size()):
+                self._retain_builtin_fallbacks(before, body_state)
+                self._merge_alias_state_variants(before, [before, body_state])
+                handler_entry_states[-1] = self._snapshot_alias_state(), args
         variants = []
         if body_terminal is None:
             orelse_terminal = self._visit_statements(node.orelse)
@@ -8726,10 +8774,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return True
         skipped = state.copy()
         handled = self._mutate_namespace(node, func)
-        # Without a module shadow, the skipped path still sees the builtin.
-        for name in self.dangerous_builtins & self.alias_scopes[0].keys():
-            skipped.aliases[0].setdefault(name, name)
-        self._merge_alias_state_variants(skipped, [skipped, self._alias_state()])
+        applied = self._alias_state()
+        self._retain_builtin_fallbacks(skipped, applied)
+        self._merge_alias_state_variants(skipped, [skipped, applied])
         return handled
 
     def _mutate_namespace(self, node: ast.Call, func: ast.Attribute) -> bool:
