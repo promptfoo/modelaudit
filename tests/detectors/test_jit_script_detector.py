@@ -10244,6 +10244,15 @@ class TestJITScriptDetector:
         source = source.replace("k.child = property(lambda self: len)", "pass").replace("cb = len", "cb = eval")
         assert "eval" in _analyze_aliases(source)[0]
 
+    @pytest.mark.parametrize("statement", ["if flag: eval = len", "eval = len\nif flag: del eval"])
+    def test_uncertain_getter_retains_optional_builtin(self, statement: str) -> None:
+        source = (
+            "class Box:\n    @property\n    def child(self): return eval\n"
+            "def expose(k): pass\nexpose(k=Box)\n"
+            f"{statement}\nBox().child('1+1')"
+        )
+        assert "eval" in _analyze_aliases(source)[0]
+
     def test_scalar_descriptor_distinguishes_metadata_and_getter_changes(self) -> None:
         setup = (
             "class Descriptor:\n    def __init__(self, fn): pass\n"

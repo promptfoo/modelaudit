@@ -1008,6 +1008,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             source = self._getter_globals.get(summary[2][0][0])
             if (
                 source
+                and source.id in self.defined_names[0]
                 and self._reserve_index_work(len(self.builtins_module_aliases[0]))
                 and self._resolve_builtin_helper(source) in _PYTHON_BUILTIN_NAMES
             ):
@@ -4556,9 +4557,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if not getter and self.scope_kinds == ["module", "class"]:
                 match node:
                     case ast.FunctionDef(
-                        args=ast.arguments(posonlyargs=[], args=[receiver], kwonlyargs=[], vararg=None, kwarg=None),
+                        args=ast.arguments(posonlyargs=[], args=[param], kwonlyargs=[], vararg=None, kwarg=None),
                         body=[ast.Return(value=ast.Name() as global_name)],
-                    ) if receiver.arg != global_name.id and not global_name.id.startswith("__"):
+                    ) if param.arg != global_name.id and not global_name.id.startswith("__"):
                         self._getter_globals[function_id] = global_name
         elif (
             any(d == "property" or d in self._descriptor_getters for d in decorators)
