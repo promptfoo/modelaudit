@@ -4046,6 +4046,24 @@ def test_torch_package_reflected_method_reads_globals_at_invocation(during: str,
     _assert_package_calls(source, {"eval"} if unsafe else set())
 
 
+@pytest.mark.parametrize(
+    ("during", "uncertain"),
+    [
+        ("vars(C)['run'](C())", True),
+        ("c=C(); fn=C.__dict__['run']; fn(c)", True),
+        ("fn=vars(C)['run']; eval=len; fn(C())", False),
+        ("vars(C); [len][0]('x')", False),
+    ],
+)
+def test_torch_package_unresolved_call_during_temporary_global(tmp_path: Path, during: str, uncertain: bool) -> None:
+    source = f"eval=len\nclass C:\n def run(self): return eval('1+1')\ndel eval\n{during}\neval=len"
+    path = tmp_path / "bundle.pt"
+    _write_torch_package(path, source)
+    result = core.scan_model_directory_or_file(str(path), cache_enabled=False)
+    assert core.determine_exit_code(result) == (2 if uncertain else 0)
+    assert any("jit_unresolved_method" in check.details.get("reasons", []) for check in result.checks) is uncertain
+
+
 @pytest.mark.parametrize("call", ["getattr(C(), 'run')()", "C().run()"])
 @pytest.mark.parametrize(
     ("binding", "before", "unsafe"),

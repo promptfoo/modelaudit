@@ -29,6 +29,7 @@ from modelaudit.detectors._jit_builtins import (
     _INDIRECT_GETITEM_REASON,
     _INFERRED_WRITE_REASON,
     _SEQUENCE_LIMIT_REASON,
+    _UNRESOLVED_METHOD_REASON,
     _UNRESOLVED_PROPERTY_REASON,
     _BuiltinWork,
     _DangerousBuiltinCallVisitor,
@@ -14478,6 +14479,15 @@ class JITScriptDetector:
                     context=context,
                     reason=_INFERRED_WRITE_REASON,
                     message="A dangerous callback may still be reachable after a write through an inferred alias",
+                )
+            )
+        if _UNRESOLVED_METHOD_REASON in builtin_limits:
+            findings.append(
+                _embedded_python_analysis_incomplete_finding(
+                    framework=framework,
+                    context=context,
+                    reason=_UNRESOLVED_METHOD_REASON,
+                    message="A method may have used a dangerous callback while its binding changed",
                 )
             )
         if _UNRESOLVED_PROPERTY_REASON in builtin_limits:

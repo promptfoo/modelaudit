@@ -41,6 +41,12 @@ _BUILTINS_MODULE_NAMES = frozenset({"builtins", "__builtin__", "__builtins__"})
 _PYTHON_BUILTIN_NAMES = frozenset(dir(builtins))
 
 
+class _LateWrite(NamedTuple):
+    classes: int
+    calls: int
+    uncertain_classes: int
+
+
 class _LateClass(NamedTuple):
     methods: list[_Method]
     attributes: dict[tuple[str, ...], str]
@@ -214,6 +220,7 @@ def _sequence_operands(node: ast.BinOp | ast.List | ast.Tuple) -> Iterator[ast.e
 
 _SEQUENCE_LIMIT_REASON = "jit_sequence_work_limit"
 _INDIRECT_GETITEM_REASON = "jit_indirect_getitem"
+_UNRESOLVED_METHOD_REASON = "jit_unresolved_method"
 _UNRESOLVED_PROPERTY_REASON = "jit_unresolved_property"
 _INFERRED_WRITE_REASON = "jit_inferred_alias_write"
 
@@ -436,7 +443,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._method_scopes = [0]
         self._checking_methods = False
         self._late_methods: dict[int, list[_LateClass]] = {}
-        self._late_writes: dict[int, dict[str, int]] = {}
+        self._late_writes: dict[int, dict[str, _LateWrite]] = {}
+        self._unknown_calls = 0
         self.global_name_scopes: list[set[str]] = [set()]
         self.next_container_identity = 1
         self.mutable_sequence_identities: set[int] = set()
@@ -3208,7 +3216,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if self._late_methods:
             scope = scope_index % len(self.scope_kinds)
             if classes := self._late_methods.get(scope):
-                self._late_writes.setdefault(scope, {})[name] = len(classes)
+                writes = self._late_writes.setdefault(scope, {})
+                previous = writes.get(name)
+                uncertain = previous.uncertain_classes if previous else 0
+                if previous and previous.calls != self._unknown_calls:
+                    # Final replay loses an intermediate binding. Only classes
+                    # already defined at the earlier write could have observed it.
+                    old = self.alias_scopes[scope].get(name, name if scope == 0 else None)
+                    if old in self.dangerous_builtins:
+                        uncertain = previous.classes
+                writes[name] = _LateWrite(len(classes), self._unknown_calls, uncertain)
         self.alias_scopes[scope_index][name] = builtin
         self.container_alias_scopes[scope_index][name] = container_aliases if container_aliases is not None else {}
         self.container_function_scopes[scope_index][name] = container_functions or {}
@@ -5419,7 +5436,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         writes = self._late_writes.pop(scope, {})
         for index, context in enumerate(classes):
             methods, aliases, names, cells, global_reads = context
-            if self.scope_kinds[scope] != "class" and any(writes.get(name, 0) > index for name in names):
+            changed = {name for name in names if name in writes}
+            if self.scope_kinds[scope] != "class" and any(writes[name].classes > index for name in changed):
+                if self.limits is not None and any(
+                    writes[name].uncertain_classes > index and self._lookup_alias(name) is None for name in changed
+                ):
+                    self.limits.add(_UNRESOLVED_METHOD_REASON)
                 self._push_scope(kind="function")
                 for name, binding in cells.items():
                     self._apply_binding(name, binding, scope_index=-1)
@@ -7383,6 +7405,20 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     self._visit_mapping_spread(keyword.value)
                 else:
                     self._visit_mapping_argument(keyword.value)
+        if (
+            self._late_writes
+            and not self._definition_scopes
+            and node not in self._evaluated_calls[-1]
+            and not self._resolve_builtin_helper(node.func)
+            and (
+                (isinstance(node.func, ast.Subscript) and self._attribute_dictionary_target_key(node.func))
+                or any(
+                    self._plain_instance(arg) or self._is_class_name(arg)
+                    for arg in chain(node.args, (kw.value for kw in node.keywords))
+                )
+            )
+        ):
+            self._unknown_calls += 1
         if len(node.args) >= 2 and self._is_builtin_helper(node.func, "getattr"):
             owner = node.args[0]
             names = self._constant_strings(node.args[1])
