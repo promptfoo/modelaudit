@@ -188,6 +188,19 @@ maturin develop --release -m packages/modelaudit-picklescan/Cargo.toml
 
 Any change to the items above will be announced in [CHANGELOG.md](https://github.com/promptfoo/modelaudit/blob/main/packages/modelaudit-picklescan/CHANGELOG.md) and the GitHub release notes.
 
+## Companion text inspection
+
+The `modelaudit_picklescan.companion` module provides `find_import_origin`
+for metadata-only lookup of a top-level module and `parse_once` for isolated
+syntax checks. A `TextParser(deadline)` reuses one isolated interpreter.
+Use a monotonic deadline and call `close()` after inspection. Invalid
+syntax raises `InvalidSource`. Worker failures or exhausted budgets leave
+inspection incomplete. The cumulative transport limit is 64 MiB per parser.
+Parsing and AST objects can require more memory than their serialized size.
+
+Distribution ownership requires matching records from a regular, bounded
+RECORD file. Linked metadata cannot provide an independent trust anchor.
+
 ## Security and reporting
 
 Please do **not** open public GitHub issues for suspected vulnerabilities. See the project [security policy](https://github.com/promptfoo/modelaudit/security/policy) for coordinated disclosure.

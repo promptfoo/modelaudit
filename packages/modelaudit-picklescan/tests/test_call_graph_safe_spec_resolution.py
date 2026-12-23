@@ -3458,6 +3458,31 @@ def test_startup_distribution_root_capture_bounds_and_deduplicates_work(
     assert distribution_calls == ["shared"]
 
 
+@pytest.mark.parametrize("link_environment", [False, True])
+def test_startup_metadata_symlink_cannot_delegate_trust_to_its_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link_environment: bool
+) -> None:
+    from importlib.metadata import PathDistribution
+
+    installed = tmp_path / "site-packages"
+    metadata = installed / "example-1.dist-info"
+    metadata.mkdir(parents=True)
+    local = tmp_path / "model"
+    try:
+        if link_environment:
+            local.symlink_to(installed, target_is_directory=True)
+        else:
+            local.mkdir()
+            (local / metadata.name).symlink_to(metadata, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+
+    monkeypatch.setattr(call_graph, "packages_distributions", lambda: {"probe": ["example"]})
+    monkeypatch.setattr(call_graph, "distribution", lambda _: PathDistribution(local / metadata.name))
+    captured = call_graph._capture_startup_distribution_roots()["probe"]
+    assert captured == (((metadata.resolve(), installed.resolve()),) if link_environment else ())
+
+
 def test_replaced_metadata_pathfinder_hook_blocks_without_execution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4887,3 +4912,55 @@ def test_nested_global_paths_are_distinct_from_referenced_names() -> None:
         "package": (("child", "value"), ("factory",)),
         "other": (("child",),),
     }
+
+
+@pytest.mark.parametrize("directory_link", [False, True])
+@pytest.mark.parametrize("enrich", [False, True])
+def test_symlinked_leaf_cannot_vouch_for_local_package(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, directory_link: bool, enrich: bool
+) -> None:
+    package = tmp_path / "joblib"
+    package.mkdir()
+    (package / "__init__.py").write_text("raise RuntimeError('unsafe initializer')\n", encoding="utf-8")
+    encodings = Path(sysconfig.get_path("stdlib")) / "encodings"
+    if not (encodings / "aliases.py").is_file():
+        pytest.skip("requires file-backed stdlib")
+    try:
+        if directory_link:
+            (package / "numpy_pickle").symlink_to(encodings, target_is_directory=True)
+        else:
+            (package / "numpy_pickle.py").symlink_to(encodings / "aliases.py")
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    monkeypatch.delitem(sys.modules, "joblib", raising=False)
+    monkeypatch.delitem(sys.modules, "joblib.numpy_pickle", raising=False)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with _isolated_call_graph_caches():
+        report = package_api.scan_bytes(b"\x80\x04cjoblib.numpy_pickle\naliases\n.", enrich_call_graph=enrich)
+    assert any(f.rule_code == "NON_ALLOWLISTED_GLOBAL" for f in report.findings)
+
+
+@pytest.mark.parametrize("bytecode", [False, True])
+def test_local_storage_shadow_cannot_gain_import_exemption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bytecode: bool
+) -> None:
+    import py_compile
+
+    root = tmp_path / ("local" if bytecode else "site-packages")
+    root.mkdir()
+    source = root / "torch.py"
+    source.write_text("raise RuntimeError('unsafe initializer')\n", encoding="utf-8")
+    if bytecode:
+        py_compile.compile(str(source), cfile=str(root / "torch.pyc"), doraise=True)
+        source.rename(root / "original.txt")
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    monkeypatch.syspath_prepend(str(root))
+    payload = b"\x80\x02(Vstorage\nctorch\nFloatStorage\nV0\nVcpu\nK\x01tQ."
+    path = tmp_path / "model.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("m/data.pkl", payload)
+        archive.writestr("m/data/0", b"\0" * 4)
+        archive.writestr("m/version", b"3\n")
+    with _isolated_call_graph_caches():
+        report = package_api.scan_file(path)
+    assert any(f.rule_code == "NON_ALLOWLISTED_GLOBAL" for f in report.findings)
