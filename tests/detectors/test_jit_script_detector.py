@@ -9736,6 +9736,75 @@ class TestJITScriptDetector:
         assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == {"eval"}
         assert limits == ({"jit_unresolved_property"} if uncertain else set())
 
+    @pytest.mark.parametrize(
+        "change",
+        [
+            "box.__class__ = Other",
+            "alias = box; setattr(alias, '__class__', Other)",
+            "Box.__getattribute__ = lambda self, key: [len]",
+            "alias = Box; setattr(alias, '__getattribute__', lambda self, key: [len])",
+        ],
+    )
+    def test_changed_property_dispatch_cannot_erase_a_callback(self, change: str) -> None:
+        source = (
+            "q = [eval]\nclass Box:\n    @property\n    def child(self): return q\n"
+            "class Other:\n    child = [len]\nbox = Box()\n"
+            f"{change}\nbox.child[0] = len; q[0]('0')"
+        )
+        limits: set[str] = set()
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == {"eval"}
+        assert limits == {"jit_unresolved_property"}
+
+    def test_property_shadowing_in_multiple_inheritance_cannot_erase_callbacks(self) -> None:
+        for bases in ("Shadow, Getter", "Getter, Shadow"):
+            source = (
+                "q = [eval]\nclass Shadow:\n    child = [len]\n"
+                "class Getter:\n    @property\n    def child(self): return q\n"
+                f"class Box({bases}): pass\nbox = Box(); box.child[0] = len; q[0]('0')"
+            )
+            limits: set[str] = set()
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == {"eval"}
+            assert limits == {"jit_unresolved_property"}
+
+    def test_single_inheritance_shadowing_leaves_base_property_intact(self) -> None:
+        setup = (
+            "q = [eval]\nclass Base:\n    @property\n    def child(self): return q\n"
+            "class Shadow(Base): child = [len]\nclass Inherits(Base): pass\n"
+        )
+        for owner in ("Shadow", "Inherits", "Base"):
+            limits: set[str] = set()
+            tree = ast.parse(setup + f"box = {owner}(); box.child[0] = len; q[0]('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
+                {"eval"} if owner == "Shadow" else set()
+            )
+            assert not limits
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            "class Box(Base): pass\nbox = Box(); Box.__bases__ = (Other,)",
+            "class Box(Other):\n    @property\n    def child(self): return q\nbox = Box(); delattr(Box, 'child')",
+            "class Box(Base): pass\nbox = Box(); Box.child = [len]",
+        ],
+    )
+    def test_changed_class_property_cannot_reuse_an_inherited_getter(self, change: str) -> None:
+        source = (
+            "q = [eval]\nclass Base:\n    @property\n    def child(self): return q\n"
+            f"class Other: child = [len]\n{change}\nbox.child[0] = len; q[0]('0')"
+        )
+        limits: set[str] = set()
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == {"eval"}
+        assert limits == {"jit_unresolved_property"}
+
+    def test_property_with_custom_lookup_preserves_possible_scalar_callback(self) -> None:
+        source = (
+            "class Box:\n"
+            "    def __getattribute__(self, key): return object.__getattribute__(self, key)\n"
+            "    @property\n    def child(self): return {}\nBox().child('0')"
+        )
+        _assert_eval_builtin_detected(source.format("eval").encode())
+        _assert_no_critical_builtin_findings(source.format("len").encode())
+
     def test_mutated_builtin_namespace_cannot_establish_property_provenance(self) -> None:
         source = (
             "import builtins as b; b.property = lambda fn: fn\n"
