@@ -15,6 +15,7 @@ pub(crate) const STACK_GLOBAL_STRING_OPCODES: &[&str] = &[
 #[derive(Clone)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) enum ArgValue {
+    OversizedMemoIndex,
     None,
     Int(i64),
     UInt(usize),
@@ -57,7 +58,7 @@ impl ArgValue {
             ArgValue::Int(value) => Cow::Owned(value.to_string()),
             ArgValue::UInt(value) => Cow::Owned(value.to_string()),
             ArgValue::Global { module, name } => Cow::Owned(format!("{module} {name}")),
-            ArgValue::None => Cow::Borrowed(""),
+            ArgValue::OversizedMemoIndex | ArgValue::None => Cow::Borrowed(""),
             _ => Cow::Borrowed(""),
         }
     }
@@ -204,10 +205,10 @@ pub(crate) fn parse_opcode(
         b'2' => ("DUP", ArgValue::None),
         b'(' => ("MARK", ArgValue::None),
         b'1' => ("POP_MARK", ArgValue::None),
-        b'g' => ("GET", reader.text()?),
+        b'g' => ("GET", reader.memo_index()?),
         b'h' => ("BINGET", reader.uint1()?),
         b'j' => ("LONG_BINGET", reader.uint4()?),
-        b'p' => ("PUT", reader.text()?),
+        b'p' => ("PUT", reader.memo_index()?),
         b'q' => ("BINPUT", reader.uint1()?),
         b'r' => ("LONG_BINPUT", reader.uint4()?),
         0x94 => ("MEMOIZE", ArgValue::None),
@@ -379,6 +380,43 @@ impl<'a> OperandReader<'a> {
         Ok(ArgValue::Text(self.line_text()?))
     }
 
+    fn memo_index(&mut self) -> Result<ArgValue, ParseError> {
+        // A complete line retains its opcode boundary even when the key is
+        // unknown. Structural probes must still see the rest of the stream.
+        let Ok(text) = std::str::from_utf8(self.line("stringnl")?) else {
+            return Ok(ArgValue::None);
+        };
+        let text = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
+        // Python accepts single underscores between decimal digits.
+        let text = if text.contains('_') {
+            let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+            if digits
+                .split('_')
+                .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return Ok(ArgValue::None);
+            }
+            Cow::Owned(text.replace('_', ""))
+        } else {
+            Cow::Borrowed(text)
+        };
+        Ok(match text.parse::<i64>() {
+            Ok(index) if index >= 0 => ArgValue::Int(index),
+            // A valid oversized key cannot overwrite a tracked slot, but
+            // may change the number of distinct keys used by MEMOIZE.
+            Err(e)
+                if *e.kind() == std::num::IntErrorKind::PosOverflow
+                    && text
+                        .trim_start_matches('+')
+                        .bytes()
+                        .all(|b| b.is_ascii_digit()) =>
+            {
+                ArgValue::OversizedMemoIndex
+            }
+            _ => ArgValue::None,
+        })
+    }
+
     fn global(&mut self) -> Result<ArgValue, ParseError> {
         Ok(ArgValue::Global {
             module: self.line_text()?,
@@ -403,6 +441,31 @@ pub(crate) fn parse_pickle_string_literal_bytes(value: &[u8]) -> Vec<u8> {
         }
     }
     value[start..end].to_vec()
+}
+
+pub(crate) fn raw_unicode_has_surrogate(raw: &[u8]) -> bool {
+    // Pairs of backslashes are literal in raw-unicode-escape.
+    let mut i = 0;
+    while i + 1 < raw.len() {
+        if raw[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let width = match raw[i + 1] {
+            b'u' => 4,
+            b'U' => 8,
+            _ => 0,
+        };
+        i += 2;
+        if width > 0 && i + width <= raw.len() {
+            if let Ok(hex) = std::str::from_utf8(&raw[i..i + width]) {
+                if matches!(u32::from_str_radix(hex, 16), Ok(0xd800..=0xdfff)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn decode_raw_unicode_escape(value: &[u8]) -> String {
@@ -475,6 +538,15 @@ fn decode_python_string_escape(value: &[u8]) -> Vec<u8> {
                 index += 1 + octal_len;
             }
             other => {
+                // codecs.escape_decode preserves both bytes of an unknown
+                // escape. Dropping the slash can turn a companion name into
+                // an allowlisted builtin before STACK_GLOBAL.
+                if !matches!(
+                    other,
+                    b'a' | b'b' | b'f' | b'n' | b'r' | b't' | b'v' | b'\\' | b'\'' | b'"'
+                ) {
+                    decoded.push(b'\\');
+                }
                 decoded.push(match other {
                     b'a' => 0x07,
                     b'b' => 0x08,
@@ -661,16 +733,16 @@ mod tests {
         let cases: &[(&[u8], &[u8])] = &[
             (
                 br#"\\\'\"\a\b\f\n\r\t\v\z"#,
-                b"\\'\"\x07\x08\x0c\n\r\t\x0bz",
+                b"\\'\"\x07\x08\x0c\n\r\t\x0b\\z",
             ),
-            (br"\x", b"x"),
-            (br"\x4", b"x4"),
+            (br"\x", br"\x"),
+            (br"\x4", br"\x4"),
             (br"\xGG", br"\xGG"),
             (br"\x\n", b"\\x\n"),
             (br"\x00\xff", b"\0\xff"),
             (br"\377\400\777\1234", b"\xff\0\xffS4"),
             (b"trailing\\", b"trailing\\"),
-            (b"\\\xff", b"\xff"),
+            (b"\\\xff", b"\\\xff"),
         ];
         for (input, expected) in cases {
             assert_eq!(decode_python_string_escape(input), *expected, "{input:?}");

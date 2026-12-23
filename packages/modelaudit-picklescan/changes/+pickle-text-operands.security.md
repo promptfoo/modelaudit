@@ -1,0 +1,1 @@
+Resolve padded pickle memo indices and preserve future callback identity across reassigned slots. For ambiguous legacy tuple selectors, compare bounded text candidates and retain a likely dangerous global. Diverging interpretations leave coverage incomplete.

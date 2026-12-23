@@ -1,0 +1,1 @@
+Detect dangerous pickle calls through built-in owners, module state and recorded callbacks, flag writes to shared objects, and report incomplete coverage when a dynamic call target cannot be established.

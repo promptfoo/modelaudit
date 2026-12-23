@@ -1,0 +1,1 @@
+Track reconstructed class arguments, legacy pickle calls, live namespace writes, and mutable container aliases. Detect collection callbacks installed through restored instance state when later pickle operations invoke them.
