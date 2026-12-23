@@ -798,7 +798,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             for index in self._visible_scope_indexes(node.id):
                 aliases = self.builtins_module_aliases[index]
                 if marker_prefix + "globals()" in aliases:
-                    if f"<namespace:{node.id}>" in self.defined_names[index] and node.id not in aliases:
+                    if (
+                        f"<namespace:{node.id}>" in self.defined_names[index]
+                        and node.id not in aliases
+                        and not self._global_rebound(node.id, wildcard=False)
+                    ):
                         return "globals()"
                     # Copying a possible alias must not make it definite.
                     self._invalidate_namespace_descriptor(None)
@@ -3092,6 +3096,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.generic_visit(node)
         if not isinstance(node.ctx, ast.Load):
             return
+        if self._is_module_namespace(node.value):
+            self._guard_namespace_lookup(node.slice)
         if isinstance(node.slice, ast.Slice):
             self._snapshot_container_copy(node)
         elif isinstance(node.value, ast.Name):
@@ -6020,9 +6026,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             value = node.body if truth else node.orelse
             self.visit(value)
             self._capture_callable(node, value)
+            if self._is_module_namespace(value):
+                self._invalidate_namespace_descriptor(None)
         else:
-            self._visit_optional(node.body)
-            self._visit_optional(node.orelse)
+            for arm in (node.body, node.orelse):
+                self._visit_optional(arm)
+                if self._is_module_namespace(arm):
+                    self._invalidate_namespace_descriptor(None)
 
     def visit_BoolOp(self, node: ast.BoolOp) -> None:
         self._evaluated_callables[-1].pop(node, None)
@@ -6045,6 +6055,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             identity = self._container_expression_identity(value)
             mutable = identity in self.mutable_sequence_identities
             last = value is node.values[-1]
+            if (last or truth is None or truth == isinstance(node.op, ast.Or)) and self._is_module_namespace(value):
+                self._invalidate_namespace_descriptor(None)
             if truth is None and not last:
                 if mutable:
                     length = self._sequence_expression_length(value)
@@ -7545,6 +7557,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if isinstance(owner, ast.Name) and f"<namespace:{owner.id}>" not in self.defined_names[0]:
             return False
         builtins = self._is_builtins_namespace(owner)
+        if not builtins and not isinstance(owner, ast.Call) and "*" in self._uncertain_descriptors:
+            # An escaped reference may have replaced the receiver or source.
+            # Retain risky replacements, but never trust an apparent reset.
+            if self.limits is not None:
+                self.limits.add(_UNRESOLVED_PROPERTY_REASON)
+            if value and not value.binding[0] and self.alias_scopes[0].get(name):
+                return True
         if not builtins and value and name not in self._NAMESPACE_DESCRIPTORS:
             instance = value.identity in self._instance_identities and bool(value.methods)
             if (instance or self._module_receiver(name)) and not value.binding[0]:
@@ -7730,8 +7749,21 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             )
         return False
 
+    def _guard_namespace_lookup(self, key: ast.expr) -> None:
+        name = self._constant_string(key)
+        if name and self._operator_helper_marker_prefix(name) + "globals()" in self.builtins_module_aliases[0]:
+            # Reading a namespace alias back through the same mapping loses its marker.
+            self._invalidate_namespace_descriptor(None)
+
     def _bind_namespace_call(self, node: ast.Call) -> bool:
         func, args = node.func, node.args
+        if (
+            isinstance(func, ast.Attribute)
+            and args
+            and (func.attr in self._MAPPING_READS or func.attr == "pop")
+            and self._is_module_namespace(func.value)
+        ):
+            self._guard_namespace_lookup(args[0])
         candidates = chain(args, (kw.value for kw in node.keywords))
         if any(self._is_module_namespace(arg) for arg in candidates):
             helper = self._resolve_builtin_helper(func)
