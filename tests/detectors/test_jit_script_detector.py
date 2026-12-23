@@ -10928,7 +10928,20 @@ class TestJITScriptDetector:
         )
         assert _analyze_aliases(source) == ({"eval"}, {"jit_unresolved_property"})
 
-    @pytest.mark.parametrize("alias", ["globals() if True else {}", "True and g", "g['g']", "g.get('g')"])
+    @pytest.mark.parametrize(
+        "alias",
+        [
+            "globals() if True else {}",
+            "True and g",
+            "g['g']",
+            "g.get('g')",
+            "g[['g'][0]]",
+            "g.get('g'.lower())",
+            "g.copy()['g']",
+            "dict(g)['g']",
+            "(lambda:g)()",
+        ],
+    )
     def test_opaque_rebinding_invalidates_the_selected_namespace(self, alias: str) -> None:
         source = (
             "cb=eval\nclass Box:\n @property\n def child(self):return cb\ng=globals()\n"
