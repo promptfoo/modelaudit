@@ -6230,6 +6230,31 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if path[0] == receiver and value is not None
         }
 
+    def _method_references(self, statement: ast.stmt, shadowed: set[str]) -> Iterator[ast.AST]:
+        # Defaults and decorators use the defining scope. Only a callable's
+        # body sees its parameters and locals, unless it declares a global.
+        stack: list[tuple[ast.AST, set[str]]] = [(statement, set())]
+        while stack:
+            node, local = stack.pop()
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in local:
+                shadowed.add(node.id)
+                continue
+            yield node
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                body = [node.body] if isinstance(node, ast.Lambda) else node.body
+                bindings = _ScopeBindings(body)
+                if not self._reserve_index_work(len(local) + len(bindings.local_names)):
+                    return
+                nested = (local | bindings.local_names) - bindings.global_names
+                nested.update(arg.arg for arg in ast.iter_child_nodes(node.args) if isinstance(arg, ast.arg))
+                inner = set(body)
+                stack.extend((child, nested if child in inner else local) for child in ast.iter_child_nodes(node))
+            else:
+                # A nested class can redirect lookups through its namespace.
+                if isinstance(node, ast.ClassDef):
+                    local = set()
+                stack.extend((child, local) for child in ast.iter_child_nodes(node))
+
     def _check_late_methods(self) -> None:
         # A write can affect methods of classes defined earlier in this scope.
         scope = len(self.scope_kinds) - 1
@@ -6461,8 +6486,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 uses: set[str] = set()
                 explicit: set[str] = set()
                 stores: set[ast.expr] = set()
+                shadowed: set[str] = set()
+                reflective = False
                 for stmt in method.body:
-                    for ref in ast.walk(stmt):
+                    for ref in self._method_references(stmt, shadowed):
+                        if isinstance(ref, (ast.Subscript, ast.Attribute)) or (
+                            isinstance(ref, ast.Call) and not isinstance(ref.func, ast.Name)
+                        ):
+                            reflective = True
                         if (special or method.decorator_list) and (
                             (isinstance(ref, ast.Attribute) and isinstance(ref.ctx, ast.Load))
                             or (
@@ -6484,6 +6515,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                             # A nested helper can read the global while its
                             # enclosing method still captures a same-named cell.
                             explicit.update(ref.names)
+                if reflective:
+                    # A module dictionary read bypasses lexical shadowing.
+                    explicit.update(shadowed)
+                    reads.update(shadowed)
+                    uses.update(shadowed)
                 free = reads - local - parameters
                 names.update(free - declared)
                 global_reads.update(reads & explicit)

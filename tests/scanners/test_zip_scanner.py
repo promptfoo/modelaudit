@@ -4409,6 +4409,47 @@ def test_torch_package_local_callback_ignores_temporary_global(binding: str) -> 
     assert any(call.name == "eval" and call.rule_code == "S104" for call in calls)
 
 
+@pytest.mark.parametrize(
+    "helper",
+    [
+        "def nested():callback=len;return callback('1+1')",
+        "def nested(callback=len):return callback('1+1')",
+        "nested=lambda callback=len: callback('1+1')",
+    ],
+)
+def test_torch_package_nested_helper_local_does_not_read_module_callback(helper: str) -> None:
+    source = (
+        f"callback=len\nclass C:\n def run(self):\n  {helper}\n  return nested()\n"
+        "from builtins import eval as callback\nanswer=[C()][0].run()\ncallback=len"
+    )
+    _assert_package_calls(source, set())
+    exposed = source.replace(helper, "def nested(callback=callback):return callback('1+1')")
+    limits: set[str] = set()
+    calls = high_risk_python_calls_in_source(exposed.encode(), builtin_limits=limits)
+    assert any(call.name == "eval" for call in calls) or "jit_unresolved_method" in limits
+
+
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        "globals()['callback']",
+        "globals().get('callback')",
+        "(g:=globals)()['callback']",
+        "(lambda:None).__globals__['callback']",
+        "g['callback']",
+    ],
+)
+def test_torch_package_nested_reflection_bypasses_shadowing(lookup: str) -> None:
+    source = (
+        "callback=len\ng=globals()\nclass C:\n def run(self):\n  def nested():\n   callback=len\n"
+        f"   return callback('') or {lookup}('1+1')\n  return nested()\n"
+        "from builtins import eval as callback\nanswer=[C()][0].run()\ncallback=len"
+    )
+    limits: set[str] = set()
+    calls = high_risk_python_calls_in_source(source.encode(), builtin_limits=limits)
+    assert any(call.name == "eval" for call in calls) or "jit_unresolved_method" in limits
+
+
 def test_torch_package_nested_global_bypasses_method_local() -> None:
     source = (
         "callback=len\nclass C:\n def run(self):\n  callback=len\n"
@@ -4775,6 +4816,69 @@ def test_torch_package_parent_import(tmp_path: Path, callback: str, reverse: boo
         callback == "eval"
     )
     assert not any(issue.rule_code == "S104" for issue in result.issues)
+
+
+@pytest.mark.parametrize("callback", ["eval", "len"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "access",
+    [
+        "from . import relay as peer; peer.cb",
+        "from . import relay as peer; getattr(peer, 'cb')",
+        "import lib.relay; lib.relay.cb",
+        "import lib.relay as peer; alias=peer; alias.cb",
+        "import lib.relay as peer; alias: object=peer; alias.cb",
+        "import lib.relay as peer; (alias:=peer).cb",
+        "from .relay import cb; cb",
+        "from .relay import source; source.reader",
+    ],
+)
+def test_torch_package_peer_reexports(tmp_path: Path, callback: str, reverse: bool, access: str) -> None:
+    path = tmp_path / "bundle.pt"
+    _write_torch_package(path)
+    modules = [
+        ("source", f"from builtins import {callback} as reader, eval as unused"),
+        ("relay", "from .source import reader as cb; from . import source; from .cycle import again as cb"),
+        ("cycle", "from .relay import cb as again"),
+        ("entry", access + "('1+1')"),
+    ]
+    with zipfile.ZipFile(path, "a") as archive:
+        for name, source in reversed(modules) if reverse else modules:
+            archive.writestr(f"bundle/lib/{name}.py", source)
+    result = ZipScanner().scan(str(path))
+    assert any("jit_unresolved_method" in check.details.get("reasons", []) for check in result.checks) == (
+        callback == "eval"
+    )
+    assert not any(issue.rule_code == "S104" for issue in result.issues)
+
+
+def test_torch_package_reexports_stay_in_the_archive_root() -> None:
+    from modelaudit._package_budget import PackageImports
+
+    links = PackageImports()
+    limits: set[str] = set()
+    for member, source in (
+        ("other/lib/mod.py", "from builtins import eval as run"),
+        ("bundle/lib/entry.py", "from . import mod; mod.run('1+1')"),
+        ("bundle/lib/mod.py", "from builtins import len as run"),
+    ):
+        high_risk_python_calls_in_source(source.encode(), builtin_limits=limits, peer=(member, links))
+    assert not limits
+
+
+def test_torch_package_reexports_charge_shared_work() -> None:
+    from modelaudit._package_budget import PackageImports, package_work, package_work_scope
+
+    links = PackageImports()
+    limits: set[str] = set()
+    with package_work_scope():
+        for i in range(8):
+            source = f"from mod{i + 1} import cb".encode()
+            high_risk_python_calls_in_source(source, builtin_limits=limits, peer=(f"bundle/mod{i}.py", links))
+        assert not limits
+        package_work().index_entries = 8
+        high_risk_python_calls_in_source(b"cb=eval", builtin_limits=limits, peer=("bundle/mod8.py", links))
+    assert "jit_sequence_work_limit" in limits
 
 
 def test_torch_package_imported_iterator_can_be_consumed(tmp_path: Path) -> None:

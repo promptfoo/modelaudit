@@ -2,22 +2,144 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import ast
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from importlib.util import resolve_name
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from modelaudit.detectors._jit_builtins import _BuiltinWork
 
 
+@dataclass(eq=False, slots=True)
+class _Slot:
+    # None denotes a possible dangerous builtin. Strings denote module objects.
+    values: set[str | None] = field(default_factory=set)
+    copies: set[_Slot] = field(default_factory=set)
+    attributes: dict[str, _Slot] = field(default_factory=dict)
+    read: bool = False
+
+
 @dataclass
 class PackageImports:
-    """Direct sibling imports and dangerous exports from one package archive."""
+    """Connect exact imports, reexports and attribute reads within one archive root."""
 
-    reads: set[tuple[str, str, str]] = field(default_factory=set)
-    exports: set[tuple[str, str, str]] = field(default_factory=set)
+    _symbols: dict[tuple[str, str, str], _Slot] = field(default_factory=dict)
+
+    def record(
+        self,
+        member: str,
+        nodes: list[tuple[ast.AST, bool]],
+        reads: set[str],
+        risky: set[str],
+        reserve: Callable[[int], bool],
+    ) -> bool:
+        """Return whether new import evidence reaches a read. Never load peer code."""
+        root, _, path = member.partition("/")
+        package = path.rpartition("/")[0].replace("/", ".")
+        absolute = path.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
+        pending: list[tuple[_Slot, str | None]] = []
+
+        def symbol(module: str, name: str) -> _Slot:
+            return self._symbols.setdefault((root, module, name), _Slot())
+
+        def connect(source: _Slot, target: _Slot) -> bool:
+            if target not in source.copies:
+                if not reserve(1 + len(source.values)):
+                    return False
+                source.copies.add(target)
+                pending.extend((target, value) for value in source.values)
+            return True
+
+        # Importing a child exposes it on its parent, including namespace
+        # packages without __init__.py. Charge each materialized path prefix.
+        child = absolute
+        while "." in child:
+            if not reserve(len(child)):
+                return False
+            parent, _, name = child.rpartition(".")
+            pending.append((symbol(parent, name), child))
+            child = parent
+        pending.extend((symbol(absolute, name), None) for name in risky)
+
+        # Private local slots distinguish imports read in this module from
+        # its own builtin aliases, which the ordinary visitor already tracks.
+        local: dict[str, _Slot] = {}
+        attributes: dict[ast.AST, _Slot] = {}
+
+        def binding(name: str) -> _Slot:
+            return local.setdefault(name, _Slot(read=name in reads))
+
+        def reference(node: ast.expr) -> _Slot | None:
+            return binding(node.id) if isinstance(node, ast.Name) else attributes.get(node)
+
+        def alias_to(source: _Slot, name: str, exported: bool) -> bool:
+            return connect(source, binding(name)) and (not exported or connect(source, symbol(absolute, name)))
+
+        if not any(isinstance(stmt, (ast.Import, ast.ImportFrom)) for stmt, _ in nodes):
+            nodes = []
+        # Children precede parents here. Each attribute path is built once.
+        for stmt, exported in reversed(nodes):
+            if isinstance(stmt, (ast.Attribute, ast.Call)):
+                match stmt:
+                    case ast.Attribute(value=obj, attr=attr, ctx=ast.Load()):
+                        pass
+                    case ast.Call(func=ast.Name(id="getattr"), args=[obj, ast.Constant(value=str() as attr), *_]):
+                        pass
+                    case _:
+                        continue
+                if owner := reference(obj):
+                    attributes[stmt] = owner.attributes.setdefault(attr, _Slot(read=True))
+            elif isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                if stmt.value is None or (source := reference(stmt.value)) is None:
+                    continue
+                if isinstance(stmt, ast.NamedExpr):
+                    attributes[stmt] = source
+                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                for target in targets:
+                    if isinstance(target, ast.Name) and not alias_to(source, target.id, exported):
+                        return False
+            elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                module = ""
+                if isinstance(stmt, ast.ImportFrom):
+                    module = stmt.module or ""
+                    if stmt.level:
+                        if not reserve(len(package) + stmt.level):
+                            return False
+                        try:
+                            module = resolve_name("." * stmt.level + module, package)
+                        except ImportError:
+                            continue
+                for alias in stmt.names:
+                    name = alias.asname or alias.name.partition(".")[0]
+                    if isinstance(stmt, ast.Import):
+                        source = _Slot(values={alias.name if alias.asname else name})
+                    else:
+                        source = symbol(module, alias.name)
+                    if not alias_to(source, name, exported):
+                        return False
+
+        matched = False
+        # Each slot/value pair is published once. New edges also receive
+        # earlier values via connect(), so reexports can precede their source.
+        while pending:
+            slot, value = pending.pop()
+            if value in slot.values:
+                continue
+            if not reserve(1 + len(slot.copies) + len(slot.attributes)):
+                return matched
+            slot.values.add(value)
+            pending.extend((target, value) for target in slot.copies)
+            if value is None:
+                matched |= slot.read
+            else:
+                for name, projected in slot.attributes.items():
+                    if not connect(symbol(value, name), projected):
+                        return matched
+        return matched
 
 
 @dataclass

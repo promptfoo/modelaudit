@@ -21,7 +21,6 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
-from importlib.util import resolve_name
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
 
 from modelaudit._package_budget import PackageImports, package_work
@@ -14084,6 +14083,7 @@ class JITScriptDetector:
         unused: set[ast.Call] = set()
         assigned: dict[ast.Call, str] = {}
         reads: set[str] = set()
+        peer_nodes: list[tuple[ast.AST, bool]] = []
         exports = package_has_peers
         stack = [(iter((tree,)), 0)]
         while stack:
@@ -14118,6 +14118,10 @@ class JITScriptDetector:
                     exports = True
             elif isinstance(node, (ast.Import, ast.ImportFrom, ast.Attribute)):
                 exports = True
+            if peer and isinstance(
+                node, (ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.Attribute, ast.Call, ast.Import, ast.ImportFrom)
+            ):
+                peer_nodes.append((node, depth == 0))
             stack.append((ast.iter_child_nodes(node), depth))
         # Only infer an unused module binding if no other packaged source
         # or explicit namespace access could consume it.
@@ -14136,36 +14140,10 @@ class JITScriptDetector:
         if isolated and limits == {_UNRESOLVED_PROPERTY_REASON} and _closed_property_callbacks(tree):
             limits.remove(_UNRESOLVED_PROPERTY_REASON)
         if peer and isinstance(tree, ast.Module):
-            # Canonical module names keep imports and exports comparable in
-            # either order. resolve_name is a string operation, never an import.
             member, links = peer
-            root, _, path = member.partition("/")
-            package = path.rpartition("/")[0].replace("/", ".")
-            absolute = path.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
-            imports: set[tuple[str, str, str]] = set()
-            for stmt in ast.walk(tree):
-                if not isinstance(stmt, ast.ImportFrom):
-                    continue
-                module = stmt.module or ""
-                if stmt.level:
-                    if not visitor._reserve_index_work(len(package) + stmt.level):
-                        break
-                    try:
-                        module = resolve_name("." * stmt.level + module, package)
-                    except ImportError:
-                        continue  # Cannot resolve beyond the top-level package.
-                imports.update(
-                    (root, module, alias.name) for alias in stmt.names if (alias.asname or alias.name) in reads
-                )
-            risky = {
-                (root, absolute, name)
-                for name, value in visitor.alias_scopes[0].items()
-                if value in visitor.dangerous_builtins
-            }
-            if not imports.isdisjoint(links.exports) or not risky.isdisjoint(links.reads):
+            risky = {name for name, value in visitor.alias_scopes[0].items() if value in visitor.dangerous_builtins}
+            if links.record(member, peer_nodes, reads, risky, visitor._reserve_index_work):
                 limits.add(_UNRESOLVED_METHOD_REASON)
-            links.reads.update(imports)
-            links.exports.update(risky)
         return visitor.findings
 
     @staticmethod
