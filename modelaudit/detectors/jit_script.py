@@ -482,11 +482,17 @@ def _priority_sample(starts: set[int], budget: int) -> list[int]:
     return ordered[:leading] + ordered[-trailing:]
 
 
-def _stable_class_shadow(tree: ast.AST) -> bool:
-    """Only join a split preamble when no later dispatch can change the binding."""
-    if not isinstance(tree, ast.Module) or len(tree.body) != 3:
+def _stable_class_shadow(data: bytes) -> bool:
+    """Keep a whole module if splitting or synthesizing windows could lose a stable binding."""
+    if len(data) > _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES or b"\nclass " not in data or b"=" not in data:
         return False
-    binding, cls, stmt = tree.body
+    try:
+        tree = parse_model_text(data.decode("utf-8"))
+    except (SyntaxError, UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(tree, ast.Module) or len(tree.body) < 3:
+        return False
+    *prefix, binding, cls, stmt = tree.body
     if not isinstance(cls, ast.ClassDef) or _fresh_instance_method(cls, stmt) is None:
         return False
     match binding:
@@ -495,6 +501,14 @@ def _stable_class_shadow(tree: ast.AST) -> bool:
                 return False
         case _:
             return False
+    for earlier in prefix:
+        match earlier:
+            case ast.Assign(targets=[ast.Name(id=target)], value=ast.Name()) if (
+                target != helper and not target.startswith("__")
+            ):
+                continue
+            case _:
+                return False
     for node in ast.walk(cls):
         if isinstance(node, ast.FunctionDef):
             if node.name.startswith("__") or node.decorator_list:
@@ -514,6 +528,9 @@ def _candidate_embedded_python_snippets(
     *,
     include_full_source: bool = False,
 ) -> list[_EmbeddedPythonCandidate]:
+    if _stable_class_shadow(bounded):
+        span = (0, len(bounded))
+        return [(bounded, span, (span,))]
     candidates: list[_EmbeddedPythonCandidate] = []
     bounded_view = memoryview(bounded)
     block_spans: list[tuple[int, int]] = []
@@ -8908,6 +8925,8 @@ def _append_single_window_prefix_context_windows(
 
 def _embedded_python_extraction_windows(data: bytes) -> list[tuple[bytes, bool]]:
     """Build analysis windows, preserving the first copy of each exact window."""
+    if _stable_class_shadow(data):
+        return [(data, True)]
     windows = _embedded_python_scan_windows(data)
     if len(windows) == 1:
         extraction_windows = [(windows[0], False), *_contextual_priority_framed_windows(windows[0])]
@@ -14267,18 +14286,6 @@ class JITScriptDetector:
             try:
                 if _is_span_inside_parsed_spans(span, parsed_snippet_spans):
                     continue
-                # A class marker can split a parsed module from its leading
-                # name bindings. Keep the preamble for a contiguous suffix.
-                if (
-                    bounded_builtin_calls is not None
-                    and 0 < span[0] < span[1] == len(bounded) <= _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES
-                    and match.startswith(b"class ")
-                    and real_ranges == (span,)
-                    and _stable_class_shadow(bounded_tree)
-                ):
-                    match = bounded
-                    span = (0, len(bounded))
-                    real_ranges = (span,)
                 code_str, byte_offsets = _decode_utf8_with_byte_offsets(match)
                 parsed_snippet = _parse_embedded_python_snippet(code_str)
                 if parsed_snippet is None or parsed_snippet[1] < len(code_str):

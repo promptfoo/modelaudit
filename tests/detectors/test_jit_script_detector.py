@@ -49,6 +49,9 @@ def test_alternative_callees_share_argument_evaluation_but_not_mutations(
     ("prefix", "after", "risk"),
     [
         ("eval = len", "", False),
+        ("saved = eval; eval = len", "", False),
+        ("saved = eval\neval = len", "", False),
+        ("len = eval; eval = len", "", True),
         ("eval = eval", "", True),
         ("eval = len", "del eval", True),
         ("eval=len", "globals().pop('eval')", True),
