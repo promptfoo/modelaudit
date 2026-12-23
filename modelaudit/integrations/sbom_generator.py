@@ -517,6 +517,16 @@ def _is_location_in_file(location: Any, path: str) -> bool:
     )
 
 
+def _reported_source(location: str, details: Any, sources: frozenset[str]) -> str | None:
+    """Prefer the outer archive over a member, ignoring stale or unrelated metadata."""
+    if isinstance(details, Mapping):
+        for key in ("archive_source", "pickle_source"):
+            source = details.get(key)
+            if type(source) is str and source in sources and _is_location_in_file(location, source):
+                return source
+    return None
+
+
 def _calculate_risk_score(
     path: str,
     issues: Iterable[Issue | Mapping[str, Any]],
@@ -544,11 +554,8 @@ def _calculate_risk_score(
             if location != path and not _is_location_in_file(location, path):
                 continue
         if owners is not None and type(location) is str:
-            details = issue.details if typed else issue.get("details")
-            source = details.get("pickle_source") if isinstance(details, Mapping) else None
-            # A displayed position can itself be another filename. Use the producer
-            # source only if it exists in this inventory and agrees with the location.
-            if type(source) is str and source in sources and _is_location_in_file(location, source):
+            source = _reported_source(location, issue.details if typed else issue.get("details"), sources)
+            if source is not None:
                 if path != source:
                     continue
             elif owners.setdefault(location, len(path)) > len(path):

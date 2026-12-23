@@ -65,5 +65,6 @@ def rewrite_nested_member(
         finding.location = rewrite_extracted_member_location(
             finding.location, extracted_path, archive_location, preserve_non_delimited_suffix=False
         )
+        finding.details["archive_source"] = archive_path
         child = finding.details.get(entry_key)
         finding.details[entry_key] = f"{member_name}:{child}" if isinstance(child, str) and child else member_name

@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import time
+import zipfile
 from collections import ChainMap, UserDict, UserString
 from collections.abc import Iterator
 from contextlib import nullcontext
@@ -1134,6 +1135,17 @@ def test_sbom_scores_findings_located_inside_the_file(tmp_path: Path, legacy: bo
         str(sibling): "0",
     }
 
+    bundle = tmp_path / "bundle.zip"
+    with zipfile.ZipFile(bundle, "w") as z:
+        z.write(malicious, "weights.pkl")
+    scanned = scan_model_directory_or_file(str(bundle), cache_enabled=False)
+    # An inventory may contain a literal filename matching the ZIP member location.
+    collision = f"{bundle}:weights.pkl"
+    assert _sbom_property_values([str(bundle), collision], scanned, legacy, "risk_score") == {
+        str(bundle): "5",
+        collision: "0",
+    }
+
     # The names of other files can start with the name of this one.
     archive, bare, other = "s3://example/a.zip", "s3://example/model", "s3://example/model (1).pkl"
     locations = [f"{archive}:data.pkl (pos 3)", f"{archive} (nested raw pickle at pos 9) (pos 4)", f"{other} (pos 1)"]
@@ -1155,7 +1167,10 @@ def test_sbom_disambiguates_identical_display_locations_per_finding(legacy: bool
     result = _scan_result(
         issues=[
             Issue(
-                message="position", location=sibling, severity=IssueSeverity.CRITICAL, details={"pickle_source": source}
+                message="position",
+                location=sibling,
+                severity=IssueSeverity.CRITICAL,
+                details={"pickle_source": source, "archive_source": unrelated},
             ),
             Issue(message="literal", location=sibling, severity=IssueSeverity.WARNING),
             Issue(
