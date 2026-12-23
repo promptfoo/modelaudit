@@ -404,7 +404,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._declared_methods: list[set[_Method]] = [set()]
         self._method_scopes = [(0, 0)]
         self._method_writes: dict[str, set[str]] = {}
-        self._implicit_writers: dict[int, list[str]] = {}
+        self._implicit_writers: dict[int, list[tuple[str, bool]]] = {}
         self._fixed_writes: dict[int, str] = {}
         self._shadowed_builtins: set[str] = set()
         self.global_name_scopes: list[set[str]] = [set()]
@@ -3937,6 +3937,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             name = target.attr if isinstance(target, ast.Attribute) else self._constant_string(target.slice)
             if self._bind_namespace_value(target.value, name, resolved):
                 return
+        # Even existing instances can dispatch through a newly installed
+        # special method without an explicit call.
+        if (
+            resolved.summary
+            and isinstance(target, ast.Attribute)
+            and target.attr.startswith("__")
+            and target.attr.endswith("__")
+            and self._reserve_index_work(len(resolved.summary[2]))
+        ):
+            for fid, _ in resolved.summary[2]:
+                self._guard_method_writes(fid, implicit=True)
         helper = binding[6]
         if isinstance(target, ast.Attribute) and not (
             isinstance(rhs, ast.Name) and rhs.id == helper and self._is_unshadowed_name(rhs.id)
@@ -4717,31 +4728,31 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             for name in nonlocal_names
             if name in self.alias_scopes[-1]
         )
-        if self.scope_kinds[-2] == "class":
-            global_writes = self._definition_scopes[-1].writes
-            global_writes.update(name for _, name, _ in effects)
-            if global_writes:
-                self._method_writes[function_id] = global_writes
-                if len(global_writes) == 1 and len(node.body) <= 3 and not node.decorator_list:
-                    body = node.body
-                    if isinstance(body[-1], ast.Return) and isinstance(body[-1].value, ast.Constant):
-                        body = body[:-1]
-                    match body:
-                        case [
-                            ast.Global() | ast.Nonlocal(),
-                            ast.Assign(targets=[ast.Name()], value=ast.Name(id=helper)),
-                        ]:
-                            self._fixed_writes[id(node)] = helper
-                        case [
-                            ast.Expr(
-                                value=ast.Call(
-                                    func=ast.Attribute(value=owner, attr="__setitem__"),
-                                    args=[ast.Constant(), ast.Name(id=helper)],
-                                    keywords=[],
-                                )
+        # A plain function can also be installed as a method.
+        global_writes = self._definition_scopes[-1].writes
+        global_writes.update(name for _, name, _ in effects)
+        if global_writes:
+            self._method_writes[function_id] = global_writes
+            if len(global_writes) == 1 and len(node.body) <= 3 and not node.decorator_list:
+                body = node.body
+                if isinstance(body[-1], ast.Return) and isinstance(body[-1].value, ast.Constant):
+                    body = body[:-1]
+                match body:
+                    case [
+                        ast.Global() | ast.Nonlocal(),
+                        ast.Assign(targets=[ast.Name()], value=ast.Name(id=helper)),
+                    ]:
+                        self._fixed_writes[id(node)] = helper
+                    case [
+                        ast.Expr(
+                            value=ast.Call(
+                                func=ast.Attribute(value=owner, attr="__setitem__"),
+                                args=[ast.Constant(), ast.Name(id=helper)],
+                                keywords=[],
                             )
-                        ] if self._is_module_namespace(owner):
-                            self._fixed_writes[id(node)] = helper
+                        )
+                    ] if self._is_module_namespace(owner):
+                        self._fixed_writes[id(node)] = helper
         self._finish_definition()
         self.function_nodes[function_id] = node
         self.function_summary_scopes[-1][node.name] = (effects, return_binding, ((function_id, 0),))
@@ -5131,7 +5142,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 else:
                     terminal = self._visit_statements(function_node.body)
                     returned = terminal.value if isinstance(terminal, ast.Return) else None
-                self._guard_method_writes(function_id)
+                if self._method_scopes[-1][1] or isinstance(node.func, ast.Attribute):
+                    self._guard_method_writes(function_id)
                 owner = returned.func if isinstance(returned, ast.Call) else returned
                 if (
                     self.limits is not None
@@ -5498,7 +5510,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if summary and key[0].startswith("__") and key[0].endswith("__"):
                 for fid, _ in summary[2]:
                     if fid in self._method_writes:
-                        self._implicit_writers.setdefault(id(node), []).append(fid)
+                        deferred = key[0] not in {"__init__", "__new__"}
+                        self._implicit_writers.setdefault(id(node), []).append((fid, deferred))
             if opaque and summary:
                 # Keep possible callbacks without writing through ambiguous getters.
                 wrapped = tuple(
@@ -7104,8 +7117,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # Python can invoke special methods without a visible method call.
         writers = self._implicit_writers.get(identity)
         if writers and self._reserve_index_work(len(writers)):
-            for fid in writers:
-                self._guard_method_writes(fid, implicit=True)
+            for fid, deferred in writers:
+                self._guard_method_writes(fid, implicit=deferred)
 
     def _guard_method_writes(self, fid: str, *, implicit: bool = False) -> None:
         for name in self._method_writes.get(fid, ()):
@@ -7115,17 +7128,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             helper = self._fixed_writes.get(id(method))
             if helper and isinstance(method, ast.FunctionDef) and isinstance(method.body[0], ast.Nonlocal):
                 # The receiver's lexical cell need not match the module or caller.
-                if method.name == "__init__" and any(
-                    method in methods and self._same_builtin(name, helper, i)
-                    for i, methods in enumerate(self._declared_methods)
+                if (
+                    not implicit
+                    and method.name == "__init__"
+                    and any(
+                        method in methods and self._same_builtin(name, helper, i)
+                        for i, methods in enumerate(self._declared_methods)
+                    )
                 ):
                     continue
                 helper = None
-            if (
-                implicit
-                and getattr(method, "name", None) not in {"__init__", "__new__"}
-                and self._snapshot_definition_write(0)
-            ):
+            if implicit and self._snapshot_definition_write(0):
                 # The instance can trigger a later write even after a definite assignment.
                 markers = self.container_identity_scopes[0]
                 key = f"<implicit:{name}>"
