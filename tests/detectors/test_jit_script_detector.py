@@ -9746,6 +9746,7 @@ class TestJITScriptDetector:
             "box.__class__ = Other",
             "alias = box; setattr(alias, '__class__', Other)",
             "Box.__getattribute__ = lambda self, key: [len]",
+            "[Box][0].__getattribute__ = lambda self, key: [len]",
             "alias = Box; setattr(alias, '__getattribute__', lambda self, key: [len])",
         ],
     )
@@ -9781,6 +9782,7 @@ class TestJITScriptDetector:
         "change",
         [
             "class Box(Base): pass\nbox = Box(); Box.__bases__ = (Other,)",
+            "class Box(Base): pass\nbox = Box(); [Box][0].__bases__ = (Other,)",
             "class Box(Other):\n    @property\n    def child(self): return q\nbox = Box(); delattr(Box, 'child')",
             "class Box(Base): pass\nbox = Box(); Box.child = [len]",
         ],
