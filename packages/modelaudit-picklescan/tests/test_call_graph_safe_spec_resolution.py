@@ -1540,8 +1540,9 @@ def test_shared_cache_refreshes_when_path_importer_semantics_change(
     cache_transition: str,
 ) -> None:
     module, name = "fractions", "Fraction"
-    stdlib_path = sysconfig.get_path("stdlib")
-    assert stdlib_path is not None
+    # Match the path used by loaded stdlib dependencies. Homebrew's sysconfig
+    # can expose a different symlink spelling that looks like a shadowed source.
+    stdlib_path = str(Path(ast.__file__).parent)
     calls: list[str] = []
     evil_entry = str(Path(stdlib_path) / "later-shared-cache-evil-importer")
     importer_cache: dict[Any, Any] = dict(sys.path_importer_cache)

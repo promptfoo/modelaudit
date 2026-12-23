@@ -11,7 +11,6 @@ import py_compile
 import sys
 from collections.abc import Iterator
 from dataclasses import replace
-from importlib.metadata import PathDistribution
 from importlib.util import cache_from_source
 from pathlib import Path
 from typing import Any
@@ -262,7 +261,7 @@ def test_legacy_rebuild_rejects_alternate_bytecode(
     monkeypatch.setattr(picklescan_api, "import_only_module_requires_origin_review", lambda *_: False)
     monkeypatch.setattr(picklescan_api, "module_is_loaded_without_import_hooks", lambda _: False)
     monkeypatch.setattr(picklescan_api, "_torch_and_utils_origins_without_imports", lambda: tuple(map(str, sources)))
-    monkeypatch.setattr(picklescan_api.importlib_metadata, "distribution", lambda _: PathDistribution(info))
+    monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.setattr(sys, "pycache_prefix", str(tmp_path / "cache"))
     assert picklescan_api._verified_legacy_rebuild_origin()
     alternate = tmp_path / "alternate.py"
