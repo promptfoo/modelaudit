@@ -382,6 +382,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         ] = {}
         self._ambiguous_returns: set[str] = set()
         self._replaced_properties: set[str] = set()
+        self._uncertain_descriptors: set[str] = set()
         self._property_builtin_rebound = False
         self.return_binding_stack: list[list[_BuiltinAliasBinding]] = []
         self.yield_binding_stack: list[list[_BuiltinAliasBinding]] = []
@@ -675,6 +676,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             for index in self._visible_scope_indexes(node.id):
                 return self._first_marker_value(index, marker_prefix)
             return None
+        if isinstance(node, ast.Call) and not node.args and self._is_module_namespace(node):
+            return "globals()"
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == "__delattr__"
+            and self._is_builtin_helper(node.value, "object")
+        ):
+            return "object.__delattr__"
         if isinstance(node, ast.Attribute) and node.attr == "__getitem__":
             owner = self._resolve_builtin_helper(node.value)
             if owner in {"list", "tuple"}:
@@ -967,7 +976,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             fid.startswith("property:") and fid not in self._replaced_properties for fid, _ in summary[2]
         ):
             override = ast.Attribute(value=node.value, attr="__getattribute__", ctx=ast.Load())
-            if self._function_summary_for_node(override) is None:
+            escaped = isinstance(node.value, ast.Name) and self._instance_escaped(node.value.id)
+            if not escaped and self._function_summary_for_node(override) is None:
                 return summary
         if any(fid.startswith(("property:", "wrapped_property:")) for fid, _ in summary[2]):
             # A stack or branch may have replaced the descriptor. Applying its
@@ -1212,6 +1222,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         for index in self._visible_scope_indexes():
             container = self.container_alias_scopes[index].get(synthetic_name)
             if container is not None:
+                if self._instance_escaped(root_name):
+                    if self.limits is not None:
+                        self.limits.add(_UNRESOLVED_PROPERTY_REASON)
+                    return {}
                 return container
             if root_name in self.alias_scopes[index]:
                 return {}
@@ -1480,6 +1494,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if isinstance(node, ast.Dict):
             return self._mapping_identity(*self._mapping_changes(node))
         if isinstance(node, ast.Attribute) and (key := self._attribute_alias_key(node)):
+            if self._instance_escaped(key[0]):
+                return None
             for scope in self._visible_scope_indexes(key[0]):
                 return self.container_identity_scopes[scope].get(self._attribute_container_name(key))
         if isinstance(node, ast.Await):
@@ -2495,6 +2511,26 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return (*root, attribute_name) if root is not None else None
         return None
 
+    def _is_module_namespace(self, node: ast.AST) -> bool:
+        if isinstance(node, ast.Name):
+            marker = self._operator_helper_marker_prefix(node.id) + "globals()"
+            for index in self._visible_scope_indexes(node.id):
+                aliases = self.builtins_module_aliases[index]
+                return marker in aliases or node.id in aliases
+            return node.id in _BUILTINS_MODULE_NAMES
+        if isinstance(node, ast.Attribute) and node.attr == "__dict__":
+            return self._is_builtins_module(node.value)
+        if not isinstance(node, ast.Call) or node.keywords or not isinstance(node.func, (ast.Name, ast.Attribute)):
+            return False
+        if node.args:
+            return (
+                len(node.args) == 1
+                and self._is_builtins_module(node.args[0])
+                and self._is_builtin_helper(node.func, "vars")
+            )
+        helper = self._resolve_builtin_helper(node.func)
+        return helper == "globals" or (self.scope_kinds[-1] == "module" and helper in {"locals", "vars"})
+
     def _runtime_global_target_name(self, node: ast.Subscript) -> str | None:
         if (
             isinstance(node.value, ast.Call)
@@ -3032,7 +3068,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             or self._reserve_index_work(len(self.builtins_module_aliases[scope_index]) + 1)
         ):
             self.builtins_module_aliases[scope_index].add(f"{builtin_helper_prefix}{builtin_helper}")
-        if operator_helper is not None:
+        if operator_helper is not None and (
+            operator_helper != "globals()"
+            or self._reserve_index_work(len(self.builtins_module_aliases[scope_index]) + 1)
+        ):
             self.builtins_module_aliases[scope_index].add(f"{operator_helper_prefix}{operator_helper}")
         attribute_aliases = self.attribute_alias_scopes[scope_index]
         for key in tuple(attribute_aliases):
@@ -3124,6 +3163,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.visit(target.value)
             attribute_key = self._attribute_alias_key(target)
             if attribute_key is not None:
+                self._invalidate_instance_slots(target.value)
                 self._bind_attribute_key(attribute_key, None)
         elif isinstance(target, ast.Subscript):
             target = self._subscript_destination(target)
@@ -3186,7 +3226,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         elif isinstance(target, ast.Attribute):
             attribute_key = self._attribute_alias_key(target)
             if attribute_key is not None:
+                if target.attr in {"list", "tuple"} and self._is_builtins_module(target.value):
+                    self._invalidate_namespace_descriptor(target.attr)
                 if isinstance(target.value, ast.Name):
+                    if target.attr in {"__dict__", "__class__"}:
+                        self._invalidate_instance_slots(target.value)
                     self._replace_instance_slot(target.value.id, target.attr, container_identity, container_aliases)
                 self._bind_attribute_key(
                     attribute_key,
@@ -3205,6 +3249,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 target = ast.Subscript(value=receiver, slice=target.slice, ctx=target.ctx)
             attribute_key = self._attribute_dictionary_target_key(target)
             runtime_global_name = self._runtime_global_target_name(target)
+            if runtime_global_name is None and self._is_module_namespace(target.value):
+                self._invalidate_namespace_descriptor(self._constant_string(target.slice))
             if attribute_key is not None:
                 self.attribute_alias_scopes[scope_index][attribute_key] = builtin
             elif runtime_global_name is not None:
@@ -4817,6 +4863,25 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.container_identity_scopes[scope][name] = identity
             self.container_alias_scopes[scope][name] = aliases
 
+    def _instance_escaped(self, name: str) -> bool:
+        identity = self._lookup_container_identity(name)
+        return (
+            identity in self._instance_identities
+            and f"<escaped-instance:{identity}>" in self.container_identity_scopes[0]
+        )
+
+    def _invalidate_instance_slots(self, owner: ast.AST) -> None:
+        if not isinstance(owner, ast.Name):
+            return
+        instance = self._lookup_container_identity(owner.id)
+        if instance is None or instance not in self._instance_identities:
+            return
+        # A function argument may retain the instance ID without its slots.
+        # Deletion can reveal a class attribute. Keep the original list alive,
+        # but stop trusting this instance's slot snapshots through every alias.
+        if self._snapshot_definition_write(instance):
+            self.container_identity_scopes[0][f"<escaped-instance:{instance}>"] = instance
+
     def _replace_instance_slot(
         self, owner: str, attr: str, identity: int | None, aliases: _ContainerAliases | None
     ) -> None:
@@ -5912,7 +5977,27 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         target: ast.AST | None = None
         name_node: ast.AST | None = None
         value: ast.AST | None = None
-        is_builtin_setattr = self._is_builtin_helper(node.func, "setattr")
+        helper = self._resolve_builtin_helper(node.func)
+        if (helper == "vars" and len(node.args) == 1) or (
+            len(node.args) == 2
+            and (
+                helper == "delattr"
+                or (
+                    isinstance(node.func, ast.Name) and self._resolve_operator_helper(node.func) == "object.__delattr__"
+                )
+            )
+        ):
+            self._invalidate_instance_slots(node.args[0])
+        elif isinstance(node.func, ast.Attribute) and node.func.attr == "__getattribute__" and node.args:
+            if "__dict__" in self._constant_strings(node.args[-1]):
+                owner = node.args[0] if len(node.args) == 2 else node.func.value
+                self._invalidate_instance_slots(owner)
+        elif isinstance(node.func, ast.Attribute) and node.func.attr in {"__delattr__", "__setattr__"}:
+            if node.func.attr == "__delattr__" and len(node.args) == 2:
+                self._invalidate_instance_slots(node.args[0])
+            elif node.args:
+                self._invalidate_instance_slots(node.func.value)
+        is_builtin_setattr = helper == "setattr"
         is_object_setattr = (
             isinstance(node.func, ast.Attribute)
             and node.func.attr == "__setattr__"
@@ -5924,7 +6009,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return
         target_key = self._attribute_alias_key(target)
         if target_key is not None:
-            for attribute_name in self._constant_strings(name_node):
+            names = self._constant_strings(name_node)
+            if len(names) != 1 or names & {"__dict__", "__class__"}:
+                self._invalidate_instance_slots(target)
+            for attribute_name in names:
                 if (
                     isinstance(target, ast.Name)
                     and self._lookup_container_identity(target.id) in self._instance_identities
@@ -6052,7 +6140,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     _CONTAINER_WRITES = _LIST_WRITES | _MAPPING_WRITES
     _CONTAINER_CALLS = _CONTAINER_WRITES | _MAPPING_READS
 
+    _INSTANCE_ESCAPES = frozenset({"__dict__", "__delattr__", "__setattr__"})
+
     def _escaped_container_method(self, owner: ast.expr, methods: set[str]) -> None:
+        if methods & self._INSTANCE_ESCAPES:
+            self._invalidate_instance_slots(owner)
+        if methods & self._MAPPING_WRITES and self._is_module_namespace(owner):
+            self._invalidate_namespace_descriptor(None)
         if not methods & self._CONTAINER_WRITES and "__getitem__" not in methods:
             return
         identity = self._container_expression_identity(owner)
@@ -6088,7 +6182,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if (result := self._evaluated_calls[-1].pop(call, None)) and result.returned_sequence is not None:
                 self._evaluated_calls[-1][node] = result
                 self._evaluated_callables[-1][node] = _EvaluatedCallable(None, None)
-        if isinstance(node.ctx, ast.Load) and (node.attr in self._CONTAINER_WRITES or node.attr == "__getitem__"):
+        if isinstance(node.ctx, ast.Load) and (
+            node.attr in self._CONTAINER_WRITES or node.attr in self._INSTANCE_ESCAPES or node.attr == "__getitem__"
+        ):
             self._escaped_container_method(node.value, {node.attr})
 
     def _invalidate_mapping(self, identity: int) -> None:
@@ -6275,6 +6371,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         child = children.get(key)
         if child is None:
             return
+        if descriptor in self._uncertain_descriptors:
+            # An escaped namespace setter may have replaced the descriptor.
+            # Projecting a live child here could erase a proven callback.
+            if self.limits is not None:
+                self.limits.add(_INDIRECT_GETITEM_REASON)
+            return
         # Project one indexed slot without re-visiting literal elements.
         # Charge retained paths as we would for q[i].
         slot = self._container_child_binding(
@@ -6388,6 +6490,55 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._replace_container_identity_contents(identity, updated[2], updated[3])
         self._reposition_children(identity, parts)
         return True
+
+    def _invalidate_namespace_descriptor(self, name: str | None) -> None:
+        if name is None:
+            self._uncertain_descriptors.update(("list", "tuple"))
+            return
+        # Check the module scope directly, even when a local name shadows it.
+        markers = self.builtins_module_aliases[0]
+        for descriptor in ("list", "tuple"):
+            if (
+                name == descriptor
+                or self._builtin_helper_marker_prefix(name) + descriptor in markers
+                or self._operator_helper_marker_prefix(name) + descriptor + ".__getitem__" in markers
+            ):
+                self._uncertain_descriptors.add(descriptor)
+
+    def _check_namespace_descriptor_writes(self, node: ast.Call) -> None:
+        if node.args and self._is_module_namespace(node.args[0]):
+            helper = self._resolve_builtin_helper(node.func)
+            if helper == "setattr" and len(node.args) == 3:
+                self._invalidate_namespace_descriptor(self._constant_string(node.args[1]))
+            elif helper not in {"len", "print", "dict", "list", "tuple", "type", "isinstance", "vars", "getattr"}:
+                # The namespace can escape to another writer such as operator.setitem.
+                self._invalidate_namespace_descriptor(None)
+        if not (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in self._MAPPING_WRITES
+            and self._is_module_namespace(node.func.value)
+        ):
+            return
+        if node.func.attr == "__setitem__" and len(node.args) == 2:
+            name = self._constant_string(node.args[0])
+            if (
+                name in {"list", "tuple"}
+                and isinstance(node.args[1], ast.Name)
+                and self._is_builtin_helper(node.args[1], name)
+            ):
+                return
+            self._invalidate_namespace_descriptor(name)
+        elif node.func.attr == "update":
+            for argument in node.args:
+                if isinstance(argument, ast.Dict):
+                    for key in argument.keys:
+                        self._invalidate_namespace_descriptor(self._constant_string(key) if key is not None else None)
+                else:
+                    self._invalidate_namespace_descriptor(None)
+            for keyword in node.keywords:
+                self._invalidate_namespace_descriptor(keyword.arg)
+        else:
+            self._invalidate_namespace_descriptor(None)
 
     def _bind_runtime_namespace_update_call(self, node: ast.Call) -> None:
         if (
@@ -6558,6 +6709,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if descriptor is not None and call_target is not None:
             self._save_sequence_child(node, call_target, node.args[1], descriptor)
         self._bind_container_call(node, call_target)
+        self._check_namespace_descriptor_writes(node)
         self._bind_runtime_namespace_update_call(node)
 
     def visit_BinOp(self, node: ast.BinOp) -> None:

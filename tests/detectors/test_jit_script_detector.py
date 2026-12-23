@@ -9499,6 +9499,50 @@ class TestJITScriptDetector:
     def test_invalid_descriptor_or_index_does_not_select_a_child(self, source: str) -> None:
         assert not JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source + "; child[0]('0')"))
 
+    @pytest.mark.parametrize(
+        "write",
+        [
+            "vars().__setitem__('list', Fake)",
+            "locals().__setitem__('list', Fake)",
+            "ns = globals(); ns['list'] = Fake",
+            "namespace = vars(); namespace.update(list=Fake)",
+            "import operator; operator.setitem(globals(), 'list', Fake)",
+            "put = vars().__setitem__; put('list', Fake)",
+            "vars().__setitem__(unknown_key, Fake)",
+            "vars().update(mapping)",
+            "import builtins; builtins.list = Fake",
+            "import builtins; setattr(builtins, 'list', Fake)",
+            "import builtins; vars(builtins)['list'] = Fake",
+            "import builtins, operator; operator.setitem(vars(builtins), 'list', Fake)",
+            "import builtins; builtins.__dict__['list'] = Fake",
+        ],
+    )
+    def test_namespace_write_cannot_erase_callback_through_uncertain_descriptor(self, write: str) -> None:
+        source = (
+            "class Fake:\n    @staticmethod\n    def __getitem__(owner, key): return [len]\n"
+            f"q = [[eval]]; {write}; child = list.__getitem__(q, 0); child[0] = len; q[0][0]('0')"
+        )
+        findings = JITScriptDetector().scan_model(source.encode(), "pytorch")
+        assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in findings)
+        assert any(f.details.get("reason") == "jit_indirect_getitem" for f in findings)
+
+    @pytest.mark.parametrize(
+        ("write", "read"),
+        [
+            ("print(len(vars()))", "list.__getitem__(q, 0)"),
+            ("vars().__setitem__('other', len)", "list.__getitem__(q, 0)"),
+            ("vars().__setitem__('list', list)", "list.__getitem__(q, 0)"),
+            ("ns = vars(); ns = {}; ns['list'] = len", "list.__getitem__(q, 0)"),
+            ("vars = dict; vars().__setitem__('list', len)", "list.__getitem__(q, 0)"),
+            ("vars().update(mapping)", "q.__getitem__(0)"),
+        ],
+    )
+    def test_namespace_guard_only_affects_uncertain_descriptors(self, write: str, read: str) -> None:
+        source = f"q = [[eval]]; {write}; child = {read}; child[0] = len; q[0][0]('0')"
+        limits: set[str] = set()
+        assert not JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+        assert not limits
+
     def test_sequence_getitem_keeps_the_selected_object_after_replacement(self) -> None:
         source = b"q = [[eval]]; child = list.__getitem__(q, 0); q[0] = [len]; "
         _assert_eval_builtin_detected(source + b"child[0]('0')")
@@ -9563,6 +9607,7 @@ class TestJITScriptDetector:
             "setattr(alias, 'slots', replacement)",
             "\ndef replace(): alias.slots = replacement\nreplace()",
             "alias.slots = replacement\ndef unused(): box.slots = q",
+            "alias.slots = replacement\ndef unused(): delattr(box, 'slots')",
         ],
     )
     def test_property_replacement_follows_instance_not_shared_container(self, write: str) -> None:
@@ -9589,6 +9634,47 @@ class TestJITScriptDetector:
                     {"eval"} if callback == "eval" else set()
                 )
                 assert not limits
+
+    @pytest.mark.parametrize(
+        "remove",
+        [
+            "del alias.slots",
+            "def clear(b): del b.slots\nclear(alias)",
+            "delattr(alias, 'slots')",
+            "erase = delattr; erase(alias, 'slots')",
+            "object.__delattr__(alias, 'slots')",
+            "erase = object.__delattr__; erase(alias, 'slots')",
+            "alias.__getattribute__('__dict__').clear()",
+            "object.__getattribute__(alias, '__dict__').clear()",
+            "alias.__delattr__('slots')",
+            "erase = alias.__delattr__; erase('slots')",
+            "vars(alias).pop('slots')",
+            "ns = alias.__dict__; del ns['slots']",
+            "getattr(alias, '__dict__').clear()",
+            "alias.__dict__ = {}",
+            "setattr(alias, '__dict__', {})",
+            "alias.__setattr__('slots', [len])",
+            "setattr(alias, unknown, [len])",
+        ],
+    )
+    @pytest.mark.parametrize("access", ["child", "slots"])
+    def test_property_cannot_reuse_a_deleted_or_escaped_instance_slot(self, remove: str, access: str) -> None:
+        source = (
+            "class Box:\n"
+            "    slots = [len]\n"
+            "    def __init__(self, slots): self.slots = slots\n"
+            "    @property\n"
+            "    def child(self): return self.slots\n"
+            "q = [eval]; box = Box(q); alias = box; other = Box(q)\n"
+            f"{remove}\n"
+        )
+        for name in ("box", "other"):
+            limits: set[str] = set()
+            tree = ast.parse(source + f"{name}.{access}[0] = len; q[0]('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
+                {"eval"} if name == "box" else set()
+            )
+            assert limits == ({"jit_unresolved_property"} if name == "box" else set())
 
     @pytest.mark.parametrize("access", ["Box().child", "box.child", "[box.child][0]", "box.child.__call__"])
     def test_scalar_property_uses_current_global_binding(self, access: str) -> None:
