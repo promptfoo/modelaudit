@@ -1035,6 +1035,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if (
                 source
                 and source.id in self.defined_names[0]
+                and not self._global_rebound(source.id)
                 and self._reserve_index_work(len(self.builtins_module_aliases[0]))
                 and self._resolve_builtin_helper(source) in _PYTHON_BUILTIN_NAMES
             ):
@@ -1103,9 +1104,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if isinstance(item, ast.Name) and item.id in uncaptured:
                 return False
             if (isinstance(item, ast.Attribute) and f".{item.attr}" in self._replaced_properties) or (
-                isinstance(item, ast.Name)
-                and item.id in self.alias_scopes[0]
-                and ("*" in self._uncertain_descriptors or f"<rebound:{item.id}>" in self.container_identity_scopes[0])
+                isinstance(item, ast.Name) and self._global_rebound(item.id)
             ):
                 if function_id.startswith("property:") and self.limits is not None:
                     self.limits.add(_UNRESOLVED_PROPERTY_REASON)
@@ -3305,6 +3304,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             or any(f"<instance:{owner.id}>" in self.defined_names[i] for i in self._visible_scope_indexes(owner.id))
         )
         if not instance and not self._is_class_name(owner):
+            # An unknown receiver can also be the current module. A later
+            # definite global assignment clears the rebound marker.
+            self._invalidate_module_binding(target.attr)
             # A helper or an indexed receiver can hide a class alias.
             if isinstance(owner, ast.Subscript) or self.active_function_calls:
                 member = "*" if target.attr in {"__getattribute__", "__bases__", "__class__"} else target.attr
@@ -6942,15 +6944,23 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             isinstance(item, ast.Name) and item.id in params for item in ast.walk(ret.value)
         )
 
-    def _invalidate_namespace_descriptor(self, name: str | None) -> None:
-        if name is None:
-            self._uncertain_descriptors.update(self._NAMESPACE_DESCRIPTORS, {"*"})
-            return
+    def _global_rebound(self, name: str) -> bool:
+        return name in self.alias_scopes[0] and (
+            "*" in self._uncertain_descriptors or f"<rebound:{name}>" in self.container_identity_scopes[0]
+        )
+
+    def _invalidate_module_binding(self, name: str) -> None:
         identity = self.container_identity_scopes[0].get(name)
         if name in self.alias_scopes[0] and self._snapshot_definition_write(identity or 0):
             self.container_identity_scopes[0][f"<rebound:{name}>"] = None
             if identity in self._literal_children:
                 self.container_identity_scopes[0][f"<namespace:{identity}>"] = None
+
+    def _invalidate_namespace_descriptor(self, name: str | None) -> None:
+        if name is None:
+            self._uncertain_descriptors.update(self._NAMESPACE_DESCRIPTORS, {"*"})
+            return
+        self._invalidate_module_binding(name)
         # Check the module scope directly, even when a local name shadows it.
         markers = self.builtins_module_aliases[0]
         if (
