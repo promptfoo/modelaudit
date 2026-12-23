@@ -4030,6 +4030,26 @@ def test_torch_package_factory_globals_remain_live(declaration: str, after: str)
     _assert_package_calls(nested + "\nbox = outer()" + tail, expected)
 
 
+@pytest.mark.parametrize(("before", "after"), [("", ""), ("eval=len", "del eval"), ("eval=len", "")])
+def test_torch_package_method_global_skips_factory_local(before: str, after: str) -> None:
+    source = (
+        f"{before}\ndef build():\n eval=len\n class C:\n"
+        "  def run(self): global eval; return eval('1+1')\n return C()\n"
+        f"c=build()\n{after}\nanswer=c.run()"
+    )
+    _assert_package_calls(source, {"eval"} if not before or after else set())
+
+
+def test_torch_package_sibling_methods_can_read_same_name_from_different_scopes() -> None:
+    source = (
+        "eval=len\ndef build():\n eval=len\n class C:\n"
+        "  def read(self): global eval; return eval\n"
+        "  def run(self): return eval('1+1')\n return C()\n"
+        "c=build()\ndel eval\nanswer=c.run()"
+    )
+    _assert_package_calls(source, set())
+
+
 @pytest.mark.parametrize(
     ("during", "unsafe"),
     [
@@ -4111,6 +4131,26 @@ def test_torch_package_method_can_replace_a_captured_cell_after_factory_exit() -
     high_risk_python_calls_in_source(source.encode(), builtin_limits=limits, package_has_peers=False)
     assert limits == {"jit_unresolved_method"}
     _assert_package_calls(source.replace("from builtins import eval", "eval=len"), set())
+
+
+@pytest.mark.parametrize(
+    ("mutation", "lookup"),
+    [
+        ("from builtins import getattr", "getattr(builtins,'eval')"),
+        ("from operator import getitem as getattr", "getattr([eval],0)"),
+    ],
+)
+def test_torch_package_method_can_replace_captured_resolver(mutation: str, lookup: str) -> None:
+    source = (
+        "import builtins\ndef build():\n getattr=lambda obj,key:len\n class C:\n"
+        f"  def enable(self):\n   nonlocal getattr\n   {mutation}\n"
+        f"  def run(self):return {lookup}('1+1')\n return C()\n"
+        "obj=build()\nobj.enable()\nanswer=obj.run()"
+    )
+    limits: set[str] = set()
+    high_risk_python_calls_in_source(source.encode(), builtin_limits=limits)
+    assert limits == {"jit_unresolved_method"}
+    _assert_package_calls(source.replace(mutation, "getattr=lambda obj,key:len"), set())
 
 
 def test_torch_package_method_replaces_captured_container() -> None:

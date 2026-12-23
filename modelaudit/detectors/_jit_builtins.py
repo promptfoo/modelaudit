@@ -437,6 +437,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.attribute_function_names: list[set[str]] = [set()]
         self.scope_kinds = ["module"]
         self._module_methods: set[_Method] = set()
+        self._method_globals: dict[ast.AST, set[str]] = {}
         self._method_scopes = [0]
         self.discarded_calls: set[ast.Call] = set()
         self.package_has_peers = False
@@ -516,6 +517,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._method_scopes[-1] = 0
         if bindings.nonlocal_names:
             self._nonlocal_names[len(self.scope_kinds) - 1] = bindings.nonlocal_names
+        if bindings.global_names and self.scope_kinds[-2] == "class":
+            self._method_globals[node] = bindings.global_names
         self.global_name_scopes[-1].update(bindings.global_names)
         for name in bindings.local_names:
             self._bind_name(name, None, defined=False)
@@ -571,18 +574,19 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _visible_scope_indexes(self, name: str | None = None) -> Iterator[int]:
         """Visit lexical scopes, stopping at the first binding when a name is given."""
         innermost = len(self.alias_scopes) - 1
+        module_boundary = self._method_scopes[-1]
         for index in range(innermost, -1, -1):
             if index != innermost and self.scope_kinds[index] == "class":
                 continue
+            if name in self.global_name_scopes[index]:
+                module_boundary = index
             if name is None:
                 yield index
             elif name in self.alias_scopes[index]:
                 # Pending global writes and synthetic attribute bindings can
                 # live in the caller's frame even for a module-level object.
-                if (
-                    0 < index < self._method_scopes[-1]
-                    and name not in self.global_name_scopes[index]
-                    and not name.startswith((self._ATTRIBUTE_FUNCTION_MARKER, self._ATTRIBUTE_CONTAINER_MARKER))
+                if 0 < index < module_boundary and not name.startswith(
+                    (self._ATTRIBUTE_FUNCTION_MARKER, self._ATTRIBUTE_CONTAINER_MARKER)
                 ):
                     continue
                 # A conditional module shadow still permits the implicit builtin.
@@ -3220,6 +3224,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         builtin: str | None,
         *,
         builtins_module: bool = False,
+        resolver_marker: str | None = None,
         container_aliases: dict[tuple[object, ...], str | None] | None = None,
         container_identity: int | None = None,
         constant_strings: set[str] | None = None,
@@ -3233,8 +3238,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # Methods and helpers can mutate the same factory cell after it escapes.
         if self._nonlocal_names and name in self._nonlocal_names.get(scope_index % len(self.scope_kinds), ()):
             slots = container_aliases or {}
-            if builtin or (
-                self._reserve_index_work(len(slots)) and not self.dangerous_builtins.isdisjoint(slots.values())
+            if (
+                builtin
+                or builtins_module
+                or resolver_marker
+                or callback_invoker
+                or operator_helper
+                or builtin_helper in {"getattr", "vars", "globals", "locals", "object", "next", "iter", "staticmethod"}
+                or (constant_strings and not self.dangerous_builtins.isdisjoint(constant_strings))
+                or (self._reserve_index_work(len(slots)) and not self.dangerous_builtins.isdisjoint(slots.values()))
             ):
                 for i in range(scope_index % len(self.scope_kinds) - 1, 0, -1):
                     if self.scope_kinds[i] == "function" and name in self.alias_scopes[i]:
@@ -3281,6 +3293,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.builtins_module_aliases[scope_index].update(
                 f"{constant_string_prefix}{value}" for value in constant_strings
             )
+        if resolver_marker:
+            self.builtins_module_aliases[scope_index].add(resolver_marker + name)
         if callback_invoker is not None:
             self.builtins_module_aliases[scope_index].add(callback + callback_invoker)
         markers = self.builtins_module_aliases[scope_index]
@@ -4378,11 +4392,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
             local_name = alias.asname or alias.name.split(".", maxsplit=1)[0]
-            self._bind_name(local_name, None, builtins_module=alias.name in _BUILTINS_MODULE_NAMES)
-            if alias.name == "functools":
-                self.builtins_module_aliases[-1].add(f"{self._FUNCTOOLS_MODULE_MARKER}{local_name}")
-            elif alias.name == "operator":
-                self.builtins_module_aliases[-1].add(f"{self._OPERATOR_MODULE_MARKER}{local_name}")
+            markers = {"functools": self._FUNCTOOLS_MODULE_MARKER, "operator": self._OPERATOR_MODULE_MARKER}
+            self._bind_name(
+                local_name,
+                None,
+                builtins_module=alias.name in _BUILTINS_MODULE_NAMES,
+                resolver_marker=markers.get(alias.name),
+            )
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         if node.level and self.work.package_nodes:
@@ -4424,13 +4440,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         if node.module == "functools" and alias.name == "reduce"
                         else None
                     ),
+                    operator_helper=alias.name
+                    if node.module == "operator" and alias.name in {"attrgetter", "getitem", "methodcaller"}
+                    else None,
+                    resolver_marker=self._FUNCTOOLS_PARTIAL_MARKER
+                    if node.module == "functools" and alias.name == "partial"
+                    else None,
                 )
-                if node.module == "functools" and alias.name == "partial":
-                    self.builtins_module_aliases[-1].add(f"{self._FUNCTOOLS_PARTIAL_MARKER}{local_name}")
-                if node.module == "operator" and alias.name in {"attrgetter", "getitem", "methodcaller"}:
-                    self.builtins_module_aliases[-1].add(
-                        f"{self._operator_helper_marker_prefix(local_name)}{alias.name}"
-                    )
 
     def visit_UnaryOp(self, node: ast.UnaryOp) -> None:
         operand: ast.expr = node.operand
@@ -5498,6 +5514,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         changed_cells = self._changed_cells.pop(scope, set())
         for index, context in enumerate(classes):
             methods, aliases, names, cells, global_reads = context
+            names.update(global_reads if not scope else global_reads & self.global_name_scopes[scope])
             changed = {name for name in names if name in writes}
             if self.scope_kinds[scope] != "class" and any(writes[name].classes > index for name in changed):
                 if self.limits is not None and any(
@@ -5516,12 +5533,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if self.scope_kinds[scope] == "function":
                     # A global declaration skips every enclosing function frame.
                     global_reads.update(names & self.global_name_scopes[scope])
-                    local = names.intersection(self.alias_scopes[scope]) - global_reads
+                    names.difference_update(self.global_name_scopes[scope])
+                    local = names.intersection(self.alias_scopes[scope])
                 if self.limits is not None and not local.isdisjoint(changed_cells):
                     self.limits.add(_UNRESOLVED_METHOD_REASON)
                 names.difference_update(local)
                 cost = len(local) * (len(self.builtins_module_aliases[scope]) + len(self.attribute_alias_scopes[scope]))
-                if names and self._reserve_index_work(cost + len(names)):
+                if (names or global_reads) and self._reserve_index_work(cost + len(names) + len(global_reads)):
                     cells.update((name, self._binding_from_name(name, scope)) for name in local)
                     self._late_methods.setdefault(scope - 1, []).append(context)
 
@@ -5665,17 +5683,20 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 aliases.setdefault((name,), builtin)
                 aliases.setdefault(("__class__", name), builtin)
         if retained and not self._checking_methods:
-            names = {
-                ref.id
-                for method in retained
-                for stmt in method.body
-                for ref in ast.walk(stmt)
-                if isinstance(ref, ast.Name) and isinstance(ref.ctx, ast.Load)
-            }
-            optional = (names & _PYTHON_BUILTIN_NAMES & self.alias_scopes[0].keys()) - self.defined_names[0]
+            names: set[str] = set()
+            global_reads: set[str] = set()
+            for method in retained:
+                declared = self._method_globals.get(method, ())
+                for stmt in method.body:
+                    for ref in ast.walk(stmt):
+                        if isinstance(ref, ast.Name) and isinstance(ref.ctx, ast.Load):
+                            (global_reads if ref.id in declared else names).add(ref.id)
+            optional = (
+                (names | global_reads) & _PYTHON_BUILTIN_NAMES & self.alias_scopes[0].keys()
+            ) - self.defined_names[0]
             self._check_receiver_calls(retained, aliases, rebound=bool(optional))
-            if self._reserve_index_work(1 + len(names) + len(aliases)):
-                context = _LateClass(retained, aliases, names, {}, set())
+            if self._reserve_index_work(1 + len(names) + len(global_reads) + len(aliases)):
+                context = _LateClass(retained, aliases, names, {}, global_reads)
                 self._late_methods.setdefault(len(self.scope_kinds) - 1, []).append(context)
         instance_attributes, instance_containers = (
             self._instance_bindings_from_constructor(initializer)
