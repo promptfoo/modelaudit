@@ -443,6 +443,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._module: ast.Module | None = None
         self._method_aliases: dict[_Method, dict[tuple[str, ...], str]] = {}
         self._read_methods: set[str] = set()
+        self._nonlocal_names: dict[int, set[str]] = {}
+        self._changed_cells: dict[int, set[str]] = {}
         self._checking_methods = False
         self._late_methods: dict[int, list[_LateClass]] = {}
         self._late_writes: dict[int, dict[str, _LateWrite]] = {}
@@ -513,6 +515,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         elif call is not None:
             # A callback can close over the caller of the method.
             self._method_scopes[-1] = 0
+        if bindings.nonlocal_names:
+            self._nonlocal_names[len(self.scope_kinds) - 1] = bindings.nonlocal_names
         self.global_name_scopes[-1].update(bindings.global_names)
         for name in bindings.local_names:
             self._bind_name(name, None, defined=False)
@@ -3227,6 +3231,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         defined: bool = True,
         scope_index: int = -1,
     ) -> None:
+        # Methods and helpers can mutate the same factory cell after it escapes.
+        if self._nonlocal_names and name in self._nonlocal_names.get(scope_index % len(self.scope_kinds), ()):
+            slots = container_aliases or {}
+            if builtin or (
+                self._reserve_index_work(len(slots)) and not self.dangerous_builtins.isdisjoint(slots.values())
+            ):
+                for i in range(scope_index % len(self.scope_kinds) - 1, 0, -1):
+                    if self.scope_kinds[i] == "function" and name in self.alias_scopes[i]:
+                        self._changed_cells.setdefault(i, set()).add(name)
+                        break
         if self._late_methods:
             scope = scope_index % len(self.scope_kinds)
             if classes := self._late_methods.get(scope):
@@ -5480,6 +5494,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         scope = len(self.scope_kinds) - 1
         classes = self._late_methods.pop(scope, ())
         writes = self._late_writes.pop(scope, {})
+        self._nonlocal_names.pop(scope, None)
+        changed_cells = self._changed_cells.pop(scope, set())
         for index, context in enumerate(classes):
             methods, aliases, names, cells, global_reads = context
             changed = {name for name in names if name in writes}
@@ -5501,6 +5517,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     # A global declaration skips every enclosing function frame.
                     global_reads.update(names & self.global_name_scopes[scope])
                     local = names.intersection(self.alias_scopes[scope]) - global_reads
+                if self.limits is not None and not local.isdisjoint(changed_cells):
+                    self.limits.add(_UNRESOLVED_METHOD_REASON)
                 names.difference_update(local)
                 cost = len(local) * (len(self.builtins_module_aliases[scope]) + len(self.attribute_alias_scopes[scope]))
                 if names and self._reserve_index_work(cost + len(names)):
@@ -5654,23 +5672,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 for ref in ast.walk(stmt)
                 if isinstance(ref, ast.Name) and isinstance(ref.ctx, ast.Load)
             }
-            # An escaping method can replace a captured cell after the factory
-            # frame is gone. We cannot infer whether another method sees the write.
-            if self.limits is not None and "function" in self.scope_kinds:
-                for effects, _, _ in methods.values():
-                    if not self._reserve_index_work(len(effects)):
-                        break
-                    if any(
-                        value[0]
-                        or (
-                            self._reserve_index_work(len(value[2]))
-                            and not self.dangerous_builtins.isdisjoint(value[2].values())
-                        )
-                        for kind, key, value in effects
-                        if kind == "nonlocal" and key in names
-                    ):
-                        self.limits.add(_UNRESOLVED_METHOD_REASON)
-                        break
             optional = (names & _PYTHON_BUILTIN_NAMES & self.alias_scopes[0].keys()) - self.defined_names[0]
             self._check_receiver_calls(retained, aliases, rebound=bool(optional))
             if self._reserve_index_work(1 + len(names) + len(aliases)):

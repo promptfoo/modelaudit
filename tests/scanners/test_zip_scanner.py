@@ -4119,6 +4119,21 @@ def test_torch_package_method_replaces_captured_container() -> None:
     _assert_package_calls(source.replace("cb=[eval]", "cb=[len]"), set())
 
 
+@pytest.mark.parametrize("mutation", ["from builtins import eval", "from builtins import eval; obj.run(); eval=len"])
+def test_torch_package_factory_helper_can_change_a_shared_cell(mutation: str) -> None:
+    source = (
+        "def make():\n eval=len\n class C:\n  def run(self):return eval('1+1')\n"
+        " obj=C()\n def enable():\n  nonlocal eval\n  MUTATE\n return obj,enable\n"
+        "obj,enable=make()\nenable()\nanswer=obj.run()"
+    )
+    limits: set[str] = set()
+    calls = high_risk_python_calls_in_source(
+        source.replace("MUTATE", mutation).encode(), builtin_limits=limits, package_has_peers=False
+    )
+    assert any(call.name == "eval" for call in calls) or "jit_unresolved_method" in limits
+    _assert_package_calls(source.replace("MUTATE", "eval=len"), set())
+
+
 def test_torch_package_method_callback_reads_pending_global_write() -> None:
     source = (
         "cb=len\nclass C:\n def run(self,fn):\n  global cb; cb=eval; ret=fn(); cb=len; return ret\n"
