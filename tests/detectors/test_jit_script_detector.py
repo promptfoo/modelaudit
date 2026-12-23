@@ -9455,6 +9455,96 @@ class TestJITScriptDetector:
                 )
                 assert not limits
 
+    @pytest.mark.parametrize(
+        ("parent", "access"),
+        [
+            ("[p, [other]]", "q.__getitem__(0)"),
+            ("[p, [other]]", "list.__getitem__(q, -2)"),
+            ("(p, [other])", "q.__getitem__(0)"),
+            ("(p, [other])", "tuple.__getitem__(q, -2)"),
+            ("[p, [other]]", "[p, [other]].__getitem__(0)"),
+            ("[p, [other]]", "list(q).__getitem__(0)"),
+        ],
+    )
+    def test_sequence_getitem_retains_live_child(self, parent: str, access: str) -> None:
+        for cb, other in (("eval", "len"), ("len", "eval")):
+            setup = f"cb = {cb}; other = {other}; p = [cb]; q = {parent}"
+            for call in (
+                f"child = {access}; child[0]('0')",
+                f"{access}[0]('0')",
+                f"p[0] = other; child = {access}; child[0] = cb; q[0][0]('0')",
+                f"p[0] = other; {access}[0] = cb; q[0][0]('0')",
+            ):
+                limits: set[str] = set()
+                tree = ast.parse(f"{setup}; {call}")
+                assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
+                    {"eval"} if cb == "eval" else set()
+                )
+                assert not limits
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "q = [[eval]]; child = tuple.__getitem__(q, 0)",
+            "q = ([eval],); child = list.__getitem__(q, 0)",
+            "q = [[eval]]; child = dict.__getitem__(q, 0)",
+            "q = [[eval]]; child = q.__getitem__(1)",
+            "class Box:\n    @property\n    def child(self): return q[0]\nq = [[eval]]; child = Box.child",
+        ],
+    )
+    def test_invalid_descriptor_or_index_does_not_select_a_child(self, source: str) -> None:
+        assert not JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source + "; child[0]('0')"))
+
+    def test_sequence_getitem_keeps_the_selected_object_after_replacement(self) -> None:
+        source = b"q = [[eval]]; child = list.__getitem__(q, 0); q[0] = [len]; "
+        _assert_eval_builtin_detected(source + b"child[0]('0')")
+        _assert_no_critical_builtin_findings(source + b"q[0][0]('0')")
+
+    @pytest.mark.parametrize("indirect", ["q.__getitem__", "getattr(q, '__getitem__')"])
+    def test_indirect_sequence_getitem_reports_lost_child_identity(self, indirect: str) -> None:
+        detector = JITScriptDetector()
+        source = f"q = [[len]]; take = {indirect}; child = take(0); child[0] = eval; q[0][0]('0')"
+        findings = detector.scan_model(source.encode(), "pytorch")
+        assert any(
+            finding.details.get("analysis_incomplete")
+            and finding.details.get("reason") == "jit_indirect_getitem"
+            and "indirect __getitem__" in finding.message
+            for finding in findings
+        )
+        limits: set[str] = set()
+        tree = ast.parse(f"q = [len]; take = {indirect}; take(0)('0'); unused = eval")
+        assert not JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+        assert not limits
+
+    def test_sequence_getitem_charges_retained_slots(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+        monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 32)
+        source = "q = [[len] * 8]\n" + "child = q.__getitem__(0)\n" * 10 + "eval('0')"
+        limits: set[str] = set()
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == {"eval"}
+        assert limits == {"jit_sequence_work_limit"}
+
+    def test_property_returns_global_sequence_defined_after_class(self) -> None:
+        getter = b"class Box:\n    @property\n    def child(self): return q\n"
+        _assert_eval_builtin_detected(getter + b"q = [len]; Box().child[0] = eval; q[0]('0')")
+        _assert_no_critical_builtin_findings(getter + b"q = [eval]; Box().child[0] = len; q[0]('0')")
+
+    @pytest.mark.parametrize("access", ["Box().child", "box.child"])
+    def test_property_returns_live_child_at_read_time(self, access: str) -> None:
+        getter = "class Box:\n    @property\n    def child(self): return q[0]\nbox = Box()\n"
+        for cb, other in (("eval", "len"), ("len", "eval")):
+            for source in (
+                f"q = [[{cb}]]; {access}[0]('0')",
+                f"q = [[{other}]]; r = {access}; r[0] = {cb}; q[0][0]('0')",
+                f"q = [[{other}]]; {access}[0] = {cb}; q[0][0]('0')",
+            ):
+                limits: set[str] = set()
+                assert JITScriptDetector._dangerous_builtin_calls_in_tree(
+                    ast.parse(getter + source), limits=limits
+                ) == ({"eval"} if cb == "eval" else set())
+                assert not limits
+
     def test_mapping_get_captures_receiver_and_key_before_default(self) -> None:
         setup = "p = [eval, len]; q = {'run': p}; k = 'run'; dict.get(q, k, (q := {(k := 'pad'): []})).reverse()"
         for index in (0, 1):

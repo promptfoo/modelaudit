@@ -1,0 +1,1 @@
+Embedded Python analysis now tracks shared containers selected by list and tuple `__getitem__` calls or returned by recognized property getters. This detects dangerous callbacks and respects subsequent changes through aliases. Indirect references to a tracked nested container’s bound `__getitem__` method report incomplete coverage. Older scan results are invalidated.

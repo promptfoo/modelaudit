@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
 
 from modelaudit.detectors._jit_builtins import (
     _BUILTINS_MODULE_NAMES,
+    _INDIRECT_GETITEM_REASON,
     _SEQUENCE_LIMIT_REASON,
     _BuiltinWork,
     _ClassInstanceBuiltinVisitor,
@@ -14308,6 +14309,15 @@ class JITScriptDetector:
             if builtin not in reported_builtins:
                 report_builtin(builtin, code_str)
 
+        if _INDIRECT_GETITEM_REASON in builtin_limits:
+            findings.append(
+                _embedded_python_analysis_incomplete_finding(
+                    framework=framework,
+                    context=context,
+                    reason=_INDIRECT_GETITEM_REASON,
+                    message="Embedded Python analysis cannot track indirect __getitem__ reads of nested containers",
+                )
+            )
         if _SEQUENCE_LIMIT_REASON in builtin_limits:
             findings.append(
                 _embedded_python_analysis_incomplete_finding(
