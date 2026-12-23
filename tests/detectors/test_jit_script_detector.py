@@ -10619,7 +10619,7 @@ class TestJITScriptDetector:
         assert _analyze_aliases(other_cell.replace("VALUE", "eval")) == (set(), set())
 
     @pytest.mark.parametrize(("before", "after"), [("len", "eval"), ("eval", "len")])
-    @pytest.mark.parametrize("select", ["f=C().change", "b=C();f=getattr(b,'change')"])
+    @pytest.mark.parametrize("select", ["f=C().change", "f=getattr(C(),'change')", "b=C();f=getattr(b,'change')"])
     def test_saved_bound_method_publishes_live_global_effect(self, before: str, after: str, select: str) -> None:
         source = f"cb={before}\nclass C:\n def change(self):global cb;cb={after}\n{select}\nf()\ncb('1')"
         assert _analyze_aliases(source) == ({"eval"} if after == "eval" else set(), set())
@@ -10630,6 +10630,12 @@ class TestJITScriptDetector:
         use = "f=b.change\nf()\ncb('1')"
         assert _analyze_aliases(setup + use) == (set(), set())
         assert _analyze_aliases(setup + override + "\n" + use) == ({"eval"}, {"jit_unresolved_property"})
+
+    def test_getattr_on_fresh_instance_honors_initializer_overrides(self) -> None:
+        setup = "cb=eval\nclass C:\n def change(self):global cb;cb=len\n def __init__(self):self."
+        use = "\nf=getattr(C(),'change')\nf()\ncb('1')"
+        assert _analyze_aliases(setup + "width=1" + use) == (set(), set())
+        assert _analyze_aliases(setup + "change=lambda:None" + use)[0] == {"eval"}
 
     def test_constructor_effects_require_actual_construction(self) -> None:
         setup = (
