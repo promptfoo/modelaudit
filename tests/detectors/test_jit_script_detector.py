@@ -10873,6 +10873,15 @@ class TestJITScriptDetector:
             sample = source.replace("VALUE", value).replace("FIELD", field)
             assert _analyze_aliases(sample) == ({"eval"} if value == "eval" else set(), {"jit_unresolved_property"})
 
+    def test_frame_namespace_escape_prevents_stale_getter_replay(self) -> None:
+        setup = (
+            "cb=eval\nclass Box:\n @property\n def child(self):return cb\ncb=len\ndef holder():yield None\ng=holder()\n"
+        )
+        use = "\nBox().child('1+1')"
+        for owner in ("g.gi_frame.f_globals", "getattr(g.gi_frame,'f_globals')"):
+            assert _analyze_aliases(setup + f"{owner}['cb']=eval" + use) == (set(), {"jit_unresolved_property"})
+        assert _analyze_aliases(setup + "g.gi_frame.f_code" + use) == (set(), set())
+
     def test_unbound_attribute_lookup_can_expose_getter_namespace(self) -> None:
         source = (
             "cb=eval\nclass Box:\n @property\n def child(self):return cb\ncb=len\n"
@@ -14560,9 +14569,45 @@ def test_late_call_reachability_and_uncertain_member_writes(expression: str, cal
     assert [ast.unparse(call.func) for call in found] == calls
 
 
-@pytest.mark.parametrize("action", ["flag and change()", "change() if flag else None"])
+@pytest.mark.parametrize(
+    "action",
+    [
+        "flag and change()",
+        "change() if flag else None",
+        "[change() for _ in range(1) if flag]",
+        "{_: change() for _ in range(1) if flag}",
+        "[_ for _ in range(1) if flag if change()]",
+    ],
+)
 def test_optional_writer_cannot_publish_a_definite_reset(action: str) -> None:
     setup = "cb=eval\nclass Box:\n @property\n def child(self):return cb\ndef change():global cb;cb=len\n"
     for prior in ["flag=False", "flag=unknown", "flag=True; flag=unknown"]:
         assert "eval" in _analyze_aliases(setup + prior + "\n" + action + "\nBox().child('1')")[0]
     assert _analyze_aliases(setup + "flag=True\n" + action + "\nBox().child('1')") == (set(), set())
+
+
+def test_short_circuit_comparison_writer() -> None:
+    setup = "cb=eval\nclass Box:\n @property\n def child(self):return cb\ndef change():global cb;cb=len;return 3\n"
+    for prior in ["1 > 2", "unknown < 2", "unknown < 1 < 2"]:
+        assert "eval" in _analyze_aliases(setup + prior + " < change()\nBox().child('1')")[0]
+    assert _analyze_aliases(setup + "1 < 2 < change()\nBox().child('1')") == (set(), set())
+
+
+def test_optional_writer_argument_cannot_erase_the_skipped_callback() -> None:
+    source = "cb=eval\ndef change(x):pass\nflag and change(cb:=len)\ncb('0')"
+    calls, limits = _analyze_aliases(source)
+    assert "eval" in calls or "jit_unresolved_property" in limits
+
+
+@pytest.mark.parametrize(
+    "iteration",
+    [
+        "q=globals();q['range']=lambda x:[1]\n[change() for x in [1] for y in range(0)]",
+        "def run(x):global flag;flag=True;yield 1\ng=[globals];g[0]()['range']=run\n"
+        "flag=False\n[change() for x in range(1) if flag]",
+    ],
+)
+def test_replaced_iterators_can_reach_comprehension_writers(iteration: str) -> None:
+    setup = "cb=eval\nclass Box:\n @property\n def child(self):return cb\ndef change():global cb;cb=eval\ncb=len\n"
+    calls, limits = _analyze_aliases(setup + iteration + "\nBox().child('1')")
+    assert "eval" in calls or limits

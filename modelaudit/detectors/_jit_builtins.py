@@ -4767,8 +4767,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         self.container_function_scopes[scope].get(name, {}),
                     )
 
-    @staticmethod
-    def _immediate_boolean(previous: ast.stmt, statement: ast.stmt) -> tuple[ast.expr, bool] | None:
+    def _immediate_boolean(self, previous: ast.stmt, statement: ast.stmt) -> tuple[ast.expr, bool] | None:
         # Only the first test after a literal store is free of intervening effects.
         match previous:
             case ast.Assign(targets=[ast.Name(id=name)], value=ast.Constant(value=bool() as truth)):
@@ -4777,6 +4776,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         case ast.IfExp(test=ast.Name() as ref) | ast.BoolOp(values=[ast.Name() as ref, *_]):
                             if ref.id == name:
                                 return ref, truth
+                        case ast.ListComp() | ast.SetComp() | ast.DictComp() as comp:
+                            first = comp.generators[0]
+                            if not isinstance(first.target, ast.Name) or first.target.id == name or not first.ifs:
+                                return None
+                            condition = first.ifs[0]
+                            if isinstance(condition, ast.Name) and condition.id == name:
+                                match first.iter:
+                                    case ast.List(elts=[ast.Constant()]) | ast.Tuple(elts=[ast.Constant()]):
+                                        return condition, truth
+                                    case ast.Call(func=ast.Name(id="range"), args=[ast.Constant(value=1)], keywords=[]):
+                                        if self._plain_fields and self._is_unshadowed_name("range"):
+                                            return condition, truth
         return None
 
     def visit_Module(self, node: ast.Module) -> None:
@@ -5324,6 +5335,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._evaluated_callables[-1][node] = _EvaluatedCallable(self._resolve_builtin(value), summary)
 
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        prior = self._resolve_builtin(node.target) if self._optional_mutation else None
         self._evaluated_callables[-1].pop(node, None)
         self.visit(node.value)
         self._capture_callable(node, node.value)
@@ -5331,6 +5343,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         while scope_index > 0 and self.scope_kinds[scope_index] == "comprehension":
             scope_index -= 1
         self._bind_targets_from_value((node.target,), node.value, scope_index=scope_index)
+        if prior and self.limits is not None and self._resolve_builtin(node.target) != prior:
+            # Arguments run before the call-state join, so it cannot recover
+            # a callback replaced here when the entire argument was skipped.
+            self.limits.add(_UNRESOLVED_PROPERTY_REASON)
         if self._is_module_namespace(node.target) and self._resolve_operator_helper(node.target) == "globals()":
             self._selected_namespace = True
             self._evaluated_callables[-1][node] = _EvaluatedCallable(None, None, namespace=True)
@@ -6759,6 +6775,31 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if self._is_module_namespace(arm):
                     self._invalidate_namespace_descriptor(None)
 
+    def visit_Compare(self, node: ast.Compare) -> None:
+        left = node.left
+        self.visit(left)
+        optional = False
+        for op, right in zip(node.ops, node.comparators, strict=True):
+            if optional:
+                self._visit_optional(right)
+            else:
+                self.visit(right)
+            if right is node.comparators[-1]:
+                break
+            truth = None
+            if (
+                isinstance(left, ast.Constant)
+                and isinstance(right, ast.Constant)
+                and not isinstance(op, (ast.Is, ast.IsNot))
+            ):
+                from .jit_script import _static_late_comparison_value
+
+                truth = _static_late_comparison_value(left, op, right)
+            if truth is False:
+                break
+            optional |= truth is None
+            left = right
+
     def visit_BoolOp(self, node: ast.BoolOp) -> None:
         self._evaluated_callables[-1].pop(node, None)
         optional = False
@@ -7311,21 +7352,22 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
         self._push_scope(kind="comprehension")
         initial_comprehension_state = self._snapshot_alias_state()
+        prior_optional = self._optional_mutation
         try:
-            self._bind_loop_target_from_iterable(first_generator.target, first_generator.iter)
-            for condition in first_generator.ifs:
-                self.visit(condition)
-                if self._constant_truth(condition) is False:
-                    return
-            for generator in remaining_generators:
-                self.visit(generator.iter)
-                if self._constant_iterable_truth(generator.iter) is False:
-                    return
+            self._optional_mutation |= nonempty is None
+            for generator in generators:
+                if generator is not first_generator:
+                    self.visit(generator.iter)
+                    active = self._constant_iterable_truth(generator.iter)
+                    if active is False:
+                        return
+                    self._optional_mutation |= active is None
                 self._bind_loop_target_from_iterable(generator.target, generator.iter)
                 for condition in generator.ifs:
-                    self.visit(condition)
-                    if self._constant_truth(condition) is False:
+                    truth = self._visit_condition(condition)
+                    if truth is False:
                         return
+                    self._optional_mutation |= truth is None
             for result_node in result_nodes:
                 self.visit(result_node)
             post_comprehension_state = self._snapshot_alias_state()
@@ -7396,6 +7438,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self.comprehension_function_containers[id(owner)] = result[3]
             self._restore_alias_state(post_comprehension_state)
         finally:
+            self._optional_mutation = prior_optional
             if isinstance(owner, ast.GeneratorExp) and not (
                 eager
                 and nonempty
@@ -7936,7 +7979,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     _NAMESPACE_DESCRIPTORS = ("list", "tuple", "property", "object")
     _NAMESPACE_WRITES = _MAPPING_WRITES | {"__setattr__", "__delattr__"}
-    _NAMESPACE_ESCAPES = frozenset({"__builtins__", "__globals__"})
+    _NAMESPACE_ESCAPES = frozenset({"__builtins__", "__globals__", "f_builtins", "f_globals", "f_locals"})
     _INSTANCE_ESCAPES = frozenset({"__dict__", "__delattr__", "__setattr__"})
 
     def _escaped_container_method(self, owner: ast.expr, methods: set[str]) -> None:
