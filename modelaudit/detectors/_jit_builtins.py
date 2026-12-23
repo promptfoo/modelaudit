@@ -366,6 +366,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.global_name_scopes: list[set[str]] = [set()]
         self.next_container_identity = 1
         self.mutable_sequence_identities: set[int] = set()
+        self._instance_identities: set[int] = set()
         self._literal_children: dict[int, dict[object, int]] = {}
         self._referenced_children: set[int] = set()
         self._nested_writes: set[int] = set()
@@ -3131,6 +3132,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         elif isinstance(target, ast.Attribute):
             attribute_key = self._attribute_alias_key(target)
             if attribute_key is not None:
+                if isinstance(target.value, ast.Name):
+                    self._replace_instance_slot(target.value.id, target.attr, container_identity, container_aliases)
                 self._bind_attribute_key(
                     attribute_key,
                     builtin,
@@ -3516,14 +3519,20 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             and not isinstance(binding[2], _UntrackedSequence)
         )
         methods = self._resolve_attribute_function_summaries(value)
+        slots = self._instance_slots(value) if methods and not self._is_class_name(value) else None
+        identity = None if unknown_sum else self._container_expression_identity(value)
+        if slots and identity is None and isinstance(value, ast.Call) and self._is_class_name(value.func):
+            # Instances can share the same list while owning independent attributes.
+            identity = self._new_container_identity()
+            self._instance_identities.add(identity)
         return _AssignmentValue(
             binding,
-            None if unknown_sum else self._container_expression_identity(value),
+            identity,
             self._resolve_operator_helper(value),
             self._function_summary_for_node(value),
             self._is_class_name(value),
             methods,
-            self._instance_slots(value) if methods and not self._is_class_name(value) else None,
+            slots,
         )
 
     def _bind_targets_from_value(self, targets: Iterable[ast.AST], value: ast.AST, *, scope_index: int = -1) -> None:
@@ -4744,6 +4753,25 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.container_identity_scopes[scope][name] = identity
             self.container_alias_scopes[scope][name] = aliases
 
+    def _replace_instance_slot(
+        self, owner: str, attr: str, identity: int | None, aliases: _ContainerAliases | None
+    ) -> None:
+        instance = self._lookup_container_identity(owner)
+        if instance is None or instance not in self._instance_identities:
+            return
+        if not self._reserve_index_work(sum(map(len, self.container_identity_scopes))):
+            return
+        if not self._snapshot_definition_write(instance):
+            return
+        for scope, identities in enumerate(self.container_identity_scopes):
+            for name, candidate in identities.items():
+                if candidate != instance:
+                    continue
+                slot = self._attribute_container_name((name, attr))
+                if slot in identities:
+                    identities[slot] = identity
+                    self.container_alias_scopes[scope][slot] = aliases if aliases is not None else {}
+
     def _instance_bindings_from_constructor(
         self,
         constructor: ast.FunctionDef | ast.AsyncFunctionDef,
@@ -5833,6 +5861,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         target_key = self._attribute_alias_key(target)
         if target_key is not None:
             for attribute_name in self._constant_strings(name_node):
+                if (
+                    isinstance(target, ast.Name)
+                    and self._lookup_container_identity(target.id) in self._instance_identities
+                ):
+                    destination = ast.Attribute(value=target, attr=attribute_name, ctx=ast.Store())
+                    if self._container_expression_identity(destination) is not None:
+                        self._assign_value(destination, self._assignment_value(value), -1)
+                        continue
                 self._bind_attribute_key(
                     (*target_key, attribute_name),
                     self._resolve_builtin(value),
@@ -5840,6 +5876,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     attribute_aliases=self._resolve_attribute_aliases(value),
                     function_summary=self._function_summary_for_node(value),
                 )
+
+    def _snapshot_definition_write(self, container_identity: int) -> bool:
+        if self._definition_scopes:
+            first_local, snapshot = self._definition_scopes[-1]
+            if snapshot is None and container_identity < first_local:
+                # Analyze writes inside a definition, but apply them to the
+                # enclosing objects only when the function is actually called.
+                state = self._alias_state()
+                if not self._reserve_index_work(sum(len(scope) for scopes in state for scope in scopes)):
+                    return False
+                self._definition_scopes[-1] = first_local, state.copy()
+        return True
 
     def _replace_container_identity_contents(
         self,
@@ -5849,15 +5897,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         *,
         replacement: dict[object, int | None] | None = None,
     ) -> None:
-        if self._definition_scopes:
-            first_local, snapshot = self._definition_scopes[-1]
-            if snapshot is None and container_identity < first_local:
-                # Analyze writes inside a definition, but apply them to the
-                # enclosing objects only when the function is actually called.
-                state = self._alias_state()
-                if not self._reserve_index_work(sum(len(scope) for scopes in state for scope in scopes)):
-                    return
-                self._definition_scopes[-1] = first_local, state.copy()
+        if not self._snapshot_definition_write(container_identity):
+            return
         container = self._retain_derived_entries(container)
         function_container = self._retain_derived_entries(function_container)
         if container_identity in self._argument_contents:
