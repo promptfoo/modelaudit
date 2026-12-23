@@ -10760,6 +10760,25 @@ class TestJITScriptDetector:
         assert _analyze_aliases(source.replace("MODULE", "eval").replace("ARG", "len")) == ({"eval"}, set())
         assert _analyze_aliases(source.replace("MODULE", "len").replace("ARG", "eval")) == (set(), set())
 
+    @pytest.mark.parametrize("signature", ["callback=value", "*, callback=value"])
+    def test_ordinary_writer_uses_definition_time_default(self, signature: str) -> None:
+        source = f"value=INITIAL\ncb=len\ndef change({signature}):global cb;cb=callback\nvalue=LATER\nchange()\ncb('0')"
+        assert _analyze_aliases(source.replace("INITIAL", "eval").replace("LATER", "len")) == ({"eval"}, set())
+        assert _analyze_aliases(source.replace("INITIAL", "len").replace("LATER", "eval")) == (set(), set())
+
+    def test_getter_observes_callback_written_through_an_instance_alias(self) -> None:
+        source = (
+            "class Holder:\n cb=eval\n def __init__(self):pass\nh=Holder()\n"
+            "class Box:\n @property\n def child(self):return h.cb\n"
+            "h.cb=len\nalias=h\nalias.cb=VALUE\nBox().child('0')"
+        )
+        assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, set())
+        assert _analyze_aliases(source.replace("h.cb=len", "h.cb=eval").replace("VALUE", "len")) == (set(), set())
+        assert _analyze_aliases(source.replace("alias=h", "alias=Holder()").replace("VALUE", "eval")) == (set(), set())
+        detached = source.replace("h.cb=len", "h.cb=eval").replace("VALUE", "len")
+        detached = detached.replace("alias=h", "alias=h\ng=globals();g.copy()['g']['alias']=Holder()")
+        assert "eval" in _analyze_aliases(detached)[0]
+
     def test_nested_writer_reads_its_captured_value(self) -> None:
         source = (
             "def outer():\n value=CAPTURED\n cb=len\n def change():nonlocal cb;cb=value\n"
@@ -10840,6 +10859,10 @@ class TestJITScriptDetector:
             "(writer := change)()",
             "[change][0]()",
             "globals()['change']()",
+            "locals()['change']()",
+            "vars()['change']()",
+            "ns=vars(); saved=ns.get('change'); saved()",
+            "[globals()][0]['change']()",
             "fn=change;fn()",
             "change.__call__()",
             "fn=change.__call__;fn()",
@@ -10852,6 +10875,54 @@ class TestJITScriptDetector:
         )
         assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
         assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, set())
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            "def run():\n change=noop\n locals()['change']()\nrun()",
+            "class C:change=noop; vars()['change']()",
+            "class C:change=noop\nvars(C)['change']()",
+            "locals=lambda:{'change':noop}; locals()['change']()",
+        ],
+    )
+    def test_other_namespaces_do_not_select_global_writer(self, call: str) -> None:
+        source = f"cb=eval\ndef change():global cb;cb=len\ndef noop():pass\n{call}\ncb('1')"
+        assert _analyze_aliases(source) == ({"eval"}, set())
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            "ns=locals();ns['change']=noop;ns['change']()",
+            "g=[globals];g[0]()['change']=noop;vars()['change']()",
+            "g=globals();g.copy()['g']['change']=noop;f=g.get('change');f()",
+            "g=globals();dict(g)['g']['change']=noop;[g][0]['change']()",
+            "class C:lookup=globals\nC.lookup()['change']=noop;vars()['change']()",
+            "lookup=vars\nif flag:lookup=lambda:{'change':noop}\nlookup()['change']()",
+        ],
+    )
+    def test_rebound_namespace_writer_cannot_clear_callback(self, call: str) -> None:
+        source = f"cb=eval\ndef change():global cb;cb=len\ndef noop():pass\n{call}\ncb('1')"
+        assert _analyze_aliases(source) == ({"eval"}, {"jit_unresolved_property"})
+        slots = source.replace("cb=eval", "cb=[eval]").replace("global cb;cb=len", "cb[0]=len")
+        assert _analyze_aliases(slots.replace("cb('1')", "cb[0]('1')")) == ({"eval"}, {"jit_unresolved_property"})
+
+    @pytest.mark.parametrize(
+        ("call", "body"),
+        [
+            ("b.change()", "global cb;cb=len"),
+            ("f=b.change;f()", "global cb;cb=len"),
+            ("C().change()", "global cb;cb=len"),
+            ("b.change()", "reset()"),
+        ],
+    )
+    def test_custom_lookup_cannot_select_declared_reset(self, call: str, body: str) -> None:
+        source = (
+            "cb=eval\nclass Box:\n @property\n def child(self):return cb\n"
+            f"def reset():global cb;cb=len\nclass C:\n def __init__(self):pass\n def change(self):{body}\n"
+            f" def __getattribute__(self,key):return ROUTE\nb=C()\n{call}\nBox().child('1')"
+        )
+        assert _analyze_aliases(source.replace("ROUTE", "lambda:None")) == ({"eval"}, {"jit_unresolved_property"})
+        assert _analyze_aliases(source.replace("ROUTE", "object.__getattribute__(self,key)")) == (set(), set())
 
     @pytest.mark.parametrize("write", ["if flag:cb=len", "if flag:del cb"])
     def test_indefinite_write_cannot_erase_original_callback(self, write: str) -> None:
@@ -14341,3 +14412,11 @@ def test_late_call_reachability_and_uncertain_member_writes(expression: str, cal
     assert jit_script_module._statement_has_uncertain_expression_execution(statement) is uncertain
     found = jit_script_module._deterministically_executed_expression_calls(ast.parse(expression, mode="eval").body)
     assert [ast.unparse(call.func) for call in found] == calls
+
+
+@pytest.mark.parametrize("action", ["flag and change()", "change() if flag else None"])
+def test_optional_writer_cannot_publish_a_definite_reset(action: str) -> None:
+    setup = "cb=eval\nclass Box:\n @property\n def child(self):return cb\ndef change():global cb;cb=len\n"
+    for prior in ["flag=False", "flag=unknown", "flag=True; flag=unknown"]:
+        assert "eval" in _analyze_aliases(setup + prior + "\n" + action + "\nBox().child('1')")[0]
+    assert _analyze_aliases(setup + "flag=True\n" + action + "\nBox().child('1')") == (set(), set())
