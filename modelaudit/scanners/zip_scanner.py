@@ -12,8 +12,14 @@ from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any, BinaryIO, ClassVar, cast
 
+from modelaudit_picklescan.zip_reader import (
+    descriptor_ends,
+    has_name_collision,
+    open_member,
+    valid_empty_deflate,
+    valid_member_name,
+)
 from modelaudit_picklescan.zip_reader import equivalent_name as _equivalent_zip_name
-from modelaudit_picklescan.zip_reader import open_member, valid_empty_deflate
 
 from ..core_results import mark_operational_scan_error
 from ..utils import is_absolute_archive_path, is_critical_system_path, sanitize_archive_path
@@ -116,24 +122,14 @@ def zip_member_has_bounded_decoder(info: zipfile.ZipInfo) -> bool:
 
 def _validate_parsed_members(entries: list[zipfile.ZipInfo], *, require_bounded_decoder: bool = True) -> None:
     """Check the exact ZipInfo objects used for decoding, even after preflight."""
-    aliases = {
-        name for item in entries if item.orig_filename != item.filename for name in (item.orig_filename, item.filename)
-    }
-    if aliases:
-        used: set[str] = set()
-        for item in entries:
-            touched = {item.orig_filename, item.filename} & aliases
-            if used & touched:
-                raise _InvalidZipDirectory("Conflicting ZIP member names", routing_evidence=True)
-            used.update(touched)
+    if has_name_collision(entries):
+        raise _InvalidZipDirectory("Conflicting ZIP member names", routing_evidence=True)
     for info in entries:
         if require_bounded_decoder and not zip_member_has_bounded_decoder(info):
             raise _InvalidZipDirectory(
                 "ZIP compression method cannot be read with bounded output", routing_evidence=True
             )
-        if not _equivalent_zip_name(info.orig_filename, info.filename) or (
-            info.filename.endswith("/") and info.file_size
-        ):
+        if not valid_member_name(info):
             raise _InvalidZipDirectory("Conflicting ZIP member name or nonempty directory", routing_evidence=True)
 
 
@@ -653,26 +649,8 @@ class ZipScanner(BaseArchiveScanner):
         *,
         uses_zip64_sizes: bool,
     ) -> frozenset[int]:
-        size_width = 8 if uses_zip64_sizes else 4
-        payload_size = 4 + (2 * size_width)
-        end_candidates: set[int] = set()
-        for signature_size in (0, len(_ZIP_DATA_DESCRIPTOR_SIGNATURE)):
-            if signature_size and not descriptor.startswith(_ZIP_DATA_DESCRIPTOR_SIGNATURE):
-                continue
-            end = signature_size + payload_size
-            if len(descriptor) < end:
-                continue
-            payload = descriptor[signature_size:end]
-            crc32 = int.from_bytes(payload[:4], "little")
-            compressed_size = int.from_bytes(payload[4 : 4 + size_width], "little")
-            uncompressed_size = int.from_bytes(payload[4 + size_width :], "little")
-            if (
-                crc32 == entry.crc32
-                and compressed_size == entry.compressed_size
-                and uncompressed_size == entry.uncompressed_size
-            ):
-                end_candidates.add(descriptor_offset + end)
-        return frozenset(end_candidates)
+        expected = (entry.crc32, entry.compressed_size, entry.uncompressed_size)
+        return frozenset(descriptor_ends(descriptor, descriptor_offset, expected, wide=uses_zip64_sizes))
 
     @classmethod
     def _local_entry_layout(

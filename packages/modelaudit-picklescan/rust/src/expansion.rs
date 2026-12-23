@@ -1,3 +1,4 @@
+use crate::policy::ImportLookup;
 use std::collections::HashMap;
 
 use crate::opcode::{parse_opcode, ArgValue, ParsedOpcode};
@@ -144,14 +145,10 @@ impl Weight {
 }
 
 #[derive(Clone, Copy)]
-enum Value {
-    Mark,
-    Fixed(Weight),
-    Mutable(usize),
+enum Symbol {
     Builtins,
     Operator,
     Fractions,
-    Scalar,
     ExportedAdd,
     ExportedKey,
     OperatorName,
@@ -159,16 +156,27 @@ enum Value {
     CopyName,
     AddName,
     TupleAddName,
+    Method,
+    ListClearName,
+    KeyName(KeyCall),
+    Name(Constructor),
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+enum Value {
+    Mark,
+    Fixed(Weight),
+    Mutable(usize),
+    Scalar,
+    // A name may be memoized before the protocol that binds it is known.
+    Text { symbol: Symbol, dotted: bool },
     IdentityCopy,
     Concat,
     EmptyTuple,
     Mapping,
-    Method,
-    ListClearName,
     ListClear,
-    KeyName(KeyCall),
     KeyFunction(KeyCall),
-    Name(Constructor),
     Constructor(Constructor),
 }
 
@@ -194,32 +202,42 @@ enum KeyCall {
 }
 
 impl Value {
-    fn resolve(module: Self, name: Self, dotted: bool) -> Self {
-        // Gate imports at binding time, not when an existing memo object
-        // is subsequently invoked. Older readers look up a literal name.
-        if matches!(module, Self::Fractions) && !dotted {
+    fn resolve(module: Self, name: Self, lookup: ImportLookup) -> Self {
+        let (
+            Self::Text { symbol: module, .. },
+            Self::Text {
+                symbol: name,
+                dotted,
+            },
+        ) = (module, name)
+        else {
+            return Self::Fixed(Weight::UNIT);
+        };
+        if !lookup.permits(dotted) {
             return Self::Fixed(Weight::UNIT);
         }
         match (module, name) {
-            (Self::Copy, Self::Copy | Self::CopyName) => Self::IdentityCopy,
-            (Self::Operator, Self::AddName) | (Self::Builtins, Self::TupleAddName) => Self::Concat,
-            (Self::Builtins, Self::ListClearName) => Self::ListClear,
-            (Self::Builtins, Self::Name(c)) => Self::Constructor(c),
-            (Self::Builtins, Self::KeyName(k)) => Self::KeyFunction(k),
-            (Self::Operator, Self::OperatorName) | (Self::Fractions, Self::ExportedKey) => {
+            (Symbol::Copy, Symbol::Copy | Symbol::CopyName) => Self::IdentityCopy,
+            (Symbol::Operator, Symbol::AddName) | (Symbol::Builtins, Symbol::TupleAddName) => {
+                Self::Concat
+            }
+            (Symbol::Builtins, Symbol::ListClearName) => Self::ListClear,
+            (Symbol::Builtins, Symbol::Name(c)) => Self::Constructor(c),
+            (Symbol::Builtins, Symbol::KeyName(k)) => Self::KeyFunction(k),
+            (Symbol::Operator, Symbol::OperatorName) | (Symbol::Fractions, Symbol::ExportedKey) => {
                 Self::KeyFunction(KeyCall::Second)
             }
-            (Self::Fractions, Self::ExportedAdd) => Self::Concat,
+            (Symbol::Fractions, Symbol::ExportedAdd) => Self::Concat,
             _ => Self::Fixed(Weight::UNIT),
         }
     }
 
-    fn global(arg: &ArgValue, dotted: bool) -> Self {
+    fn global(arg: &ArgValue, lookup: ImportLookup) -> Self {
         if let ArgValue::Global { module, name } = arg {
             Self::resolve(
                 Self::symbol(module.as_bytes()),
                 Self::symbol(name.as_bytes()),
-                dotted,
+                lookup,
             )
         } else {
             Self::Fixed(Weight::UNIT)
@@ -227,6 +245,18 @@ impl Value {
     }
 
     fn symbol(text: &[u8]) -> Self {
+        match Symbol::classify(text) {
+            Symbol::Unknown => Self::Fixed(Weight::UNIT),
+            symbol => Self::Text {
+                symbol,
+                dotted: text.contains(&b'.'),
+            },
+        }
+    }
+}
+
+impl Symbol {
+    fn classify(text: &[u8]) -> Self {
         // The expansion scanner also resolves names saved in the memo for
         // STACK_GLOBAL. Normalize known descriptors using the same symbolic
         // resolver as invocation policy, without assuming the outer owner.
@@ -324,7 +354,7 @@ impl Value {
             b"list" | b"list.__new__" => Self::Name(Constructor::List),
             b"dict" => Self::Name(Constructor::Dict),
             b"frozenset" => Self::Name(Constructor::FrozenSet),
-            _ => Self::Fixed(Weight::UNIT),
+            _ => Self::Unknown,
         }
     }
 }
@@ -472,7 +502,7 @@ impl Graph {
 
 #[derive(Default)]
 pub(crate) struct ExpansionHeuristicState {
-    dotted_imports: bool,
+    import_lookup: ImportLookup,
     stream_id: usize,
     opcode_count: usize,
     memo_reads: usize,
@@ -586,10 +616,14 @@ impl ExpansionHeuristicState {
         content.scalar_tuple =
             name.starts_with("TUPLE") && items.iter().all(|v| matches!(v, Value::Scalar));
         content.selected = match items {
-            [Value::Constructor(Constructor::Dict), Value::Method | Value::OperatorName, ..] => {
-                Some(KeyCall::Second)
-            }
-            [Value::Mapping, Value::Method | Value::OperatorName, ..] => Some(KeyCall::First),
+            [Value::Constructor(Constructor::Dict), Value::Text {
+                symbol: Symbol::Method | Symbol::OperatorName,
+                dotted: false,
+            }, ..] => Some(KeyCall::Second),
+            [Value::Mapping, Value::Text {
+                symbol: Symbol::Method | Symbol::OperatorName,
+                dotted: false,
+            }, ..] => Some(KeyCall::First),
             _ => None,
         };
         let previous = id.map_or(0, |i| self.graph.nodes[i].len);
@@ -848,10 +882,10 @@ pub(crate) fn record_expansion_state_opcode(
         }
         "EMPTY_TUPLE" => state.push(Value::EmptyTuple),
         "EMPTY_DICT" => state.push(Value::Mapping),
-        "GLOBAL" => state.push(Value::global(&opcode.arg, state.dotted_imports)),
+        "GLOBAL" => state.push(Value::global(&opcode.arg, state.import_lookup)),
         "STACK_GLOBAL" => {
             let value = match state.stack.as_slice() {
-                [.., module, name] => Value::resolve(*module, *name, state.dotted_imports),
+                [.., module, name] => Value::resolve(*module, *name, state.import_lookup),
                 _ => Value::Fixed(Weight::UNIT),
             };
             state.discard(2);
@@ -992,7 +1026,7 @@ pub(crate) fn record_expansion_state_opcode(
             let keyed = match operands {
                 [Value::Mark, target, args @ ..] if opcode.name == "OBJ" => Some((*target, args)),
                 [Value::Mark, args @ ..] if opcode.name == "INST" => {
-                    Some((Value::global(&opcode.arg, state.dotted_imports), args))
+                    Some((Value::global(&opcode.arg, state.import_lookup), args))
                 }
                 _ => None,
             };
@@ -1011,24 +1045,9 @@ pub(crate) fn record_expansion_state_opcode(
                 }
                 state.graph.charge_key(roles.key_argument_work(kind));
             }
-            let direct = match &opcode.arg {
-                ArgValue::Global { module, name }
-                    if matches!(module.as_str(), "builtins" | "__builtin__") =>
-                {
-                    Value::symbol(name.as_bytes())
-                }
-                _ => Value::Fixed(Weight::UNIT),
-            };
-            let call = match (operands, direct) {
-                ([Value::Mark, Value::Constructor(kind), arg], _) if opcode.name == "OBJ" => {
-                    Some((*kind, *arg))
-                }
-                ([Value::Mark, arg], Value::Name(kind)) => Some((kind, *arg)),
-                _ => None,
-            };
             let mut result = Weight::UNIT;
-            if let Some((kind, arg)) = call {
-                let weight = match arg {
+            if let Some((Value::Constructor(kind), [arg])) = keyed {
+                let weight = match *arg {
                     Value::Fixed(w) => w,
                     Value::Mutable(i) => state.graph.nodes[i].content,
                     _ => Weight::UNIT,
@@ -1047,7 +1066,7 @@ pub(crate) fn record_expansion_state_opcode(
             state.push(Value::Fixed(result));
         }
 
-        "PROTO" => state.dotted_imports = opcode.arg.as_i64().is_some_and(|proto| proto >= 4),
+        "PROTO" => state.import_lookup = ImportLookup::for_protocol(opcode.arg.as_i64()),
         "NONE" | "NEWTRUE" | "NEWFALSE" | "BININT" | "BININT1" | "BININT2" => {
             state.push(Value::Scalar)
         }
@@ -1119,7 +1138,7 @@ pub(crate) fn detect_expansion_findings_in_tail(
     let mut findings = Vec::new();
     let prefix_finding = build_expansion_heuristic_finding(&prefix);
     let mut state = ExpansionHeuristicState::new(prefix.stream_id);
-    state.dotted_imports = prefix.dotted_imports;
+    state.import_lookup = prefix.import_lookup;
     state.stack = std::mem::take(&mut prefix.stack);
     state.memo = std::mem::take(&mut prefix.memo);
     state.continuing = prefix.continuing.take();
@@ -1253,8 +1272,9 @@ fn build_expansion_heuristic_finding(
     if state.memo_reads >= EXPANSION_GET_PUT_MIN_READS
         && get_put_ratio >= EXPANSION_GET_PUT_RATIO_THRESHOLD
         && (state.dup_count >= EXPANSION_RATIO_SUPPORTING_DUP_THRESHOLD
-            || (branch_levels >= 3
-                && memo_growth_steps >= EXPANSION_RATIO_SUPPORTING_GROWTH_THRESHOLD))
+            // Wide but shallow shared tuples inflate the virtual leaf count.
+            // Require actual nested branching to support the read ratio.
+            || usize::from(branch_levels) >= EXPANSION_RATIO_SUPPORTING_GROWTH_THRESHOLD)
     {
         triggers.push("suspicious_get_put_ratio");
     }

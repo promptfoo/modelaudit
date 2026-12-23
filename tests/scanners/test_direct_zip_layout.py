@@ -69,3 +69,19 @@ def test_rejected_checkpoint_preserves_only_prefix_evidence(
     assert not result.success
     assert "zip_analysis_incomplete" in result.metadata["scan_outcome_reasons"]
     assert any("eval" in i.message for i in result.issues) is dangerous
+
+
+def test_parent_rejects_empty_parsed_name() -> None:
+    from modelaudit.scanners.zip_scanner import _InvalidZipDirectory, _validate_parsed_members
+
+    with pytest.raises(_InvalidZipDirectory, match="member name"):
+        _validate_parsed_members([zipfile.ZipInfo("")])
+
+
+def test_parent_checks_aliases_even_if_original_name_appears_first() -> None:
+    from modelaudit.scanners.zip_scanner import _InvalidZipDirectory, _validate_parsed_members
+
+    label = zipfile.ZipInfo("cafe.txt")
+    label.filename = "café.txt"
+    with pytest.raises(_InvalidZipDirectory, match="Conflicting ZIP member names"):
+        _validate_parsed_members([zipfile.ZipInfo("cafe.txt"), label])
