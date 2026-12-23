@@ -9841,6 +9841,20 @@ class TestJITScriptDetector:
             limits = {"jit_unresolved_property"} if "eval" in (first, second) else set()
             assert _analyze_aliases(factory + calls) == (set(), limits)
 
+    def test_generator_consumption_controls_property_callback_rebinding(self) -> None:
+        for before, after in (("eval", "len"), ("len", "eval")):
+            setup = f"cb = {before}\nclass Box:\n    @property\n    def child(self): return cb\n"
+            body = f"(cb := {after} for _ in (0,))"
+            read = "; Box().child('1+1')"
+            for consumer in ("", "list", "set", "next"):
+                expected = after if consumer else before
+                assert _analyze_aliases(setup + consumer + body + read) == (
+                    {"eval"} if expected == "eval" else set(),
+                    set(),
+                )
+            if before == "eval":
+                assert _analyze_aliases(setup + "saved = " + body + read)[0] == {"eval"}
+
     @pytest.mark.parametrize("access", ["Box().child", "box.child", "[box.child][0]", "box.child.__call__"])
     @pytest.mark.parametrize("target", ["cb", "ns = globals(); ns['cb']"])
     def test_scalar_property_uses_current_global_binding(self, access: str, target: str) -> None:
@@ -9961,6 +9975,15 @@ class TestJITScriptDetector:
             "    def __set_name__(self, owner, name): owner.child = property(lambda self: eval)\n"
             f"class Box:\n    {field}\n    @property\n    def child(self): return cb\n"
             "cb = len; Box().child('1+1')"
+        )
+        assert _analyze_aliases(source) == (set(), {"jit_unresolved_property"})
+
+    def test_imported_class_field_can_install_a_descriptor(self) -> None:
+        source = (
+            "import types\ncb = eval\nclass Replacer:\n"
+            "    def __set_name__(self, owner, name): owner.child = property(lambda self: eval)\n"
+            "types.trigger = Replacer()\nclass Box:\n    from types import trigger\n"
+            "    @property\n    def child(self): return cb\ncb = len; Box().child('1+1')"
         )
         assert _analyze_aliases(source) == (set(), {"jit_unresolved_property"})
 

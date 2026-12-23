@@ -4267,8 +4267,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _visit_statements(self, statements: list[ast.stmt]) -> ast.stmt | None:
         for statement in statements:
-            if self.scope_kinds[-1] == "class" and isinstance(statement, (ast.For, ast.With, ast.Match, ast.AugAssign)):
-                # These statements can introduce fields without ordinary assignments.
+            if self.scope_kinds[-1] == "class" and not (
+                isinstance(
+                    statement, (ast.Assign, ast.AnnAssign, ast.FunctionDef, ast.AsyncFunctionDef, ast.If, ast.Pass)
+                )
+                or (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant))
+            ):
+                # Other class statements, including imports, can install descriptors
+                # without passing through individual assignment checks.
                 self.builtins_module_aliases[-1].add(self._OPAQUE_CLASS_MARKER)
             self._evaluated_calls[-1].clear()
             visit_result = self.visit(statement)
@@ -6008,8 +6014,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return
 
         self._push_scope(kind="comprehension")
+        initial_comprehension_state = self._snapshot_alias_state()
         try:
-            initial_comprehension_state = self._snapshot_alias_state()
             self._bind_loop_target_from_iterable(first_generator.target, first_generator.iter)
             for condition in first_generator.ifs:
                 self.visit(condition)
@@ -6094,7 +6100,20 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self.comprehension_function_containers[id(owner)] = result[3]
             self._restore_alias_state(post_comprehension_state)
         finally:
+            if isinstance(owner, ast.GeneratorExp) and not eager:
+                # Only the outer iterable has definitely run. The generator
+                # may escape without being consumed, even if it has elements.
+                self._merge_alias_state_variants(
+                    initial_comprehension_state, [initial_comprehension_state, self._alias_state()]
+                )
             self._pop_scope()
+
+    def visit_Expr(self, node: ast.Expr) -> None:
+        if isinstance(node.value, ast.GeneratorExp):
+            # A discarded generator cannot execute its filters or body.
+            self.visit(node.value.generators[0].iter)
+        else:
+            self.visit(node.value)
 
     def visit_ListComp(self, node: ast.ListComp | ast.SetComp | ast.GeneratorExp) -> None:
         self._visit_comprehension(node, node.generators, (node.elt,))
@@ -7159,7 +7178,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     isinstance(argument, ast.GeneratorExp)
                     and len(node.args) == 1
                     and not node.keywords
-                    and self._sequence_constructor(node.func)
+                    and (
+                        (consumer := self._resolve_builtin_helper(node.func))
+                        in {"list", "tuple", "sum", "min", "max", "sorted", "set", "frozenset", "dict"}
+                        or (
+                            consumer in {"next", "any", "all"}
+                            and len(argument.generators) == 1
+                            and self._sequence_expression_length(argument.generators[0].iter) == 1
+                        )
+                    )
                 ):
                     self._visit_comprehension(argument, argument.generators, (argument.elt,), eager=True)
                 elif (
