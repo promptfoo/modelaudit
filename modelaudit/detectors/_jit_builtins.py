@@ -490,10 +490,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._late_writes: dict[int, dict[str, _LateWrite]] = {}
         self._unknown_calls = 0
         self._protocol_reads: set[str] = set()
+        self._protocol_aliases: set[str] = set()
         self._lazy_callback = False
         self._method_uses: set[str] = set()
         self._method_fields: set[str] = set()
         self._possible_field_calls: set[str] = set()
+        self._overwritten_field: ast.Attribute | None = None
         self.global_name_scopes: list[set[str]] = [set()]
         self.next_container_identity = 1
         self.mutable_sequence_identities: set[int] = set()
@@ -3417,7 +3419,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             and self.scope_kinds[scope_index] == "module"
             and (builtin or builtins_module or (not defined and name in self.dangerous_builtins))
         ):
-            self.limits.add(_UNRESOLVED_PROPERTY_REASON)
+            self.limits.add(_UNRESOLVED_METHOD_REASON if name in self._protocol_reads else _UNRESOLVED_PROPERTY_REASON)
         self.alias_scopes[scope_index][name] = builtin
         self.container_alias_scopes[scope_index][name] = container_aliases if container_aliases is not None else {}
         self.container_function_scopes[scope_index][name] = container_functions or {}
@@ -3677,7 +3679,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # can observe a new field even if a later write restores it.
         if builtin and self._method_fields and isinstance(target, (ast.Attribute, ast.Subscript)):
             member = target.attr if isinstance(target, ast.Attribute) else self._constant_string(target.slice)
-            if member in self._method_fields:
+            if member in self._method_fields and target is not self._overwritten_field:
                 self._possible_field_calls.add(builtin)
         if isinstance(target, ast.Subscript) and self._is_module_namespace(target.value):
             name = self._constant_string(target.slice)
@@ -4244,6 +4246,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             and self._reserve_index_work(len(resolved.summary[2]))
         ):
             for fid, _ in resolved.summary[2]:
+                self._register_protocol_alias(fid, target.attr)
                 self._guard_method_writes(fid, implicit=True)
         helper = binding[6]
         if isinstance(target, ast.Attribute) and not (
@@ -4561,12 +4564,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def visit_Module(self, node: ast.Module) -> None:
         self._module = node
-        for statement in node.body:
+        for index, statement in enumerate(node.body):
+            if self._method_fields and index + 1 < len(node.body):
+                self._overwritten_field = self._unobserved_store(statement, node.body[index + 1])
             self._argument_children.clear()
             self._argument_contents.clear()
             self._evaluated_calls[-1].clear()
             if not (isinstance(statement, ast.Assign) and self._replace_getter_default(statement)):
                 self.visit(statement)
+            self._overwritten_field = None
 
         self._check_late_methods()
         if alternate := self._alternate_sequence_pass():
@@ -4576,6 +4582,26 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self.findings.update(alternate.findings)
         if self.limits is not None and self._possible_field_calls - self.findings:
             self.limits.add(_UNRESOLVED_METHOD_REASON)
+
+    def _unobserved_store(self, first: ast.stmt, second: ast.stmt) -> ast.Attribute | None:
+        # Only skip the speculative callback for adjacent scalar stores. Both
+        # assignments still run through normal alias and descriptor handling.
+        match first, second:
+            case (
+                ast.Assign(targets=[ast.Attribute(value=ast.Name(id=name), attr=key) as field], value=ast.Name()),
+                ast.Assign(targets=[ast.Attribute(value=ast.Name(id=other), attr=member)], value=ast.Name(id=helper)),
+            ) if (name, key) == (other, member):
+                if (
+                    helper in _SCALAR_SHADOWS
+                    and helper not in self._shadowed_builtins
+                    and self._plain_instance(field.value)
+                    and self._builtin_fields.get(key, True)
+                    and "__setattr__" not in self._builtin_fields
+                    and "__class__" not in self._builtin_fields
+                    and not self._global_rebound(name)
+                ):
+                    return field
+        return None
 
     def _replace_getter_default(self, assignment: ast.Assign) -> bool:
         # A definite replacement on a known getter changes only the default,
@@ -6034,6 +6060,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             summary = methods.get(key)
             if summary and key[0].startswith("__") and key[0].endswith("__"):
                 for fid, _ in summary[2]:
+                    self._register_protocol_alias(fid, key[0])
                     if fid in self._method_writes:
                         deferred = key[0] not in {"__init__", "__new__"}
                         self._implicit_writers.setdefault(id(node), []).append((fid, deferred))
@@ -7775,6 +7802,21 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             and self.alias_scopes[scope].get(name) is None
             and f"{self._builtin_helper_marker_prefix(name)}{helper}" in self.builtins_module_aliases[scope]
         )
+
+    def _register_protocol_alias(self, fid: str, name: str) -> None:
+        # An installed protocol can invoke an inherited or module-level
+        # function that was never declared under the special method name.
+        fn = self.function_nodes.get(fid)
+        if fn is None or fid in self._protocol_aliases:
+            return
+        if getattr(fn, "name", None) == name and fn in self._declared_methods[-1]:
+            return
+        self._protocol_aliases.add(fid)
+        scope = _ScopeBindings([fn.body] if isinstance(fn, ast.Lambda) else fn.body)
+        parameters = {arg.arg for arg in ast.iter_child_nodes(fn.args) if isinstance(arg, ast.arg)}
+        reads = scope.reads - scope.local_names - parameters
+        self._protocol_reads.update(reads)
+        self._deferred_reads.update(reads)
 
     def _guard_implicit_writers(self, identity: int) -> None:
         # Python can invoke special methods without a visible method call.

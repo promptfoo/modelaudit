@@ -4515,6 +4515,32 @@ def test_method_writes_before_sibling_mapping_reads_are_tracked() -> None:
     assert any(call.name == "eval" for call in calls) or "jit_unresolved_method" in limits
 
 
+@pytest.mark.parametrize(
+    "installation",
+    ["class C:\n READER\n __len__=run", "class C:\n READER\nC.__len__=C.run", "READER\nclass C:__len__=run"],
+)
+def test_protocol_names_apply_to_aliased_methods(installation: str) -> None:
+    declarations = installation.replace("READER", "def run(self):return eval('1+1')")
+    source = f"eval=len\n{declarations}\n{{}}\nlen(C())\neval=len"
+    _assert_package_calls(source.format("eval=len"), set())
+    limits: set[str] = set()
+    high_risk_python_calls_in_source(source.format("from builtins import eval").encode(), builtin_limits=limits)
+    assert "jit_unresolved_method" in limits
+
+
+def test_immediate_plain_field_overwrite_needs_no_abstention() -> None:
+    source = "class Q:pass\nq=Q()\nq.cb=len\nclass C:\n def run(self):return q.cb('1+1')\nq.cb=eval\n"
+    _assert_package_calls(source + "q.cb=len\nC().run()", set())
+    _assert_package_calls(source + "C().run()\nq.cb=len", {"eval"})
+    # An active setter could consume the first write.
+    setter = "def __setattr__(self, key, value):value('1+1')"
+    limits: set[str] = set()
+    calls = high_risk_python_calls_in_source(
+        (source.replace("class Q:pass", "class Q:\n " + setter) + "q.cb=len").encode(), builtin_limits=limits
+    )
+    assert any(call.name == "eval" for call in calls) or "jit_unresolved_method" in limits
+
+
 def test_torch_package_method_can_expose_a_global_temporarily() -> None:
     source = (
         "eval=len\nclass C:\n"
