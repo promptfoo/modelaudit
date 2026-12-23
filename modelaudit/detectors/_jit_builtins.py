@@ -468,6 +468,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._method_scopes = [(0, 0)]
         self._method_writes: dict[str, set[str]] = {}
         self._declared_writers: set[str] = set()
+        self._module_writers: set[ast.AST] = set()
         self._deferred_bodies: set[str] = set()
         self._deferred_reads: set[str] = set()
         self._builtin_fields: dict[str, bool] = {}
@@ -569,7 +570,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if call is not None:
             # Callbacks can close over the caller. A method instead sees
             # the frame in which its class was defined, skipping callers.
-            self._method_scopes[-1] = (0, 0)
+            # A module writer sees pending globals but no caller locals.
+            self._method_scopes[-1] = (0, len(self.scope_kinds) - 1 if node in self._module_writers else 0)
         for i in reversed(range(len(self._declared_methods) - 1)):
             if node in self._declared_methods[i]:
                 self._method_scopes[-1] = (i, len(self._declared_methods) - 1)
@@ -3714,15 +3716,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _unbind_target(self, target: ast.AST) -> None:
         if isinstance(target, ast.Name):
-            if self.scope_kinds[-1] in {"class", "module"}:
-                self._remove_name_binding(target.id)
-            elif target.id in self.global_name_scopes[-1]:
+            if target.id in self.global_name_scopes[-1]:
                 self._bind_name(
                     target.id,
                     target.id if target.id in self.dangerous_builtins else None,
                     defined=False,
                 )
                 self.builtins_module_aliases[-1].add(self._global_delete_marker(target.id))
+            elif self.scope_kinds[-1] in {"class", "module"}:
+                self._remove_name_binding(target.id)
             else:
                 self._bind_name(target.id, None, defined=False)
         elif isinstance(target, ast.Attribute):
@@ -5234,6 +5236,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._method_writes[function_id] = global_writes
             if self.scope_kinds[-2] == "class":
                 self._declared_writers.add(function_id)
+            elif self.scope_kinds[-2] == "module":
+                self._module_writers.add(node)
             if len(global_writes) == 1 and len(node.body) <= 3 and not node.decorator_list:
                 body = node.body
                 match body[-1]:

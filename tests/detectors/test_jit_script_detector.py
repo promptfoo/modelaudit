@@ -10896,6 +10896,21 @@ class TestJITScriptDetector:
         for call in (f"{builder}(fn)", "[read][0](fn)", "op.call(read, fn)", "read.__call__(fn)"):
             assert _analyze_aliases(setup + f"{call}['cb']=eval\n" + use) == (set(), {"jit_unresolved_property"})
 
+    def test_module_writer_reads_module_value_without_caller_shadow(self) -> None:
+        source = (
+            "value=MODULE\ncb=len\ndef change():global cb;cb=value\ndef run(value):change();return cb('1+1')\nrun(ARG)"
+        )
+        assert _analyze_aliases(source.replace("MODULE", "eval").replace("ARG", "len")) == ({"eval"}, set())
+        assert _analyze_aliases(source.replace("MODULE", "len").replace("ARG", "eval")) == (set(), set())
+
+    def test_class_deletion_obeys_global_declaration(self) -> None:
+        source = (
+            "class Box:\n @property\n def child(self):return eval\neval=len\n"
+            "class Change:\n SCOPE\n del eval\nBox().child('1')"
+        )
+        assert _analyze_aliases(source.replace("SCOPE", "global eval")) == ({"eval"}, set())
+        assert _analyze_aliases(source.replace("SCOPE", "eval=len")) == (set(), set())
+
     def test_awaiting_writer_publishes_its_effects(self) -> None:
         source = (
             "cb=eval\nclass Box:\n @property\n def child(self):return cb\n"
