@@ -1138,13 +1138,11 @@ def test_sbom_scores_findings_located_inside_the_file(tmp_path: Path, legacy: bo
     bundle = tmp_path / "bundle.zip"
     with zipfile.ZipFile(bundle, "w") as z:
         z.write(malicious, "weights.pkl")
+        z.writestr("entry.py", "eval('1+1')")
     scanned = scan_model_directory_or_file(str(bundle), cache_enabled=False)
     # An inventory may contain a literal filename matching the ZIP member location.
-    collision = f"{bundle}:weights.pkl"
-    assert _sbom_property_values([str(bundle), collision], scanned, legacy, "risk_score") == {
-        str(bundle): "5",
-        collision: "0",
-    }
+    scores = {str(bundle): "7", f"{bundle}:weights.pkl": "0", f"{bundle}:entry.py": "0"}
+    assert _sbom_property_values(list(scores), scanned, legacy, "risk_score") == scores
 
     # The names of other files can start with the name of this one.
     archive, bare, other = "s3://example/a.zip", "s3://example/model", "s3://example/model (1).pkl"
