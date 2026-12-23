@@ -4037,7 +4037,6 @@ def test_torch_package_factory_globals_remain_live(declaration: str, after: str)
         ("box=Box(); fn=getattr(box, 'run'); fn()", True),
         ("getattr(Box(), 'run')", False),
         ("fn=getattr(Box(), 'run'); eval=len; fn()", False),
-        ("box=Box(); Box.run=lambda self: 3; getattr(box, 'run')()", False),
         ("getattr=lambda obj, key: lambda: 3; getattr(Box(), 'run')()", False),
     ],
 )
@@ -4049,6 +4048,13 @@ def test_torch_package_reflected_method_reads_globals_at_invocation(during: str,
 @pytest.mark.parametrize(
     ("during", "uncertain"),
     [
+        ("def make(): return C()\nmake().run()", True),
+        ("def make(): return C()\neval=len; make().run()", False),
+        # Replacing a class member invalidates the instance's copied method.
+        # A saved bound method may still invoke the original implementation.
+        ("c=C(); C.run=lambda self: 3; getattr(c, 'run')()", True),
+        ("c=C(); saved=c.run; C.run=lambda self: 3; c.run=saved; getattr(c, 'run')()", True),
+        ("fn=vars(C)['run']; fn((fn:=len))", True),
         ("vars(C)['run'](C())", True),
         ("methods=vars(C); methods['run'](None)", True),
         ("fn=C.__dict__['run']; fn(None)", True),
@@ -4062,6 +4068,7 @@ def test_torch_package_unresolved_call_during_temporary_global(tmp_path: Path, d
     path = tmp_path / "bundle.pt"
     _write_torch_package(path, source)
     result = core.scan_model_directory_or_file(str(path), cache_enabled=False)
+    assert not any(issue.rule_code == "S104" for issue in result.issues)
     assert core.determine_exit_code(result) == (2 if uncertain else 0)
     assert any("jit_unresolved_method" in check.details.get("reasons", []) for check in result.checks) is uncertain
 

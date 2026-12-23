@@ -449,7 +449,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._late_methods: dict[int, list[_LateClass]] = {}
         self._late_writes: dict[int, dict[str, _LateWrite]] = {}
         self._unknown_calls = 0
-        self._escaped_class_namespace = False
         self.global_name_scopes: list[set[str]] = [set()]
         self.next_container_identity = 1
         self.mutable_sequence_identities: set[int] = set()
@@ -6612,8 +6611,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if self._is_class_name(arg):
                     self._invalidate_instance_slots(arg)
         if (helper == "vars" and len(args) == 1) or (helper == "delattr" and len(args) == 2):
-            if helper == "vars" and node not in self.discarded_calls and self._is_class_name(args[0]):
-                self._escaped_class_namespace = True
             self._invalidate_instance_slots(args[0])
             if helper == "delattr" and (member := self._constant_string(args[1])):
                 self._written_attribute(ast.Attribute(value=args[0], attr=member, ctx=ast.Del()))
@@ -6793,8 +6790,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         ):
             self._invalidate_namespace_descriptor(None)
         if methods & self._INSTANCE_ESCAPES:
-            if "__dict__" in methods and self._is_class_name(owner):
-                self._escaped_class_namespace = True
             self._invalidate_instance_slots(owner)
         elif isinstance(owner, ast.Name) and self._lookup_container_identity(owner.id) in self._instance_identities:
             # Saving a bound method loses the implicit receiver at its later
@@ -7456,6 +7451,20 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         elif invoker in {"map", "filter", "functools.reduce"} and len(node.args) >= 2:
             self._analyze_eager_callback_calls(node, invoker)
         elif node not in self._evaluated_calls[-1]:
+            # An unknown callee may enter a method on an untracked receiver.
+            # Select the callee before arguments, but count the invocation after.
+            func = node.func
+            if isinstance(func, ast.Subscript) and isinstance(func.slice, ast.Constant):
+                literal = func.value
+                if (
+                    isinstance(literal, (ast.List, ast.Tuple))
+                    and len(literal.elts) == 1
+                    and isinstance(literal.elts[0], ast.Name)
+                ):
+                    func = literal.elts[0]
+            unknown = (
+                bool(self._late_methods) and not self._definition_scopes and not self._resolve_builtin_helper(func)
+            )
             for argument in node.args:
                 if (
                     isinstance(argument, ast.GeneratorExp)
@@ -7490,22 +7499,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     self._visit_mapping_spread(keyword.value)
                 else:
                     self._visit_mapping_argument(keyword.value)
-        if (
-            self._late_writes
-            and not self._definition_scopes
-            and node not in self._evaluated_calls[-1]
-            and not self._resolve_builtin_helper(node.func)
-            and (
-                # Unbound methods can escape through a namespace alias and
-                # later be invoked with an arbitrary receiver.
-                self._escaped_class_namespace
-                or any(
-                    self._plain_instance(arg) or self._is_class_name(arg)
-                    for arg in chain(node.args, (kw.value for kw in node.keywords))
-                )
-            )
-        ):
-            self._unknown_calls += 1
+            if unknown:
+                self._unknown_calls += 1
         if len(node.args) >= 2 and self._is_builtin_helper(node.func, "getattr"):
             owner = node.args[0]
             names = self._constant_strings(node.args[1])
