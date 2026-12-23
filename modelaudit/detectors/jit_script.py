@@ -499,6 +499,7 @@ def _stable_class_shadow(data: bytes) -> bool:
     reads: set[str] = set()
     cls = None
     wrappers: set[str] = set()
+    factories: set[str] = set()
     called = False
     for stmt in tree.body:
         if isinstance(stmt, ast.Assign) and isinstance(target := stmt.targets[0], ast.Name):
@@ -542,7 +543,9 @@ def _stable_class_shadow(data: bytes) -> bool:
                     or bool(getattr(stmt, "type_params", ()))
                 ):
                     return False
-                if _fresh_instance_method(cls, ast.Expr(value=call)) is None:
+                if isinstance(call.func, ast.Name) and call.func.id == cls.name and not (call.args or call.keywords):
+                    factories.add(name)
+                elif _fresh_instance_method(cls, ast.Expr(value=call)) is None:
                     return False
                 # Local name copies cannot change the method's global binding.
                 for local in locals_:
@@ -556,6 +559,12 @@ def _stable_class_shadow(data: bytes) -> bool:
             case ast.Expr(value=expr) | ast.Assign(targets=[ast.Name()], value=expr) if cls and reads <= bound:
                 match expr:
                     case ast.Call(func=ast.Name(id=func), args=[], keywords=[]) if func in wrappers:
+                        pass
+                    case ast.Call(
+                        func=ast.Attribute(value=ast.Call(func=ast.Name(id=factory), args=[], keywords=[])),
+                        args=[],
+                        keywords=[],
+                    ) if factory in factories:
                         pass
                     case ast.Call(
                         func=ast.Subscript(
