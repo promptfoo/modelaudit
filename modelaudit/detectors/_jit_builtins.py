@@ -860,6 +860,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         ]
         return effects, self._merge_bindings(return_bindings), tuple(sorted(functions))
 
+    def _explicit_function(self, node: ast.Attribute) -> _FunctionAliasSummary | None:
+        if node.attr != "__call__" or not isinstance(node.value, ast.Name) or self._lookup_attribute_alias(node)[0]:
+            return None
+        summary = self._lookup_function_summary(node.value.id)[1]
+        if summary and len(summary[2]) == 1:
+            fid, offset = summary[2][0]
+            func = self.function_nodes.get(fid)
+            if not offset and isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)) and not func.decorator_list:
+                return summary
+        return None
+
     def _function_summary_for_node(self, node: ast.AST) -> _FunctionAliasSummary | None:
         if (selected := self._evaluated_callables[-1].get(node)) is not None:
             return selected.summary
@@ -880,7 +891,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     return summary
             attribute_key = self._attribute_alias_key(node)
             if attribute_key is not None:
-                return self._lookup_function_summary(self._attribute_function_name(attribute_key))[1]
+                return self._lookup_function_summary(self._attribute_function_name(attribute_key))[
+                    1
+                ] or self._explicit_function(node)
         if isinstance(node, ast.Subscript):
             key_resolved, key = self._constant_container_key(node.slice)
             if key_resolved:
@@ -5242,7 +5255,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 else:
                     terminal = self._visit_statements(function_node.body)
                     returned = terminal.value if isinstance(terminal, ast.Return) else None
-                if function_id in self._declared_writers or isinstance(node.func, ast.Attribute):
+                if function_id in self._declared_writers or (
+                    isinstance(node.func, ast.Attribute) and not self._explicit_function(node.func)
+                ):
                     self._guard_method_writes(function_id)
                 elif not deferred:
                     # Indirection may retain only the callee identity. Publish
