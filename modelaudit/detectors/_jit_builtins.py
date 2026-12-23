@@ -897,10 +897,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if isinstance(node, ast.Name):
             marker_prefix = self._operator_helper_marker_prefix(node.id)
             for index in self._visible_scope_indexes(node.id):
+                aliases = self.builtins_module_aliases[index]
+                if marker_prefix + "globals()" in aliases:
+                    if f"<namespace:{node.id}>" in self.defined_names[index] and node.id not in aliases:
+                        return "globals()"
+                    # Copying a possible alias must not make it definite.
+                    self._invalidate_namespace_descriptor(None)
+                    return None
                 return self._first_marker_value(index, marker_prefix)
             return None
         if (
-            isinstance(node, ast.Subscript) or (isinstance(node, ast.Call) and not node.args)
+            isinstance(node, (ast.Subscript, ast.NamedExpr)) or (isinstance(node, ast.Call) and not node.args)
         ) and self._is_module_namespace(node):
             return "globals()"
         if isinstance(node, ast.Attribute) and node.attr == "__getitem__":
@@ -1832,6 +1839,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.container_identity_scopes[0][f"<children:{parent}>"] = positions
 
     def _named_list(self, node: ast.expr, *, capture: bool = False) -> ast.expr:
+        if isinstance(node, (ast.Subscript, ast.NamedExpr)) and self._is_module_namespace(node):
+            # Later entries or keys may have rebound the selected name to a list or dict.
+            return node
         while isinstance(node, (ast.IfExp, ast.NamedExpr, ast.Await)):
             if isinstance(node, ast.IfExp):
                 truth = self._constant_truth(node.test)
@@ -1895,6 +1905,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return node
 
     def _container_expression_identity(self, node: ast.AST) -> int | None:
+        if isinstance(node, (ast.Subscript, ast.NamedExpr)) and self._is_module_namespace(node):
+            return None
         if (identity := self._slot_identity(node)) is not None:
             return identity
         if isinstance(node, ast.Name):
@@ -2943,7 +2955,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return None
 
     def _is_module_namespace(self, node: ast.AST) -> bool:
-        if isinstance(node, ast.Subscript):
+        if isinstance(node, (ast.Subscript, ast.NamedExpr)):
             slot = self._evaluated_callables[-1].get(node)
             return slot is not None and slot.namespace
         if isinstance(node, ast.Name):
@@ -4353,6 +4365,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self, target: ast.AST, resolved: _AssignmentValue, scope_index: int, rhs: ast.AST | None = None
     ) -> None:
         binding = resolved.binding
+        if resolved.operator == "globals()" and (
+            not isinstance(target, ast.Name) or self.scope_kinds[scope_index] == "class"
+        ):
+            # A field or container slot loses the module marker. A later write
+            # through that reference could rebind any getter dependency.
+            self._invalidate_namespace_descriptor(None)
         # Attribute tables conflate an unknown value with a harmless builtin.
         # Trust a field only while *all* its observed stores are builtin copies.
         if isinstance(target, ast.Attribute) or (
@@ -4702,6 +4720,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     )
 
     def visit_Module(self, node: ast.Module) -> None:
+        declarations_only = True
         self._module = node
         for index, statement in enumerate(node.body):
             self._observe_implicit_dispatch(statement)
@@ -4710,7 +4729,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._argument_children.clear()
             self._argument_contents.clear()
             self._evaluated_calls[-1].clear()
-            if not self._replace_getter_default(statement):
+            forwarded = False
+            if declarations_only and not self._plain_declaration(statement):
+                declarations_only = False
+                forwarded = isinstance(statement, ast.Expr) and self._forward_namespace_write(statement.value)
+            if not forwarded and not self._replace_getter_default(statement):
                 self.visit(statement)
             self._overwritten_field = None
             if index + 1 < len(node.body):
@@ -4762,6 +4785,71 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 ):
                     return field
         return None
+
+    def _plain_declaration(self, node: ast.stmt) -> bool:
+        # An opaque earlier write can change the function, the dictionary or
+        # the function's builtins without changing our recorded aliases.
+        if getattr(node, "type_params", ()):
+            return False
+        match node:
+            case ast.Assign(targets=[ast.Name(id=name)], value=value):
+                plain = isinstance(value, (ast.Name, ast.Constant)) or self._plain_module_dict(value)
+            case ast.FunctionDef(name=name, args=args, decorator_list=decorators):
+                if args.posonlyargs or args.defaults or args.kwonlyargs or args.vararg or args.kwarg:
+                    return False
+                plain = not any(_function_annotations(node)) and all(
+                    isinstance(d, ast.Name) and d.id == "property" for d in decorators
+                )
+            case ast.ClassDef(name=name, bases=[], keywords=[], decorator_list=[]):
+                plain = all(isinstance(s, ast.FunctionDef) and self._plain_declaration(s) for s in node.body)
+            case _:
+                return False
+        return plain and name not in _PYTHON_BUILTIN_NAMES and not name.startswith("__")
+
+    def _plain_module_dict(self, node: ast.expr) -> bool:
+        match node:
+            case ast.Name():
+                return self._resolve_operator_helper(node) == "globals()"
+            case ast.Call(func=ast.Name(id="globals" | "locals" | "vars"), args=[], keywords=[]):
+                return True
+        return False
+
+    def _forward_namespace_write(self, call: ast.expr) -> bool:
+        # No other argument or statement may consume the namespace.
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+            return False
+        summary = self._lookup_function_summary(call.func.id)[1]
+        if not summary or len(summary[2]) != 1:
+            return False
+        method = self.function_nodes[summary[2][0][0]]
+        if not isinstance(method, ast.FunctionDef) or method.decorator_list or len(method.body) != 1:
+            return False
+        match method.body[0]:
+            case ast.Assign(
+                targets=[ast.Subscript(value=ast.Name(id=param), slice=ast.Constant(value=str() as key))],
+                value=ast.Name() as source,
+            ):
+                pass
+            case _:
+                return False
+        if key.startswith("__") or key in _PYTHON_BUILTIN_NAMES or source.id not in _PYTHON_BUILTIN_NAMES:
+            return False
+        args = call.args
+        if len(args) == 1 and isinstance(args[0], ast.Starred) and isinstance(args[0].value, (ast.Tuple, ast.List)):
+            args = args[0].value.elts
+        params = method.args.args
+        if len(params) != len(args) + len(call.keywords) or not key.isidentifier():
+            return False
+        supplied = {p.arg: arg for p, arg in zip(params, args, strict=False)}
+        supplied.update((kw.arg, kw.value) for kw in call.keywords if kw.arg is not None)
+        if set(supplied) != {p.arg for p in params} or source.id in supplied:
+            return False
+        owner = supplied.pop(param, None)
+        if owner is None or not all(isinstance(arg, ast.Constant) for arg in supplied.values()):
+            return False
+        if not self._plain_module_dict(owner):
+            return False
+        return self._reserve_call_expansion() and self._bind_namespace_value(owner, key, self._assignment_value(source))
 
     def _replace_getter_default(self, statement: ast.stmt) -> bool:
         # A definite replacement on a known getter changes only the default,
@@ -5062,6 +5150,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         while scope_index > 0 and self.scope_kinds[scope_index] == "comprehension":
             scope_index -= 1
         self._bind_targets_from_value((node.target,), node.value, scope_index=scope_index)
+        if self._is_module_namespace(node.target) and self._resolve_operator_helper(node.target) == "globals()":
+            self._evaluated_callables[-1][node] = _EvaluatedCallable(None, None, namespace=True)
         # A later literal element can mutate a named copy before the
         # enclosing container has recorded references to its children.
         if (
