@@ -46,7 +46,7 @@ class _Slot:
 class PackageImports:
     """Connect exact imports, reexports and attribute reads within one archive root."""
 
-    _symbols: dict[tuple[str, str, str], _Slot] = field(default_factory=dict)
+    _modules: dict[tuple[str, str], _Slot] = field(default_factory=dict)
 
     def record(
         self,
@@ -63,8 +63,18 @@ class PackageImports:
         absolute = path.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
         pending: list[tuple[_Slot, _Value]] = []
 
+        def namespace(module: str) -> _Slot:
+            return self._modules.setdefault((root, module), _Slot())
+
         def symbol(module: str, name: str) -> _Slot:
-            return self._symbols.setdefault((root, module, name), _Slot())
+            owner = namespace(module)
+            if name not in owner.attributes:
+                owner.attributes[name] = slot = _Slot()
+                # Replay earlier wildcard sources for this new name only.
+                if owner.values and reserve(len(owner.values)):
+                    projection = _Slot(attributes={name: slot})
+                    pending.extend((projection, value) for value in owner.values)
+            return owner.attributes[name]
 
         def connect(source: _Slot, target: _Slot) -> bool:
             if target not in source.copies:
@@ -155,12 +165,14 @@ class PackageImports:
                     if alias in unread:
                         continue
                     if alias.name == "*":
-                        # __all__ can expose even private names. Link only
-                        # consumer reads, charging repeated imports as well.
+                        # __all__ can expose even private names. Project local
+                        # reads and any names requested by downstream peers.
+                        if exported:
+                            pending.append((namespace(absolute), module))
                         if not reserve(len(reads)):
                             return False
                         for name in reads:
-                            if not alias_to(symbol(module, name), name, exported):
+                            if not connect(symbol(module, name), binding(name)):
                                 return False
                         continue
                     name = alias.asname or alias.name.partition(".")[0]
