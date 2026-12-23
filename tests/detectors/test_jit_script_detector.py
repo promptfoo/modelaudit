@@ -9940,6 +9940,34 @@ class TestJITScriptDetector:
             )
             assert limits == {reason}
 
+    @pytest.mark.parametrize(
+        "expose",
+        [
+            "",
+            "helper.__builtins__['list'] = Fake",
+            "unrelated = helper.__globals__; unrelated.update(list=Fake)",
+            "ns = getattr(helper, '__builtins__'); other = ns; other['list'] = Fake",
+            "import builtins as b; box = [b.__dict__]; box[0]['list'] = Fake",
+            "import builtins as b; box = [vars(b)]; box[0]['list'] = Fake",
+            "ns = __builtins__; ns['list'] = Fake",
+            "replace(0, helper.__builtins__)",
+        ],
+    )
+    def test_inferred_child_link_can_receive_a_callback_after_replacement(self, expose: str) -> None:
+        setup = (
+            "class Fake:\n    @staticmethod\n    def __getitem__(owner, key): return [[len]]\n"
+            "def helper(): pass\ndef replace(arg, ns): ns['list'] = Fake\n"
+            f"leaf = [len]; q = [[leaf]]\n{expose}\n"
+            "r = list.__getitem__(q, 0); r[0] = [len]\n"
+        )
+        for callback in ("eval", "len"):
+            limits: set[str] = set()
+            tree = ast.parse(setup + f"leaf[0] = {callback}; q[0][0][0]('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
+                {"eval"} if callback == "eval" else set()
+            )
+            assert limits == ({"jit_indirect_getitem"} if expose else {"jit_inferred_alias_write"})
+
     def test_unused_property_read_does_not_affect_later_writes(self) -> None:
         source = (
             "class Box:\n @property\n def child(self): return q\n"
