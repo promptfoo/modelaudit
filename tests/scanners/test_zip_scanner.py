@@ -3828,6 +3828,69 @@ def test_scan_zip_honors_max_mar_python_analysis_bytes_config(tmp_path: Path, mo
     assert "onnx_tentative_candidate_analysis_unavailable" not in reasons
 
 
+def _write_torch_package(path: Path, *modules: str, marker_root: str = "bundle") -> None:
+    # PackageExporter puts the version under .data and allows arbitrary pickle resource paths.
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("bundle/weights/data.pkl", pickle.dumps({"size": 1}, protocol=2))
+        for index, source in enumerate(modules):
+            archive.writestr(f"bundle/lib/entry{index}.py", source)
+        archive.writestr(f"{marker_root}/.data/extern_modules", "\n")
+        archive.writestr("bundle/.data/python_version", "3.12.0")
+        archive.writestr("bundle/.data/version", "6\n")
+        archive.writestr("bundle/byteorder", "little")
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("slots = [[eval]]; row = slots[0]; answer = row[0]('1+1')", {"S104"}),
+        ("slots = [[eval]]; row = slots.__getitem__(0); answer = row[0]('1+1')", {"S104"}),
+        ("slots = [[len]]; row = slots.__getitem__(0); answer = row[0]('1+1')", set()),
+        ("slots = [[len], [eval]]; row = slots[0]; answer = row[0]('1+1')", set()),
+        ("slots = [[__import__]]; row = slots[0]; row[0]('os'); import os; os.system('echo')", {"S106", "S101"}),
+    ],
+)
+def test_torch_package_python_aliases(tmp_path: Path, source: str, expected: set[str]) -> None:
+    path = tmp_path / "renamed.pt"
+    _write_torch_package(path, source)
+    result = core.scan_model_directory_or_file(str(path), cache_enabled=False)
+
+    findings = [issue for issue in result.issues if issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}]
+    assert {issue.rule_code for issue in findings} == expected
+    assert all(issue.location == f"{path}:bundle/lib/entry0.py" for issue in findings)
+    assert core.determine_exit_code(result) == (1 if expected else 0)
+
+
+@pytest.mark.parametrize(("builtin", "exit_code"), [("len", 2), ("eval", 1)])
+def test_torch_package_shares_alias_budget_across_modules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, builtin: str, exit_code: int
+) -> None:
+    from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
+
+    monkeypatch.setattr(_DangerousBuiltinCallVisitor, "_MAX_SEQUENCE_ENTRIES", 2)
+    path = tmp_path / "bundle.pt"
+    source = f"slots = [[{builtin}]]; row = slots[0]; answer = row[0]('1+1')"
+    _write_torch_package(path, source, source)
+
+    result = ZipScanner().scan(str(path))
+    assert not result.success
+    assert any(
+        "unresolved PyTorch aliases" in check.message and check.location == f"{path}:bundle/lib/entry1.py"
+        for check in result.checks
+    )
+    _assert_inconclusive_zip_aggregate_not_cached(
+        path,
+        "zip_python_member_analysis_incomplete",
+        tmp_path / "cache",
+        expected_exit_code=exit_code,
+        expected_security_findings=builtin == "eval",
+    )
+
+    # An unrelated marker elsewhere in the ZIP must not consume this module budget.
+    _write_torch_package(path, "slots = [[len]]", "slots = [[len]]", marker_root="other")
+    assert core.determine_exit_code(core.scan_model_directory_or_file(str(path), cache_enabled=False)) == 0
+
+
 def test_scan_zip_python_member_honors_pep263_encoding_declaration(tmp_path: Path) -> None:
     """PEP 263 encoding declarations must be honored when parsing member sources."""
     archive_path = tmp_path / "source_bundle.zip"

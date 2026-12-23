@@ -1902,6 +1902,20 @@ class ZipScanner(BaseArchiveScanner):
                 result.finish(success=False)
                 return result
 
+            # PackageImporter reads .data/extern_modules below the archive's
+            # first path component. Its Python modules need not neighbor data.pkl.
+            package_roots = {
+                root
+                for info in entries
+                if (root := info.filename.partition("/")[0])
+                and info.filename == f"{root}/.data/extern_modules"
+                and (f"{root}/.data/version" in z.NameToInfo or f"{root}/version" in z.NameToInfo)
+            }
+            if package_roots:
+                from ..detectors.jit_script import _builtin_work_scope
+
+                archive_stack.enter_context(_builtin_work_scope())
+
             # Scan each file in the archive
             extracted_uncompressed_size = 0
             for info in extractable_entries:
@@ -2018,9 +2032,16 @@ class ZipScanner(BaseArchiveScanner):
                                 result.merge_member_result(mar_python_result, name)
                                 if not mar_python_result.success:
                                     scan_complete = False
-                        else:
+                        root, _, module_name = name.partition("/")
+                        is_package_module = (
+                            root in package_roots
+                            and module_name.endswith(".py")
+                            and not module_name.startswith(".data/")
+                        )
+                        if not is_mar_python_fallback or is_package_module:
                             scan_archive_member_for_known_risks(
                                 archive_kind="ZIP",
+                                torch_package_module=is_package_module,
                                 archive_path=path,
                                 member_name=name,
                                 tmp_path=tmp_path,

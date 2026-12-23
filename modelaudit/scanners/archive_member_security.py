@@ -6027,12 +6027,17 @@ def high_risk_python_calls_in_tree(tree: ast.AST) -> set[HighRiskPythonCall]:
     }
 
 
-def high_risk_python_calls_in_source(source_bytes: bytes) -> set[HighRiskPythonCall]:
+def high_risk_python_calls_in_source(
+    source_bytes: bytes, *, builtin_limits: set[str] | None = None
+) -> set[HighRiskPythonCall]:
     """Return the set of high-risk Python calls resolvable from ``source_bytes``.
 
     Passes ``source_bytes`` to ``ast.parse`` directly so PEP 263 encoding
     declarations (``# -*- coding: latin-1 -*-``) are honored instead of being
     lossily replaced before parsing.
+
+    Supplying ``builtin_limits`` also analyzes PyTorch package aliases and
+    collects reasons for incomplete coverage without discarding resolved calls.
 
     Raises:
         PythonArchiveMemberParseError: when the source cannot be parsed or
@@ -6046,7 +6051,14 @@ def high_risk_python_calls_in_source(source_bytes: bytes) -> set[HighRiskPythonC
         raise PythonArchiveMemberParseError(str(exc)) from exc
 
     try:
-        return high_risk_python_calls_in_tree(tree)
+        calls = high_risk_python_calls_in_tree(tree)
+        if builtin_limits is not None:
+            from ..detectors.jit_script import JITScriptDetector
+
+            for name in JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=builtin_limits):
+                if name in _HIGH_RISK_PYTHON_CALLS:
+                    calls.add(HighRiskPythonCall(name=name, rule_code=_rule_code_for_high_risk_call(name)))
+        return calls
     except RecursionError as exc:
         raise PythonArchiveMemberParseError(f"analysis exceeded recursion limit: {exc}") from exc
 
@@ -6132,6 +6144,7 @@ def scan_archive_member_for_known_risks(
     analyze_python_source: bool = True,
     analyze_executable_content: bool = True,
     sniff_python_source: bool = False,
+    torch_package_module: bool = False,
 ) -> None:
     """Inspect generic archive members that nested dispatch would otherwise ignore.
 
@@ -6171,7 +6184,10 @@ def scan_archive_member_for_known_risks(
             if analyze_executable_content and _python_member_has_non_python_shebang(source_bytes):
                 checks.executable("detected")
                 return
-            calls = high_risk_python_calls_in_source(source_bytes)
+            builtin_limits: set[str] | None = set() if torch_package_module else None
+            calls = high_risk_python_calls_in_source(source_bytes, builtin_limits=builtin_limits)
+            if builtin_limits:
+                checks.incomplete_python("has unresolved PyTorch aliases", reasons=sorted(builtin_limits))
         except PythonArchiveMemberParseError as exc:
             if analyze_executable_content:
                 outcome = _probe_extracted_member(tmp_path, "python").outcome
