@@ -3829,6 +3829,30 @@ def test_scan_zip_honors_max_mar_python_analysis_bytes_config(tmp_path: Path, mo
     assert "onnx_tentative_candidate_analysis_unavailable" not in reasons
 
 
+@pytest.mark.parametrize(
+    ("decorator", "access", "unsafe"),
+    [
+        ("def property(fn): return fn", "b.child", False),
+        ("def property(fn): return fn", "b.child()", True),
+        ("def property(fn): return fn", "getattr(b, 'child')()", True),
+        ("def property(fn): return fn", "fn=b.child; fn()", True),
+        ("", "b.child", True),
+    ],
+)
+def test_torch_package_method_writes_require_invocation(
+    tmp_path: Path, decorator: str, access: str, unsafe: bool
+) -> None:
+    path = tmp_path / "model.pt"
+    _write_torch_package(
+        path,
+        f"callbacks=[len]\n{decorator}\nclass Box:\n    @property\n    def child(self): callbacks[0]=eval\n"
+        f"b=Box()\n{access}\nanswer=callbacks[0]('1+1')",
+    )
+    result = core.scan_model_directory_or_file(str(path), cache_enabled=False)
+    assert core.determine_exit_code(result) == int(unsafe)
+    assert any(issue.rule_code == "S104" for issue in result.issues) == unsafe
+
+
 def _write_torch_package(path: Path, *modules: str, marker_root: str = "bundle") -> None:
     # PackageExporter puts the version under .data and allows arbitrary pickle resource paths.
     with zipfile.ZipFile(path, "w") as archive:
@@ -3857,6 +3881,21 @@ def _write_torch_package(path: Path, *modules: str, marker_root: str = "bundle")
         ("eval = len\nclass Box:\n    def run(self): return eval('x')", set()),
         ("if True:\n    eval = len\n    class Box:\n        def run(self): return eval('x')", set()),
         ("if True:\n    len = eval\n    class Box:\n        def run(self): return len('1+1')", {"S104"}),
+        (
+            "q=[len]\nclass Box:\n    def child(self): q[0]=eval\n"
+            "    def trigger(self, x=[locals][0]()['child'](None)): pass\nanswer=q[0]('3*2')",
+            {"S104"},
+        ),
+        (
+            "q=[len]\nclass Box:\n    def child(self): q[0]=eval\n"
+            "    def run(self,src): self.child(); return q[0](src)\nb=Box(); b.child; answer=q[0]('3*2')",
+            {"S104"},
+        ),
+        (
+            "q=[len]\ndef __p(fn): return fn\n_Box__p=property\nclass Box:\n"
+            "    @__p\n    def child(self): q[0]=eval\nb=Box(); b.child; answer=q[0]('3*2')",
+            {"S104"},
+        ),
         ("from __future__ import annotations\ndef transform(x: eval('T')): return x", set()),
         ("list = lambda x: [len]\nclass Box:\n    def run(self): return list([eval])[0]('x')", set()),
         ("from builtins import list\nclass Box:\n    def run(self): return list([eval])[0]('1+1')", {"S104"}),
@@ -4108,7 +4147,7 @@ def test_torch_package_bounds_scalar_aliases_without_losing_generic_findings(
     assert any("torch_package_ast_limit" in check.details.get("reasons", []) for check in result.checks)
 
 
-@pytest.mark.parametrize("outer_type", ["zip", "tar.gz", "manifest"])
+@pytest.mark.parametrize("outer_type", ["zip", "tar.gz", "manifest", "mar"])
 def test_nested_torch_packages_share_outer_archive_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outer_type: str
 ) -> None:
@@ -4119,8 +4158,11 @@ def test_nested_torch_packages_share_outer_archive_budget(
     _write_torch_package(a, "x=1")
     _write_torch_package(b, "y=2")
     outer = tmp_path / f"outer.{outer_type}"
-    if outer_type == "zip":
+    if outer_type in {"zip", "mar"}:
         with zipfile.ZipFile(outer, "w") as archive:
+            if outer_type == "mar":
+                archive.writestr("MAR-INF/MANIFEST.json", '{"model":{"handler":"handler.py","serializedFile":"a.zip"}}')
+                archive.writestr("handler.py", "def handle(data, context): return data")
             archive.write(a, a.name)
             archive.write(b, b.name)
     else:
@@ -4130,9 +4172,17 @@ def test_nested_torch_packages_share_outer_archive_budget(
             tar.add(b, b.name)
         if outer_type == "manifest":
             outer.write_text('{"layers": ["outer.tar.gz"]}', encoding="utf-8")
-    result = core.scan_model_directory_or_file(str(outer), cache_enabled=False)
-    assert core.determine_exit_code(result) == 2
-    assert any("torch_package_ast_limit" in check.details.get("reasons", []) for check in result.checks)
+    if outer_type == "mar":
+        from modelaudit.scanners.torchserve_mar_scanner import TorchServeMarScanner
+
+        direct = TorchServeMarScanner().scan(str(outer))
+        assert not direct.success
+        checks = direct.checks
+    else:
+        result = core.scan_model_directory_or_file(str(outer), cache_enabled=False)
+        assert core.determine_exit_code(result) == 2
+        checks = result.checks
+    assert any("torch_package_ast_limit" in check.details.get("reasons", []) for check in checks)
     assert ZipScanner().scan(str(b)).success
 
 

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import IO, Any, ClassVar, Literal
 
 from .. import core
+from .._package_budget import package_work_scope
 from ..scanner_registry_metadata import TEKKEN_V7_FILENAMES
 from ..scanner_results import INCONCLUSIVE_SCAN_OUTCOME, mark_inconclusive_scan_result
 from ..utils.file._compression import COMPRESSED_WRAPPER_NAME_CONFIG_KEY, compressed_wrapper_name, is_zlib_header
@@ -838,6 +839,7 @@ class CompressedScanner(BaseScanner):
         )
 
     @tokenizer_audit_scope()
+    @package_work_scope()
     def scan(self, path: str) -> ScanResult:
         result = self._check_path(path)
         if not result.success or result.has_errors:

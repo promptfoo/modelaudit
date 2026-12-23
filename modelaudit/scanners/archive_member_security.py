@@ -2528,8 +2528,66 @@ class _InitializerContext:
     loader_indices: tuple[int, ...]
 
 
+def _methods_stay_dormant(tree: ast.AST) -> bool:
+    """Recognize plain classes whose methods cannot run before a final call.
+
+    Definition-time expressions, saved attributes and any intermediate call
+    other than plain construction could invoke a writer. Keep those effects.
+    """
+    if not isinstance(tree, ast.Module):
+        return False
+    identities: set[str] = set()
+    classes: set[str] = set()
+
+    def plain(fn: ast.FunctionDef) -> bool:
+        # Exclude calls between methods, including implicit calls inside nested definitions.
+        simple = (ast.Assign, ast.Subscript, ast.Name, ast.Constant, ast.Load, ast.Store, ast.Return, ast.Pass)
+        return (
+            not fn.returns
+            and not getattr(fn, "type_params", ())
+            and all(isinstance(n, (ast.arguments, ast.arg)) for n in ast.walk(fn.args))
+            and all(isinstance(n, simple) for stmt in fn.body for n in ast.walk(stmt))
+        )
+
+    for stmt in tree.body:
+        match stmt:
+            case ast.FunctionDef(body=[ast.Return(value=ast.Name(id=ret))], decorator_list=[]):
+                params = stmt.args.posonlyargs + stmt.args.args
+                if stmt.name.startswith("__") or not plain(stmt) or not params or params[0].arg != ret:
+                    return False
+                identities.add(stmt.name)
+            case ast.ClassDef(bases=[], keywords=[], decorator_list=[]) if not getattr(stmt, "type_params", ()):
+                for method in stmt.body:
+                    if not isinstance(method, ast.FunctionDef) or not plain(method):
+                        return False
+                    if method.name.startswith("__") or method.name in identities:
+                        return False
+                    if any(not isinstance(d, ast.Name) or d.id not in identities for d in method.decorator_list):
+                        return False
+                classes.add(stmt.name)
+            case ast.Expr(value=ast.Attribute(value=ast.Name())):
+                continue
+            case ast.Assign(targets=[ast.Name(id=name)]) if name in classes or name in identities:
+                return False
+            case ast.Assign(targets=[ast.Name()]) | ast.Expr():
+                match stmt.value:
+                    case ast.Call(func=ast.Name(id=name), args=[], keywords=[]) if name in classes:
+                        continue
+                    case ast.Call(func=ast.Subscript(value=ast.Name(), slice=ast.Constant()), args=args, keywords=[]):
+                        if stmt is not tree.body[-1] or not all(isinstance(a, ast.Constant) for a in args):
+                            return False
+                    case _:
+                        simple = (ast.Constant, ast.Name, ast.List, ast.Tuple, ast.Load)
+                        if not all(isinstance(n, simple) for n in ast.walk(stmt.value)):
+                            return False
+            case _:
+                return False
+    return bool(classes) and not classes.intersection(identities)
+
+
 class _HighRiskPythonCallVisitor(ast.NodeVisitor):
-    def __init__(self) -> None:
+    def __init__(self, *, isolate_methods: bool = False) -> None:
+        self._isolate_methods = isolate_methods
         self.alias_scopes: _AliasScopes = [{}]
         self._member_binding_roots: set[str] = set()
         self._class_scope_ids: set[int] = set()
@@ -3344,7 +3402,8 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         for scope in self.alias_scopes:
             for name, value in tuple(scope.items()):
                 if isinstance(value, frozenset) and identity in value:
-                    scope[name] = updated_aliases
+                    target = self.alias_scopes[-1] if self._isolate_methods and self._non_module_scope_depth else scope
+                    target[name] = updated_aliases
                     rebound = True
         if not rebound:
             self._bind_name(target_name, updated_aliases)
@@ -6018,10 +6077,22 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def high_risk_python_calls_in_tree(tree: ast.AST) -> set[HighRiskPythonCall]:
+def high_risk_python_calls_in_tree(
+    tree: ast.AST, *, builtin_limits: set[str] | None = None, package_has_peers: bool = False
+) -> set[HighRiskPythonCall]:
     """Return high-risk calls resolvable from an already parsed Python tree."""
-    visitor = _HighRiskPythonCallVisitor()
+    names: set[str] = set()
+    isolate = False
+    if builtin_limits is not None:
+        from ..detectors.jit_script import JITScriptDetector
+
+        names = JITScriptDetector._package_builtin_calls_in_tree(
+            tree, builtin_limits, package_has_peers=package_has_peers
+        )
+        isolate = not package_has_peers and not builtin_limits and _methods_stay_dormant(tree)
+    visitor = _HighRiskPythonCallVisitor(isolate_methods=isolate)
     visitor.visit(tree)
+    visitor.risky_calls.update(names & _HIGH_RISK_PYTHON_CALLS)
     return {
         HighRiskPythonCall(name=name, rule_code=_rule_code_for_high_risk_call(name)) for name in visitor.risky_calls
     }
@@ -6051,16 +6122,7 @@ def high_risk_python_calls_in_source(
         raise PythonArchiveMemberParseError(str(exc)) from exc
 
     try:
-        calls = high_risk_python_calls_in_tree(tree)
-        if builtin_limits is not None:
-            from ..detectors.jit_script import JITScriptDetector
-
-            for name in JITScriptDetector._package_builtin_calls_in_tree(
-                tree, builtin_limits, package_has_peers=package_has_peers
-            ):
-                if name in _HIGH_RISK_PYTHON_CALLS:
-                    calls.add(HighRiskPythonCall(name=name, rule_code=_rule_code_for_high_risk_call(name)))
-        return calls
+        return high_risk_python_calls_in_tree(tree, builtin_limits=builtin_limits, package_has_peers=package_has_peers)
     except RecursionError as exc:
         raise PythonArchiveMemberParseError(f"analysis exceeded recursion limit: {exc}") from exc
 
