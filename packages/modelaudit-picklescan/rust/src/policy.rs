@@ -1,6 +1,29 @@
 const MAX_DOTTED_GLOBAL_BYTES: usize = 4096;
 const MAX_DOTTED_GLOBAL_SEGMENTS: usize = 64;
 
+// Earlier protocols look up one literal name. Select this mode at import
+// so subsequent protocol changes do not change an already bound value.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum ImportLookup {
+    #[default]
+    Literal,
+    Dotted,
+}
+
+impl ImportLookup {
+    pub(crate) fn for_protocol(protocol: Option<i64>) -> Self {
+        if protocol.is_some_and(|version| version >= 4) {
+            Self::Dotted
+        } else {
+            Self::Literal
+        }
+    }
+
+    pub(crate) fn permits(self, dotted: bool) -> bool {
+        !dotted || matches!(self, Self::Dotted)
+    }
+}
+
 pub(crate) fn module_reexport<'a>(module: &str, name: &'a str) -> Option<(&'static str, &'a str)> {
     if name.len() > MAX_DOTTED_GLOBAL_BYTES {
         return None;
