@@ -3279,7 +3279,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     _DESCRIPTOR_HOOKS = ("__init__", "__new__", "__set_name__")
 
-    def _written_attribute(self, target: ast.Attribute) -> tuple[str, ...] | None:
+    def _written_attribute(self, target: ast.Attribute, helper: str | None = None) -> tuple[str, ...] | None:
         owner = target.value
         if target.attr == "__code__":
             function = owner.value if isinstance(owner, ast.Attribute) and owner.attr == "fget" else owner
@@ -3306,7 +3306,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if not instance and not self._is_class_name(owner):
             # An unknown receiver can also be the current module. A later
             # definite global assignment clears the rebound marker.
-            self._invalidate_module_binding(target.attr)
+            same_builtin = (
+                helper in _PYTHON_BUILTIN_NAMES
+                and f"<rebound:{helper}>" not in self.container_identity_scopes[0]
+                and target.attr in self.defined_names[0]
+                and self.alias_scopes[0].get(target.attr) is None
+                and f"{self._builtin_helper_marker_prefix(target.attr)}{helper}" in self.builtins_module_aliases[0]
+            )
+            if not same_builtin:
+                self._invalidate_module_binding(target.attr)
             # A helper or an indexed receiver can hide a class alias.
             if isinstance(owner, ast.Subscript) or self.active_function_calls:
                 member = "*" if target.attr in {"__getattribute__", "__bases__", "__class__"} else target.attr
@@ -3401,7 +3409,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if function_summary is not None:
                 self.function_summary_scopes[scope_index][target.id] = function_summary
         elif isinstance(target, ast.Attribute):
-            attribute_key = self._written_attribute(target)
+            attribute_key = self._written_attribute(target, builtin_helper if not builtin else None)
             if attribute_key is not None:
                 if target.attr in {"list", "tuple"} and (
                     self._is_builtins_module(target.value)
@@ -3834,7 +3842,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 aliases, functions = self._current_argument_contents(resolved.identity)
                 binding = resolved.binding
                 resolved = resolved._replace(binding=(*binding[:2], aliases, functions, *binding[4:]))
-            self._assign_value(item, resolved, scope_index)
+            self._assign_value(item, resolved, scope_index, expr)
             if self.scope_kinds[scope_index] == "class":
                 # Check individual bindings, including unpacked targets and
                 # assignment expressions nested inside an otherwise inert literal.
@@ -3901,7 +3909,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._literal_children.setdefault(identity, {})
             self.container_identity_scopes[0][f"<children:{identity}>"] = positions
 
-    def _assign_value(self, target: ast.AST, resolved: _AssignmentValue, scope_index: int) -> None:
+    def _assign_value(
+        self, target: ast.AST, resolved: _AssignmentValue, scope_index: int, rhs: ast.AST | None = None
+    ) -> None:
         binding = resolved.binding
         if isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Slice):
             self._splice_sequence(target.value, target.slice, resolved)
@@ -3916,6 +3926,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if self._bind_namespace_value(target.value, name, resolved):
                 return
         helper = binding[6]
+        if isinstance(target, ast.Attribute) and not (
+            isinstance(rhs, ast.Name) and rhs.id == helper and self._is_unshadowed_name(rhs.id)
+        ):
+            helper = None
         if isinstance(target, ast.Name) and target.id == "property" and self.scope_kinds[-1] == "module":
             helper = self._descriptor_key(resolved) or helper
         self._bind_target(
@@ -6948,22 +6962,24 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         )
 
     def _global_rebound(self, name: str) -> bool:
-        return name in self.alias_scopes[0] and (
-            "*" in self._uncertain_descriptors or f"<rebound:{name}>" in self.container_identity_scopes[0]
+        return f"<rebound:{name}>" in self.container_identity_scopes[0] or (
+            name in self.alias_scopes[0] and "*" in self._uncertain_descriptors
         )
 
-    def _invalidate_module_binding(self, name: str) -> None:
+    def _invalidate_module_binding(self, name: str, *, namespace: bool = False) -> None:
         identity = self.container_identity_scopes[0].get(name)
-        if name in self.alias_scopes[0] and self._snapshot_definition_write(identity or 0):
+        if (name in self.alias_scopes[0] or name in _PYTHON_BUILTIN_NAMES) and self._snapshot_definition_write(
+            identity or 0
+        ):
             self.container_identity_scopes[0][f"<rebound:{name}>"] = None
-            if identity in self._literal_children:
+            if namespace and identity in self._literal_children:
                 self.container_identity_scopes[0][f"<namespace:{identity}>"] = None
 
     def _invalidate_namespace_descriptor(self, name: str | None) -> None:
         if name is None:
             self._uncertain_descriptors.update(self._NAMESPACE_DESCRIPTORS, {"*"})
             return
-        self._invalidate_module_binding(name)
+        self._invalidate_module_binding(name, namespace=True)
         # Check the module scope directly, even when a local name shadows it.
         markers = self.builtins_module_aliases[0]
         if (

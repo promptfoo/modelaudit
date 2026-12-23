@@ -9751,6 +9751,10 @@ class TestJITScriptDetector:
             {"jit_unresolved_property"},
         )
         assert _analyze_aliases(setup.replace("cb = eval", "cb = len") + write + read)[1] == {"jit_unresolved_property"}
+        unchanged = f"{owner}.cb = len; "
+        assert _analyze_aliases(setup + unchanged + read) == (set(), set())
+        for earlier in (write, f"{owner}.len = eval; ", "len = eval; "):
+            assert _analyze_aliases(setup + earlier + unchanged + read) == ({"eval"}, {"jit_unresolved_property"})
         assert _analyze_aliases(setup + write + "cb = len; " + read) == (set(), set())
         assert _analyze_aliases(setup + f"{owner}.other = eval; " + read) == (set(), set())
 
