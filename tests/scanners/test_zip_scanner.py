@@ -3843,6 +3843,8 @@ def _write_torch_package(path: Path, *modules: str, marker_root: str = "bundle")
 @pytest.mark.parametrize(
     ("source", "expected"),
     [
+        ("if False:\n    class Box:\n        def run(self): return eval('1+1')", set()),
+        ("if True:\n    class Box:\n        def run(self): return eval('1+1')", {"S104"}),
         ("eval = len\nclass Box:\n    def run(self): return eval('x')", set()),
         ("if True:\n    eval = len\n    class Box:\n        def run(self): return eval('x')", set()),
         ("if True:\n    len = eval\n    class Box:\n        def run(self): return len('1+1')", {"S104"}),
@@ -4023,6 +4025,39 @@ def test_torch_package_callbacks_require_possible_invocation(tmp_path: Path, cal
     _write_torch_package(path, "answer = " + call)
     result = ZipScanner().scan(str(path))
     assert any(issue.rule_code == "S104" for issue in result.issues) == unsafe
+
+
+@pytest.mark.parametrize(
+    ("arguments", "risk"),
+    [
+        ("['0']", False),
+        ("('0',)", False),
+        ("{'0': len}", False),
+        ("['0', {}]", True),
+        ("[{}], '0'", True),
+        ("[{}], initial='0'", True),
+        ("[*items]", True),
+        ("[eval('0')]", True),
+    ],
+)
+def test_torch_package_reduce_requires_an_accumulator_and_an_item(arguments: str, risk: bool) -> None:
+    limits: set[str] = set()
+    source = f"from functools import reduce; answer = reduce(eval, {arguments})"
+    calls = high_risk_python_calls_in_source(source.encode(), builtin_limits=limits)
+    assert {call.rule_code for call in calls} == ({"S104"} if risk else set())
+    assert not limits
+
+
+@pytest.mark.parametrize("method_last", [True, False])
+def test_torch_package_class_attributes_follow_definition_order(method_last: bool) -> None:
+    method = "    def callback(self, value): return len(value)\n"
+    alias = "    callback = eval\n"
+    body = alias + method if method_last else method + alias
+    source = f"class Box:\n{body}    def run(self): return self.callback('1+1')\nBox().run()"
+    limits: set[str] = set()
+    calls = high_risk_python_calls_in_source(source.encode(), builtin_limits=limits)
+    assert {call.rule_code for call in calls} == (set() if method_last else {"S104"})
+    assert not limits
 
 
 def test_torch_package_imported_iterator_can_be_consumed(tmp_path: Path) -> None:

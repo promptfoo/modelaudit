@@ -42,6 +42,12 @@ _IMPLICIT_BUILTINS = _PYTHON_BUILTIN_NAMES | _BUILTINS_MODULE_NAMES
 
 
 @dataclass
+class _PackageClassBindings:
+    enclosing: dict[str, str | None]
+    attributes: dict[tuple[str, ...], str]
+
+
+@dataclass
 class _CallBindings:
     references: dict[int | str, int]
     arguments: _CallArguments | None = None
@@ -380,7 +386,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.attribute_function_names: list[set[str]] = [set()]
         self.scope_kinds = ["module"]
         self.discarded_calls: set[ast.Call] = set()
-        self.package_closures: dict[ast.ClassDef, dict[str, str | None]] | None = None
+        self.package_closures: dict[ast.ClassDef, _PackageClassBindings] | None = None
         self._closure_reads: dict[int, set[tuple[ast.ClassDef, str]]] = {}
         self.global_name_scopes: list[set[str]] = [set()]
         self.next_container_identity = 1
@@ -487,7 +493,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return
         # Methods can observe a later binding or deletion in their enclosing scope.
         for cls, name in self._closure_reads.pop(scope, ()):
-            bindings = self.package_closures[cls]
+            bindings = self.package_closures[cls].enclosing
             if bindings.get(name) in self.dangerous_builtins:
                 continue
             if scope == 0 and name not in self.defined_names[0]:
@@ -5121,7 +5127,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if self.package_closures is not None:
             # Capture enclosing bindings at the class, even within a compound statement.
             # A factory can run repeatedly. Keep any observed dangerous binding.
-            closure = self.package_closures.setdefault(node, {})
+            closure = self.package_closures.setdefault(node, _PackageClassBindings({}, {})).enclosing
             pending = self.dangerous_builtins | _IMPLICIT_BUILTINS
             for scope in reversed(range(len(self.scope_kinds))):
                 if self.scope_kinds[scope] not in {"module", "function"}:
@@ -5158,6 +5164,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             for name, builtin in self.alias_scopes[-1].items()
             if self._attribute_function_key(name) is None
         }
+        if self.package_closures is not None:
+            # The primary pass saw method definitions and assignments in order.
+            self.package_closures[node].attributes.update(
+                ((name,), builtin) for name, builtin in class_aliases.items() if builtin is not None
+            )
         class_containers = {
             name: container for name, container in self.container_alias_scopes[-1].items() if name in class_aliases
         }
@@ -5929,22 +5940,28 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._visit_comprehension(node, node.generators, (node.key, node.value))
 
     @staticmethod
-    def _empty_callback_input(node: ast.Call, invoker: str | None) -> bool:
+    def _callback_input_too_short(node: ast.Call, invoker: str | None) -> bool:
         if invoker in {"min", "max", "sorted"} and len(node.args) == 1:
             inputs = node.args
         elif invoker in {"map", "filter", "functools.reduce"}:
             inputs = node.args[1:] if invoker == "map" else node.args[1:2]
         else:
             return False
+        # Without an initializer, reduce takes the first item as its accumulator.
+        required = 2 if invoker == "functools.reduce" and len(node.args) == 2 and not node.keywords else 1
         return any(
-            (isinstance(arg, (ast.List, ast.Tuple)) and not arg.elts)
-            or (isinstance(arg, ast.Dict) and not arg.keys)
-            or (isinstance(arg, ast.Constant) and arg.value in ("", b""))
+            (
+                isinstance(arg, (ast.List, ast.Tuple, ast.Set))
+                and len(arg.elts) < required
+                and not any(isinstance(item, ast.Starred) for item in arg.elts)
+            )
+            or (isinstance(arg, ast.Dict) and len(arg.keys) < required and None not in arg.keys)
+            or (isinstance(arg, ast.Constant) and isinstance(arg.value, (str, bytes)) and len(arg.value) < required)
             for arg in inputs
         )
 
     def _dangerous_callback_builtins(self, node: ast.Call, callback_invoker: str | None) -> set[str]:
-        if self.package_closures is not None and self._empty_callback_input(node, callback_invoker):
+        if self.package_closures is not None and self._callback_input_too_short(node, callback_invoker):
             # Argument expressions still run and are analyzed by visit_Call.
             return set()
         callbacks: list[ast.AST] = []
@@ -7071,7 +7088,9 @@ class _ClassInstanceBuiltinVisitor(ast.NodeVisitor):
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         if self.primary.package_closures is not None:
-            self._closure = self.primary.package_closures.get(node, {})
+            if node not in self.primary.package_closures:
+                return
+            self._closure = self.primary.package_closures[node].enclosing
         self.findings.update(self._class_instance_builtin_findings(node))
         self.generic_visit(node)
 
@@ -7094,7 +7113,9 @@ class _ClassInstanceBuiltinVisitor(ast.NodeVisitor):
         method_analysis._visit_statements(node.body)
         return receiver_name
 
-    def _class_instance_builtin_findings(self, node: ast.ClassDef) -> set[str]:
+    def _class_attribute_aliases(self, node: ast.ClassDef) -> dict[tuple[str, ...], str]:
+        if self.primary.package_closures is not None:
+            return self.primary.package_closures[node].attributes.copy()
         instance_aliases: dict[tuple[str, ...], str] = {}
         for class_analysis in self._visitors():
             class_analysis._push_scope(kind="class")
@@ -7108,7 +7129,10 @@ class _ClassInstanceBuiltinVisitor(ast.NodeVisitor):
             for name, builtin in class_analysis.alias_scopes[-1].items():
                 if builtin is not None:
                     instance_aliases[(name,)] = builtin
+        return instance_aliases
 
+    def _class_instance_builtin_findings(self, node: ast.ClassDef) -> set[str]:
+        instance_aliases = self._class_attribute_aliases(node)
         methods = [
             statement for statement in node.body if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef))
         ]
