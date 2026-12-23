@@ -3843,6 +3843,11 @@ def _write_torch_package(path: Path, *modules: str, marker_root: str = "bundle")
 @pytest.mark.parametrize(
     ("source", "expected"),
     [
+        ("eval = len\nclass Box:\n    def run(self): return eval('x')", set()),
+        ("def eval(x): return x\nclass Box:\n    def run(self): return eval('x')", set()),
+        ("from builtins import len as eval\nclass Box:\n    def run(self): return [[eval]][0][0]('x')", set()),
+        ("len = eval\nclass Box:\n    def run(self): return [[len]][0][0]('1+1')", {"S104"}),
+        ("import builtins\nclass Box:\n    def run(self): return [[builtins.eval]][0][0]('1+1')", {"S104"}),
         ("slots = [[eval]]; row = slots[0]; answer = row[0]('1+1')", {"S104"}),
         ("slots = [[eval]]; row = slots.__getitem__(0); answer = row[0]('1+1')", {"S104"}),
         ("slots = [[len]]; row = slots.__getitem__(0); answer = row[0]('1+1')", set()),
@@ -3864,12 +3869,12 @@ def test_torch_package_python_aliases(tmp_path: Path, source: str, expected: set
 def test_torch_package_bounds_scalar_aliases_without_losing_generic_findings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from modelaudit.detectors.jit_script import JITScriptDetector
+    from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
 
     def unexpected(*args: object, **kwargs: object) -> None:
         pytest.fail("oversized module reached the alias visitor")
 
-    monkeypatch.setattr(JITScriptDetector, "_dangerous_builtin_calls_in_tree", unexpected)
+    monkeypatch.setattr(_DangerousBuiltinCallVisitor, "visit_Module", unexpected)
     path = tmp_path / "bundle.pt"
     source = "x=eval\n" + "".join(f"x{i}=x\n" for i in range(1000)) + "eval('0')"
     _write_torch_package(path, source)
