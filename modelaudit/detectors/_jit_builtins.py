@@ -277,6 +277,7 @@ class _ScopeBindings(ast.NodeVisitor):
         # Loop replay only treats explicit stores, deletions and definitions as rebindings.
         self.stores: set[str] = set()
         self.yields = False
+        self.reads: set[str] = set()
         for node in nodes:
             self.visit(node)
         self.local_names = self.local_names - (self.global_names | self.nonlocal_names)
@@ -294,6 +295,8 @@ class _ScopeBindings(ast.NodeVisitor):
     def visit_Name(self, node: ast.Name) -> None:
         if isinstance(node.ctx, (ast.Store, ast.Del)):
             self._store(node.id)
+        else:
+            self.reads.add(node.id)
 
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         self._store(node.name)
@@ -465,6 +468,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._method_writes: dict[str, set[str]] = {}
         self._declared_writers: set[str] = set()
         self._deferred_bodies: set[str] = set()
+        self._deferred_reads: set[str] = set()
         self._awaited: set[ast.expr] = set()
         self._invoked_properties: set[ast.expr] = set()
         self._implicit_writers: dict[int, list[tuple[str, bool]]] = {}
@@ -573,6 +577,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._bind_name(arguments.vararg.arg, None)
         if arguments.kwarg is not None:
             self._bind_name(arguments.kwarg.arg, None)
+        if call and str(id(node)) in self._deferred_bodies and call.func not in self._awaited:
+            # The body may observe later bindings until it is exhausted.
+            self._deferred_reads.update(bindings.reads.difference(self.alias_scopes[-1]))
         unresolved = set()
         for name, default in default_bindings.items():
             if default is None:
@@ -957,6 +964,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if isinstance(node, ast.Subscript):
             key_resolved, key = self._constant_container_key(node.slice)
             if key_resolved:
+                if (
+                    isinstance(key, str)
+                    and isinstance(node.value, ast.Call)
+                    and self._is_builtin_helper(node.value.func, "globals")
+                ):
+                    return self.function_summary_scopes[0].get(key)
                 container = self._resolve_function_container(node.value)
                 functions = {
                     function
@@ -1445,14 +1458,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if summary is None:
             return
         effects, _return_binding, functions = summary
-        if node not in self._awaited and any(fid in self._deferred_bodies for fid, _ in functions):
-            return  # Creating a coroutine or generator cannot publish definite writes.
-        for kind, target_name, binding in effects:
-            target_scope = 0 if kind == "global" else owner_index
-            if kind == "global_delete":
-                self._remove_name_binding(target_name, scope_index=0)
-            else:
-                self._apply_binding(target_name, binding, scope_index=target_scope)
+        if len(functions) > 1 or (
+            node not in self._awaited and any(fid in self._deferred_bodies for fid, _ in functions)
+        ):
+            if effects and self.limits is not None:
+                self.limits.add(_UNRESOLVED_PROPERTY_REASON)
+            return
+        for _, target_name, binding in effects:
+            self._apply_binding(target_name, binding, scope_index=owner_index)
 
     def _is_functools_partial(self, node: ast.AST) -> bool:
         if isinstance(node, ast.Name):
@@ -3365,6 +3378,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 else:
                     markers.discard(risk)
                 writes[name] = _LateWrite(len(classes), calls, uncertain, resolver)
+        if (
+            self.limits is not None
+            and name in self._deferred_reads
+            and self.scope_kinds[scope_index] == "module"
+            and (builtin or builtins_module or (not defined and name in self.dangerous_builtins))
+        ):
+            self.limits.add(_UNRESOLVED_PROPERTY_REASON)
         self.alias_scopes[scope_index][name] = builtin
         self.container_alias_scopes[scope_index][name] = container_aliases if container_aliases is not None else {}
         self.container_function_scopes[scope_index][name] = container_functions or {}
@@ -4913,6 +4933,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         state = scope.state
         if state is not None:
             depth = len(self.scope_kinds)
+            self.alias_scopes[0] = state.aliases[0]
+            self.builtins_module_aliases[0] = state.modules[0]
+            self.defined_names[0] = state.defined[0]
+            self.function_summary_scopes[0] = state.summaries[0]
+            self.attribute_alias_scopes[0] = state.attributes[0]
             self.container_alias_scopes = state.containers[:depth]
             self.container_function_scopes = state.container_functions[:depth]
             self.container_identity_scopes = state.identities[:depth]
@@ -4964,23 +4989,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return_binding = (
             self._iterable_binding(yield_bindings) if yield_bindings else self._merge_bindings(return_bindings)
         )
-        effect_global_names = set(self.global_name_scopes[-1])
         effects = [
-            (
-                ("global_delete" if self._global_delete_marker(name) in self.builtins_module_aliases[-1] else "global"),
-                name,
-                self._binding_from_name(name, -1),
-            )
-            for name in effect_global_names
-            if name in self.alias_scopes[-1]
-        ]
-        effects.extend(
             ("nonlocal", name, self._binding_from_name(name, -1))
             for name in nonlocal_names
             if name in self.alias_scopes[-1]
-        )
+        ]
         # A plain function can also be installed as a method.
         global_writes = self._definition_scopes[-1].writes
+        global_writes.update(self.global_name_scopes[-1] & self.alias_scopes[-1].keys())
         global_writes.update(name for _, name, _ in effects)
         if global_writes:
             self._method_writes[function_id] = global_writes
@@ -5418,6 +5434,23 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     returned = terminal.value if isinstance(terminal, ast.Return) else None
                 if function_id in self._declared_writers or isinstance(node.func, ast.Attribute):
                     self._guard_method_writes(function_id)
+                elif not deferred:
+                    # Indirection may retain only the callee identity. Publish
+                    # live writes within each variant, before joining states.
+                    for name in self.global_name_scopes[-1]:
+                        if name not in self.alias_scopes[-1]:
+                            continue
+                        if not self._snapshot_definition_write(0):
+                            break
+                        deleted = self._global_delete_marker(name) in self.builtins_module_aliases[-1]
+                        if name not in self.defined_names[-1] and not (deleted and name in self.dangerous_builtins):
+                            if self.limits is not None:
+                                self.limits.add(_UNRESOLVED_PROPERTY_REASON)
+                            continue
+                        if deleted:
+                            self._remove_name_binding(name, scope_index=0)
+                        else:
+                            self._apply_binding(name, self._binding_from_name(name, -1), scope_index=0)
                 owner = returned.func if isinstance(returned, ast.Call) else returned
                 if (
                     self.limits is not None
@@ -7727,6 +7760,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self.container_identity_scopes[0][f"<namespace:{identity}>"] = None
 
     def _invalidate_namespace_descriptor(self, name: str | None) -> None:
+        if self.limits is not None and self._deferred_reads and (name is None or name in self._deferred_reads):
+            self.limits.add(_UNRESOLVED_PROPERTY_REASON)
         if self._definition_scopes:
             self._definition_scopes[-1].writes.add(name or "*")
         if name is None:
