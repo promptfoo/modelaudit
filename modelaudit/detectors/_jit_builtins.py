@@ -3191,6 +3191,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if self._class_marker(key[0]) in self.builtins_module_aliases[class_scope]:
             if key[-1] in {"__getattribute__", "__bases__", "__class__"}:
                 self._invalidate_class_properties(key[0], class_scope)
+            if key[-1] in self._DESCRIPTOR_HOOKS:
+                attr = self._attribute_function_name((key[0], "__get__"))
+                if installed := self.function_summary_scopes[class_scope].get(attr):
+                    self._invalidate_getters(installed)
             previous = self.function_summary_scopes[class_scope].get(function_name)
             if previous and previous is not function_summary:
                 # Instance names may still carry a copied method summary.
@@ -3218,29 +3222,38 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._visit_argument_key(node.slice)
         return ast.Subscript(value=owner, slice=node.slice, ctx=node.ctx)
 
+    _DESCRIPTOR_HOOKS = ("__init__", "__new__", "__set_name__")
+
     def _written_attribute(self, target: ast.Attribute) -> tuple[str, ...] | None:
         owner = target.value
         if target.attr == "__code__":
             function = owner.value if isinstance(owner, ast.Attribute) and owner.attr == "fget" else owner
+            if isinstance(function, ast.Attribute) and function is not owner:
+                self._written_attribute(function)
             if method := self._function_summary_for_node(function):
                 self._invalidate_getters(method)
+                if any(
+                    getattr(self.function_nodes.get(fid), "name", None) in self._DESCRIPTOR_HOOKS
+                    for fid, _ in method[2]
+                ):
+                    self._uncertain_descriptors.add("__get__")
                 if self._forwards_lookup(method):
                     self._uncertain_descriptors.add("object")
-        if isinstance(owner, ast.Subscript):
-            if self._is_module_namespace(owner.value):
-                name = self._constant_string(owner.slice)
-                if name and self._class_marker(name) in self.builtins_module_aliases[0]:
-                    self._invalidate_class_properties(name, 0, target.attr)
-                    return None
-            # An indexed receiver can hide a class alias. Changing attribute
-            # lookup or inheritance can affect any descriptor on the class.
-            member = "*" if target.attr in {"__getattribute__", "__bases__", "__class__"} else target.attr
-            self._replaced_properties[f".{member}"] = None
-        if target.attr == "__get__" and not self._is_class_name(owner):
-            instance = isinstance(owner, ast.Name) and any(
-                f"<instance:{owner.id}>" in self.defined_names[i] for i in self._visible_scope_indexes(owner.id)
-            )
-            if not instance:
+        if isinstance(owner, ast.Subscript) and self._is_module_namespace(owner.value):
+            name = self._constant_string(owner.slice)
+            if name and self._class_marker(name) in self.builtins_module_aliases[0]:
+                self._invalidate_class_properties(name, 0, target.attr)
+                return None
+        instance = isinstance(owner, ast.Name) and (
+            self._lookup_container_identity(owner.id) in self._instance_identities
+            or any(f"<instance:{owner.id}>" in self.defined_names[i] for i in self._visible_scope_indexes(owner.id))
+        )
+        if not instance and not self._is_class_name(owner):
+            # A helper or an indexed receiver can hide a class alias.
+            if isinstance(owner, ast.Subscript) or self.active_function_calls:
+                member = "*" if target.attr in {"__getattribute__", "__bases__", "__class__"} else target.attr
+                self._replaced_properties[f".{member}"] = None
+            if target.attr == "__get__" or target.attr in self._DESCRIPTOR_HOOKS:
                 self._uncertain_descriptors.add("__get__")
         return self._attribute_alias_key(target)
 
@@ -4450,18 +4463,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     # earlier callable that may still be in scope.
                     self._conflicting_defaults.add(default)
                     return binding, identity
-                if (
-                    identity in self.mutable_sequence_identities
-                    or self._sequence_container_length(binding[2]) is not None
-                    or scalar
-                ):
+                mutable = identity in self.mutable_sequence_identities or identity in self.mutable_mapping_identities
+                if mutable or scalar or self._sequence_container_length(binding[2]) is not None:
                     # Rebinding the source name does not change a function's default.
-                    # Keep bounded snapshots; list writes publish updates keyed by identity.
+                    # Keep bounded snapshots; mutable writes publish updates keyed by identity.
                     aliases = self._retain_derived_entries(binding[2])
                     functions = self._retain_derived_entries(binding[3])
                     saved = ((*binding[:2], aliases, functions, *binding[4:]), identity)
                     self._captured_defaults[default] = saved
-                    if identity in self.mutable_sequence_identities:
+                    if mutable and identity is not None:
                         self._referenced_children.add(identity)
             return binding, identity
 
@@ -5082,7 +5092,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         for fid, _ in summary[2]:
             if fid.startswith("property:"):
                 self._replaced_properties[fid] = None
-            elif f"property:{fid}" in self._descriptor_getters:
+            elif (
+                f"property:{fid}" in self._descriptor_getters
+                or getattr(self.function_nodes.get(fid), "name", None) == "__get__"
+            ):
                 self._replaced_properties[f"property:{fid}"] = None
 
     def _invalidate_instance_slots(self, owner: ast.AST) -> None:
@@ -6182,12 +6195,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _bind_attribute_setter_call(self, node: ast.Call) -> None:
         func, args = node.func, node.args
         helper = self._resolve_builtin_helper(func)
-        if (
-            (helper == "vars" and len(args) == 1)
-            or (helper == "delattr" and len(args) == 2)
-            or (helper is None and args and self._is_class_name(args[0]))
-        ):
+        if helper is None:
+            for arg in chain(args, (kw.value for kw in node.keywords)):
+                if self._is_class_name(arg):
+                    self._invalidate_instance_slots(arg)
+        if (helper == "vars" and len(args) == 1) or (helper == "delattr" and len(args) == 2):
             self._invalidate_instance_slots(args[0])
+            if helper == "delattr" and (member := self._constant_string(args[1])):
+                self._written_attribute(ast.Attribute(value=args[0], attr=member, ctx=ast.Del()))
         elif isinstance(func, ast.Attribute) and args:
             if (
                 func.attr == "__getattribute__" and "__dict__" in self._constant_strings(args[-1])
@@ -6768,29 +6783,42 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if value.binding[6] == "property":
             self._bind_name(name, None, builtin_helper="property")
             return True
-        if not value.class_alias or value.opaque_class:
+        if not value.class_alias:
             return False
         getter = value.methods.get(("__get__",))
-        if not getter or len(getter[2]) != 1:
+        if not getter or not getter[2]:
             return False
         fid = getter[2][0][0]
-        method = self.function_nodes.get(fid)
-        if not isinstance(method, ast.FunctionDef) or method.decorator_list or not self._read_only_getter(fid):
-            return False
-        # Project simple returns that do not need the implicit descriptor arguments.
-        ret = method.body[-1]
-        if not isinstance(ret, ast.Return) or not isinstance(ret.value, (ast.Name, ast.List, ast.Tuple)):
-            return False
-        if len(method.args.posonlyargs) + len(method.args.args) != 3:
-            return False
-        params = {arg.arg for arg in method.args.posonlyargs + method.args.args}
-        if any(isinstance(item, ast.Name) and item.id in params for item in ast.walk(ret.value)):
-            return False
         key = f"property:{fid}"
-        self.function_nodes[key] = method
+        if len(getter[2]) == 1 and self._stable_descriptor(value, fid):
+            self.function_nodes[key] = self.function_nodes[fid]
+        else:
+            # Construction and __set_name__ can replace even a simple __get__.
+            self._replaced_properties[key] = None
         self._descriptor_getters[key] = getter[0], getter[1], ((key, 1),)
         self._bind_name(name, None, builtin_helper=key)
         return True
+
+    def _stable_descriptor(self, value: _AssignmentValue, fid: str) -> bool:
+        init = value.methods.get(("__init__",))
+        if value.opaque_class or ("__set_name__",) in value.methods or not init or len(init[2]) != 1:
+            return False
+        constructor = self.function_nodes.get(init[2][0][0])
+        if not isinstance(constructor, ast.FunctionDef) or constructor.decorator_list:
+            return False
+        if len(constructor.body) != 1 or not isinstance(constructor.body[0], ast.Pass):
+            return False
+        method = self.function_nodes.get(fid)
+        if not isinstance(method, ast.FunctionDef) or method.decorator_list or not self._read_only_getter(fid):
+            return False
+        # Project simple returns independent of the implicit descriptor arguments.
+        ret = method.body[-1]
+        if not isinstance(ret, ast.Return) or not isinstance(ret.value, (ast.Name, ast.List, ast.Tuple)):
+            return False
+        params = {arg.arg for arg in method.args.posonlyargs + method.args.args}
+        return len(params) == 3 and not any(
+            isinstance(item, ast.Name) and item.id in params for item in ast.walk(ret.value)
+        )
 
     def _invalidate_namespace_descriptor(self, name: str | None) -> None:
         if name is None:

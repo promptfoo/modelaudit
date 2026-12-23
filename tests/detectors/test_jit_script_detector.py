@@ -9718,6 +9718,21 @@ class TestJITScriptDetector:
         scalar = prefix + f"q = len\n{write.replace('[len]', 'eval')}\nBox().child('1+1')"
         assert _analyze_aliases(scalar)[1] == {"jit_unresolved_property"}
 
+    @pytest.mark.parametrize("ret, read", [("table['fn']", "Box().child"), ("table", "Box().child['fn']")])
+    def test_property_default_keeps_live_mapping_after_rebinding(self, ret: str, read: str) -> None:
+        for before, after in (("eval", "len"), ("len", "eval")):
+            setup = (
+                f"q = {{'fn': {before}}}\nclass Box:\n    @property\n"
+                f"    def child(self, table=q): return {ret}\n"
+                f"original = q; q = {{'fn': {after}}}\n"
+            )
+            call = f"{read}('1+1')"
+            assert _analyze_aliases(setup + call) == ({"eval"} if before == "eval" else set(), set())
+            assert _analyze_aliases(setup + f"original.update(fn={after}); " + call) == (
+                {"eval"} if after == "eval" else set(),
+                set(),
+            )
+
     @pytest.mark.parametrize("parameters", ["self, cb=callback", "self, *, cb=callback"])
     def test_property_default_keeps_definition_time_callback(self, parameters: str) -> None:
         for before, after in (("eval", "len"), ("len", "eval")):
@@ -10181,6 +10196,39 @@ class TestJITScriptDetector:
             f"{replace}\nq = [len]; Box().child[0] = eval; q[0]('1+1')"
         )
         assert _analyze_aliases(source) == (set(), set() if "Benign" in replace else {"jit_unresolved_property"})
+
+    @pytest.mark.parametrize("hook", ["__init__", "__set_name__"])
+    def test_descriptor_setup_can_replace_a_simple_getter(self, hook: str) -> None:
+        descriptor = (
+            "class Descriptor:\n    def __init__(self, fn): pass\n    def __get__(self, obj, cls): return len\n"
+        )
+        register = "ns = globals(); ns['property'] = Descriptor\n"
+        call = "class Box:\n    @property\n    def child(self): return len\nBox().child('1+1')"
+        change = "Descriptor.__get__ = lambda *args: eval"
+        method = f"    def {hook}(self, *args): {change}\n"
+        install = f"def replace(*args): {change}\nAlias = Descriptor; Alias.{hook} = replace\n"
+        for setup in (method + register, install + register, register + install):
+            assert _analyze_aliases(descriptor + setup + call)[1] == {"jit_unresolved_property"}
+        assert _analyze_aliases(descriptor + register + call) == (set(), set())
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            "replace(None, Box)",
+            "replace(None, k=Box)",
+            "replace(*[None, Box])",
+            "args = (None, Box); replace(*args)",
+            "kw = {'k': Box}; replace(None, **kw)",
+        ],
+    )
+    def test_escaped_class_getter_can_be_replaced_through_helper_arguments(self, call: str) -> None:
+        setup = (
+            "class Box:\n    @property\n    def child(self): return len\n"
+            "def replace(dummy, k): k.child = property(lambda self: eval)\n"
+        )
+        read = "Box().child('1+1')"
+        assert _analyze_aliases(setup + read) == (set(), set())
+        assert _analyze_aliases(setup + call + "; " + read)[1] == {"jit_unresolved_property"}
 
     def test_scalar_descriptor_distinguishes_metadata_and_getter_changes(self) -> None:
         setup = (
