@@ -41,6 +41,8 @@ BASIC_AUTH_PATTERN = (
 BASIC_AUTH_HEADER_VALUE_CONTEXT_MAX_BYTES = BASIC_AUTH_TOKEN_MAX_LENGTH + 64
 BITCOIN_ADDRESS_PATTERN = r"\b[13][a-km-zA-HJ-NP-Z1-9]{25,34}\b"
 BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+NANO_ADDRESS_PATTERN = r"\b(?:nano|xrb)_[13][13-9a-km-uw-z]{59}\b"
+NANO_ALPHABET = "13456789abcdefghijkmnopqrstuwxyz"
 
 
 def _is_mainnet_bitcoin_address(address: str) -> bool:
@@ -58,6 +60,23 @@ def _is_mainnet_bitcoin_address(address: str) -> bool:
         return False
     checksum = hashlib.sha256(hashlib.sha256(decoded[:-4]).digest()).digest()[:4]
     return decoded[-4:] == checksum
+
+
+def _is_valid_nano_address(address: str) -> bool:
+    """Validate the Blake2b checksum of a candidate Nano (XNO) address."""
+    value = 0
+    for char in address.split("_", 1)[1]:
+        digit = NANO_ALPHABET.find(char)
+        if digit < 0:
+            return False
+        value = (value << 5) | digit
+
+    # 60 base32 characters carry 4 padding bits, a 256-bit public key and a 40-bit checksum.
+    if value >> 296:
+        return False
+    public_key = (value >> 40).to_bytes(32, "big")
+    checksum = (value & ((1 << 40) - 1)).to_bytes(5, "little")
+    return hashlib.blake2b(public_key, digest_size=5).digest() == checksum
 
 
 # High-priority secret patterns with descriptions
@@ -117,6 +136,7 @@ SECRET_PATTERNS: list[tuple[str, str]] = [
     (BITCOIN_ADDRESS_PATTERN, "Bitcoin Address"),
     (r"\b0x[a-fA-F0-9]{40}\b", "Ethereum Address"),
     (r"\b[LM][a-km-zA-HJ-NP-Z1-9]{26,33}\b", "Litecoin Address"),
+    (NANO_ADDRESS_PATTERN, "Nano Address"),
     (r"seed\s+phrase[:=]\s*['\"]([a-z\s]{20,})['\"]", "Crypto Seed Phrase"),
     # Other Services
     (r"twilio_[a-zA-Z_]+\s*=\s*['\"]?([a-zA-Z0-9]{32})['\"]?", "Twilio Key"),
@@ -379,6 +399,7 @@ BINARY_FALSE_POSITIVE_TYPES = frozenset(
         "Bitcoin Address",
         "Ethereum Address",
         "Litecoin Address",
+        "Nano Address",
         "Azure Client Secret",
         "AWS Access Key",  # AKIA + 16 uppercase alphanums matches random bytes
         "Basic Auth Credentials",  # "Basic " + base64 matches binary data
@@ -1648,6 +1669,12 @@ class SecretsDetector:
                         description == "Bitcoin Address"
                         and pattern.pattern == BITCOIN_ADDRESS_PATTERN
                         and not _is_mainnet_bitcoin_address(secret_text)
+                    ):
+                        continue
+                    if (
+                        description == "Nano Address"
+                        and pattern.pattern == NANO_ADDRESS_PATTERN
+                        and not _is_valid_nano_address(secret_text)
                     ):
                         continue
 
