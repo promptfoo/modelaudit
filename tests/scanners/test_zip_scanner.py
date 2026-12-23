@@ -4852,6 +4852,34 @@ def test_torch_package_peer_reexports(tmp_path: Path, callback: str, reverse: bo
     assert not any(issue.rule_code == "S104" for issue in result.issues)
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    ("source", "member", "uncertain"),
+    [
+        ("import builtins", "eval", True),
+        ("import builtins as b; builtins=b", "exec", True),
+        ("import builtins", "len", False),
+        ("import builtins\nclass Safe:eval=len\nbuiltins=Safe", "eval", False),
+    ],
+)
+def test_torch_package_reexported_builtin_module(
+    tmp_path: Path, reverse: bool, source: str, member: str, uncertain: bool
+) -> None:
+    modules = [
+        ("callbacks", source),
+        ("relay", "from .callbacks import builtins"),
+        ("entry", f"from .relay import builtins\nclass C:\n def run(self):return builtins.{member}('1+1')\nC().run()"),
+    ]
+    path = tmp_path / "bundle.pt"
+    _write_torch_package(path)
+    with zipfile.ZipFile(path, "a") as archive:
+        for name, code in reversed(modules) if reverse else modules:
+            archive.writestr(f"bundle/lib/{name}.py", code)
+    result = ZipScanner().scan(str(path))
+    assert any("jit_unresolved_method" in check.details.get("reasons", []) for check in result.checks) is uncertain
+    assert not any(issue.rule_code == "S104" for issue in result.issues)
+
+
 def test_torch_package_reexports_stay_in_the_archive_root() -> None:
     from modelaudit._package_budget import PackageImports
 

@@ -14141,8 +14141,15 @@ class JITScriptDetector:
             limits.remove(_UNRESOLVED_PROPERTY_REASON)
         if peer and isinstance(tree, ast.Module):
             member, links = peer
-            risky = {name for name, value in visitor.alias_scopes[0].items() if value in visitor.dangerous_builtins}
-            if links.record(member, peer_nodes, reads, risky, visitor._reserve_index_work):
+            dangerous = frozenset(visitor.dangerous_builtins)
+            exported: list[tuple[str, frozenset[str] | None]] = []
+            for name, value in visitor.alias_scopes[0].items():
+                if value in dangerous:
+                    exported.append((name, None))
+                if name in visitor.builtins_module_aliases[0]:
+                    # Only seed public slots still bound to the builtin namespace.
+                    exported.append((name, dangerous))
+            if links.record(member, peer_nodes, reads, exported, visitor._reserve_index_work):
                 limits.add(_UNRESOLVED_METHOD_REASON)
         return visitor.findings
 

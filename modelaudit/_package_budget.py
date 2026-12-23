@@ -16,8 +16,9 @@ if TYPE_CHECKING:
 
 @dataclass(eq=False, slots=True)
 class _Slot:
-    # None denotes a possible dangerous builtin. Strings denote module objects.
-    values: set[str | None] = field(default_factory=set)
+    # None marks a dangerous builtin, strings name peers, and a frozen set
+    # describes dangerous members of the reexported builtin module.
+    values: set[str | frozenset[str] | None] = field(default_factory=set)
     copies: set[_Slot] = field(default_factory=set)
     attributes: dict[str, _Slot] = field(default_factory=dict)
     read: bool = False
@@ -34,14 +35,14 @@ class PackageImports:
         member: str,
         nodes: list[tuple[ast.AST, bool]],
         reads: set[str],
-        risky: set[str],
+        exports: list[tuple[str, frozenset[str] | None]],
         reserve: Callable[[int], bool],
     ) -> bool:
         """Return whether new import evidence reaches a read. Never load peer code."""
         root, _, path = member.partition("/")
         package = path.rpartition("/")[0].replace("/", ".")
         absolute = path.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
-        pending: list[tuple[_Slot, str | None]] = []
+        pending: list[tuple[_Slot, str | frozenset[str] | None]] = []
 
         def symbol(module: str, name: str) -> _Slot:
             return self._symbols.setdefault((root, module, name), _Slot())
@@ -63,7 +64,7 @@ class PackageImports:
             parent, _, name = child.rpartition(".")
             pending.append((symbol(parent, name), child))
             child = parent
-        pending.extend((symbol(absolute, name), None) for name in risky)
+        pending.extend((symbol(absolute, name), value) for name, value in exports)
 
         # Private local slots distinguish imports read in this module from
         # its own builtin aliases, which the ordinary visitor already tracks.
@@ -135,6 +136,8 @@ class PackageImports:
             pending.extend((target, value) for target in slot.copies)
             if value is None:
                 matched |= slot.read
+            elif isinstance(value, frozenset):
+                pending.extend((projected, None) for name, projected in slot.attributes.items() if name in value)
             else:
                 for name, projected in slot.attributes.items():
                     if not connect(symbol(value, name), projected):
