@@ -1127,6 +1127,13 @@ def test_sbom_scores_findings_located_inside_the_file(tmp_path: Path, legacy: bo
     assert finding.location == f"{malicious} (pos 28)"
     assert _sbom_property_values([str(malicious)], scanned, legacy, "risk_score") == {str(malicious): "5"}
 
+    sibling = tmp_path / "malicious.pkl (pos 28)"
+    sibling.write_bytes(b"benign")
+    assert _sbom_property_values([str(tmp_path)], scanned, legacy, "risk_score") == {
+        str(malicious): "5",
+        str(sibling): "0",
+    }
+
     # The names of other files can start with the name of this one.
     archive, bare, other = "s3://example/a.zip", "s3://example/model", "s3://example/model (1).pkl"
     locations = [f"{archive}:data.pkl (pos 3)", f"{archive} (nested raw pickle at pos 9) (pos 4)", f"{other} (pos 1)"]
@@ -1138,6 +1145,31 @@ def test_sbom_scores_findings_located_inside_the_file(tmp_path: Path, legacy: bo
         archive: "4",
         bare: "0",
         other: "2",
+    }
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_sbom_disambiguates_identical_display_locations_per_finding(legacy: bool) -> None:
+    source, unrelated = "s3://example/model.pkl", "s3://example/other.pkl"
+    sibling = f"{source} (pos 28)"
+    result = _scan_result(
+        issues=[
+            Issue(
+                message="position", location=sibling, severity=IssueSeverity.CRITICAL, details={"pickle_source": source}
+            ),
+            Issue(message="literal", location=sibling, severity=IssueSeverity.WARNING),
+            Issue(
+                message="stale source",
+                location=sibling,
+                severity=IssueSeverity.INFO,
+                details={"pickle_source": unrelated},
+            ),
+        ],
+    )
+    assert _sbom_property_values([source, sibling, unrelated], result, legacy, "risk_score") == {
+        source: "5",
+        sibling: "3",
+        unrelated: "0",
     }
 
 

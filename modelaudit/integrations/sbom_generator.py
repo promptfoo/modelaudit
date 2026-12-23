@@ -518,7 +518,12 @@ def _is_location_in_file(location: Any, path: str) -> bool:
 
 
 def _calculate_risk_score(
-    path: str, issues: Iterable[Issue | Mapping[str, Any]], *, typed: bool, owners: dict[str, int] | None = None
+    path: str,
+    issues: Iterable[Issue | Mapping[str, Any]],
+    *,
+    typed: bool,
+    owners: dict[str, int] | None = None,
+    sources: frozenset[str] = frozenset(),
 ) -> int:
     """Score producer locations using the original severity representation."""
     critical, warning, info = (
@@ -538,8 +543,16 @@ def _calculate_risk_score(
             location = issue.get("location")
             if location != path and not _is_location_in_file(location, path):
                 continue
-        if owners is not None and type(location) is str and owners.setdefault(location, len(path)) > len(path):
-            continue
+        if owners is not None and type(location) is str:
+            details = issue.details if typed else issue.get("details")
+            source = details.get("pickle_source") if isinstance(details, Mapping) else None
+            # A displayed position can itself be another filename. Use the producer
+            # source only if it exists in this inventory and agrees with the location.
+            if type(source) is str and source in sources and _is_location_in_file(location, source):
+                if path != source:
+                    continue
+            elif owners.setdefault(location, len(path)) > len(path):
+                continue
         severity = issue.severity if typed else issue.get("severity")
         if severity == critical:
             score += 5
@@ -715,11 +728,12 @@ def _generate_sbom(
                 path, metadata, sha256, props, identity_path, refs, reported_path=reported_path, typed=typed
             )
             components.append((identity_path, component))
-    # Finish resolving directory entries and producer identities first. The longest
-    # matching source owns each location, including all aliases of that source.
+    # Finish resolving directory entries and producer identities first. Without an explicit
+    # producer source, the longest matching identity owns the displayed location.
+    sources = frozenset(identity for identity, _ in components if type(identity) is str)
     owners: dict[str, int] = {}
     for identity, component in sorted(components, key=lambda pair: len(pair[0]), reverse=True):
-        score = _calculate_risk_score(identity, issues, typed=typed, owners=owners)
+        score = _calculate_risk_score(identity, issues, typed=typed, owners=owners, sources=sources)
         component.properties.add(Property(name="risk_score", value=str(score)))
         bom.components.add(component)
     outputter = make_outputter(bom, OutputFormat.JSON, SchemaVersion.V1_6)
