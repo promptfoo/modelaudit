@@ -462,6 +462,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._evaluated_callables: list[dict[ast.AST, _EvaluatedCallable]] = [{}]
         self._definition_scopes: list[_DefinitionScope] = []
         self._optional_mutation = False
+        self._immediate_test: tuple[ast.expr, bool] | None = None
         self._sequence_conditions: set[ast.AST] = set()
         self._sequence_branch = True
         self._argument_children: dict[int, dict[_ArgumentPath, tuple[int, _ContainerAliases, _ContainerFunctions]]] = {}
@@ -530,6 +531,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.next_container_identity = 1
         self.mutable_sequence_identities: set[int] = set()
         self._instance_identities: set[int] = set()
+        self._scalar_holders: set[int] = set()
+        self._plain_instances: set[int] = set()
+        self._plain_fields = False
         self._inferred_children: dict[int, dict[object, int]] = {}
         self._literal_children: dict[int, dict[object, int]] = {}
         self._referenced_children: set[int] = set()
@@ -1007,7 +1011,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 return summary
         return None
 
-    def _function_summary_for_node(self, node: ast.AST) -> _FunctionAliasSummary | None:
+    def _function_summary_for_node(
+        self, node: ast.AST, *, implicit_lookup: bool = False
+    ) -> _FunctionAliasSummary | None:
         if (selected := self._evaluated_callables[-1].get(node)) is not None:
             return selected.summary
         if isinstance(node, ast.IfExp) and isinstance(node.test, ast.Constant):
@@ -1030,6 +1036,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             attribute_key = self._attribute_alias_key(node)
             if attribute_key is not None:
                 summary = self._lookup_function_summary(self._attribute_function_name(attribute_key))[1]
+                # Even a method without its own writes can call another writer.
+                if (
+                    summary
+                    and self._method_writes
+                    and not implicit_lookup
+                    and not all(fid.startswith("property:") for fid, _ in summary[2])
+                    and self._custom_lookup(node)
+                ):
+                    if self.limits is not None:
+                        self.limits.add(_UNRESOLVED_PROPERTY_REASON)
+                    return None
                 if summary and any(fid in self._method_writes for fid, _ in summary[2]):
                     # A copied slot summary may predate a write through another
                     # alias. Check when selecting, so already saved methods survive.
@@ -1048,12 +1065,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if isinstance(node, ast.Subscript):
             key_resolved, key = self._constant_container_key(node.slice)
             if key_resolved:
-                if (
-                    isinstance(key, str)
-                    and isinstance(node.value, ast.Call)
-                    and self._is_builtin_helper(node.value.func, "globals")
-                ):
-                    return self.function_summary_scopes[0].get(key)
+                if summary := self._module_callee(node.value, key):
+                    return summary
                 container = self._resolve_function_container(node.value)
                 functions = {
                     function
@@ -1071,6 +1084,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 container_node, key_node, _method, default_node = accessor
                 key_resolved, key = self._constant_container_key(key_node)
                 if key_resolved:
+                    if summary := self._module_callee(container_node, key):
+                        return summary
                     builtin_container = self._resolve_builtin_container(container_node)
                     container = self._resolve_function_container(container_node)
                     builtin_prefixes = self._container_access_prefixes(builtin_container, (key,))
@@ -1280,7 +1295,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 builtin = self._resolve_builtin(source)
         if not replaced and summary[2] and all(fid.startswith("property:") for fid, _ in summary[2]):
             override = ast.Attribute(value=node.value, attr="__getattribute__", ctx=ast.Load())
-            lookup = self._function_summary_for_node(override)
+            lookup = self._function_summary_for_node(override, implicit_lookup=True)
             uncertain = isinstance(node.value, ast.Name) and self._instance_escaped(node.value.id)
             if lookup and not self._forwards_lookup(lookup):
                 uncertain = True
@@ -1295,17 +1310,23 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _custom_lookup(self, expr: ast.expr) -> _FunctionAliasSummary | None:
         if isinstance(expr, ast.Subscript):
-            return self._function_summary_for_node(ast.Attribute(value=expr.value, attr="__getitem__", ctx=ast.Load()))
+            return self._function_summary_for_node(
+                ast.Attribute(value=expr.value, attr="__getitem__", ctx=ast.Load()), implicit_lookup=True
+            )
         if not isinstance(expr, ast.Attribute):
             return None
         if (owner := self._class_identity(expr.value)) is not None:
             # A custom metaclass can override even declared class attributes.
             return ([], None, ()) if owner in self._custom_metaclasses else None
         lookup = ast.Attribute(value=expr.value, attr="__getattribute__", ctx=ast.Load())
-        if (method := self._function_summary_for_node(lookup)) and not self._forwards_lookup(method):
+        if (method := self._function_summary_for_node(lookup, implicit_lookup=True)) and not self._forwards_lookup(
+            method
+        ):
             return method
         if not self._lookup_attribute_alias(expr)[0]:
-            return self._function_summary_for_node(ast.Attribute(value=expr.value, attr="__getattr__", ctx=ast.Load()))
+            return self._function_summary_for_node(
+                ast.Attribute(value=expr.value, attr="__getattr__", ctx=ast.Load()), implicit_lookup=True
+            )
         return None
 
     def _forwards_lookup(self, lookup: _FunctionAliasSummary) -> bool:
@@ -2983,15 +3004,24 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         helper = self._resolve_builtin_helper(node.func)
         return helper == "globals" or (self.scope_kinds[-1] == "module" and helper in {"locals", "vars"})
 
+    def _module_callee(self, owner: ast.AST, key: object) -> _FunctionAliasSummary | None:
+        if not isinstance(key, str) or not (summary := self.function_summary_scopes[0].get(key)):
+            return None
+        if self._resolve_operator_helper(owner) != "globals()":
+            return None
+        # A copied dictionary or escaped accessor may have replaced the
+        # function. Replaying it could erase scalar or in-place mutations.
+        if owner is not self._plain_namespace_owner:
+            if self.limits is not None:
+                self.limits.add(_UNRESOLVED_PROPERTY_REASON)
+            return None
+        return summary
+
     def _runtime_namespace_binding(self, node: ast.Subscript) -> str | None:
-        if not isinstance(node.value, ast.Call):
+        if not self._is_module_namespace(node.value):
             return None
         target_name = self._constant_string(node.slice)
-        if target_name is None:
-            return None
-        if self._is_builtin_helper(node.value.func, "globals"):
-            return self.alias_scopes[0].get(target_name)
-        if self.scope_kinds[-1] == "module" and self._is_builtin_helper(node.value.func, "locals"):
+        if target_name is not None and self._resolve_operator_helper(node.value) == "globals()":
             return self.alias_scopes[0].get(target_name)
         return None
 
@@ -3874,7 +3904,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         )
                     elif target.attr in {"__dict__", "__class__"}:
                         self._invalidate_instance_slots(target.value)
-                    self._replace_instance_slot(target.value.id, target.attr, container_identity, container_aliases)
+                    self._replace_instance_slot(
+                        target.value.id, target.attr, container_identity, container_aliases, builtin, builtin_helper
+                    )
                 self._bind_attribute_key(
                     attribute_key,
                     builtin,
@@ -4265,6 +4297,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             # Instances can share the same list while owning independent attributes.
             identity = self._new_container_identity()
             self._instance_identities.add(identity)
+        if (
+            identity is not None
+            and identity in self._instance_identities
+            and isinstance(value, ast.Call)
+            and self._class_identity(value.func) in self._scalar_holders
+        ):
+            self._plain_instances.add(identity)
         function = self._function_summary_for_node(value)
         match value:
             case ast.Attribute(value=ast.Attribute() as prop, attr="fget") if self._is_class_name(prop.value):
@@ -4728,10 +4767,27 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         self.container_function_scopes[scope].get(name, {}),
                     )
 
+    @staticmethod
+    def _immediate_boolean(previous: ast.stmt, statement: ast.stmt) -> tuple[ast.expr, bool] | None:
+        # Only the first test after a literal store is free of intervening effects.
+        match previous:
+            case ast.Assign(targets=[ast.Name(id=name)], value=ast.Constant(value=bool() as truth)):
+                if isinstance(statement, (ast.Expr, ast.Assign)):
+                    match statement.value:
+                        case ast.IfExp(test=ast.Name() as ref) | ast.BoolOp(values=[ast.Name() as ref, *_]):
+                            if ref.id == name:
+                                return ref, truth
+        return None
+
     def visit_Module(self, node: ast.Module) -> None:
         declarations_only = True
         self._module = node
+        self._plain_fields = True
         for index, statement in enumerate(node.body):
+            if index:
+                self._immediate_test = self._immediate_boolean(node.body[index - 1], statement)
+            if self._plain_fields:
+                self._plain_fields = self._plain_field_statement(statement)
             self._observe_implicit_dispatch(statement)
             if self._method_fields and index + 1 < len(node.body):
                 self._overwritten_field = self._unobserved_store(statement, node.body[index + 1])
@@ -4742,6 +4798,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if declarations_only and not self._plain_declaration(statement):
                 declarations_only = False
                 match statement:
+                    case ast.Expr(value=ast.Call(func=selected)) | ast.Assign(targets=[ast.Name()], value=selected):
+                        match selected:
+                            case (
+                                ast.Subscript(value=owner, slice=ast.Constant())
+                                | ast.Call(func=ast.Attribute(value=owner), args=[ast.Constant()], keywords=[])
+                            ):
+                                if self._plain_module_dict(owner) or self._plain_namespace_slot(owner, alias=True):
+                                    self._plain_namespace_owner = owner
                     case ast.Assign(targets=[ast.Subscript(value=owner, slice=ast.Constant())], value=ast.Name()):
                         if isinstance(owner, ast.Name) or self._plain_namespace_slot(owner):
                             self._plain_namespace_owner = owner
@@ -4752,6 +4816,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._overwritten_field = None
             if index + 1 < len(node.body):
                 self._inert_invoker = self._replaced_invoker(statement, node.body[index + 1])
+        self._plain_fields = False
 
         self._check_late_methods()
         if alternate := self._alternate_sequence_pass():
@@ -4799,6 +4864,44 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 ):
                     return field
         return None
+
+    def _plain_field_statement(self, node: ast.stmt) -> bool:
+        # Arbitrary intervening code could replace the receiver, its setter,
+        # or the apparent builtin. Extend the inert prefix only for plain
+        # holders with builtin fields and a no-op constructor.
+        match node:
+            case ast.Assign(targets=[ast.Attribute(value=ast.Name(id=owner), attr=attr)], value=ast.Name(id=source)):
+                return (
+                    not attr.startswith("__")
+                    and source in _PYTHON_BUILTIN_NAMES
+                    and self._lookup_container_identity(owner) in self._plain_instances
+                )
+            case ast.Assign(targets=[ast.Name(id=name)], value=ast.Call(func=ast.Name() as fn, args=[], keywords=[])):
+                if self._class_identity(fn) in self._scalar_holders:
+                    return not name.startswith("__") and name not in _PYTHON_BUILTIN_NAMES
+            case ast.ClassDef(name=name, bases=[], keywords=[], decorator_list=[]) if not getattr(
+                node, "type_params", ()
+            ):
+                if name.startswith("__") or name in _PYTHON_BUILTIN_NAMES:
+                    return False
+                for stmt in node.body:
+                    match stmt:
+                        case ast.Assign(targets=[ast.Name()], value=ast.Name(id=field)):
+                            if field not in _PYTHON_BUILTIN_NAMES or not self._plain_declaration(stmt):
+                                return False
+                        case ast.FunctionDef(name="__init__", body=[ast.Pass()], decorator_list=[]):
+                            if (
+                                stmt.args.defaults
+                                or stmt.args.kw_defaults
+                                or any(_function_annotations(stmt))
+                                or bool(getattr(stmt, "type_params", ()))
+                            ):
+                                return False
+                        case _:
+                            return self._plain_declaration(node)
+                self._scalar_holders.add(id(node))
+                return True
+        return self._plain_declaration(node)
 
     def _plain_declaration(self, node: ast.stmt) -> bool:
         # An opaque earlier write can change the function, the dictionary or
@@ -5260,7 +5363,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             identity = self._container_expression_identity(default)
             if defining and default not in self._conflicting_defaults:
                 scalar = (
-                    self.scope_kinds[-1] == "class"
+                    (self.scope_kinds[-1] == "class" or binding[0] is not None or binding[6] in _PYTHON_BUILTIN_NAMES)
                     and identity is None
                     and not (binding[2] or binding[3] or binding[5])
                 )
@@ -5748,7 +5851,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         _effects, result, functions = summary
         original = None
         variants: list[_BuiltinAliasState] = []
-        if len(functions) > 1:
+        # An unresolved short-circuit can skip a writer altogether. Include
+        # that path in the same bounded join as alternative call targets.
+        optional = self._optional_mutation and any(fid in self._method_writes for fid, _ in functions)
+        if optional or len(functions) > 1:
             # All possible callees start after the same argument effects.
             arguments = self._call_arguments(node).arguments
             if not self.work.sequence_entries:
@@ -5763,7 +5869,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 positional, keywords = arguments
                 size += sum(len(b[2]) + len(b[3]) for b in positional)
                 size += sum(len(b[2]) + len(b[3]) for b in keywords.values())
-            work = size * len(functions)
+            work = size * (len(functions) + optional)
             if work > self.work.sequence_entries:
                 self.work.sequence_entries = 0
                 self._report_work_limit()
@@ -5931,7 +6037,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if original is not None:
                 variants.append(self._snapshot_alias_state())
         if original is not None and variants:
-            if len(variants) < len(functions):
+            if optional or len(variants) < len(functions):
                 variants.append(original)
             self._merge_alias_state_variants(original, variants)
 
@@ -6074,7 +6180,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     yield scope, name
 
     def _replace_instance_slot(
-        self, owner: str, attr: str, identity: int | None, aliases: _ContainerAliases | None
+        self,
+        owner: str,
+        attr: str,
+        identity: int | None,
+        aliases: _ContainerAliases | None,
+        builtin: str | None,
+        helper: str | None,
     ) -> None:
         instance = self._lookup_container_identity(owner)
         if instance is None or instance not in self._instance_identities:
@@ -6085,7 +6197,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return
         inferred = any(f"<receiver:{instance}>" in names for names in self.container_identity_scopes)
         self.container_identity_scopes[0][f"<overridden:{instance}:{attr}>"] = None
+        reset = (
+            self._plain_fields
+            and self.scope_kinds == ["module"]
+            and helper in _PYTHON_BUILTIN_NAMES
+            and instance in self._plain_instances
+            and self._builtin_fields.get(attr, False)
+        )
         for scope, name in self._aliases_of(instance):
+            # Scalars can lack a container slot. Only a definite builtin
+            # replacement on an ordinary instance can clear earlier evidence.
+            if (builtin or reset) and name in self.alias_scopes[scope]:
+                self.attribute_alias_scopes[scope][(name, attr)] = builtin
             slot = self._attribute_container_name((name, attr))
             if slot not in self.container_identity_scopes[scope]:
                 continue
@@ -6559,6 +6682,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _visit_condition(self, test: ast.expr) -> bool | None:
         self.visit(test)
+        if self._immediate_test and self._immediate_test[0] is test:
+            return self._immediate_test[1]
         if self._sequence_branch and test in self._sequence_conditions:
             # Repeated calls can take different branches at the same site.
             self._report_work_limit()
