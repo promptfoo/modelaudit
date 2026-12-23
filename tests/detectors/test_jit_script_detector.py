@@ -10460,6 +10460,31 @@ class TestJITScriptDetector:
         assert _analyze_aliases(source)[1] == {"jit_unresolved_property"}
         assert _analyze_aliases(source.replace("lambda self: eval", "lambda self: len"))[0] == set()
 
+    def test_local_property_uses_live_factory_cell_despite_caller_shadow(self) -> None:
+        for outer, inner in (("eval", "len"), ("len", "eval")):
+            for initial in (outer, inner):
+                update = f" cb={outer}\n" if outer != initial else ""
+                source = (
+                    f"def outer():\n cb={initial}\n class Box:\n  @property\n  def child(self):return cb\n"
+                    f"{update} def run(cb):return Box().child('0')\n run({inner})\nouter()"
+                )
+                expected = {"eval"} if outer == "eval" else set()
+                assert _analyze_aliases(source) == (expected, set())
+                pending = source.replace("run(cb):", "run(value):global cb;cb=value;")
+                assert _analyze_aliases(pending) == (expected, set())
+
+    def test_constructor_global_writes_invalidate_getter_until_definite_assignment(self) -> None:
+        for initial, before in (("eval", "len"), ("len", "eval")):
+            setup = (
+                f"cb={initial}\nclass Box:\n def __init__(self):global cb;cb={initial}\n"
+                f" @property\n def child(self):return cb\ncb={before}\n"
+            )
+            assert _analyze_aliases(setup + "Box().child('1')") == (
+                {"eval"} if initial == "eval" else set(),
+                {"jit_unresolved_property"},
+            )
+            assert _analyze_aliases(setup + "box=Box();cb=len;box.child('1')") == (set(), set())
+
     def test_scalar_descriptor_distinguishes_metadata_and_getter_changes(self) -> None:
         setup = (
             "class Descriptor:\n    def __init__(self, fn): pass\n"

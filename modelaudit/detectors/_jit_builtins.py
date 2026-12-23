@@ -399,8 +399,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.attribute_container_names: list[set[str]] = [set()]
         self.attribute_function_names: list[set[str]] = [set()]
         self.scope_kinds = ["module"]
-        self._module_methods: set[_Method] = set()
-        self._method_scopes = [0]
+        self._declared_methods: list[set[_Method]] = [set()]
+        self._method_scopes = [(0, 0)]
         self.global_name_scopes: list[set[str]] = [set()]
         self.next_container_identity = 1
         self.mutable_sequence_identities: set[int] = set()
@@ -445,6 +445,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.attribute_container_names.append(set())
         self.attribute_function_names.append(set())
         self.scope_kinds.append(kind)
+        self._declared_methods.append(set())
         self._method_scopes.append(self._method_scopes[-1])
         self.global_name_scopes.append(set())
 
@@ -461,11 +462,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             evaluated = self._call_arguments(call)
         bindings = _ScopeBindings([node.body] if isinstance(node, ast.Lambda) else node.body)
         self._push_scope(kind="function")
-        if node in self._module_methods:
-            self._method_scopes[-1] = len(self.scope_kinds) - 1
-        elif call is not None:
-            # A callback can close over the caller of the method.
-            self._method_scopes[-1] = 0
+        if call is not None:
+            # Callbacks can close over the caller. A method instead sees
+            # the frame in which its class was defined, skipping callers.
+            self._method_scopes[-1] = (0, 0)
+        for i in reversed(range(len(self._declared_methods) - 1)):
+            if node in self._declared_methods[i]:
+                self._method_scopes[-1] = (i, len(self._declared_methods) - 1)
+                break
         self.global_name_scopes[-1].update(bindings.global_names)
         for name in bindings.local_names:
             self._bind_name(name, None, defined=False)
@@ -501,6 +505,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return bindings.nonlocal_names
 
     def _pop_scope(self) -> None:
+        self._declared_methods.pop()
         self._method_scopes.pop()
         self._evaluated_callables.pop()
         self._evaluated_calls.pop()
@@ -520,18 +525,21 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _visible_scope_indexes(self, name: str | None = None) -> Iterator[int]:
         """Visit lexical scopes, stopping at the first binding when a name is given."""
         innermost = len(self.alias_scopes) - 1
+        parent, method = self._method_scopes[-1]
         for index in range(innermost, -1, -1):
             if index != innermost and self.scope_kinds[index] == "class":
                 continue
+            if name in self.global_name_scopes[index]:
+                if parent and parent < index < method and name in self.alias_scopes[parent]:
+                    continue  # A caller's global cannot override a captured local.
+                parent, method = 0, index
             if name is None:
                 yield index
             elif name in self.alias_scopes[index]:
                 # Pending global writes and synthetic attribute bindings can
                 # live in the caller's frame even for a module-level object.
-                if (
-                    0 < index < self._method_scopes[-1]
-                    and name not in self.global_name_scopes[index]
-                    and not name.startswith((self._ATTRIBUTE_FUNCTION_MARKER, self._ATTRIBUTE_CONTAINER_MARKER))
+                if parent < index < method and not name.startswith(
+                    (self._ATTRIBUTE_FUNCTION_MARKER, self._ATTRIBUTE_CONTAINER_MARKER)
                 ):
                     continue
                 yield index
@@ -1285,6 +1293,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _apply_function_effects(self, node: ast.AST) -> None:
         if not isinstance(node, ast.Name):
             return
+        if self._is_class_name(node):
+            # Constructor summaries describe definition-time values. Arguments
+            # and rebinding can change the writes seen by a subsequent getter.
+            ctor = self._lookup_function_summary(self._attribute_function_name((node.id, "__init__")))[1]
+            if ctor and ctor[0] and self._reserve_index_work(len(ctor[0])):
+                for kind, name, _ in ctor[0]:
+                    if kind in {"global", "global_delete"}:
+                        self._invalidate_module_binding(name, namespace=True)
         owner_index, summary = self._lookup_function_summary(node.id)
         if summary is None:
             return
@@ -4641,8 +4657,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.visit(annotation)
         default_bindings = self._argument_default_bindings(node.args, defining=True)
         self._bind_name(node.name, None)
-        if self.scope_kinds[-1] == "class" and "function" not in self.scope_kinds:
-            self._module_methods.add(node)
+        if self.scope_kinds[-1] == "class":
+            parent = next(i for i in reversed(range(len(self.scope_kinds))) if self.scope_kinds[i] != "class")
+            self._declared_methods[parent].add(node)
         nonlocal_names = self._push_function_scope(node, default_bindings)
         self._start_definition()
         self.return_binding_stack.append([])
@@ -7004,9 +7021,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _invalidate_module_binding(self, name: str, *, namespace: bool = False) -> None:
         identity = self.container_identity_scopes[0].get(name)
-        if (name in self.alias_scopes[0] or name in _PYTHON_BUILTIN_NAMES) and self._snapshot_definition_write(
-            identity or 0
-        ):
+        if (
+            namespace or name in self.alias_scopes[0] or name in _PYTHON_BUILTIN_NAMES
+        ) and self._snapshot_definition_write(identity or 0):
             if self._class_marker(name) in self.builtins_module_aliases[0]:
                 self._invalidate_class_properties(name, 0)
             self.container_identity_scopes[0][f"<rebound:{name}>"] = None
