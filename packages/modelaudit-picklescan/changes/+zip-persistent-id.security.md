@@ -1,0 +1,1 @@
+Keep looking for complete nested pickles when a ZIP header or other binary prefix forms an incomplete pickle with a persistent ID. Preserve the callback warning and report a byte limit only when it truncated the probe.

@@ -9,7 +9,7 @@ from typing import IO, Any
 
 import pytest
 
-from modelaudit_picklescan import SafetyVerdict, ScanStatus, api, scan_bytes, scan_file
+from modelaudit_picklescan import SafetyVerdict, ScanOptions, ScanStatus, api, scan_bytes, scan_file
 from modelaudit_picklescan.api import _read_zip_directory
 
 _DANGEROUS = b"cbuiltins\neval\n(V6*7\ntR."
@@ -550,6 +550,65 @@ def test_literal_boundary_uses_operand_length(
     report = scan_file(path, enrich_call_graph=False)
     assert report.status == ScanStatus.COMPLETE
     assert report.verdict == (SafetyVerdict.MALICIOUS if dangerous else SafetyVerdict.CLEAN)
+
+
+def _timestamped_zip(second: int) -> bytes:
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        archive.writestr(zipfile.ZipInfo("readme.txt", (2026, 12, 23, 6, 16, second)), b"notes")
+    return stream.getvalue()
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+def test_nested_zip_timestamp_can_terminate_persistent_id(truncated: bool) -> None:
+    data = _timestamped_zip(20)
+    # LF in the DOS timestamp terminates a valid PERSID, even when the
+    # remaining ZIP bytes cannot be parsed as a complete pickle.
+    assert data[10] == 10
+    limit = len(data) - int(truncated)
+    report = scan_bytes(
+        pickle.dumps(b"x" * 65536 + data, protocol=4),
+        options=ScanOptions(max_nested_pickle_bytes=limit),
+        enrich_call_graph=False,
+    )
+    assert report.status is ScanStatus.INCONCLUSIVE
+    assert report.verdict is SafetyVerdict.MALICIOUS
+    assert any(f.rule_code == "PERSISTENT_ID" for f in report.findings)
+    prefix = next(f for f in report.findings if f.details.get("nested_has_execution_opcode"))
+    assert prefix.rule_code == "S213"
+    assert prefix.details["analysis_incomplete"] is True
+    assert prefix.details["payload_size"] == len(data)
+    assert ("byte limit" in prefix.message) is truncated
+    if not truncated:
+        assert "ZIP signature also starts a persistent ID" in prefix.message
+
+
+def test_nested_zip_end_record_cannot_hide_appended_pickle() -> None:
+    data = b"x" * 65536 + _timestamped_zip(22)
+    safe = scan_bytes(pickle.dumps(data, protocol=4), enrich_call_graph=False)
+    assert safe.status is ScanStatus.COMPLETE
+    assert safe.verdict is SafetyVerdict.CLEAN
+
+    # The P in the end record consumes "cbuiltins" as part of its ID.
+    # The complete stream starting at that c must still be inspected.
+    report = scan_bytes(pickle.dumps(data + _DANGEROUS, protocol=4), enrich_call_graph=False)
+    assert report.status is ScanStatus.INCONCLUSIVE
+    assert report.verdict is SafetyVerdict.MALICIOUS
+    assert any(f.rule_code == "PERSISTENT_ID" for f in report.findings)
+    assert any(
+        f.rule_code == "DANGEROUS_CALL" and f.details.get("import_reference") == "builtins.eval"
+        for f in report.findings
+    )
+    assert not any("byte limit" in f.message for f in report.findings)
+
+
+def test_nested_zip_persistent_id_recovery_shares_probe_limit() -> None:
+    data = _timestamped_zip(22) + b"P\x00\n!" * 65
+    report = scan_bytes(pickle.dumps(data, protocol=4), enrich_call_graph=False)
+    assert report.status is ScanStatus.INCONCLUSIVE
+    assert report.verdict is SafetyVerdict.MALICIOUS
+    assert sum(f.rule_code == "PERSISTENT_ID" for f in report.findings) == 1
+    assert any(n.code == "nested_probe_limit" for n in report.notices)
 
 
 @pytest.mark.parametrize("count", [0, 1, 4])

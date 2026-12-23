@@ -9294,6 +9294,7 @@ impl<'a> ScanState<'a> {
         allow_ambiguous_malformed_prefix: bool,
     ) {
         let mut skip_offsets_before = 0usize;
+        let mut complete_only = false;
         let max_bytes = self.options.max_nested_pickle_bytes;
         let offsets = nested_pickle_probe_offsets(value).filter(|&offset| {
             allow_ambiguous_malformed_prefix || is_unicode_nested_probe(&value[offset..], max_bytes)
@@ -9325,6 +9326,7 @@ impl<'a> ScanState<'a> {
                     skip_offsets_before = offset.saturating_add(payload_len);
                     continue;
                 }
+                _ if complete_only => continue,
                 Err(error) if error.scan_incomplete_prefix => {
                     self.surface_nested_pickle_findings(probe, "raw", position + offset, false);
                     return;
@@ -9337,8 +9339,17 @@ impl<'a> ScanState<'a> {
                     || has_binary_pickle_prefix(probe)
                     || protocol0_global_or_inst_prefix_has_import_reference_lines(probe))
             {
-                self.scan_raw_execution_prefix(probe, position + offset);
-                return;
+                let outcome =
+                    self.scan_raw_execution_prefix(probe, position + offset, remaining_len);
+                if probe[0] != b'P' || outcome.depth_limited || outcome.has_critical_finding {
+                    return;
+                }
+                // A PERSID line starting in binary data (e.g. a ZIP end record)
+                // can swallow the start of a separate pickle. Keep the callback
+                // evidence and probe complete streams under the same budget.
+                // Never run another malformed-prefix scan over this suffix.
+                complete_only = true;
+                continue;
             }
             let candidate_truncated = remaining_len > max_bytes;
             if candidate_truncated
@@ -9472,7 +9483,11 @@ impl<'a> ScanState<'a> {
             {
                 return;
             }
-            self.scan_raw_execution_prefix(&value[offset..], raw_position.saturating_add(offset));
+            self.scan_raw_execution_prefix(
+                &value[offset..],
+                raw_position.saturating_add(offset),
+                value.len() - offset,
+            );
             return;
         }
         if whole_encoded {
@@ -9706,17 +9721,30 @@ impl<'a> ScanState<'a> {
         }
     }
 
-    fn scan_raw_execution_prefix(&mut self, probe: &[u8], position: usize) {
-        if self
-            .surface_nested_pickle_findings(probe, "raw", position, false)
-            .depth_limited
-        {
-            return;
+    fn scan_raw_execution_prefix(
+        &mut self,
+        probe: &[u8],
+        position: usize,
+        remaining_len: usize,
+    ) -> NestedSurfaceOutcome {
+        let outcome = self.surface_nested_pickle_findings(probe, "raw", position, false);
+        if !outcome.depth_limited {
+            let message = if probe.len() < remaining_len {
+                RAW_NESTED_LIMIT_MESSAGE
+            } else if probe.starts_with(b"PK\x03\x04")
+                || probe.starts_with(b"PK\x01\x02")
+                || probe.starts_with(b"PK\x05\x06")
+            {
+                // has_execution_opcode rejects invalid leading PERSID operands.
+                "ZIP signature also starts a persistent ID in an incomplete nested pickle"
+            } else {
+                "Incomplete nested pickle contains an execution opcode"
+            };
+            let mut details = self.nested_payload_details("raw", remaining_len, true);
+            details.push(("nested_has_execution_opcode", DetailValue::Bool(true)));
+            self.add_nested_payload_finding("raw", position, message, details);
         }
-        // Preserve the incomplete finding for a malformed prefix without a size-limit notice.
-        let mut details = self.nested_payload_details("raw", probe.len(), true);
-        details.push(("nested_has_execution_opcode", DetailValue::Bool(true)));
-        self.add_nested_payload_finding("raw", position, RAW_NESTED_LIMIT_MESSAGE, details);
+        outcome
     }
 
     fn record_oversized_nested_payload(
