@@ -4489,6 +4489,32 @@ def test_torch_package_namespace_size_and_truth_do_not_escape_to_peers() -> None
         assert "jit_unresolved_method" in limits
 
 
+@pytest.mark.parametrize("target", ["C().run", "getattr(C(), 'run')", "C().alias"])
+def test_escaped_method_can_observe_a_temporary_binding(target: str) -> None:
+    source = "eval=len\nclass C:\n def run(self):return eval('1+1')\n"
+    if target.endswith("alias"):
+        source += " alias=run\n"
+    source += f"it=iter({target}, 0)\nMUTATE\nnext(it)\neval=len"
+    _assert_package_calls(source.replace("MUTATE", "eval=len"), set())
+    limits: set[str] = set()
+    calls = high_risk_python_calls_in_source(source.replace("MUTATE", "del eval").encode(), builtin_limits=limits)
+    assert any(call.name == "eval" for call in calls) or "jit_unresolved_method" in limits
+
+
+def test_method_writes_before_sibling_mapping_reads_are_tracked() -> None:
+    source = (
+        "from builtins import CALLBACK as execute\n__builtins__={'eval':len}\nclass C:\n"
+        " def enable(self):__builtins__['eval']=execute\n"
+        " def reset(self):__builtins__['eval']=len\n"
+        " def run(self):return __builtins__['eval']('1+1')\n"
+        "c=C()\nvars(C)['enable'](c)\n[c][0].run()\nc.reset()"
+    )
+    _assert_package_calls(source.replace("CALLBACK", "len"), set())
+    limits: set[str] = set()
+    calls = high_risk_python_calls_in_source(source.replace("CALLBACK", "eval").encode(), builtin_limits=limits)
+    assert any(call.name == "eval" for call in calls) or "jit_unresolved_method" in limits
+
+
 def test_torch_package_method_can_expose_a_global_temporarily() -> None:
     source = (
         "eval=len\nclass C:\n"

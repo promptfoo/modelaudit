@@ -489,6 +489,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._late_writes: dict[int, dict[str, _LateWrite]] = {}
         self._unknown_calls = 0
         self._protocol_reads: set[str] = set()
+        self._lazy_callback = False
         self._method_uses: set[str] = set()
         self._method_fields: set[str] = set()
         self._possible_field_calls: set[str] = set()
@@ -3380,7 +3381,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 markers = self.builtins_module_aliases[scope]
                 # Operators and attribute reads can enter methods without
                 # an explicit call that the visitor would otherwise record.
-                if previous and risk in markers and (previous.calls != calls or name in self._protocol_reads):
+                if (
+                    previous
+                    and risk in markers
+                    and (previous.calls != calls or name in self._protocol_reads or self._lazy_callback)
+                ):
                     if resolver and resolver == previous.resolver:
                         calls = previous.calls
                     else:
@@ -6048,11 +6053,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         names.add(name)
                         continue
                 parameters = {arg.arg for arg in ast.iter_child_nodes(method.args) if isinstance(arg, ast.arg)}
+                stores: set[ast.expr] = set()
                 for stmt in method.body:
                     for ref in ast.walk(stmt):
-                        if isinstance(ref, ast.Name) and isinstance(ref.ctx, ast.Load):
+                        if isinstance(ref, ast.Subscript) and isinstance(ref.ctx, ast.Store):
+                            stores.add(ref.value)
+                        elif isinstance(ref, ast.Name) and isinstance(ref.ctx, ast.Load):
                             (global_reads if ref.id in declared else names).add(ref.id)
-                            if ref.id not in parameters:
+                            if ref.id not in parameters and ref not in stores:
                                 self._method_uses.add(ref.id)
                             if special or method.decorator_list:
                                 self._protocol_reads.add(ref.id)
@@ -7161,7 +7169,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         for scope, name in self._aliases_of(container_identity):
             # An enclosing cell's contents can change without a nonlocal
             # declaration. Check newly reachable slots once across all aliases.
-            if (scope == 0 and name in self._method_uses) or (
+            if (scope == 0 and (self._definition_scopes or name in self._method_uses)) or (
                 self.scope_kinds[scope] == "function" and scope < len(self.scope_kinds) - 1
             ):
                 if exposed is None:
@@ -7170,7 +7178,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         value in self.dangerous_builtins and value != old.get(path) for path, value in container.items()
                     )
                 if exposed:
-                    self._changed_cells.setdefault(scope, set()).add(name)
+                    if scope == 0 and self._definition_scopes:
+                        # Sibling readers are only known after installing the class.
+                        self._definition_scopes[-1].exposed_globals.add(name)
+                    else:
+                        self._changed_cells.setdefault(scope, set()).add(name)
             self.container_alias_scopes[scope][name] = container
             self.container_function_scopes[scope][name] = function_container
         return True
@@ -7957,6 +7969,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if invoker in {"map", "filter"} and node in self.discarded_calls:
             # Creating a lazy iterator evaluates arguments but never calls its callback.
             invoker = None
+        # A callback retained by an iterator may run without a visible
+        # method call. Its globals remain live until consumption.
+        if (
+            node.args
+            and (len(node.args) > 1 or isinstance(node.args[0], ast.Starred))
+            and node not in self.discarded_calls
+            and (invoker in {"map", "filter"} or self._is_builtin_helper(node.func, "iter"))
+            and not self._resolve_builtin_helper(node.args[0])
+        ):
+            self._lazy_callback = True
         callbacks = self._callback_targets(node, invoker)
         self.findings.update(builtin for cb in callbacks if (builtin := self._resolve_builtin(cb)) is not None)
         watch = bool(self._late_methods) and not self._definition_scopes
