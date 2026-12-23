@@ -9854,6 +9854,8 @@ class TestJITScriptDetector:
                 )
             if before == "eval":
                 assert _analyze_aliases(setup + "saved = " + body + read)[0] == {"eval"}
+                filtered = "list(cb := len for _ in (0,) if globals().get('enabled'))"
+                assert _analyze_aliases(setup + filtered + read)[0] == {"eval"}
 
     @pytest.mark.parametrize("access", ["Box().child", "box.child", "[box.child][0]", "box.child.__call__"])
     @pytest.mark.parametrize("target", ["cb", "ns = globals(); ns['cb']"])

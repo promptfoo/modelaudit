@@ -6010,7 +6010,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._container_binding(()) if isinstance(owner, ast.DictComp) else self._sequence_binding([])
             )
             self.comprehension_function_containers[id(owner)] = {}
-        if size == 0 or self._constant_iterable_truth(first_generator.iter) is False:
+        nonempty = bool(size) if size is not None else self._constant_iterable_truth(first_generator.iter)
+        if nonempty is False:
             return
 
         self._push_scope(kind="comprehension")
@@ -6100,9 +6101,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self.comprehension_function_containers[id(owner)] = result[3]
             self._restore_alias_state(post_comprehension_state)
         finally:
-            if isinstance(owner, ast.GeneratorExp) and not eager:
-                # Only the outer iterable has definitely run. The generator
-                # may escape without being consumed, even if it has elements.
+            if isinstance(owner, ast.GeneratorExp) and not (
+                eager
+                and nonempty
+                and not remaining_generators
+                and all(self._constant_truth(condition) for condition in first_generator.ifs)
+            ):
+                # The generator may escape, or filtering may skip its body.
                 self._merge_alias_state_variants(
                     initial_comprehension_state, [initial_comprehension_state, self._alias_state()]
                 )
