@@ -9916,6 +9916,30 @@ class TestJITScriptDetector:
             for f in findings
         )
 
+    @pytest.mark.parametrize(
+        ("rebind", "reason"),
+        [
+            ("", "jit_inferred_alias_write"),
+            ("len.__self__.property = Descriptor", "jit_unresolved_property"),
+        ],
+    )
+    def test_inferred_write_preserves_function_accepting_a_later_callback(self, rebind: str, reason: str) -> None:
+        source = (
+            "def invoke(cb, arg): return cb(arg)\n"
+            "class Descriptor:\n"
+            "    def __init__(self, fn): pass\n"
+            "    def __get__(self, obj, cls): return [len]\n"
+            f"{rebind}\n"
+            "q = [invoke]\nclass Box:\n    @property\n    def child(self): return q\n"
+            "box = Box(); box.child[0] = len; q[0]({}, '0')"
+        )
+        for cb in ("eval", "len"):
+            limits: set[str] = set()
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source.format(cb)), limits=limits) == (
+                {"eval"} if cb == "eval" else set()
+            )
+            assert limits == {reason}
+
     def test_unused_property_read_does_not_affect_later_writes(self) -> None:
         source = (
             "class Box:\n @property\n def child(self): return q\n"
