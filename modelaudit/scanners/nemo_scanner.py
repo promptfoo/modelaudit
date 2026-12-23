@@ -15,6 +15,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, BinaryIO, ClassVar, cast
 
+from .._package_budget import package_work_scope
 from ..core_results import (
     OPERATIONAL_ERROR_REASON_METADATA_KEY,
     mark_operational_scan_error,
@@ -23,7 +24,6 @@ from ..core_results import (
     records_have_incomplete_coverage,
     scan_result_has_operational_error,
 )
-from ..detectors._jit_builtins import package_work_scope
 from ..utils import is_absolute_archive_path, sanitize_archive_path
 from ..utils.file.detection import is_nemo_archive
 from ._archive_config import get_archive_depth

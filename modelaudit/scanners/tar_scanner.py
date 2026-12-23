@@ -18,7 +18,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any, BinaryIO, ClassVar, Literal, cast
 
-from ..detectors._jit_builtins import package_work_scope
+from .._package_budget import package_work_scope
 from ..utils import is_absolute_archive_path, is_critical_system_path, sanitize_archive_path
 from ..utils.file.detection import (
     _NEMO_ROUTE_MAX_LINK_RESOLUTION_VISITS,

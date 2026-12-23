@@ -3995,7 +3995,7 @@ def test_torch_package_bounds_scalar_aliases_without_losing_generic_findings(
     assert any("torch_package_ast_limit" in check.details.get("reasons", []) for check in result.checks)
 
 
-@pytest.mark.parametrize("outer_type", ["zip", "tar.gz"])
+@pytest.mark.parametrize("outer_type", ["zip", "tar.gz", "manifest"])
 def test_nested_torch_packages_share_outer_archive_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outer_type: str
 ) -> None:
@@ -4011,9 +4011,12 @@ def test_nested_torch_packages_share_outer_archive_budget(
             archive.write(a, a.name)
             archive.write(b, b.name)
     else:
-        with tarfile.open(outer, "w:gz") as tar:
+        layer = tmp_path / "outer.tar.gz"
+        with tarfile.open(layer, "w:gz") as tar:
             tar.add(a, a.name)
             tar.add(b, b.name)
+        if outer_type == "manifest":
+            outer.write_text('{"layers": ["outer.tar.gz"]}', encoding="utf-8")
     result = core.scan_model_directory_or_file(str(outer), cache_enabled=False)
     assert core.determine_exit_code(result) == 2
     assert any("torch_package_ast_limit" in check.details.get("reasons", []) for check in result.checks)

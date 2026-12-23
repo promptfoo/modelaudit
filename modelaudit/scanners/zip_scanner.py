@@ -24,8 +24,8 @@ from modelaudit_picklescan.zip_reader import (
 )
 from modelaudit_picklescan.zip_reader import equivalent_name as _equivalent_zip_name
 
+from .._package_budget import package_work_scope
 from ..core_results import mark_operational_scan_error
-from ..detectors._jit_builtins import package_work_scope
 from ..utils import is_absolute_archive_path, is_critical_system_path, sanitize_archive_path
 from ..utils.helpers.assets import asset_from_scan_result
 from ..utils.tokenizer_audit import tokenizer_audit_scope

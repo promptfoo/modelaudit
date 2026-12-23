@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 else:
     _py7zr = None
 
-from ..detectors._jit_builtins import package_work_scope
+from .._package_budget import package_work_scope
 from ..utils import sanitize_archive_path
 from ..utils.file.detection import _looks_like_proto0_or_1_pickle, detect_format_from_magic_bytes
 from ..utils.tokenizer_audit import tokenizer_audit_scope

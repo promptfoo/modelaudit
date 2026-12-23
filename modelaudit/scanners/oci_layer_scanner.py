@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 from urllib.parse import urlparse
 
+from .._package_budget import package_work_scope
 from ..scanner_results import _add_inconclusive_format_check, mark_inconclusive_scan_result
 from ..utils import is_absolute_archive_path, is_critical_system_path, is_within_directory, sanitize_archive_path
 from ..utils.file.detection import (
@@ -1202,6 +1203,7 @@ class OciLayerScanner(BaseScanner):
                 scanned_payloads.add(key)
             yield link_member, payload_member, matched_ext
 
+    @package_work_scope()
     def scan(self, path: str) -> ScanResult:
         result = self._run_preflight_checks(path)
         if not result.success or result.has_errors:
