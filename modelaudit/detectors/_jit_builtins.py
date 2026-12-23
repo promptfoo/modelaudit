@@ -966,11 +966,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             fid.startswith("property:") and fid not in self._replaced_properties for fid, _ in summary[2]
         ):
             override = ast.Attribute(value=node.value, attr="__getattribute__", ctx=ast.Load())
-            identity = self._lookup_container_identity(node.value.id) if isinstance(node.value, ast.Name) else None
-            if (
-                f"<escaped-instance:{identity}>" not in self.container_identity_scopes[0]
-                and self._function_summary_for_node(override) is None
-            ):
+            escaped = isinstance(node.value, ast.Name) and self._instance_escaped(node.value.id)
+            if not escaped and self._function_summary_for_node(override) is None:
                 return summary
         if any(fid.startswith(("property:", "wrapped_property:")) for fid, _ in summary[2]):
             # A stack or branch may have replaced the descriptor. Applying its
@@ -1215,6 +1212,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         for index in self._visible_scope_indexes():
             container = self.container_alias_scopes[index].get(synthetic_name)
             if container is not None:
+                if self._instance_escaped(root_name):
+                    if self.limits is not None:
+                        self.limits.add(_UNRESOLVED_PROPERTY_REASON)
+                    return {}
                 return container
             if root_name in self.alias_scopes[index]:
                 return {}
@@ -1483,6 +1484,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if isinstance(node, ast.Dict):
             return self._mapping_identity(*self._mapping_changes(node))
         if isinstance(node, ast.Attribute) and (key := self._attribute_alias_key(node)):
+            if self._instance_escaped(key[0]):
+                return None
             for scope in self._visible_scope_indexes(key[0]):
                 return self.container_identity_scopes[scope].get(self._attribute_container_name(key))
         if isinstance(node, ast.Await):
@@ -3127,7 +3130,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.visit(target.value)
             attribute_key = self._attribute_alias_key(target)
             if attribute_key is not None:
-                self._invalidate_instance_slots(target.value, target.attr)
+                self._invalidate_instance_slots(target.value)
                 self._bind_attribute_key(attribute_key, None)
         elif isinstance(target, ast.Subscript):
             target = self._subscript_destination(target)
@@ -4823,18 +4826,20 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.container_identity_scopes[scope][name] = identity
             self.container_alias_scopes[scope][name] = aliases
 
-    def _invalidate_instance_slots(self, owner: ast.AST, attr: str | None = None) -> None:
+    def _instance_escaped(self, name: str) -> bool:
+        identity = self._lookup_container_identity(name)
+        return (
+            identity in self._instance_identities
+            and f"<escaped-instance:{identity}>" in self.container_identity_scopes[0]
+        )
+
+    def _invalidate_instance_slots(self, owner: ast.AST) -> None:
         if not isinstance(owner, ast.Name):
             return
         instance = self._lookup_container_identity(owner.id)
         if instance is None or instance not in self._instance_identities:
             return
-        if (
-            attr is not None
-            and attr not in {"__dict__", "__class__"}
-            and self._container_expression_identity(ast.Attribute(value=owner, attr=attr, ctx=ast.Load())) is None
-        ):
-            return
+        # A function argument may retain the instance ID without its slots.
         # Deletion can reveal a class attribute. Keep the original list alive,
         # but stop trusting this instance's slot snapshots through every alias.
         if self._snapshot_definition_write(instance):
@@ -5936,15 +5941,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         name_node: ast.AST | None = None
         value: ast.AST | None = None
         helper = self._resolve_builtin_helper(node.func)
-        if helper == "vars" and len(node.args) == 1:
+        if (helper == "vars" and len(node.args) == 1) or (helper == "delattr" and len(node.args) == 2):
             self._invalidate_instance_slots(node.args[0])
-        elif helper == "delattr" and len(node.args) == 2:
-            self._invalidate_instance_slots(node.args[0], self._constant_string(node.args[1]))
         elif isinstance(node.func, ast.Attribute) and node.func.attr in {"__delattr__", "__setattr__"}:
             if node.func.attr == "__delattr__" and len(node.args) == 2:
-                self._invalidate_instance_slots(node.args[0], self._constant_string(node.args[1]))
+                self._invalidate_instance_slots(node.args[0])
             elif node.args:
-                self._invalidate_instance_slots(node.func.value, self._constant_string(node.args[0]))
+                self._invalidate_instance_slots(node.func.value)
         is_builtin_setattr = helper == "setattr"
         is_object_setattr = (
             isinstance(node.func, ast.Attribute)

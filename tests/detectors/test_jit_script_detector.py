@@ -9595,6 +9595,7 @@ class TestJITScriptDetector:
         "remove",
         [
             "del alias.slots",
+            "def clear(b): del b.slots\nclear(alias)",
             "delattr(alias, 'slots')",
             "erase = delattr; erase(alias, 'slots')",
             "object.__delattr__(alias, 'slots')",
@@ -9609,7 +9610,8 @@ class TestJITScriptDetector:
             "setattr(alias, unknown, [len])",
         ],
     )
-    def test_property_cannot_reuse_a_deleted_or_escaped_instance_slot(self, remove: str) -> None:
+    @pytest.mark.parametrize("access", ["child", "slots"])
+    def test_property_cannot_reuse_a_deleted_or_escaped_instance_slot(self, remove: str, access: str) -> None:
         source = (
             "class Box:\n"
             "    slots = [len]\n"
@@ -9621,7 +9623,7 @@ class TestJITScriptDetector:
         )
         for name in ("box", "other"):
             limits: set[str] = set()
-            tree = ast.parse(source + f"{name}.child[0] = len; q[0]('0')")
+            tree = ast.parse(source + f"{name}.{access}[0] = len; q[0]('0')")
             assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
                 {"eval"} if name == "box" else set()
             )
