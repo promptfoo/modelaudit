@@ -9499,6 +9499,50 @@ class TestJITScriptDetector:
     def test_invalid_descriptor_or_index_does_not_select_a_child(self, source: str) -> None:
         assert not JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source + "; child[0]('0')"))
 
+    @pytest.mark.parametrize(
+        "write",
+        [
+            "vars().__setitem__('list', Fake)",
+            "locals().__setitem__('list', Fake)",
+            "ns = globals(); ns['list'] = Fake",
+            "namespace = vars(); namespace.update(list=Fake)",
+            "import operator; operator.setitem(globals(), 'list', Fake)",
+            "put = vars().__setitem__; put('list', Fake)",
+            "vars().__setitem__(unknown_key, Fake)",
+            "vars().update(mapping)",
+            "import builtins; builtins.list = Fake",
+            "import builtins; setattr(builtins, 'list', Fake)",
+            "import builtins; vars(builtins)['list'] = Fake",
+            "import builtins, operator; operator.setitem(vars(builtins), 'list', Fake)",
+            "import builtins; builtins.__dict__['list'] = Fake",
+        ],
+    )
+    def test_namespace_write_cannot_erase_callback_through_uncertain_descriptor(self, write: str) -> None:
+        source = (
+            "class Fake:\n    @staticmethod\n    def __getitem__(owner, key): return [len]\n"
+            f"q = [[eval]]; {write}; child = list.__getitem__(q, 0); child[0] = len; q[0][0]('0')"
+        )
+        findings = JITScriptDetector().scan_model(source.encode(), "pytorch")
+        assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in findings)
+        assert any(f.details.get("reason") == "jit_indirect_getitem" for f in findings)
+
+    @pytest.mark.parametrize(
+        ("write", "read"),
+        [
+            ("print(len(vars()))", "list.__getitem__(q, 0)"),
+            ("vars().__setitem__('other', len)", "list.__getitem__(q, 0)"),
+            ("vars().__setitem__('list', list)", "list.__getitem__(q, 0)"),
+            ("ns = vars(); ns = {}; ns['list'] = len", "list.__getitem__(q, 0)"),
+            ("vars = dict; vars().__setitem__('list', len)", "list.__getitem__(q, 0)"),
+            ("vars().update(mapping)", "q.__getitem__(0)"),
+        ],
+    )
+    def test_namespace_guard_only_affects_uncertain_descriptors(self, write: str, read: str) -> None:
+        source = f"q = [[eval]]; {write}; child = {read}; child[0] = len; q[0][0]('0')"
+        limits: set[str] = set()
+        assert not JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+        assert not limits
+
     def test_sequence_getitem_keeps_the_selected_object_after_replacement(self) -> None:
         source = b"q = [[eval]]; child = list.__getitem__(q, 0); q[0] = [len]; "
         _assert_eval_builtin_detected(source + b"child[0]('0')")
