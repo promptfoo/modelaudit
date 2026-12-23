@@ -46,6 +46,7 @@ class _LateClass(NamedTuple):
     attributes: dict[tuple[str, ...], str]
     reads: set[str]
     cells: dict[str, _BuiltinAliasBinding]
+    global_reads: set[str]
 
 
 @dataclass
@@ -5315,7 +5316,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         classes = self._late_methods.pop(scope, ())
         writes = self._late_writes.pop(scope, {})
         for index, context in enumerate(classes):
-            methods, aliases, names, cells = context
+            methods, aliases, names, cells, global_reads = context
             if self.scope_kinds[scope] != "class" and any(writes.get(name, 0) > index for name in names):
                 self._push_scope(kind="function")
                 for name, binding in cells.items():
@@ -5325,8 +5326,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             # Preserve factory locals while watching remaining names for
             # later writes in the enclosing scope. Methods skip class locals.
             if scope:
-                local = names.intersection(self.alias_scopes[scope]) if self.scope_kinds[scope] == "function" else set()
-                local.difference_update(self.global_name_scopes[scope])
+                local: set[str] = set()
+                if self.scope_kinds[scope] == "function":
+                    # A global declaration skips every enclosing function frame.
+                    global_reads.update(names & self.global_name_scopes[scope])
+                    local = names.intersection(self.alias_scopes[scope]) - global_reads
                 names.difference_update(local)
                 cost = len(local) * (len(self.builtins_module_aliases[scope]) + len(self.attribute_alias_scopes[scope]))
                 if names and self._reserve_index_work(cost + len(names)):
@@ -5471,7 +5475,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             optional = (names & _PYTHON_BUILTIN_NAMES & self.alias_scopes[0].keys()) - self.defined_names[0]
             self._check_receiver_calls(retained, aliases, rebound=bool(optional))
             if self._reserve_index_work(1 + len(names) + len(aliases)):
-                context = _LateClass(retained, aliases, names, {})
+                context = _LateClass(retained, aliases, names, {}, set())
                 self._late_methods.setdefault(len(self.scope_kinds) - 1, []).append(context)
         instance_attributes, instance_containers = (
             self._instance_bindings_from_constructor(initializer)
