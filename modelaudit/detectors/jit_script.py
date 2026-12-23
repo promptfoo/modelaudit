@@ -486,25 +486,67 @@ def _priority_sample(starts: set[int], budget: int) -> list[int]:
 
 def _constant_module_shadow(tree: ast.Module) -> bool:
     """A tiny closed module may call a shadow through methods, generators or eager callbacks."""
-    match tree.body[0]:
-        case ast.Assign(targets=[ast.Name(id=name)], value=ast.Name(id=helper)):
+    # A single-key builtin namespace can also be shadowed. Its initial
+    # binding must precede any executable code other than scalar imports.
+    aliases = set()
+    for initial in tree.body:
+        match initial:
+            case ast.ImportFrom(module="builtins", level=0, names=[ast.alias(name=scalar, asname=str() as alias)]):
+                if scalar not in _SCALAR_SHADOWS or alias.startswith("__") or alias in vars(builtins):
+                    return False
+                aliases.add(alias)
+            case _:
+                break
+    else:
+        return False
+    slot = None
+    match initial:
+        case ast.Assign(targets=[ast.Name(id=name)], value=ast.Name(id=helper)) if not aliases:
             if name not in DANGEROUS_BUILTINS or helper not in _SCALAR_SHADOWS:
                 return False
+        case ast.Assign(
+            targets=[ast.Name(id="__builtins__")],
+            value=ast.Dict(keys=[ast.Constant(value=str() as entry)], values=[ast.Name(id=helper)]),
+        ) if entry in DANGEROUS_BUILTINS and helper in _SCALAR_SHADOWS:
+            slot = entry
+            name = "__builtins__"
         case _:
             return False
-    defined = {name, "property", "sorted", "next", *_SCALAR_SHADOWS}
+    defined = {name, "property", "sorted", "next", "iter", *_SCALAR_SHADOWS, *aliases}
+    class_reads = set()
     used = set()
     for node in ast.walk(tree):
         match node:
+            case ast.Subscript(
+                value=ast.Call(func=ast.Name(id="vars") as access, args=[ast.Name()], keywords=[]),
+                slice=ast.Constant(value=str() as key),
+                ctx=ast.Load(),
+            ) if slot and not key.startswith("__"):
+                class_reads.add(access)
+            case ast.Name() if node in class_reads:
+                continue
+            case ast.Assign(value=ast.Dict()) | ast.Dict() if node is initial or node is initial.value:
+                continue
+            case ast.Assign(
+                targets=[ast.Subscript(value=ast.Name(id="__builtins__"), slice=ast.Constant(value=key))],
+                value=ast.Name(id=value),
+            ) if slot and key == slot and (value in _SCALAR_SHADOWS or value in aliases):
+                continue
+            case ast.Subscript(value=ast.Name(), slice=ast.Constant(value=key)) if slot and key == slot:
+                continue
+            case ast.Attribute(attr="get", ctx=ast.Load()) if slot:
+                continue
             case ast.Name(id=key) | ast.Attribute(attr=key):
                 used.add(key)
             case ast.ImportFrom(module="builtins", level=0, names=[ast.alias(name=key, asname=target)]):
-                if key != helper or target != name:
+                if slot and key in _SCALAR_SHADOWS and target in aliases:
+                    continue
+                if slot or key != helper or target != name:
                     return False
             case ast.alias():
                 continue
             case ast.Assign(targets=[ast.Name(id=key)], value=value) if key == name:
-                if not isinstance(value, ast.Name) or value.id != helper:
+                if slot or not isinstance(value, ast.Name) or value.id != helper:
                     return False
             case ast.FunctionDef(name=key, decorator_list=[]) if key in {"__str__", "__int__", "__len__", "__bool__"}:
                 # Bodies are checked below like every ordinary method. Do not
@@ -516,7 +558,7 @@ def _constant_module_shadow(tree: ast.Module) -> bool:
                 | ast.ClassDef(name=key, bases=[], keywords=[], decorator_list=[])
                 | ast.arg(arg=key)
             ):
-                if key.startswith("__") or key in vars(builtins):
+                if key in aliases or key.startswith("__") or key in vars(builtins):
                     return False
                 defined.add(key)
             case ast.Subscript(slice=ast.Constant(value=int()), ctx=ast.Load()):
@@ -553,21 +595,7 @@ def _stable_builtin_shadow(data: bytes) -> bool:
     wrappers: set[str] = set()
     factories: set[str] = set()
     called = False
-    slot = None
     for stmt in tree.body:
-        match stmt:
-            case ast.Assign(
-                targets=[ast.Name(id="__builtins__")],
-                value=ast.Dict(keys=[ast.Constant(value=str() as key)], values=[ast.Name(id=helper)]),
-            ) if stmt is tree.body[0] and key in DANGEROUS_BUILTINS and helper in _SCALAR_SHADOWS:
-                slot = key
-                bound.add("__builtins__")
-                continue
-            case ast.Assign(
-                targets=[ast.Subscript(value=ast.Name(id="__builtins__"), slice=ast.Constant(value=key))],
-                value=ast.Name(id=helper),
-            ) if slot and key == slot and helper in _SCALAR_SHADOWS:
-                continue
         if isinstance(stmt, ast.Assign) and isinstance(target := stmt.targets[0], ast.Name):
             if target.id in protected or target.id.startswith("__"):
                 return False
@@ -587,24 +615,12 @@ def _stable_builtin_shadow(data: bytes) -> bool:
                 for method in cls.body:
                     if not isinstance(method, ast.FunctionDef):
                         return False
-                    aliases = {"__builtins__"} if slot else set()
                     for node in ast.walk(method):
                         match node:
                             case ast.FunctionDef(name=name, decorator_list=[]) if not name.startswith("__"):
-                                if slot and node is not method:
-                                    return False
-                            case ast.Assign(targets=[ast.Name(id=name)], value=ast.Name(id="__builtins__")) if slot:
-                                if name.startswith("__") or name in vars(builtins):
-                                    return False
-                                aliases.add(name)
-                            case ast.Subscript(value=ast.Name(id=name), slice=ast.Constant(value=key)) if (
-                                name in aliases and key == slot
-                            ):
-                                continue
-                            case ast.Attribute(value=ast.Name(id=name), attr="get") if name in aliases:
                                 continue
                             case ast.Name(id=name):
-                                reads.add("__builtins__" if name in aliases else name)
+                                reads.add(name)
                             case ast.arguments() | ast.arg() | ast.Load() | ast.Store():
                                 continue
                             case ast.Return() | ast.Call() | ast.Constant():

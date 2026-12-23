@@ -111,6 +111,18 @@ def test_generator_snippets_keep_stable_builtin_shadows(change: str) -> None:
     assert any(f.severity == "CRITICAL" for f in findings) is bool(change)
 
 
+@pytest.mark.parametrize("writer", ["from builtins import len as fn", "from builtins import eval as fn"])
+def test_embedded_builtin_map_requires_a_stable_writer(writer: str) -> None:
+    source = (
+        writer + "\n__builtins__={'eval':len}\nclass C:\n"
+        " def install(self):__builtins__['eval']=fn\n"
+        " def run(self):return __builtins__['eval']('1+1')\n"
+        "c=C()\nvars(C)['install'](c)\n[c][0].run()"
+    )
+    findings = JITScriptDetector().scan_model(source.encode(), "pytorch", "model.pt")
+    assert any(f.severity == "CRITICAL" for f in findings) is ("eval" in writer)
+
+
 @pytest.mark.parametrize("exposed", [False, True])
 @pytest.mark.parametrize(
     ("source", "change"),
