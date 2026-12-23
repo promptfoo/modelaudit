@@ -435,6 +435,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._implicit_writers: dict[int, list[tuple[str, bool]]] = {}
         self._fixed_writes: dict[int, str] = {}
         self._shadowed_builtins: set[str] = set()
+        self._selected_namespace = False
+        self._plain_namespace_owner: ast.expr | None = None
         self.global_name_scopes: list[set[str]] = [set()]
         self._nonlocal_names: dict[int, dict[str, int]] = {}
         self._cell_frames: dict[int, object] = {}
@@ -3176,6 +3178,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     slots[node] = _EvaluatedCallable(builtin, self._function_summary_for_node(element))
                 if self._resolve_operator_helper(element) == "globals()":
                     if not isinstance(element, ast.Name) or f"<namespace:{element.id}>" in self.defined_names[0]:
+                        self._selected_namespace = True
                         slots[node] = slots[node]._replace(namespace=True)
                     else:
                         self._invalidate_namespace_descriptor(None)
@@ -4527,10 +4530,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._evaluated_calls[-1].clear()
             if declarations_only and not self._plain_declaration(statement):
                 declarations_only = False
+                match statement:
+                    case ast.Assign(targets=[ast.Subscript(value=owner, slice=ast.Constant())], value=ast.Name()):
+                        if isinstance(owner, ast.Name) or self._plain_namespace_slot(owner):
+                            self._plain_namespace_owner = owner
                 if isinstance(statement, ast.Expr) and self._forward_namespace_write(statement.value):
                     continue
             if not self._replace_getter_default(statement):
                 self.visit(statement)
+            self._plain_namespace_owner = None
 
         if alternate := self._alternate_sequence_pass():
             try:
@@ -4545,7 +4553,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return False
         match node:
             case ast.Assign(targets=[ast.Name(id=name)], value=value):
-                plain = isinstance(value, (ast.Name, ast.Constant)) or self._plain_module_dict(value)
+                plain = (
+                    isinstance(value, (ast.Name, ast.Constant))
+                    or self._plain_module_dict(value)
+                    or self._plain_namespace_slot(value, alias=True)
+                )
             case ast.FunctionDef(name=name, args=args, decorator_list=decorators):
                 if args.posonlyargs or args.defaults or args.kwonlyargs or args.vararg or args.kwarg:
                     return False
@@ -4557,6 +4569,30 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             case _:
                 return False
         return plain and name not in _PYTHON_BUILTIN_NAMES and not name.startswith("__")
+
+    def _plain_namespace_slot(self, node: ast.expr, *, alias: bool = False) -> bool:
+        if not isinstance(node, ast.Subscript) or not isinstance(node.value, (ast.List, ast.Tuple)):
+            return False
+        index = node.slice
+        if isinstance(index, ast.UnaryOp) and isinstance(index.op, ast.USub):
+            index = index.operand
+        if not isinstance(index, ast.Constant) or not isinstance(index.value, int):
+            return False
+        if alias:
+            # Only extend the declaration prefix for a single namespace copy.
+            return len(node.value.elts) == 1 and self._plain_module_dict(node.value.elts[0])
+        for item in node.value.elts:
+            if isinstance(item, ast.NamedExpr):
+                if item.target.id in _PYTHON_BUILTIN_NAMES or item.target.id.startswith("__"):
+                    return False
+                item = item.value
+            if not (
+                isinstance(item, ast.Name)
+                or (isinstance(item, ast.Dict) and not item.keys)
+                or self._plain_module_dict(item)
+            ):
+                return False
+        return True
 
     def _plain_module_dict(self, node: ast.expr) -> bool:
         match node:
@@ -4892,6 +4928,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             scope_index -= 1
         self._bind_targets_from_value((node.target,), node.value, scope_index=scope_index)
         if self._is_module_namespace(node.target) and self._resolve_operator_helper(node.target) == "globals()":
+            self._selected_namespace = True
             self._evaluated_callables[-1][node] = _EvaluatedCallable(None, None, namespace=True)
         # A later literal element can mutate a named copy before the
         # enclosing container has recorded references to its children.
@@ -7557,7 +7594,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if isinstance(owner, ast.Name) and f"<namespace:{owner.id}>" not in self.defined_names[0]:
             return False
         builtins = self._is_builtins_namespace(owner)
-        if not builtins and not isinstance(owner, ast.Call) and "*" in self._uncertain_descriptors:
+        uncertain = "*" in self._uncertain_descriptors or (
+            self._selected_namespace and owner is not self._plain_namespace_owner
+        )
+        if not builtins and not isinstance(owner, ast.Call) and uncertain:
             # An escaped reference may have replaced the receiver or source.
             # Retain risky replacements, but never trust an apparent reset.
             if self.limits is not None:
