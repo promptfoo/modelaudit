@@ -10682,6 +10682,42 @@ class TestJITScriptDetector:
         ordinary = source.replace("VALUE", "eval").replace("cb=D()", "cb=len")
         assert _analyze_aliases(ordinary) == (set(), set())
 
+    @pytest.mark.parametrize("writer", ["class_global", "class_nonlocal", "function_nonlocal"])
+    def test_completed_body_publishes_current_value_to_declared_owner(self, writer: str) -> None:
+        setup = "cb=eval\nclass Box:\n @property\n def child(self):return cb\n"
+        if writer == "function_nonlocal":
+            change = "def change(value=len):nonlocal cb;cb=value\nchange(VALUE)"
+        else:
+            scope = "global" if writer == "class_global" else "nonlocal"
+            change = f"class Change:\n {scope} cb\n cb=VALUE"
+        source = setup + "cb=BEFORE\n" + change + "\nBox().child('1')"
+        if writer != "class_global":
+            source = "def run():\n" + indent(source, " ") + "\nrun()"
+        assert _analyze_aliases(source.replace("BEFORE", "len").replace("VALUE", "eval")) == ({"eval"}, set())
+        assert _analyze_aliases(source.replace("BEFORE", "eval").replace("VALUE", "len")) == (set(), set())
+
+    def test_escaped_cell_writer_cannot_replace_a_different_callers_cell(self) -> None:
+        source = (
+            "def maker():\n cb=eval\n def change():nonlocal cb;cb=len\n return change\nf=maker()\n"
+            "def run():\n cb=eval\n class Box:\n  @property\n  def child(self):return cb\n"
+            " f()\n Box().child('1')\nrun()"
+        )
+        assert "eval" in _analyze_aliases(source)[0]
+
+    def test_metaclass_can_override_declared_class_field(self) -> None:
+        source = (
+            "class Holder: cb=eval\nclass Box:\n @property\n def child(self):return Holder.cb\n"
+            "class Meta(type):\n def __getattribute__(self,key):return VALUE\n"
+            "class Other(metaclass=Meta):cb=FIELD\nHolder=Other\nBox().child('1')"
+        )
+        for value, field in (("len", "eval"), ("eval", "len")):
+            sample = source.replace("VALUE", value).replace("FIELD", field)
+            assert _analyze_aliases(sample) == (set(), {"jit_unresolved_property"})
+            assert _analyze_aliases(sample.replace("metaclass=Meta", "metaclass=type")) == (
+                {"eval"} if field == "eval" else set(),
+                set(),
+            )
+
     def test_awaiting_writer_publishes_its_effects(self) -> None:
         source = (
             "cb=eval\nclass Box:\n @property\n def child(self):return cb\n"
@@ -10692,7 +10728,14 @@ class TestJITScriptDetector:
 
     @pytest.mark.parametrize(
         "call",
-        ["[change][0]()", "globals()['change']()", "fn=change;fn()", "change.__call__()", "fn=change.__call__;fn()"],
+        [
+            "(change if True else len)()",
+            "[change][0]()",
+            "globals()['change']()",
+            "fn=change;fn()",
+            "change.__call__()",
+            "fn=change.__call__;fn()",
+        ],
     )
     def test_indirect_global_writes_reach_property(self, call: str) -> None:
         source = (

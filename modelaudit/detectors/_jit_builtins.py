@@ -24,7 +24,7 @@ _BuiltinAliasBinding = tuple[
 _DefaultArgumentBinding = tuple[_BuiltinAliasBinding, int | None]
 _CallArguments = tuple[list[_BuiltinAliasBinding], dict[str, _BuiltinAliasBinding]]
 _FunctionAliasSummary = tuple[
-    list[tuple[str, str, _BuiltinAliasBinding]],
+    list[str],
     _BuiltinAliasBinding | None,
     tuple[tuple[str, int], ...],
 ]
@@ -145,7 +145,6 @@ class _BuiltinAliasState(NamedTuple):
 
 @dataclass
 class _DefinitionScope:
-    frame: int
     first_local: int
     descriptors: set[str]
     replaced_count: int
@@ -428,6 +427,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._deferred_reads: set[str] = set()
         self._builtin_fields: dict[str, bool] = {}
         self._known_scalar_slots: set[int] = set()
+        self._custom_metaclasses: set[int] = set()
         self._awaited: set[ast.expr] = set()
         self._invoked_properties: set[ast.expr] = set()
         self._implicit_writers: dict[int, list[tuple[str, bool]]] = {}
@@ -435,7 +435,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._shadowed_builtins: set[str] = set()
         self.global_name_scopes: list[set[str]] = [set()]
         self._nonlocal_names: dict[int, dict[str, int]] = {}
-        self._cell_owners: dict[ast.AST, dict[str, int]] = {}
+        self._cell_frames: dict[int, object] = {}
+        self._cell_owners: dict[ast.AST, dict[str, tuple[int, object]]] = {}
         self.next_container_identity = 1
         self.mutable_sequence_identities: set[int] = set()
         self._instance_identities: set[int] = set()
@@ -506,16 +507,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if node in self._declared_methods[i]:
                 self._method_scopes[-1] = (i, len(self._declared_methods) - 1)
                 break
-        self.global_name_scopes[-1].update(bindings.global_names)
-        if bindings.nonlocal_names:
-            if call is None:
-                # Capture the lexical owner before a caller can shadow the cell.
-                owners = {}
-                for name in bindings.nonlocal_names:
-                    index = next(self._visible_scope_indexes(name), -1)
-                    owners[name] = self._nonlocal_names.get(index, {}).get(name, index)
-                self._cell_owners[node] = owners
-            self._nonlocal_names[len(self.scope_kinds) - 1] = self._cell_owners.get(node, {})
+        self._declare_writes(node, bindings, capture=call is None)
         for name in bindings.local_names:
             self._bind_name(name, None, defined=False)
         arguments = node.args
@@ -570,6 +562,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.scope_kinds.pop()
         self.global_name_scopes.pop()
         self._nonlocal_names.pop(len(self.scope_kinds), None)
+        self._cell_frames.pop(len(self.scope_kinds), None)
 
     def _visible_scope_indexes(self, name: str, *, attributes: bool = False) -> Iterator[int]:
         """Look up names and their attributes in the same lexical environment."""
@@ -579,7 +572,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         innermost = len(self.alias_scopes) - 1
         parent, method = self._method_scopes[-1]
         for index in range(innermost, -1, -1):
-            if index != innermost and self.scope_kinds[index] == "class":
+            if (
+                index != innermost
+                and self.scope_kinds[index] == "class"
+                and root not in self.global_name_scopes[index]
+                and root not in self._nonlocal_names.get(index, {})
+            ):
                 continue
             if root in self.global_name_scopes[index]:
                 if parent and parent < index < method and root in self.alias_scopes[parent]:
@@ -864,25 +862,19 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return -1, None
 
     def _merge_function_summaries(self, *summaries: _FunctionAliasSummary | None) -> _FunctionAliasSummary | None:
-        effect_bindings: dict[tuple[str, str], list[_BuiltinAliasBinding]] = {}
+        writes: set[str] = set()
         return_bindings: list[_BuiltinAliasBinding] = []
         functions: set[tuple[str, int]] = set()
         for summary in summaries:
             if summary is None:
                 continue
-            for kind, name, effect in summary[0]:
-                effect_bindings.setdefault((kind, name), []).append(effect)
+            writes.update(summary[0])
             if summary[1] is not None:
                 return_bindings.append(summary[1])
             functions.update(summary[2])
-        if not (effect_bindings or return_bindings or functions):
+        if not (writes or return_bindings or functions):
             return None
-        effects = [
-            (kind, name, binding)
-            for (kind, name), bindings in effect_bindings.items()
-            if (binding := self._merge_bindings(bindings)) is not None
-        ]
-        return effects, self._merge_bindings(return_bindings), tuple(sorted(functions))
+        return sorted(writes), self._merge_bindings(return_bindings), tuple(sorted(functions))
 
     def _explicit_function(self, node: ast.Attribute) -> _FunctionAliasSummary | None:
         if node.attr != "__call__" or not isinstance(node.value, ast.Name) or self._lookup_attribute_alias(node)[0]:
@@ -898,6 +890,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _function_summary_for_node(self, node: ast.AST) -> _FunctionAliasSummary | None:
         if (selected := self._evaluated_callables[-1].get(node)) is not None:
             return selected.summary
+        if isinstance(node, ast.IfExp) and isinstance(node.test, ast.Constant):
+            return self._function_summary_for_node(_selected_expression(node))
         if isinstance(node, ast.Await):
             return self._function_summary_for_node(node.value)
         if isinstance(node, ast.Name):
@@ -1182,8 +1176,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _custom_lookup(self, expr: ast.expr) -> _FunctionAliasSummary | None:
         if isinstance(expr, ast.Subscript):
             return self._function_summary_for_node(ast.Attribute(value=expr.value, attr="__getitem__", ctx=ast.Load()))
-        if not isinstance(expr, ast.Attribute) or self._is_class_name(expr.value):
+        if not isinstance(expr, ast.Attribute):
             return None
+        if (owner := self._class_identity(expr.value)) is not None:
+            # A custom metaclass can override even declared class attributes.
+            return ([], None, ()) if owner in self._custom_metaclasses else None
         lookup = ast.Attribute(value=expr.value, attr="__getattribute__", ctx=ast.Load())
         if (method := self._function_summary_for_node(lookup)) and not self._forwards_lookup(method):
             return method
@@ -1225,7 +1222,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _definite_getter_value(self, expr: ast.expr) -> bool:
         # Losing a dangerous binding alone cannot establish that it was removed.
         if isinstance(expr, ast.Attribute):
-            return self._builtin_fields.get(expr.attr, False) and self._lookup_attribute_alias(expr)[0]
+            return (
+                self._builtin_fields.get(expr.attr, False)
+                and self._lookup_attribute_alias(expr)[0]
+                and self._class_identity(expr.value) not in self._custom_metaclasses
+            )
         # An untracked value and an ordinary builtin both have a None
         # alias. Only resolved slots let us discard earlier callable evidence.
         if isinstance(expr, ast.Subscript):
@@ -1434,23 +1435,63 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if callable_functions:
             self.function_summary_scopes[scope_index][name] = ([], None, callable_functions)
 
-    def _apply_function_effects(self, node: ast.AST) -> None:
-        if not isinstance(node, ast.Name):
-            return
+    def _declare_writes(self, node: ast.AST, bindings: _ScopeBindings, *, capture: bool) -> None:
+        self.global_name_scopes[-1].update(bindings.global_names)
+        if bindings.nonlocal_names:
+            if capture:
+                # Capture the lexical owner before a caller can shadow the cell.
+                owners = {}
+                for name in bindings.nonlocal_names:
+                    index = next(self._visible_scope_indexes(name), -1)
+                    owner = self._nonlocal_names.get(index, {}).get(name, index)
+                    owners[name] = owner, self._cell_frames.setdefault(owner, object())
+                self._cell_owners[node] = owners
+            # An escaped closure must not write a later caller at the same depth.
+            self._nonlocal_names[len(self.scope_kinds) - 1] = {
+                name: owner if self._cell_frames.get(owner) is token else -1
+                for name, (owner, token) in self._cell_owners.get(node, {}).items()
+            }
+
+    def _publish_writes(self) -> None:
+        frame = len(self.scope_kinds) - 1
+        cells = self._nonlocal_names.get(frame, {})
+        # Summaries describe declarations. Only completed bodies can publish
+        # argument-dependent writes, before joining alternative call targets.
+        for name in chain(self.global_name_scopes[-1], cells):
+            if name not in self.alias_scopes[-1]:
+                continue
+            owner = cells.get(name, 0)
+            deleted = self._global_delete_marker(name) in self.builtins_module_aliases[-1]
+            if not 0 <= owner < frame or (
+                name not in self.defined_names[-1] and not (deleted and name in self.dangerous_builtins)
+            ):
+                if self.limits is not None:
+                    self.limits.add(_UNRESOLVED_PROPERTY_REASON)
+                continue
+            if not self._snapshot_definition_write(0):
+                return
+            if deleted:
+                self._remove_name_binding(name, scope_index=owner)
+            else:
+                self._apply_binding(
+                    name,
+                    self._binding_from_name(name, -1),
+                    scope_index=owner,
+                    container_identity=self.container_identity_scopes[-1].get(name),
+                )
+            # A caller's pending write to this same location is now stale.
+            for caller in range(owner + 1, frame):
+                same = (
+                    name in self.global_name_scopes[caller]
+                    if not owner
+                    else self._nonlocal_names.get(caller, {}).get(name) == owner
+                )
+                if same and name in self.alias_scopes[caller]:
+                    self._remove_name_binding(name, scope_index=caller)
+
+    def _guard_construction(self, node: ast.AST) -> None:
         if (identity := self._class_identity(node)) is not None:
             self._guard_implicit_writers(identity)
-        owner_index, summary = self._lookup_function_summary(node.id)
-        if summary is None:
-            return
-        effects, _return_binding, functions = summary
-        if len(functions) > 1 or (
-            node not in self._awaited and any(fid in self._deferred_bodies for fid, _ in functions)
-        ):
-            if effects and self.limits is not None:
-                self.limits.add(_UNRESOLVED_PROPERTY_REASON)
-            return
-        for _, target_name, binding in effects:
-            self._apply_binding(target_name, binding, scope_index=owner_index)
 
     def _is_functools_partial(self, node: ast.AST) -> bool:
         if isinstance(node, ast.Name):
@@ -4828,7 +4869,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _start_definition(self) -> None:
         self._definition_scopes.append(
             _DefinitionScope(
-                len(self.scope_kinds) - 1,
                 self.next_container_identity,
                 self._uncertain_descriptors.copy(),
                 len(self._replaced_properties),
@@ -4846,11 +4886,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         state = scope.state
         if state is not None:
             depth = len(self.scope_kinds)
-            self.alias_scopes[0] = state.aliases[0]
-            self.builtins_module_aliases[0] = state.modules[0]
-            self.defined_names[0] = state.defined[0]
-            self.function_summary_scopes[0] = state.summaries[0]
-            self.attribute_alias_scopes[0] = state.attributes[0]
+            self.alias_scopes = state.aliases[:depth]
+            self.builtins_module_aliases = state.modules[:depth]
+            self.defined_names = state.defined[:depth]
+            self.function_summary_scopes = state.summaries[:depth]
+            self.attribute_alias_scopes = state.attributes[:depth]
             self.container_alias_scopes = state.containers[:depth]
             self.container_function_scopes = state.container_functions[:depth]
             self.container_identity_scopes = state.identities[:depth]
@@ -4901,15 +4941,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return_binding = (
             self._iterable_binding(yield_bindings) if yield_bindings else self._merge_bindings(return_bindings)
         )
-        effects = [
-            ("nonlocal", name, self._binding_from_name(name, -1))
-            for name in nonlocal_names
-            if name in self.alias_scopes[-1]
-        ]
+        effects = sorted(nonlocal_names & self.alias_scopes[-1].keys())
         # A plain function can also be installed as a method.
         global_writes = self._definition_scopes[-1].writes
         global_writes.update(self.global_name_scopes[-1] & self.alias_scopes[-1].keys())
-        global_writes.update(name for _, name, _ in effects)
+        global_writes.update(effects)
         if global_writes:
             self._method_writes[function_id] = global_writes
             if self.scope_kinds[-2] == "class":
@@ -4967,7 +5003,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if builtin := self._resolve_builtin(decorator_call.func):
                 self.findings.add(builtin)
             self._analyze_function_call(decorator_call)
-            self._apply_function_effects(decorator_call.func)
+            self._guard_construction(decorator_call.func)
             decorator_binding = self._binding_from_expression(decorator_call)
             if self._binding_has_tracked_value(decorator_binding):
                 self._apply_binding(node.name, decorator_binding, scope_index=-1)
@@ -5335,28 +5371,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     terminal = self._visit_statements(function_node.body)
                     returned = terminal.value if isinstance(terminal, ast.Return) else None
                 if not deferred:
-                    # Indirection may retain only the callee identity. Publish
-                    # live writes within each variant, before joining states.
-                    for name in self.global_name_scopes[-1]:
-                        if name not in self.alias_scopes[-1]:
-                            continue
-                        if not self._snapshot_definition_write(0):
-                            break
-                        deleted = self._global_delete_marker(name) in self.builtins_module_aliases[-1]
-                        if name not in self.defined_names[-1] and not (deleted and name in self.dangerous_builtins):
-                            if self.limits is not None:
-                                self.limits.add(_UNRESOLVED_PROPERTY_REASON)
-                            continue
-                        if deleted:
-                            self._remove_name_binding(name, scope_index=0)
-                        else:
-                            self._apply_binding(name, self._binding_from_name(name, -1), scope_index=0)
-                        # Pending global writes in callers now refer to an older
-                        # value. Let them read the module without republishing it.
-                        first = self._definition_scopes[-1].frame if self._definition_scopes else 1
-                        for caller in range(first, len(self.scope_kinds) - 1):
-                            if name in self.global_name_scopes[caller] and name in self.alias_scopes[caller]:
-                                self._remove_name_binding(name, scope_index=caller)
+                    self._publish_writes()
+                elif summary[0] and self.limits is not None:
+                    self.limits.add(_UNRESOLVED_PROPERTY_REASON)
                 if function_id in self._declared_writers or (
                     isinstance(node.func, ast.Attribute) and not self._explicit_function(node.func)
                 ):
@@ -5402,7 +5419,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                             self.limits.add(_UNRESOLVED_PROPERTY_REASON)
                         binding = dispatch[1] if dispatch[1] and dispatch[1][6] else result
                         self._evaluated_callables[-2][node.func] = _EvaluatedCallable(
-                            binding[0] if binding else None, None
+                            binding[0] if binding and dispatch[2] else None, None
                         )
                         continue
                     if result is not None and self._sequence_container_length(result[2]) is not None:
@@ -5720,6 +5737,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         containers: dict[tuple[str, ...], _ContainerAliases] = {}
         methods: dict[tuple[str, ...], _FunctionAliasSummary] = {}
         parents = dict.fromkeys(self._class_identity(base) for base in node.bases)
+        if any(parent in self._custom_metaclasses for parent in parents) or any(
+            kw.arg == "metaclass" and not self._is_builtin_helper(kw.value, "type") for kw in node.keywords
+        ):
+            self._custom_metaclasses.add(id(node))
         for base in reversed(node.bases):
             members.update(self._resolve_attribute_aliases(base))
             containers.update(self._resolve_attribute_containers(base))
@@ -5728,11 +5749,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             _AMBIGUOUS_CLASS in parents or ("__init_subclass__",) in members or ("__init_subclass__",) in methods
         )
         self._push_scope(kind="class")
+        bindings = _ScopeBindings(node.body)
+        self._declare_writes(node, bindings, capture=True)
         self._visit_statements(node.body)
+        self._publish_writes()
         class_aliases = {
             name: builtin
             for name, builtin in self.alias_scopes[-1].items()
             if self._attribute_function_key(name) is None
+            and name not in bindings.global_names
+            and name not in bindings.nonlocal_names
         }
         class_attributes = self.attribute_alias_scopes[-1]
         method_nodes = {
@@ -6187,7 +6213,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if builtin := self._resolve_builtin(enter_call.func):
                 self.findings.add(builtin)
             self._analyze_function_call(enter_call)
-            self._apply_function_effects(enter_call.func)
+            self._guard_construction(enter_call.func)
             if item.optional_vars is not None:
                 binding = self._binding_from_expression(enter_call)
                 if self._binding_has_tracked_value(binding):
@@ -7731,7 +7757,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         else:
                             for fid, _ in summary[2]:
                                 self._guard_method_writes(fid, implicit=True)
-        self._apply_function_effects(node.func)
+        self._guard_construction(node.func)
         if self._bind_namespace_call(node):
             return
         self._bind_attribute_setter_call(node)
