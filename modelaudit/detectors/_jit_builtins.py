@@ -5129,7 +5129,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if (
             len(node.bases) > 1
             or node.keywords
-            or {"__new__", "__setattr__"}.intersection(class_aliases)
+            or any(name in class_aliases or (name,) in inherited_functions for name in ("__new__", "__setattr__"))
             or node.decorator_list
             or any(not self._is_class_name(base) and not self._is_builtin_helper(base, "object") for base in node.bases)
         ):

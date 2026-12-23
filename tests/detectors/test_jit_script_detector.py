@@ -9854,19 +9854,40 @@ class TestJITScriptDetector:
     @pytest.mark.parametrize(
         "source",
         [
-            "class Fake:\n @staticmethod\n def __getitem__(owner, key): return [len]\n"
-            "len.__self__.list = Fake; q = [[eval]]; child = list.__getitem__(q, 0); child[0] = len; q[0][0]('0')",
-            "class Box:\n @property\n def child(self): return q\n"
-            "q = [eval]; box = Box(); type.__setattr__(Box, '__getattribute__', lambda self, key: [len]); "
-            "box.child[0] = len; q[0]('0')",
-            "class Other: child = [len]\nclass Box:\n def __new__(cls): return Other()\n"
-            " @property\n def child(self): return q\nq = [eval]; Box().child[0] = len; q[0]('0')",
-            "class Box:\n slots = [len]\n def __setattr__(self, key, value): pass\n"
-            " def __init__(self, slots): self.slots = slots\n @property\n def child(self): return self.slots\n"
-            "q = [eval]; box = Box(q); box.child[0] = len; q[0]('0')",
-            "class Box:\n def __init__(self, slots): self.slots = slots\n @property\n"
-            " def child(self): return self.slots\nq = [eval]; box = Box(q); Box.slots = property(lambda self: [len]); "
-            "box.child[0] = len; q[0]('0')",
+            (
+                "class Fake:\n @staticmethod\n def __getitem__(owner, key): return [len]\n"
+                "len.__self__.list = Fake; q = [[eval]]; child = list.__getitem__(q, 0); child[0] = len; q[0][0]('0')"
+            ),
+            (
+                "class Box:\n @property\n def child(self): return q\n"
+                "q = [eval]; box = Box(); type.__setattr__(Box, '__getattribute__', lambda self, key: [len]); "
+                "box.child[0] = len; q[0]('0')"
+            ),
+            (
+                "class Other: child = [len]\nclass Box:\n def __new__(cls): return Other()\n"
+                " @property\n def child(self): return q\nq = [eval]; Box().child[0] = len; q[0]('0')"
+            ),
+            (
+                "class Box:\n slots = [len]\n def __setattr__(self, key, value): pass\n"
+                " def __init__(self, slots): self.slots = slots\n @property\n def child(self): return self.slots\n"
+                "q = [eval]; box = Box(q); box.child[0] = len; q[0]('0')"
+            ),
+            (
+                "class Box:\n def __init__(self, slots): self.slots = slots\n @property\n"
+                " def child(self): return self.slots\n"
+                "q = [eval]; box = Box(q); Box.slots = property(lambda self: [len]); "
+                "box.child[0] = len; q[0]('0')"
+            ),
+            (
+                "class Base:\n def __setattr__(self, key, value): pass\n"
+                "class Box(Base):\n slots = [len]\n def __init__(self, slots): self.slots = slots\n"
+                " @property\n def child(self): return self.slots\n"
+                "q = [eval]; box = Box(q); box.child[0] = len; q[0]('0')"
+            ),
+            (
+                "class Other: child = [len]\nclass Base:\n def __new__(cls): return Other()\n"
+                "class Box(Base):\n @property\n def child(self): return q\nq = [eval]; Box().child[0] = len; q[0]('0')"
+            ),
         ],
     )
     def test_dispatch_overrides_protect_existing_and_unrelated_callbacks(self, source: str) -> None:
