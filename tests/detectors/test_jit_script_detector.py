@@ -10503,6 +10503,7 @@ class TestJITScriptDetector:
             ("def restore(self): global cb; cb=VALUE", "Trigger.restore(Trigger())"),
             ("def restore(self): global cb; cb=VALUE", "getattr(Trigger, 'restore')(Trigger())"),
             ("def __bool__(self): global cb; cb=VALUE; return True", "if Trigger(): pass"),
+            ("def __bool__(self): global cb; cb=VALUE; return True", "if object.__new__(Trigger): pass"),
             ("def __init__(self): globals().__setitem__('cb', VALUE)", "Trigger()"),
         ],
     )
@@ -10515,6 +10516,29 @@ class TestJITScriptDetector:
         assert _analyze_aliases(setup.replace("VALUE", "eval") + call) == (set(), set())
         shadowed = source.replace("VALUE", "len").replace("(self):", "(self, len=eval):", 1)
         assert _analyze_aliases(shadowed) == ({"eval"}, {"jit_unresolved_property"})
+
+    def test_constructor_writing_getters_nonlocal_cell(self) -> None:
+        source = (
+            "def outer():\n cb=eval\n class Box:\n  def __init__(self): nonlocal cb; cb=VALUE\n"
+            "  @property\n  def child(self):return cb\n cb=len\n return Box().child('1')\nouter()"
+        )
+        assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, {"jit_unresolved_property"})
+        assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
+
+    @pytest.mark.parametrize(
+        ("param", "replacement"),
+        [("callbacks=q", "__defaults__=([VALUE],)"), ("*, callbacks=q", "__kwdefaults__={'callbacks':[VALUE]}")],
+    )
+    def test_replaced_getter_defaults_detach_the_previous_container(self, param: str, replacement: str) -> None:
+        setup = f"q=[eval]\nclass Box:\n @property\n def child(self, {param}):return callbacks[0]\nq[0]=len\n"
+        source = f"{setup}Box.child.fget.{replacement}\nBox().child('1')"
+        assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
+        unsafe = source.replace("VALUE", "eval")
+        assert _analyze_aliases(unsafe) == ({"eval"}, set())
+        uncertain = unsafe.replace("Box.child.fget.", "if flag: Box.child.fget.")
+        assert _analyze_aliases(uncertain)[1] == {"jit_unresolved_property"}
+        alias = unsafe.replace("Box.child.fget.", "getter=Box.child.fget;getter.")
+        assert _analyze_aliases(alias)[1] == {"jit_unresolved_property"}
 
     def test_constructor_global_writes_invalidate_getter_until_definite_assignment(self) -> None:
         for initial, before in (("eval", "len"), ("len", "eval")):
