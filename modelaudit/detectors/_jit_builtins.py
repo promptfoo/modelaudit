@@ -828,6 +828,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             marker = self._class_marker(node.id)
             for index in self._visible_scope_indexes(node.id):
                 if marker in self.builtins_module_aliases[index]:
+                    if index == 0 and self._global_rebound(node.id):
+                        return _AMBIGUOUS_CLASS
                     # A branch merge can retain a possible class but lose its identity.
                     return self.container_identity_scopes[index].get(marker) or _AMBIGUOUS_CLASS
         return None
@@ -1087,10 +1089,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         summary = self._function_summary_for_node(node)
         if summary is None:
             return None
-        indexed_write = ".*" in self._replaced_properties or f".{node.attr}" in self._replaced_properties
+        unknown_write = (
+            "*" in self._uncertain_descriptors
+            or ".*" in self._replaced_properties
+            or f".{node.attr}" in self._replaced_properties
+        )
         replaced = any(
             fid in self._replaced_properties
-            or (indexed_write and fid.startswith("property:"))
+            or (unknown_write and fid.startswith(("property:", "wrapped_property:")))
             or ("__get__" in self._uncertain_descriptors and fid in self._descriptor_getters)
             for fid, _ in summary[2]
         )
@@ -3445,10 +3451,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             )
             if not same_builtin:
                 self._invalidate_module_binding(target.attr)
-            # A helper or an indexed receiver can hide a class alias.
-            if isinstance(owner, ast.Subscript) or self.active_function_calls:
-                member = "*" if target.attr in {"__getattribute__", "__bases__", "__class__"} else target.attr
-                self._replaced_properties[f".{member}"] = None
+            # Any unresolved receiver can hide a class alias.
+            member = "*" if target.attr in {"__getattribute__", "__bases__", "__class__"} else target.attr
+            self._replaced_properties[f".{member}"] = None
             if target.attr == "__get__" or target.attr in self._DESCRIPTOR_HOOKS:
                 self._uncertain_descriptors.add("__get__")
         return self._attribute_alias_key(target)
@@ -7238,6 +7243,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return False
         builtins = self._is_builtins_namespace(owner)
         if not builtins and value and name not in self._NAMESPACE_DESCRIPTORS:
+            if self._class_marker(name) in self.builtins_module_aliases[0] and not value.binding[0]:
+                if value.class_alias and value.class_alias != _AMBIGUOUS_CLASS and not value.opaque_class:
+                    self._assign_value(ast.Name(id=name, ctx=ast.Store()), value, 0)
+                else:
+                    # Retain the possible getters, without trusting the old class.
+                    self._invalidate_module_binding(name)
+                return True
             container = value.identity is not None and value.identity not in self._instance_identities
             if container or value.binding[0] or value.binding[6]:
                 # Only the module name moves. Other aliases retain the old object.
@@ -7308,6 +7320,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if (name in self.alias_scopes[0] or name in _PYTHON_BUILTIN_NAMES) and self._snapshot_definition_write(
             identity or 0
         ):
+            if self._class_marker(name) in self.builtins_module_aliases[0]:
+                self._invalidate_class_properties(name, 0)
             self.container_identity_scopes[0][f"<rebound:{name}>"] = None
             if namespace and identity in self._literal_children:
                 self.container_identity_scopes[0][f"<namespace:{identity}>"] = None
@@ -7339,7 +7353,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if name in {"list", "tuple"} and self._is_builtin_helper(value, name):
                 return True
         self._invalidate_namespace_descriptor(name)
-        if bind and name is not None:
+        if bind and name is not None and self._class_marker(name) not in self.builtins_module_aliases[0]:
             self._apply_binding(
                 name,
                 self._binding_from_expression(value),
@@ -7387,11 +7401,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 for path in aliases.keys() | functions.keys():
                     if len(path) == 1 and isinstance(path[0], str):
                         binding = self._container_child_binding(aliases, functions, path[0])
-                        if binding is not None:
+                        if binding and (
+                            binding[0] or self._class_marker(path[0]) not in self.builtins_module_aliases[0]
+                        ):
                             self._apply_binding(path[0], binding, scope_index=0)
         for kw in node.keywords:
             self._namespace_write(owner, kw.arg, kw.value, bind=bind)
-        return False
+        # A namespace update stores its values. It does not invoke methods on
+        # class arguments as an unresolved helper could.
+        return True
 
     def _plain_instance(self, owner: ast.AST) -> bool:
         if isinstance(owner, ast.Name):
