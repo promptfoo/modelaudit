@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import struct
 import weakref
@@ -39,11 +40,14 @@ def equivalent_name(original: str, decoded: str) -> bool:
 
 def valid_member_name(entry: zipfile.ZipInfo) -> bool:
     """Validate the parsed name and reject directories with payloads."""
-    return (
-        bool(entry.filename)
-        and equivalent_name(entry.orig_filename, entry.filename)
-        and not (entry.filename.endswith("/") and entry.file_size)
-    )
+    name = entry.filename
+    if not name or (name.endswith("/") and entry.file_size):
+        return False
+    if equivalent_name(entry.orig_filename, name):
+        return True
+    # ZipInfo normalizes Windows separators. Scan these files under their
+    # parsed names, but require both spellings to match for tensor trust.
+    return os.sep == "\\" and not name.endswith("/") and entry.orig_filename.replace(os.sep, "/") == name
 
 
 def has_name_collision(entries: list[zipfile.ZipInfo]) -> bool:

@@ -1406,7 +1406,11 @@ def _validated_pytorch_storage_entry_ids(
 ) -> tuple[_PytorchZipStorageEntries, tuple[Notice, ...]]:
     entries_by_name: dict[str, list[zipfile.ZipInfo]] = {}
     for entry in entries:
-        if not entry.is_dir() and _is_canonical_pytorch_zip_member_name(entry.filename):
+        if (
+            not entry.is_dir()
+            and entry.orig_filename == entry.filename
+            and _is_canonical_pytorch_zip_member_name(entry.filename)
+        ):
             entries_by_name.setdefault(entry.filename, []).append(entry)
 
     # Preserve every indexed checkpoint in order. Distinct provider keys
