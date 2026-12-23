@@ -32,7 +32,7 @@ NUMPY_REQUIREMENTS = {
 }
 XGBOOST_REQUIREMENTS = {
     "xgboost>=3.2,<3.3; python_version < '3.12'",
-    "xgboost>=3.4,<3.5; python_version >= '3.12'",
+    "xgboost>=3.5,<3.6; python_version >= '3.12'",
 }
 
 
@@ -202,7 +202,7 @@ def test_renovate_keeps_legacy_xgboost_cohort_compatible() -> None:
 
     current_value_pattern = re.compile(rule["matchCurrentValue"].removeprefix("/").removesuffix("/"))
     assert current_value_pattern.search(">=3.2,<3.3") is not None
-    assert current_value_pattern.search(">=3.4,<3.5") is None
+    assert current_value_pattern.search(">=3.5,<3.6") is None
 
 
 def test_optional_bundles_reuse_framework_constraints() -> None:
