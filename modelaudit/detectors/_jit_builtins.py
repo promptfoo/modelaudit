@@ -6806,7 +6806,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 body_terminal = orelse_terminal
         exiting = []
         for handler in node.handlers:
-            for entry_state, exception_args in handler_entry_states:
+            for index, (entry_state, exception_args) in enumerate(handler_entry_states):
                 self._restore_alias_state(entry_state)
                 if handler.type is not None:
                     self.visit(handler.type)
@@ -6827,6 +6827,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     state = self._alias_state()
                     if self._reserve_index_work(1 + sum(len(scope) for scopes in state for scope in scopes)):
                         exiting.append(state.copy())
+                if isinstance(node, ast.TryStar) and handler is not node.handlers[-1]:
+                    # Later except* clauses may run even if this one raised.
+                    # Join the skipped and handled paths after target cleanup.
+                    paths = [self._alias_state(), entry_state]
+                    size = sum(len(scope) for path in paths for scopes in path for scope in scopes)
+                    if not self._reserve_index_work(1 + size):
+                        return None
+                    self._merge_alias_state_variants(entry_state, paths)
+                    handler_entry_states[index] = self._snapshot_alias_state(), exception_args
         if exiting and self._reserve_call_expansion():
             # Finally also runs after an early exit, with the exception target
             # removed. These paths must not contaminate the fallthrough state.

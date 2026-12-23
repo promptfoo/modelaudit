@@ -4376,6 +4376,19 @@ def test_torch_package_exception_target_removes_global_shadow(handler: str) -> N
     _assert_package_calls(source.format("eval"), {"eval"})
 
 
+@pytest.mark.parametrize("ending", ["", "; raise"])
+def test_torch_package_exception_group_handlers_share_effects(ending: str) -> None:
+    source = (
+        "{0}=len\nclass C:\n def run(self): return {0}('1+1')\n"
+        "try: raise ExceptionGroup('g', [TypeError(), ValueError()])\n"
+        f"except* TypeError{{1}}{ending}\nexcept* ValueError: C().run()\n{{0}}=len"
+    )
+    _assert_package_calls(source.format("cb", ": cb=eval"), {"eval"})
+    _assert_package_calls(source.format("cb", ": cb=len"), set())
+    _assert_package_calls(source.format("eval", " as eval: pass"), {"eval"})
+    _assert_package_calls(source.format("eval", " as exc: pass"), set())
+
+
 @pytest.mark.parametrize(
     "binding",
     [
