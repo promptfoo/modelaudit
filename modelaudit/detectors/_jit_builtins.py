@@ -145,9 +145,11 @@ class _BuiltinAliasState(NamedTuple):
 
 @dataclass
 class _DefinitionScope:
+    frame: int
     first_local: int
     descriptors: set[str]
     replaced_count: int
+    invalidated_slots: set[int] = field(default_factory=set)
     writes: set[str] = field(default_factory=set)
     state: _BuiltinAliasState | None = None
 
@@ -425,6 +427,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._deferred_bodies: set[str] = set()
         self._deferred_reads: set[str] = set()
         self._builtin_fields: dict[str, bool] = {}
+        self._known_scalar_slots: set[int] = set()
         self._awaited: set[ast.expr] = set()
         self._invoked_properties: set[ast.expr] = set()
         self._implicit_writers: dict[int, list[tuple[str, bool]]] = {}
@@ -1223,15 +1226,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # Losing a dangerous binding alone cannot establish that it was removed.
         if isinstance(expr, ast.Attribute):
             return self._builtin_fields.get(expr.attr, False) and self._lookup_attribute_alias(expr)[0]
+        # An untracked value and an ordinary builtin both have a None
+        # alias. Only resolved slots let us discard earlier callable evidence.
         if isinstance(expr, ast.Subscript):
-            identity = self._container_expression_identity(expr.value)
-            return (
-                identity in self._literal_children
-                or identity in self.mutable_sequence_identities
-                or identity in self.mutable_mapping_identities
-            )
-        # Calls already passed the read-only builtin container checks.
-        return isinstance(expr, (ast.Constant, ast.Call)) or self._resolve_builtin_helper(expr) is not None
+            return self._container_expression_identity(expr.value) in self._known_scalar_slots
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
+            return self._container_expression_identity(expr.func.value) in self._known_scalar_slots
+        return isinstance(expr, ast.Constant) or self._resolve_builtin_helper(expr) is not None
+
+    def _known_scalar(self, value: ast.expr) -> bool:
+        return isinstance(value, (ast.Constant, ast.Name, ast.Attribute)) and self._definite_getter_value(value)
 
     def _read_only_getter(self, function_id: str) -> bool | None:
         """None means even the definition-time return is only a guess."""
@@ -1764,10 +1768,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return self._projected_identity(node)
         if _starred_sequence(node):
             return self._combined_identity(node)
-        if isinstance(node, (ast.List, ast.Tuple)):
-            return self._literal_identity(node)
-        if isinstance(node, ast.Dict):
-            return self._mapping_identity(*self._mapping_changes(node))
+        if isinstance(node, (ast.List, ast.Tuple, ast.Dict)):
+            if isinstance(node, ast.Dict):
+                identity = self._mapping_identity(*self._mapping_changes(node))
+                values = node.values
+            else:
+                identity = self._literal_identity(node)
+                values = node.elts
+            if len(values) <= 64 and all(map(self._known_scalar, values)):
+                self._known_scalar_slots.add(identity)
+            return identity
         if isinstance(node, ast.Attribute) and (key := self._attribute_alias_key(node)):
             if self._instance_escaped(key[0]):
                 return None
@@ -3645,7 +3655,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         if isinstance(key, tuple) and len(key) == 3 and key[0] == self._SEQUENCE_INDEX_MARKER:
                             replacement = {key[1]: child, key[1] - key[2]: child}
                     self._replace_container_identity_contents(
-                        container_identity, container, function_container, replacement=replacement
+                        container_identity,
+                        container,
+                        function_container,
+                        replacement=replacement,
+                        known_slots=bool(builtin_helper),
                     )
                 else:
                     for index in self._visible_scope_indexes(container_name):
@@ -4814,6 +4828,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _start_definition(self) -> None:
         self._definition_scopes.append(
             _DefinitionScope(
+                len(self.scope_kinds) - 1,
                 self.next_container_identity,
                 self._uncertain_descriptors.copy(),
                 len(self._replaced_properties),
@@ -4824,6 +4839,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._pop_scope()
         scope = self._definition_scopes.pop()
         self._uncertain_descriptors = scope.descriptors
+        self._known_scalar_slots.update(scope.invalidated_slots)
         # Roll back only new entries without copying all prior invalidations.
         while len(self._replaced_properties) > scope.replaced_count:
             self._replaced_properties.popitem()
@@ -5226,6 +5242,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         *,
         summary: _FunctionAliasSummary | None = None,
         getter_slots: _InstanceSlots | None = None,
+        lazy: bool = False,
     ) -> None:
         if summary is None:
             summary = self._function_summary_for_node(node.func)
@@ -5304,7 +5321,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 # for invalidation without committing speculative slot writes.
                 self.container_identity_scopes[-1][params[0].arg] = instance
                 self.container_identity_scopes[-1][f"<receiver:{instance}>"] = None
-            deferred = function_id in self._deferred_bodies and node.func not in self._awaited
+            deferred = lazy or (function_id in self._deferred_bodies and node.func not in self._awaited)
             if deferred:
                 self._start_definition()
             self.active_function_calls.add(function_id)
@@ -5334,6 +5351,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                             self._remove_name_binding(name, scope_index=0)
                         else:
                             self._apply_binding(name, self._binding_from_name(name, -1), scope_index=0)
+                        # Pending global writes in callers now refer to an older
+                        # value. Let them read the module without republishing it.
+                        first = self._definition_scopes[-1].frame if self._definition_scopes else 1
+                        for caller in range(first, len(self.scope_kinds) - 1):
+                            if name in self.global_name_scopes[caller] and name in self.alias_scopes[caller]:
+                                self._remove_name_binding(name, scope_index=caller)
                 if function_id in self._declared_writers or (
                     isinstance(node.func, ast.Attribute) and not self._explicit_function(node.func)
                 ):
@@ -6608,7 +6631,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     visit_Tuple = visit_Set = visit_Dict = visit_List
 
-    def _analyze_eager_callback_calls(self, node: ast.Call, invoker: str) -> None:
+    def _analyze_callback_calls(self, node: ast.Call, invoker: str, consumed: bool) -> None:
         callback = node.args[0]
         self.visit(callback)
         summary = self._function_summary_for_node(callback)
@@ -6658,7 +6681,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             }
             call = ast.Call(func=callback, args=args, keywords=[])
             self._evaluated_calls[-1][call] = _CallBindings(refs, (values, {}))
-            self._analyze_function_call(call, summary=summary)
+            self._analyze_function_call(call, summary=summary, lazy=invoker in {"map", "filter"} and not consumed)
 
     def _function_type_descriptor_builtin(self, node: ast.Call) -> str | None:
         if (
@@ -6797,9 +6820,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         function_container: dict[tuple[object, ...], tuple[tuple[str, int], ...]],
         *,
         replacement: dict[object, int | None] | None = None,
+        known_slots: bool = False,
     ) -> bool:
         if not self._snapshot_definition_write(container_identity):
             return False
+        if not known_slots and container_identity in self._known_scalar_slots:
+            if self._definition_scopes and container_identity < self._definition_scopes[-1].first_local:
+                self._definition_scopes[-1].invalidated_slots.add(container_identity)
+            self._known_scalar_slots.discard(container_identity)
         container = self._retain_derived_entries(container)
         function_container = self._retain_derived_entries(function_container)
         if isinstance(container_identity, _InferredReference) and not self._preserves_callbacks(
@@ -7079,7 +7107,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 function_container, function_updates, updated_roots
             )
             self._replace_container_identity_contents(
-                container_identity, container, function_container, replacement=changes
+                container_identity,
+                container,
+                function_container,
+                replacement=changes,
+                known_slots=complete and not args and all(self._known_scalar(kw.value) for kw in node.keywords),
             )
             if method == "__ior__":
                 self._evaluated_calls[-1][original] = _CallBindings(
@@ -7531,12 +7563,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # class arguments as an unresolved helper could.
         return True
 
+    _FULL_CONSUMERS = frozenset({"list", "tuple", "sum", "min", "max", "sorted", "set", "frozenset", "dict"})
+
     def visit_Await(self, node: ast.Await) -> None:
         if isinstance(node.value, ast.Call):
             self._awaited.add(node.value.func)
         self.visit(node.value)
 
-    def visit_Call(self, node: ast.Call) -> None:
+    def visit_Call(self, node: ast.Call, *, consumed: bool = False) -> None:
         # Resolve callbacks from a helper's live return, before visiting
         # arguments. Builtin accessors like popitem still read before removal.
         receiver = node.func
@@ -7621,16 +7655,22 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             else:
                 self._report_work_limit()
         elif invoker in {"map", "filter", "functools.reduce"} and len(node.args) >= 2:
-            self._analyze_eager_callback_calls(node, invoker)
+            self._analyze_callback_calls(node, invoker, consumed)
         elif node not in self._evaluated_calls[-1]:
             for argument in node.args:
                 if (
+                    isinstance(argument, ast.Call)
+                    and len(node.args) == 1
+                    and not node.keywords
+                    and self._resolve_builtin_helper(node.func) in self._FULL_CONSUMERS
+                ):
+                    self.visit_Call(argument, consumed=True)
+                elif (
                     isinstance(argument, ast.GeneratorExp)
                     and len(node.args) == 1
                     and not node.keywords
                     and (
-                        (consumer := self._resolve_builtin_helper(node.func))
-                        in {"list", "tuple", "sum", "min", "max", "sorted", "set", "frozenset", "dict"}
+                        (consumer := self._resolve_builtin_helper(node.func)) in self._FULL_CONSUMERS
                         or (
                             consumer in {"next", "any", "all"}
                             and len(argument.generators) == 1

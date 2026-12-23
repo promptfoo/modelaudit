@@ -10647,10 +10647,35 @@ class TestJITScriptDetector:
         skipped = "q=[eval]\nclass C:\n def __new__(cls):return 0\n def __init__(self):q[0]=len\nC()\nq[0]('1')"
         assert "eval" in _analyze_aliases(skipped)[0]
 
-    def test_getter_requires_positive_field_provenance(self) -> None:
+    @pytest.mark.parametrize("invoker", ["map", "filter"])
+    def test_lazy_callback_cannot_publish_a_global_write_at_creation(self, invoker: str) -> None:
         source = (
-            "class Holder:cb=eval\nh=Holder()\nclass Box:\n @property\n def child(self):return h.cb\n"
-            "class D:\n def __get__(self,obj,cls):return VALUE\nclass Other:cb=D()\nh=Other()\nBox().child('1')"
+            "cb=VALUE\nclass Box:\n @property\n def child(self):return cb\n"
+            "def change(v):global cb;cb=len;return v\npending=CALL\nBox().child('1+1')"
+        )
+        call = f"{invoker}(change,[1])"
+        lazy = source.replace("CALL", call)
+        assert "eval" in _analyze_aliases(lazy.replace("VALUE", "eval"))[0]
+        assert _analyze_aliases(lazy.replace("VALUE", "len")) == (set(), set())
+        for consumer in ("list", "set"):
+            used = source.replace("VALUE", "eval").replace("CALL", f"{consumer}({call})")
+            assert _analyze_aliases(used) == (set(), set())
+
+    def test_nested_global_write_supersedes_pending_caller_binding(self) -> None:
+        source = (
+            "cb=eval\nclass Box:\n @property\n def child(self):return cb\n"
+            "def change():global cb;cb=VALUE\ndef run():\n global cb\n cb=len\n change()\n"
+            " return Box().child('1+1')\nrun()"
+        )
+        assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, set())
+        assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
+
+    @pytest.mark.parametrize("result", ["h.cb", "[h.cb][0]", "saved[0]"])
+    def test_getter_requires_positive_field_provenance(self, result: str) -> None:
+        source = (
+            f"class Holder:cb=eval\nh=Holder();saved=[h.cb]\nclass Box:\n @property\n def child(self):return {result}\n"
+            "class D:\n def __get__(self,obj,cls):return VALUE\nclass Other:cb=D()\n"
+            "h=Other();saved=[h.cb]\nBox().child('1')"
         )
         for callback in ("eval", "len"):
             assert _analyze_aliases(source.replace("VALUE", callback)) == (set(), {"jit_unresolved_property"})
