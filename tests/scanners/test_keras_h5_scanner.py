@@ -3288,6 +3288,7 @@ def test_keras_h5_scanner_invalid_h5(tmp_path: Path) -> None:
     [
         "lambda x: x / 255",
         "  lambda x: x / 255  ",
+        "lambda x: x / 255 # normalize; keep scaling",
         "lambda x: x * 2",
         "lambda x: x * +2",
         "lambda x: x / -255.0",
@@ -3414,6 +3415,43 @@ def test_lambda_malformed_source_fails_closed_without_echoing_source(tmp_path: P
     assert len(malformed_checks) == 1
     assert malformed_checks[0].severity == IssueSeverity.WARNING
     assert malformed_source not in str(malformed_checks[0].details)
+    assert not result.metadata.get("analysis_incomplete")
+
+
+@pytest.mark.parametrize("failure", ["size", "worker"])
+def test_lambda_uninspected_source_marks_scan_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from modelaudit_picklescan import companion
+
+    if failure == "worker":
+
+        def refuse_worker(deadline: float) -> None:
+            raise OSError("no worker")
+
+        monkeypatch.setattr(companion, "TextParser", refuse_worker)
+        source = "lambda é: eval(é)"
+    else:
+        source = "lambda x: eval(x) #" + "a" * (1 << 20)
+    path = create_custom_h5_file(tmp_path, _named_lambda_config("model", {"function": source}))
+
+    result = KerasH5Scanner().scan(str(path))
+
+    assert not result.success
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert "isolated_model_parser_unavailable" in result.metadata["scan_outcome_reasons"]
+    (check,) = _failed_checks(result, "Lambda Layer Code Analysis")
+    assert check.details["validation_status"] == "unavailable"
+    assert check.rule_code == "S902"
+    aggregate = core_module.scan_model_directory_or_file(str(path), cache_enabled=False)
+    assert core_module.determine_exit_code(aggregate) == 2
+
+
+def test_lambda_trailing_semicolon_is_not_an_allowlisted_expression(tmp_path: Path) -> None:
+    path = create_custom_h5_file(tmp_path, _named_lambda_config("model", {"function": "lambda x: x / 255;"}))
+    result = KerasH5Scanner().scan(str(path))
+    (check,) = _failed_checks(result, "Lambda Layer Code Analysis")
+    assert check.details["allowlist_status"] == "not_allowlisted"
 
 
 def test_lambda_empty_source_fails_closed(tmp_path: Path) -> None:

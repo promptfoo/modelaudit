@@ -652,6 +652,8 @@ def download_artifact(
 
     except requests.exceptions.HTTPError as e:  # type: ignore[attr-defined]
         _cleanup_failed_artifact_download(temp_dir, partial_path)
+        if e.response is None:
+            raise
         error_msg = str(e)
         if e.response.status_code == 401:
             raise Exception(
@@ -924,14 +926,10 @@ def _detect_jfrog_zip_route(
             f"{file_url} within the bounded content inspection budget"
         )
 
-    from modelaudit.utils.file.detection import _is_keras_zip_archive_content
-    from modelaudit.utils.file.filtering import _zip_archive_has_scannable_content
+    from modelaudit.utils.file.filtering import _remote_zip_requires_scan
 
     try:
-        with zipfile.ZipFile(BytesIO(prefix), "r") as archive:
-            if _is_keras_zip_archive_content(archive) or _zip_archive_has_scannable_content(archive):
-                return "zip"
-            return None
+        return "zip" if _remote_zip_requires_scan(BytesIO(prefix)) else None
     except (OSError, RuntimeError, ValueError, zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
         raise ValueError(
             f"JFrog folder selective filtering incomplete: unable to classify skipped ZIP artifact {file_url}: {exc!s}"
@@ -1189,6 +1187,8 @@ def detect_jfrog_target_type(
             )
 
     except requests.exceptions.HTTPError as e:
+        if e.response is None:
+            raise
         error_msg = str(e)
         if e.response.status_code == 404:
             raise Exception(f"JFrog artifact not found at {url}") from e

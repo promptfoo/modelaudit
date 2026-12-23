@@ -4,6 +4,8 @@ import json
 import logging
 import time
 from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from enum import Enum
 from typing import Any, Final
@@ -11,6 +13,21 @@ from typing import Any, Final
 from pydantic import BaseModel, ConfigDict, Field, field_serializer
 
 logger = logging.getLogger("modelaudit.scanners")
+
+# Keep a nested checkpoint/member scan inside the caller's monotonic budget.
+# Context-local state lets independent scans use their own timeouts.
+SCAN_DEADLINE: ContextVar[float] = ContextVar("scan_deadline", default=float("inf"))
+
+
+@contextmanager
+def within_scan_deadline(deadline: float) -> Iterator[None]:
+    """Keep delegated scans inside the earliest active monotonic deadline."""
+    token = SCAN_DEADLINE.set(min(deadline, SCAN_DEADLINE.get()))
+    try:
+        yield
+    finally:
+        SCAN_DEADLINE.reset(token)
+
 
 INCONCLUSIVE_SCAN_OUTCOME: Final[str] = "inconclusive"
 SCAN_OUTCOME_METADATA_KEY: Final[str] = "scan_outcome"
@@ -882,6 +899,22 @@ class ScanResult:
     def trust_merged_child_failures(self) -> None:
         """Allow a parent scanner to explicitly accept child failures it has reclassified as benign."""
         self._merged_children_success = True
+
+    def enforce_deadline(self, deadline: float) -> None:
+        """Reject late coverage after finalization without discarding findings."""
+        if time.monotonic() < deadline:
+            return
+        self.metadata["operational_error"] = True
+        if "scan_timeout" not in self.metadata.get("scan_outcome_reasons", ()):
+            mark_inconclusive_scan_result(self, "scan_timeout")
+            self.add_check(
+                name="Scan deadline",
+                passed=False,
+                severity=IssueSeverity.INFO,
+                message="Scan did not finish within its time limit",
+                details={"analysis_incomplete": True, "scan_outcome_reason": "scan_timeout"},
+            )
+        self.finish(success=False)
 
     def finish(self, success: bool = True) -> None:
         """Mark the scan as finished"""

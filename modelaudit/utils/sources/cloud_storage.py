@@ -7,7 +7,6 @@ import re
 import shutil
 import tempfile
 import unicodedata
-import zipfile
 from bisect import bisect_right
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
@@ -1404,12 +1403,11 @@ def _detect_cloud_content_route_format(
         _could_start_proto0_or_1_pickle,
         _is_cntk_signature,
         _is_content_routed_lightgbm_signature,
-        _is_keras_zip_archive_content,
         _looks_like_proto0_or_1_pickle,
         _looks_like_tflite_header,
         _looks_like_uncompressed_tar_header,
     )
-    from modelaudit.utils.file.filtering import _zip_archive_has_scannable_content
+    from modelaudit.utils.file.filtering import _remote_zip_requires_scan
 
     if _looks_like_uncompressed_tar_header(prefix):
         return "tar"
@@ -1461,10 +1459,8 @@ def _detect_cloud_content_route_format(
     if detected_format == "zip":
         incomplete_stream_reads = sniff_budget.incomplete_stream_reads if sniff_budget is not None else 0
         try:
-            with _cloud_zip_source(fs, file_url, sniff_budget) as source, zipfile.ZipFile(source) as archive:
-                if _is_keras_zip_archive_content(archive) or _zip_archive_has_scannable_content(archive):
-                    return "zip"
-                return None
+            with _cloud_zip_source(fs, file_url, sniff_budget) as source:
+                return "zip" if _remote_zip_requires_scan(source) else None
         except _CloudContentSniffBudgetExceeded as exc:
             assert sniff_budget is not None
             raise sniff_budget.classification_error(file_url) from exc

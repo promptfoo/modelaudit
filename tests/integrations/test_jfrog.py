@@ -3379,3 +3379,44 @@ def test_jfrog_folder_error_logs_filter_controls(
         for record in caplog.records
         if record.name == "modelaudit.utils.sources.jfrog"
     )
+
+
+@patch("modelaudit.utils.sources.jfrog.requests.get")
+def test_http_error_without_response_preserves_cache(
+    mock_get: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def chunks() -> Iterator[bytes]:
+        yield b"partial"
+        raise requests.HTTPError("stream failed")
+
+    destination = tmp_path / "model.bin"
+    destination.write_bytes(b"old")
+    response = mock_get.return_value
+    _set_successful_response(response, [], headers={})
+    response.iter_content.return_value = chunks()
+    monkeypatch.setenv("MODELAUDIT_JFROG_ALLOWED_HOSTS", "company.jfrog.io")
+
+    with pytest.raises(requests.HTTPError, match="stream failed"):
+        download_artifact("https://company.jfrog.io/artifactory/repo/model.bin", cache_dir=tmp_path)
+
+    assert list(tmp_path.iterdir()) == [destination]
+    assert destination.read_bytes() == b"old"
+    response.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("prepend_checkpoint", [False, True])
+def test_jfrog_zip_filter_accounts_for_prefix(prepend_checkpoint: bool) -> None:
+    from modelaudit.utils.sources.jfrog import _detect_jfrog_zip_route
+
+    document = io.BytesIO()
+    with zipfile.ZipFile(document, "w") as archive:
+        archive.writestr("[Content_Types].xml", b"<Types />")
+    checkpoint = io.BytesIO()
+    if prepend_checkpoint:
+        with zipfile.ZipFile(checkpoint, "w") as archive:
+            archive.writestr("m/data.pkl", b"N.")
+            archive.writestr("m/version", b"3")
+    payload = checkpoint.getvalue() + document.getvalue()
+    assert _detect_jfrog_zip_route(
+        payload, size_hint=len(payload), probe_limit=len(payload), file_url="document.docx"
+    ) == ("zip" if prepend_checkpoint else None)

@@ -1,0 +1,1 @@
+Inspect PyTorch runtime ZIP origins and Unicode model text without compiling project sources on the caller’s import path. Keras H5 Lambda and TensorFlow SavedModel PyFunc scans report incomplete coverage when embedded Python exceeds parser limits or the isolated worker is unavailable.

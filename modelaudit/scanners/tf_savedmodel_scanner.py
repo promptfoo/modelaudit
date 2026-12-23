@@ -24,10 +24,8 @@ from modelaudit.utils.file.detection import (
     PROTO0_1_TRIVIAL_LEADING_OPCODES,
     _looks_like_proto0_or_1_pickle,
 )
-from modelaudit.utils.helpers.code_validation import (
-    is_code_potentially_dangerous,
-    validate_python_syntax,
-)
+from modelaudit.utils.helpers.code_validation import is_code_potentially_dangerous, syntax_error_message
+from modelaudit.utils.helpers.model_text import ParserUnavailable, bounded_parsing, parse_model_text
 from modelaudit.utils.tensorflow_compat import has_tensorflow_protobuf_stubs
 
 from ..core_results import mark_operational_scan_error
@@ -693,6 +691,7 @@ class TensorFlowSavedModelScanner(BaseScanner):
         result.metadata["file_hashes"] = hashes
         result.metadata["file_size"] = len(content)
 
+    @bounded_parsing
     def scan(self, path: str) -> ScanResult:
         """Scan a TensorFlow SavedModel file or directory"""
         result = self._run_preflight_checks(path, on_unreadable=self._finish_read_failure)
@@ -1375,9 +1374,20 @@ class TensorFlowSavedModelScanner(BaseScanner):
         raw_code = string_attr("func") or string_attr("body")
         python_code = raw_code.decode("utf-8", errors="ignore")
         if python_code:
-            valid, error = validate_python_syntax(python_code)
-            if valid:
-                dangerous, risk = is_code_potentially_dangerous(python_code, "low")
+            try:
+                tree = parse_model_text(python_code, validate=True)
+            except ParserUnavailable:
+                name = "PyFunc Code Validation"
+                message = "contains Python code that could not be inspected"
+                details.update(validation_status="unavailable", analysis_incomplete=True)
+            except SyntaxError as exc:
+                name = "PyFunc Code Validation"
+                message = "contains suspicious data (possibly obfuscated code)"
+                details.update(
+                    validation_error=syntax_error_message(exc), data_preview=_safe_decoded_preview(python_code, 100)
+                )
+            else:
+                dangerous, risk = is_code_potentially_dangerous(tree, "low")
                 name = "PyFunc Python Code Analysis"
                 message = f"contains {'dangerous' if dangerous else 'executable'} Python code"
                 details.update(
@@ -1385,10 +1395,6 @@ class TensorFlowSavedModelScanner(BaseScanner):
                     code_preview=_safe_decoded_preview(python_code, 200),
                     validation_status="valid_python",
                 )
-            else:
-                name = "PyFunc Code Validation"
-                message = "contains suspicious data (possibly obfuscated code)"
-                details.update(validation_error=error, data_preview=_safe_decoded_preview(python_code, 100))
         elif not raw_code:
             for key in ("function_name", "f", "fn"):
                 if not (raw_reference := string_attr(key)):

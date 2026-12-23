@@ -10,6 +10,8 @@ import zipfile
 from pathlib import Path
 from typing import Any, BinaryIO, ClassVar, Final, cast
 
+from modelaudit_picklescan.zip_reader import open_member, read_probe
+
 from ..scanner_results import (
     _add_inconclusive_format_check,
     mark_inconclusive_scan_result,
@@ -533,14 +535,15 @@ class ExecuTorchScanner(BaseScanner):
         if probe_bytes_remaining[0] <= 0:
             raise _PickleDiscoveryBudgetExceeded("aggregate hidden-pickle probe byte budget exhausted")
 
-        with zip_file.open(entry, "r") as member_file:
+        with open_member(zip_file, entry, probe_bytes_remaining[0]) as member_file:
             initial_read_size = min(
                 entry.file_size,
                 _PICKLE_DISCOVERY_SHORT_PROBE_BYTES,
                 probe_bytes_remaining[0],
             )
-            data_start = member_file.read(initial_read_size)
-            probe_bytes_remaining[0] -= len(data_start)
+            # A CRC or length failure can consume the entire request.
+            probe_bytes_remaining[0] -= initial_read_size
+            data_start = read_probe(member_file, initial_read_size)
 
             if not data_start:
                 return False
@@ -559,8 +562,8 @@ class ExecuTorchScanner(BaseScanner):
 
             remaining_entry_bytes = entry.file_size - len(data_start)
             extra_read_size = min(remaining_entry_bytes, probe_bytes_remaining[0])
+            probe_bytes_remaining[0] -= extra_read_size
             sample = data_start + member_file.read(extra_read_size)
-            probe_bytes_remaining[0] -= len(sample) - len(data_start)
 
         sample_is_prefix = entry.file_size > len(sample)
         if incomplete_protocol_prefix:
@@ -1172,13 +1175,66 @@ class ExecuTorchScanner(BaseScanner):
                         if not self._check_zip_entry_count(result, path, len(archive_entries), pre_open=False):
                             return result
 
-                        safe_entries = self._safe_members(result, path, archive_entries)
+                        from .zip_scanner import (
+                            ZipScanner,
+                            _InvalidZipDirectory,
+                            _validate_parsed_members,
+                            zip_member_has_bounded_decoder,
+                        )
+
+                        checked_entries = self._safe_members(result, path, archive_entries)
+                        try:
+                            # A central directory can omit an interior local
+                            # record even when the first offset is zero.
+                            ZipScanner._preflight_zip_directory(
+                                archive_handle, self.max_archive_entries, self.max_central_directory_size
+                            )
+                            prefix_size = min((entry.header_offset for entry in archive_entries), default=z.start_dir)
+                            if prefix_size > 0:
+                                ZipScanner(config=self.config)._scan_pickle_prefix(
+                                    path, result, archive_handle, prefix_size
+                                )
+                            _validate_parsed_members(archive_entries, require_bounded_decoder=False)
+                        except _InvalidZipDirectory as exc:
+                            self._record_archive_failure(
+                                result,
+                                path,
+                                check_name="ExecuTorch ZIP members",
+                                message=str(exc),
+                                details={},
+                                reason="zip_analysis_incomplete",
+                            )
+                            result.finish(success=False)
+                            return result
+                        safe_entries = [entry for entry in checked_entries if zip_member_has_bounded_decoder(entry)]
                         # Keep discovery and scan_stream at their original depth for recursion-limited analysis.
                         pickle_entries = self._discover_pickle_entries(z, safe_entries, result)
                         pickle_entries, pickle_coverage_incomplete = self._apply_pickle_budgets(
                             result, path, pickle_entries
                         )
                         bytes_scanned = 0
+                        skipped_codecs = 0
+                        codec_failures: list[dict[str, Any]] = []
+                        for entry in archive_entries:
+                            if not zip_member_has_bounded_decoder(entry):
+                                skipped_codecs += 1
+                                self._sample_member_failure(
+                                    codec_failures,
+                                    path,
+                                    entry.filename,
+                                    ValueError(f"Unsupported ZIP compression method {entry.compress_type}"),
+                                )
+                        if skipped_codecs:
+                            pickle_coverage_incomplete = True
+                            self._record_archive_failure(
+                                result,
+                                path,
+                                check_name="ExecuTorch ZIP Compression Method",
+                                message=f"Skipped {skipped_codecs} ZIP members with unsupported compression methods",
+                                details={"entries": codec_failures, "skipped_member_count": skipped_codecs},
+                                reason=self.ZIP_PICKLE_MEMBER_READ_INCONCLUSIVE_REASON,
+                                rule_code="S902",
+                            )
                         failed_count = 0
                         pickle_member_failures: list[dict[str, Any]] = []
 
@@ -1195,7 +1251,7 @@ class ExecuTorchScanner(BaseScanner):
                                 continue
 
                             try:
-                                with z.open(member_info, "r") as file_like:
+                                with open_member(z, member_info) as file_like:
                                     sub_result = self.pickle_scanner.scan_stream(
                                         cast(BinaryIO, file_like),
                                         member_info.file_size,

@@ -9,12 +9,14 @@ import hashlib
 import io
 import pickletools
 import re
+import time
 import tokenize
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from itertools import chain, islice
 from pathlib import Path
+from threading import Lock
 from typing import Any, BinaryIO, ClassVar, Literal, TextIO, cast
 
 from modelaudit_picklescan import PickleScanner as StandalonePickleScanner
@@ -27,14 +29,18 @@ from modelaudit.detectors.network_comm import (
 )
 from modelaudit.detectors.suspicious_symbols import SUSPICIOUS_GLOBALS
 from modelaudit.utils.helpers.code_validation import validate_python_syntax
+from modelaudit.utils.helpers.model_text import ParserUnavailable, bounded_parsing
+from modelaudit.utils.helpers.model_text import parse_model_text as _parse_model_text
 
 from ..scanner_results import (
     FILE_HASHES_BYTES_HASHED_METADATA_KEY,
     FILE_HASHES_COMPLETE_METADATA_KEY,
+    SCAN_DEADLINE,
     Check,
     Issue,
     iter_checks_then_issues,
     mark_inconclusive_scan_result,
+    within_scan_deadline,
 )
 from .base import INCONCLUSIVE_SCAN_OUTCOME, BaseScanner, CheckStatus, IssueSeverity, ScanResult, logger
 from .picklescan_adapter import pickle_report_to_scan_result, scan_options_from_config
@@ -1518,8 +1524,21 @@ def _pickle_literal_url_is_proven_inert(
             return True
     if charge_work is not None:
         charge_work(len(scan_text))
+    # A single unprefixed, unescaped string cannot invoke a callable.
+    if (
+        not adjacent
+        and len(scan_text) >= 2
+        and scan_text[0] in ("'", '"')
+        and scan_text[-1] == scan_text[0]
+        and scan_text.count(scan_text[0]) == 2
+        and "\\" not in scan_text
+        and scan_text.isprintable()
+    ):
+        return True
     try:
-        tree = ast.parse(scan_text)
+        tree = _parse_model_text(scan_text)
+    except ParserUnavailable:
+        return False
     except (MemoryError, RecursionError, SyntaxError, ValueError):
         if adjacent:
             return False
@@ -1684,7 +1703,7 @@ def _contains_validated_code_call_literal(data: bytes, label: str) -> bool:
         if len(literal) > _MAX_RAW_CODE_LITERAL_VALIDATION_CHARS or token not in literal.lower():
             continue
         is_valid, _error = validate_python_syntax(literal)
-        if is_valid:
+        if is_valid or _error == "isolated parser unavailable":
             return True
     return False
 
@@ -2310,6 +2329,8 @@ class PickleScanner(BaseScanner):
 
     def __init__(self, config: dict[str, Any] | None = None) -> None:
         super().__init__(config)
+        self._pickle_deadline = float("inf")
+        self._pickle_scan_lock = Lock()
         self._standalone_pickle_scanner = StandalonePickleScanner(options=scan_options_from_config(self.config))
 
     @classmethod
@@ -2336,7 +2357,25 @@ class PickleScanner(BaseScanner):
             return _path_prefix_looks_like_pickle(path)
         return False
 
+    def _run_pickle_scan(self, run: Callable[[], ScanResult]) -> ScanResult:
+        # A stream provider may call back into this instance. Its path, timer
+        # and file context must not be replaced during the outer scan.
+        if not self._pickle_scan_lock.acquire(blocking=False):
+            result = self._create_result()
+            mark_inconclusive_scan_result(result, "overlapping_pickle_scan")
+            result.success = False
+            return result
+        try:
+            deadline = min(SCAN_DEADLINE.get(), time.monotonic() + self.timeout)
+            with within_scan_deadline(deadline):
+                result = run()
+                result.enforce_deadline(deadline)
+                return result
+        finally:
+            self._pickle_scan_lock.release()
+
     def _prepare_scan_context(self, source: str) -> None:
+        self._pickle_deadline = min(SCAN_DEADLINE.get(), time.monotonic() + self.timeout)
         self._start_scan_timer()
         self._initialize_context(source)
         self.current_file_path = source
@@ -2360,7 +2399,11 @@ class PickleScanner(BaseScanner):
         except Exception as error:
             logger.warning("Unable to load PyTorch ZIP scanner for %s: %s", path, error)
             return None
-        return PyTorchZipScanner(config=self.config).scan(path, timeout=self.timeout)
+        delegate = PyTorchZipScanner(config=self.config)
+        remaining = self._pickle_deadline - time.monotonic()
+        if remaining <= 0:
+            return delegate._create_result()
+        return delegate.scan(path, timeout=remaining)
 
     @staticmethod
     def _can_defer_size_limit_for_legacy_pytorch(source: str) -> bool:
@@ -2424,6 +2467,13 @@ class PickleScanner(BaseScanner):
 
         return None
 
+    def _bounded_scanner(self) -> StandalonePickleScanner:
+        scanner = self._standalone_pickle_scanner
+        if self._pickle_deadline != float("inf"):
+            remaining = max(1e-9, self._pickle_deadline - time.monotonic())
+            scanner.options = replace(scanner.options, timeout_s=remaining)
+        return scanner
+
     def _scan_standalone_stream(
         self,
         file_obj: BinaryIO,
@@ -2432,7 +2482,7 @@ class PickleScanner(BaseScanner):
         source: str,
         pytorch_zip_storage_member_sizes: Mapping[str, int] | None = None,
     ) -> ScanResult:
-        report = self._standalone_pickle_scanner.scan_stream(
+        report = self._bounded_scanner().scan_stream(
             file_obj,
             source=source,
             size=file_size,
@@ -2444,13 +2494,13 @@ class PickleScanner(BaseScanner):
 
     def _scan_standalone_bytes(self, payload: bytes, *, source: str, position_offset: int = 0) -> ScanResult:
         if position_offset:
-            report = self._standalone_pickle_scanner.scan_stream(
+            report = self._bounded_scanner().scan_stream(
                 _PositionedBytesIO(payload, position_offset),
                 source=source,
                 size=len(payload),
             )
         else:
-            report = self._standalone_pickle_scanner.scan_bytes(payload, source=source)
+            report = self._bounded_scanner().scan_bytes(payload, source=source)
         result = pickle_report_to_scan_result(report, scanner_name=self.name, scanner=self)
         result.metadata["pickle_primary_engine"] = "rust"
         self._annotate_legacy_pytorch_storage_persistent_id_details_from_payload(
@@ -3029,6 +3079,7 @@ class PickleScanner(BaseScanner):
         elif result.metadata.get("scan_outcome") == INCONCLUSIVE_SCAN_OUTCOME:
             success = False
         result.finish(success=success)
+        result.enforce_deadline(self._pickle_deadline)
 
     def _apply_legitimate_joblib_like_pickle_cleanup(self, result: ScanResult, path: str) -> None:
         if Path(path).suffix.lower() != ".joblib":
@@ -4316,6 +4367,7 @@ class PickleScanner(BaseScanner):
         metadata.update(opcode_summary)
         return metadata
 
+    @bounded_parsing
     def scan_stream(
         self,
         file_obj: BinaryIO,
@@ -4325,6 +4377,17 @@ class PickleScanner(BaseScanner):
         _pytorch_zip_storage_member_sizes: Mapping[str, int] | None = None,
     ) -> ScanResult:
         """Scan pickle bytes from an already-open stream."""
+        return self._run_pickle_scan(
+            lambda: self._scan_pickle_stream(file_obj, file_size, source, _pytorch_zip_storage_member_sizes)
+        )
+
+    def _scan_pickle_stream(
+        self,
+        file_obj: BinaryIO,
+        file_size: int | None,
+        source: str,
+        _pytorch_zip_storage_member_sizes: Mapping[str, int] | None,
+    ) -> ScanResult:
         self._prepare_scan_context(source)
         deferred_size_check = self._check_scan_stream_size_limit(file_size, source)
         if deferred_size_check is not None and not self._can_defer_size_limit_for_legacy_pytorch(source):
@@ -4613,8 +4676,12 @@ class PickleScanner(BaseScanner):
         self._finish_after_wrapper_analysis(result, base_success=base_success)
         return result
 
+    @bounded_parsing
     def scan(self, path: str) -> ScanResult:
         """Scan a pickle file for suspicious content."""
+        return self._run_pickle_scan(lambda: self._scan_pickle_file(path))
+
+    def _scan_pickle_file(self, path: str) -> ScanResult:
         self._prepare_scan_context(path)
 
         result = self._check_path(path)
@@ -4646,6 +4713,7 @@ class PickleScanner(BaseScanner):
 
         zip_result = self._scan_zip_backed_pytorch_container(path)
         if zip_result is not None:
+            zip_result.enforce_deadline(self._pickle_deadline)
             return zip_result
 
         file_size = self.get_file_size(path)

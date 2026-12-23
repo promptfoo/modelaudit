@@ -5,6 +5,7 @@ import os
 import zipfile
 from collections.abc import Collection
 from pathlib import Path
+from typing import BinaryIO
 
 # Default extensions to skip when scanning directories
 DEFAULT_SKIP_EXTENSIONS = {
@@ -181,6 +182,8 @@ def _zip_member_has_scannable_binary_signal(archive: zipfile.ZipFile, member: zi
         return False
 
     try:
+        from modelaudit_picklescan.zip_reader import open_member
+
         from .detection import (
             PROTO0_1_MAX_PROBE_BYTES,
             _looks_like_binary_pickle_protocol,
@@ -188,7 +191,7 @@ def _zip_member_has_scannable_binary_signal(archive: zipfile.ZipFile, member: zi
             _looks_like_proto0_or_1_pickle,
         )
 
-        with archive.open(member) as member_file:
+        with open_member(archive, member, PROTO0_1_MAX_PROBE_BYTES) as member_file:
             sample = member_file.read(min(member.file_size, PROTO0_1_MAX_PROBE_BYTES))
     except Exception as exc:
         logger.debug("Binary member sniffing failed for %s: %s", member.filename, exc)
@@ -202,6 +205,46 @@ def _zip_member_has_scannable_binary_signal(archive: zipfile.ZipFile, member: zi
     if _looks_like_binary_pickle_protocol(sample[:4]):
         return True
     return _looks_like_proto0_or_1_pickle(sample, sample_is_prefix=member.file_size > len(sample))
+
+
+def _remote_zip_requires_scan(handle: BinaryIO) -> bool:
+    """Preflight the bounded remote view before trusting its last directory for exclusion."""
+    from ...scanners.zip_scanner import ZipScanner, _InvalidZipDirectory
+    from .detection import _is_keras_zip_archive_content
+
+    scanner = ZipScanner()
+    try:
+        preflight = scanner._preflight_zip_directory(
+            handle, min(_ZIP_MEMBER_SNIFF_LIMIT, scanner.max_entries), scanner.max_central_directory_size
+        )
+    except _InvalidZipDirectory:
+        return True
+    if preflight is None:
+        raise zipfile.BadZipFile("Missing ZIP directory")
+    count, exceeds_limit = preflight
+    if exceeds_limit:
+        return True
+    handle.seek(0)
+    with zipfile.ZipFile(handle, "r") as archive:
+        return (
+            len(archive.filelist) != count
+            or min((entry.header_offset for entry in archive.filelist), default=archive.start_dir) != 0
+            or _zip_filter_requires_scan(archive)
+            or _is_keras_zip_archive_content(archive)
+            or _zip_archive_has_scannable_content(archive)
+        )
+
+
+def _zip_filter_requires_scan(archive: zipfile.ZipFile) -> bool:
+    """Route untrusted directory views to full preflight before even probing content."""
+    from ...scanners.zip_scanner import zip_member_has_bounded_decoder
+
+    return any(
+        not zip_member_has_bounded_decoder(info)
+        or info.filename != info.orig_filename
+        or (info.is_dir() and info.file_size > 0)
+        for info in archive.filelist
+    )
 
 
 def _zip_archive_has_scannable_content(archive: zipfile.ZipFile) -> bool:
@@ -278,21 +321,24 @@ def _has_scannable_content(path: str) -> bool:
         return False
 
     try:
-        from .detection import detect_file_format_for_skip_filter, is_keras_zip_archive
+        from .detection import _is_keras_zip_archive_content, detect_file_format_for_skip_filter
         from .hdf5 import find_hdf5_signature_offset
 
         if find_hdf5_signature_offset(path) is not None:
             return True
 
         detected_format = detect_file_format_for_skip_filter(path)
-        if detected_format == "unknown":
+        if detected_format not in {"unknown", "zip"}:
+            return True
+        if detected_format == "unknown" and not zipfile.is_zipfile(path):
             return False
 
-        if detected_format != "zip":
-            return True
+        from ...scanners.zip_scanner import open_preflighted_zip
 
-        with zipfile.ZipFile(path, "r") as archive:
-            if is_keras_zip_archive(path):
+        with open_preflighted_zip(path) as archive:
+            if min((entry.header_offset for entry in archive.filelist), default=archive.start_dir) > 0:
+                return True  # The launcher may itself have a loadable model interpretation.
+            if _is_keras_zip_archive_content(archive):
                 return True
             return _zip_archive_has_scannable_content(archive)
     except Exception as exc:

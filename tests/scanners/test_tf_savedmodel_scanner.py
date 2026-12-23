@@ -2102,6 +2102,22 @@ def test_pyfunc_code_preview_redacts_container_secret_values(tmp_path: Path) -> 
 
 
 @pytest.mark.skipif(not has_tf_protos(), reason="TensorFlow protobuf stubs unavailable")
+def test_pyfunc_uninspected_source_preserves_critical_finding(tmp_path: Path) -> None:
+    path = _create_test_savedmodel_with_string_attrs(
+        tmp_path, "PyFunc", "pyfunc", {"func": "eval(x) #" + "a" * (1 << 20)}, "oversized_pyfunc"
+    )
+
+    result = tf_savedmodel_module.TensorFlowSavedModelScanner().scan(path)
+
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert "isolated_model_parser_unavailable" in result.metadata["scan_outcome_reasons"]
+    (check,) = [check for check in result.checks if check.name == "PyFunc Code Validation"]
+    assert check.severity == IssueSeverity.CRITICAL
+    assert check.rule_code == "S902"
+    assert check.details["validation_status"] == "unavailable"
+
+
+@pytest.mark.skipif(not has_tf_protos(), reason="TensorFlow protobuf stubs unavailable")
 def test_pyfunc_invalid_data_preview_redacts_sensitive_values(tmp_path: Path) -> None:
     raw_secret = "c081-pyfunc-invalid-secret-000000"
     python_data = f'api_key = "{raw_secret}"\nif True print("broken")\n'

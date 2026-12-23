@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, TypeVar, cast
 
+from modelaudit_picklescan.zip_reader import open_member
+
 from modelaudit.detectors.network_comm import redact_url_for_finding
 
 from ..config.explanations import (
@@ -2386,7 +2388,7 @@ class KerasZipScanner(BaseKerasScanner):
             with tempfile.NamedTemporaryFile(suffix=".h5", delete=False) as temp_file:
                 temp_path = temp_file.name
                 extracted_bytes = 0
-                with archive.open(weights_info, "r") as source:
+                with open_member(archive, weights_info, self.max_embedded_weights_bytes) as source:
                     while True:
                         chunk = source.read(64 * 1024)
                         if not chunk:
@@ -2657,7 +2659,7 @@ class KerasZipScanner(BaseKerasScanner):
             with tempfile.NamedTemporaryFile(delete=False) as temp_file:
                 temp_path = temp_file.name
                 copied_bytes = 0
-                with archive.open(weights_info, "r") as source:
+                with open_member(archive, weights_info, self.max_embedded_weights_bytes) as source:
                     while True:
                         chunk = source.read(64 * 1024)
                         if not chunk:

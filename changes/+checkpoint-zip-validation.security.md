@@ -1,0 +1,1 @@
+Reject conflicting Unicode member names and ambiguous checkpoint offsets during ZIP preflight. Skip ZIP members that cannot be decompressed with bounded output, report incomplete coverage, and preserve findings from readable siblings during ZIP analysis.

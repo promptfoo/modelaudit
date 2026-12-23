@@ -1,5 +1,6 @@
 import bz2
 import contextlib
+import io
 import os
 import re
 import stat
@@ -10,6 +11,18 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any, BinaryIO, ClassVar, cast
+
+from modelaudit_picklescan.zip_reader import (
+    descriptor_ends,
+    has_name_collision,
+    local_descriptor_widths,
+    local_sizes,
+    open_member,
+    valid_empty_deflate,
+    valid_member_name,
+    zip64_extra_field,
+)
+from modelaudit_picklescan.zip_reader import equivalent_name as _equivalent_zip_name
 
 from ..core_results import mark_operational_scan_error
 from ..utils import is_absolute_archive_path, is_critical_system_path, sanitize_archive_path
@@ -94,6 +107,58 @@ class _InvalidZipDirectory(ValueError):
     def __init__(self, message: str, *, routing_evidence: bool = False):
         super().__init__(message)
         self.routing_evidence = routing_evidence
+
+
+class _ZipEntryCountMismatch(_InvalidZipDirectory):
+    def __init__(self, expected: int, actual: int):
+        super().__init__(
+            f"ZIP central directory changed between preflight and parsing ({expected} != {actual})",
+            routing_evidence=True,
+        )
+        self.counts = {"preflight_entries": expected, "parsed_entries": actual}
+
+
+class _PrefixedCheckpoint(_InvalidZipDirectory):
+    """The selected directory passed all structural gates, but omits a prefix."""
+
+    def __init__(self, entry_count: int, prefix_size: int):
+        super().__init__("Conflicting checkpoint ZIP offsets", routing_evidence=True)
+        self.prefix_size = prefix_size
+        self.entry_count = entry_count
+
+
+def zip_member_has_bounded_decoder(info: zipfile.ZipInfo) -> bool:
+    """ZipExtFile.read(n) does not bound BZIP2 or LZMA inflater output."""
+    return info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+
+
+def _has_checkpoint_container(handle: BinaryIO, file_size: int) -> bool:
+    """Keep recognized non-pickle polyglots eligible for member inspection."""
+    handle.seek(0)
+    magic = handle.read(4)
+    if magic == b"\x7fELF":
+        return True
+    # SentencePiece ModelProto field tags cannot start a pickle. Confirm
+    # ownership on this same handle before accepting the embedded ZIP.
+    if not magic or magic[0] not in (10, 18, 26, 34, 42):
+        return False
+    from ..utils.file.detection import _classify_sentencepiece_model_proto_stream
+
+    handle.seek(0)
+    return _classify_sentencepiece_model_proto_stream(handle, file_size) == "strong"
+
+
+def _validate_parsed_members(entries: list[zipfile.ZipInfo], *, require_bounded_decoder: bool = True) -> None:
+    """Check the exact ZipInfo objects used for decoding, even after preflight."""
+    if has_name_collision(entries):
+        raise _InvalidZipDirectory("Conflicting ZIP member names", routing_evidence=True)
+    for info in entries:
+        if require_bounded_decoder and not zip_member_has_bounded_decoder(info):
+            raise _InvalidZipDirectory(
+                "ZIP compression method cannot be read with bounded output", routing_evidence=True
+            )
+        if not valid_member_name(info):
+            raise _InvalidZipDirectory("Conflicting ZIP member name or nonempty directory", routing_evidence=True)
 
 
 class _ZipLocalEntryMismatch(_InvalidZipDirectory):
@@ -240,7 +305,7 @@ class ZipScanner(BaseArchiveScanner):
 
     @staticmethod
     def _find_zip_eocd_indices(tail: bytes) -> tuple[int, ...]:
-        primary_index = tail.rfind(_ZIP_EOCD_SIGNATURE)
+        primary_index = tail.rfind(_ZIP_EOCD_SIGNATURE, 0, len(tail) - _ZIP_EOCD_MIN_SIZE + 4)
         if primary_index < 0 or primary_index + _ZIP_EOCD_MIN_SIZE > len(tail):
             return ()
 
@@ -317,7 +382,8 @@ class ZipScanner(BaseArchiveScanner):
             raise _InvalidZipDirectory("ZIP64 end-of-directory record is missing")
 
         record_size = int.from_bytes(record[4:12], "little")
-        if record_size < _ZIP64_EOCD_MIN_SIZE - 12 or record_offset + 12 + record_size != locator_offset:
+        # ZipFile reads a fixed-width record immediately before the locator.
+        if record_size != _ZIP64_EOCD_MIN_SIZE - 12 or record_offset + 12 + record_size != locator_offset:
             raise _InvalidZipDirectory("ZIP64 end-of-directory size is inconsistent")
         if int.from_bytes(record[16:20], "little") != 0 or int.from_bytes(record[20:24], "little") != 0:
             raise _InvalidZipDirectory("multi-disk ZIP64 archives are unsupported")
@@ -357,7 +423,20 @@ class ZipScanner(BaseArchiveScanner):
         if locator_offset >= 0:
             handle.seek(locator_offset)
             if handle.read(len(_ZIP64_EOCD_LOCATOR_SIGNATURE)) == _ZIP64_EOCD_LOCATOR_SIGNATURE:
-                return cls._read_zip64_directory_metadata(handle, locator_offset=locator_offset)
+                metadata = cls._read_zip64_directory_metadata(handle, locator_offset=locator_offset)
+                if entry_count not in (metadata.entry_count, _ZIP64_SENTINEL_ENTRY_COUNT) or entries_on_disk not in (
+                    metadata.entry_count,
+                    _ZIP64_SENTINEL_ENTRY_COUNT,
+                ):
+                    raise _InvalidZipDirectory(
+                        "ZIP entry count mismatch between ZIP64 and classic end records", routing_evidence=True
+                    )
+                if directory_size not in (metadata.directory_size, _ZIP64_SENTINEL_OFFSET) or directory_offset not in (
+                    metadata.directory_start - metadata.archive_prefix_size,
+                    _ZIP64_SENTINEL_OFFSET,
+                ):
+                    raise _InvalidZipDirectory("Conflicting ZIP64 directory", routing_evidence=True)
+                return metadata
         if (
             entry_count == _ZIP64_SENTINEL_ENTRY_COUNT
             or entries_on_disk == _ZIP64_SENTINEL_ENTRY_COUNT
@@ -400,7 +479,7 @@ class ZipScanner(BaseArchiveScanner):
         handle: BinaryIO,
         metadata: _ZipDirectoryMetadata,
         max_entries: int,
-    ) -> tuple[int, bool]:
+    ) -> tuple[int, bool, int | None]:
         """Count fixed central-directory records, stopping once the configured cap is exceeded."""
         consumed = 0
         entry_count = 0
@@ -437,7 +516,7 @@ class ZipScanner(BaseArchiveScanner):
 
                 entry_count += 1
                 if entry_count > max_entries:
-                    return entry_count, True
+                    return entry_count, True, None
                 variable_data = handle.read(variable_size)
                 if len(variable_data) != variable_size:
                     raise _InvalidZipDirectory(
@@ -458,32 +537,45 @@ class ZipScanner(BaseArchiveScanner):
                 f"ZIP entry count mismatch ({metadata.entry_count} declared, {entry_count} observed)",
                 routing_evidence=True,
             )
-        cls._validate_declared_local_entry_layout(handle, metadata, entries)
-        return entry_count, False
+        checkpoint_prefix_size = cls._validate_declared_local_entry_layout(handle, metadata, entries)
+        return entry_count, False, checkpoint_prefix_size
 
     @staticmethod
-    def _zip64_extra_field(extra: bytes) -> bytes | None:
-        field_offset = 0
-        while field_offset + 4 <= len(extra):
-            field_id = int.from_bytes(extra[field_offset : field_offset + 2], "little")
-            field_size = int.from_bytes(extra[field_offset + 2 : field_offset + 4], "little")
-            field_data = extra[field_offset + 4 : field_offset + 4 + field_size]
-            if len(field_data) != field_size:
-                return None
-            field_offset += 4 + field_size
-            if field_id == 0x0001:
-                return field_data
-        return None
-
-    @classmethod
     def _central_directory_entry(
-        cls,
         header: bytes,
         filename: bytes,
         extra: bytes,
     ) -> _ZipCentralDirectoryEntry:
         if not filename or b"\x00" in filename:
             raise _InvalidZipDirectory("ZIP central-directory filename is invalid", routing_evidence=True)
+
+        # ZipFile can replace the raw name using an Info-ZIP Unicode Path
+        # field before routing or is_dir(). Other model readers use the raw name.
+        flags = int.from_bytes(header[8:10], "little")
+        if b"\x75\x70" in extra:
+            name_crc = zlib.crc32(filename)
+            name = filename if flags & 0x800 else filename.decode("cp437").encode("utf-8")
+            offset = 0
+            while offset + 4 <= len(extra):
+                tag = extra[offset : offset + 2]
+                length = int.from_bytes(extra[offset + 2 : offset + 4], "little")
+                offset += 4
+                if (
+                    tag == b"\x75\x70"
+                    and length > 5
+                    and extra[offset : offset + 1] == b"\x01"
+                    and int.from_bytes(extra[offset + 1 : offset + 5], "little") == name_crc
+                    and extra[offset + 5 : offset + length] != name
+                ):
+                    try:
+                        same = _equivalent_zip_name(
+                            name.decode("utf-8"), extra[offset + 5 : offset + length].decode("utf-8")
+                        )
+                    except UnicodeError:
+                        same = False
+                    if not same:
+                        raise _InvalidZipDirectory("Conflicting ZIP Unicode member name", routing_evidence=True)
+                offset += length
 
         raw_uncompressed_size = int.from_bytes(header[24:28], "little")
         raw_compressed_size = int.from_bytes(header[20:24], "little")
@@ -495,7 +587,10 @@ class ZipScanner(BaseArchiveScanner):
             or raw_local_offset == _ZIP64_SENTINEL_OFFSET
             or raw_disk_start == _ZIP64_SENTINEL_ENTRY_COUNT
         )
-        zip64_data = cls._zip64_extra_field(extra) if requires_zip64 else b""
+        try:
+            zip64_data = zip64_extra_field(extra) if requires_zip64 else b""
+        except zipfile.BadZipFile as exc:
+            raise _InvalidZipDirectory("ZIP64 central-directory metadata is incomplete", routing_evidence=True) from exc
         if zip64_data is None:
             raise _InvalidZipDirectory("ZIP64 central-directory metadata is incomplete", routing_evidence=True)
 
@@ -512,6 +607,8 @@ class ZipScanner(BaseArchiveScanner):
             return value
 
         uncompressed_size = zip64_value(raw_uncompressed_size, _ZIP64_SENTINEL_OFFSET, 8)
+        if filename.endswith((b"/", b"\\")) and uncompressed_size:
+            raise _InvalidZipDirectory("Nonempty ZIP directory", routing_evidence=True)
         compressed_size = zip64_value(raw_compressed_size, _ZIP64_SENTINEL_OFFSET, 8)
         relative_local_offset = zip64_value(raw_local_offset, _ZIP64_SENTINEL_OFFSET, 8)
         disk_start = zip64_value(raw_disk_start, _ZIP64_SENTINEL_ENTRY_COUNT, 4)
@@ -520,7 +617,7 @@ class ZipScanner(BaseArchiveScanner):
 
         return _ZipCentralDirectoryEntry(
             filename=filename,
-            flags=int.from_bytes(header[8:10], "little"),
+            flags=flags,
             creator_system=header[5],
             external_attr=int.from_bytes(header[38:42], "little"),
             compression_method=int.from_bytes(header[10:12], "little"),
@@ -533,65 +630,8 @@ class ZipScanner(BaseArchiveScanner):
             ),
         )
 
-    @classmethod
-    def _local_sizes(cls, header: bytes, extra: bytes) -> tuple[int, int] | None:
-        raw_uncompressed_size = int.from_bytes(header[22:26], "little")
-        raw_compressed_size = int.from_bytes(header[18:22], "little")
-        if raw_uncompressed_size != _ZIP64_SENTINEL_OFFSET and raw_compressed_size != _ZIP64_SENTINEL_OFFSET:
-            return raw_compressed_size, raw_uncompressed_size
-        zip64_data = cls._zip64_extra_field(extra)
-        if zip64_data is None:
-            return None
-        value_offset = 0
-
-        def zip64_value(raw_value: int) -> int | None:
-            nonlocal value_offset
-            if raw_value != _ZIP64_SENTINEL_OFFSET:
-                return raw_value
-            if value_offset + 8 > len(zip64_data):
-                return None
-            value = int.from_bytes(zip64_data[value_offset : value_offset + 8], "little")
-            value_offset += 8
-            return value
-
-        uncompressed_size = zip64_value(raw_uncompressed_size)
-        compressed_size = zip64_value(raw_compressed_size)
-        if uncompressed_size is None or compressed_size is None:
-            return None
-        return compressed_size, uncompressed_size
-
     @staticmethod
-    def _data_descriptor_end_candidates(
-        descriptor: bytes,
-        descriptor_offset: int,
-        entry: _ZipCentralDirectoryEntry,
-        *,
-        uses_zip64_sizes: bool,
-    ) -> frozenset[int]:
-        size_width = 8 if uses_zip64_sizes else 4
-        payload_size = 4 + (2 * size_width)
-        end_candidates: set[int] = set()
-        for signature_size in (0, len(_ZIP_DATA_DESCRIPTOR_SIGNATURE)):
-            if signature_size and not descriptor.startswith(_ZIP_DATA_DESCRIPTOR_SIGNATURE):
-                continue
-            end = signature_size + payload_size
-            if len(descriptor) < end:
-                continue
-            payload = descriptor[signature_size:end]
-            crc32 = int.from_bytes(payload[:4], "little")
-            compressed_size = int.from_bytes(payload[4 : 4 + size_width], "little")
-            uncompressed_size = int.from_bytes(payload[4 + size_width :], "little")
-            if (
-                crc32 == entry.crc32
-                and compressed_size == entry.compressed_size
-                and uncompressed_size == entry.uncompressed_size
-            ):
-                end_candidates.add(descriptor_offset + end)
-        return frozenset(end_candidates)
-
-    @classmethod
     def _local_entry_layout(
-        cls,
         handle: BinaryIO,
         metadata: _ZipDirectoryMetadata,
         entry: _ZipCentralDirectoryEntry,
@@ -622,62 +662,36 @@ class ZipScanner(BaseArchiveScanner):
         ):
             return None
 
-        uses_data_descriptor = bool(local_flags & 0x0008)
-        local_crc32 = int.from_bytes(header[14:18], "little")
-        local_uses_zip64_sizes = (
-            int.from_bytes(header[18:22], "little") == _ZIP64_SENTINEL_OFFSET
-            or int.from_bytes(header[22:26], "little") == _ZIP64_SENTINEL_OFFSET
-        )
-        local_sizes = cls._local_sizes(header, extra)
-        if local_sizes is None:
-            return None
-        local_compressed_size, local_uncompressed_size = local_sizes
-        if uses_data_descriptor:
-            if local_crc32 not in {0, entry.crc32}:
-                return None
-            if local_compressed_size not in {0, entry.compressed_size}:
-                return None
-            if local_uncompressed_size not in {0, entry.uncompressed_size}:
-                return None
-        elif (
-            local_crc32 != entry.crc32
-            or local_compressed_size != entry.compressed_size
-            or local_uncompressed_size != entry.uncompressed_size
-        ):
+        expected = (entry.crc32, entry.compressed_size, entry.uncompressed_size)
+        try:
+            widths = local_descriptor_widths(header, extra, expected, wide=entry.uses_zip64_sizes)
+        except zipfile.BadZipFile:
             return None
 
         data_offset = local_header_offset + _ZIP_LOCAL_FILE_HEADER_SIZE + filename_size + extra_size
         data_end = data_offset + entry.compressed_size
         if data_end > metadata.directory_start:
             return None
-        if not uses_data_descriptor:
+        if entry.compression_method == zipfile.ZIP_DEFLATED and not entry.uncompressed_size:
+            # Empty entries (including directories) can be skipped without a read.
+            handle.seek(data_offset)
+            if entry.crc32 or not valid_empty_deflate(handle, entry.compressed_size):
+                return None
+        if not widths:
             return _ZipLocalEntryLayout(offset=local_header_offset, end_candidates=frozenset({data_end}))
 
-        descriptor_widths = {entry.uses_zip64_sizes or local_uses_zip64_sizes}
-        local_zip64_data = cls._zip64_extra_field(extra)
-        if local_zip64_data is not None:
-            # Python/PyTorch can write streamed members with zero local sizes and
-            # a partial ZIP64 extra field, then still emit the 64-bit descriptor.
-            descriptor_widths.add(True)
-        descriptor_size = 24 if True in descriptor_widths else 16
+        descriptor_size = 24 if any(widths) else 16
         try:
             handle.seek(data_end)
             descriptor = handle.read(descriptor_size)
         except OSError as exc:
             raise _InvalidZipDirectory(f"ZIP data descriptor could not be read: {exc}") from exc
-        end_candidates: set[int] = set()
-        for uses_zip64_sizes in descriptor_widths:
-            end_candidates.update(
-                cls._data_descriptor_end_candidates(
-                    descriptor,
-                    data_end,
-                    entry,
-                    uses_zip64_sizes=uses_zip64_sizes,
-                )
-            )
+        end_candidates = frozenset(
+            pos for width in widths for pos in descriptor_ends(descriptor, data_end, expected, wide=width)
+        )
         if not end_candidates:
             return None
-        return _ZipLocalEntryLayout(offset=local_header_offset, end_candidates=frozenset(end_candidates))
+        return _ZipLocalEntryLayout(offset=local_header_offset, end_candidates=end_candidates)
 
     @classmethod
     def _validate_declared_local_entry_layout(
@@ -685,7 +699,7 @@ class ZipScanner(BaseArchiveScanner):
         handle: BinaryIO,
         metadata: _ZipDirectoryMetadata,
         entries: list[_ZipCentralDirectoryEntry],
-    ) -> None:
+    ) -> int | None:
         if not entries:
             if cls._has_preceding_central_directory_entry(
                 handle, metadata
@@ -694,7 +708,7 @@ class ZipScanner(BaseArchiveScanner):
                     "ZIP central directory omits a preceding record",
                     routing_evidence=True,
                 )
-            return
+            return None
         layouts: list[_ZipLocalEntryLayout] = []
         for entry in entries:
             candidates = {
@@ -724,6 +738,38 @@ class ZipScanner(BaseArchiveScanner):
                 "ZIP central directory omits a preceding record",
                 routing_evidence=True,
             )
+        checkpoint_prefix_size = None
+        if metadata.archive_prefix_size or layouts[0].offset:
+            # One EOCD can address two directories: readers using the declared
+            # offset see different entries from readers rebasing it at EOF.
+            if metadata.archive_prefix_size:
+                handle.seek(metadata.directory_start - metadata.archive_prefix_size)
+                header = handle.read(_ZIP_CENTRAL_DIRECTORY_HEADER_SIZE)
+                if header.startswith(_ZIP_CENTRAL_DIRECTORY_SIGNATURE) and len(header) == 46:
+                    name_size = int.from_bytes(header[28:30], "little")
+                    extra_size = int.from_bytes(header[30:32], "little")
+                    comment_size = int.from_bytes(header[32:34], "little")
+                    if name_size and 46 + name_size + extra_size + comment_size <= metadata.directory_size:
+                        raise _InvalidZipDirectory("Conflicting ZIP directory offsets", routing_evidence=True)
+            has_pickle = has_marker = False
+            for entry in entries:
+                # Recognize checkpoint markers under either separator. Storage
+                # trust still requires the original canonical spelling.
+                name = entry.filename.replace(b"\\", b"/")
+                leaf = name.rsplit(b"/", 1)[-1]
+                has_pickle |= leaf == b"data.pkl"
+                has_marker |= leaf in (b"version", b"byteorder") or b"/data/" in name or name.startswith(b"data/")
+                if has_pickle and has_marker:
+                    checkpoint_prefix_size = layouts[0].offset
+                    break
+            # A launcher can resemble a local header. Look for a preceding
+            # archive even if the selected directory has no checkpoint markers.
+            handle.seek(0)
+            if handle.read(4) == _ZIP_LOCAL_FILE_HEADER_SIGNATURE:
+                prefix_tail = min(layouts[0].offset, _ZIP_EOCD_MIN_SIZE + _ZIP_MAX_COMMENT_SIZE)
+                handle.seek(layouts[0].offset - prefix_tail)
+                if cls._find_zip_eocd_indices(handle.read(prefix_tail)):
+                    raise _InvalidZipDirectory("Conflicting ZIP archive offsets", routing_evidence=True)
         for layout, next_layout in pairwise(layouts):
             if next_layout.offset not in layout.end_candidates:
                 raise _InvalidZipDirectory(
@@ -735,6 +781,7 @@ class ZipScanner(BaseArchiveScanner):
             for end in layouts[-1].end_candidates
         ):
             raise _InvalidZipDirectory("ZIP central directory omits a preceding record", routing_evidence=True)
+        return checkpoint_prefix_size
 
     @staticmethod
     def _archive_extra_data_records_cover(handle: BinaryIO, start: int, end: int) -> bool:
@@ -990,10 +1037,10 @@ class ZipScanner(BaseArchiveScanner):
             raise _InvalidZipDirectory(f"ZIP local-entry prefix could not be read: {exc}") from exc
 
         data_offset = offset + _ZIP_LOCAL_FILE_HEADER_SIZE + filename_size + extra_size
-        local_sizes = cls._local_sizes(header, extra)
-        if local_sizes is None:
+        try:
+            compressed_size, uncompressed_size, _ = local_sizes(header, extra)
+        except zipfile.BadZipFile:
             return False
-        compressed_size, uncompressed_size = local_sizes
         if not flags & 0x0008:
             entry_end = data_offset + compressed_size
             if entry_end <= boundary:
@@ -1122,8 +1169,9 @@ class ZipScanner(BaseArchiveScanner):
         last_error: _InvalidZipDirectory | None = None
         size_limit_error: _ZipCentralDirectorySizeExceeded | None = None
         candidate_errors: list[tuple[int, bool]] = []
-        valid_preflight: tuple[int, bool] | None = None
+        valid_preflight: tuple[int, bool, int | None] | None = None
         valid_eocd_index: int | None = None
+        primary_directory: _ZipDirectoryMetadata | None = None
         for eocd_index in eocd_indices:
             try:
                 metadata = cls._read_zip_directory_metadata_at(
@@ -1133,6 +1181,8 @@ class ZipScanner(BaseArchiveScanner):
                     tail=tail,
                     eocd_index=eocd_index,
                 )
+                if eocd_index == eocd_indices[0]:
+                    primary_directory = metadata
                 if metadata.directory_size > max_directory_size:
                     raise _ZipCentralDirectorySizeExceeded(metadata.directory_size, max_directory_size)
                 candidate_preflight = cls._count_bounded_central_directory_entries(handle, metadata, max_entries)
@@ -1159,6 +1209,7 @@ class ZipScanner(BaseArchiveScanner):
                 )
             valid_preflight = candidate_preflight
             valid_eocd_index = eocd_index
+            valid_directory = metadata
         if valid_preflight is not None:
             assert valid_eocd_index is not None
             valid_comment_length = int.from_bytes(tail[valid_eocd_index + 20 : valid_eocd_index + 22], "little")
@@ -1185,7 +1236,34 @@ class ZipScanner(BaseArchiveScanner):
                     "multiple plausible ZIP end-of-directory records are ambiguous",
                     routing_evidence=True,
                 )
-            return valid_preflight
+            # ZipFile may use a directory inside the comment even when its
+            # declared count is wrong. Only an identical copy can inherit the
+            # earlier directory's member checks, including during filtering.
+            if valid_eocd_index != eocd_indices[0]:
+                if primary_directory is None:
+                    raise _InvalidZipDirectory("Unverified ZIP directory in comment", routing_evidence=True)
+                if not primary_directory.directory_size and valid_directory.entry_count:
+                    raise _ZipEntryCountMismatch(valid_directory.entry_count, 0)
+                if primary_directory.directory_size:
+                    if (
+                        primary_directory.directory_start < valid_comment_start_offset
+                        or primary_directory.directory_size != valid_directory.directory_size
+                        or primary_directory.archive_prefix_size != valid_directory.archive_prefix_size
+                    ):
+                        raise _InvalidZipDirectory("Conflicting ZIP directory in comment", routing_evidence=True)
+                    handle.seek(valid_directory.directory_start)
+                    directory = handle.read(valid_directory.directory_size)
+                    handle.seek(primary_directory.directory_start)
+                    if handle.read(primary_directory.directory_size) != directory:
+                        raise _InvalidZipDirectory("Conflicting ZIP directory in comment", routing_evidence=True)
+            if not valid_directory.directory_size:
+                handle.seek(0)
+                if handle.read(4) == _ZIP_LOCAL_FILE_HEADER_SIGNATURE:
+                    raise _InvalidZipDirectory("Empty ZIP directory hides local entries", routing_evidence=True)
+            entry_count, exceeds_limit, checkpoint_prefix_size = valid_preflight
+            if checkpoint_prefix_size is not None and not _has_checkpoint_container(handle, file_size):
+                raise _PrefixedCheckpoint(entry_count, checkpoint_prefix_size)
+            return entry_count, exceeds_limit
         if size_limit_error is not None:
             raise size_limit_error
         if last_error is not None:
@@ -1209,6 +1287,59 @@ class ZipScanner(BaseArchiveScanner):
         except OSError:
             return False
         return preflight is not None and preflight[1]
+
+    def _scan_pickle_prefix(self, path: str, result: ScanResult, handle: BinaryIO, extent: int) -> None:
+        # BININT2 can begin with MZ. Executable ZIP dispatch alone cannot
+        # establish whether the same bytes form a dangerous pickle program.
+        from ..scanner_selection import policy_from_config
+        from ..utils.file.detection import _classify_initial_pickle_security_signal
+        from .pickle_scanner import PickleScanner
+
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        handle.seek(0)
+        sample = handle.read(min(size, 64 * 1024))
+        # A pickle literal can cross the local header and resume in the
+        # comment. The header is not a reliable pickle EOF. Prefer a
+        # conclusive prefix to avoid attributing unrelated binary tails.
+        if (
+            extent <= len(sample)
+            and _classify_initial_pickle_security_signal(
+                sample[:extent], sample_is_prefix=False, available_stream_length=extent
+            )
+            is True
+        ):
+            sample = sample[:extent]
+            state: bool | None = True
+        else:
+            extent = size
+            state = _classify_initial_pickle_security_signal(
+                sample, sample_is_prefix=len(sample) < extent, available_stream_length=extent
+            )
+            # Extend only an ambiguous probe, never allocate based on a
+            # declared pickle length or copy an unbounded model into memory.
+            if state is None and len(sample) < extent <= 1024 * 1024:
+                sample += handle.read(extent - len(sample))
+                state = _classify_initial_pickle_security_signal(
+                    sample, sample_is_prefix=len(sample) < extent, available_stream_length=extent
+                )
+        if state is False:
+            return
+        if not policy_from_config(self.config).allows_embedded("pickle", result, path, context="ZIP prefix"):
+            return
+        if state is True:
+            result.merge(PickleScanner(config=self.config).scan_stream(io.BytesIO(sample), len(sample), path))
+        if state is None or len(sample) < extent:
+            mark_archive_scan_incomplete(result, "zip_analysis_incomplete")
+            result.add_check(
+                name="ZIP prefix analysis",
+                passed=False,
+                message="Unable to complete overlapping pickle analysis",
+                severity=IssueSeverity.INFO,
+                location=path,
+                rule_code="S902",
+                details={"analysis_incomplete": True},
+            )
 
     def _add_entry_count_limit_check(
         self,
@@ -1286,8 +1417,11 @@ class ZipScanner(BaseArchiveScanner):
             rule_code="S902",
             location=path,
             details={
-                "exception": str(error),
-                "exception_type": type(error).__name__,
+                **(
+                    error.counts
+                    if isinstance(error, _ZipEntryCountMismatch)
+                    else {"exception": str(error), "exception_type": type(error).__name__}
+                ),
                 "analysis_incomplete": True,
                 "scan_outcome_reason": "zip_analysis_incomplete",
             },
@@ -1340,7 +1474,7 @@ class ZipScanner(BaseArchiveScanner):
     def _read_symlink_target(self, archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> str:
         """Read a symlink target with a hard cap to avoid materializing large archive members."""
         target_bytes = bytearray()
-        with archive.open(info) as entry:
+        with open_member(archive, info, self.MAX_SYMLINK_TARGET_BYTES + 1) as entry:
             while True:
                 chunk = entry.read(4096)
                 if not chunk:
@@ -1513,6 +1647,11 @@ class ZipScanner(BaseArchiveScanner):
             )
             return False, True
 
+        # Retain traversal evidence above, but never read an unsupported
+        # member, including when validating a symlink target.
+        if not zip_member_has_bounded_decoder(info):
+            return False, False
+
         is_symlink = info.create_system in _UNIX_MODE_ZIP_CREATOR_SYSTEMS and stat.S_ISLNK(info.external_attr >> 16)
         if is_symlink:
             if self._is_known_unreadable_archive_entry(info):
@@ -1655,6 +1794,12 @@ class ZipScanner(BaseArchiveScanner):
                     self.max_central_directory_size,
                 )
             except _InvalidZipDirectory as exc:
+                if isinstance(exc, _PrefixedCheckpoint) and exc.prefix_size:
+                    # Preserve independent pickle evidence without trusting the
+                    # rejected directory or reading any member contents.
+                    opened_archive_handle.seek(0)
+                    prefix = opened_archive_handle.read(min(exc.prefix_size, 64 * 1024))
+                    self._scan_pickle_prefix(path, result, io.BytesIO(prefix), len(prefix))
                 return self._preflight_rejection_result(path, result=result, error=exc)
 
             preflight_entry_count = None
@@ -1676,26 +1821,9 @@ class ZipScanner(BaseArchiveScanner):
             # Check number of entries
             entry_count = len(entries)
             if preflight_entry_count is not None and entry_count != preflight_entry_count:
-                result.add_check(
-                    name="ZIP Central Directory Preflight",
-                    passed=False,
-                    message=(
-                        "ZIP central directory changed between preflight and parsing "
-                        f"({preflight_entry_count} != {entry_count})"
-                    ),
-                    severity=IssueSeverity.INFO,
-                    rule_code="S902",
-                    location=path,
-                    details={
-                        "preflight_entries": preflight_entry_count,
-                        "parsed_entries": entry_count,
-                        "analysis_incomplete": True,
-                        "scan_outcome_reason": "zip_analysis_incomplete",
-                    },
+                return self._preflight_rejection_result(
+                    path, result=result, error=_ZipEntryCountMismatch(preflight_entry_count, entry_count)
                 )
-                mark_archive_scan_incomplete(result, "zip_analysis_incomplete")
-                result.finish(success=False)
-                return result
             too_many_entries = entry_count > self.max_entries
             self._add_entry_count_limit_check(
                 result,
@@ -1712,6 +1840,27 @@ class ZipScanner(BaseArchiveScanner):
                 mark_archive_scan_incomplete(result, "zip_analysis_incomplete")
                 result.finish(success=False)
                 return result
+
+            try:
+                _validate_parsed_members(entries, require_bounded_decoder=False)
+            except _InvalidZipDirectory as exc:
+                return self._preflight_rejection_result(path, result=result, error=exc)
+            prefix_size = min((info.header_offset for info in entries), default=z.start_dir)
+            if prefix_size > 0:
+                self._scan_pickle_prefix(path, result, opened_archive_handle, prefix_size)
+
+            unsupported = sum(not zip_member_has_bounded_decoder(info) for info in entries)
+            if unsupported:
+                scan_complete = False
+                result.add_check(
+                    name="ZIP Member Analysis Coverage",
+                    passed=False,
+                    message=f"Skipped {unsupported} ZIP members with unsupported compression methods",
+                    severity=IssueSeverity.INFO,
+                    rule_code="S902",
+                    location=path,
+                    details={"analysis_incomplete": True, "skipped_member_count": unsupported},
+                )
 
             temp_base = os.path.join(tempfile.gettempdir(), "extract")
             extractable_entries: list[zipfile.ZipInfo] = []
@@ -1835,7 +1984,7 @@ class ZipScanner(BaseArchiveScanner):
                         total_size_limit: int = max_total_uncompressed_size,
                     ) -> int:
                         copied_size = 0
-                        with archive.open(entry_info) as entry:
+                        with open_member(archive, entry_info, entry_size_limit) as entry:
                             while True:
                                 chunk = entry.read(ARCHIVE_MEMBER_COPY_CHUNK_BYTES)
                                 if not chunk:
@@ -2136,6 +2285,7 @@ def _open_preflighted_zip_handle(
     config: dict[str, Any] | None = None,
     *,
     require_zip: bool = True,
+    legacy_result: ScanResult | None = None,
 ) -> Iterator[tuple[BinaryIO, int | None]]:
     """Yield the descriptor and bounded ZIP entry count, or None for non-ZIP data."""
     scanner = ZipScanner(config=config)
@@ -2147,6 +2297,20 @@ def _open_preflighted_zip_handle(
                 scanner.max_entries,
                 scanner.max_central_directory_size,
             )
+        except _PrefixedCheckpoint as exc:
+            # A legacy PyTorch prefix must not suppress warnings from the
+            # following ZIP. Only the direct scanner may gather diagnostics.
+            # The file still fails preflight even if this view scans clean.
+            if legacy_result is not None:
+                from .pickle_scanner import _matches_legacy_pytorch_preamble
+
+                handle.seek(0)
+                if _matches_legacy_pytorch_preamble(handle.read(64)):
+                    handle.seek(0)
+                    yield handle, exc.entry_count
+            raise ZipPreflightRejected(
+                scanner._preflight_rejection_result(path_text, result=legacy_result, error=exc)
+            ) from exc
         except _InvalidZipDirectory as exc:
             if not require_zip:
                 handle.seek(0)
@@ -2202,7 +2366,27 @@ def open_preflighted_zip_handle(
 def open_preflighted_zip(
     path: str | os.PathLike[str],
     config: dict[str, Any] | None = None,
+    *,
+    _legacy_result: ScanResult | None = None,
 ) -> Iterator[zipfile.ZipFile]:
     """Construct ``ZipFile`` only after preflighting the same open descriptor."""
-    with open_preflighted_zip_handle(path, config) as handle, zipfile.ZipFile(handle, "r") as archive:
+    with (
+        _open_preflighted_zip_handle(path, config, legacy_result=_legacy_result) as (handle, _entry_count),
+        zipfile.ZipFile(handle, "r") as archive,
+    ):
+        try:
+            # The direct PyTorch scan checks codec support per member before
+            # any payload read. Other callers require the entire archive to
+            # be readable. Always validate names across the full directory.
+            _validate_parsed_members(archive.infolist(), require_bounded_decoder=_legacy_result is None)
+        except _InvalidZipDirectory as exc:
+            raise ZipPreflightRejected(
+                ZipScanner(config=config)._preflight_rejection_result(os.fspath(path), error=exc)
+            ) from exc
+        if _legacy_result is not None:
+            # The direct PyTorch scanner accepts layouts without the usual
+            # checkpoint markers. Their prefix may still be a pickle.
+            prefix_size = min((info.header_offset for info in archive.infolist()), default=archive.start_dir)
+            if prefix_size > 0:
+                ZipScanner(config=config)._scan_pickle_prefix(os.fspath(path), _legacy_result, handle, prefix_size)
         yield archive
