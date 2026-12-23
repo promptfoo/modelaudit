@@ -13,7 +13,7 @@ def _verdict(module: str, name: str) -> SafetyVerdict:
     return report.verdict
 
 
-@pytest.mark.parametrize("dependency", ["__future__", "decimal"])
+@pytest.mark.parametrize("dependency", ["__future__", "numbers"])
 def test_inert_import_checks_direct_dependencies(
     dependency: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

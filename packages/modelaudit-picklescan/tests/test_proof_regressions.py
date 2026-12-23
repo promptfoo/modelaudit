@@ -1,5 +1,6 @@
 import base64
 import zipfile
+from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import patch
 
@@ -272,8 +273,13 @@ def test_numpy_proof_normalizes_boolean_memo_operands(slot: int, benign: bool) -
     # Trust depends on installed NumPy. Equivalent operands must produce the
     # same enriched verdict, and an unsafe shape must never lose its warning.
     report = scan_bytes(padded)
-    assert report.status == ScanStatus.COMPLETE
-    assert report.verdict == scan_bytes(canonical).verdict
+    control = scan_bytes(canonical)
+    assert (report.status, report.verdict) == (control.status, control.verdict)
+    if find_spec("numpy") is None:
+        assert report.status == ScanStatus.INCONCLUSIVE
+        assert any(n.code == "call_graph_source_unavailable" for n in report.notices)
+    else:
+        assert report.status == ScanStatus.COMPLETE
     if not benign:
         assert report.verdict != SafetyVerdict.CLEAN
         assert any(f.rule_code == "NON_ALLOWLISTED_GLOBAL" for f in report.findings)

@@ -301,3 +301,31 @@ def test_validation_rejects_compiler_expansion(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(_source_parser, "MAX_FINALLY_EXPANSION", 1)
     with pytest.raises(ValueError, match="finalizer expansion"):
         _source_parser._validate("try: pass\nfinally: x = 42", "test.py")
+
+
+def test_skippable_imports_do_not_consume_call_graph_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    from modelaudit_picklescan import call_graph
+
+    monkeypatch.setattr(call_graph, "_MAX_IMPORT_REFERENCES", 1)
+    monkeypatch.setattr(
+        call_graph, "_is_skippable_torch_extension_global_reference", lambda module, name: module == "torch"
+    )
+    target = {"module": "helper", "name": "nested.func"}
+    references = [{"module": "torch", "name": "Tensor"}, target]
+    assert not call_graph.has_unanalyzed_call_graph_import_references(references)
+    assert call_graph._iter_call_graph_references(references, (), set()) == (target,)
+    assert call_graph.has_unanalyzed_call_graph_import_references(
+        [*references, {**target, "literal_dotted_import": True}]
+    )
+
+
+def test_parser_checks_process_argument_decoder_before_launch(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("untrusted decoder reached process launch")
+
+    monkeypatch.setattr(os, "fsdecode", unexpected)
+    monkeypatch.setattr(subprocess, "Popen", unexpected)
+    with pytest.raises(ValueError, match="decoder"):
+        _source_parser.parse("pass", "probe.py")
