@@ -10734,6 +10734,37 @@ class TestJITScriptDetector:
         assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
         assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, {"jit_unresolved_property"})
 
+    def test_nonlocal_write_is_visible_only_to_the_getter_sharing_its_cell(self) -> None:
+        setup = "def outer():\n cb=eval\n class Box:\n  @property\n  def child(self):return cb\n cb=len\n"
+        run = " def run():nonlocal cb;cb=VALUE;return Box().child('1')\n return run()"
+        source = setup + run + "\nouter()"
+        assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, {"jit_unresolved_method"})
+        assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
+        other_cell = setup + " def nested(cb):\n" + indent(run, " ") + "\n return nested(len)\nouter()"
+        assert _analyze_aliases(other_cell.replace("VALUE", "eval")) == (set(), set())
+
+    @pytest.mark.parametrize(("before", "after"), [("len", "eval"), ("eval", "len")])
+    def test_saved_bound_method_publishes_live_global_effect(self, before: str, after: str) -> None:
+        source = f"cb={before}\nclass C:\n def change(self):global cb;cb={after}\nf=C().change\nf()\ncb('1')"
+        assert _analyze_aliases(source) == ({"eval"} if after == "eval" else set(), set())
+
+    @pytest.mark.parametrize("override", ["alias=b;alias.change=lambda:None", "vars(b)['change']=lambda:None"])
+    def test_method_summary_cannot_clear_evidence_after_override(self, override: str) -> None:
+        setup = "cb=eval\nclass C:\n def change(self):global cb;cb=len\nb=C()\n"
+        use = "f=b.change\nf()\ncb('1')"
+        assert _analyze_aliases(setup + use) == (set(), set())
+        assert _analyze_aliases(setup + override + "\n" + use) == ({"eval"}, {"jit_unresolved_property"})
+
+    def test_constructor_effects_require_actual_construction(self) -> None:
+        setup = (
+            "q=[len]\nclass Box:\n @property\n def child(self):return q\nh=Box()\n"
+            "class Other:\n def __init__(self):h.child[0]=eval\n"
+        )
+        assert _analyze_aliases(setup + "q[0]('1')") == (set(), set())
+        assert _analyze_aliases(setup + "Other();q[0]('1')") == ({"eval"}, set())
+        skipped = "q=[eval]\nclass C:\n def __new__(cls):return 0\n def __init__(self):q[0]=len\nC()\nq[0]('1')"
+        assert "eval" in _analyze_aliases(skipped)[0]
+
     def test_getter_requires_positive_field_provenance(self) -> None:
         source = (
             "class Holder:cb=eval\nh=Holder()\nclass Box:\n @property\n def child(self):return h.cb\n"

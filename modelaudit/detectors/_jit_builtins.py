@@ -482,7 +482,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._module: ast.Module | None = None
         self._method_aliases: dict[_Method, dict[tuple[str, ...], str]] = {}
         self._reachable_functions: set[str] = set()
-        self._nonlocal_names: dict[int, set[str]] = {}
         self._changed_cells: dict[int, set[str]] = {}
         self._function_exposures: dict[str, set[str]] = {}
         self._checking_methods = False
@@ -497,6 +496,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._possible_field_calls: set[str] = set()
         self._overwritten_field: ast.Attribute | None = None
         self.global_name_scopes: list[set[str]] = [set()]
+        self._nonlocal_names: dict[int, dict[str, int]] = {}
+        self._cell_owners: dict[ast.AST, dict[str, int]] = {}
         self.next_container_identity = 1
         self.mutable_sequence_identities: set[int] = set()
         self._instance_identities: set[int] = set()
@@ -567,11 +568,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if node in self._declared_methods[i]:
                 self._method_scopes[-1] = (i, len(self._declared_methods) - 1)
                 break
-        if bindings.nonlocal_names:
-            self._nonlocal_names[len(self.scope_kinds) - 1] = bindings.nonlocal_names
         if bindings.global_names and self.scope_kinds[-2] == "class":
             self._method_globals[node] = bindings.global_names
         self.global_name_scopes[-1].update(bindings.global_names)
+        if bindings.nonlocal_names:
+            if call is None:
+                # Capture the lexical owner before a caller can shadow the cell.
+                owners = {}
+                for name in bindings.nonlocal_names:
+                    index = next(self._visible_scope_indexes(name), -1)
+                    owners[name] = self._nonlocal_names.get(index, {}).get(name, index)
+                self._cell_owners[node] = owners
+            self._nonlocal_names[len(self.scope_kinds) - 1] = self._cell_owners.get(node, {})
         for name in bindings.local_names:
             self._bind_name(name, None, defined=False)
         arguments = node.args
@@ -626,6 +634,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.attribute_function_names.pop()
         self.scope_kinds.pop()
         self.global_name_scopes.pop()
+        self._nonlocal_names.pop(len(self.scope_kinds), None)
 
     def _visible_scope_indexes(self, name: str, *, attributes: bool = False) -> Iterator[int]:
         """Look up names and their attributes in the same lexical environment."""
@@ -644,7 +653,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             # An intervening caller may write fields on an enclosing object.
             # Ignore those fields only when the caller shadows the owner.
             bound = root in self.alias_scopes[index]
-            if bound and parent < index < method:
+            if bound and parent < index < method and self._nonlocal_names.get(index, {}).get(root) != parent:
                 continue
             if attributes:
                 yield index
@@ -975,9 +984,21 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     return summary
             attribute_key = self._attribute_alias_key(node)
             if attribute_key is not None:
-                return self._lookup_function_summary(self._attribute_function_name(attribute_key))[
-                    1
-                ] or self._explicit_function(node)
+                summary = self._lookup_function_summary(self._attribute_function_name(attribute_key))[1]
+                if summary and any(fid in self._method_writes for fid, _ in summary[2]):
+                    # A copied slot summary may predate a write through another
+                    # alias. Check when selecting, so already saved methods survive.
+                    instance = self._lookup_container_identity(attribute_key[0])
+                    markers = self.container_identity_scopes[0]
+                    if (
+                        f"<escaped-instance:{instance}>" in markers
+                        or f"<overridden:{instance}:{node.attr}>" in markers
+                        or any(f"method:{fid}" in self._replaced_properties for fid, _ in summary[2])
+                    ):
+                        if self.limits is not None:
+                            self.limits.add(_UNRESOLVED_PROPERTY_REASON)
+                        return None
+                return summary or self._explicit_function(node)
         if isinstance(node, ast.Subscript):
             key_resolved, key = self._constant_container_key(node.slice)
             if key_resolved:
@@ -3362,9 +3383,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._shadowed_builtins.add(name)
         scope = scope_index % len(self.scope_kinds)
         classes = self._late_methods.get(scope)
-        nonlocal_write = name in self._nonlocal_names.get(scope, ())
+        cell = self._nonlocal_names.get(scope, {}).get(name)
         global_write = name in self.global_name_scopes[scope] and bool(self._definition_scopes)
-        if classes or nonlocal_write or global_write:
+        if classes or cell is not None or global_write:
             # Removing a module shadow exposes the implicit builtin again.
             helper = name if not defined and (scope == 0 or global_write) else builtin_helper
             resolver: str | frozenset[str] | None = builtin or resolver_marker or callback_invoker or operator_helper
@@ -3375,7 +3396,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             elif constant_strings:
                 resolver = frozenset(self.dangerous_builtins & constant_strings) or resolver
             slots = container_aliases or {}
-            if (nonlocal_write or global_write) and (
+            if (cell is not None or global_write) and (
                 resolver
                 or (self._reserve_index_work(len(slots)) and not self.dangerous_builtins.isdisjoint(slots.values()))
             ):
@@ -3383,11 +3404,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     # Record intermediate writes, even if this method restores
                     # a harmless binding after calling another method.
                     self._definition_scopes[-1].exposed_globals.add(name)
-                else:
-                    for i in range(scope - 1, 0, -1):
-                        if self.scope_kinds[i] == "function" and name in self.alias_scopes[i]:
-                            self._changed_cells.setdefault(i, set()).add(name)
-                            break
+                elif cell is not None and 0 < cell < scope:
+                    self._changed_cells.setdefault(cell, set()).add(name)
+                elif self.limits is not None:
+                    self.limits.add(_UNRESOLVED_METHOD_REASON)
             if classes:
                 writes = self._late_writes.setdefault(scope, {})
                 previous = writes.get(name)
@@ -4100,7 +4120,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             identity is None
             and isinstance(value, ast.Call)
             and self._is_class_name(value.func)
-            and (slots or any(fid.startswith("property:") for method in methods.values() for fid, _ in method[2]))
+            and (
+                slots
+                or any(
+                    fid.startswith("property:") or fid in self._method_writes
+                    for method in methods.values()
+                    for fid, _ in method[2]
+                )
+            )
         ):
             # Instances can share the same list while owning independent attributes.
             identity = self._new_container_identity()
@@ -5504,11 +5531,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 else:
                     terminal = self._visit_statements(function_node.body)
                     returned = terminal.value if isinstance(terminal, ast.Return) else None
-                if function_id in self._declared_writers or (
-                    isinstance(node.func, ast.Attribute) and not self._explicit_function(node.func)
-                ):
-                    self._guard_method_writes(function_id)
-                elif not deferred:
+                if not deferred:
                     # Indirection may retain only the callee identity. Publish
                     # live writes within each variant, before joining states.
                     for name in self.global_name_scopes[-1]:
@@ -5525,6 +5548,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                             self._remove_name_binding(name, scope_index=0)
                         else:
                             self._apply_binding(name, self._binding_from_name(name, -1), scope_index=0)
+                if function_id in self._declared_writers or (
+                    isinstance(node.func, ast.Attribute) and not self._explicit_function(node.func)
+                ):
+                    self._guard_method_writes(function_id)
                 owner = returned.func if isinstance(returned, ast.Call) else returned
                 if (
                     self.limits is not None
@@ -5727,6 +5754,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _invalidate_getters(self, summary: _FunctionAliasSummary) -> None:
         for fid, _ in summary[2]:
+            if fid in self._method_writes:
+                self._replaced_properties[f"method:{fid}"] = None
             if fid.startswith("property:"):
                 self._replaced_properties[fid] = None
             elif (
@@ -5769,6 +5798,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if not self._snapshot_definition_write(instance):
             return
         inferred = any(f"<receiver:{instance}>" in names for names in self.container_identity_scopes)
+        self.container_identity_scopes[0][f"<overridden:{instance}:{attr}>"] = None
         for scope, name in self._aliases_of(instance):
             slot = self._attribute_container_name((name, attr))
             if slot not in self.container_identity_scopes[scope]:
@@ -5795,6 +5825,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             methods = self._resolve_attribute_function_summaries(call.func)
         default_bindings = self._argument_default_bindings(constructor.args)
         self._push_function_scope(constructor, default_bindings, call=call, positional_offset=1)
+        speculative = call is None or ("__new__",) in methods
+        if speculative:
+            self._start_definition()
         try:
             # Helpers receive an instance even when summarizing the class
             # definition. They must not mistake a slot write for a class edit.
@@ -5826,7 +5859,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 saved.instance_slots = self._instance_slots(ast.Name(id=receiver_name, ctx=ast.Load()))
             return attribute_aliases, container_aliases
         finally:
-            self._pop_scope()
+            if speculative:
+                # A custom allocator can skip initialization. Preserve live
+                # aliases and report any speculative external writes.
+                if call and self._definition_scopes[-1].state and self.limits is not None:
+                    self.limits.add(_UNRESOLVED_PROPERTY_REASON)
+                self._finish_definition()
+            else:
+                self._pop_scope()
 
     def _constructor_call_instance_bindings(self, node: ast.Call) -> _InstanceBindings:
         cached = self._evaluated_calls[-1].get(node)
@@ -5909,7 +5949,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         scope = len(self.scope_kinds) - 1
         classes = self._late_methods.pop(scope, ())
         writes = self._late_writes.pop(scope, {})
-        self._nonlocal_names.pop(scope, None)
         changed_cells = self._changed_cells.pop(scope, set())
         if not scope:
             changed_cells.update(
@@ -7331,6 +7370,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     offset
                     and not fid.startswith(("property:", "wrapped_property:"))
                     and not self._read_only_getter(fid)
+                    and id(self.function_nodes.get(fid)) not in self._fixed_writes
                     for fid, offset in summary[2]
                 ):
                     self._invalidate_instance_slots(owner)
@@ -8121,6 +8161,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._analyze_function_call(node)
         if self._is_class_name(node.func) and len(self._resolving_arguments) < self._MAX_CALL_DEPTH:
             self._call_arguments(node)
+            # Construction can mutate live aliases even when the instance is discarded.
+            if len(self.scope_kinds) < self._MAX_CALL_DEPTH:
+                self._constructor_call_instance_bindings(node)
+            else:
+                self._report_work_limit()
         elif invoker in {"map", "filter", "functools.reduce"} and len(node.args) >= 2:
             if self._analyze_eager_callback_calls(node, invoker):
                 unknown = False
