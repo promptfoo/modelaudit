@@ -312,7 +312,9 @@ def _create_results(
                     "uriBaseId": "%SRCROOT%",
                 }
             }
-            if issue.details and "line" in issue.details:
+            # The line of an archive member is not a line of the archive.
+            in_member = issue.location.startswith(f"{source_path}:")
+            if issue.details and "line" in issue.details and not in_member:
                 physical["region"] = {
                     "startLine": issue.details.get("line", 1),
                     "startColumn": issue.details.get("column", 1),
@@ -384,9 +386,13 @@ def _with_combined_locations(result: dict[str, Any]) -> dict[str, Any]:
     for location in result["locations"]:
         if "logicalLocations" in location:
             (name,) = location["logicalLocations"]
-            physical = location["physicalLocation"]
-            artifact = {**physical["artifactLocation"], "uri": _quote_identifier(name["fullyQualifiedName"])}
-            location = {"physicalLocation": {**physical, "artifactLocation": artifact}}
+            physical = dict(location["physicalLocation"])
+            uri = _quote_identifier(name["fullyQualifiedName"])
+            physical["artifactLocation"] = {**physical["artifactLocation"], "uri": uri}
+            properties = result.get("properties", {})
+            if "line" in properties:
+                physical["region"] = {"startLine": properties["line"], "startColumn": properties.get("column", 1)}
+            location = {"physicalLocation": physical}
         locations.append(location)
     return {**result, "locations": locations}
 
@@ -394,35 +400,36 @@ def _with_combined_locations(result: dict[str, Any]) -> dict[str, Any]:
 def _annotate_baseline(results: list[dict[str, Any]], issues: list[Issue], baseline: SarifBaseline) -> None:
     """Reserve identical occurrences before pairing remaining results as updates."""
     exact = Counter(baseline)
-    known = {identity for _, identity in baseline}
     pending = []
     for result, issue in zip(results, issues, strict=True):
         content = _JSON_VALUE_ADAPTER.dump_python(result, mode="json")
-        key = result_key(content)
-        if key[1] not in known:
-            key = result_key(_with_combined_locations(content))
-        if exact[key]:
-            result["baselineState"] = "unchanged"
-            exact[key] -= 1
+        keys = [result_key(content), result_key(_with_combined_locations(content))]
+        for key in keys:
+            if exact[key]:
+                result["baselineState"] = "unchanged"
+                exact[key] -= 1
+                break
         else:
-            pending.append((result, issue, key[1]))
+            pending.append((result, issue, [identity for _, identity in keys]))
 
     remaining = Counter(identity for _, identity in exact.elements())
     prior_levels = {key[:3] for key in remaining}
-    for result, issue, identity in pending:
-        rule, locations, level, _ = identity
-        if not remaining[identity]:
-            # Existing reports hash severity into the fingerprint. Check the prior
-            # level using only the current issue's producer-derived identity.
-            for severity in IssueSeverity:
-                prior, _ = _sarif_severity(severity)
-                if prior != level and (rule, locations, prior) in prior_levels:
-                    identity = (rule, locations, prior, _fingerprint(issue, finding_identity(issue), severity))
-                    if remaining[identity]:
-                        break
-        if remaining[identity]:
-            result["baselineState"] = "updated"
-            remaining[identity] -= 1
+    for result, issue, identities in pending:
+        for identity in identities:
+            rule, locations, level, _ = identity
+            if not remaining[identity]:
+                # Existing reports hash severity into the fingerprint. Check the prior
+                # level using only the current issue's producer-derived identity.
+                for severity in IssueSeverity:
+                    prior, _ = _sarif_severity(severity)
+                    if prior != level and (rule, locations, prior) in prior_levels:
+                        identity = (rule, locations, prior, _fingerprint(issue, finding_identity(issue), severity))
+                        if remaining[identity]:
+                            break
+            if remaining[identity]:
+                result["baselineState"] = "updated"
+                remaining[identity] -= 1
+                break
 
 
 def _create_artifacts(

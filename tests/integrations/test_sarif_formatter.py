@@ -642,6 +642,57 @@ def test_baseline_with_the_full_location_as_uri_still_matches(
     assert [finding["baselineState"] for finding in compared["runs"][0]["results"]] == [state]
 
 
+def test_severity_change_inside_a_file_is_updated(tmp_path: Path) -> None:
+    result = create_initial_audit_result()
+    result.assets = [AssetModel(path="model.pkl", type="pickle")]
+    issue = Issue(message="Unsafe import", severity=IssueSeverity.CRITICAL, location="model.pkl (pos 4)")
+    result.issues = [issue]
+    baseline = tmp_path / "prior.sarif"
+    baseline.write_text(format_sarif_output(result, []))
+
+    issue.severity = IssueSeverity.WARNING
+    compared = json.loads(format_sarif_output(result, [], baseline=load_sarif_baseline(baseline)))
+
+    assert [finding["baselineState"] for finding in compared["runs"][0]["results"]] == ["updated"]
+
+
+@pytest.mark.parametrize(
+    ("severity", "state"), [(IssueSeverity.CRITICAL, "unchanged"), (IssueSeverity.WARNING, "updated")]
+)
+def test_line_of_an_archive_member_is_not_a_region_of_the_archive(
+    tmp_path: Path, severity: IssueSeverity, state: str
+) -> None:
+    result = create_initial_audit_result()
+    result.assets = [AssetModel(path="bundle.zip", type="zip")]
+    issue = Issue(
+        message="Git clone",
+        severity=IssueSeverity.CRITICAL,
+        location="bundle.zip:model_card.md",
+        details={"line": 1000, "column": 11},
+    )
+    result.issues = [issue]
+    report = json.loads(format_sarif_output(result, []))
+    (finding,) = report["runs"][0]["results"]
+    (location,) = finding["locations"]
+    assert location["physicalLocation"] == {"artifactLocation": {"uri": "bundle.zip", "uriBaseId": "%SRCROOT%"}}
+    assert (finding["properties"]["line"], finding["properties"]["column"]) == (1000, 11)
+
+    # Older reports had the member in the URI and its line as the region.
+    finding["locations"] = [
+        {
+            "physicalLocation": {
+                "artifactLocation": {"uri": "bundle.zip%3Amodel_card.md", "uriBaseId": "%SRCROOT%"},
+                "region": {"startLine": 1000, "startColumn": 11},
+            }
+        }
+    ]
+    baseline = tmp_path / "older.sarif"
+    baseline.write_text(json.dumps(report))
+    issue.severity = severity
+    compared = json.loads(format_sarif_output(result, [], baseline=load_sarif_baseline(baseline)))
+    assert [row["baselineState"] for row in compared["runs"][0]["results"]] == [state]
+
+
 @pytest.mark.parametrize(
     ("location", "source"),
     [
