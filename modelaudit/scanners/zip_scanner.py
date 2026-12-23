@@ -132,6 +132,22 @@ def zip_member_has_bounded_decoder(info: zipfile.ZipInfo) -> bool:
     return info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
 
 
+def _has_checkpoint_container(handle: BinaryIO, file_size: int) -> bool:
+    """Keep recognized non-pickle polyglots eligible for member inspection."""
+    handle.seek(0)
+    magic = handle.read(4)
+    if magic == b"\x7fELF":
+        return True
+    # SentencePiece ModelProto field tags cannot start a pickle. Confirm
+    # ownership on this same handle before accepting the embedded ZIP.
+    if not magic or magic[0] not in (10, 18, 26, 34, 42):
+        return False
+    from ..utils.file.detection import _classify_sentencepiece_model_proto_stream
+
+    handle.seek(0)
+    return _classify_sentencepiece_model_proto_stream(handle, file_size) == "strong"
+
+
 def _validate_parsed_members(entries: list[zipfile.ZipInfo], *, require_bounded_decoder: bool = True) -> None:
     """Check the exact ZipInfo objects used for decoding, even after preflight."""
     if has_name_collision(entries):
@@ -735,17 +751,17 @@ class ZipScanner(BaseArchiveScanner):
                     comment_size = int.from_bytes(header[32:34], "little")
                     if name_size and 46 + name_size + extra_size + comment_size <= metadata.directory_size:
                         raise _InvalidZipDirectory("Conflicting ZIP directory offsets", routing_evidence=True)
-            if any(entry.filename.rsplit(b"/", 1)[-1] == b"data.pkl" for entry in entries) and any(
-                entry.filename.rsplit(b"/", 1)[-1] in {b"version", b"byteorder"}
-                or b"/data/" in entry.filename
-                or entry.filename.startswith(b"data/")
-                for entry in entries
-            ):
-                handle.seek(0)
-                # ELF cannot be an initial pickle opcode. Preserve executable
-                # polyglot routing after ruling out competing directories.
-                if handle.read(4) != b"\x7fELF":
+            has_pickle = has_marker = False
+            for entry in entries:
+                # Recognize checkpoint markers under either separator. Storage
+                # trust still requires the original canonical spelling.
+                name = entry.filename.replace(b"\\", b"/")
+                leaf = name.rsplit(b"/", 1)[-1]
+                has_pickle |= leaf == b"data.pkl"
+                has_marker |= leaf in (b"version", b"byteorder") or b"/data/" in name or name.startswith(b"data/")
+                if has_pickle and has_marker:
                     checkpoint_prefix_size = layouts[0].offset
+                    break
             # A launcher can resemble a local header. Look for a preceding
             # archive even if the selected directory has no checkpoint markers.
             handle.seek(0)
@@ -1245,7 +1261,7 @@ class ZipScanner(BaseArchiveScanner):
                 if handle.read(4) == _ZIP_LOCAL_FILE_HEADER_SIGNATURE:
                     raise _InvalidZipDirectory("Empty ZIP directory hides local entries", routing_evidence=True)
             entry_count, exceeds_limit, checkpoint_prefix_size = valid_preflight
-            if checkpoint_prefix_size is not None:
+            if checkpoint_prefix_size is not None and not _has_checkpoint_container(handle, file_size):
                 raise _PrefixedCheckpoint(entry_count, checkpoint_prefix_size)
             return entry_count, exceeds_limit
         if size_limit_error is not None:

@@ -1323,11 +1323,11 @@ fn encoded_pickle_kind_at(value: &str, index: usize) -> Option<&'static str> {
     {
         return None;
     }
-    let normalized_base64_token =
-        normalize_base64_literal(probe, MIN_GENERAL_ENCODED_LITERAL_CHARS, probe.len());
     let is_short_base64_candidate = base64_data_len < MIN_GENERAL_ENCODED_LITERAL_CHARS
         && (!starts_base64_token
-            || normalized_base64_token.len() < MIN_GENERAL_ENCODED_LITERAL_CHARS);
+            || normalize_base64_literal(probe, MIN_GENERAL_ENCODED_LITERAL_CHARS, probe.len())
+                .len()
+                < MIN_GENERAL_ENCODED_LITERAL_CHARS);
     let base64_has_pickle_prefix = if is_short_base64_candidate {
         (starts_base64_token
             || base64_token.ends_with('=')
@@ -1820,6 +1820,21 @@ fn base64_prefix_has_pickle_prefix_with_probe_chars(
 }
 
 fn base64_prefix_has_nested_probe_prefix(value: &str, max_input_bytes: usize) -> bool {
+    // Interior probes require a viable opcode at decoded offset zero.
+    // Strict and lenient decoders agree on two leading alphabet characters.
+    if let [a, b, ..] = value.as_bytes() {
+        if let (Some(a), Some(b)) = (base64_value(*a), base64_value(*b)) {
+            let opcode = (a << 2) | (b >> 4);
+            // NEWOBJ(_EX) needs a nonempty stack. For 8-byte lengths the
+            // high nibble of the first length byte alone may exceed the probe.
+            if matches!(opcode, 0x81 | 0x92)
+                || (matches!(opcode, 0x8d | 0x8e | 0x96)
+                    && usize::from(b << 4) > ENCODED_LITERAL_PROBE_CHARS)
+            {
+                return false;
+            }
+        }
+    }
     base64_literal_candidates(value, ENCODED_LITERAL_PROBE_CHARS, max_input_bytes).any(|prefix| {
         decode_base64_candidate(prefix.text())
             .is_some_and(|decoded| has_nested_probe_prefix(&decoded))
@@ -2270,6 +2285,24 @@ mod tests {
     }
 
     const TEST_MAX_NESTED_PICKLE_BYTES: usize = 2 * 1024 * 1024;
+
+    #[test]
+    fn base64_interior_probe_keeps_viable_length_prefixed_payloads() {
+        for opcode in [0x8d, 0x8e, 0x96] {
+            let mut data = vec![opcode];
+            data.extend(16_u64.to_le_bytes());
+            data.extend([b'x'; 16]);
+            data.extend(b"Q.");
+            let mut token = encode_base64_for_test(&data);
+            assert!(base64_prefix_has_nested_probe_prefix(&token, token.len()));
+            token.insert(2, '!');
+            assert!(base64_prefix_has_nested_probe_prefix(&token, token.len()));
+        }
+        // A token boundary still probes subsequent decoded offsets.
+        let token = encode_base64_for_test(b"\x92\x80\x04N.");
+        assert!(!base64_prefix_has_nested_probe_prefix(&token, token.len()));
+        assert!(base64_prefix_has_pickle_prefix(&token));
+    }
 
     #[test]
     fn base64_tokens_preserve_origin_and_bounds() {

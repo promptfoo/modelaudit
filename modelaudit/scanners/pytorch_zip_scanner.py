@@ -7445,7 +7445,7 @@ class PyTorchZipScanner(BaseScanner):
         entries_by_name: dict[str, list[zipfile.ZipInfo]] = {}
         for entry in safe_entries:
             name = self._get_zip_member_name(entry)
-            if not entry.is_dir() and self._is_canonical_pytorch_zip_member_name(name):
+            if not entry.is_dir() and name == entry.orig_filename and self._is_canonical_pytorch_zip_member_name(name):
                 entries_by_name.setdefault(name, []).append(entry)
 
         # Preserve blob order independently for cross-root tensor size findings.

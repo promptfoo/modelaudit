@@ -45,8 +45,9 @@ def test_direct_pytorch_analyses_prefix_without_complete_markers(tmp_path: Path,
 
 @pytest.mark.parametrize("absolute", [False, True])
 @pytest.mark.parametrize("dangerous", [False, True])
+@pytest.mark.parametrize("separator", [b"/", b"\\"])
 def test_rejected_checkpoint_preserves_only_prefix_evidence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, absolute: bool, dangerous: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, absolute: bool, dangerous: bool, separator: bytes
 ) -> None:
     from modelaudit.scanners.zip_scanner import ZipScanner
 
@@ -58,8 +59,9 @@ def test_rejected_checkpoint_preserves_only_prefix_evidence(
         with zipfile.ZipFile(handle, "w") as archive:
             archive.writestr("m/version", b"3\n")
             archive.writestr("m/data.pkl", _CALL)
-    if not absolute:
-        path.write_bytes(prefix + path.read_bytes())
+    # Change both on-disk headers since ZipInfo normalizes separators on Windows.
+    records = path.read_bytes().replace(b"m/", b"m" + separator)
+    path.write_bytes(records if absolute else prefix + records)
 
     def deny(*args: object, **kwargs: object) -> None:
         pytest.fail("rejected archive reached a member read")
