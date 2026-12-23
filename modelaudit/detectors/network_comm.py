@@ -4531,6 +4531,17 @@ def _cloud_url(prefix: bytes) -> re.Pattern[bytes]:
     return re.compile(prefix + rb"(?:/[^\s\"'<>]*)?", re.IGNORECASE)
 
 
+def _parser_failure() -> dict[str, Any]:
+    return {
+        "type": "detector_finding_limit",
+        "detector": "network_communication",
+        "severity": "INFO",
+        "analysis_incomplete": True,
+        "message": "Isolated model text parser unavailable",
+        "context": "",
+    }
+
+
 class NetworkCommDetector:
     """Detector for network communication patterns in model files."""
 
@@ -4865,16 +4876,7 @@ class NetworkCommDetector:
         if "custom_blacklist" in self.config:
             self.blacklisted_domains.extend(_to_lower_bytes(d) for d in self.config["custom_blacklist"])
 
-    @bounded_detector(
-        lambda: {
-            "type": "detector_finding_limit",
-            "detector": "network_communication",
-            "severity": "INFO",
-            "analysis_incomplete": True,
-            "message": "Isolated model text parser unavailable",
-            "context": "",
-        }
-    )
+    @bounded_detector(_parser_failure)
     def scan(
         self,
         data: bytes,

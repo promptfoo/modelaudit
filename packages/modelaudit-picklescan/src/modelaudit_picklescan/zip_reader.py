@@ -61,6 +61,56 @@ def has_name_collision(entries: list[zipfile.ZipInfo]) -> bool:
     return False
 
 
+def zip64_extra_field(extra: bytes) -> bytes | None:
+    offset = 0
+    while offset + 4 <= len(extra):
+        tag, length = struct.unpack_from("<HH", extra, offset)
+        offset += 4
+        if offset + length > len(extra):
+            raise zipfile.BadZipFile("Incomplete ZIP extra field")
+        if tag == 1:
+            return extra[offset : offset + length]
+        offset += length
+    return None
+
+
+def local_sizes(header: bytes, extra: bytes) -> tuple[int, int, bool]:
+    """Return compressed size, expanded size and whether either required ZIP64."""
+    compressed, expanded = struct.unpack_from("<II", header, 18)
+    local_wide = 0xFFFFFFFF in (compressed, expanded)
+    if local_wide:
+        data = zip64_extra_field(extra)
+        required = 8 * ((expanded == 0xFFFFFFFF) + (compressed == 0xFFFFFFFF))
+        if data is None or len(data) < required:
+            raise zipfile.BadZipFile("Incomplete ZIP64 local sizes")
+        # ZIP64 stores only the missing sizes, in reverse order to the header.
+        if expanded == 0xFFFFFFFF:
+            expanded = struct.unpack_from("<Q", data)[0]
+        if compressed == 0xFFFFFFFF:
+            compressed = struct.unpack_from("<Q", data, required - 8)[0]
+    return compressed, expanded, local_wide
+
+
+def local_descriptor_widths(
+    header: bytes, extra: bytes, expected: tuple[int, int, int], *, wide: bool
+) -> tuple[bool, ...]:
+    """Validate local sizes and CRC, then return the allowed descriptor widths."""
+    streamed = bool(header[6] & 8)
+    crc = struct.unpack_from("<I", header, 14)[0]
+    compressed, expanded, local_wide = local_sizes(header, extra)
+    if any(
+        local != central and not (streamed and local == 0)
+        for local, central in zip((crc, compressed, expanded), expected, strict=True)
+    ):
+        raise zipfile.BadZipFile("Conflicting ZIP local sizes or CRC")
+    if not streamed:
+        return ()
+    if wide or local_wide:
+        return (True,)
+    # A partial ZIP64 marker in a streamed PyTorch header admits either width.
+    return (False, True) if zip64_extra_field(extra) is not None else (False,)
+
+
 def descriptor_ends(data: bytes, offset: int, expected: tuple[int, int, int], *, wide: bool) -> set[int]:
     """Return every matching end for the size width selected by the caller."""
     fmt = "<IQQ" if wide else "<III"

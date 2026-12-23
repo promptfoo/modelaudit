@@ -3120,7 +3120,9 @@ def _store_and_lookup(
     return cache.get_cached_result(str(file_path), version_context=version_context)
 
 
+@pytest.mark.parametrize("timestamp_only", [False, True])
 def test_scan_cache_invalidates_call_graph_source_fingerprint_change(
+    timestamp_only: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3131,7 +3133,7 @@ def test_scan_cache_invalidates_call_graph_source_fingerprint_change(
     monkeypatch.syspath_prepend(str(source_root))
 
     file_path, cache, version_context = _pickle_cache_context(tmp_path)
-    source_fingerprint = hashlib.sha256(source_path.read_bytes()).hexdigest()
+    source_fingerprint = ScanResultsCache._bounded_source_fingerprint(source_path)
     fingerprint_metadata = _call_graph_fingerprint_metadata(
         {
             str(source_path.absolute()): source_fingerprint,
@@ -3156,7 +3158,12 @@ def test_scan_cache_invalidates_call_graph_source_fingerprint_change(
     assert "call_graph_source_fingerprints" not in internal_cached_result["metadata"]
     assert internal_cached_result["_private_metadata"]["call_graph_source_fingerprints"] == fingerprint_metadata
 
-    source_path.write_text("import os\n\ndef entrypoint():\n    return os.system('id')\n")
+    if timestamp_only:
+        # A stale timestamp-based pyc can become loadable without changing the source bytes.
+        info = source_path.stat()
+        os.utime(source_path, ns=(info.st_atime_ns, info.st_mtime_ns + 2_000_000_000))
+    else:
+        source_path.write_text("import os\n\ndef entrypoint():\n    return os.system('id')\n")
 
     assert cache.get_cached_result(str(file_path), version_context=version_context) is None
 
@@ -3194,7 +3201,7 @@ def test_scan_cache_invalidates_symlink_sensitive_parent_search_context(
     file_path, cache, version_context = _pickle_cache_context(tmp_path)
     clean_source_path = str(clean_source.absolute())
     fingerprint_metadata = _call_graph_fingerprint_metadata(
-        {clean_source_path: hashlib.sha256(clean_source.read_bytes()).hexdigest()},
+        {clean_source_path: ScanResultsCache._bounded_source_fingerprint(clean_source)},
         module_sources={"cache_switch_module": clean_source_path},
     )
     fingerprint_metadata["search_context"] = cache._source_search_context()
@@ -3222,7 +3229,7 @@ def test_scan_cache_invalidates_when_loaded_module_override_appears(
     file_path, cache, version_context = _pickle_cache_context(tmp_path)
     scan_result = _private_fingerprint_result(
         _call_graph_fingerprint_metadata(
-            {str(first_source.absolute()): hashlib.sha256(first_source.read_bytes()).hexdigest()},
+            {str(first_source.absolute()): ScanResultsCache._bounded_source_fingerprint(first_source)},
             module_sources={"cache_switch_module": str(first_source.absolute())},
         )
     )
@@ -3252,7 +3259,7 @@ def test_scan_cache_invalidates_when_loaded_parent_package_can_redirect_child(
     first_source_path = str(first_source.absolute())
     scan_result = _private_fingerprint_result(
         _call_graph_fingerprint_metadata(
-            {first_source_path: hashlib.sha256(first_source.read_bytes()).hexdigest()},
+            {first_source_path: ScanResultsCache._bounded_source_fingerprint(first_source)},
             module_sources={"cache_pkg.child": first_source_path},
         )
     )
@@ -3294,7 +3301,7 @@ def test_scan_cache_reuses_matching_loaded_parent_package_path(
     first_source_path = str(first_source.absolute())
     scan_result = _private_fingerprint_result(
         _call_graph_fingerprint_metadata(
-            {first_source_path: hashlib.sha256(first_source.read_bytes()).hexdigest()},
+            {first_source_path: ScanResultsCache._bounded_source_fingerprint(first_source)},
             module_sources={"cache_pkg.child": first_source_path},
             loaded_package_paths={"cache_pkg": [package_path]},
         )
@@ -3338,7 +3345,7 @@ def test_scan_cache_invalidates_loaded_package_importer_semantics_change(
     source = str(source_path.absolute())
     scan_result = _private_fingerprint_result(
         _call_graph_fingerprint_metadata(
-            {source: hashlib.sha256(source_path.read_bytes()).hexdigest()},
+            {source: ScanResultsCache._bounded_source_fingerprint(source_path)},
             module_sources={"cache_pkg.child": source},
             loaded_package_paths={"cache_pkg": [package_path]},
         )
@@ -3372,7 +3379,7 @@ def test_scan_cache_rejects_custom_importer_on_matching_loaded_parent_package_pa
     source = str(source_path.absolute())
     scan_result = _private_fingerprint_result(
         _call_graph_fingerprint_metadata(
-            {source: hashlib.sha256(source_path.read_bytes()).hexdigest()},
+            {source: ScanResultsCache._bounded_source_fingerprint(source_path)},
             module_sources={"cache_pkg.child": source},
             loaded_package_paths={"cache_pkg": [package_path]},
         )
@@ -3403,7 +3410,7 @@ def test_scan_cache_invalidates_when_loaded_module_disappears(
     source = str(source_path.absolute())
     scan_result = _private_fingerprint_result(
         _call_graph_fingerprint_metadata(
-            {source: hashlib.sha256(source_path.read_bytes()).hexdigest()},
+            {source: ScanResultsCache._bounded_source_fingerprint(source_path)},
             module_sources={"loaded_then_removed": source},
             loaded_module_sources={"loaded_then_removed": source},
         )
@@ -3649,7 +3656,7 @@ def test_scan_cache_revalidates_sources_after_standard_importer_cache_population
     source = str(source_path.absolute())
     scan_result = _private_fingerprint_result(
         _call_graph_fingerprint_metadata(
-            {source: hashlib.sha256(source_path.read_bytes()).hexdigest()}, module_sources={module: source}
+            {source: ScanResultsCache._bounded_source_fingerprint(source_path)}, module_sources={module: source}
         )
     )
 
@@ -3718,7 +3725,7 @@ def test_scan_cache_revalidates_sources_after_nested_importer_cache_population(
 
     source = str(source_path.absolute())
     fingerprint_metadata = _call_graph_fingerprint_metadata(
-        {source: hashlib.sha256(source_path.read_bytes()).hexdigest()},
+        {source: ScanResultsCache._bounded_source_fingerprint(source_path)},
         module_sources={module: source},
         loaded_package_paths={parent_module: [path_entry]} if context_kind == "loaded" else None,
     )
@@ -3859,7 +3866,7 @@ def test_scan_cache_revalidates_sources_when_namespace_precedence_changes(
     expected_source = str(later_source.absolute())
     assert _current_module_source_path(module_name) == expected_source
     fingerprint_metadata = _call_graph_fingerprint_metadata(
-        {expected_source: hashlib.sha256(later_source.read_bytes()).hexdigest()},
+        {expected_source: ScanResultsCache._bounded_source_fingerprint(later_source)},
         module_sources={module_name: expected_source},
     )
     fingerprint_metadata["namespace_package_resolution_contexts"] = {
@@ -3909,7 +3916,8 @@ def test_cache_module_validation_does_not_execute_custom_path_hooks(
     source = str(source_path.absolute())
     scan_result = _private_fingerprint_result(
         _call_graph_fingerprint_metadata(
-            {source: hashlib.sha256(source_path.read_bytes()).hexdigest()}, module_sources={"direct_resolution": source}
+            {source: ScanResultsCache._bounded_source_fingerprint(source_path)},
+            module_sources={"direct_resolution": source},
         )
     )
 
@@ -4021,7 +4029,8 @@ def test_source_fingerprints_accept_windows_cross_view_stat_differences(
     _patch_import(monkeypatch, "os", owner=picklescan_call_graph, name="nt", fstat=windows_descriptor_stat)
     if fingerprint_kind == "source":
         fingerprint = ScanResultsCache._bounded_source_fingerprint(source_path)
-        expected = hashlib.sha256(source).hexdigest()
+        mtime = str(source_path.stat().st_mtime_ns).encode("ascii")
+        expected = hashlib.sha256(source + b"\0py-mtime:" + mtime).hexdigest()
     else:
         fingerprint = ScanResultsCache._bounded_read_fingerprint(source_path, 64 * 1024, True)
         expected = hashlib.sha256(b"file\0" + source).hexdigest()
@@ -4418,7 +4427,7 @@ def test_scan_cache_uses_private_call_graph_source_fingerprints_without_returnin
     monkeypatch.syspath_prepend(str(source_root))
 
     file_path, cache, version_context = _pickle_cache_context(tmp_path)
-    source_fingerprint = hashlib.sha256(source_path.read_bytes()).hexdigest()
+    source_fingerprint = ScanResultsCache._bounded_source_fingerprint(source_path)
     scan_result = _result_with_fingerprints(
         {
             "pickle_report_status": "complete",
@@ -4451,7 +4460,7 @@ def test_scan_cache_validates_private_fingerprints_without_public_metadata(tmp_p
     file_path, cache, version_context = _pickle_cache_context(tmp_path)
     scan_result = _private_fingerprint_result(
         _call_graph_fingerprint_metadata(
-            {str(source_path.absolute()): hashlib.sha256(source_path.read_bytes()).hexdigest()}
+            {str(source_path.absolute()): ScanResultsCache._bounded_source_fingerprint(source_path)}
         )
     )
 
@@ -4535,7 +4544,7 @@ def test_scan_cache_by_key_invalidates_private_call_graph_source_fingerprint_cha
             "callable_invocations": [{"module": "helper", "name": "entrypoint"}],
         },
         _call_graph_fingerprint_metadata(
-            {str(source_path.absolute()): hashlib.sha256(source_path.read_bytes()).hexdigest()}
+            {str(source_path.absolute()): ScanResultsCache._bounded_source_fingerprint(source_path)}
         ),
     )
 

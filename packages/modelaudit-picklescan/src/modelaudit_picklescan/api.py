@@ -73,6 +73,7 @@ from .zip_reader import (
     at_deflate_end,
     descriptor_ends,
     has_name_collision,
+    local_descriptor_widths,
     open_member,
     valid_empty_deflate,
     valid_member_name,
@@ -1120,32 +1121,13 @@ def _validate_zip_layout(
         name = entry.orig_filename.encode("utf-8" if entry.flag_bits & 0x800 else "cp437")
         if flags != entry.flag_bits or method != entry.compress_type or handle.read(name_size) != name:
             raise zipfile.BadZipFile("Conflicting ZIP local header")
-        crc, compressed, expanded = struct.unpack_from("<III", header, 14)
-        local_wide = compressed == 0xFFFFFFFF or expanded == 0xFFFFFFFF
-        extra = handle.read(extra_size) if local_wide or flags & 8 else b""
-        if local_wide:
-            pos = 0
-            while pos + 4 <= len(extra):
-                field_id, length = struct.unpack_from("<HH", extra, pos)
-                pos += 4
-                if field_id == 1:
-                    required = 8 * ((expanded == 0xFFFFFFFF) + (compressed == 0xFFFFFFFF))
-                    if length < required or pos + length > len(extra):
-                        raise zipfile.BadZipFile("Incomplete ZIP64 local sizes")
-                    if expanded == 0xFFFFFFFF:
-                        expanded = struct.unpack_from("<Q", extra, pos)[0]
-                        pos += 8
-                    if compressed == 0xFFFFFFFF:
-                        compressed = struct.unpack_from("<Q", extra, pos)[0]
-                    break
-                pos += length
-            else:
-                raise zipfile.BadZipFile("Missing ZIP64 local sizes")
         expected = (entry.CRC, entry.compress_size, entry.file_size)
-        if any(
-            local != central and not (flags & 8 and local == 0)
-            for local, central in zip((crc, compressed, expanded), expected, strict=True)
-        ) or (method == zipfile.ZIP_STORED and entry.compress_size != entry.file_size):
+        needs_extra = flags & 8 or 0xFFFFFFFF in struct.unpack_from("<II", header, 18)
+        extra = handle.read(extra_size) if needs_extra else b""
+        if needs_extra and len(extra) != extra_size:
+            raise zipfile.BadZipFile("Truncated ZIP local header")
+        widths = local_descriptor_widths(header, extra, expected, wide=id(entry) in wide)
+        if method == zipfile.ZIP_STORED and entry.compress_size != entry.file_size:
             raise zipfile.BadZipFile("Conflicting ZIP local sizes or CRC")
         end = entry.header_offset + 30 + name_size + extra_size + entry.compress_size
         if end > boundary:
@@ -1154,24 +1136,10 @@ def _validate_zip_layout(
             handle.seek(end - entry.compress_size)
             if entry.CRC or not valid_empty_deflate(handle, entry.compress_size):
                 raise zipfile.BadZipFile("Conflicting empty ZIP member")
-        if flags & 8:
-            # Streamed descriptors allow either width and an optional signature.
-            # Match their bytes before considering any archive extra data.
+        if widths:
             handle.seek(end)
             descriptor = handle.read(min(24, boundary - end))
-            is_wide = local_wide or id(entry) in wide
-            ends = descriptor_ends(descriptor, end, expected, wide=is_wide)
-            # PyTorch may use zero local sizes with a partial ZIP64
-            # extra field. Only that marker admits both descriptor widths.
-            pos = 0
-            while not is_wide and pos + 4 <= len(extra):
-                field, length = struct.unpack_from("<HH", extra, pos)
-                pos += 4 + length
-                if pos > len(extra):
-                    raise zipfile.BadZipFile("Invalid ZIP descriptor metadata")
-                if field == 1:
-                    ends.update(descriptor_ends(descriptor, end, expected, wide=True))
-                    break
+            ends = {pos for width in widths for pos in descriptor_ends(descriptor, end, expected, wide=width)}
         else:
             ends = {end}
         if boundary not in ends and not (

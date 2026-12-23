@@ -280,8 +280,11 @@ def test_read_timeout_is_not_a_byte_limit(size: int | None) -> None:
     assert not codes.intersection({"unbounded_stream_truncated", "known_stream_truncated"})
 
 
-@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires POSIX named pipes")
 def test_named_pipe_replacement_never_blocks_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mkfifo = getattr(os, "mkfifo", None)
+    if mkfifo is None:
+        pytest.skip("requires POSIX named pipes")
+    nonblock = getattr(os, "O_NONBLOCK", 0)
     path = tmp_path / "sample.pkl"
     path.write_bytes(b"N.")
     assert scan_file(path).is_clean
@@ -289,9 +292,9 @@ def test_named_pipe_replacement_never_blocks_open(tmp_path: Path, monkeypatch: p
 
     def replace(target: Path, flags: int) -> int:
         assert target == path
-        assert flags & os.O_NONBLOCK
+        assert flags & nonblock
         path.unlink()
-        os.mkfifo(path)
+        mkfifo(path)
         return original(target, flags)
 
     with monkeypatch.context() as swapped:
