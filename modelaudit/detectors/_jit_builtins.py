@@ -1054,14 +1054,23 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         )
         uncertain = replaced
         builtin = summary[1][0] if summary[1] else None
-        if replaced and len(summary[2]) == 1 and self.scope_kinds == ["module"]:
-            # The old getter remains a possibility, but its global is read now.
+        if replaced and len(summary[2]) == 1:
+            # The previous getter can still read a live global or captured cell.
             # An unknown replacement must still mark coverage incomplete.
-            source = self._getter_globals.get(summary[2][0][0].removeprefix("wrapped_"))
+            fid = summary[2][0][0].removeprefix("wrapped_")
+            source = self._getter_globals.get(fid)
+            method = self.function_nodes.get(fid)
+            if source and f"<cell:{fid}>" in self._replaced_properties:
+                for i in reversed(range(1, len(self._declared_methods))):
+                    if method in self._declared_methods[i] and source.id in self.defined_names[i]:
+                        builtin = self.alias_scopes[i].get(source.id)
+                        break
             if (
                 source
+                and self.scope_kinds == ["module"]
+                and method in self._declared_methods[0]
                 and source.id in self.defined_names[0]
-                and not self._global_rebound(source.id)
+                and not self._global_rebound(source.id, wildcard=False)
                 and self._reserve_index_work(len(self.builtins_module_aliases[0]))
                 and self._resolve_builtin_helper(source) in _PYTHON_BUILTIN_NAMES
             ):
@@ -2920,10 +2929,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 {}, return_identity=identity, returned_sequence=self._binding_from_expression(node), shallow_copy=True
             )
 
-    def _snapshot_literal_entry(self, node: ast.expr) -> None:
+    def _snapshot_literal_entry(self, node: ast.expr, *, packed: bool = False) -> None:
         # Save references using the same live contents as call arguments.
         # Later entries may rebind the name or mutate the original object.
         entry = node.target if isinstance(node, ast.NamedExpr) else node
+        if packed and self._is_module_namespace(entry):
+            # A packed namespace can escape through *args and **kwargs.
+            self._invalidate_namespace_descriptor(None)
         if isinstance(entry, ast.Name) or (
             isinstance(entry, (ast.Subscript, ast.Attribute))
             and isinstance(entry.value, (ast.Name, ast.Attribute, ast.Subscript))
@@ -3297,11 +3309,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _written_attribute(self, target: ast.Attribute, helper: str | None = None) -> tuple[str, ...] | None:
         owner = target.value
-        if target.attr in {"__code__", "__defaults__", "__kwdefaults__"}:
+        if target.attr == "cell_contents":
+            self.visit(owner)
+        if target.attr in {"__code__", "__defaults__", "__kwdefaults__", "__closure__"}:
             function = owner.value if isinstance(owner, ast.Attribute) and owner.attr == "fget" else owner
             if isinstance(function, ast.Attribute) and function is not owner:
                 self._written_attribute(function)
             if method := self._function_summary_for_node(function):
+                if target.attr == "__closure__":
+                    self._replaced_properties.update(dict.fromkeys(f"<cell:{fid}>" for fid, _ in method[2]))
                 self._invalidate_getters(method)
                 if any(
                     getattr(self.function_nodes.get(fid), "name", None) in self._DESCRIPTOR_HOOKS
@@ -4682,7 +4698,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         getter = self._descriptor_getters.get(decorators[0] or "") if len(decorators) == 1 else None
         if (getter or decorators == ["property"]) and "property" not in self._uncertain_descriptors:
             function_id = f"property:{function_id}"
-            if not getter and self.scope_kinds == ["module", "class"]:
+            if not getter and self.scope_kinds[-1] == "class":
                 match node:
                     case ast.FunctionDef(
                         args=ast.arguments(posonlyargs=[], args=[param], kwonlyargs=[], vararg=None, kwarg=None),
@@ -4886,6 +4902,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             node = node.body if truth else node.orelse
         if isinstance(node, ast.NamedExpr):
             node = node.target
+        if self._is_module_namespace(node):
+            # Argument expansion can bypass visiting the containing literal.
+            self._invalidate_namespace_descriptor(None)
         if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript, ast.List, ast.Tuple, ast.Dict, ast.BoolOp)):
             identity = self._container_expression_identity(node)
         else:
@@ -5171,6 +5190,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     and returned is not None
                     and (call := self._evaluated_calls[-2].get(node)) is not None
                 ):
+                    if getter_slots is not None and isinstance(returned, ast.Subscript):
+                        lookup = ast.Attribute(value=returned.value, attr="__getitem__", ctx=ast.Load())
+                        if dispatch := self._function_summary_for_node(lookup):
+                            # A user-defined lookup need not return a tracked slot.
+                            if self.limits is not None:
+                                self.limits.add(_UNRESOLVED_PROPERTY_REASON)
+                            binding = dispatch[1] if dispatch[1] and dispatch[1][6] else result
+                            self._evaluated_callables[-2][node.func] = _EvaluatedCallable(
+                                binding[0] if binding else None, None
+                            )
+                            continue
                     if result is not None and self._sequence_container_length(result[2]) is not None:
                         call.returned_sequence = result
                     # Names and indexed or attribute references may become lists
@@ -6357,11 +6387,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     continue
                 (self._visit_argument_key if capture else self.visit)(key)
                 visit(value)
-                self._snapshot_literal_entry(value)
+                self._snapshot_literal_entry(value, packed=True)
         else:
             for item in node.elts:
                 visit(item)
-                self._snapshot_literal_entry(item)
+                self._snapshot_literal_entry(item, packed=True)
 
     visit_Tuple = visit_Set = visit_Dict = visit_List
 
@@ -6683,8 +6713,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
         self.visit(node.value)
-        if node.attr in {"__defaults__", "__kwdefaults__"} and isinstance(node.ctx, ast.Load):
-            # Mutable defaults obtained through introspection can escape.
+        if node.attr in {"__defaults__", "__kwdefaults__", "__closure__"} and isinstance(node.ctx, ast.Load):
+            # Introspection exposes mutable defaults and writable closure cells.
             self._written_attribute(node)
         if isinstance(node.ctx, ast.Load) and (getter := self._property_summary(node)):
             if not all(self._read_only_getter(fid) for fid, _ in getter[2]):
@@ -7149,12 +7179,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if not self._same_builtin(name, helper):
                 self._invalidate_namespace_descriptor(None if name == "*" else name)
 
-    def _global_rebound(self, name: str) -> bool:
+    def _global_rebound(self, name: str, *, wildcard: bool = True) -> bool:
         markers = self.container_identity_scopes[0]
         key = f"<implicit:{name}>"
         if key in markers and not self._same_builtin(name, self._fixed_writes.get(markers[key] or 0)):
             return True
-        return f"<rebound:{name}>" in markers or (name in self.alias_scopes[0] and "*" in self._uncertain_descriptors)
+        return f"<rebound:{name}>" in markers or (
+            wildcard and name in self.alias_scopes[0] and "*" in self._uncertain_descriptors
+        )
 
     def _invalidate_module_binding(self, name: str, *, namespace: bool = False) -> None:
         if name in _PYTHON_BUILTIN_NAMES:
@@ -7216,9 +7248,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _bind_namespace_call(self, node: ast.Call) -> bool:
         func, args = node.func, node.args
-        if args and self._is_module_namespace(args[0]):
+        candidates = chain(args, (kw.value for kw in node.keywords))
+        if any(self._is_module_namespace(arg) for arg in candidates):
             helper = self._resolve_builtin_helper(func)
-            if helper == "setattr" and len(args) == 3:
+            if helper == "setattr" and len(args) == 3 and self._is_module_namespace(args[0]):
                 return self._namespace_write(args[0], self._constant_string(args[1]), args[2])
             if helper not in {"len", "print", "dict", "list", "tuple", "type", "isinstance", "getattr"}:
                 self._invalidate_namespace_descriptor(None)

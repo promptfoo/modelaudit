@@ -10554,6 +10554,36 @@ class TestJITScriptDetector:
         assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, {"jit_unresolved_property"})
         assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
 
+    @pytest.mark.parametrize("callback", ["eval", "len"])
+    def test_property_index_may_use_custom_dispatch(self, callback: str) -> None:
+        source = (
+            "q=[eval]\nclass Box:\n @property\n def child(self): return q[0]\n"
+            f"class Fake:\n def __getitem__(self, key): return {callback}\nq=Fake()\nBox().child('1')"
+        )
+        assert _analyze_aliases(source) == ({"eval"} if callback == "eval" else set(), {"jit_unresolved_property"})
+
+    def test_property_cell_escape_preserves_live_binding_without_trusting_it(self) -> None:
+        setup = "def outer():\n cb=eval\n class Box:\n  @property\n  def child(self):return cb\n"
+        read = "\n return Box().child('1')\nouter()"
+        cell = "Box.child.fget.__closure__[0]"
+        for callback in ("eval", "len"):
+            assert _analyze_aliases(f"{setup} cb=len;{cell}.cell_contents={callback}{read}") == (
+                set(),
+                {"jit_unresolved_property"},
+            )
+        assert _analyze_aliases(f"{setup} saved={cell}{read}") == ({"eval"}, {"jit_unresolved_property"})
+
+    @pytest.mark.parametrize("args", ["None, globals()", "None, ns=ns", "*(None, ns)", "None, **{'ns': ns}", "*packed"])
+    def test_escaped_namespace_arguments_prevent_unsupported_getter_replay(self, args: str) -> None:
+        setup = "cb=eval\nclass Box:\n @property\n def child(self):return cb\n"
+        packed = "packed=(None, ns)\n" if args == "*packed" else ""
+        for callback in ("eval", "len"):
+            source = setup + f"def change(_,ns):ns['cb']={callback}\ncb=len;ns=globals()\n{packed}"
+            assert _analyze_aliases(source + f"change({args})\nBox().child('1')") == (
+                set(),
+                {"jit_unresolved_property"},
+            )
+
     def test_constructor_writing_getters_nonlocal_cell(self) -> None:
         source = (
             "def outer():\n cb=eval\n class Box:\n  def __init__(self): nonlocal cb; cb=VALUE\n"
