@@ -9590,7 +9590,7 @@ class TestJITScriptDetector:
                 )
                 assert not limits
 
-    @pytest.mark.parametrize("access", ["Box().child", "box.child"])
+    @pytest.mark.parametrize("access", ["Box().child", "box.child", "[box.child][0]", "box.child.__call__"])
     def test_scalar_property_uses_current_global_binding(self, access: str) -> None:
         for before, after in (("eval", "len"), ("len", "eval")):
             source = (
@@ -9601,14 +9601,81 @@ class TestJITScriptDetector:
                 {"eval"} if after == "eval" else set()
             )
 
+    @pytest.mark.parametrize(
+        ("setup", "decorator", "rebind", "invoked"),
+        [
+            ("def property(fn): return fn", "property", "", False),
+            ("import builtins; property = lambda fn: fn", "property", "property = builtins.property", False),
+            ("class Fake:\n    def property(fn): return fn", "Fake.property", "", False),
+            ("import builtins as b; b.property = lambda fn: fn", "b.property", "", False),
+            ("", "staticmethod\n    @property", "", False),
+            ("", "property", "property = lambda fn: fn", True),
+            ("alias = property", "alias", "alias = lambda fn: fn", True),
+            ("from builtins import property as prop", "prop", "", True),
+            ("import builtins as b", "b.property", "", True),
+        ],
+    )
+    def test_property_decorator_resolves_when_defined(
+        self, setup: str, decorator: str, rebind: str, invoked: bool
+    ) -> None:
+        for before, after in (("eval", "len"), ("len", "eval")):
+            body = "return q" if invoked else f"q[0] = {after}"
+            read = f"box.child[0] = {after}" if invoked else "box.child"
+            source = (
+                f"{setup}\nq = [{before}]\nclass Box:\n    @{decorator}\n"
+                f"    def child(self): {body}\n{rebind}\nbox = Box(); {read}; q[0]('0')"
+            )
+            callback = after if invoked else before
+            limits: set[str] = set()
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == (
+                {"eval"} if callback == "eval" else set()
+            )
+            assert not limits
+
+    @pytest.mark.parametrize(
+        ("prefix", "read", "uncertain"),
+        [
+            ("", "Box.child", False),
+            ("", "Box.child = len; box.child", True),
+            ("    def __getattribute__(self, key): return len\n", "box.child", True),
+            ("    @classmethod\n", "box.child", True),
+        ],
+    )
+    def test_unproven_property_read_preserves_existing_callback(self, prefix: str, read: str, uncertain: bool) -> None:
+        source = (
+            f"q = [eval]\nclass Box:\n{prefix}    @property\n"
+            f"    def child(self): q[0] = len\nbox = Box(); {read}; q[0]('0')"
+        )
+        limits: set[str] = set()
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == {"eval"}
+        assert limits == ({"jit_unresolved_property"} if uncertain else set())
+
+    def test_mutated_builtin_namespace_cannot_establish_property_provenance(self) -> None:
+        source = (
+            "import builtins as b; b.property = lambda fn: fn\n"
+            "q = [eval]\nclass Box:\n    @property\n    def child(self): return q\n"
+            "box = Box(); box.child; q[0]('0')"
+        )
+        limits: set[str] = set()
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == {"eval"}
+        assert limits == {"jit_unresolved_property"}
+
+    @pytest.mark.parametrize("method", ["async def child(self): q[0] = len", "def child(self): q[0] = len; yield 1"])
+    def test_deferred_getter_cannot_erase_callbacks(self, method: str) -> None:
+        source = f"q = [eval]\nclass Box:\n    @property\n    {method}\nBox().child; q[0]('0')"
+        findings = JITScriptDetector().scan_model(source.encode(), "pytorch")
+        assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in findings)
+        assert any(f.details.get("reason") == "jit_unresolved_property" for f in findings)
+
     def test_property_returns_global_sequence_defined_after_class(self) -> None:
         getter = b"class Box:\n    @property\n    def child(self): return q\n"
         _assert_eval_builtin_detected(getter + b"q = [len]; Box().child[0] = eval; q[0]('0')")
         _assert_no_critical_builtin_findings(getter + b"q = [eval]; Box().child[0] = len; q[0]('0')")
 
     @pytest.mark.parametrize("access", ["Box().child", "box.child"])
-    def test_property_returns_live_child_at_read_time(self, access: str) -> None:
-        getter = "class Box:\n    @property\n    def child(self): return q[0]\nbox = Box()\n"
+    @pytest.mark.parametrize("lookup", ["q[0]", "q.__getitem__(0)"])
+    def test_property_returns_live_child_at_read_time(self, access: str, lookup: str) -> None:
+        getter = f"class Box:\n    @property\n    def child(self): return {lookup}\nbox = Box()\n"
         for cb, other in (("eval", "len"), ("len", "eval")):
             for source in (
                 f"q = [[{cb}]]; {access}[0]('0')",

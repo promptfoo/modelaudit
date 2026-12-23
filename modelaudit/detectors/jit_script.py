@@ -27,6 +27,7 @@ from modelaudit.detectors._jit_builtins import (
     _BUILTINS_MODULE_NAMES,
     _INDIRECT_GETITEM_REASON,
     _SEQUENCE_LIMIT_REASON,
+    _UNRESOLVED_PROPERTY_REASON,
     _BuiltinWork,
     _ClassInstanceBuiltinVisitor,
     _DangerousBuiltinCallVisitor,
@@ -14309,6 +14310,15 @@ class JITScriptDetector:
             if builtin not in reported_builtins:
                 report_builtin(builtin, code_str)
 
+        if _UNRESOLVED_PROPERTY_REASON in builtin_limits:
+            findings.append(
+                _embedded_python_analysis_incomplete_finding(
+                    framework=framework,
+                    context=context,
+                    reason=_UNRESOLVED_PROPERTY_REASON,
+                    message="Embedded Python analysis could not resolve the effects of a property read",
+                )
+            )
         if _INDIRECT_GETITEM_REASON in builtin_limits:
             findings.append(
                 _embedded_python_analysis_incomplete_finding(
