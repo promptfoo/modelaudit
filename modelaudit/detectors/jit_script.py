@@ -14472,51 +14472,28 @@ class JITScriptDetector:
             if builtin not in reported_builtins:
                 report_builtin(builtin, code_str)
 
-        if _INFERRED_WRITE_REASON in builtin_limits:
-            findings.append(
-                _embedded_python_analysis_incomplete_finding(
-                    framework=framework,
-                    context=context,
-                    reason=_INFERRED_WRITE_REASON,
-                    message="A dangerous callback may still be reachable after a write through an inferred alias",
+        for reason, message in (
+            (
+                _INFERRED_WRITE_REASON,
+                "A dangerous callback may still be reachable after a write through an inferred alias",
+            ),
+            (_UNRESOLVED_METHOD_REASON, "A method may have used a dangerous callback while its binding changed"),
+            (
+                _UNRESOLVED_PROPERTY_REASON,
+                "Embedded Python analysis could not resolve a property or instance attribute read",
+            ),
+            (
+                _INDIRECT_GETITEM_REASON,
+                "Embedded Python analysis cannot track indirect __getitem__ reads of nested containers",
+            ),
+            (_SEQUENCE_LIMIT_REASON, "Embedded Python alias analysis exceeded its work or recursion limit"),
+        ):
+            if reason in builtin_limits:
+                findings.append(
+                    _embedded_python_analysis_incomplete_finding(
+                        framework=framework, context=context, reason=reason, message=message
+                    )
                 )
-            )
-        if _UNRESOLVED_METHOD_REASON in builtin_limits:
-            findings.append(
-                _embedded_python_analysis_incomplete_finding(
-                    framework=framework,
-                    context=context,
-                    reason=_UNRESOLVED_METHOD_REASON,
-                    message="A method may have used a dangerous callback while its binding changed",
-                )
-            )
-        if _UNRESOLVED_PROPERTY_REASON in builtin_limits:
-            findings.append(
-                _embedded_python_analysis_incomplete_finding(
-                    framework=framework,
-                    context=context,
-                    reason=_UNRESOLVED_PROPERTY_REASON,
-                    message="Embedded Python analysis could not resolve a property or instance attribute read",
-                )
-            )
-        if _INDIRECT_GETITEM_REASON in builtin_limits:
-            findings.append(
-                _embedded_python_analysis_incomplete_finding(
-                    framework=framework,
-                    context=context,
-                    reason=_INDIRECT_GETITEM_REASON,
-                    message="Embedded Python analysis cannot track indirect __getitem__ reads of nested containers",
-                )
-            )
-        if _SEQUENCE_LIMIT_REASON in builtin_limits:
-            findings.append(
-                _embedded_python_analysis_incomplete_finding(
-                    framework=framework,
-                    context=context,
-                    reason=_SEQUENCE_LIMIT_REASON,
-                    message="Embedded Python alias analysis exceeded its work or recursion limit",
-                )
-            )
 
         uncovered_omitted_spans = [
             span for span in omitted_budgeted_spans if not _is_span_inside_parsed_spans(span, parsed_snippet_spans)

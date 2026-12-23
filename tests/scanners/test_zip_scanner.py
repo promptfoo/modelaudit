@@ -4091,6 +4091,32 @@ def test_torch_package_method_callback_keeps_its_own_closure(inner: str) -> None
     _assert_package_calls(source, {"eval"})
 
 
+def test_torch_package_method_can_replace_a_captured_cell_after_factory_exit() -> None:
+    source = (
+        "def make():\n eval=len\n class C:\n"
+        "  def enable(self):\n   nonlocal eval\n   from builtins import eval\n"
+        "  def run(self):return eval('1+1')\n return C()\n"
+        "obj=make()\nobj.enable()\nanswer=obj.run()"
+    )
+    limits: set[str] = set()
+    high_risk_python_calls_in_source(source.encode(), builtin_limits=limits, package_has_peers=False)
+    assert limits == {"jit_unresolved_method"}
+    _assert_package_calls(source.replace("from builtins import eval", "eval=len"), set())
+
+
+def test_torch_package_method_replaces_captured_container() -> None:
+    source = (
+        "def make():\n cb=[len]\n class C:\n"
+        "  def enable(self):\n   nonlocal cb;cb=[eval]\n"
+        "  def run(self):return cb[0]('1+1')\n return C()\n"
+        "obj=make()\nobj.enable()\nanswer=obj.run()"
+    )
+    limits: set[str] = set()
+    high_risk_python_calls_in_source(source.encode(), builtin_limits=limits, package_has_peers=False)
+    assert limits == {"jit_unresolved_method"}
+    _assert_package_calls(source.replace("cb=[eval]", "cb=[len]"), set())
+
+
 def test_torch_package_method_callback_reads_pending_global_write() -> None:
     source = (
         "cb=len\nclass C:\n def run(self,fn):\n  global cb; cb=eval; ret=fn(); cb=len; return ret\n"

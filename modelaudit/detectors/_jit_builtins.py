@@ -5594,8 +5594,25 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 for method in retained
                 for stmt in method.body
                 for ref in ast.walk(stmt)
-                if isinstance(ref, ast.Name)
+                if isinstance(ref, ast.Name) and isinstance(ref.ctx, ast.Load)
             }
+            # An escaping method can replace a captured cell after the factory
+            # frame is gone. We cannot infer whether another method sees the write.
+            if self.limits is not None and "function" in self.scope_kinds:
+                for effects, _, _ in methods.values():
+                    if not self._reserve_index_work(len(effects)):
+                        break
+                    if any(
+                        value[0]
+                        or (
+                            self._reserve_index_work(len(value[2]))
+                            and not self.dangerous_builtins.isdisjoint(value[2].values())
+                        )
+                        for kind, key, value in effects
+                        if kind == "nonlocal" and key in names
+                    ):
+                        self.limits.add(_UNRESOLVED_METHOD_REASON)
+                        break
             optional = (names & _PYTHON_BUILTIN_NAMES & self.alias_scopes[0].keys()) - self.defined_names[0]
             self._check_receiver_calls(retained, aliases, rebound=bool(optional))
             if self._reserve_index_work(1 + len(names) + len(aliases)):
