@@ -6060,9 +6060,17 @@ class _MemberChecks:
     result: ScanResult
     kind: str
     name: str
-    location: str
+    archive_path: str
     python_incomplete_reason: str
     executable_incomplete_reason: str
+
+    @property
+    def location(self) -> str:
+        return f"{self.archive_path}:{self.name}"
+
+    @property
+    def source(self) -> dict[str, object]:
+        return {"archive_source": self.archive_path, "entry": self.name}
 
     def python_calls(self, calls: set[HighRiskPythonCall]) -> None:
         # Emit one finding per rule code so SARIF consumers, dashboards, and
@@ -6082,7 +6090,7 @@ class _MemberChecks:
                 message=f"High-risk Python code found in {self.kind} member {self.name}: {reason}",
                 severity=severity,
                 location=self.location,
-                details={"entry": self.name, "reason": reason},
+                details={**self.source, "reason": reason},
                 rule_code=rule_code,
             )
 
@@ -6094,14 +6102,14 @@ class _MemberChecks:
             message=f"Python archive member {problem} for bounded security analysis: {self.name}",
             severity=IssueSeverity.INFO,
             location=self.location,
-            details={"entry": self.name, **details, "analysis_incomplete": True},
+            details={**self.source, **details, "analysis_incomplete": True},
         )
 
     def executable(self, outcome: ExecutableArchiveMemberProbeOutcome) -> None:
         if outcome == "absent":
             return
         incomplete = outcome == "incomplete"
-        details: dict[str, object] = {"entry": self.name}
+        details = self.source
         if incomplete:
             mark_archive_scan_incomplete(self.result, self.executable_incomplete_reason)
             details["analysis_incomplete"] = True
@@ -6146,7 +6154,7 @@ def scan_archive_member_for_known_risks(
         result=result,
         kind=archive_kind,
         name=member_name,
-        location=f"{archive_path}:{member_name}",
+        archive_path=archive_path,
         python_incomplete_reason=python_analysis_incomplete_reason,
         executable_incomplete_reason=executable_analysis_incomplete_reason,
     )
