@@ -4964,6 +4964,25 @@ def test_torch_package_reexported_builtin_module(
     assert not any(issue.rule_code == "S104" for issue in result.issues)
 
 
+@pytest.mark.parametrize("exporter", [0, 1])
+@pytest.mark.parametrize("callback", ["eval", "len"])
+@pytest.mark.parametrize("exports", ["", "\n__all__=['run']"])
+def test_torch_package_wildcard_import_matches_only_reads(
+    tmp_path: Path, exporter: int, callback: str, exports: str
+) -> None:
+    modules = ["", ""]
+    modules[exporter] = f"from builtins import {callback} as run, eval as unused{exports}"
+    modules[1 - exporter] = f"from .entry{exporter} import *\nanswer=run('1+1')"
+    path = tmp_path / "bundle.pt"
+    _write_torch_package(path, *modules)
+    result = ZipScanner().scan(str(path))
+    assert result.success == (callback == "len")
+    assert any("jit_unresolved_method" in check.details.get("reasons", []) for check in result.checks) == (
+        callback == "eval"
+    )
+    assert not any(issue.rule_code == "S104" for issue in result.issues)
+
+
 def test_torch_package_reexports_stay_in_the_archive_root() -> None:
     from modelaudit._package_budget import PackageImports
 

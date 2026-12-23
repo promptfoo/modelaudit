@@ -154,6 +154,15 @@ class PackageImports:
                 for alias in stmt.names:
                     if alias in unread:
                         continue
+                    if alias.name == "*":
+                        # __all__ can expose even private names. Link only
+                        # consumer reads, charging repeated imports as well.
+                        if not reserve(len(reads)):
+                            return False
+                        for name in reads:
+                            if not alias_to(symbol(module, name), name, exported):
+                                return False
+                        continue
                     name = alias.asname or alias.name.partition(".")[0]
                     if isinstance(stmt, ast.Import):
                         source = _Slot(values={alias.name if alias.asname else name})
