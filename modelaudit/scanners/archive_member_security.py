@@ -15,6 +15,7 @@ from ._archive_outcomes import mark_archive_scan_incomplete
 from .base import IssueSeverity
 
 if TYPE_CHECKING:
+    from .._package_budget import PackageImports
     from .base import ScanResult
 
 _EXECUTABLE_ARCHIVE_MEMBER_MAGIC_READ_BYTES = 1024
@@ -6234,7 +6235,11 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
 
 
 def high_risk_python_calls_in_tree(
-    tree: ast.AST, *, builtin_limits: set[str] | None = None, package_has_peers: bool = False
+    tree: ast.AST,
+    *,
+    builtin_limits: set[str] | None = None,
+    package_has_peers: bool = False,
+    peer: tuple[str, PackageImports] | None = None,
 ) -> set[HighRiskPythonCall]:
     """Return high-risk calls resolvable from an already parsed Python tree."""
     names: set[str] = set()
@@ -6243,7 +6248,7 @@ def high_risk_python_calls_in_tree(
         from ..detectors.jit_script import JITScriptDetector
 
         names = JITScriptDetector._package_builtin_calls_in_tree(
-            tree, builtin_limits, package_has_peers=package_has_peers
+            tree, builtin_limits, package_has_peers=package_has_peers, peer=peer
         )
         isolate = not package_has_peers and not builtin_limits and _methods_stay_dormant(tree)
     visitor = _HighRiskPythonCallVisitor(isolate_methods=isolate)
@@ -6267,7 +6272,11 @@ def high_risk_python_calls_in_tree(
 
 
 def high_risk_python_calls_in_source(
-    source_bytes: bytes, *, builtin_limits: set[str] | None = None, package_has_peers: bool = False
+    source_bytes: bytes,
+    *,
+    builtin_limits: set[str] | None = None,
+    package_has_peers: bool = False,
+    peer: tuple[str, PackageImports] | None = None,
 ) -> set[HighRiskPythonCall]:
     """Return the set of high-risk Python calls resolvable from ``source_bytes``.
 
@@ -6290,7 +6299,9 @@ def high_risk_python_calls_in_source(
         raise PythonArchiveMemberParseError(str(exc)) from exc
 
     try:
-        return high_risk_python_calls_in_tree(tree, builtin_limits=builtin_limits, package_has_peers=package_has_peers)
+        return high_risk_python_calls_in_tree(
+            tree, builtin_limits=builtin_limits, package_has_peers=package_has_peers, peer=peer
+        )
     except RecursionError as exc:
         raise PythonArchiveMemberParseError(f"analysis exceeded recursion limit: {exc}") from exc
 
@@ -6378,6 +6389,7 @@ def scan_archive_member_for_known_risks(
     sniff_python_source: bool = False,
     torch_package_module: bool = False,
     package_has_peers: bool = False,
+    package_imports: PackageImports | None = None,
 ) -> None:
     """Inspect generic archive members that nested dispatch would otherwise ignore.
 
@@ -6419,7 +6431,10 @@ def scan_archive_member_for_known_risks(
                 return
             builtin_limits: set[str] | None = set() if torch_package_module else None
             calls = high_risk_python_calls_in_source(
-                source_bytes, builtin_limits=builtin_limits, package_has_peers=package_has_peers
+                source_bytes,
+                builtin_limits=builtin_limits,
+                package_has_peers=package_has_peers,
+                peer=(member_name, package_imports) if package_imports else None,
             )
             if builtin_limits:
                 checks.incomplete_python("has unresolved PyTorch aliases", reasons=sorted(builtin_limits))

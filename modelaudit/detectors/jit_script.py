@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
 
-from modelaudit._package_budget import package_work
+from modelaudit._package_budget import PackageImports, package_work
 from modelaudit.detectors._jit_builtins import (
     _BUILTINS_MODULE_NAMES,
     _INDIRECT_GETITEM_REASON,
@@ -14036,7 +14036,13 @@ class JITScriptDetector:
         return import_pattern.search(source) is not None or from_pattern.search(source) is not None
 
     @staticmethod
-    def _package_builtin_calls_in_tree(tree: ast.AST, limits: set[str], *, package_has_peers: bool = False) -> set[str]:
+    def _package_builtin_calls_in_tree(
+        tree: ast.AST,
+        limits: set[str],
+        *,
+        package_has_peers: bool = False,
+        peer: tuple[str, PackageImports] | None = None,
+    ) -> set[str]:
         """Bound whole-module analysis separately from the generic archive checks."""
         work = package_work()
         remaining = min(_MAX_PACKAGE_MODULE_NODES, _MAX_PACKAGE_NODES - work.package_nodes)
@@ -14090,6 +14096,28 @@ class JITScriptDetector:
             visitor.visit(tree)
         except RecursionError:
             limits.add(_SEQUENCE_LIMIT_REASON)
+        if peer and isinstance(tree, ast.Module):
+            # A relative import may shadow a builtin with the very same
+            # callback. Match final exports in either archive order.
+            member, links = peer
+            directory, _, filename = member.rpartition("/")
+            module = filename.removesuffix(".py")
+            imports = {
+                (directory, stmt.module, alias.name)
+                for stmt in tree.body
+                if isinstance(stmt, ast.ImportFrom) and stmt.level == 1 and stmt.module
+                for alias in stmt.names
+                if (alias.asname or alias.name) in reads
+            }
+            risky = {
+                (directory, module, name)
+                for name, value in visitor.alias_scopes[0].items()
+                if value in visitor.dangerous_builtins
+            }
+            if not imports.isdisjoint(links.exports) or not risky.isdisjoint(links.reads):
+                limits.add(_UNRESOLVED_METHOD_REASON)
+            links.reads.update(imports)
+            links.exports.update(risky)
         return visitor.findings
 
     @staticmethod

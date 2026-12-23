@@ -24,7 +24,7 @@ from modelaudit_picklescan.zip_reader import (
 )
 from modelaudit_picklescan.zip_reader import equivalent_name as _equivalent_zip_name
 
-from .._package_budget import package_work_scope
+from .._package_budget import PackageImports, package_work_scope
 from ..core_results import mark_operational_scan_error
 from ..utils import is_absolute_archive_path, is_critical_system_path, sanitize_archive_path
 from ..utils.helpers.assets import asset_from_scan_result
@@ -1916,6 +1916,8 @@ class ZipScanner(BaseArchiveScanner):
 
             package_has_peers = bool(package_roots) and sum(info.filename.endswith(".py") for info in entries) > 1
 
+            package_imports = PackageImports() if package_has_peers else None
+
             # Scan each file in the archive
             extracted_uncompressed_size = 0
             for info in extractable_entries:
@@ -2043,6 +2045,7 @@ class ZipScanner(BaseArchiveScanner):
                                 archive_kind="ZIP",
                                 torch_package_module=is_package_module,
                                 package_has_peers=package_has_peers,
+                                package_imports=package_imports,
                                 archive_path=path,
                                 member_name=name,
                                 tmp_path=tmp_path,

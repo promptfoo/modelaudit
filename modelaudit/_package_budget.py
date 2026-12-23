@@ -5,11 +5,19 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from modelaudit.detectors._jit_builtins import _BuiltinWork
+
+
+@dataclass
+class PackageImports:
+    """Direct sibling imports and dangerous exports from one package archive."""
+
+    reads: set[tuple[str, str, str]] = field(default_factory=set)
+    exports: set[tuple[str, str, str]] = field(default_factory=set)
 
 
 @dataclass

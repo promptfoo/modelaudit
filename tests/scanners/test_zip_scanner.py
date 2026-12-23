@@ -4336,6 +4336,10 @@ def test_torch_package_method_reads_globally_rebound_object() -> None:
             "def make(self):\n  class Inner:\n   cb=eval\n   def run(self): return self.cb('1+1')\n  return Inner()",
             "obj=getattr(C(), 'make')(); obj.run()",
         ),
+        (
+            "def make(self):\n  class Inner:\n   cb=eval\n   def run(self): return self.cb('1+1')\n  return Inner()",
+            "obj=vars(C)['make'](C()); obj.run()",
+        ),
     ],
 )
 def test_torch_package_reflection_rechecks_live_arguments_and_nested_classes(definition: str, call: str) -> None:
@@ -4350,6 +4354,16 @@ def test_torch_package_reflected_write_cannot_discard_a_risky_argument() -> None
     limits: set[str] = set()
     calls = high_risk_python_calls_in_source(source.format("eval").encode(), builtin_limits=limits)
     assert any(call.name == "eval" for call in calls) or "jit_unresolved_property" in limits
+
+
+@pytest.mark.parametrize("terminal", ["break", "continue", "raise"])
+def test_torch_package_finally_sees_exception_cleanup_on_early_exit(terminal: str) -> None:
+    source = (
+        "eval=len\nclass C:\n def run(self):return eval('1+1')\nfor _ in [0]:\n try:1/0\n"
+        f" except Exception as {{}}: {terminal}\n finally:C().run()\neval=len"
+    )
+    _assert_package_calls(source.format("exc"), set())
+    _assert_package_calls(source.format("eval"), {"eval"})
 
 
 def test_torch_package_exception_target_removes_global_shadow() -> None:
@@ -4671,6 +4685,23 @@ def test_torch_package_importer_can_change_peer_shadows(tmp_path: Path, write: s
     )
     result = ZipScanner().scan(str(path))
     assert any("jit_unresolved_method" in check.details.get("reasons", []) for check in result.checks) is uncertain
+    assert not any(issue.rule_code == "S104" for issue in result.issues)
+
+
+@pytest.mark.parametrize("exporter", [0, 1])
+@pytest.mark.parametrize("callback", ["eval", "len"])
+def test_torch_package_imported_callback_matches_exact_peer(tmp_path: Path, exporter: int, callback: str) -> None:
+    modules = ["", "", "from builtins import eval as reader"]
+    modules[exporter] = f"from builtins import {callback} as reader"
+    modules[1 - exporter] = (
+        f"from .entry{exporter} import reader as eval\nclass C:\n def run(self):return eval('1+1')\nanswer=C().run()"
+    )
+    path = tmp_path / "bundle.pt"
+    _write_torch_package(path, *modules)
+    result = ZipScanner().scan(str(path))
+    assert any("jit_unresolved_method" in check.details.get("reasons", []) for check in result.checks) == (
+        callback == "eval"
+    )
     assert not any(issue.rule_code == "S104" for issue in result.issues)
 
 

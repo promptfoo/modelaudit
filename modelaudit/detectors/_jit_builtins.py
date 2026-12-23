@@ -6098,8 +6098,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self, methods: list[_Method], aliases: dict[tuple[str, ...], str], *, rebound: bool = False
     ) -> None:
         # Check calls across methods in the lexical environment of the class.
-        # A nested class was already checked during the original definition.
-        if self._checking_methods or not (aliases or rebound):
+        nested = self._checking_methods
+        if not (aliases or rebound) or (nested and not self._reserve_call_expansion()):
             return
         self._checking_methods = True
         new: dict[tuple[str, ...], str] = {}
@@ -6124,7 +6124,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.yield_binding_stack.pop()
             self.return_binding_stack.pop()
             self._finish_definition()
-        self._checking_methods = False
+        self._checking_methods = nested
         if new:
             self._check_receiver_calls(methods, aliases | new)
 
@@ -6253,7 +6253,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if builtin is not None and name != shadow:
                 aliases.setdefault((name,), builtin)
                 aliases.setdefault(("__class__", name), builtin)
-        if retained and not self._checking_methods:
+        if retained and self._checking_methods:
+            # A nested factory can gain risky receiver fields on replay.
+            self._check_receiver_calls(retained, aliases)
+        elif retained:
             names: set[str] = set()
             global_reads: set[str] = set()
             nested_globals: set[str] = set()
@@ -6740,6 +6743,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 variants.append(self._snapshot_alias_state())
             else:
                 body_terminal = orelse_terminal
+        exiting = []
         for handler in node.handlers:
             for entry_state, exception_args in handler_entry_states:
                 self._restore_alias_state(entry_state)
@@ -6754,10 +6758,19 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                             container_aliases=exception_args[2],
                         )
                 handler_terminal = self._visit_statements(handler.body)
+                if handler.name is not None:
+                    self._unbind_target(ast.Name(id=handler.name, ctx=ast.Del()))
                 if handler_terminal is None:
-                    if handler.name is not None:
-                        self._unbind_target(ast.Name(id=handler.name, ctx=ast.Del()))
                     variants.append(self._snapshot_alias_state())
+                elif node.finalbody:
+                    state = self._alias_state()
+                    if self._reserve_index_work(1 + sum(len(scope) for scopes in state for scope in scopes)):
+                        exiting.append(state.copy())
+        if exiting and self._reserve_call_expansion():
+            # Finally also runs after an early exit, with the exception target
+            # removed. These paths must not contaminate the fallthrough state.
+            self._merge_alias_state_variants(original, exiting)
+            self._visit_statements(node.finalbody)
         self._merge_alias_state_variants(original, variants or [body_state])
         finally_terminal = self._visit_statements(node.finalbody)
         if finally_terminal is not None:
