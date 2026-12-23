@@ -8934,7 +8934,7 @@ class TestJITScriptDetector:
         visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
         definitions = "\n".join(f"def saved{i}(x=[len, len, len, len]): pass" for i in range(12))
         visitor.visit(ast.parse(definitions + "\neval('0')"))
-        assert sum(len(binding[2]) for binding, _ in visitor._sequence_defaults.values()) <= 16
+        assert sum(len(binding[2]) for binding, _ in visitor._captured_defaults.values()) <= 16
         assert visitor.limits == {"jit_sequence_work_limit"}
         assert visitor.findings == {"eval"}
 

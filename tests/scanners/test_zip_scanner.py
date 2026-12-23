@@ -4093,6 +4093,35 @@ def test_torch_package_class_attributes_follow_definition_order(method_last: boo
 
 
 @pytest.mark.parametrize(
+    ("replacement", "method", "unsafe"),
+    [
+        (" def setup(self): self.cb=len", "setup", False),
+        (" saved=setup\n def setup(self): self.cb=len", "saved", True),
+        (" saved=ns['setup']\n def setup(self): self.cb=len", "saved", True),
+        (" def setup(self): self.cb=len\n saved=setup", "saved", False),
+        (" if flag:\n  def setup(self): self.cb=len", "setup", True),
+    ],
+)
+def test_torch_package_method_writes_follow_surviving_targets(replacement: str, method: str, unsafe: bool) -> None:
+    prefix = " ns=vars()\n" if "ns[" in replacement else ""
+    source = (
+        f"class C:\n{prefix} def setup(self): self.cb=eval\n{replacement}\n"
+        f" def run(self): self.{method}(); return self.cb('1+1')\nC().run()"
+    )
+    _assert_package_calls(source, {"eval"} if unsafe else set())
+
+
+@pytest.mark.parametrize(("before", "after"), [("len", "eval"), ("eval", "len")])
+def test_torch_package_method_default_survives_rebinding(before: str, after: str) -> None:
+    # The body also reads the changed global, forcing late method analysis.
+    source = (
+        f"callback={before}\nclass C:\n def run(self, cb=callback): return cb('1+1'), callback\n"
+        f"callback={after}\nC().run()"
+    )
+    _assert_package_calls(source, {"eval"} if before == "eval" else set())
+
+
+@pytest.mark.parametrize(
     ("tail", "unsafe"),
     [
         ("answer = Box().run()", False),
