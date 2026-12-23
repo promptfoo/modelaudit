@@ -9780,6 +9780,28 @@ class TestJITScriptDetector:
                 set(),
             )
 
+    @pytest.mark.parametrize("owner", ["warnings.sys.modules[__name__]", "mod"])
+    def test_uncertain_module_member_write_invalidates_getter_global(self, owner: str) -> None:
+        setup = (
+            "import warnings\nmod = warnings.sys.modules[__name__]\n"
+            "cb = eval\nclass Box:\n    @property\n    def child(self): return cb\ncb = len\n"
+        )
+        write = f"{owner}.cb = eval; "
+        read = "Box().child('1+1')"
+        assert _analyze_aliases(setup + write + read) == ({"eval"}, {"jit_unresolved_property"})
+        replaced = "box = Box(); Box.child = property(lambda self: cb); "
+        assert _analyze_aliases(setup + replaced + write + "box.child('1+1')") == (
+            {"eval"},
+            {"jit_unresolved_property"},
+        )
+        assert _analyze_aliases(setup.replace("cb = eval", "cb = len") + write + read)[1] == {"jit_unresolved_property"}
+        unchanged = f"{owner}.cb = len; "
+        assert _analyze_aliases(setup + unchanged + read) == (set(), set())
+        for earlier in (write, f"{owner}.len = eval; ", "len = eval; "):
+            assert _analyze_aliases(setup + earlier + unchanged + read) == ({"eval"}, {"jit_unresolved_property"})
+        assert _analyze_aliases(setup + write + "cb = len; " + read) == (set(), set())
+        assert _analyze_aliases(setup + f"{owner}.other = eval; " + read) == (set(), set())
+
     @pytest.mark.parametrize("params", ["h=Holder", "*, h=Holder()"])
     def test_uncaptured_property_default_does_not_resolve_a_replacement_name(self, params: str) -> None:
         for before, after in (("eval", "len"), ("len", "eval")):
@@ -10409,6 +10431,23 @@ class TestJITScriptDetector:
                 "LOCAL", inner
             )
             assert _analyze_aliases(source) == ({"eval"} if outer == "eval" else set(), set())
+
+    @pytest.mark.parametrize(
+        "install",
+        [
+            "locals().update(child=REPLACEMENT)",
+            "vars().__setitem__('child', REPLACEMENT)",
+            "ns = locals(); ns.update(child=REPLACEMENT)",
+        ],
+    )
+    def test_escaped_class_namespace_can_replace_descriptor(self, install: str) -> None:
+        source = (
+            "cb=eval\nclass Box:\n @property\n def child(self):return cb\n "
+            + install.replace("REPLACEMENT", "property(lambda self: eval)")
+            + "\ncb=len\nBox().child('0')"
+        )
+        assert _analyze_aliases(source)[1] == {"jit_unresolved_property"}
+        assert _analyze_aliases(source.replace("lambda self: eval", "lambda self: len"))[0] == set()
 
     def test_scalar_descriptor_distinguishes_metadata_and_getter_changes(self) -> None:
         setup = (
