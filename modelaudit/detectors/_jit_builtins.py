@@ -469,14 +469,21 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return self._first_marker_value(scope, self._builtin_helper_marker_prefix(name))
         return None
 
+    def _finish_package_scope(self, scope: int) -> None:
+        if self.package_closures is None:
+            return
+        # Methods can observe a later binding or deletion in their enclosing scope.
+        for cls, name in self._closure_reads.pop(scope, ()):
+            bindings = self.package_closures[cls]
+            if bindings.get(name) in self.dangerous_builtins:
+                continue
+            if scope == 0 and name not in self.defined_names[0]:
+                bindings.pop(name, None)
+            elif builtin := self._package_builtin_binding(scope, name):
+                bindings[name] = builtin
+
     def _pop_scope(self) -> None:
-        if self.package_closures is not None:
-            # Captured locals may be rebound before the factory returns.
-            for cls, name in self._closure_reads.pop(len(self.alias_scopes) - 1, ()):
-                if self.package_closures[cls].get(name) in self.dangerous_builtins:
-                    continue
-                if builtin := self._package_builtin_binding(-1, name):
-                    self.package_closures[cls][name] = builtin
+        self._finish_package_scope(len(self.alias_scopes) - 1)
         self._evaluated_callables.pop()
         self._evaluated_calls.pop()
         self.alias_scopes.pop()
@@ -4061,6 +4068,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._evaluated_calls[-1].clear()
             self.visit(statement)
 
+        self._finish_package_scope(0)
         if alternate := self._alternate_sequence_pass():
             try:
                 alternate.visit(node)
@@ -4177,8 +4185,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if node.value is not None:
             self.visit(node.value)
             self._bind_targets_from_value((node.target,), node.value)
-        else:
+        elif self.package_closures is None:
             self._bind_target(node.target, None)
+        if self.package_closures is not None and not self.deferred_annotations and self.scope_kinds[-1] != "function":
+            self.visit(node.annotation)
 
     def _extend_sequence(self, target: ast.AST, value: ast.AST) -> bool:
         if not isinstance(target, ast.Name):
@@ -4417,8 +4427,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             function_id = f"property:{function_id}"
         elif "property" in decorators and decorators[0] != "staticmethod":
             function_id = f"wrapped_property:{function_id}"
-        for _name, annotation in _function_annotations(node):
-            self.visit(annotation)
+        if not self.deferred_annotations or self.package_closures is None:
+            for _name, annotation in _function_annotations(node):
+                self.visit(annotation)
         default_bindings = self._argument_default_bindings(node.args, defining=True)
         self._bind_name(node.name, None)
         nonlocal_names = self._push_function_scope(node, default_bindings)
@@ -5054,15 +5065,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return result
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        if self.package_closures is not None and len(self.scope_kinds) > 1:
-            # Methods close over enclosing functions, skipping class namespaces.
+        if self.package_closures is not None:
+            # Capture enclosing bindings at the class, even within a compound statement.
             # A factory can run repeatedly. Keep any observed dangerous binding.
             closure = self.package_closures.setdefault(node, {})
             pending = self.dangerous_builtins | _IMPLICIT_BUILTINS
-            for scope in range(len(self.scope_kinds) - 1, 0, -1):
-                if self.scope_kinds[scope] != "function":
+            for scope in reversed(range(len(self.scope_kinds))):
+                if self.scope_kinds[scope] not in {"module", "function"}:
                     continue
-                bound = self.alias_scopes[scope].keys() & pending
+                bound = pending & (self.defined_names[0] if scope == 0 else self.alias_scopes[scope].keys())
                 for name in bound:
                     self._closure_reads.setdefault(scope, set()).add((node, name))
                     if closure.get(name) not in self.dangerous_builtins:
@@ -6933,33 +6944,14 @@ class _ClassInstanceBuiltinVisitor(ast.NodeVisitor):
     def __init__(self, primary: _DangerousBuiltinCallVisitor) -> None:
         self.primary = primary
         self.findings: set[str] = set()
-        self._module_shadows: dict[str, str | None] = {}
         self._closure: dict[str, str | None] = {}
 
-    def visit_package(self, tree: ast.AST) -> None:
-        # Method replay normally lacks surrounding source. For a whole module,
-        # inherit only definite builtin shadows established before the class.
-        if not isinstance(tree, ast.Module):
-            self.visit(tree)
-            return
-        shadows = (self.primary.dangerous_builtins | _IMPLICIT_BUILTINS) & self.primary.defined_names[0]
-        last_write: dict[str, int] = {}
-        if shadows:
-            for index, statement in enumerate(tree.body):
-                for name in _ScopeBindings([statement]).local_names & shadows:
-                    last_write[name] = index
-        for index, statement in enumerate(tree.body):
-            self.visit(statement)
-            for name, write in last_write.items():
-                if write == index:
-                    self._module_shadows[name] = self.primary._package_builtin_binding(0, name)
-
-    def _seed_module_shadows(self, visitor: _DangerousBuiltinCallVisitor) -> bool:
+    def _seed_package_bindings(self, visitor: _DangerousBuiltinCallVisitor) -> bool:
         if self.primary.package_closures is None:
             return True
         visitor.package_closures = {}
-        bindings = self._module_shadows | self._closure
-        for name, builtin in bindings.items():
+        visitor.deferred_annotations = self.primary.deferred_annotations
+        for name, builtin in self._closure.items():
             if not visitor._reserve_index_work(1 + len(visitor.builtins_module_aliases[0])):
                 return False
             visitor._bind_name(
@@ -6974,10 +6966,10 @@ class _ClassInstanceBuiltinVisitor(ast.NodeVisitor):
         visitor = _DangerousBuiltinCallVisitor(
             self.primary.dangerous_builtins, limits=self.primary.limits, work=self.primary.work
         )
-        if not self._seed_module_shadows(visitor):
+        if not self._seed_package_bindings(visitor):
             return
         yield visitor
-        if (alternate := visitor._alternate_sequence_pass()) and self._seed_module_shadows(alternate):
+        if (alternate := visitor._alternate_sequence_pass()) and self._seed_package_bindings(alternate):
             yield alternate
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:

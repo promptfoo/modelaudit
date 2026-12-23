@@ -3844,6 +3844,9 @@ def _write_torch_package(path: Path, *modules: str, marker_root: str = "bundle")
     ("source", "expected"),
     [
         ("eval = len\nclass Box:\n    def run(self): return eval('x')", set()),
+        ("if True:\n    eval = len\n    class Box:\n        def run(self): return eval('x')", set()),
+        ("if True:\n    len = eval\n    class Box:\n        def run(self): return len('1+1')", {"S104"}),
+        ("from __future__ import annotations\ndef transform(x: eval('T')): return x", set()),
         ("list = lambda x: [len]\nclass Box:\n    def run(self): return list([eval])[0]('x')", set()),
         ("from builtins import list\nclass Box:\n    def run(self): return list([eval])[0]('1+1')", {"S104"}),
         ("from .operator import call; answer = call(eval, 'x')", set()),
@@ -3952,6 +3955,25 @@ def test_torch_package_method_keeps_lookup_helper_binding(binding: str, lookup: 
         limits: set[str] = set()
         calls = high_risk_python_calls_in_source(f"import builtins\n{program}".encode(), builtin_limits=limits)
         assert {call.name for call in calls} == expected
+        assert not limits
+
+
+@pytest.mark.parametrize(
+    ("statement", "postponed_risk"),
+    [
+        ("class Box:\n    def run(self) -> eval('T'): pass", False),
+        ("value: [[eval]][0][0]('T') = 1", False),
+        ("class Box:\n    value: eval('T') = 1", False),
+        ("def run(value: int = eval('1+1')): pass", True),
+        ("value: int = eval('1+1')", True),
+        ("callback = eval; callback: object; callback('1+1')", True),
+    ],
+)
+def test_torch_package_postpones_only_annotations(statement: str, postponed_risk: bool) -> None:
+    for prefix, risk in (("", True), ("from __future__ import annotations\n", postponed_risk)):
+        limits: set[str] = set()
+        calls = high_risk_python_calls_in_source((prefix + statement).encode(), builtin_limits=limits)
+        assert {call.rule_code for call in calls} == ({"S104"} if risk else set())
         assert not limits
 
 

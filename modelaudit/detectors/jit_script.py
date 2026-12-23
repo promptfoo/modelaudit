@@ -13837,7 +13837,7 @@ class JITScriptDetector:
         visitor = _DangerousBuiltinCallVisitor(set(DANGEROUS_BUILTINS), limits=limits, work=work)
         visitor.package_closures = {}
         classes = _ClassInstanceBuiltinVisitor(visitor)
-        for analyze in (visitor.visit, classes.visit_package):
+        for analyze in (visitor.visit, classes.visit):
             try:
                 analyze(tree)
             except RecursionError:
