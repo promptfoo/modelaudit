@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
 
-from modelaudit._package_budget import PackageImports, package_work
+from modelaudit._package_budget import PackageImports, PeerLookups, package_work
 from modelaudit.detectors._jit_builtins import (
     _BUILTINS_MODULE_NAMES,
     _INDIRECT_GETITEM_REASON,
@@ -14119,9 +14119,19 @@ class JITScriptDetector:
             elif isinstance(node, (ast.Import, ast.ImportFrom, ast.Attribute)):
                 exports = True
             if peer and isinstance(
-                node, (ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.Attribute, ast.Call, ast.Import, ast.ImportFrom)
+                node,
+                (
+                    ast.Assign,
+                    ast.AnnAssign,
+                    ast.NamedExpr,
+                    ast.Attribute,
+                    ast.Call,
+                    ast.Import,
+                    ast.ImportFrom,
+                    ast.FunctionDef,
+                ),
             ):
-                peer_nodes.append((node, depth == 0))
+                peer_nodes.append((node, depth == (1 if isinstance(node, ast.FunctionDef) else 0)))
             stack.append((ast.iter_child_nodes(node), depth))
         # Only infer an unused module binding if no other packaged source
         # or explicit namespace access could consume it.
@@ -14130,6 +14140,9 @@ class JITScriptDetector:
         isolated = not (limits or package_has_peers or peer)
         visitor = _DangerousBuiltinCallVisitor(set(DANGEROUS_BUILTINS), limits=limits, work=work)
         visitor.package_has_peers = package_has_peers
+        getters = PeerLookups()
+        if peer:
+            visitor.peer_getters = getters
         visitor.discarded_calls = unused
         try:
             visitor.visit(tree)
@@ -14144,12 +14157,14 @@ class JITScriptDetector:
             dangerous = frozenset(visitor.dangerous_builtins)
             exported: list[tuple[str, frozenset[str] | None]] = []
             for name, value in visitor.alias_scopes[0].items():
+                if visitor._builtin_helper_marker_prefix(name) + "getattr" in visitor.builtins_module_aliases[0]:
+                    getters.exports.add(name)
                 if value in dangerous:
                     exported.append((name, None))
                 if name in visitor.builtins_module_aliases[0]:
                     # Only seed public slots still bound to the builtin namespace.
                     exported.append((name, dangerous))
-            if links.record(member, peer_nodes, reads, exported, visitor._reserve_index_work):
+            if links.record(member, peer_nodes, reads, getters, exported, visitor._reserve_index_work):
                 limits.add(_UNRESOLVED_METHOD_REASON)
         return visitor.findings
 

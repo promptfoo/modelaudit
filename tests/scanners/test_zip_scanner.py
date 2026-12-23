@@ -4577,6 +4577,18 @@ def test_torch_package_method_writes_follow_surviving_targets(replacement: str, 
     _assert_package_calls(source, {"eval"} if unsafe else set())
 
 
+def test_torch_package_surviving_method_can_clear_builtin_shadow() -> None:
+    source = (
+        "eval=len\nclass C:\n def enable(self):globals().clear()\n def run(self):return eval('1+1')\n"
+        "def f(obj=C()):\n vars(type(obj))['enable'](obj)\n return obj.run()\nanswer=f()"
+    )
+    limits: set[str] = set()
+    high_risk_python_calls_in_source(source.encode(), builtin_limits=limits)
+    assert "jit_unresolved_method" in limits
+    _assert_package_calls(source.replace("def run(self)", "def run(self,eval=len)"), set())
+    _assert_package_calls(source.replace(" def run", " def enable(self):pass\n def run"), set())
+
+
 @pytest.mark.parametrize(("before", "after"), [("len", "eval"), ("eval", "len")])
 def test_torch_package_method_default_survives_rebinding(before: str, after: str) -> None:
     # The body also reads the changed global, forcing late method analysis.
@@ -4725,6 +4737,17 @@ def test_torch_package_eager_class_global_writes(entry: str, operation: str) -> 
         assert "jit_unresolved_method" in limits
 
 
+def test_final_method_reads_only_its_own_instance_field() -> None:
+    source = (
+        "class Q:pass\nq=Q();r=Q();q.cb=len\nclass C:\n def run(self):return q.cb('1+1')\nr.cb=eval\nanswer=C().run()"
+    )
+    _assert_package_calls(source, set())
+    limits: set[str] = set()
+    calls = high_risk_python_calls_in_source(source.replace("r=Q()", "r=q").encode(), builtin_limits=limits)
+    assert any(call.name == "eval" for call in calls) or "jit_unresolved_method" in limits
+    _assert_package_calls(source.replace("r.cb=eval", "r.cb=eval;q=r"), {"eval"})
+
+
 def test_immediate_plain_field_overwrite_needs_no_abstention() -> None:
     source = "class Q:pass\nq=Q()\nq.cb=len\nclass C:\n def run(self):return q.cb('1+1')\nq.cb=eval\n"
     _assert_package_calls(source + "q.cb=len\nC().run()", set())
@@ -4825,6 +4848,9 @@ def test_torch_package_parent_import(tmp_path: Path, callback: str, reverse: boo
     [
         "from . import relay as peer; peer.cb",
         "from . import relay as peer; getattr(peer, 'cb')",
+        "from . import relay as peer; lookup=getattr; saved=lookup; saved(peer, 'cb')",
+        "from . import relay as peer; import builtins as b; b.getattr(peer, 'cb')",
+        "from . import relay as peer; import builtins; fetch=builtins.getattr; fetch(peer, 'cb', (fetch:=len))",
         "import lib.relay; lib.relay.cb",
         "import lib.relay as peer; alias=peer; alias.cb",
         "import lib.relay as peer; alias: object=peer; alias.cb",
@@ -4849,6 +4875,44 @@ def test_torch_package_peer_reexports(tmp_path: Path, callback: str, reverse: bo
     assert any("jit_unresolved_method" in check.details.get("reasons", []) for check in result.checks) == (
         callback == "eval"
     )
+    assert not any(issue.rule_code == "S104" for issue in result.issues)
+
+
+def test_torch_package_rebound_getattr_alias_does_not_project_peer_member(tmp_path: Path) -> None:
+    path = tmp_path / "bundle.pt"
+    _write_torch_package(
+        path,
+        "from builtins import eval as cb",
+        "from . import entry0; lookup=getattr; lookup=lambda *args: len; answer=lookup(entry0, 'cb')('1+1')",
+    )
+    result = ZipScanner().scan(str(path))
+    assert result.success
+    assert not any(issue.rule_code == "S104" for issue in result.issues)
+
+
+@pytest.mark.parametrize("exporter", [0, 1])
+@pytest.mark.parametrize(
+    ("source", "alias", "member", "uncertain"),
+    [
+        ("from builtins import getattr", "getattr", "eval", True),
+        ("import builtins as b; getattr=b.getattr", "lookup", "exec", True),
+        ("from builtins import getattr", "getattr", "len", False),
+        ("def getattr(*args):return len", "getattr", "eval", False),
+    ],
+)
+def test_torch_package_reexported_getattr(
+    tmp_path: Path, exporter: int, source: str, alias: str, member: str, uncertain: bool
+) -> None:
+    modules = ["", ""]
+    modules[exporter] = source
+    modules[1 - exporter] = (
+        f"from .entry{exporter} import getattr as {alias}\nimport builtins\n"
+        f"class C:\n def run(self):return {alias}(builtins,'{member}')('1+1')\nanswer=C().run()"
+    )
+    path = tmp_path / "bundle.pt"
+    _write_torch_package(path, *modules)
+    result = ZipScanner().scan(str(path))
+    assert any("jit_unresolved_method" in check.details.get("reasons", []) for check in result.checks) is uncertain
     assert not any(issue.rule_code == "S104" for issue in result.issues)
 
 
@@ -4892,6 +4956,45 @@ def test_torch_package_reexports_stay_in_the_archive_root() -> None:
     ):
         high_risk_python_calls_in_source(source.encode(), builtin_limits=limits, peer=(member, links))
     assert not limits
+
+
+def test_torch_package_private_import_does_not_reach_unrelated_method(tmp_path: Path) -> None:
+    path = tmp_path / "bundle.pt"
+    helper = "def load():\n from .entry0 import callback\n"
+    tail = "class C:\n def run(self):return callback('1+1')\nanswer=C().run()"
+    _write_torch_package(path, "callback=eval", "callback=len\n" + helper + tail)
+    result = ZipScanner().scan(str(path))
+    assert result.success
+    assert not any(issue.rule_code == "S104" for issue in result.issues)
+    for change in (
+        helper + " return lambda: callback\ncallback=load()()\n",
+        helper.replace(" from", " global callback\n from") + "load()\n",
+    ):
+        _write_torch_package(path, "callback=eval", "callback=len\n" + change + tail)
+        result = ZipScanner().scan(str(path))
+        assert any("jit_unresolved_method" in check.details.get("reasons", []) for check in result.checks)
+
+
+@pytest.mark.parametrize(
+    "consumer",
+    [
+        "def load():\n from .entry0 import callback, NO_SUCH_NAME\ntry:load()\n"
+        "except ImportError as e:callback=e.__traceback__.tb_next.tb_frame.f_locals['callback']\n"
+        "answer=callback('1+1')",
+        "class Hold:\n def __ror__(self,callback):self.cb=callback\nh=Hold()\n"
+        "def load():\n from .entry0 import callback\n callback |= h\nload()\nanswer=h.cb('1+1')",
+        "class C:\n def load(self):\n  from .entry0 import callback as __cb\n"
+        "  return _C__cb\n__cb=C().load()\nanswer=__cb('1+1')",
+    ],
+)
+def test_torch_package_private_import_with_implicit_reader(tmp_path: Path, consumer: str) -> None:
+    path = tmp_path / "bundle.pt"
+    for value in ("len", "eval"):
+        _write_torch_package(path, "callback=" + value, consumer)
+        result = ZipScanner().scan(str(path))
+        assert any("jit_unresolved_method" in check.details.get("reasons", []) for check in result.checks) == (
+            value == "eval"
+        )
 
 
 def test_torch_package_reexports_charge_shared_work() -> None:

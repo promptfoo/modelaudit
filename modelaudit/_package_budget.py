@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from importlib.util import resolve_name
 from typing import TYPE_CHECKING
 
@@ -14,14 +15,31 @@ if TYPE_CHECKING:
     from modelaudit.detectors._jit_builtins import _BuiltinWork
 
 
+class _Resolver(Enum):
+    GETATTR = auto()
+
+
+@dataclass
+class PeerLookups:
+    """Locally resolved halves of a cross-module attribute lookup."""
+
+    calls: set[ast.Call] = field(default_factory=set)
+    risky: set[ast.expr] = field(default_factory=set)
+    exports: set[str] = field(default_factory=set)
+
+
+_Value = str | frozenset[str] | _Resolver | None
+
+
 @dataclass(eq=False, slots=True)
 class _Slot:
     # None marks a dangerous builtin, strings name peers, and a frozen set
     # describes dangerous members of the reexported builtin module.
-    values: set[str | frozenset[str] | None] = field(default_factory=set)
+    values: set[_Value] = field(default_factory=set)
     copies: set[_Slot] = field(default_factory=set)
     attributes: dict[str, _Slot] = field(default_factory=dict)
     read: bool = False
+    risky_lookup: bool = False
 
 
 @dataclass
@@ -35,6 +53,7 @@ class PackageImports:
         member: str,
         nodes: list[tuple[ast.AST, bool]],
         reads: set[str],
+        getters: PeerLookups,
         exports: list[tuple[str, frozenset[str] | None]],
         reserve: Callable[[int], bool],
     ) -> bool:
@@ -42,7 +61,7 @@ class PackageImports:
         root, _, path = member.partition("/")
         package = path.rpartition("/")[0].replace("/", ".")
         absolute = path.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
-        pending: list[tuple[_Slot, str | frozenset[str] | None]] = []
+        pending: list[tuple[_Slot, _Value]] = []
 
         def symbol(module: str, name: str) -> _Slot:
             return self._symbols.setdefault((root, module, name), _Slot())
@@ -66,6 +85,8 @@ class PackageImports:
             child = parent
         pending.extend((symbol(absolute, name), value) for name, value in exports)
 
+        pending.extend((symbol(absolute, name), _Resolver.GETATTR) for name in getters.exports)
+
         # Private local slots distinguish imports read in this module from
         # its own builtin aliases, which the ordinary visitor already tracks.
         local: dict[str, _Slot] = {}
@@ -82,13 +103,29 @@ class PackageImports:
 
         if not any(isinstance(stmt, (ast.Import, ast.ImportFrom)) for stmt, _ in nodes):
             nodes = []
+        unread: set[ast.alias] = set()
+        # A private, unused import cannot feed a sibling method's local.
+        # Keep partial imports, captured frames and all implicit reads.
+        if not any(isinstance(stmt, ast.Attribute) and stmt.attr == "f_locals" for stmt, _ in nodes):
+            for stmt, top_level in nodes:
+                if (
+                    top_level
+                    and isinstance(stmt, ast.FunctionDef)
+                    and not stmt.decorator_list
+                    and stmt.name not in reads
+                ):
+                    match stmt.body:
+                        case [ast.Import(names=[alias])] | [ast.ImportFrom(names=[alias])]:
+                            unread.add(alias)
         # Children precede parents here. Each attribute path is built once.
         for stmt, exported in reversed(nodes):
             if isinstance(stmt, (ast.Attribute, ast.Call)):
                 match stmt:
                     case ast.Attribute(value=obj, attr=attr, ctx=ast.Load()):
                         pass
-                    case ast.Call(func=ast.Name(id="getattr"), args=[obj, ast.Constant(value=str() as attr), *_]):
+                    case ast.Call(func=func, args=[obj, ast.Constant(value=str() as attr), *_]) if (
+                        stmt in getters.calls or (isinstance(func, ast.Name) and func.id == "getattr")
+                    ):
                         pass
                     case _:
                         continue
@@ -115,6 +152,8 @@ class PackageImports:
                         except ImportError:
                             continue
                 for alias in stmt.names:
+                    if alias in unread:
+                        continue
                     name = alias.asname or alias.name.partition(".")[0]
                     if isinstance(stmt, ast.Import):
                         source = _Slot(values={alias.name if alias.asname else name})
@@ -122,6 +161,10 @@ class PackageImports:
                         source = symbol(module, alias.name)
                     if not alias_to(source, name, exported):
                         return False
+
+        for callee in getters.risky:
+            if slot := reference(callee):
+                slot.risky_lookup = True
 
         matched = False
         # Each slot/value pair is published once. New edges also receive
@@ -136,7 +179,11 @@ class PackageImports:
             pending.extend((target, value) for target in slot.copies)
             if value is None:
                 matched |= slot.read
+            elif value is _Resolver.GETATTR:
+                matched |= slot.risky_lookup
             elif isinstance(value, frozenset):
+                if getter := slot.attributes.get("getattr"):
+                    pending.append((getter, _Resolver.GETATTR))
                 pending.extend((projected, None) for name, projected in slot.attributes.items() if name in value)
             else:
                 for name, projected in slot.attributes.items():
