@@ -333,7 +333,7 @@ class _BuiltinWork:
 
 def _fresh_instance_method(cls: ast.ClassDef, stmt: ast.stmt) -> str | None:
     """Recognize Class().method() on an undecorated, base-free class."""
-    if cls.bases or cls.keywords or cls.decorator_list or getattr(cls, "type_params", ()):
+    if getattr(cls, "type_params", ()) or cls.bases or cls.keywords or cls.decorator_list:
         return None
     match stmt:
         case ast.Expr(value=call) | ast.Assign(targets=[ast.Name()], value=call):
