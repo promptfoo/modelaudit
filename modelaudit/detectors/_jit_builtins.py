@@ -4940,6 +4940,23 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 else:
                     terminal = self._visit_statements(function_node.body)
                     returned = terminal.value if isinstance(terminal, ast.Return) else None
+                owner = returned.func if isinstance(returned, ast.Call) else returned
+                if (
+                    self.limits is not None
+                    and isinstance(owner, ast.Name)
+                    and (
+                        self._is_class_name(owner)
+                        or self._lookup_container_identity(owner.id) in self._instance_identities
+                    )
+                    and self._reserve_index_work(sum(map(len, self.attribute_function_names)))
+                    and any(
+                        binding and binding[0] and any(fid.startswith("property:") for fid, _ in targets)
+                        for _, binding, targets in self._resolve_attribute_function_summaries(owner).values()
+                    )
+                ):
+                    # Return bindings lose the class's descriptors. A dangerous
+                    # callback can escape here without being called.
+                    self.limits.add(_UNRESOLVED_PROPERTY_REASON)
                 # Retain a fresh list or a live alias before the callee scope
                 # disappears. Return summaries alone store only the slots.
                 if (

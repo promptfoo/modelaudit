@@ -9727,6 +9727,21 @@ class TestJITScriptDetector:
             )
             assert _analyze_aliases(source) == ({"eval"} if before == "eval" else set(), set())
 
+    @pytest.mark.parametrize(
+        "returned, access",
+        [("return Box", "instance()"), ("return Box()", "instance"), ("b = Box(); return b", "instance")],
+    )
+    def test_escaped_factory_property_marks_lost_callback_coverage(self, returned: str, access: str) -> None:
+        factory = (
+            "def factory(cb):\n    class Box:\n        @property\n"
+            f"        def child(self, fn=cb): return fn\n    {returned}\n"
+        )
+        assert _analyze_aliases(factory.replace("fn=cb", "fn=eval")) == (set(), set())
+        for first, second in (("len", "eval"), ("eval", "len"), ("len", "str")):
+            calls = f"instance = factory({first}); other = factory({second}); {access}.child('1+1')"
+            limits = {"jit_unresolved_property"} if "eval" in (first, second) else set()
+            assert _analyze_aliases(factory + calls) == (set(), limits)
+
     @pytest.mark.parametrize("access", ["Box().child", "box.child", "[box.child][0]", "box.child.__call__"])
     @pytest.mark.parametrize("target", ["cb", "ns = globals(); ns['cb']"])
     def test_scalar_property_uses_current_global_binding(self, access: str, target: str) -> None:
