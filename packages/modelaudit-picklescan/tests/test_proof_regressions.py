@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
-from modelaudit_picklescan import SafetyVerdict, ScanStatus, api, scan_bytes, scan_file
+from modelaudit_picklescan import Finding, PickleReport, SafetyVerdict, ScanStatus, Severity, api, scan_bytes, scan_file
 
 _RECONSTRUCT = b"cnumpy.core.multiarray\n_reconstruct\ncnumpy\nndarray\nK\x00\x85C\x01b\x87R"
 _SHARED = b"N" + b"2\x86" * 12
@@ -440,19 +440,24 @@ def test_protocol_two_type_keys_preserve_checkpoint_verdict(tmp_path: Path, name
 
 
 def test_repeated_tensor_definitions_share_one_replay() -> None:
-    from dataclasses import replace
-
     from modelaudit_picklescan._source_parser import scan_budget
 
     header = b"ctorch._utils\n_rebuild_tensor_v2\n"
     block = header + b")R0"
     payload = block * 12 + b"N."
-    report = scan_bytes(payload, enrich_call_graph=False)
-    # Cover all positions even on builds that deduplicate invocation shapes.
-    calls = [
-        {"global_position": i * len(block), "module": "torch._utils", "name": "_rebuild_tensor_v2"} for i in range(12)
-    ]
-    report = replace(report, metadata={**report.metadata, "callable_invocations": calls})
+    # Exercise every position even when the installed torch is trusted.
+    ref = {"module": "torch._utils", "name": "_rebuild_tensor_v2"}
+    positions = range(0, len(block) * 12, len(block))
+    report = PickleReport(
+        source="tensor.pkl",
+        status=ScanStatus.COMPLETE,
+        verdict=SafetyVerdict.SUSPICIOUS,
+        findings=tuple(
+            Finding("tensor", Severity.WARNING, rule_code="NON_ALLOWLISTED_GLOBAL", details={**ref, "position": pos})
+            for pos in positions
+        ),
+        metadata={"callable_invocations": [{**ref, "global_position": pos} for pos in positions]},
+    )
     with (
         patch.object(api, "_distribution_owns_module", return_value=True),
         patch.object(api, "import_only_reference_is_proven_trusted_for_pickle_invocation", return_value=True),
