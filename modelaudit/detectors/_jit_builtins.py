@@ -168,6 +168,7 @@ class _DefinitionScope:
     descriptors: set[str]
     replaced_count: int
     writes: set[str] = field(default_factory=set)
+    exposed_globals: set[str] = field(default_factory=set)
     state: _BuiltinAliasState | None = None
 
 
@@ -467,6 +468,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._read_methods: set[str] = set()
         self._nonlocal_names: dict[int, set[str]] = {}
         self._changed_cells: dict[int, set[str]] = {}
+        self._exposed_globals: set[str] = set()
+        self._method_exposures: dict[_Method, set[str]] = {}
         self._checking_methods = False
         self._late_methods: dict[int, list[_LateClass]] = {}
         self._late_writes: dict[int, dict[str, _LateWrite]] = {}
@@ -3301,9 +3304,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         scope = scope_index % len(self.scope_kinds)
         classes = self._late_methods.get(scope)
         nonlocal_write = name in self._nonlocal_names.get(scope, ())
-        if classes or nonlocal_write:
+        global_write = name in self.global_name_scopes[scope] and bool(self._definition_scopes)
+        if classes or nonlocal_write or global_write:
             # Removing a module shadow exposes the implicit builtin again.
-            helper = name if not defined and scope == 0 else builtin_helper
+            helper = name if not defined and (scope == 0 or global_write) else builtin_helper
             resolver: str | frozenset[str] | None = builtin or resolver_marker or callback_invoker or operator_helper
             if builtins_module:
                 resolver = "builtins"
@@ -3312,14 +3316,19 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             elif constant_strings:
                 resolver = frozenset(self.dangerous_builtins & constant_strings) or resolver
             slots = container_aliases or {}
-            if nonlocal_write and (
+            if (nonlocal_write or global_write) and (
                 resolver
                 or (self._reserve_index_work(len(slots)) and not self.dangerous_builtins.isdisjoint(slots.values()))
             ):
-                for i in range(scope - 1, 0, -1):
-                    if self.scope_kinds[i] == "function" and name in self.alias_scopes[i]:
-                        self._changed_cells.setdefault(i, set()).add(name)
-                        break
+                if global_write:
+                    # Record intermediate writes, even if this method restores
+                    # a harmless binding after calling another method.
+                    self._definition_scopes[-1].exposed_globals.add(name)
+                else:
+                    for i in range(scope - 1, 0, -1):
+                        if self.scope_kinds[i] == "function" and name in self.alias_scopes[i]:
+                            self._changed_cells.setdefault(i, set()).add(name)
+                            break
             if classes:
                 writes = self._late_writes.setdefault(scope, {})
                 previous = writes.get(name)
@@ -3474,7 +3483,19 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     _DESCRIPTOR_HOOKS = ("__init__", "__new__", "__set_name__")
     _MUTABLE_METADATA = ("__defaults__", "__kwdefaults__", "__closure__")
 
-    def _written_attribute(self, target: ast.Attribute, helper: str | None = None) -> tuple[str, ...] | None:
+    def _guard_peer_write(self, owner: ast.expr) -> None:
+        # A peer may replace or remove a trusted shadow through an escaped
+        # namespace. Per-module replay cannot see the new binding.
+        if (
+            self.package_has_peers
+            and self.limits is not None
+            and not (self._is_class_name(owner) or self._plain_instance(owner))
+        ):
+            self.limits.add(_UNRESOLVED_METHOD_REASON)
+
+    def _written_attribute(
+        self, target: ast.Attribute, helper: str | None = None, *, risky: bool = False
+    ) -> tuple[str, ...] | None:
         owner = target.value
         if target.attr == "cell_contents":
             self.visit(owner)
@@ -3512,6 +3533,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._lookup_container_identity(owner.id) in self._instance_identities or self._plain_instance(owner)
         )
         if not instance and not self._is_class_name(owner):
+            if risky or (target.attr in self.dangerous_builtins and helper not in _SCALAR_SHADOWS):
+                self._guard_peer_write(owner)
             # An unknown receiver can also be the current module. A later
             # definite global assignment clears the rebound marker.
             if not self._same_builtin(target.attr, helper):
@@ -3609,7 +3632,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if function_summary is not None:
                 self.function_summary_scopes[scope_index][target.id] = function_summary
         elif isinstance(target, ast.Attribute):
-            attribute_key = self._written_attribute(target, builtin_helper if not builtin else None)
+            attribute_key = self._written_attribute(
+                target, builtin_helper if not builtin else None, risky=bool(builtin)
+            )
             if attribute_key is not None:
                 if target.attr in {"list", "tuple"} and (
                     self._is_builtins_module(target.value)
@@ -4958,6 +4983,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     ] if self._is_module_namespace(owner):
                         self._fixed_writes[id(node)] = helper
         if self.scope_kinds[-2] == "class":
+            if exposed := self._definition_scopes[-1].exposed_globals:
+                self._method_exposures[node] = exposed
             receiver = self._method_receiver(node)
             writes = self._method_aliases.setdefault(node, {})
             if receiver:
@@ -5732,6 +5759,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         writes = self._late_writes.pop(scope, {})
         self._nonlocal_names.pop(scope, None)
         changed_cells = self._changed_cells.pop(scope, set())
+        if not scope:
+            changed_cells.update(self._exposed_globals & self._method_uses)
         for index, context in enumerate(classes):
             methods, aliases, names, cells, global_reads = context
             names.update(global_reads if not scope else global_reads & self.global_name_scopes[scope])
@@ -5912,6 +5941,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             global_reads: set[str] = set()
             nested_globals: set[str] = set()
             for method in retained:
+                self._exposed_globals.update(self._method_exposures.get(method, ()))
                 declared = self._method_globals.get(method, ())
                 special = method.name.startswith("__") and method.name.endswith("__")
                 match method.body:
@@ -6906,23 +6936,30 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._invalidate_instance_slots(args[0])
             if helper == "delattr" and (member := self._constant_string(args[1])):
                 self._written_attribute(ast.Attribute(value=args[0], attr=member, ctx=ast.Del()))
+            else:
+                self._guard_peer_write(args[0])
         elif isinstance(func, ast.Attribute) and args:
             if (
                 func.attr == "__getattribute__" and "__dict__" in self._constant_strings(args[-1])
             ) or func.attr == "__delattr__":
-                self._invalidate_instance_slots(args[0] if len(args) == 2 else func.value)
+                receiver = args[0] if len(args) == 2 else func.value
+                self._guard_peer_write(receiver)
+                self._invalidate_instance_slots(receiver)
             elif func.attr == "__setattr__" and helper != "setattr":
-                self._invalidate_instance_slots(args[0] if len(args) == 3 else func.value)
+                receiver = args[0] if len(args) == 3 else func.value
+                self._guard_peer_write(receiver)
+                self._invalidate_instance_slots(receiver)
         if helper != "setattr" or len(args) < 3:
             return
         target, name_node, value = args[:3]
         names = self._constant_strings(name_node)
         if len(names) != 1:
+            self._guard_peer_write(target)
             self._invalidate_instance_slots(target)
         if names:
             resolved = self._assignment_value(value)
             for name in names:
-                self._assign_value(ast.Attribute(value=target, attr=name, ctx=ast.Store()), resolved, -1)
+                self._assign_value(ast.Attribute(value=target, attr=name, ctx=ast.Store()), resolved, -1, value)
 
     def _snapshot_definition_write(self, container_identity: int) -> bool:
         if self._definition_scopes:
@@ -7095,6 +7132,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         ):
             self._invalidate_namespace_descriptor(None)
         if methods & self._INSTANCE_ESCAPES:
+            self._guard_peer_write(owner)
             self._invalidate_instance_slots(owner)
         elif isinstance(owner, ast.Name) and self._lookup_container_identity(owner.id) in self._instance_identities:
             # Saving a bound method loses the implicit receiver at its later

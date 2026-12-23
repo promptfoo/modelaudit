@@ -498,6 +498,11 @@ def _constant_module_shadow(tree: ast.Module) -> bool:
         match node:
             case ast.Name(id=key) | ast.Attribute(attr=key):
                 used.add(key)
+            case ast.ImportFrom(module="builtins", level=0, names=[ast.alias(name=key, asname=target)]):
+                if key != helper or target != name:
+                    return False
+            case ast.alias():
+                continue
             case ast.Assign(targets=[ast.Name(id=key)], value=value) if key == name:
                 if not isinstance(value, ast.Name) or value.id != helper:
                     return False

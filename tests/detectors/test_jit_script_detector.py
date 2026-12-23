@@ -117,6 +117,11 @@ def test_class_snippets_keep_closed_module_bindings(calls: str) -> None:
             "{}\nC().payload\neval=len",
             "del eval",
         ),
+        (
+            "eval=len\nclass C:\n def enable(self):global eval; from builtins import len as eval{}\n"
+            " def run(self):return eval('1+1')\nc=C()\nc.enable()\nc.run()",
+            "; from builtins import eval",
+        ),
         *[
             (
                 "__builtins__={{'eval':len}}\nclass C:\n def run(self):" + lookup + "('1+1')\n"

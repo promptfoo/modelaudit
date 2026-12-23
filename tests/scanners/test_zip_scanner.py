@@ -4451,6 +4451,43 @@ def test_torch_package_initializer_shadows_only_fresh_instances(tail: str, unsaf
         _assert_package_calls(source, {"eval"}, peers=True)
 
 
+def test_torch_package_method_can_expose_a_global_temporarily() -> None:
+    source = (
+        "eval=len\nclass C:\n"
+        " def enable(self):global eval; from builtins import eval; self.run(); eval=len\n"
+        " def run(self):return eval('1+1')\n"
+    )
+    limits: set[str] = set()
+    calls = high_risk_python_calls_in_source((source + "C().enable()").encode(), builtin_limits=limits)
+    assert any(call.name == "eval" for call in calls) or "jit_unresolved_method" in limits
+    _assert_package_calls(source + " def enable(self):pass\nC().enable()", set())
+
+
+@pytest.mark.parametrize(
+    ("write", "uncertain"),
+    [
+        ("pass", False),
+        ("entry0.eval = len", False),
+        ("setattr(entry0, 'eval', len)", False),
+        ("del entry0.eval", True),
+        ("delattr(entry0, 'eval')", True),
+        ("vars(entry0).pop('eval')", True),
+        ("ns=entry0.__dict__; del ns['eval']", True),
+        ("alias=entry0; alias.eval = eval", True),
+    ],
+)
+def test_torch_package_importer_can_change_peer_shadows(tmp_path: Path, write: str, uncertain: bool) -> None:
+    path = tmp_path / "bundle.pt"
+    _write_torch_package(
+        path,
+        "eval=len\nclass Box:\n def run(self):return eval('1+1')",
+        f"from . import entry0\n{write}\nanswer=entry0.Box().run()",
+    )
+    result = ZipScanner().scan(str(path))
+    assert any("jit_unresolved_method" in check.details.get("reasons", []) for check in result.checks) is uncertain
+    assert not any(issue.rule_code == "S104" for issue in result.issues)
+
+
 def test_torch_package_imported_iterator_can_be_consumed(tmp_path: Path) -> None:
     path = tmp_path / "bundle.pt"
     _write_torch_package(path, "answer = map(eval, ['0'])", "from .entry0 import answer; list(answer)")
