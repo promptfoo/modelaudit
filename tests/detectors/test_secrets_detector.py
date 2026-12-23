@@ -63,6 +63,22 @@ class TestSecretsDetector:
 
         assert detector.scan_text("normal model metadata") == []
 
+    def test_detect_nano_address_requires_valid_checksum(self):
+        """Nano (XNO) receiving addresses are reported only when their Blake2b checksum matches."""
+        detector = SecretsDetector()
+        genesis = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
+        legacy = "xrb_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
+        wrong_checksum = genesis[:-1] + "4"
+
+        for address in (genesis, legacy):
+            findings = detector.scan_text(f"Donations (XNO): {address}", context="token-model/README.md")
+            assert [(f["secret_type"], f["position"]) for f in findings if f["secret_type"] == "Nano Address"] == [
+                ("Nano Address", len("Donations (XNO): "))
+            ]
+
+        findings = detector.scan_text(f"Donations (XNO): {wrong_checksum}", context="token-model/README.md")
+        assert not [f for f in findings if f["secret_type"] == "Nano Address"]
+
     def test_detect_aws_keys(self):
         """Test detection of AWS access keys."""
         detector = SecretsDetector()

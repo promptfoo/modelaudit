@@ -1099,6 +1099,25 @@ def test_public_receiving_addresses_in_readme(
     assert determine_exit_code(aggregate) == (0 if expected_severity == IssueSeverity.INFO else 1)
 
 
+def test_nano_receiving_address_in_readme_is_informational(tmp_path: Path) -> None:
+    directory = tmp_path / "token-model"
+    directory.mkdir()
+    path = directory / "README.md"
+    xno = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
+    payload = f"# Donations\nNano: {xno}\n".encode()
+    path.write_bytes(payload)
+
+    aggregate = scan_model_directory_or_file(str(path), cache_enabled=False)
+
+    assert {(issue.details["secret_type"], issue.details["position"]) for issue in aggregate.issues} == {
+        ("Nano Address", payload.index(xno.encode())),
+    }
+    for issue in aggregate.issues:
+        assert issue.severity == IssueSeverity.INFO
+        assert issue.details.get("readme_severity_adjusted")
+    assert determine_exit_code(aggregate) == 0
+
+
 def test_receiving_address_as_a_password_and_seed_phrase_stay_actionable(tmp_path: Path) -> None:
     directory = tmp_path / "token-model"
     directory.mkdir()
