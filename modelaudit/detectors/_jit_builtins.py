@@ -738,6 +738,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._OPERATOR_MODULE_MARKER,
             ):
                 return f"operator.{node.attr}"
+        if isinstance(node, ast.Attribute) and node.attr in _CALLBACK_BUILTINS and self._is_builtins_module(node.value):
+            return node.attr
         if not isinstance(node, ast.Name):
             return None
         helper = self._resolve_builtin_helper(node)
@@ -5744,12 +5746,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if retained and not self._checking_methods:
             names: set[str] = set()
             global_reads: set[str] = set()
+            nested_globals: set[str] = set()
             for method in retained:
                 declared = self._method_globals.get(method, ())
                 for stmt in method.body:
                     for ref in ast.walk(stmt):
                         if isinstance(ref, ast.Name) and isinstance(ref.ctx, ast.Load):
                             (global_reads if ref.id in declared else names).add(ref.id)
+                        elif isinstance(ref, ast.Global):
+                            # A nested helper can read the global while its
+                            # enclosing method still captures a same-named cell.
+                            nested_globals.update(ref.names)
+            global_reads.update(nested_globals & names)
             optional = (
                 (names | global_reads) & _PYTHON_BUILTIN_NAMES & self.alias_scopes[0].keys()
             ) - self.defined_names[0]
@@ -6476,10 +6484,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             for arg in inputs
         )
 
-    def _dangerous_callback_builtins(self, node: ast.Call, callback_invoker: str | None) -> set[str]:
+    def _callback_targets(self, node: ast.Call, callback_invoker: str | None) -> list[ast.AST]:
         if self.work.package_nodes and self._callback_input_too_short(node, callback_invoker):
             # Argument expressions still run and are analyzed by visit_Call.
-            return set()
+            return []
         callbacks: list[ast.AST] = []
         if callback_invoker in {"filter", "map", "operator.call", "functools.reduce"} and node.args:
             callbacks.append(node.args[0])
@@ -6502,7 +6510,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             and "__call__" in self._constant_strings(node.func.func.args[0])
         ):
             callbacks.append(node.func.args[0])
-        return {builtin for callback in callbacks if (builtin := self._resolve_builtin(callback)) is not None}
+        return callbacks
 
     def _callback_arguments(self, node: ast.Call, invoker: str) -> list[list[ast.expr]]:
         limit = self._MAX_CONSTANT_STRING_CANDIDATES
@@ -6615,7 +6623,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     visit_Tuple = visit_Set = visit_Dict = visit_List
 
-    def _analyze_eager_callback_calls(self, node: ast.Call, invoker: str) -> None:
+    def _analyze_eager_callback_calls(self, node: ast.Call, invoker: str) -> bool:
         callback = node.args[0]
         self.visit(callback)
         summary = self._function_summary_for_node(callback)
@@ -6666,6 +6674,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             call = ast.Call(func=callback, args=args, keywords=[])
             self._evaluated_calls[-1][call] = _CallBindings(refs, (values, {}))
             self._analyze_function_call(call, summary=summary)
+        return bool(calls)
 
     def _function_type_descriptor_builtin(self, node: ast.Call) -> str | None:
         if (
@@ -7534,7 +7543,22 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if invoker in {"map", "filter"} and node in self.discarded_calls:
             # Creating a lazy iterator evaluates arguments but never calls its callback.
             invoker = None
-        self.findings.update(self._dangerous_callback_builtins(node, invoker))
+        callbacks = self._callback_targets(node, invoker)
+        self.findings.update(builtin for cb in callbacks if (builtin := self._resolve_builtin(cb)) is not None)
+        watch = bool(self._late_methods) and not self._definition_scopes
+        # A known builtin can invoke a method through an unmodeled key or callback.
+        unknown = watch and (
+            any(
+                not isinstance(cb, ast.Constant)
+                and not (isinstance(cb, ast.Name) and self._resolve_builtin_helper(cb) in _SCALAR_SHADOWS)
+                for cb in callbacks
+            )
+            or (
+                invoker in {"min", "max", "sorted"}
+                and any(kw.arg is None for kw in node.keywords)
+                and not self._callback_input_too_short(node, invoker)
+            )
+        )
         if not visit_first:
             # Direct attribute calls are modeled below. Only a method used
             # as a value escapes the supported mutation paths.
@@ -7573,7 +7597,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if self._is_class_name(node.func) and len(self._resolving_arguments) < self._MAX_CALL_DEPTH:
             self._call_arguments(node)
         elif invoker in {"map", "filter", "functools.reduce"} and len(node.args) >= 2:
-            self._analyze_eager_callback_calls(node, invoker)
+            if self._analyze_eager_callback_calls(node, invoker):
+                unknown = False
         elif node not in self._evaluated_calls[-1]:
             # An unknown callee may enter a method on an untracked receiver.
             # Select the callee before arguments, but count the invocation after.
@@ -7586,9 +7611,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     and isinstance(literal.elts[0], ast.Name)
                 ):
                     func = literal.elts[0]
-            unknown = (
-                bool(self._late_methods) and not self._definition_scopes and not self._resolve_builtin_helper(func)
-            )
+            unknown = unknown or (watch and not self._resolve_builtin_helper(func))
             for argument in node.args:
                 if (
                     isinstance(argument, ast.GeneratorExp)
@@ -7631,8 +7654,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     self._visit_mapping_spread(keyword.value)
                 else:
                     self._visit_mapping_argument(keyword.value)
-            if unknown:
-                self._unknown_calls += 1
+        if unknown:
+            self._unknown_calls += 1
         if len(node.args) >= 2 and self._is_builtin_helper(node.func, "getattr"):
             owner = node.args[0]
             names = self._constant_strings(node.args[1])

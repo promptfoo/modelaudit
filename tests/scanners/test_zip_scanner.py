@@ -4040,6 +4040,16 @@ def test_torch_package_method_global_skips_factory_local(before: str, after: str
     _assert_package_calls(source, {"eval"} if not before or after else set())
 
 
+@pytest.mark.parametrize("declaration", ["global eval", "pass"])
+def test_torch_package_nested_helper_can_bypass_factory_cell(declaration: str) -> None:
+    source = (
+        "eval=len\ndef build():\n eval=len\n class C:\n  def run(self):\n"
+        f"   def inner(): {declaration}; return eval('1+1')\n   return inner()\n"
+        " return C()\nc=build()\ndel eval\nanswer=c.run()"
+    )
+    _assert_package_calls(source, {"eval"} if declaration == "global eval" else set())
+
+
 def test_torch_package_sibling_methods_can_read_same_name_from_different_scopes() -> None:
     source = (
         "eval=len\ndef build():\n eval=len\n class C:\n"
@@ -4068,6 +4078,13 @@ def test_torch_package_reflected_method_reads_globals_at_invocation(during: str,
 @pytest.mark.parametrize(
     ("during", "uncertain"),
     [
+        ("sorted([C()], key=C.run)", True),
+        ("import builtins; builtins.min([C()], key=C.run)", True),
+        ("[C()].sort(key=C.run)", True),
+        ("items=[C()]; list(map(C.run, items))", True),
+        ("sorted([], key=C.run)", False),
+        ("sorted(['x'], key=len)", False),
+        ("map(C.run, [C()])", False),
         ("def make(): return C()\nmake().run()", True),
         ("def make(): return C()\neval=len; make().run()", False),
         # Replacing a class member invalidates the instance's copied method.
