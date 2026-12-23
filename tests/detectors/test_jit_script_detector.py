@@ -10829,7 +10829,10 @@ class TestJITScriptDetector:
         source = setup + "cb=BEFORE\n" + change + "\nBox().child('1')"
         if writer != "class_global":
             source = "def run():\n" + indent(source, " ") + "\nrun()"
-        assert _analyze_aliases(source.replace("BEFORE", "len").replace("VALUE", "eval")) == ({"eval"}, set())
+        # The getter resolves the immediate call. Other methods can still observe
+        # an intermediate value of a shared closure cell.
+        limits = set() if writer == "class_global" else {"jit_unresolved_method"}
+        assert _analyze_aliases(source.replace("BEFORE", "len").replace("VALUE", "eval")) == ({"eval"}, limits)
         assert _analyze_aliases(source.replace("BEFORE", "eval").replace("VALUE", "len")) == (set(), set())
 
     def test_escaped_cell_writer_cannot_replace_a_different_callers_cell(self) -> None:
