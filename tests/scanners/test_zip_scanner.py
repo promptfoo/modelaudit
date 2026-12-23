@@ -4079,7 +4079,8 @@ def test_torch_package_limits_string_products_before_expansion(tmp_path: Path, j
 
 def test_torch_package_limits_copied_string_characters(tmp_path: Path) -> None:
     path = tmp_path / "bundle.pt"
-    _write_torch_package(path, "a = " + repr("z" * 400_000) + "\nb = a\nc = a")
+    source = "a = " + repr("z" * 100_000) + "\ndef sink(*args): return args\nsink(" + "a," * 150 + ")"
+    _write_torch_package(path, source)
     result = ZipScanner().scan(str(path))
     assert not result.success
     assert any("torch_package_string_limit" in check.details.get("reasons", []) for check in result.checks)

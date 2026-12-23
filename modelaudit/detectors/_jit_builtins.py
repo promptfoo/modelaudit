@@ -2648,7 +2648,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return True
         if len(prefixes) * len(parts) <= self._MAX_CONSTANT_STRING_CANDIDATES:
             chars = len(parts) * sum(map(len, prefixes)) + len(prefixes) * sum(map(len, parts))
-            if chars <= self.work.package_chars_remaining:
+            # Name lookups may copy the same marker into many argument snapshots.
+            if chars <= min(4096, self.work.package_chars_remaining):
                 self.work.package_chars_remaining -= chars
                 return True
         if self.limits is not None:
