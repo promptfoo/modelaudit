@@ -3844,6 +3844,11 @@ def _write_torch_package(path: Path, *modules: str, marker_root: str = "bundle")
     ("source", "expected"),
     [
         ("eval = len\nclass Box:\n    def run(self): return eval('x')", set()),
+        ("list = lambda x: [len]\nclass Box:\n    def run(self): return list([eval])[0]('x')", set()),
+        ("from builtins import list\nclass Box:\n    def run(self): return list([eval])[0]('1+1')", {"S104"}),
+        ("from .operator import call; answer = call(eval, 'x')", set()),
+        ("from operator import call; answer = call(eval, '1+1')", {"S104"}),
+        ("class Box:\n    def run(self):\n        from .functools import partial\n        partial(eval, 'x')()", set()),
         (
             "getattr = lambda obj, key: len\nclass Box:\n    def run(self): return getattr(__builtins__, 'eval')('x')",
             set(),
@@ -3927,6 +3932,8 @@ def test_torch_package_factory_preserves_independent_cross_method_calls(
 @pytest.mark.parametrize(
     ("binding", "lookup", "expected"),
     [
+        ("__builtins__ = {'eval': len}", "__builtins__['eval']", set()),
+        ("__builtins__ = {'eval': eval}", "__builtins__['eval']", {"eval"}),
         ("vars = lambda obj: {'eval': len}", "vars(builtins)['eval']", set()),
         ("globals = lambda: {'__builtins__': {'eval': len}}", "globals()['__builtins__']['eval']", set()),
         ("locals = lambda: {'__builtins__': {'eval': len}}", "locals()['__builtins__']['eval']", set()),

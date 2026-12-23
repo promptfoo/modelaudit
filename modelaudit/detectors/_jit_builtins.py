@@ -40,7 +40,7 @@ _ContainerValue = TypeVar("_ContainerValue")
 _ScopeKey = TypeVar("_ScopeKey")
 _BUILTINS_MODULE_NAMES = frozenset({"builtins", "__builtin__", "__builtins__"})
 _PYTHON_BUILTIN_NAMES = frozenset(dir(builtins))
-_PACKAGE_LOOKUP_HELPERS = frozenset({"getattr", "vars", "globals", "locals"})
+_IMPLICIT_BUILTINS = _PYTHON_BUILTIN_NAMES | _BUILTINS_MODULE_NAMES
 
 
 @dataclass
@@ -478,18 +478,21 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return bindings.nonlocal_names
 
     def _package_builtin_binding(self, scope: int, name: str) -> str | None:
-        # Imported lookup helpers carry dedicated binding markers.
-        if name in _PACKAGE_LOOKUP_HELPERS:
-            prefix = self._builtin_helper_marker_prefix(name)
-            for helper in _PACKAGE_LOOKUP_HELPERS:
-                if prefix + helper in self.builtins_module_aliases[scope]:
-                    return helper
-        return self.alias_scopes[scope].get(name)
+        if name in self.builtins_module_aliases[scope]:
+            return "builtins"
+        if builtin := self.alias_scopes[scope].get(name):
+            return builtin
+        # Preserve genuine imports and helper aliases, including renamed ones.
+        if self._reserve_index_work(len(self.builtins_module_aliases[scope])):
+            return self._first_marker_value(scope, self._builtin_helper_marker_prefix(name))
+        return None
 
     def _pop_scope(self) -> None:
         if self.package_closures is not None:
             # Captured locals may be rebound before the factory returns.
             for cls, name in self._closure_reads.pop(len(self.alias_scopes) - 1, ()):
+                if self.package_closures[cls].get(name) in self.dangerous_builtins:
+                    continue
                 if builtin := self._package_builtin_binding(-1, name):
                     self.package_closures[cls][name] = builtin
         self._evaluated_callables.pop()
@@ -4085,6 +4088,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # mutable identities together. Share the original work allowances.
         if self._sequence_branch and self._sequence_conditions:
             alternate = _DangerousBuiltinCallVisitor(self.dangerous_builtins, limits=self.limits, work=self.work)
+            alternate.package_closures = self.package_closures
             alternate._sequence_branch = False
             alternate._sequence_conditions.update(self._sequence_conditions)
             return alternate
@@ -4128,6 +4132,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self.builtins_module_aliases[-1].add(f"{self._OPERATOR_MODULE_MARKER}{local_name}")
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        if node.level and self.package_closures is not None:
+            # Package-relative modules cannot establish a standard-library helper.
+            for alias in node.names:
+                if alias.name != "*":
+                    self._bind_name(alias.asname or alias.name, None)
+            return
         if node.module == "__future__" and any(alias.name == "annotations" for alias in node.names):
             self.deferred_annotations = True
             return
@@ -5064,12 +5074,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             # Methods close over enclosing functions, skipping class namespaces.
             # A factory can run repeatedly. Keep any observed dangerous binding.
             closure = self.package_closures.setdefault(node, {})
-            for name in self.dangerous_builtins | _PACKAGE_LOOKUP_HELPERS:
-                for scope in range(len(self.scope_kinds) - 1, 0, -1):
-                    if self.scope_kinds[scope] == "function" and name in self.alias_scopes[scope]:
-                        self._closure_reads.setdefault(scope, set()).add((node, name))
+            pending = self.dangerous_builtins | _IMPLICIT_BUILTINS
+            for scope in range(len(self.scope_kinds) - 1, 0, -1):
+                if self.scope_kinds[scope] != "function":
+                    continue
+                bound = self.alias_scopes[scope].keys() & pending
+                for name in bound:
+                    self._closure_reads.setdefault(scope, set()).add((node, name))
+                    if closure.get(name) not in self.dangerous_builtins:
                         closure[name] = self._package_builtin_binding(scope, name) or closure.get(name)
-                        break
+                pending -= bound
         for base in node.bases:
             self.visit(base)
         for keyword in node.keywords:
@@ -6919,7 +6933,7 @@ class _ClassInstanceBuiltinVisitor(ast.NodeVisitor):
     def __init__(self, primary: _DangerousBuiltinCallVisitor) -> None:
         self.primary = primary
         self.findings: set[str] = set()
-        self._module_shadows: set[str] = set()
+        self._module_shadows: dict[str, str | None] = {}
         self._closure: dict[str, str | None] = {}
 
     def visit_package(self, tree: ast.AST) -> None:
@@ -6928,37 +6942,42 @@ class _ClassInstanceBuiltinVisitor(ast.NodeVisitor):
         if not isinstance(tree, ast.Module):
             self.visit(tree)
             return
-        shadows = (
-            self.primary.dangerous_builtins | _BUILTINS_MODULE_NAMES | _PACKAGE_LOOKUP_HELPERS
-        ) & self.primary.defined_names[0]
+        shadows = (self.primary.dangerous_builtins | _IMPLICIT_BUILTINS) & self.primary.defined_names[0]
         last_write: dict[str, int] = {}
         if shadows:
             for index, statement in enumerate(tree.body):
                 for name in _ScopeBindings([statement]).local_names & shadows:
                     last_write[name] = index
         for index, statement in enumerate(tree.body):
-            self._module_shadows = {name for name, write in last_write.items() if write < index}
             self.visit(statement)
+            for name, write in last_write.items():
+                if write == index:
+                    self._module_shadows[name] = self.primary._package_builtin_binding(0, name)
 
-    def _seed_module_shadows(self, visitor: _DangerousBuiltinCallVisitor) -> None:
-        bindings = {name: self.primary._package_builtin_binding(0, name) for name in self._module_shadows}
-        bindings.update(self._closure)
+    def _seed_module_shadows(self, visitor: _DangerousBuiltinCallVisitor) -> bool:
+        if self.primary.package_closures is None:
+            return True
+        visitor.package_closures = {}
+        bindings = self._module_shadows | self._closure
         for name, builtin in bindings.items():
+            if not visitor._reserve_index_work(1 + len(visitor.builtins_module_aliases[0])):
+                return False
             visitor._bind_name(
                 name,
-                None if builtin in _PACKAGE_LOOKUP_HELPERS else builtin,
-                builtin_helper=builtin if builtin in _PACKAGE_LOOKUP_HELPERS else None,
-                builtins_module=name not in self._closure and name in self.primary.builtins_module_aliases[0],
+                builtin if builtin in self.primary.dangerous_builtins else None,
+                builtin_helper=builtin if builtin in _PYTHON_BUILTIN_NAMES else None,
+                builtins_module=builtin == "builtins",
             )
+        return True
 
     def _visitors(self) -> Iterator[_DangerousBuiltinCallVisitor]:
         visitor = _DangerousBuiltinCallVisitor(
             self.primary.dangerous_builtins, limits=self.primary.limits, work=self.primary.work
         )
-        self._seed_module_shadows(visitor)
+        if not self._seed_module_shadows(visitor):
+            return
         yield visitor
-        if alternate := visitor._alternate_sequence_pass():
-            self._seed_module_shadows(alternate)
+        if (alternate := visitor._alternate_sequence_pass()) and self._seed_module_shadows(alternate):
             yield alternate
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
