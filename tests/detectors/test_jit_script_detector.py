@@ -9702,6 +9702,7 @@ class TestJITScriptDetector:
             ("import builtins as b; b.property = lambda fn: fn", "b.property", "", False),
             ("", "staticmethod\n    @property", "", False),
             ("", "property", "property = lambda fn: fn", True),
+            ("ns = globals(); ns['unused'] = len", "property", "ns['property'] = len", True),
             ("alias = property", "alias", "alias = lambda fn: fn", True),
             ("from builtins import property as prop", "prop", "", True),
             ("import builtins as b", "b.property", "", True),
@@ -9910,6 +9911,37 @@ class TestJITScriptDetector:
         )
 
     @pytest.mark.parametrize("read", ["list.__getitem__(q, 0)", "Box().child"])
+    @pytest.mark.parametrize("write", ["q[0][0] = cb", "p[:] = [cb]", "old.__setitem__(0, cb)"])
+    def test_inferred_read_does_not_change_direct_writes(self, read: str, write: str) -> None:
+        for before, after in (("eval", "len"), ("len", "eval")):
+            source = (
+                "class Box:\n    @property\n    def child(self): return q[0]\n"
+                f"p = [{before}]; q = [p]; old = p; inferred = {read}; cb = {after}; {write}\n"
+                "q[0][0]('0'); inferred[0]('0')"
+            )
+            limits: set[str] = set()
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == (
+                {"eval"} if after == "eval" else set()
+            )
+            assert not limits
+
+    @pytest.mark.parametrize(
+        "select",
+        [
+            "alias, = inferred",
+            "alias = inferred.copy()[0]",
+            "alias = inferred[0]",
+            "if flag: alias = p\nelse: alias = inferred[0]",
+            "if flag: alias = inferred[0]\nelse: alias = p",
+        ],
+    )
+    def test_projected_or_merged_reference_keeps_inferred_write_guard(self, select: str) -> None:
+        tree = ast.parse(f"p = [eval]; q = [[p]]; inferred = q.__getitem__(0)\n{select}\nalias[0] = len; p[0]('0')")
+        limits: set[str] = set()
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == {"eval"}
+        assert limits == {"jit_inferred_alias_write"}
+
+    @pytest.mark.parametrize("read", ["list.__getitem__(q, 0)", "Box().child"])
     def test_inferred_alias_write_preserves_possible_callback(self, read: str) -> None:
         source = (
             f"class Box:\n @property\n def child(self): return q[0]\nq = [[eval]]; r = {read}; r[0] = len; q[0][0]('0')"
@@ -10042,6 +10074,96 @@ class TestJITScriptDetector:
                 {"eval"} if callback == "eval" else set()
             )
             assert limits == ({"jit_inferred_alias_write"} if callback == "eval" else set())
+
+    @pytest.mark.parametrize(
+        ("write", "decorator"),
+        [
+            ("ns = globals(); ns['property'] = Descriptor", "property"),
+            ("import builtins; builtins.__setattr__('property', Descriptor)", "property"),
+            ("from builtins import property as prop; ns = vars(); ns['prop'] = Descriptor", "prop"),
+            ("import builtins as b; setattr(b, 'property', Descriptor)", "b.property"),
+            ("ns = globals(); ns.update({'property': Descriptor})", "property"),
+            ("import builtins as b; b.property = Descriptor", "property"),
+        ],
+    )
+    def test_property_namespace_write_prevents_speculative_slot_mutation(self, write: str, decorator: str) -> None:
+        setup = (
+            "class Descriptor:\n    def __init__(self, fn): pass\n"
+            "    def __get__(self, obj, cls): return [len]\n"
+            f"{write}\nclass Box:\n    @{decorator}\n    def child(self): return q\n"
+        )
+        for before, after in (("len", "eval"), ("eval", "len")):
+            tree = ast.parse(setup + f"q = [{before}]; box = Box(); box.child[0] = {after}; q[0]('1+1')")
+            limits: set[str] = set()
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
+                {"eval"} if before == "eval" else set()
+            )
+            assert not limits
+        tree = ast.parse(setup.replace("return [len]", "return [eval]") + "q = [len]; Box().child[0]('1+1')")
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == {"eval"}
+        assert not limits
+
+    @pytest.mark.parametrize(
+        "write",
+        [
+            "ns[key] = Descriptor",
+            "if flag: ns['property'] = Descriptor",
+            "if flag: ns = {}\nns['property'] = Descriptor",
+            "ns['property'] = Descriptor; ns[key] = original",
+        ],
+    )
+    def test_uncertain_replacement_cannot_prove_property_dispatch(self, write: str) -> None:
+        setup = (
+            "class Descriptor:\n    def __init__(self, fn): pass\n"
+            "    def __get__(self, obj, cls): return [len]\n"
+            f"original = property; ns = globals()\n{write}\n"
+            "class Box:\n    @property\n    def child(self): return q\n"
+        )
+        for before, after in (("len", "eval"), ("eval", "len")):
+            tree = ast.parse(setup + f"q = [{before}]; Box().child[0] = {after}; q[0]('1+1')")
+            limits: set[str] = set()
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
+                {"eval"} if before == "eval" else set()
+            )
+            assert limits == {"jit_unresolved_property"}
+
+    @pytest.mark.parametrize(
+        "replace",
+        [
+            "Descriptor.__get__ = lambda *args: q",
+            "ns['Descriptor'].__get__ = lambda *args: q",
+            "setter = type.__setattr__; setter(Descriptor, '__get__', lambda *args: q)",
+            "setattr(ns['Descriptor'], '__get__', lambda *args: q)",
+        ],
+    )
+    def test_replacing_descriptor_getter_invalidates_the_original_dispatch(self, replace: str) -> None:
+        source = (
+            "class Descriptor:\n    def __init__(self, fn): pass\n"
+            "    def __get__(self, obj, cls): return [len]\n"
+            "ns = globals(); ns['property'] = Descriptor\n"
+            "class Box:\n    @property\n    def child(self): return q\n"
+            f"{replace}\nq = [len]; Box().child[0] = eval; q[0]('1+1')"
+        )
+        limits: set[str] = set()
+        JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+        assert limits == {"jit_unresolved_property"}
+
+    @pytest.mark.parametrize("decorator", ["original", "b.property"])
+    def test_restored_builtin_decorator_reads_original_property(self, decorator: str) -> None:
+        setup = (
+            "class Descriptor:\n    def __init__(self, fn): pass\n"
+            "    def __get__(self, obj, cls): return [len]\n"
+            "import builtins as b; original = property; b.__setattr__('property', Descriptor)\n"
+        )
+        if decorator == "b.property":
+            setup += "setattr(b, 'property', original)\n"
+        tree = ast.parse(
+            setup + f"class Box:\n    @{decorator}\n    def child(self): return q\n"
+            "q = [len]; Box().child[0] = eval; q[0]('1+1')"
+        )
+        limits: set[str] = set()
+        assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == {"eval"}
+        assert not limits
 
     @pytest.mark.parametrize("mutation", ["Box.child = [len]", "len.__self__.property = lambda fn: fn"])
     def test_unused_descriptor_mutation_leaves_live_getters_intact(self, mutation: str) -> None:
