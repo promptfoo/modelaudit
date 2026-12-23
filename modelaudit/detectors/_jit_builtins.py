@@ -996,6 +996,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return None
         replaced = any(
             fid in self._replaced_properties
+            or (f".{node.attr}" in self._replaced_properties and fid.startswith("property:"))
             or ("__get__" in self._uncertain_descriptors and fid in self._descriptor_getters)
             for fid, _ in summary[2]
         )
@@ -3192,11 +3193,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             function = owner.value if isinstance(owner, ast.Attribute) and owner.attr == "fget" else owner
             if method := self._function_summary_for_node(function):
                 self._invalidate_getters(method)
-        if isinstance(owner, ast.Subscript) and self._is_module_namespace(owner.value):
-            name = self._constant_string(owner.slice)
-            if name and self._class_marker(name) in self.builtins_module_aliases[0]:
-                self._invalidate_class_properties(name, 0)
-                return None
+        if isinstance(owner, ast.Subscript):
+            if self._is_module_namespace(owner.value):
+                name = self._constant_string(owner.slice)
+                if name and self._class_marker(name) in self.builtins_module_aliases[0]:
+                    self._invalidate_class_properties(name, 0, target.attr)
+                    return None
+            # An indexed receiver can hide a class alias. Only reads of
+            # descriptors with this attribute name become uncertain.
+            self._replaced_properties[f".{target.attr}"] = None
         if target.attr == "__get__" and not self._is_class_name(owner):
             instance = isinstance(owner, ast.Name) and any(
                 f"<instance:{owner.id}>" in self.defined_names[i] for i in self._visible_scope_indexes(owner.id)

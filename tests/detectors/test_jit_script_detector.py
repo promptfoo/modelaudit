@@ -10100,12 +10100,12 @@ class TestJITScriptDetector:
             "class Box:\n    @property\n    def child(self): return len\n"
         )
         call = "; Box().child('1+1')"
-        assert _analyze_aliases(setup + "Box.version = 1" + call) == (set(), set())
+        assert _analyze_aliases(setup + "Box.version = 1; [Box][0].version = 2" + call) == (set(), set())
         assert _analyze_aliases(setup + "Descriptor.__get__ = lambda *args: eval" + call)[1] == {
             "jit_unresolved_property"
         }
 
-    @pytest.mark.parametrize("owner", ["Box", "globals()['Box']"])
+    @pytest.mark.parametrize("owner", ["Box", "globals()['Box']", "[Box][0]", "names = [Box]; names[0]"])
     def test_unresolved_replacement_is_visible_on_new_instances(self, owner: str) -> None:
         for result, call in (("q", "Box().child[0] = eval; q[0]('1+1')"), ("eval", "Box().child('1+1')")):
             source = (
