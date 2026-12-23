@@ -38,6 +38,7 @@ _ContainerValue = TypeVar("_ContainerValue")
 _ScopeKey = TypeVar("_ScopeKey")
 _BUILTINS_MODULE_NAMES = frozenset({"builtins", "__builtin__", "__builtins__"})
 _PYTHON_BUILTIN_NAMES = frozenset(dir(builtins))
+_PACKAGE_LOOKUP_HELPERS = frozenset({"getattr", "vars", "globals", "locals"})
 
 
 @dataclass
@@ -458,11 +459,20 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.defined_names[-1].update(unresolved)
         return bindings.nonlocal_names
 
+    def _package_builtin_binding(self, scope: int, name: str) -> str | None:
+        # Imported lookup helpers carry dedicated binding markers.
+        if name in _PACKAGE_LOOKUP_HELPERS:
+            prefix = self._builtin_helper_marker_prefix(name)
+            for helper in _PACKAGE_LOOKUP_HELPERS:
+                if prefix + helper in self.builtins_module_aliases[scope]:
+                    return helper
+        return self.alias_scopes[scope].get(name)
+
     def _pop_scope(self) -> None:
         if self.package_closures is not None:
             # Captured locals may be rebound before the factory returns.
             for cls, name in self._closure_reads.pop(len(self.alias_scopes) - 1, ()):
-                if builtin := self.alias_scopes[-1].get(name):
+                if builtin := self._package_builtin_binding(-1, name):
                     self.package_closures[cls][name] = builtin
         self._evaluated_callables.pop()
         self._evaluated_calls.pop()
@@ -5036,11 +5046,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             # Methods close over enclosing functions, skipping class namespaces.
             # A factory can run repeatedly. Keep any observed dangerous binding.
             closure = self.package_closures.setdefault(node, {})
-            for name in self.dangerous_builtins:
+            for name in self.dangerous_builtins | _PACKAGE_LOOKUP_HELPERS:
                 for scope in range(len(self.scope_kinds) - 1, 0, -1):
                     if self.scope_kinds[scope] == "function" and name in self.alias_scopes[scope]:
                         self._closure_reads.setdefault(scope, set()).add((node, name))
-                        closure[name] = self.alias_scopes[scope][name] or closure.get(name)
+                        closure[name] = self._package_builtin_binding(scope, name) or closure.get(name)
                         break
         for base in node.bases:
             self.visit(base)
@@ -6900,7 +6910,9 @@ class _ClassInstanceBuiltinVisitor(ast.NodeVisitor):
         if not isinstance(tree, ast.Module):
             self.visit(tree)
             return
-        shadows = (self.primary.dangerous_builtins | _BUILTINS_MODULE_NAMES) & self.primary.defined_names[0]
+        shadows = (
+            self.primary.dangerous_builtins | _BUILTINS_MODULE_NAMES | _PACKAGE_LOOKUP_HELPERS
+        ) & self.primary.defined_names[0]
         last_write: dict[str, int] = {}
         if shadows:
             for index, statement in enumerate(tree.body):
@@ -6911,15 +6923,15 @@ class _ClassInstanceBuiltinVisitor(ast.NodeVisitor):
             self.visit(statement)
 
     def _seed_module_shadows(self, visitor: _DangerousBuiltinCallVisitor) -> None:
-        for name in self._module_shadows:
+        bindings = {name: self.primary._package_builtin_binding(0, name) for name in self._module_shadows}
+        bindings.update(self._closure)
+        for name, builtin in bindings.items():
             visitor._bind_name(
                 name,
-                self.primary.alias_scopes[0].get(name),
-                builtins_module=name in self.primary.builtins_module_aliases[0],
+                None if builtin in _PACKAGE_LOOKUP_HELPERS else builtin,
+                builtin_helper=builtin if builtin in _PACKAGE_LOOKUP_HELPERS else None,
+                builtins_module=name not in self._closure and name in self.primary.builtins_module_aliases[0],
             )
-
-        for name, builtin in self._closure.items():
-            visitor._bind_name(name, builtin)
 
     def _visitors(self) -> Iterator[_DangerousBuiltinCallVisitor]:
         visitor = _DangerousBuiltinCallVisitor(

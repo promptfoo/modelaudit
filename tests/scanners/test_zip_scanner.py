@@ -3845,6 +3845,10 @@ def _write_torch_package(path: Path, *modules: str, marker_root: str = "bundle")
     [
         ("eval = len\nclass Box:\n    def run(self): return eval('x')", set()),
         (
+            "getattr = lambda obj, key: len\nclass Box:\n    def run(self): return getattr(__builtins__, 'eval')('x')",
+            set(),
+        ),
+        (
             "def build():\n    eval = len\n    class Box:\n        def run(self): return eval('x')\n    return Box()",
             set(),
         ),
@@ -3918,6 +3922,30 @@ def test_torch_package_factory_preserves_independent_cross_method_calls(
     calls = high_risk_python_calls_in_source(source.encode(), builtin_limits=limits)
     assert {call.name for call in calls} == expected
     assert not limits
+
+
+@pytest.mark.parametrize(
+    ("binding", "lookup", "expected"),
+    [
+        ("vars = lambda obj: {'eval': len}", "vars(builtins)['eval']", set()),
+        ("globals = lambda: {'__builtins__': {'eval': len}}", "globals()['__builtins__']['eval']", set()),
+        ("locals = lambda: {'__builtins__': {'eval': len}}", "locals()['__builtins__']['eval']", set()),
+        ("from builtins import getattr", "getattr(builtins, 'eval')", {"eval"}),
+        ("from builtins import getattr as vars", "vars(builtins, 'eval')", {"eval"}),
+    ],
+)
+def test_torch_package_method_keeps_lookup_helper_binding(binding: str, lookup: str, expected: set[str]) -> None:
+    body = (
+        f"{binding}\nclass Box:\n"
+        f"    def __init__(self): self.callback = {lookup}\n"
+        "    def run(self): self.callback('1+1')\nBox().run()"
+    )
+    nested = "def factory():\n" + "\n".join(f"    {line}" for line in body.splitlines()) + "\nfactory()"
+    for program in (body, nested):
+        limits: set[str] = set()
+        calls = high_risk_python_calls_in_source(f"import builtins\n{program}".encode(), builtin_limits=limits)
+        assert {call.name for call in calls} == expected
+        assert not limits
 
 
 def test_torch_package_factory_can_rebind_a_captured_builtin() -> None:
