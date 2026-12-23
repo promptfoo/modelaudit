@@ -3946,6 +3946,17 @@ def _assert_package_calls(source: str, expected: set[str], *, peers: bool = Fals
     assert not limits
 
 
+@pytest.mark.parametrize("select", ["f=Box().change", "b=Box(); f=b.change", "b=Box(); f=getattr(b, 'change')"])
+def test_torch_package_saved_method_rebinds_global_at_invocation(select: str) -> None:
+    source = "cb=eval\nclass Box:\n def change(self):\n  global cb\n  cb=len\n" + select + "\n"
+    _assert_package_calls(source + "alias=f; alias(); cb('1+1')", set())
+    _assert_package_calls(source + "old=cb; f(); old('1+1')", {"eval"})
+    _assert_package_calls(source + "cb('1+1'); f()", {"eval"})
+    _assert_package_calls(source + "if False: f()\ncb('1+1')", {"eval"})
+    unsafe = source.replace("cb=eval", "cb=len", 1).replace("  cb=len", "  cb=eval")
+    _assert_package_calls(unsafe + "f(); cb('1+1')", {"eval"})
+
+
 @pytest.mark.parametrize(
     ("before", "after", "dangerous"),
     [

@@ -2644,10 +2644,87 @@ def _replaced_property_defaults(tree: ast.AST) -> dict[ast.expr, ast.expr]:
     return {default: installed} if default is not None else {}
 
 
+def _final_callback_binding(tree: ast.Module) -> ast.Assign | None:
+    """Resolve a final callback immediately following a plain method's global store.
+
+    Only follow simple aliases. Any intervening opaque code could replace the
+    method, change a binding, or install a custom attribute lookup.
+    """
+    instances: set[str] = set()
+    saved: set[str] = set()
+    cls: str | None = None
+    method = None
+    store = None
+
+    def instance(value: ast.expr) -> bool:
+        match value:
+            case ast.Call(func=ast.Name(id=name), args=[], keywords=[]):
+                return name == cls
+        return isinstance(value, ast.Name) and value.id in instances
+
+    if len(tree.body) < 4 or not isinstance(last := tree.body[-1], (ast.Assign, ast.Expr)):
+        return None
+    call = last.value
+    if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+        return None
+    if call.keywords or not all(isinstance(arg, ast.Constant) for arg in call.args):
+        return None
+
+    for stmt in tree.body:
+        match stmt:
+            case ast.ClassDef(bases=[], keywords=[], decorator_list=[], body=[ast.FunctionDef() as fn]):
+                if cls or stmt.name == "getattr" or fn.decorator_list or fn.returns:
+                    break
+                if getattr(stmt, "type_params", ()) or getattr(fn, "type_params", ()):
+                    break
+                args = fn.args
+                params = args.posonlyargs + args.args
+                if len(params) != 1 or params[0].annotation or list(ast.iter_child_nodes(args)) != params:
+                    break
+                match fn.body:
+                    case [
+                        ast.Global(names=[key]),
+                        ast.Assign(targets=[ast.Name(id=dest)], value=ast.Name(id=src)) as write,
+                    ]:
+                        if key != dest or key != call.func.id or src == params[0].arg:
+                            break
+                        if any(n.startswith("__") for n in (stmt.name, fn.name, src, key)):
+                            break
+                        cls, method, store = stmt.name, fn.name, write
+                    case _:
+                        break
+            case ast.Assign(targets=[ast.Name(id=name)], value=value):
+                if name in {cls, "getattr"} or name.startswith("__") or name in saved or name in instances:
+                    break
+                if instance(value):
+                    instances.add(name)
+                elif isinstance(value, ast.Name) and value.id in saved:
+                    saved.add(name)
+                elif not isinstance(value, (ast.Name, ast.Constant)):
+                    match value:
+                        case (
+                            ast.Attribute(value=owner, attr=member)
+                            | ast.Call(
+                                func=ast.Name(id="getattr"), args=[owner, ast.Constant(value=str(member))], keywords=[]
+                            )
+                        ):
+                            if member != method or not instance(owner):
+                                break
+                            saved.add(name)
+                        case _:
+                            break
+            case ast.Expr(value=ast.Call(func=ast.Name(id=alias), args=[], keywords=[])):
+                return store if alias in saved and stmt is tree.body[-2] else None
+            case _:
+                break
+    return None
+
+
 class _HighRiskPythonCallVisitor(ast.NodeVisitor):
     def __init__(self, *, isolate_methods: bool = False) -> None:
         self._isolate_methods = isolate_methods
         self._installed_defaults: dict[ast.expr, ast.expr] = {}
+        self._callback_binding: ast.Assign | None = None
         self._deferred_builtins: frozenset[str] = frozenset()
         self._returned_item: ast.Subscript | None = None
         self.returned_builtins: set[str] = set()
@@ -2679,6 +2756,8 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         )
         try:
             for statement in node.body:
+                if self._callback_binding is not None and statement is node.body[-1]:
+                    self.visit(self._callback_binding)
                 self.visit(statement)
         finally:
             self._annotations_are_postponed = annotations_are_postponed
@@ -6174,6 +6253,8 @@ def high_risk_python_calls_in_tree(
         visitor._deferred_builtins = frozenset(DANGEROUS_BUILTINS)
         if not (builtin_limits or isolate):
             visitor._installed_defaults = _replaced_property_defaults(tree)
+            if isinstance(tree, ast.Module):
+                visitor._callback_binding = _final_callback_binding(tree)
     visitor.visit(tree)
     visitor.risky_calls.update(names & _HIGH_RISK_PYTHON_CALLS)
     if builtin_limits is not None and visitor.returned_builtins - visitor.risky_calls:
