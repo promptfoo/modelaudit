@@ -4,6 +4,26 @@ All notable changes to `modelaudit-picklescan` will be documented in this file.
 
 Features and fixes increment the patch version. Breaking changes increment the minor version during 0.x. See the [version policy](../../docs/agents/release-process.md#version-scheme-0ver).
 
+## [0.3.0](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.2.1...modelaudit-picklescan-v0.3.0) (2026-12-23)
+
+
+### ⚠ BREAKING CHANGES
+
+* retain distinct archive findings across both packages and rotate the cache schema ([#2355](https://github.com/promptfoo/modelaudit/issues/2355))
+
+### Bug Fixes
+
+* **picklescan:** bound post-budget evidence and isolate provisional frame warnings ([#2302](https://github.com/promptfoo/modelaudit/issues/2302)) ([95edb04](https://github.com/promptfoo/modelaudit/commit/95edb041280b75e15e15466272bcd6fe55c1091e))
+* **picklescan:** honor read policy before consuming streams ([#2282](https://github.com/promptfoo/modelaudit/issues/2282)) ([5d36fcb](https://github.com/promptfoo/modelaudit/commit/5d36fcb191a5cab7cf5e67e87b54c0ca5ee97062))
+* **picklescan:** isolate source parsing and validate import resolution ([#2365](https://github.com/promptfoo/modelaudit/issues/2365)) ([19d7223](https://github.com/promptfoo/modelaudit/commit/19d7223c445fbcaf273b1ff7092f641159ef4d36))
+* **picklescan:** keep escaped literal offsets on UTF-8 boundaries ([#2363](https://github.com/promptfoo/modelaudit/issues/2363)) ([551bf6d](https://github.com/promptfoo/modelaudit/commit/551bf6d559d106a4952653eba3cf1705cf738f7c))
+* **picklescan:** preserve invocation identity across iterative mapping lookups ([#2314](https://github.com/promptfoo/modelaudit/issues/2314)) ([85944a2](https://github.com/promptfoo/modelaudit/commit/85944a29a072b694aeddbb618aa7f340140e52de))
+* **picklescan:** track shared objects and bound native pickle evaluation ([#2364](https://github.com/promptfoo/modelaudit/issues/2364)) ([6624ab7](https://github.com/promptfoo/modelaudit/commit/6624ab7be44eeda99f9ec1a5ebeef6acee9c09ba))
+* **picklescan:** validate archive views and bound scan coverage ([#2366](https://github.com/promptfoo/modelaudit/issues/2366)) ([4d3e617](https://github.com/promptfoo/modelaudit/commit/4d3e61769d21fc13371679b7acb390992dff2129))
+* **picklescan:** validate ZIP storage IDs and retain evidence across provider changes ([#2333](https://github.com/promptfoo/modelaudit/issues/2333)) ([66c7343](https://github.com/promptfoo/modelaudit/commit/66c7343c2f678151052ffe4ff5643bb409191b52))
+* retain distinct archive findings across both packages and rotate the cache schema ([#2355](https://github.com/promptfoo/modelaudit/issues/2355)) ([00a43f7](https://github.com/promptfoo/modelaudit/commit/00a43f75a5356d80e15b78d0267db0b0593ff74c))
+* **scanners:** enforce archive and companion checks in ModelAudit ([#2367](https://github.com/promptfoo/modelaudit/issues/2367)) ([63e6a8d](https://github.com/promptfoo/modelaudit/commit/63e6a8d4fef9d70188588076075cacb9b12f39c2))
+
 ## [Unreleased]
 
 [Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.2.1...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit-picklescan` from the repository root.
