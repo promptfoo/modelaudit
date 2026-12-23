@@ -10384,6 +10384,23 @@ class TestJITScriptDetector:
             )
             assert _analyze_aliases(source) == ({"eval"} if outer == "eval" else set(), set())
 
+    @pytest.mark.parametrize(
+        "install",
+        [
+            "locals().update(child=REPLACEMENT)",
+            "vars().__setitem__('child', REPLACEMENT)",
+            "ns = locals(); ns.update(child=REPLACEMENT)",
+        ],
+    )
+    def test_escaped_class_namespace_can_replace_descriptor(self, install: str) -> None:
+        source = (
+            "cb=eval\nclass Box:\n @property\n def child(self):return cb\n "
+            + install.replace("REPLACEMENT", "property(lambda self: eval)")
+            + "\ncb=len\nBox().child('0')"
+        )
+        assert _analyze_aliases(source)[1] == {"jit_unresolved_property"}
+        assert _analyze_aliases(source.replace("lambda self: eval", "lambda self: len"))[0] == set()
+
     def test_scalar_descriptor_distinguishes_metadata_and_getter_changes(self) -> None:
         setup = (
             "class Descriptor:\n    def __init__(self, fn): pass\n"

@@ -6316,6 +6316,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             for arg in chain(args, (kw.value for kw in node.keywords)):
                 if self._is_class_name(arg):
                     self._invalidate_instance_slots(arg)
+        if self.scope_kinds[-1] == "class" and helper in {"locals", "vars"} and not args:
+            # The live namespace can install a descriptor without a normal assignment.
+            self.builtins_module_aliases[-1].add(self._OPAQUE_CLASS_MARKER)
         if (helper == "vars" and len(args) == 1) or (helper == "delattr" and len(args) == 2):
             self._invalidate_instance_slots(args[0])
             if helper == "delattr" and (member := self._constant_string(args[1])):
