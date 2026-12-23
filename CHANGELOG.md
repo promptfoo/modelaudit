@@ -4,97 +4,214 @@ All notable changes to this project will be documented in this file.
 
 Features and fixes increment the patch version. Breaking changes increment the minor version during 0.x. See the [version policy](docs/agents/release-process.md#version-scheme-0ver).
 
+## [Unreleased]
+
+[Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/v0.4.0...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit` from the repository root.
+
 ## [0.4.0](https://github.com/promptfoo/modelaudit/compare/v0.3.3...v0.4.0) (2026-12-23)
 
+<!-- release-note-source: 9f000cd3954182e19def3c6dfb493b3f1cbda2c5 -->
+
+<!-- release-note-entries: 72 -->
+
+### Upgrade notes
+
+- Cache keys now refresh file metadata on repeat requests, so repeated key generation may cost more. The five-second fingerprint memo is gone and `cached_fingerprints` reports zero. Batch lookup counts a repeated path once. The internal `BatchCacheOperations.key_generator` alias was removed. The first scan after upgrading ignores older scan results, even with a custom version context or an unchanged package version. This prevents reuse of retired native XGBoost checks and draft results that missed deeply nested findings, lost coverage evidence from custom PickleScan serializers or were stored against a later file identity. Batch writes bind the scanned identity before queueing each result. Keep the supplied identities stable throughout the call.
+
+  Cache entries for identical files under different paths are now separate. This prevents a cached result from hiding filename-dependent checks and may increase disk use.
+
+  Batch cache lookups now reject hits when a required scanner cannot load, just like ordinary lookups. Batch metadata prefetch no longer reads file contents. Cache statistics count existing entries even if the statistics file is missing. Low-level debug messages for hits now use the key prefix.
+
+  Custom scanners that return dictionary subclasses for metadata or details, or collection subclasses for findings, now skip cache storage. Return plain dictionaries and lists to retain caching. Plugin accessors may recycle a buffer and hide earlier incomplete findings.
+
+- Consolidate coverage and finding aggregation. Remove four unused schemas from `modelaudit.models` (`NetworkCommFinding`, `SecretsFinding`, `NetworkPatternModel`, `ScannerCapabilities`). Code importing them directly must use its own types or the scan result's `Issue` and `Check` records. Internal per-record coverage helpers are now part of one location-aware check. Debug logs show the number of checks before and after consolidation in place of the detailed count breakdown.
+- Custom scanner authors should replace `BaseScanner.summarize_jit_script_findings` and `BaseScanner.summarize_network_communication_findings` with `add_jit_script_findings(findings, result, context=context)` and `add_network_communication_findings(findings, result, context=context)`. The removed methods emitted one summary with up to ten shortened examples. The replacements emit individual checks with full evidence and each finding’s severity. In particular, network findings can now carry warnings or critical severity for callers migrating from summaries. Built-in scanners already use individual checks.
+- Custom weight extractors can still read `WeightDistributionScanner.extraction_unsafe`. To mark extraction unsafe, assign a reason string to `extraction_unsafe_reason`. Set it to `None` to clear the flag. Direct assignment to `extraction_unsafe` now raises `AttributeError`.
+- Direct imports of `record_has_incomplete_coverage_for_path`, `record_has_incomplete_coverage_under_directory` and `records_have_incomplete_coverage_under_directory` from `modelaudit.core_results` have been removed. For a single record, call `records_have_incomplete_coverage_for_path([record], path)`. For a whole scan, `results_have_incomplete_coverage_under_directory(results, path)` also checks asset errors and file metadata.
+- Internal utilities no longer expose the placeholder `estimate_model_size` or unused type declarations in `utils.helpers.types`.
+- ModelAudit no longer collects usage analytics or shares an analytics ID with Promptfoo. The `modelaudit.telemetry` module and PostHog dependency are gone. Telemetry toggles, project keys and custom PostHog proxy settings have no effect on ModelAudit. You can retire proxy routes dedicated to ModelAudit after upgrading all clients. Existing configuration files remain in place.
+
+  Direct Python callers can remove imports of `modelaudit.core_results.to_telemetry_severity`.
+
+- ModelAudit no longer discovers or downloads weights from PyTorch Hub web pages, including in streaming mode. The CLI rejects these pages with exit code 2. Download the model files without running Hub code and scan the files locally. The Python helpers `download_pytorch_hub_model` and `download_pytorch_hub_model_streaming` have also been removed.
+- Remove `--triage` from scan commands. ModelAudit no longer sends README or model-card text and findings to OpenAI or prints advisory classifications on stderr. It ignores `OPENAI_API_KEY` and `MODELAUDIT_TRIAGE_MODEL` for scans. Existing `--no-triage` commands still work. Review static findings in the usual text, JSON or SARIF report.
+- Removed Promptfoo Cloud account management from ModelAudit. The `auth login`, `auth logout`, `auth whoami` and hidden `delegate-info` commands and Python `modelaudit.auth` helpers are gone. Manage cloud credentials in Promptfoo itself. ModelAudit no longer displays login prompts or reads and writes the shared account file. Existing credentials are untouched. Scanner availability depends on installed packages. Delegated invocations still skip interactive trust in local configuration.
+- Removed standalone `modelaudit.analysis` APIs that the scanners never called. Direct imports of `AnomalyDetector`, `EntropyAnalyzer`, `IntegratedAnalyzer`, `SemanticAnalyzer`, `AnalysisConfidence`, `CodeRiskLevel`, and the framework, ML context and opcode scoring modules will fail. `UnifiedMLContext` keeps file metadata and model provenance but drops architecture, tensor and scoring state. Use `scan_file` or `scan_model_directory_or_file` for static security findings.
+- SavedModel and MetaGraph now share graph traversal, parse-limit reporting and collection checks. MetaGraph reads attributes twice when needed to avoid holding a second copy of each value. The internal module `tf_savedmodel_scanner` no longer defines the unused `SavedModel` and `SavedModelType` placeholders or the `SavedModelGraphBudget` data class. Graph limits and counts remain available in scan metadata.
+- The CLI and Python scan entry points now use a single progress callback. The separate `modelaudit.progress` package and the `BaseScanner` tracker API (`scan_with_progress`, `progress_tracker`, `get_progress_stats`, `add_progress_reporter` and `add_progress_callback`) have been removed. No built-in scanner used the tracker to report its work. This retires phase and counter statistics, weighted and checkpoint trackers, console, file and CSV reporters, and webhook, Slack, email and custom hooks. Existing hook settings no longer send notifications. For a specific scanner, call its `scan(path)` method and handle completion and errors directly. For progress, pass `progress_callback=on_progress` to `modelaudit.core.scan_model_directory_or_file` or `scan_model_streaming`. The callback receives a message and a percentage. Inspect the returned result for findings and coverage.
+- The CLI still accepts `--progress` and shows the scanner's own percentage and status. Progress no longer needs a separate directory walk. Directory callbacks count scheduled files after filtering, including grouped shards. Large directories now get percentages too. The optional `directory_file_count` timing, separate item and byte bars, throughput and time estimates and Python helper `create_progress_callback_wrapper` have been removed.
+
+  Interactive terminals now show the same scan and download status lines as redirected text output. Animated spinners, their automatic per-file updates, the `modelaudit.cli.should_show_spinner` helper and the `yaspin` dependency were removed. Use `--progress` for periodic scanner percentages. Downloads no longer animate when the cloud helper transfers a file over 100 GiB.
+
+- The `debug` command and its JSON environment report have been removed. It duplicated scanner diagnostics and included local configuration values such as proxy URLs in bug reports. Use `modelaudit doctor --show-failed` for scanner import errors, `modelaudit --version` for the installed version and `python -m pip list` for dependency versions. Scripts that consumed `debug --json` must switch to collecting the individual values they need.
+- The internal module `utils.tensorflow_compat` no longer defines the unused checkpoint wrappers `list_checkpoint_variables` and `load_checkpoint_variable`. Scanners retain their existing checkpoint support and resource limits.
+- The separate Flax routing helpers `merge_flax_msgpack_overlap_findings` and `merge_inconclusive_flax_msgpack_outcome` are now one internal `merge_flax_overlaps` call in `modelaudit.scanners.archive_dispatch`. Use the normal scan entry points to include overlapping formats and scanner exclusions.
+- Use `analyze_cve_patterns` from `modelaudit.detectors.cve_patterns` in place of its former private alias `_analyze_cve_patterns_basic`. Both names ran the same checks.
+- Use the finding’s `why` field for scanner explanations. We removed nine helpers in `modelaudit.config.explanations` that no scanner used. Direct imports of `get_pytorch_security_explanation` and the `get_cve_<year>_<number>_explanation` helpers for CVE-2019-6446, CVE-2022-25882, CVE-2022-45907, CVE-2024-27318, CVE-2024-48063, CVE-2025-23304, CVE-2025-51480 and CVE-2026-24747 no longer work.
+- XGBoost inspection is now always static. Remove `enable_xgb_loading` from scanner configuration. Requests for native validation of legacy binaries now return an inconclusive result. XGBoost metadata ignores `--trust-loaders` and omits Booster-derived training details and feature importance. The `xgboost` and `all` extras retain the UBJSON decoder. If your application imports native XGBoost, add `xgboost` to its dependencies explicitly.
+
+### Security
+
+- 7-Zip scans now check junctions before extraction when a Python wrapper exposes archive metadata through a property or slot. Older draft results are ignored on the next scan. The built-in reader already exposed this metadata.
+
+  When a batch of 7-Zip results fails during lookup, ModelAudit retries individual member probes. It preserves link flags even when an adapter reuses a metadata row for multiple members.
+
+- Framed Python analysis keeps other selected code snippets when one snippet triggers a finding or reaches its analysis limit. An incomplete snippet no longer hides later findings.
+- Hugging Face inventory and capped downloads now accept only full 40- or 64-character hexadecimal commit IDs as immutable revisions. Malformed IDs that Python accepted as integers now fail validation. Requested branches and tags can still resolve to a full commit ID.
+- If a nested template exhausts the Jinja2 sandbox worker’s recursion limit, ModelAudit checks it for static sandbox violations and reports incomplete coverage. Clear older cached results and rescan affected templates.
+- Inspect PyTorch runtime ZIP origins and Unicode model text without compiling project sources on the caller’s import path. Keras H5 Lambda and TensorFlow SavedModel PyFunc scans report incomplete coverage when embedded Python exceeds parser limits or the isolated worker is unavailable.
+- Keras HDF5 scans now detect external links inside weight paths and soft-link targets without opening the referenced files. If a link name is not valid UTF-8, the scanner reports incomplete coverage and continues checking other links.
+- MLflow now checks every delegated repository against the artifact allowlist. If a missing local directory appears after ModelAudit has selected a delegated download, the scan can now stop with an artifact trust error (exit 2). Retry once the directory is available so ModelAudit can verify and copy the local files itself.
+- ModelAudit keeps distinct PickleScan global references when repeated members share a name and opcode offset. SARIF fingerprints for global references found after the opcode limit now include bounded Python identifiers, nesting depth and nearby execution evidence. They may appear new on the first comparison with an older report.
+
+  ModelAudit now requires `modelaudit-picklescan>=0.3.0,<0.4.0`. Upgrade ModelAudit with its dependencies, update any separate PickleScan pin and rescan affected archives.
+
+- ModelAudit refreshes cached results when the installed ModelAudit or PickleScan version, scanner registry versions or cache schema change. Lookups using saved keys also reject entries from older versions.
+  Restart after upgrading PickleScan. Regenerate saved keys when changing scan settings and use separate caches for source builds that change scanner behavior without changing versions.
+- ModelAudit retains distinct PickleScan alerts at the same offset in decoded streams. Normal cache lookups ignore reports from previous schemas.
+- NeMo now counts the enclosing archive when checking TAR depth for checkpoint and configuration-referenced members. Scans that reach the configured limit report incomplete coverage.
+- Preserve critical blacklist alerts in PyTorch ZIP members larger than 10 MiB when a Python caller supplies unhashable string patterns or distinct spellings that compare equal. Cached scans from older policies are ignored.
+- PyTorch ZIP probes now use the current reader and member size when more bytes are needed, preserving alerts when a custom scanner switches readers after a short probe. A custom reader that loses its member size during a short read leaves the scan incomplete unless the cached bytes suffice. Rounded reads no longer cause extra Mach-O alerts for Java class headers. Older cache entries are ignored. Use separate cache directories for scanners with different policies.
+- Python providers that return issues or checks through one-shot iterators now retain their findings when a scan fails. Previously, merging a failed scan could discard its only critical issue and return exit code 0.
+- Reject conflicting Unicode member names and ambiguous checkpoint offsets during ZIP preflight. Skip ZIP members that cannot be decompressed with bounded output, report incomplete coverage, and preserve findings from readable siblings during ZIP analysis.
+- Reject forged ZIP DEFLATE lengths in model and archive readers while preserving findings for readable siblings.
+- Retain PyTorch storage findings across long sequences of scalar streams and bound repeated storage-ID checks.
+- Share the scan timeout across input discovery, all inputs, aggregation and report preparation. Preserve completed findings and report incomplete coverage on expiry. This is a cooperative deadline. Stalled system calls or output writes can take longer.
+- The CLI preserves PickleScan's standard library trust checks when initializing the cache, downloaders and parallel shard handling. This restores warnings for late-loaded references while keeping known standard library controls clean.
+- The optional weight distribution scanner now rejects extension references before reading primitive PyTorch matrices, including extensions already cached in the Python process. These inputs produce incomplete weight analysis.
+
+  For misaligned PyTorch metadata frames, weight analysis checks the linear stream for visible anomalies and reports incomplete coverage.
+
+- TorchServe scans follow deep requirements chains within the MAR entry and byte limits. They read shared dependencies once, retain earlier findings and report incomplete coverage when an include falls outside those limits.
+- When a PickleScan provider returns a string or integer subclass, ModelAudit checks the underlying source name, import module and pickle end position before treating a parse failure as a benign serialization tail.
+
+### Other changes
+
+- 7-Zip scans index member metadata during bounded enumeration and reject ambiguous names. Members without a declared size can now finish bounded extraction when py7zr rewinds its output. File and cumulative byte limits still apply.
+- A deeply nested or malformed R expression that prevents continuation analysis now leaves the scan inconclusive. The scanner keeps checking separate strings for visible threats.
+- Compressed scans now discard temporary payloads if allocation, writing, or tokenizer routing fails. When scanning a partial compressed prefix, a failed tokenizer rename now reports an incomplete scan instead of propagating an I/O exception.
+- Corrupt gzip payloads in declared R serialized files now report an inconclusive decompression check when the DEFLATE stream is invalid.
+- Count findings inside a file in the SBOM `risk_score`. Locations such as `model.pkl (pos 42)` and `archive.zip:member` were skipped, so a pickle file with a critical finding could be listed with a score of 0.
+- CycloneDX reports retain the component type, license and ML context when Python report subclasses back typed fields with dictionary subclasses.
+- Embedded Python analysis now tracks callbacks through mixed assignments, ordered function arguments, exception handlers and nested sequence operations. It distinguishes shared lists from shallow copies, including when a helper or conditional expression returns the copy. This fixes missed critical findings and false alarms after list mutations. When nested calls or sequences exceed the tracking limit, analysis retains known callbacks where possible, reports incomplete coverage and continues inspecting later statements. The first scan after upgrading ignores older cached results.
+- Flax MessagePack scans keep streamed pattern matches and evidence consistent when a binary value ends in an incomplete UTF-8 sequence. A buffered byte no longer triggers a separate check of the previous window. Code pattern findings for values now keep up to 200 unmasked characters from the original decoded window. Local results may contain credentials.
+- Full file hashing now streams bounded chunks and rejects stale file identities or changes during hashing.
+- Git LFS pointer checks now read up to 513 bytes from regular files only. An oversized declared object size still produces a critical pointer finding with an exact byte count when unit conversion would overflow.
+- Keep incomplete checks visible when other members of the same asset pass. A nonempty list of coverage reasons now counts even beside an empty singular reason. The scan cache uses the same coverage rules and rechecks incomplete shards and nested findings.
+  For cache storage, return a plain report dictionary with ordinary lists or tuples of issue and check dictionaries. ModelAudit skips storage if the report or records use custom containers.
+- Keras ZIP scans now keep checking model layers when metadata contains deeply nested strings of additions or attribute lookups. Previously, these expressions could interrupt a scan before a dangerous Lambda layer was reported.
+- Leave unknown invocation fields out of SARIF reports instead of writing them as `null`. The reports now pass the SARIF 2.1.0 schema, which GitHub checks before a code scanning upload.
+- Match analyzed local weights across equivalent relative and absolute scan paths, avoiding false incomplete-coverage errors when scanning model indexes with dot-prefixed globs.
+- ModelAudit now recognizes Tekken v7 streaming audio tokenizers and checks their vocabulary and special tokens for privacy indicators. A failed or limited inspection reports incomplete coverage.
+- ModelAudit now warns when a local rule config cannot be loaded, for example because of a TOML syntax error. Before, none of its suppressions and severity overrides were applied, but the scan reported the config as in use.
+- NeMo scans now follow long Hydra helper reference chains up to the analysis budget. Longer chains produce an incomplete scan instead of a Python recursion error.
+- ONNX scans now report incomplete coverage if tensor inspection reaches the recursion limit during parsing.
+- Paddle scans now detect suspicious text split across a read boundary after multibyte or invalid UTF-8 bytes.
+- PickleScan accumulates storage evidence across pickle streams without holding every parse result in memory. Conflicts still invalidate trust and later streams still consume the shared opcode budget.
+- Preserve tokenizer privacy checks for compressed Tekken JSON files, including nested wrappers and trusted Hugging Face cache aliases. Previously cached results are rescanned so the restored checks run after a source update.
+- PyTorch ZIP scans avoid repeatedly searching the same tensor bytes for missing pickle opcodes. Probe boundaries and analysis limits are unchanged.
+- R scans now reuse checks for chained calls and repeated subscripts. Grouped calls such as `(list)(token = "standard")` can span commented lines without hiding later execution findings.
+- Raw PyTorch binary scans now check for new code matches in each overlapping chunk and use less memory when executable signatures repeat.
+- SARIF now reflects coverage and rule severity finalized while a custom provider supplies hashes and descriptions. This avoids reporting a successful invocation when the provider marks a scan incomplete. A deferred issue type now produces a consistent rule ID so that the report can be written with its help and suggested fix.
+- SBOM generation scores each component after reading its metadata, so lazy providers can finish assigning producer locations. The legacy API now uses those locations consistently for issues supplied as dictionaries, `ChainMap`, `UserDict` or `MappingProxyType` records.
+
+  Both SBOM APIs preserve findings and risk scores when a streamed path is inaccessible. They omit the hash and report a size of zero if a permission error or symlink loop prevents verification. A confirmed missing stream still uses the recorded size and hash.
+
+- Scanning concatenated zlib streams now advances to the next member when a bounded read returns both compressed input tails. Previously the scan could stall before inspecting later members.
+- Skops shares loader vulnerability reporting and bounded ZIP read diagnostics. Repeated unreadable member names still report once while retaining every unreadable offset for nested scanning.
+- Unify the debug messages for cache bypasses. Large files outside the cache size policy and files requiring unavailable HDF5 analysis now use the same “Bypassing cache for …” wording as other exclusions.
+- Weight analysis now checks PyTorch archive roots in linear time, retaining storage evidence only for competing `data.pkl` paths. Ambiguous roots still produce an incomplete analysis.
+
+<details>
+<summary>All changes</summary>
 
 ### ⚠ BREAKING CHANGES
 
-* retain distinct archive findings across both packages and rotate the cache schema ([#2355](https://github.com/promptfoo/modelaudit/issues/2355))
-* **cli:** retire Promptfoo accounts and simplify local text reports ([#2353](https://github.com/promptfoo/modelaudit/issues/2353))
-* **cli:** replace spinners with plain status and share Hugging Face setup ([#2354](https://github.com/promptfoo/modelaudit/issues/2354))
-* **tensorflow:** share graph inspection and retire checkpoint wrappers ([#2317](https://github.com/promptfoo/modelaudit/issues/2317))
-* remove usage analytics and preserve startup trust and provider evidence ([#2352](https://github.com/promptfoo/modelaudit/issues/2352))
-* **xgboost:** keep metadata and tree inspection static ([#2307](https://github.com/promptfoo/modelaudit/issues/2307))
-* share direct and archive scanner selection and overlap checks ([#2304](https://github.com/promptfoo/modelaudit/issues/2304))
-* **weights:** index candidate archive roots and reuse bounded tensor blocks ([#2298](https://github.com/promptfoo/modelaudit/issues/2298))
-* **progress:** use scheduled file percentages and retire BaseScanner reporters ([#2350](https://github.com/promptfoo/modelaudit/issues/2350))
-* **results:** share coverage matching and remove unused public schemas ([#2273](https://github.com/promptfoo/modelaudit/issues/2273))
-* retire unused detector summaries, explanations and utility types ([#2347](https://github.com/promptfoo/modelaudit/issues/2347))
-* **cli:** consolidate scanner diagnostics under doctor ([#2291](https://github.com/promptfoo/modelaudit/issues/2291))
-* **sources:** reject PyTorch Hub pages without fetching weights ([#2289](https://github.com/promptfoo/modelaudit/issues/2289))
-* **cli:** retire OpenAI documentation triage and keep --no-triage ([#2286](https://github.com/promptfoo/modelaudit/issues/2286))
-* retire standalone analysis APIs and retain scanner provenance ([#2243](https://github.com/promptfoo/modelaudit/issues/2243))
+- retain distinct archive findings across both packages and rotate the cache schema ([#2355](https://github.com/promptfoo/modelaudit/issues/2355))
+- **cli:** retire Promptfoo accounts and simplify local text reports ([#2353](https://github.com/promptfoo/modelaudit/issues/2353))
+- **cli:** replace spinners with plain status and share Hugging Face setup ([#2354](https://github.com/promptfoo/modelaudit/issues/2354))
+- **tensorflow:** share graph inspection and retire checkpoint wrappers ([#2317](https://github.com/promptfoo/modelaudit/issues/2317))
+- remove usage analytics and preserve startup trust and provider evidence ([#2352](https://github.com/promptfoo/modelaudit/issues/2352))
+- **xgboost:** keep metadata and tree inspection static ([#2307](https://github.com/promptfoo/modelaudit/issues/2307))
+- share direct and archive scanner selection and overlap checks ([#2304](https://github.com/promptfoo/modelaudit/issues/2304))
+- **weights:** index candidate archive roots and reuse bounded tensor blocks ([#2298](https://github.com/promptfoo/modelaudit/issues/2298))
+- **progress:** use scheduled file percentages and retire BaseScanner reporters ([#2350](https://github.com/promptfoo/modelaudit/issues/2350))
+- **results:** share coverage matching and remove unused public schemas ([#2273](https://github.com/promptfoo/modelaudit/issues/2273))
+- retire unused detector summaries, explanations and utility types ([#2347](https://github.com/promptfoo/modelaudit/issues/2347))
+- **cli:** consolidate scanner diagnostics under doctor ([#2291](https://github.com/promptfoo/modelaudit/issues/2291))
+- **sources:** reject PyTorch Hub pages without fetching weights ([#2289](https://github.com/promptfoo/modelaudit/issues/2289))
+- **cli:** retire OpenAI documentation triage and keep --no-triage ([#2286](https://github.com/promptfoo/modelaudit/issues/2286))
+- retire standalone analysis APIs and retain scanner provenance ([#2243](https://github.com/promptfoo/modelaudit/issues/2243))
 
 ### Bug Fixes
 
-* **7z:** snapshot member identities and enforce bounded extraction through rewinds ([#2297](https://github.com/promptfoo/modelaudit/issues/2297)) ([97968f2](https://github.com/promptfoo/modelaudit/commit/97968f22c253daf4560fd9f4d62c9f85b8959b58))
-* **cache:** bind batch results and cache hits to fresh file identities ([#2267](https://github.com/promptfoo/modelaudit/issues/2267)) ([0fb1b2e](https://github.com/promptfoo/modelaudit/commit/0fb1b2e1d886ad7642d09a517e5fed5acefb201b))
-* **cache:** reject retained keys from older scan policies ([#2251](https://github.com/promptfoo/modelaudit/issues/2251)) ([dd9f51f](https://github.com/promptfoo/modelaudit/commit/dd9f51f7da722e0530785158065db025f990b09b))
-* **compressed:** advance at zlib EOF when both decoder tails are set ([#2252](https://github.com/promptfoo/modelaudit/issues/2252)) ([4d04867](https://github.com/promptfoo/modelaudit/commit/4d04867d14e11997e464062801218e0b760e3c1e))
-* **compressed:** isolate temporary outputs and preserve original archive identities in profiles ([#2331](https://github.com/promptfoo/modelaudit/issues/2331)) ([906b64f](https://github.com/promptfoo/modelaudit/commit/906b64ff21c78c79130b3733eef6121e59097ede))
-* **config:** warn when a local rule config cannot be loaded ([#2360](https://github.com/promptfoo/modelaudit/issues/2360)) ([213874e](https://github.com/promptfoo/modelaudit/commit/213874eb58905ed8711e6fc231fd0271b8bba96a))
-* **core:** enforce scan deadlines through discovery, caching and reporting ([#2368](https://github.com/promptfoo/modelaudit/issues/2368)) ([d478044](https://github.com/promptfoo/modelaudit/commit/d478044717667cac8c3e5c4e9bee55933e239d4d))
-* **core:** normalize weight inventory paths ([#2248](https://github.com/promptfoo/modelaudit/issues/2248)) ([fc6993a](https://github.com/promptfoo/modelaudit/commit/fc6993a1a71b403bf51d47340f707f25365257de))
-* **deps:** update dependency xgboost to &gt;=3.5,&lt;3.6 ([#2359](https://github.com/promptfoo/modelaudit/issues/2359)) ([a28f715](https://github.com/promptfoo/modelaudit/commit/a28f715c097d3279fdb421c926ee54b10cbec69b))
-* enforce read bounds and prove EOF before trusting streamed hashes ([#2290](https://github.com/promptfoo/modelaudit/issues/2290)) ([f01bd60](https://github.com/promptfoo/modelaudit/commit/f01bd600ae91a21c8d57d68c3a3285d904bfec82))
-* **huggingface:** require full ASCII hex object IDs for pinned downloads ([#2257](https://github.com/promptfoo/modelaudit/issues/2257)) ([fabf2df](https://github.com/promptfoo/modelaudit/commit/fabf2df566dc0e7b13e65264ff59df598eb851ef))
-* inspect Tekken tokenizers with streaming audio settings ([#2247](https://github.com/promptfoo/modelaudit/issues/2247)) ([de87dc3](https://github.com/promptfoo/modelaudit/commit/de87dc3c841d764353c8ff205d73fc42efd95be2))
-* **jinja:** retain static checks when the sandbox worker exhausts its stack ([#2254](https://github.com/promptfoo/modelaudit/issues/2254)) ([b80a4df](https://github.com/promptfoo/modelaudit/commit/b80a4df5fd97b20d815fdc01c8a9acb8b5965c97))
-* **jit:** bound sequence expansion and charge for derived alias copies ([#2279](https://github.com/promptfoo/modelaudit/issues/2279)) ([aebe0c5](https://github.com/promptfoo/modelaudit/commit/aebe0c54e20023f70f046fecb0b2394fe29eca0f))
-* **jit:** preserve callback identity and visit arguments in caller order ([#2277](https://github.com/promptfoo/modelaudit/issues/2277)) ([255f5bb](https://github.com/promptfoo/modelaudit/commit/255f5bbad431f02a809dc7ad8941c7a443c38a28))
-* **jit:** preserve shared lists through dict copies and inline helper returns ([#2357](https://github.com/promptfoo/modelaudit/issues/2357)) ([75598e1](https://github.com/promptfoo/modelaudit/commit/75598e12ccbcfbcb9f36f9c2f285304aa22a6011))
-* **jit:** retain later framed Python evidence and snippet omissions ([#2255](https://github.com/promptfoo/modelaudit/issues/2255)) ([2a5fe0d](https://github.com/promptfoo/modelaudit/commit/2a5fe0dc2fb9ca3185eebc606daa1f5100635614))
-* **keras:** inspect HDF5 path components before opening weights or attributes ([#2260](https://github.com/promptfoo/modelaudit/issues/2260)) ([a35b92c](https://github.com/promptfoo/modelaudit/commit/a35b92c6b2334f9d21c0efc25cce008351b62e2a))
-* **lfs:** bound pointer inspection and preserve oversized object findings ([#2259](https://github.com/promptfoo/modelaudit/issues/2259)) ([68f8ba7](https://github.com/promptfoo/modelaudit/commit/68f8ba7bbee3d6226f7251c9172ef59d80310411))
-* **mlflow:** check every delegated repository against the artifact allowlist ([#2258](https://github.com/promptfoo/modelaudit/issues/2258)) ([0632c9b](https://github.com/promptfoo/modelaudit/commit/0632c9b233b2b0fc7ecb16dd888380c2fd94a5ae))
-* **nemo:** bound Hydra references and share nested archive checks ([#2292](https://github.com/promptfoo/modelaudit/issues/2292)) ([420d3ec](https://github.com/promptfoo/modelaudit/commit/420d3ecf907749900f69578b1997950de1a3c241))
-* **nemo:** count checkpoint and referenced members toward TAR depth ([#2253](https://github.com/promptfoo/modelaudit/issues/2253)) ([130f9e0](https://github.com/promptfoo/modelaudit/commit/130f9e020fa5e5ba8dfb2ee2f2f7fcda7cdabfa0))
-* **onnx:** retain evidence and report incomplete graph and network inspection ([#2329](https://github.com/promptfoo/modelaudit/issues/2329)) ([f081554](https://github.com/promptfoo/modelaudit/commit/f081554f4f596b80beca0d9a9f70268dc3906557))
-* **picklescan:** bound post-budget evidence and isolate provisional frame warnings ([#2302](https://github.com/promptfoo/modelaudit/issues/2302)) ([95edb04](https://github.com/promptfoo/modelaudit/commit/95edb041280b75e15e15466272bcd6fe55c1091e))
-* **picklescan:** honor read policy before consuming streams ([#2282](https://github.com/promptfoo/modelaudit/issues/2282)) ([5d36fcb](https://github.com/promptfoo/modelaudit/commit/5d36fcb191a5cab7cf5e67e87b54c0ca5ee97062))
-* **picklescan:** isolate source parsing and validate import resolution ([#2365](https://github.com/promptfoo/modelaudit/issues/2365)) ([19d7223](https://github.com/promptfoo/modelaudit/commit/19d7223c445fbcaf273b1ff7092f641159ef4d36))
-* **picklescan:** keep escaped literal offsets on UTF-8 boundaries ([#2363](https://github.com/promptfoo/modelaudit/issues/2363)) ([551bf6d](https://github.com/promptfoo/modelaudit/commit/551bf6d559d106a4952653eba3cf1705cf738f7c))
-* **picklescan:** preserve invocation identity across iterative mapping lookups ([#2314](https://github.com/promptfoo/modelaudit/issues/2314)) ([85944a2](https://github.com/promptfoo/modelaudit/commit/85944a29a072b694aeddbb618aa7f340140e52de))
-* **picklescan:** track shared objects and bound native pickle evaluation ([#2364](https://github.com/promptfoo/modelaudit/issues/2364)) ([6624ab7](https://github.com/promptfoo/modelaudit/commit/6624ab7be44eeda99f9ec1a5ebeef6acee9c09ba))
-* **picklescan:** validate archive views and bound scan coverage ([#2366](https://github.com/promptfoo/modelaudit/issues/2366)) ([4d3e617](https://github.com/promptfoo/modelaudit/commit/4d3e61769d21fc13371679b7acb390992dff2129))
-* **picklescan:** validate ZIP storage IDs and retain evidence across provider changes ([#2333](https://github.com/promptfoo/modelaudit/issues/2333)) ([66c7343](https://github.com/promptfoo/modelaudit/commit/66c7343c2f678151052ffe4ff5643bb409191b52))
-* **pytorch:** preserve streamed findings and bound ZIP tensor inspection ([#2320](https://github.com/promptfoo/modelaudit/issues/2320)) ([019c28d](https://github.com/promptfoo/modelaudit/commit/019c28d4b32ff141a8b8e1010ae2061f6633c8ee))
-* **pytorch:** retain ZIP evidence across reader, link and storage checks ([#2322](https://github.com/promptfoo/modelaudit/issues/2322)) ([6fe9498](https://github.com/promptfoo/modelaudit/commit/6fe949889dbc40234025eec7e51cde99771e859c))
-* **r:** bound decompression and retain later grouped-call evidence ([#2265](https://github.com/promptfoo/modelaudit/issues/2265)) ([0471eb5](https://github.com/promptfoo/modelaudit/commit/0471eb5e6268caed33a2f54e4a84c33e2831fbfe))
-* **results:** keep incomplete grouped checks and reject partial cache entries ([#2262](https://github.com/promptfoo/modelaudit/issues/2262)) ([1d4aa65](https://github.com/promptfoo/modelaudit/commit/1d4aa653a94f69a4f766239174b7d07f29dffaa4))
-* **results:** preserve critical findings across deferred provider reads ([#2261](https://github.com/promptfoo/modelaudit/issues/2261)) ([17c79d8](https://github.com/promptfoo/modelaudit/commit/17c79d8dc8b06d205cd7316dc770f855fda7a4e2))
-* retain distinct archive findings across both packages and rotate the cache schema ([#2355](https://github.com/promptfoo/modelaudit/issues/2355)) ([00a43f7](https://github.com/promptfoo/modelaudit/commit/00a43f75a5356d80e15b78d0267db0b0593ff74c))
-* **sarif:** omit unknown invocation fields instead of writing null ([#2369](https://github.com/promptfoo/modelaudit/issues/2369)) ([bfff227](https://github.com/promptfoo/modelaudit/commit/bfff227932adb0228a6d1bfc73d6518a4ef1d501))
-* **sbom:** bind component digests to a stable root and verify stream absence ([#2284](https://github.com/promptfoo/modelaudit/issues/2284)) ([81032f4](https://github.com/promptfoo/modelaudit/commit/81032f49ea74091310f320a0b5f2ae8cd49f146c))
-* **sbom:** count findings inside a file in its risk score ([#2370](https://github.com/promptfoo/modelaudit/issues/2370)) ([9f000cd](https://github.com/promptfoo/modelaudit/commit/9f000cd3954182e19def3c6dfb493b3f1cbda2c5))
-* **sbom:** honor trusted producer locations from mapping records ([#2281](https://github.com/promptfoo/modelaudit/issues/2281)) ([1e45fe6](https://github.com/promptfoo/modelaudit/commit/1e45fe6c09e6736a0fc923305bec124f02d306c1))
-* **scanners:** enforce archive and companion checks in ModelAudit ([#2367](https://github.com/promptfoo/modelaudit/issues/2367)) ([63e6a8d](https://github.com/promptfoo/modelaudit/commit/63e6a8d4fef9d70188588076075cacb9b12f39c2))
-* **scanners:** retain findings across bounded Paddle and PyTorch windows ([#2266](https://github.com/promptfoo/modelaudit/issues/2266)) ([a7da94a](https://github.com/promptfoo/modelaudit/commit/a7da94a3613fcf1e486affb364a96b18c39288e5))
-* **tokenizer:** preserve compressed Tekken privacy checks ([#2361](https://github.com/promptfoo/modelaudit/issues/2361)) ([7fa6e1d](https://github.com/promptfoo/modelaudit/commit/7fa6e1ddd90f258f7ae6c66c1da0ef71947f2810))
-* **torchserve:** bound requirements traversal by admitted MAR entries and bytes ([#2256](https://github.com/promptfoo/modelaudit/issues/2256)) ([c1f7c77](https://github.com/promptfoo/modelaudit/commit/c1f7c7713f7e8c913917946fd6fe5049e3076d7a))
-* **weights:** block pickle extension codes and report misaligned frames ([#2264](https://github.com/promptfoo/modelaudit/issues/2264)) ([1b9c962](https://github.com/promptfoo/modelaudit/commit/1b9c962a751217f48298ed0f012b4ff46818be8b))
-
+- **7z:** snapshot member identities and enforce bounded extraction through rewinds ([#2297](https://github.com/promptfoo/modelaudit/issues/2297)) ([97968f2](https://github.com/promptfoo/modelaudit/commit/97968f22c253daf4560fd9f4d62c9f85b8959b58))
+- **cache:** bind batch results and cache hits to fresh file identities ([#2267](https://github.com/promptfoo/modelaudit/issues/2267)) ([0fb1b2e](https://github.com/promptfoo/modelaudit/commit/0fb1b2e1d886ad7642d09a517e5fed5acefb201b))
+- **cache:** reject retained keys from older scan policies ([#2251](https://github.com/promptfoo/modelaudit/issues/2251)) ([dd9f51f](https://github.com/promptfoo/modelaudit/commit/dd9f51f7da722e0530785158065db025f990b09b))
+- **compressed:** advance at zlib EOF when both decoder tails are set ([#2252](https://github.com/promptfoo/modelaudit/issues/2252)) ([4d04867](https://github.com/promptfoo/modelaudit/commit/4d04867d14e11997e464062801218e0b760e3c1e))
+- **compressed:** isolate temporary outputs and preserve original archive identities in profiles ([#2331](https://github.com/promptfoo/modelaudit/issues/2331)) ([906b64f](https://github.com/promptfoo/modelaudit/commit/906b64ff21c78c79130b3733eef6121e59097ede))
+- **config:** warn when a local rule config cannot be loaded ([#2360](https://github.com/promptfoo/modelaudit/issues/2360)) ([213874e](https://github.com/promptfoo/modelaudit/commit/213874eb58905ed8711e6fc231fd0271b8bba96a))
+- **core:** enforce scan deadlines through discovery, caching and reporting ([#2368](https://github.com/promptfoo/modelaudit/issues/2368)) ([d478044](https://github.com/promptfoo/modelaudit/commit/d478044717667cac8c3e5c4e9bee55933e239d4d))
+- **core:** normalize weight inventory paths ([#2248](https://github.com/promptfoo/modelaudit/issues/2248)) ([fc6993a](https://github.com/promptfoo/modelaudit/commit/fc6993a1a71b403bf51d47340f707f25365257de))
+- **deps:** update dependency xgboost to &gt;=3.5,&lt;3.6 ([#2359](https://github.com/promptfoo/modelaudit/issues/2359)) ([a28f715](https://github.com/promptfoo/modelaudit/commit/a28f715c097d3279fdb421c926ee54b10cbec69b))
+- enforce read bounds and prove EOF before trusting streamed hashes ([#2290](https://github.com/promptfoo/modelaudit/issues/2290)) ([f01bd60](https://github.com/promptfoo/modelaudit/commit/f01bd600ae91a21c8d57d68c3a3285d904bfec82))
+- **huggingface:** require full ASCII hex object IDs for pinned downloads ([#2257](https://github.com/promptfoo/modelaudit/issues/2257)) ([fabf2df](https://github.com/promptfoo/modelaudit/commit/fabf2df566dc0e7b13e65264ff59df598eb851ef))
+- inspect Tekken tokenizers with streaming audio settings ([#2247](https://github.com/promptfoo/modelaudit/issues/2247)) ([de87dc3](https://github.com/promptfoo/modelaudit/commit/de87dc3c841d764353c8ff205d73fc42efd95be2))
+- **jinja:** retain static checks when the sandbox worker exhausts its stack ([#2254](https://github.com/promptfoo/modelaudit/issues/2254)) ([b80a4df](https://github.com/promptfoo/modelaudit/commit/b80a4df5fd97b20d815fdc01c8a9acb8b5965c97))
+- **jit:** bound sequence expansion and charge for derived alias copies ([#2279](https://github.com/promptfoo/modelaudit/issues/2279)) ([aebe0c5](https://github.com/promptfoo/modelaudit/commit/aebe0c54e20023f70f046fecb0b2394fe29eca0f))
+- **jit:** preserve callback identity and visit arguments in caller order ([#2277](https://github.com/promptfoo/modelaudit/issues/2277)) ([255f5bb](https://github.com/promptfoo/modelaudit/commit/255f5bbad431f02a809dc7ad8941c7a443c38a28))
+- **jit:** preserve shared lists through dict copies and inline helper returns ([#2357](https://github.com/promptfoo/modelaudit/issues/2357)) ([75598e1](https://github.com/promptfoo/modelaudit/commit/75598e12ccbcfbcb9f36f9c2f285304aa22a6011))
+- **jit:** retain later framed Python evidence and snippet omissions ([#2255](https://github.com/promptfoo/modelaudit/issues/2255)) ([2a5fe0d](https://github.com/promptfoo/modelaudit/commit/2a5fe0dc2fb9ca3185eebc606daa1f5100635614))
+- **keras:** inspect HDF5 path components before opening weights or attributes ([#2260](https://github.com/promptfoo/modelaudit/issues/2260)) ([a35b92c](https://github.com/promptfoo/modelaudit/commit/a35b92c6b2334f9d21c0efc25cce008351b62e2a))
+- **lfs:** bound pointer inspection and preserve oversized object findings ([#2259](https://github.com/promptfoo/modelaudit/issues/2259)) ([68f8ba7](https://github.com/promptfoo/modelaudit/commit/68f8ba7bbee3d6226f7251c9172ef59d80310411))
+- **mlflow:** check every delegated repository against the artifact allowlist ([#2258](https://github.com/promptfoo/modelaudit/issues/2258)) ([0632c9b](https://github.com/promptfoo/modelaudit/commit/0632c9b233b2b0fc7ecb16dd888380c2fd94a5ae))
+- **nemo:** bound Hydra references and share nested archive checks ([#2292](https://github.com/promptfoo/modelaudit/issues/2292)) ([420d3ec](https://github.com/promptfoo/modelaudit/commit/420d3ecf907749900f69578b1997950de1a3c241))
+- **nemo:** count checkpoint and referenced members toward TAR depth ([#2253](https://github.com/promptfoo/modelaudit/issues/2253)) ([130f9e0](https://github.com/promptfoo/modelaudit/commit/130f9e020fa5e5ba8dfb2ee2f2f7fcda7cdabfa0))
+- **onnx:** retain evidence and report incomplete graph and network inspection ([#2329](https://github.com/promptfoo/modelaudit/issues/2329)) ([f081554](https://github.com/promptfoo/modelaudit/commit/f081554f4f596b80beca0d9a9f70268dc3906557))
+- **picklescan:** bound post-budget evidence and isolate provisional frame warnings ([#2302](https://github.com/promptfoo/modelaudit/issues/2302)) ([95edb04](https://github.com/promptfoo/modelaudit/commit/95edb041280b75e15e15466272bcd6fe55c1091e))
+- **picklescan:** honor read policy before consuming streams ([#2282](https://github.com/promptfoo/modelaudit/issues/2282)) ([5d36fcb](https://github.com/promptfoo/modelaudit/commit/5d36fcb191a5cab7cf5e67e87b54c0ca5ee97062))
+- **picklescan:** isolate source parsing and validate import resolution ([#2365](https://github.com/promptfoo/modelaudit/issues/2365)) ([19d7223](https://github.com/promptfoo/modelaudit/commit/19d7223c445fbcaf273b1ff7092f641159ef4d36))
+- **picklescan:** keep escaped literal offsets on UTF-8 boundaries ([#2363](https://github.com/promptfoo/modelaudit/issues/2363)) ([551bf6d](https://github.com/promptfoo/modelaudit/commit/551bf6d559d106a4952653eba3cf1705cf738f7c))
+- **picklescan:** preserve invocation identity across iterative mapping lookups ([#2314](https://github.com/promptfoo/modelaudit/issues/2314)) ([85944a2](https://github.com/promptfoo/modelaudit/commit/85944a29a072b694aeddbb618aa7f340140e52de))
+- **picklescan:** track shared objects and bound native pickle evaluation ([#2364](https://github.com/promptfoo/modelaudit/issues/2364)) ([6624ab7](https://github.com/promptfoo/modelaudit/commit/6624ab7be44eeda99f9ec1a5ebeef6acee9c09ba))
+- **picklescan:** validate archive views and bound scan coverage ([#2366](https://github.com/promptfoo/modelaudit/issues/2366)) ([4d3e617](https://github.com/promptfoo/modelaudit/commit/4d3e61769d21fc13371679b7acb390992dff2129))
+- **picklescan:** validate ZIP storage IDs and retain evidence across provider changes ([#2333](https://github.com/promptfoo/modelaudit/issues/2333)) ([66c7343](https://github.com/promptfoo/modelaudit/commit/66c7343c2f678151052ffe4ff5643bb409191b52))
+- **pytorch:** preserve streamed findings and bound ZIP tensor inspection ([#2320](https://github.com/promptfoo/modelaudit/issues/2320)) ([019c28d](https://github.com/promptfoo/modelaudit/commit/019c28d4b32ff141a8b8e1010ae2061f6633c8ee))
+- **pytorch:** retain ZIP evidence across reader, link and storage checks ([#2322](https://github.com/promptfoo/modelaudit/issues/2322)) ([6fe9498](https://github.com/promptfoo/modelaudit/commit/6fe949889dbc40234025eec7e51cde99771e859c))
+- **r:** bound decompression and retain later grouped-call evidence ([#2265](https://github.com/promptfoo/modelaudit/issues/2265)) ([0471eb5](https://github.com/promptfoo/modelaudit/commit/0471eb5e6268caed33a2f54e4a84c33e2831fbfe))
+- **results:** keep incomplete grouped checks and reject partial cache entries ([#2262](https://github.com/promptfoo/modelaudit/issues/2262)) ([1d4aa65](https://github.com/promptfoo/modelaudit/commit/1d4aa653a94f69a4f766239174b7d07f29dffaa4))
+- **results:** preserve critical findings across deferred provider reads ([#2261](https://github.com/promptfoo/modelaudit/issues/2261)) ([17c79d8](https://github.com/promptfoo/modelaudit/commit/17c79d8dc8b06d205cd7316dc770f855fda7a4e2))
+- retain distinct archive findings across both packages and rotate the cache schema ([#2355](https://github.com/promptfoo/modelaudit/issues/2355)) ([00a43f7](https://github.com/promptfoo/modelaudit/commit/00a43f75a5356d80e15b78d0267db0b0593ff74c))
+- **sarif:** omit unknown invocation fields instead of writing null ([#2369](https://github.com/promptfoo/modelaudit/issues/2369)) ([bfff227](https://github.com/promptfoo/modelaudit/commit/bfff227932adb0228a6d1bfc73d6518a4ef1d501))
+- **sbom:** bind component digests to a stable root and verify stream absence ([#2284](https://github.com/promptfoo/modelaudit/issues/2284)) ([81032f4](https://github.com/promptfoo/modelaudit/commit/81032f49ea74091310f320a0b5f2ae8cd49f146c))
+- **sbom:** count findings inside a file in its risk score ([#2370](https://github.com/promptfoo/modelaudit/issues/2370)) ([9f000cd](https://github.com/promptfoo/modelaudit/commit/9f000cd3954182e19def3c6dfb493b3f1cbda2c5))
+- **sbom:** honor trusted producer locations from mapping records ([#2281](https://github.com/promptfoo/modelaudit/issues/2281)) ([1e45fe6](https://github.com/promptfoo/modelaudit/commit/1e45fe6c09e6736a0fc923305bec124f02d306c1))
+- **scanners:** enforce archive and companion checks in ModelAudit ([#2367](https://github.com/promptfoo/modelaudit/issues/2367)) ([63e6a8d](https://github.com/promptfoo/modelaudit/commit/63e6a8d4fef9d70188588076075cacb9b12f39c2))
+- **scanners:** retain findings across bounded Paddle and PyTorch windows ([#2266](https://github.com/promptfoo/modelaudit/issues/2266)) ([a7da94a](https://github.com/promptfoo/modelaudit/commit/a7da94a3613fcf1e486affb364a96b18c39288e5))
+- **tokenizer:** preserve compressed Tekken privacy checks ([#2361](https://github.com/promptfoo/modelaudit/issues/2361)) ([7fa6e1d](https://github.com/promptfoo/modelaudit/commit/7fa6e1ddd90f258f7ae6c66c1da0ef71947f2810))
+- **torchserve:** bound requirements traversal by admitted MAR entries and bytes ([#2256](https://github.com/promptfoo/modelaudit/issues/2256)) ([c1f7c77](https://github.com/promptfoo/modelaudit/commit/c1f7c7713f7e8c913917946fd6fe5049e3076d7a))
+- **weights:** block pickle extension codes and report misaligned frames ([#2264](https://github.com/promptfoo/modelaudit/issues/2264)) ([1b9c962](https://github.com/promptfoo/modelaudit/commit/1b9c962a751217f48298ed0f012b4ff46818be8b))
 
 ### Code Refactoring
 
-* **cli:** consolidate scanner diagnostics under doctor ([#2291](https://github.com/promptfoo/modelaudit/issues/2291)) ([1969de7](https://github.com/promptfoo/modelaudit/commit/1969de7b28731e96c4b17b1d5cb62fc110b969b2))
-* **cli:** replace spinners with plain status and share Hugging Face setup ([#2354](https://github.com/promptfoo/modelaudit/issues/2354)) ([3efaabb](https://github.com/promptfoo/modelaudit/commit/3efaabb8302952a97ae9c5f55b73448b08ad0db2))
-* **cli:** retire OpenAI documentation triage and keep --no-triage ([#2286](https://github.com/promptfoo/modelaudit/issues/2286)) ([fcc55bf](https://github.com/promptfoo/modelaudit/commit/fcc55bfc998b0d9ceaceee9f5a49f0bea71c6de3))
-* **cli:** retire Promptfoo accounts and simplify local text reports ([#2353](https://github.com/promptfoo/modelaudit/issues/2353)) ([ed867a2](https://github.com/promptfoo/modelaudit/commit/ed867a2d856b24fab5080098432592d40659a18f))
-* **progress:** use scheduled file percentages and retire BaseScanner reporters ([#2350](https://github.com/promptfoo/modelaudit/issues/2350)) ([230e71a](https://github.com/promptfoo/modelaudit/commit/230e71a9c4a8ad70ea33450e7b10805b6d4b0497))
-* remove usage analytics and preserve startup trust and provider evidence ([#2352](https://github.com/promptfoo/modelaudit/issues/2352)) ([da3775d](https://github.com/promptfoo/modelaudit/commit/da3775d99836638b04af033ee67038e787d23874))
-* **results:** share coverage matching and remove unused public schemas ([#2273](https://github.com/promptfoo/modelaudit/issues/2273)) ([6a18e8c](https://github.com/promptfoo/modelaudit/commit/6a18e8cfd6959a3344a7abc0888218026fe13a3e))
-* retire standalone analysis APIs and retain scanner provenance ([#2243](https://github.com/promptfoo/modelaudit/issues/2243)) ([2d0e7e3](https://github.com/promptfoo/modelaudit/commit/2d0e7e3240c653bb9fefe43d8fd532e3c674fb1a))
-* retire unused detector summaries, explanations and utility types ([#2347](https://github.com/promptfoo/modelaudit/issues/2347)) ([22704b5](https://github.com/promptfoo/modelaudit/commit/22704b54b507754e457d3fd646fda7a98b7a7e0b))
-* share direct and archive scanner selection and overlap checks ([#2304](https://github.com/promptfoo/modelaudit/issues/2304)) ([08e6731](https://github.com/promptfoo/modelaudit/commit/08e67314796f23d638813b51519caccfd59e2b66))
-* **sources:** reject PyTorch Hub pages without fetching weights ([#2289](https://github.com/promptfoo/modelaudit/issues/2289)) ([aa2e43b](https://github.com/promptfoo/modelaudit/commit/aa2e43be4b715a3680b3cab7f869c4d8e82ab66d))
-* **tensorflow:** share graph inspection and retire checkpoint wrappers ([#2317](https://github.com/promptfoo/modelaudit/issues/2317)) ([1c08115](https://github.com/promptfoo/modelaudit/commit/1c081151c792ff454a2b1740be52642f6774592f))
-* **weights:** index candidate archive roots and reuse bounded tensor blocks ([#2298](https://github.com/promptfoo/modelaudit/issues/2298)) ([089041c](https://github.com/promptfoo/modelaudit/commit/089041c72697e3bb22cb89842e51d7cc641cea77))
-* **xgboost:** keep metadata and tree inspection static ([#2307](https://github.com/promptfoo/modelaudit/issues/2307)) ([cf5e178](https://github.com/promptfoo/modelaudit/commit/cf5e178f8790e3130891a8030760e862fb0654ac))
+- **cli:** consolidate scanner diagnostics under doctor ([#2291](https://github.com/promptfoo/modelaudit/issues/2291)) ([1969de7](https://github.com/promptfoo/modelaudit/commit/1969de7b28731e96c4b17b1d5cb62fc110b969b2))
+- **cli:** replace spinners with plain status and share Hugging Face setup ([#2354](https://github.com/promptfoo/modelaudit/issues/2354)) ([3efaabb](https://github.com/promptfoo/modelaudit/commit/3efaabb8302952a97ae9c5f55b73448b08ad0db2))
+- **cli:** retire OpenAI documentation triage and keep --no-triage ([#2286](https://github.com/promptfoo/modelaudit/issues/2286)) ([fcc55bf](https://github.com/promptfoo/modelaudit/commit/fcc55bfc998b0d9ceaceee9f5a49f0bea71c6de3))
+- **cli:** retire Promptfoo accounts and simplify local text reports ([#2353](https://github.com/promptfoo/modelaudit/issues/2353)) ([ed867a2](https://github.com/promptfoo/modelaudit/commit/ed867a2d856b24fab5080098432592d40659a18f))
+- **progress:** use scheduled file percentages and retire BaseScanner reporters ([#2350](https://github.com/promptfoo/modelaudit/issues/2350)) ([230e71a](https://github.com/promptfoo/modelaudit/commit/230e71a9c4a8ad70ea33450e7b10805b6d4b0497))
+- remove usage analytics and preserve startup trust and provider evidence ([#2352](https://github.com/promptfoo/modelaudit/issues/2352)) ([da3775d](https://github.com/promptfoo/modelaudit/commit/da3775d99836638b04af033ee67038e787d23874))
+- **results:** share coverage matching and remove unused public schemas ([#2273](https://github.com/promptfoo/modelaudit/issues/2273)) ([6a18e8c](https://github.com/promptfoo/modelaudit/commit/6a18e8cfd6959a3344a7abc0888218026fe13a3e))
+- retire standalone analysis APIs and retain scanner provenance ([#2243](https://github.com/promptfoo/modelaudit/issues/2243)) ([2d0e7e3](https://github.com/promptfoo/modelaudit/commit/2d0e7e3240c653bb9fefe43d8fd532e3c674fb1a))
+- retire unused detector summaries, explanations and utility types ([#2347](https://github.com/promptfoo/modelaudit/issues/2347)) ([22704b5](https://github.com/promptfoo/modelaudit/commit/22704b54b507754e457d3fd646fda7a98b7a7e0b))
+- share direct and archive scanner selection and overlap checks ([#2304](https://github.com/promptfoo/modelaudit/issues/2304)) ([08e6731](https://github.com/promptfoo/modelaudit/commit/08e67314796f23d638813b51519caccfd59e2b66))
+- **sources:** reject PyTorch Hub pages without fetching weights ([#2289](https://github.com/promptfoo/modelaudit/issues/2289)) ([aa2e43b](https://github.com/promptfoo/modelaudit/commit/aa2e43be4b715a3680b3cab7f869c4d8e82ab66d))
+- **tensorflow:** share graph inspection and retire checkpoint wrappers ([#2317](https://github.com/promptfoo/modelaudit/issues/2317)) ([1c08115](https://github.com/promptfoo/modelaudit/commit/1c081151c792ff454a2b1740be52642f6774592f))
+- **weights:** index candidate archive roots and reuse bounded tensor blocks ([#2298](https://github.com/promptfoo/modelaudit/issues/2298)) ([089041c](https://github.com/promptfoo/modelaudit/commit/089041c72697e3bb22cb89842e51d7cc641cea77))
+- **xgboost:** keep metadata and tree inspection static ([#2307](https://github.com/promptfoo/modelaudit/issues/2307)) ([cf5e178](https://github.com/promptfoo/modelaudit/commit/cf5e178f8790e3130891a8030760e862fb0654ac))
 
-## [Unreleased]
+[Full comparison](https://github.com/promptfoo/modelaudit/compare/v0.3.3...v0.4.0)
 
-[Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/v0.3.3...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit` from the repository root.
+</details>
 
 ## [0.3.3](https://github.com/promptfoo/modelaudit/compare/v0.3.2...v0.3.3) (2026-12-18)
 

@@ -4,29 +4,75 @@ All notable changes to `modelaudit-picklescan` will be documented in this file.
 
 Features and fixes increment the patch version. Breaking changes increment the minor version during 0.x. See the [version policy](../../docs/agents/release-process.md#version-scheme-0ver).
 
+## [Unreleased]
+
+[Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.3.0...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit-picklescan` from the repository root.
+
 ## [0.3.0](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.2.1...modelaudit-picklescan-v0.3.0) (2026-12-23)
 
+<!-- release-note-source: 9f000cd3954182e19def3c6dfb493b3f1cbda2c5 -->
+
+<!-- release-note-entries: 22 -->
+
+### Security
+
+- Bound native pickle stack, memo, dictionary, and reducer copies, including regex rules. Scans that exceed the tracked-state budget report incomplete coverage.
+- Bound repeated checkpoint member labels, release per-member invocation metadata during scans, and return structured errors for malformed ZIP directory metadata.
+- Bound shared-graph traversal in NumPy and PyTorch safety checks and preserve work and timeout limits during nested ZIP storage inspection.
+- Check companion precedence and timestamp-dependent bytecode, reject non-regular input paths, bound qualified names and retain reached callbacks during analysis of regular expressions and mutable binary data.
+- Check package initializers, source links and distribution metadata before trusting imports or suppressing storage warnings.
+- Detect callable class attributes hidden by dictionary aliases, removals, bytes keys, or uninitialized dictionaries created by NEWOBJ and NEWOBJ_EX.
+- Detect calls selected by boolean or negative tuple indices and report incomplete coverage when tuple tracking or index resolution fails.
+- Detect dangerous pickle calls through built-in owners, module state and recorded callbacks, flag writes to shared objects, and report incomplete coverage when a dynamic call target cannot be established.
+- Detect expanded keys built through shared tuples, frozensets, and dictionary constructors even when memo slots are reordered, sparse, or reused.
+- Enforce ZIP decoding allowances before truncating member output, charge failed probes, and preserve ZIP scans with accented text labels.
+- Handle escaped Unicode characters across pickle literal windows and report expired scans as incomplete, preserving detected threats.
+- PickleScan now distinguishes global references found after the opcode limit even when they share an offset. Stable identifiers in the messages help downstream reports retain separate findings across decoded streams and duplicate archive members.
+
+  If you also use ModelAudit, upgrade it with its dependencies and run `python -m pip check`. Earlier ModelAudit releases require PickleScan below 0.3.0 and can hide critical references when archive entries share a name and opcode offset. Rescan affected archives after upgrading.
+
+- PickleScan now limits the work and memory used to check overlapping global references and repeated memo reads after the opcode or time limit. Reports retain earlier findings and include a `post_budget_global_limit` notice when these checks lose coverage.
+
+  The fallback also resolves memoized global names correctly after a duplicated dictionary or an overwrite of a sparse memo slot. Rescan files that previously reached the opcode or time limit to check for missed dangerous references.
+
+- Prevent companion analysis from importing project-supplied helpers when inspecting source, ZIP paths and distribution records. Isolated workers respect the scan deadline and the interpreter's integer conversion limit.
+- Reject ambiguous checkpoint layouts and conflicting ZIP member names. Skip unsupported PyTorch ZIP compression methods before decoding, preserve readable pickle findings, and report incomplete coverage without trusting partial storage metadata.
+- Resolve padded pickle memo indices and preserve future callback identity across reassigned slots. For ambiguous legacy tuple selectors, compare bounded text candidates and retain a likely dangerous global. Diverging interpretations leave coverage incomplete.
+- Track reconstructed class arguments, legacy pickle calls, live namespace writes, and mutable container aliases. Detect collection callbacks installed through restored instance state when later pickle operations invoke them.
+
+### Other changes
+
+- After reaching the opcode limit, the raw pickle scan now reuses line boundaries when checking possible global references. Repeated markers in an unterminated line no longer cause repeated searches through the remaining bytes. When both passes detect the same GLOBAL or INST, one finding remains at the opcode position with the structured evidence. Raw-only matches retain the original module position.
+- Nested pickle detection now checks extension and binary opcodes in byte order without repeatedly searching the same bytes for absent markers.
+- PickleScan now checks deeply nested mapping lookups and aliases iteratively. It preserves the traversal limit and reports incomplete analysis when a lookup exceeds that limit.
+- PickleScan now handles single and batched PyTorch dictionary writes together. A malformed operation that drops a storage reference still prevents trust in later tensor rebuilds.
+- PickleScan uses a single bounded reader for opcode operands and shares stream handling across complete and partial scans. Import analysis and nested payload probes reuse their evidence while preserving separate failure and coverage diagnostics.
+
+  If a custom stream returns more bytes than requested at the scan boundary, PickleScan keeps the findings from the returned data and reports incomplete coverage without another read. Custom readers should honor the size passed to `read`.
+
+<details>
+<summary>All changes</summary>
 
 ### ⚠ BREAKING CHANGES
 
-* retain distinct archive findings across both packages and rotate the cache schema ([#2355](https://github.com/promptfoo/modelaudit/issues/2355))
+- retain distinct archive findings across both packages and rotate the cache schema ([#2355](https://github.com/promptfoo/modelaudit/issues/2355))
 
 ### Bug Fixes
 
-* **picklescan:** bound post-budget evidence and isolate provisional frame warnings ([#2302](https://github.com/promptfoo/modelaudit/issues/2302)) ([95edb04](https://github.com/promptfoo/modelaudit/commit/95edb041280b75e15e15466272bcd6fe55c1091e))
-* **picklescan:** honor read policy before consuming streams ([#2282](https://github.com/promptfoo/modelaudit/issues/2282)) ([5d36fcb](https://github.com/promptfoo/modelaudit/commit/5d36fcb191a5cab7cf5e67e87b54c0ca5ee97062))
-* **picklescan:** isolate source parsing and validate import resolution ([#2365](https://github.com/promptfoo/modelaudit/issues/2365)) ([19d7223](https://github.com/promptfoo/modelaudit/commit/19d7223c445fbcaf273b1ff7092f641159ef4d36))
-* **picklescan:** keep escaped literal offsets on UTF-8 boundaries ([#2363](https://github.com/promptfoo/modelaudit/issues/2363)) ([551bf6d](https://github.com/promptfoo/modelaudit/commit/551bf6d559d106a4952653eba3cf1705cf738f7c))
-* **picklescan:** preserve invocation identity across iterative mapping lookups ([#2314](https://github.com/promptfoo/modelaudit/issues/2314)) ([85944a2](https://github.com/promptfoo/modelaudit/commit/85944a29a072b694aeddbb618aa7f340140e52de))
-* **picklescan:** track shared objects and bound native pickle evaluation ([#2364](https://github.com/promptfoo/modelaudit/issues/2364)) ([6624ab7](https://github.com/promptfoo/modelaudit/commit/6624ab7be44eeda99f9ec1a5ebeef6acee9c09ba))
-* **picklescan:** validate archive views and bound scan coverage ([#2366](https://github.com/promptfoo/modelaudit/issues/2366)) ([4d3e617](https://github.com/promptfoo/modelaudit/commit/4d3e61769d21fc13371679b7acb390992dff2129))
-* **picklescan:** validate ZIP storage IDs and retain evidence across provider changes ([#2333](https://github.com/promptfoo/modelaudit/issues/2333)) ([66c7343](https://github.com/promptfoo/modelaudit/commit/66c7343c2f678151052ffe4ff5643bb409191b52))
-* retain distinct archive findings across both packages and rotate the cache schema ([#2355](https://github.com/promptfoo/modelaudit/issues/2355)) ([00a43f7](https://github.com/promptfoo/modelaudit/commit/00a43f75a5356d80e15b78d0267db0b0593ff74c))
-* **scanners:** enforce archive and companion checks in ModelAudit ([#2367](https://github.com/promptfoo/modelaudit/issues/2367)) ([63e6a8d](https://github.com/promptfoo/modelaudit/commit/63e6a8d4fef9d70188588076075cacb9b12f39c2))
+- **picklescan:** bound post-budget evidence and isolate provisional frame warnings ([#2302](https://github.com/promptfoo/modelaudit/issues/2302)) ([95edb04](https://github.com/promptfoo/modelaudit/commit/95edb041280b75e15e15466272bcd6fe55c1091e))
+- **picklescan:** honor read policy before consuming streams ([#2282](https://github.com/promptfoo/modelaudit/issues/2282)) ([5d36fcb](https://github.com/promptfoo/modelaudit/commit/5d36fcb191a5cab7cf5e67e87b54c0ca5ee97062))
+- **picklescan:** isolate source parsing and validate import resolution ([#2365](https://github.com/promptfoo/modelaudit/issues/2365)) ([19d7223](https://github.com/promptfoo/modelaudit/commit/19d7223c445fbcaf273b1ff7092f641159ef4d36))
+- **picklescan:** keep escaped literal offsets on UTF-8 boundaries ([#2363](https://github.com/promptfoo/modelaudit/issues/2363)) ([551bf6d](https://github.com/promptfoo/modelaudit/commit/551bf6d559d106a4952653eba3cf1705cf738f7c))
+- **picklescan:** preserve invocation identity across iterative mapping lookups ([#2314](https://github.com/promptfoo/modelaudit/issues/2314)) ([85944a2](https://github.com/promptfoo/modelaudit/commit/85944a29a072b694aeddbb618aa7f340140e52de))
+- **picklescan:** track shared objects and bound native pickle evaluation ([#2364](https://github.com/promptfoo/modelaudit/issues/2364)) ([6624ab7](https://github.com/promptfoo/modelaudit/commit/6624ab7be44eeda99f9ec1a5ebeef6acee9c09ba))
+- **picklescan:** validate archive views and bound scan coverage ([#2366](https://github.com/promptfoo/modelaudit/issues/2366)) ([4d3e617](https://github.com/promptfoo/modelaudit/commit/4d3e61769d21fc13371679b7acb390992dff2129))
+- **picklescan:** validate ZIP storage IDs and retain evidence across provider changes ([#2333](https://github.com/promptfoo/modelaudit/issues/2333)) ([66c7343](https://github.com/promptfoo/modelaudit/commit/66c7343c2f678151052ffe4ff5643bb409191b52))
+- retain distinct archive findings across both packages and rotate the cache schema ([#2355](https://github.com/promptfoo/modelaudit/issues/2355)) ([00a43f7](https://github.com/promptfoo/modelaudit/commit/00a43f75a5356d80e15b78d0267db0b0593ff74c))
+- **scanners:** enforce archive and companion checks in ModelAudit ([#2367](https://github.com/promptfoo/modelaudit/issues/2367)) ([63e6a8d](https://github.com/promptfoo/modelaudit/commit/63e6a8d4fef9d70188588076075cacb9b12f39c2))
 
-## [Unreleased]
+[Full comparison](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.2.1...modelaudit-picklescan-v0.3.0)
 
-[Commits since the latest release](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.2.1...main). To preview pending [release note fragments](changes/), run `python scripts/release_notes.py pending --package modelaudit-picklescan` from the repository root.
+</details>
 
 ## [0.2.1](https://github.com/promptfoo/modelaudit/compare/modelaudit-picklescan-v0.2.0...modelaudit-picklescan-v0.2.1) (2026-12-14)
 
