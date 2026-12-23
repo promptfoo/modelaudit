@@ -27,6 +27,9 @@ def test_ordered_dict_and_codec_membership_do_not_hash_composite_values() -> Non
     assert not api._pytorch_storage_keys_from_pickle_bytes(payload).parse_complete
 
     class Key(tuple[object, ...]):
+        def __eq__(self, other: object) -> bool:
+            pytest.fail("composite key reached equality comparison")
+
         def __hash__(self) -> int:
             pytest.fail("composite key reached hashing")
 
@@ -326,7 +329,8 @@ def test_expired_member_probe_stops_frame_walk() -> None:
 def test_stack_validation_discards_output_and_checks_deadline() -> None:
     probe = api._NestedProbe()
     sink = api._ValidationSink(probe)
-    assert sink.write("N") == 1
+    written = sink.write("N")
+    assert written == 1
     assert sink.tell() == 0
     probe.deadline = 0
     with pytest.raises(api._PytorchZipDeadlineExceeded):

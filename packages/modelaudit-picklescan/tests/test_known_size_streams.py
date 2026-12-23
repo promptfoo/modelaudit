@@ -307,7 +307,6 @@ def test_named_pipe_replacement_never_blocks_open(tmp_path: Path, monkeypatch: p
 def test_deflate_final_block_can_be_in_the_next_input_chunk() -> None:
     import io
     import struct
-    import zipfile
     import zlib
 
     from modelaudit_picklescan.zip_reader import open_member

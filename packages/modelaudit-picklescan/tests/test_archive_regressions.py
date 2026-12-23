@@ -8,7 +8,7 @@ from typing import IO, Any
 
 import pytest
 
-from modelaudit_picklescan import SafetyVerdict, ScanStatus, scan_bytes, scan_file
+from modelaudit_picklescan import SafetyVerdict, ScanStatus, api, scan_bytes, scan_file
 from modelaudit_picklescan.api import _read_zip_directory
 
 _DANGEROUS = b"cbuiltins\neval\n(V6*7\ntR."
@@ -389,7 +389,6 @@ def test_literal_boundary_uses_operand_length(
 def test_directory_count_checked_before_zip_allocation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int
 ) -> None:
-    from modelaudit_picklescan import api
 
     path = tmp_path / "count.pt"
     with zipfile.ZipFile(path, "w") as archive:
@@ -407,7 +406,6 @@ def test_directory_count_checked_before_zip_allocation(
 
 
 def test_zip_directory_byte_limit_before_allocation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from modelaudit_picklescan import api
 
     path = tmp_path / "size.pt"
     path.write_bytes(_checkpoint(_SAFE))
@@ -503,7 +501,6 @@ def test_bad_zip_metadata_returns_error_instead_of_aborting_batch(tmp_path: Path
 
 
 def test_member_calls_are_not_retained_between_scans(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import modelaudit_picklescan.api as api
 
     path = tmp_path / "model.pt"
     with zipfile.ZipFile(path, "w") as archive:
