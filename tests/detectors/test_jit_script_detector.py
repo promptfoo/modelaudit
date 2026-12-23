@@ -9555,6 +9555,41 @@ class TestJITScriptDetector:
             )
             assert not limits
 
+    @pytest.mark.parametrize(
+        "write",
+        [
+            "alias.slots = replacement",
+            "box.slots = replacement",
+            "setattr(alias, 'slots', replacement)",
+            "\ndef replace(): alias.slots = replacement\nreplace()",
+            "alias.slots = replacement\ndef unused(): box.slots = q",
+        ],
+    )
+    def test_property_replacement_follows_instance_not_shared_container(self, write: str) -> None:
+        setup = (
+            "class Box:\n"
+            "    def __init__(self, slots): self.slots = slots\n"
+            "    @property\n"
+            "    def child(self): return self.slots[0]\n"
+        )
+        for before, after in (("eval", "len"), ("len", "eval")):
+            source = (
+                setup + f"q = [[{before}]]; replacement = [[{after}]]\n"
+                f"other = Box(q); box = Box(q); alias = box; original = box.child; {write}\n"
+            )
+            for receiver, callback in (
+                ("box.child", after),
+                ("alias.child", after),
+                ("other.child", before),
+                ("original", before),
+            ):
+                limits: set[str] = set()
+                tree = ast.parse(source + f"{receiver}[0]('0')")
+                assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
+                    {"eval"} if callback == "eval" else set()
+                )
+                assert not limits
+
     @pytest.mark.parametrize("access", ["Box().child", "box.child"])
     def test_scalar_property_uses_current_global_binding(self, access: str) -> None:
         for before, after in (("eval", "len"), ("len", "eval")):
