@@ -9462,6 +9462,8 @@ class TestJITScriptDetector:
             ("[p, [other]]", "list.__getitem__(q, -2)"),
             ("(p, [other])", "q.__getitem__(0)"),
             ("(p, [other])", "tuple.__getitem__(q, -2)"),
+            ("(p, [other])", "type(q).__getitem__(q, 0)"),
+            ("(p, [other])", "q.__class__.__getitem__(q, 0)"),
             ("[p, [other]]", "[p, [other]].__getitem__(0)"),
             ("[p, [other]]", "list(q).__getitem__(0)"),
             ("[p, [other]]; take = list.__getitem__", "take(q, 0)"),
@@ -9533,6 +9535,36 @@ class TestJITScriptDetector:
         limits: set[str] = set()
         assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == {"eval"}
         assert limits == {"jit_sequence_work_limit"}
+
+    @pytest.mark.parametrize("access", ["Box(q).child", "box.child", "alias.child"])
+    def test_property_child_belongs_to_the_current_instance(self, access: str) -> None:
+        setup = (
+            "class Box:\n"
+            "    def __init__(self, slots): self.slots = slots\n"
+            "    @property\n"
+            "    def child(self): return self.slots[0]\n"
+            "q = [[eval]]; other = Box([[len]]); box = Box(q); alias = box\n"
+        )
+        _assert_eval_builtin_detected((setup + f"{access}[0]('0')").encode())
+        _assert_no_critical_builtin_findings((setup + "other.child[0]('0')").encode())
+        for cb, other in (("eval", "len"), ("len", "eval")):
+            source = setup + f"q[0] = [{other}]; child = {access}; child[0] = {cb}; q[0][0]('0')"
+            limits: set[str] = set()
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == (
+                {"eval"} if cb == "eval" else set()
+            )
+            assert not limits
+
+    @pytest.mark.parametrize("access", ["Box().child", "box.child"])
+    def test_scalar_property_uses_current_global_binding(self, access: str) -> None:
+        for before, after in (("eval", "len"), ("len", "eval")):
+            source = (
+                f"cb = {before}\nclass Box:\n    @property\n    def child(self): return cb\n"
+                f"box = Box(); cb = {after}; {access}('0')"
+            )
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source)) == (
+                {"eval"} if after == "eval" else set()
+            )
 
     def test_property_returns_global_sequence_defined_after_class(self) -> None:
         getter = b"class Box:\n    @property\n    def child(self): return q\n"
