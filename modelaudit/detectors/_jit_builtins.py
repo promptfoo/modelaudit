@@ -3304,9 +3304,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             member = "*" if target.attr in {"__getattribute__", "__bases__", "__class__"} else target.attr
             self._replaced_properties[f".{member}"] = None
         if target.attr == "__get__" and not self._is_class_name(owner):
-            instance = isinstance(owner, ast.Name) and any(
-                f"<instance:{owner.id}>" in self.defined_names[i] for i in self._visible_scope_indexes(owner.id)
-            )
+            instance = isinstance(owner, ast.Name) and self._plain_instance(owner)
             if not instance:
                 self._uncertain_descriptors.add("__get__")
         return self._attribute_alias_key(target)
@@ -3831,13 +3829,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 binding = resolved.binding
                 resolved = resolved._replace(binding=(*binding[:2], aliases, functions, *binding[4:]))
             self._assign_value(item, resolved, scope_index)
-            if (
-                isinstance(item, ast.Name)
-                and isinstance(expr, ast.Call)
-                and isinstance(expr.func, ast.Name)
-                and self._is_class_name(expr.func)
-                and not self._has_binding_marker(expr.func.id, self._OPAQUE_CLASS_MARKER)
-            ):
+            if isinstance(item, ast.Name) and isinstance(expr, ast.Call) and self._plain_instance(expr):
                 self.defined_names[scope_index].add(f"<instance:{item.id}>")
 
     def _splice_sequence(self, owner: ast.expr, bounds: ast.Slice, value: _AssignmentValue | None = None) -> None:
@@ -4986,6 +4978,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         for function_id, positional_offset in functions:
             if function_id in self.active_function_calls:
                 continue
+            if function_id.startswith("reflected:"):
+                method = self.function_nodes.get(function_id.removeprefix("reflected:"))
+                if isinstance(method, ast.FunctionDef) and self._reserve_call_expansion():
+                    self._call_arguments(node)
+                    self._check_receiver_calls([method], {}, rebound=True)
+                continue
             function_node = self.function_nodes.get(function_id)
             if function_node is None:
                 continue
@@ -5169,6 +5167,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._replaced_properties[fid] = None
             elif f"property:{fid}" in self._descriptor_getters:
                 self._replaced_properties[f"property:{fid}"] = None
+            else:
+                self._replaced_properties[f"method:{fid}"] = None
 
     def _invalidate_instance_slots(self, owner: ast.AST) -> None:
         if not isinstance(owner, (ast.Name, ast.Subscript)):
@@ -7133,6 +7133,38 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._namespace_write(owner, kw.arg, kw.value, bind=bind)
         return False
 
+    def _plain_instance(self, owner: ast.AST) -> bool:
+        if isinstance(owner, ast.Name):
+            return any(f"<instance:{owner.id}>" in self.defined_names[i] for i in self._visible_scope_indexes(owner.id))
+        return (
+            isinstance(owner, ast.Call)
+            and isinstance(owner.func, ast.Name)
+            and self._is_class_name(owner.func)
+            and not self._has_binding_marker(owner.func.id, self._OPAQUE_CLASS_MARKER)
+        )
+
+    def _reflected_method(self, owner: ast.expr, name: str) -> _FunctionAliasSummary | None:
+        if not self._plain_instance(owner):
+            return None
+        method = self._function_summary_for_node(ast.Attribute(value=owner, attr=name, ctx=ast.Load()))
+        if not method or not self._reserve_index_work(len(method[2])):
+            return None
+        lookup = self._function_summary_for_node(ast.Attribute(value=owner, attr="__getattribute__", ctx=ast.Load()))
+        if lookup and not self._forwards_lookup(lookup):
+            return None
+        for fid, _ in method[2]:
+            target = self.function_nodes.get(fid)
+            if not isinstance(target, ast.FunctionDef) or f"method:{fid}" in self._replaced_properties:
+                return None
+            for decorator in target.decorator_list:
+                if not isinstance(decorator, (ast.Name, ast.Attribute)) or self._resolve_builtin_helper(
+                    decorator
+                ) not in {"staticmethod", "classmethod"}:
+                    return None
+        # A copied method may be stale after an untracked instance override.
+        # Recheck its body without propagating receiver writes or live returns.
+        return [], None, tuple((f"reflected:{fid}", offset) for fid, offset in method[2])
+
     def visit_Call(self, node: ast.Call) -> None:
         # A locals() or vars() alias can retain methods without reading their names.
         if (
@@ -7258,7 +7290,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 else:
                     self._visit_mapping_argument(keyword.value)
         if len(node.args) >= 2 and self._is_builtin_helper(node.func, "getattr"):
-            self._escaped_container_method(node.args[0], self._constant_strings(node.args[1]))
+            owner = node.args[0]
+            names = self._constant_strings(node.args[1])
+            self._escaped_container_method(owner, names)
+            # Save the bound callable at lookup. Its globals are read only
+            # when it is invoked, through the ordinary bounded call path.
+            if len(names) == 1 and (method := self._reflected_method(owner, next(iter(names)))):
+                self._evaluated_callables[-1][node] = _EvaluatedCallable(self._resolve_builtin(node), method)
         self._apply_function_effects(node.func)
         if self._bind_namespace_call(node):
             return

@@ -4030,6 +4030,31 @@ def test_torch_package_factory_globals_remain_live(declaration: str, after: str)
     _assert_package_calls(nested + "\nbox = outer()" + tail, expected)
 
 
+@pytest.mark.parametrize(
+    ("during", "unsafe"),
+    [
+        ("getattr(Box(), 'run')()", True),
+        ("box=Box(); fn=getattr(box, 'run'); fn()", True),
+        ("getattr(Box(), 'run')", False),
+        ("fn=getattr(Box(), 'run'); eval=len; fn()", False),
+        ("box=Box(); Box.run=lambda self: 3; getattr(box, 'run')()", False),
+        ("getattr=lambda obj, key: lambda: 3; getattr(Box(), 'run')()", False),
+    ],
+)
+def test_torch_package_reflected_method_reads_globals_at_invocation(during: str, unsafe: bool) -> None:
+    source = f"eval=len\nclass Box:\n def run(self): return eval('1+1')\ndel eval\n{during}\neval=len"
+    _assert_package_calls(source, {"eval"} if unsafe else set())
+
+
+def test_torch_package_stale_reflected_method_cannot_overwrite_a_live_callback() -> None:
+    source = (
+        "q=[eval]\nclass C:\n def run(self): q[0]=len\n"
+        "class Other:\n def run(self): pass\n"
+        "c=C(); c.__class__=Other; getattr(c,'run')(); q[0]('1+1')"
+    )
+    _assert_package_calls(source, {"eval"})
+
+
 def test_torch_package_factory_can_rebind_a_captured_builtin() -> None:
     _assert_package_calls(
         "eval = len\ndef build(text):\n class Box:\n  def run(self): return eval(text)\n"
