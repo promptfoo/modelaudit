@@ -6742,13 +6742,40 @@ class _ClassInstanceBuiltinVisitor(ast.NodeVisitor):
     def __init__(self, primary: _DangerousBuiltinCallVisitor) -> None:
         self.primary = primary
         self.findings: set[str] = set()
+        self._module_shadows: set[str] = set()
+
+    def visit_package(self, tree: ast.AST) -> None:
+        # Method replay normally lacks surrounding source. For a whole module,
+        # inherit only definite builtin shadows established before the class.
+        if not isinstance(tree, ast.Module):
+            self.visit(tree)
+            return
+        shadows = (self.primary.dangerous_builtins | _BUILTINS_MODULE_NAMES) & self.primary.defined_names[0]
+        last_write: dict[str, int] = {}
+        if shadows:
+            for index, statement in enumerate(tree.body):
+                for name in _ScopeBindings([statement]).local_names & shadows:
+                    last_write[name] = index
+        for index, statement in enumerate(tree.body):
+            self._module_shadows = {name for name, write in last_write.items() if write < index}
+            self.visit(statement)
+
+    def _seed_module_shadows(self, visitor: _DangerousBuiltinCallVisitor) -> None:
+        for name in self._module_shadows:
+            visitor._bind_name(
+                name,
+                self.primary.alias_scopes[0].get(name),
+                builtins_module=name in self.primary.builtins_module_aliases[0],
+            )
 
     def _visitors(self) -> Iterator[_DangerousBuiltinCallVisitor]:
         visitor = _DangerousBuiltinCallVisitor(
             self.primary.dangerous_builtins, limits=self.primary.limits, work=self.primary.work
         )
+        self._seed_module_shadows(visitor)
         yield visitor
         if alternate := visitor._alternate_sequence_pass():
+            self._seed_module_shadows(alternate)
             yield alternate
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:

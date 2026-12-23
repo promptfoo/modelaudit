@@ -13827,14 +13827,14 @@ class JITScriptDetector:
             remaining -= 1
             work.package_nodes += 1
             stack.append(ast.iter_child_nodes(node))
-        # This is a complete module. Replaying classes in isolation would
-        # discard imports and bindings that shadow builtins in their methods.
         visitor = _DangerousBuiltinCallVisitor(set(DANGEROUS_BUILTINS), limits=limits, work=work)
-        try:
-            visitor.visit(tree)
-        except RecursionError:
-            limits.add(_SEQUENCE_LIMIT_REASON)
-        return visitor.findings
+        classes = _ClassInstanceBuiltinVisitor(visitor)
+        for analyze in (visitor.visit, classes.visit_package):
+            try:
+                analyze(tree)
+            except RecursionError:
+                limits.add(_SEQUENCE_LIMIT_REASON)
+        return visitor.findings | classes.findings
 
     @staticmethod
     def _dangerous_builtin_calls_in_tree(

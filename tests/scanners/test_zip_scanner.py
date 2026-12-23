@@ -3866,6 +3866,31 @@ def test_torch_package_python_aliases(tmp_path: Path, source: str, expected: set
     assert core.determine_exit_code(result) == (1 if expected else 0)
 
 
+@pytest.mark.parametrize(
+    ("before", "after", "dangerous"),
+    [
+        ("eval = len", "Box().run()", False),
+        ("", "Box().run(); eval = len", True),
+        ("eval = len", "del eval; Box().run()", True),
+        ("eval = len", "from builtins import eval; Box().run()", True),
+    ],
+)
+def test_torch_package_cross_method_call_in_module_context(
+    tmp_path: Path, before: str, after: str, dangerous: bool
+) -> None:
+    source = (
+        f"{before}\nclass Box:\n"
+        "    def __init__(self): self.callback = eval\n"
+        "    def run(self): return self.callback('1+1')\n"
+        f"{after}\n"
+    )
+    path = tmp_path / "bundle.pt"
+    _write_torch_package(path, source)
+    result = core.scan_model_directory_or_file(str(path), cache_enabled=False)
+    assert any(issue.rule_code == "S104" for issue in result.issues) is dangerous
+    assert core.determine_exit_code(result) == (1 if dangerous else 0)
+
+
 def test_torch_package_bounds_scalar_aliases_without_losing_generic_findings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
