@@ -461,6 +461,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._late_methods: dict[int, list[_LateClass]] = {}
         self._late_writes: dict[int, dict[str, _LateWrite]] = {}
         self._unknown_calls = 0
+        self._protocol_reads: set[str] = set()
         self.global_name_scopes: list[set[str]] = [set()]
         self.next_container_identity = 1
         self.mutable_sequence_identities: set[int] = set()
@@ -3299,7 +3300,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 # Branch merging unions markers, even if its last write was harmless.
                 risk = f"<resolver:{name}>"
                 markers = self.builtins_module_aliases[scope]
-                if previous and previous.calls != calls and risk in markers:
+                # Operators and conversions can enter special methods without
+                # an explicit call that the visitor would otherwise record.
+                if previous and risk in markers and (previous.calls != calls or name in self._protocol_reads):
                     if resolver and resolver == previous.resolver:
                         calls = previous.calls
                     else:
@@ -5784,10 +5787,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             nested_globals: set[str] = set()
             for method in retained:
                 declared = self._method_globals.get(method, ())
+                special = method.name.startswith("__") and method.name.endswith("__")
                 for stmt in method.body:
                     for ref in ast.walk(stmt):
                         if isinstance(ref, ast.Name) and isinstance(ref.ctx, ast.Load):
                             (global_reads if ref.id in declared else names).add(ref.id)
+                            if special:
+                                self._protocol_reads.add(ref.id)
                         elif isinstance(ref, ast.Global):
                             # A nested helper can read the global while its
                             # enclosing method still captures a same-named cell.
@@ -6872,7 +6878,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.container_alias_scopes[0][child_key] = container
             self.container_function_scopes[0][child_key] = function_container
 
+        exposed: bool | None = None
         for scope, name in self._aliases_of(container_identity):
+            # An enclosing cell's contents can change without a nonlocal
+            # declaration. Check newly reachable slots once across all aliases.
+            if self.scope_kinds[scope] == "function" and scope < len(self.scope_kinds) - 1:
+                if exposed is None:
+                    old = self.container_alias_scopes[scope].get(name, {})
+                    exposed = self._reserve_index_work(len(container)) and any(
+                        value in self.dangerous_builtins and value != old.get(path) for path, value in container.items()
+                    )
+                if exposed:
+                    self._changed_cells.setdefault(scope, set()).add(name)
             self.container_alias_scopes[scope][name] = container
             self.container_function_scopes[scope][name] = function_container
         return True

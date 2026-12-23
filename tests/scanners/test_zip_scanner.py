@@ -4110,6 +4110,18 @@ def test_torch_package_unresolved_call_during_temporary_global(tmp_path: Path, d
     assert any("jit_unresolved_method" in check.details.get("reasons", []) for check in result.checks) is uncertain
 
 
+@pytest.mark.parametrize(("method", "operation"), [("__str__", "str(instance)"), ("__neg__", "-instance")])
+def test_torch_package_implicit_method_reads_temporary_global(method: str, operation: str) -> None:
+    source = (
+        f"eval=len\nclass C:\n def {method}(self):return str(eval('1+1'))\n"
+        f"instance=C()\ndel eval\nanswer={operation}\neval=len"
+    )
+    limits: set[str] = set()
+    high_risk_python_calls_in_source(source.encode(), builtin_limits=limits)
+    assert limits == {"jit_unresolved_method"}
+    _assert_package_calls(source.replace("del eval", "eval=len"), set())
+
+
 @pytest.mark.parametrize("expose", ["from builtins import getattr", "del getattr"])
 def test_torch_package_temporary_resolver_can_expose_a_builtin(expose: str) -> None:
     source = (
@@ -4208,6 +4220,19 @@ def test_torch_package_method_can_replace_captured_resolver(mutation: str, looku
     high_risk_python_calls_in_source(source.encode(), builtin_limits=limits)
     assert limits == {"jit_unresolved_method"}
     _assert_package_calls(source.replace(mutation, "getattr=lambda obj,key:len"), set())
+
+
+def test_torch_package_method_updates_captured_mapping_in_place() -> None:
+    source = (
+        "def make():\n __builtins__={'eval':len}\n alias=__builtins__\n class C:\n"
+        "  def enable(self):alias['eval']=eval\n"
+        "  def run(self):return __builtins__['eval']('1+1')\n return C()\n"
+        "obj=make()\nobj.enable()\nanswer=obj.run()"
+    )
+    limits: set[str] = set()
+    high_risk_python_calls_in_source(source.encode(), builtin_limits=limits)
+    assert limits == {"jit_unresolved_method"}
+    _assert_package_calls(source.replace("alias['eval']=eval", "alias['eval']=len"), set())
 
 
 def test_torch_package_method_replaces_captured_container() -> None:
