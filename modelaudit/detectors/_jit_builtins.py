@@ -3301,7 +3301,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 # Branch merging unions markers, even if its last write was harmless.
                 risk = f"<resolver:{name}>"
                 markers = self.builtins_module_aliases[scope]
-                # Operators and conversions can enter special methods without
+                # Operators and attribute reads can enter methods without
                 # an explicit call that the visitor would otherwise record.
                 if previous and risk in markers and (previous.calls != calls or name in self._protocol_reads):
                     if resolver and resolver == previous.resolver:
@@ -5699,6 +5699,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     self._apply_binding(name, binding, scope_index=-1)
                 self._check_receiver_calls(methods, aliases, rebound=True)
                 self._pop_scope()
+            if self.limits is not None and not names.isdisjoint(changed_cells):
+                self.limits.add(_UNRESOLVED_METHOD_REASON)
             # Preserve factory locals while watching remaining names for
             # later writes in the enclosing scope. Methods skip class locals.
             if scope:
@@ -5708,8 +5710,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     global_reads.update(names & self.global_name_scopes[scope])
                     names.difference_update(self.global_name_scopes[scope])
                     local = names.intersection(self.alias_scopes[scope])
-                if self.limits is not None and not local.isdisjoint(changed_cells):
-                    self.limits.add(_UNRESOLVED_METHOD_REASON)
                 names.difference_update(local)
                 cost = len(local) * (len(self.builtins_module_aliases[scope]) + len(self.attribute_alias_scopes[scope]))
                 if (names or global_reads) and self._reserve_index_work(cost + len(names) + len(global_reads)):
@@ -5866,12 +5866,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             nested_globals: set[str] = set()
             for method in retained:
                 declared = self._method_globals.get(method, ())
-                special = method.name.startswith("__") and method.name.endswith("__")
+                implicit = bool(method.decorator_list) or (method.name.startswith("__") and method.name.endswith("__"))
                 for stmt in method.body:
                     for ref in ast.walk(stmt):
                         if isinstance(ref, ast.Name) and isinstance(ref.ctx, ast.Load):
                             (global_reads if ref.id in declared else names).add(ref.id)
-                            if special:
+                            if implicit:
                                 self._protocol_reads.add(ref.id)
                         elif isinstance(ref, ast.Global):
                             # A nested helper can read the global while its
@@ -6962,7 +6962,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         for scope, name in self._aliases_of(container_identity):
             # An enclosing cell's contents can change without a nonlocal
             # declaration. Check newly reachable slots once across all aliases.
-            if self.scope_kinds[scope] == "function" and scope < len(self.scope_kinds) - 1:
+            if (scope == 0 and self._late_methods.get(scope)) or (
+                self.scope_kinds[scope] == "function" and scope < len(self.scope_kinds) - 1
+            ):
                 if exposed is None:
                     old = self.container_alias_scopes[scope].get(name, {})
                     exposed = self._reserve_index_work(len(container)) and any(

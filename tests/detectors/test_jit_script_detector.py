@@ -104,6 +104,35 @@ def test_class_snippets_keep_closed_module_bindings(calls: str) -> None:
         assert any(f.severity == "CRITICAL" for f in findings) is risk
 
 
+@pytest.mark.parametrize("exposed", [False, True])
+@pytest.mark.parametrize(
+    ("source", "change"),
+    [
+        (
+            "eval=len\nclass C:\n @property\n def payload(self):return eval('1+1')\n{}\nC().payload\neval=len",
+            "del eval",
+        ),
+        (
+            "__builtins__={{'eval':len}}\nclass C:\n def run(self):return __builtins__['eval']('1+1')\n"
+            "{}\nvars(C)['run'](C())\n__builtins__['eval']=len",
+            "__builtins__['eval']=eval",
+        ),
+    ],
+)
+def test_methods_reading_temporarily_exposed_builtins(source: str, change: str, exposed: bool) -> None:
+    from modelaudit.scanners.archive_member_security import high_risk_python_calls_in_source
+
+    data = source.format(change if exposed else "").encode()
+    limits: set[str] = set()
+    calls = high_risk_python_calls_in_source(data, builtin_limits=limits)
+    if exposed:
+        assert any(call.name == "eval" for call in calls) or "jit_unresolved_method" in limits
+    else:
+        assert not calls and not limits
+    findings = JITScriptDetector().scan_model(data, "pytorch", "model.pt")
+    assert any(f.severity == "CRITICAL" for f in findings) is exposed
+
+
 def test_alternative_callees_charge_nested_argument_work_before_replay(monkeypatch: pytest.MonkeyPatch) -> None:
     from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
 

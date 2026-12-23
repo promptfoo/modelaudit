@@ -492,7 +492,7 @@ def _constant_module_shadow(tree: ast.Module) -> bool:
                 return False
         case _:
             return False
-    defined = {name, "sorted", *_SCALAR_SHADOWS}
+    defined = {name, "property", "sorted", *_SCALAR_SHADOWS}
     used = set()
     for node in ast.walk(tree):
         match node:
@@ -507,7 +507,7 @@ def _constant_module_shadow(tree: ast.Module) -> bool:
                 continue
             case (
                 ast.Assign(targets=[ast.Name(id=key)])
-                | ast.FunctionDef(name=key, decorator_list=[])
+                | ast.FunctionDef(name=key, decorator_list=[] | [ast.Name(id="property")])
                 | ast.ClassDef(name=key, bases=[], keywords=[], decorator_list=[])
                 | ast.arg(arg=key)
             ):
@@ -521,6 +521,13 @@ def _constant_module_shadow(tree: ast.Module) -> bool:
             case _:
                 return False
     return used <= defined
+
+
+def _builtin_slot(node: ast.AST) -> str | None:
+    match node:
+        case ast.Subscript(value=ast.Name(id="__builtins__"), slice=ast.Constant(value=str() as key)):
+            return key
+    return None
 
 
 def _stable_class_shadow(data: bytes) -> bool:
@@ -542,7 +549,20 @@ def _stable_class_shadow(data: bytes) -> bool:
     wrappers: set[str] = set()
     factories: set[str] = set()
     called = False
+    slot = None
     for stmt in tree.body:
+        match stmt:
+            case ast.Assign(
+                targets=[ast.Name(id="__builtins__")],
+                value=ast.Dict(keys=[ast.Constant(value=str() as key)], values=[ast.Name(id=helper)]),
+            ) if stmt is tree.body[0] and key in DANGEROUS_BUILTINS and helper in _SCALAR_SHADOWS:
+                slot = key
+                bound.add("__builtins__")
+                continue
+            case ast.Assign(targets=[item], value=ast.Name(id=helper)) if (
+                slot and _builtin_slot(item) == slot and helper in _SCALAR_SHADOWS
+            ):
+                continue
         if isinstance(stmt, ast.Assign) and isinstance(target := stmt.targets[0], ast.Name):
             if target.id in protected or target.id.startswith("__"):
                 return False
@@ -561,6 +581,8 @@ def _stable_class_shadow(data: bytes) -> bool:
                     if isinstance(node, ast.FunctionDef):
                         if node.name.startswith("__") or node.decorator_list:
                             return False
+                    elif slot and _builtin_slot(node) == slot:
+                        continue
                     elif isinstance(node, ast.Name):
                         reads.add(node.id)
                     elif node is not cls and not isinstance(
