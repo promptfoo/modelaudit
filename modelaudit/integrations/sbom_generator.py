@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import stat
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -20,6 +21,8 @@ from .source_serialization import serialize_source_identifier, serialize_source_
 
 SCANNER_VERSION = f"v{_pkg_version('modelaudit')}"
 _MAX_SYMLINK_HOPS = 40
+# Scanners locate evidence inside a file as "model.pkl (pos 42)", "archive.zip:member" or both.
+_LOCATION_IN_FILE = re.compile(r"(?::.*)?(?: \([^()]*\))*", re.DOTALL)
 _DESCRIPTOR_WALK_SUPPORTED = (
     hasattr(os, "O_DIRECTORY")
     and hasattr(os, "O_NOFOLLOW")
@@ -505,7 +508,18 @@ def _trusted_metadata_fallback_paths(assets: Iterable[Any] | None) -> set[str]:
     return streamed
 
 
-def _calculate_risk_score(path: str, issues: Iterable[Issue | Mapping[str, Any]], *, typed: bool) -> int:
+def _is_location_in_file(location: Any, path: str) -> bool:
+    return (
+        type(location) is str
+        and isinstance(path, str)
+        and location.startswith(path)
+        and _LOCATION_IN_FILE.fullmatch(location, len(path)) is not None
+    )
+
+
+def _calculate_risk_score(
+    path: str, issues: Iterable[Issue | Mapping[str, Any]], *, typed: bool, owners: dict[str, int] | None = None
+) -> int:
     """Score producer locations using the original severity representation."""
     critical, warning, info = (
         (IssueSeverity.CRITICAL, IssueSeverity.WARNING, IssueSeverity.INFO)
@@ -516,14 +530,17 @@ def _calculate_risk_score(path: str, issues: Iterable[Issue | Mapping[str, Any]]
     for record in issues:
         issue = finding_identity(record)
         if typed:
-            matches = issue.location == path
+            location = issue.location
+            matches = location == path or _is_location_in_file(location, path)
             if not matches:
                 continue
-            severity = issue.severity
         else:
-            if issue.get("location") != path:
+            location = issue.get("location")
+            if location != path and not _is_location_in_file(location, path):
                 continue
-            severity = issue.get("severity")
+        if owners is not None and type(location) is str and owners.setdefault(location, len(path)) > len(path):
+            continue
+        severity = issue.severity if typed else issue.get("severity")
         if severity == critical:
             score += 5
         elif severity == warning:
@@ -664,16 +681,15 @@ def _generate_sbom(
     file_meta = results.file_metadata or {} if typed else results.get("file_metadata", {})
     trusted_metadata_paths = _trusted_metadata_fallback_paths(results.assets if typed else results.get("assets", []))
 
-    def score_for(identity: str) -> int:
-        # Looking up this component's metadata can finish populating issue locations.
-        return _calculate_risk_score(identity, issues, typed=typed)
-
     def source_score(path: str) -> int:
         identity = _source_identity_path(path, file_meta.get(path))
-        return score_for(classification_paths.get(path, identity) if classification_paths else identity)
+        if classification_paths:
+            identity = classification_paths.get(path, identity)
+        return _calculate_risk_score(identity, issues, typed=typed)
 
     ordered_paths = _source_order(paths, source_score, file_meta.get)
     refs = _BomRefState(reserved={path for path in ordered_paths if serialize_source_identifier(path) == path})
+    components: list[tuple[str, Component]] = []
     for source in ordered_paths:
         for path, local, allow_recorded in _component_files(source, trusted_metadata_paths):
             metadata = file_meta.get(path)
@@ -695,11 +711,17 @@ def _generate_sbom(
             props = [Property(name="size", value=str(size))]
             if identity_path is None:
                 identity_path = _source_identity_path(path, metadata)
-            props.append(Property(name="risk_score", value=str(score_for(identity_path))))
             component = _component_for_file(
                 path, metadata, sha256, props, identity_path, refs, reported_path=reported_path, typed=typed
             )
-            bom.components.add(component)
+            components.append((identity_path, component))
+    # Finish resolving directory entries and producer identities first. The longest
+    # matching source owns each location, including all aliases of that source.
+    owners: dict[str, int] = {}
+    for identity, component in sorted(components, key=lambda pair: len(pair[0]), reverse=True):
+        score = _calculate_risk_score(identity, issues, typed=typed, owners=owners)
+        component.properties.add(Property(name="risk_score", value=str(score)))
+        bom.components.add(component)
     outputter = make_outputter(bom, OutputFormat.JSON, SchemaVersion.V1_6)
     return str(outputter.output_as_string(indent=2))
 
