@@ -544,7 +544,7 @@ def test_literal_boundary_uses_operand_length(
         monkeypatch.setattr(zipfile, "ZIP_FILECOUNT_LIMIT", 0)
     path = tmp_path / "buffer.pkl"
     with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("readme.txt", b"notes")
+        archive.writestr(zipfile.ZipInfo("readme.txt"), b"notes")
     raw = pickle.dumps(b"x" * padding + path.read_bytes(), protocol=4)
     path.write_bytes(raw[:-1] + b"0" + _DANGEROUS if dangerous else raw)
     report = scan_file(path, enrich_call_graph=False)
@@ -707,7 +707,7 @@ def test_extreme_member_labels_are_bounded_and_distinct(tmp_path: Path) -> None:
 def test_zip_literal_after_split_control_opcode(tmp_path: Path, dangerous: bool) -> None:
     path = tmp_path / "notes.pkl"
     with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("readme.txt", b"notes")
+        archive.writestr(zipfile.ZipInfo("readme.txt"), b"notes")
     literal = path.read_bytes()
     raw = (
         b"\x80\x04B"
