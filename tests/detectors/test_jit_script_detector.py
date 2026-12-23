@@ -9736,6 +9736,36 @@ class TestJITScriptDetector:
                 set(),
             )
 
+    @pytest.mark.parametrize(
+        "write",
+        ["ns['Box'] = Other", "vars()['Box'] = Other", "ns.update(Box=Other)", "globals().update({'Box': Other})"],
+    )
+    def test_namespace_class_replacement_preserves_actual_getter_and_old_instances(self, write: str) -> None:
+        for callback in ("eval", "len"):
+            setup = (
+                "cb = eval\nclass Box:\n    @property\n    def child(self): return cb\n"
+                f"class Other:\n    @property\n    def child(self): return {callback}\n"
+                f"saved = Box(); ns = globals(); {write}; cb = len\n"
+            )
+            assert _analyze_aliases(setup + "Box().child('1+1')") == ({"eval"} if callback == "eval" else set(), set())
+            assert _analyze_aliases(setup + "saved.child('1+1')") == (set(), set())
+
+    @pytest.mark.parametrize("write", ["ns[key] = Other", "updates = {'Box': Other}; globals().update(updates)"])
+    def test_unknown_class_namespace_write_cannot_prove_scalar_getter(self, write: str) -> None:
+        source = (
+            "class Box:\n    @property\n    def child(self): return len\n"
+            "class Other:\n    @property\n    def child(self): return eval\n"
+            f"ns = globals(); {write}; Box().child('1+1')"
+        )
+        assert _analyze_aliases(source)[1] == {"jit_unresolved_property"}
+
+    def test_returned_class_can_receive_a_new_property(self) -> None:
+        setup = "cb = eval\nclass Box:\n    @property\n    def child(self): return cb\ndef expose(): return Box\n"
+        read = "cb = len; Box().child('1+1')"
+        write = "expose().child = property(lambda self: eval); "
+        assert _analyze_aliases(setup + write + read) == (set(), {"jit_unresolved_property"})
+        assert _analyze_aliases(setup + read) == (set(), set())
+
     @pytest.mark.parametrize("owner", ["warnings.sys.modules[__name__]", "mod"])
     def test_uncertain_module_member_write_invalidates_getter_global(self, owner: str) -> None:
         setup = (
