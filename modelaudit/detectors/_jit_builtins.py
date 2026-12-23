@@ -445,6 +445,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._late_methods: dict[int, list[_LateClass]] = {}
         self._late_writes: dict[int, dict[str, _LateWrite]] = {}
         self._unknown_calls = 0
+        self._escaped_class_namespace = False
         self.global_name_scopes: list[set[str]] = [set()]
         self.next_container_identity = 1
         self.mutable_sequence_identities: set[int] = set()
@@ -6552,6 +6553,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if self._is_class_name(arg):
                     self._invalidate_instance_slots(arg)
         if (helper == "vars" and len(args) == 1) or (helper == "delattr" and len(args) == 2):
+            if helper == "vars" and node not in self.discarded_calls and self._is_class_name(args[0]):
+                self._escaped_class_namespace = True
             self._invalidate_instance_slots(args[0])
             if helper == "delattr" and (member := self._constant_string(args[1])):
                 self._written_attribute(ast.Attribute(value=args[0], attr=member, ctx=ast.Del()))
@@ -6731,6 +6734,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         ):
             self._invalidate_namespace_descriptor(None)
         if methods & self._INSTANCE_ESCAPES:
+            if "__dict__" in methods and self._is_class_name(owner):
+                self._escaped_class_namespace = True
             self._invalidate_instance_slots(owner)
         elif isinstance(owner, ast.Name) and self._lookup_container_identity(owner.id) in self._instance_identities:
             # Saving a bound method loses the implicit receiver at its later
@@ -7428,7 +7433,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             and node not in self._evaluated_calls[-1]
             and not self._resolve_builtin_helper(node.func)
             and (
-                (isinstance(node.func, ast.Subscript) and self._attribute_dictionary_target_key(node.func))
+                # Unbound methods can escape through a namespace alias and
+                # later be invoked with an arbitrary receiver.
+                self._escaped_class_namespace
                 or any(
                     self._plain_instance(arg) or self._is_class_name(arg)
                     for arg in chain(node.args, (kw.value for kw in node.keywords))

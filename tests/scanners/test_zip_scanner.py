@@ -4050,6 +4050,8 @@ def test_torch_package_reflected_method_reads_globals_at_invocation(during: str,
     ("during", "uncertain"),
     [
         ("vars(C)['run'](C())", True),
+        ("methods=vars(C); methods['run'](None)", True),
+        ("fn=C.__dict__['run']; fn(None)", True),
         ("c=C(); fn=C.__dict__['run']; fn(c)", True),
         ("fn=vars(C)['run']; eval=len; fn(C())", False),
         ("vars(C); [len][0]('x')", False),
