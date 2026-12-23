@@ -10484,6 +10484,23 @@ class TestJITScriptDetector:
         assert _analyze_aliases(source)[1] == {"jit_unresolved_property"}
         assert _analyze_aliases(source.replace("lambda self: eval", "lambda self: len"))[0] == set()
 
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_property_attribute_owner_uses_lexical_scope_without_losing_pending_writes(self, nested: bool) -> None:
+        for original, other in (("eval", "len"), ("len", "eval")):
+            setup = (
+                f"class Holder: cb={original}\nclass Other: cb={other}\nclass Box:\n"
+                " @property\n def child(self):return Holder.cb\n"
+            )
+            for caller, expected in (
+                ("def run(Holder):", original),
+                ("def run(obj):Holder.cb=obj.cb;", other),
+                ("def run(obj):global Holder;Holder=Other;", original if nested else other),
+            ):
+                source = setup + caller + "return Box().child('1+1')\nanswer=run(Other)"
+                if nested:
+                    source = "def outer():\n" + indent(source, " ") + "\nouter()"
+                assert _analyze_aliases(source) == ({"eval"} if expected == "eval" else set(), set())
+
     def test_local_property_uses_live_factory_cell_despite_caller_shadow(self) -> None:
         for outer, inner in (("eval", "len"), ("len", "eval")):
             for initial in (outer, inner):

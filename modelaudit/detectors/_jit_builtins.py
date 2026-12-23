@@ -528,27 +528,31 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.scope_kinds.pop()
         self.global_name_scopes.pop()
 
-    def _visible_scope_indexes(self, name: str | None = None) -> Iterator[int]:
-        """Visit lexical scopes, stopping at the first binding when a name is given."""
+    def _visible_scope_indexes(self, name: str, *, attributes: bool = False) -> Iterator[int]:
+        """Look up names and their attributes in the same lexical environment."""
+        root = name
+        if name.startswith((self._ATTRIBUTE_FUNCTION_MARKER, self._ATTRIBUTE_CONTAINER_MARKER)):
+            root = name.partition(":")[2].partition(chr(0))[0]
         innermost = len(self.alias_scopes) - 1
         parent, method = self._method_scopes[-1]
         for index in range(innermost, -1, -1):
             if index != innermost and self.scope_kinds[index] == "class":
                 continue
-            if name in self.global_name_scopes[index]:
-                if parent and parent < index < method and name in self.alias_scopes[parent]:
+            if root in self.global_name_scopes[index]:
+                if parent and parent < index < method and root in self.alias_scopes[parent]:
                     continue  # A caller's global cannot override a captured local.
                 parent, method = 0, index
-            if name is None:
+            # An intervening caller may write fields on an enclosing object.
+            # Ignore those fields only when the caller shadows the owner.
+            bound = root in self.alias_scopes[index]
+            if bound and parent < index < method:
+                continue
+            if attributes:
                 yield index
             elif name in self.alias_scopes[index]:
-                # Pending global writes and synthetic attribute bindings can
-                # live in the caller's frame even for a module-level object.
-                if parent < index < method and not name.startswith(
-                    (self._ATTRIBUTE_FUNCTION_MARKER, self._ATTRIBUTE_CONTAINER_MARKER)
-                ):
-                    continue
                 yield index
+                return
+            if bound:
                 return
 
     def _lookup_alias(self, name: str) -> str | None:
@@ -557,7 +561,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return name if name in self.dangerous_builtins else None
 
     def _is_unshadowed_name(self, name: str) -> bool:
-        return all(name not in self.alias_scopes[index] for index in self._visible_scope_indexes())
+        return next(self._visible_scope_indexes(name), None) is None
 
     def _is_guaranteed_resolvable_name(self, name: str) -> bool:
         for index in self._visible_scope_indexes(name):
@@ -1354,7 +1358,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     ) -> dict[tuple[object, ...], str | None]:
         root_name = key[0]
         synthetic_name = self._attribute_container_name(key)
-        for index in self._visible_scope_indexes():
+        for index in self._visible_scope_indexes(root_name, attributes=True):
             container = self.container_alias_scopes[index].get(synthetic_name)
             if container is not None:
                 if self._instance_escaped(root_name):
@@ -1362,8 +1366,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         self.limits.add(_UNRESOLVED_PROPERTY_REASON)
                     return {}
                 return container
-            if root_name in self.alias_scopes[index]:
-                return {}
         return {}
 
     def _resolve_attribute_containers(
@@ -1373,8 +1375,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         key = self._attribute_alias_key(node)
         if key is None:
             return {}
-        root_name = key[0]
-        for index in self._visible_scope_indexes():
+        for index in self._visible_scope_indexes(key[0], attributes=True):
             containers = {
                 attribute_key[len(key) :]: container
                 for name in self.attribute_container_names[index]
@@ -1385,8 +1386,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             }
             if containers:
                 return containers
-            if root_name in self.alias_scopes[index]:
-                return {}
         return {}
 
     def _resolve_attribute_function_summaries(
@@ -1396,8 +1395,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         key = self._attribute_alias_key(node)
         if key is None:
             return {}
-        root_name = key[0]
-        for index in self._visible_scope_indexes():
+        for index in self._visible_scope_indexes(key[0], attributes=True):
             summaries = {
                 attribute_key[len(key) :]: summary
                 for name in self.attribute_function_names[index]
@@ -1408,8 +1406,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             }
             if summaries:
                 return summaries
-            if root_name in self.alias_scopes[index]:
-                return {}
         return {}
 
     def _new_container_identity(
@@ -2610,13 +2606,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         key = self._attribute_alias_key(node)
         if key is None:
             return False, None
-        root_name = key[0]
-        for index in self._visible_scope_indexes():
+        for index in self._visible_scope_indexes(key[0], attributes=True):
             aliases = self.attribute_alias_scopes[index]
             if key in aliases:
                 return True, aliases[key]
-            if root_name in self.alias_scopes[index]:
-                return False, None
         return False, None
 
     def _resolve_attribute_aliases(self, node: ast.AST) -> dict[tuple[str, ...], str | None]:
@@ -2631,8 +2624,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         key = self._attribute_alias_key(node)
         if key is None:
             return {}
-        root_name = key[0]
-        for index in self._visible_scope_indexes():
+        for index in self._visible_scope_indexes(key[0], attributes=True):
             aliases = {
                 alias_key[len(key) :]: builtin
                 for alias_key, builtin in self.attribute_alias_scopes[index].items()
@@ -2640,8 +2632,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             }
             if aliases:
                 return aliases
-            if root_name in self.alias_scopes[index]:
-                return {}
         return {}
 
     def _attribute_dictionary_target_key(self, node: ast.Subscript) -> tuple[str, ...] | None:
