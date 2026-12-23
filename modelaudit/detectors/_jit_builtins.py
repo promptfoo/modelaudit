@@ -4,7 +4,7 @@ import ast
 import builtins
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import chain, islice
 from typing import NamedTuple, TypeGuard, TypeVar, cast
 
@@ -147,6 +147,7 @@ class _DefinitionScope:
     first_local: int
     descriptors: set[str]
     replaced_count: int
+    writes: set[str] = field(default_factory=set)
     state: _BuiltinAliasState | None = None
 
 
@@ -401,6 +402,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.scope_kinds = ["module"]
         self._declared_methods: list[set[_Method]] = [set()]
         self._method_scopes = [(0, 0)]
+        self._method_writes: dict[str, set[str]] = {}
+        self._implicit_writers: dict[int, list[str]] = {}
+        self._fixed_writes: dict[int, str] = {}
+        self._shadowed_builtins: set[str] = set()
         self.global_name_scopes: list[set[str]] = [set()]
         self.next_container_identity = 1
         self.mutable_sequence_identities: set[int] = set()
@@ -1293,14 +1298,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _apply_function_effects(self, node: ast.AST) -> None:
         if not isinstance(node, ast.Name):
             return
-        if self._is_class_name(node):
-            # Constructor summaries describe definition-time values. Arguments
-            # and rebinding can change the writes seen by a subsequent getter.
-            ctor = self._lookup_function_summary(self._attribute_function_name((node.id, "__init__")))[1]
-            if ctor and ctor[0] and self._reserve_index_work(len(ctor[0])):
-                for kind, name, _ in ctor[0]:
-                    if kind in {"global", "global_delete"}:
-                        self._invalidate_module_binding(name, namespace=True)
+        if (identity := self._class_identity(node)) is not None:
+            # Python can invoke special methods without a visible method call.
+            writers = self._implicit_writers.get(identity)
+            if writers and self._reserve_index_work(len(writers)):
+                for fid in writers:
+                    self._guard_method_writes(fid, implicit=True)
         owner_index, summary = self._lookup_function_summary(node.id)
         if summary is None:
             return
@@ -3172,6 +3175,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         defined: bool = True,
         scope_index: int = -1,
     ) -> None:
+        if name in _PYTHON_BUILTIN_NAMES:
+            self._shadowed_builtins.add(name)
         self.alias_scopes[scope_index][name] = builtin
         self.container_alias_scopes[scope_index][name] = container_aliases if container_aliases is not None else {}
         self.container_function_scopes[scope_index][name] = container_functions or {}
@@ -3328,14 +3333,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if not instance and not self._is_class_name(owner):
             # An unknown receiver can also be the current module. A later
             # definite global assignment clears the rebound marker.
-            same_builtin = (
-                helper in _PYTHON_BUILTIN_NAMES
-                and f"<rebound:{helper}>" not in self.container_identity_scopes[0]
-                and target.attr in self.defined_names[0]
-                and self.alias_scopes[0].get(target.attr) is None
-                and f"{self._builtin_helper_marker_prefix(target.attr)}{helper}" in self.builtins_module_aliases[0]
-            )
-            if not same_builtin:
+            if not self._same_module_builtin(target.attr, helper):
                 self._invalidate_module_binding(target.attr)
             # Any unresolved receiver can hide a class alias.
             member = "*" if target.attr in {"__getattribute__", "__bases__", "__class__"} else target.attr
@@ -4687,6 +4685,28 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             for name in nonlocal_names
             if name in self.alias_scopes[-1]
         )
+        if self.scope_kinds[-2] == "class":
+            global_writes = self._definition_scopes[-1].writes
+            global_writes.update(name for kind, name, _ in effects if kind in {"global", "global_delete"})
+            if global_writes:
+                self._method_writes[function_id] = global_writes
+                if len(global_writes) == 1 and len(node.body) <= 3 and not node.decorator_list:
+                    body = node.body
+                    if isinstance(body[-1], ast.Return) and isinstance(body[-1].value, ast.Constant):
+                        body = body[:-1]
+                    match body:
+                        case [ast.Global(), ast.Assign(targets=[ast.Name()], value=ast.Name(id=helper))]:
+                            self._fixed_writes[id(node)] = helper
+                        case [
+                            ast.Expr(
+                                value=ast.Call(
+                                    func=ast.Attribute(value=owner, attr="__setitem__"),
+                                    args=[ast.Constant(), ast.Name(id=helper)],
+                                    keywords=[],
+                                )
+                            )
+                        ] if self._is_module_namespace(owner):
+                            self._fixed_writes[id(node)] = helper
         self._finish_definition()
         self.function_nodes[function_id] = node
         self.function_summary_scopes[-1][node.name] = (effects, return_binding, ((function_id, 0),))
@@ -5076,6 +5096,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 else:
                     terminal = self._visit_statements(function_node.body)
                     returned = terminal.value if isinstance(terminal, ast.Return) else None
+                self._guard_method_writes(function_id)
                 owner = returned.func if isinstance(returned, ast.Call) else returned
                 if (
                     self.limits is not None
@@ -5433,6 +5454,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         getters: set[str] = set()
         for key in members.keys() | containers.keys() | methods.keys():
             summary = methods.get(key)
+            if summary and key[0].startswith("__") and key[0].endswith("__"):
+                for fid, _ in summary[2]:
+                    if fid in self._method_writes:
+                        self._implicit_writers.setdefault(id(node), []).append(fid)
             if opaque and summary:
                 # Keep possible callbacks without writing through ambiguous getters.
                 wrapped = tuple(
@@ -7014,12 +7039,43 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             isinstance(item, ast.Name) and item.id in params for item in ast.walk(ret.value)
         )
 
-    def _global_rebound(self, name: str) -> bool:
-        return f"<rebound:{name}>" in self.container_identity_scopes[0] or (
-            name in self.alias_scopes[0] and "*" in self._uncertain_descriptors
+    def _same_module_builtin(self, name: str, helper: str | None) -> bool:
+        return (
+            helper in _PYTHON_BUILTIN_NAMES
+            and helper not in self._shadowed_builtins
+            and name in self.defined_names[0]
+            and self.alias_scopes[0].get(name) is None
+            and f"{self._builtin_helper_marker_prefix(name)}{helper}" in self.builtins_module_aliases[0]
         )
 
+    def _guard_method_writes(self, fid: str, *, implicit: bool = False) -> None:
+        for name in self._method_writes.get(fid, ()):
+            if not self._reserve_index_work(1):
+                return
+            method = self.function_nodes[fid]
+            helper = self._fixed_writes.get(id(method))
+            if (
+                implicit
+                and getattr(method, "name", None) not in {"__init__", "__new__"}
+                and self._snapshot_definition_write(0)
+            ):
+                # The instance can trigger a later write even after a definite assignment.
+                markers = self.container_identity_scopes[0]
+                key = f"<implicit:{name}>"
+                markers[key] = id(method) if markers.get(key, id(method)) == id(method) else None
+            if not self._same_module_builtin(name, helper):
+                self._invalidate_namespace_descriptor(None if name == "*" else name)
+
+    def _global_rebound(self, name: str) -> bool:
+        markers = self.container_identity_scopes[0]
+        key = f"<implicit:{name}>"
+        if key in markers and not self._same_module_builtin(name, self._fixed_writes.get(markers[key] or 0)):
+            return True
+        return f"<rebound:{name}>" in markers or (name in self.alias_scopes[0] and "*" in self._uncertain_descriptors)
+
     def _invalidate_module_binding(self, name: str, *, namespace: bool = False) -> None:
+        if name in _PYTHON_BUILTIN_NAMES:
+            self._shadowed_builtins.add(name)
         identity = self.container_identity_scopes[0].get(name)
         if (
             namespace or name in self.alias_scopes[0] or name in _PYTHON_BUILTIN_NAMES
@@ -7031,6 +7087,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self.container_identity_scopes[0][f"<namespace:{identity}>"] = None
 
     def _invalidate_namespace_descriptor(self, name: str | None) -> None:
+        if self._definition_scopes:
+            self._definition_scopes[-1].writes.add(name or "*")
         if name is None:
             self._uncertain_descriptors.update(self._NAMESPACE_DESCRIPTORS, {"*"})
             return
@@ -7055,6 +7113,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if self._bind_namespace_value(owner, name, self._assignment_value(value)):
                 return True
             if name in {"list", "tuple"} and self._is_builtin_helper(value, name):
+                return True
+            if isinstance(value, ast.Name) and self._same_module_builtin(name, value.id):
+                if self._definition_scopes:
+                    self._definition_scopes[-1].writes.add(name)
                 return True
         self._invalidate_namespace_descriptor(name)
         if bind and name is not None and self._class_marker(name) not in self.builtins_module_aliases[0]:
@@ -7238,7 +7300,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 else:
                     self._visit_mapping_argument(keyword.value)
         if len(node.args) >= 2 and self._is_builtin_helper(node.func, "getattr"):
-            self._escaped_container_method(node.args[0], self._constant_strings(node.args[1]))
+            names = self._constant_strings(node.args[1])
+            self._escaped_container_method(node.args[0], names)
+            if self._method_writes:
+                for name in names:
+                    target = ast.Attribute(value=node.args[0], attr=name, ctx=ast.Load())
+                    if summary := self._function_summary_for_node(target):
+                        for fid, _ in summary[2]:
+                            self._guard_method_writes(fid, implicit=True)
         self._apply_function_effects(node.func)
         if self._bind_namespace_call(node):
             return

@@ -10473,6 +10473,25 @@ class TestJITScriptDetector:
                 pending = source.replace("run(cb):", "run(value):global cb;cb=value;")
                 assert _analyze_aliases(pending) == (expected, set())
 
+    @pytest.mark.parametrize(
+        ("writer", "use"),
+        [
+            ("def restore(self): global cb; cb=VALUE", "Trigger.restore(Trigger())"),
+            ("def restore(self): global cb; cb=VALUE", "getattr(Trigger, 'restore')(Trigger())"),
+            ("def __bool__(self): global cb; cb=VALUE; return True", "if Trigger(): pass"),
+            ("def __init__(self): globals().__setitem__('cb', VALUE)", "Trigger()"),
+        ],
+    )
+    def test_property_replay_guards_unmodeled_method_writes(self, writer: str, use: str) -> None:
+        setup = f"cb=eval\nclass Trigger:\n {writer}\nclass Box:\n @property\n def child(self):return cb\ncb=len\n"
+        call = "\nBox().child('1')"
+        source = setup + use + call
+        assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, {"jit_unresolved_property"})
+        assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
+        assert _analyze_aliases(setup.replace("VALUE", "eval") + call) == (set(), set())
+        shadowed = source.replace("VALUE", "len").replace("(self):", "(self, len=eval):", 1)
+        assert _analyze_aliases(shadowed) == ({"eval"}, {"jit_unresolved_property"})
+
     def test_constructor_global_writes_invalidate_getter_until_definite_assignment(self) -> None:
         for initial, before in (("eval", "len"), ("len", "eval")):
             setup = (
