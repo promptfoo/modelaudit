@@ -9874,6 +9874,31 @@ class TestJITScriptDetector:
             )
             assert _analyze_aliases(source) == ({"eval"}, {"jit_unresolved_property"})
 
+    @pytest.mark.parametrize(
+        "replacement",
+        [
+            "Base.__getattribute__ = lambda self, key: eval",
+            "Alias = Base; Mid = Box = Safe; Alias.__getattribute__ = lambda self, key: eval",
+        ],
+    )
+    def test_base_lookup_replacement_invalidates_only_descendant_getters(self, replacement: str) -> None:
+        setup = (
+            "cb = eval\nclass Base: pass\nclass Mid(Base): pass\nclass Box(Mid):\n"
+            "    @property\n    def child(self): return cb\n"
+            "class Safe:\n    @property\n    def child(self): return cb\n"
+            f"saved = Box(); {replacement}; cb = len\n"
+        )
+        assert _analyze_aliases(setup + "saved.child('1+1')") == (set(), {"jit_unresolved_property"})
+        assert _analyze_aliases(setup + "Safe().child('1+1')") == (set(), set())
+
+    def test_subclass_installation_can_replace_a_declared_property(self) -> None:
+        source = (
+            "cb = eval\nclass Base:\n    def __init_subclass__(cls): cls.child = property(lambda self: eval)\n"
+            "class Box(Base):\n    @property\n    def child(self): return cb\ncb = len; Box().child('1+1')"
+        )
+        assert _analyze_aliases(source) == (set(), {"jit_unresolved_property"})
+        assert _analyze_aliases(source.replace("class Box(Base)", "class Box")) == (set(), set())
+
     def test_single_inheritance_shadowing_leaves_base_property_intact(self) -> None:
         setup = (
             "q = [len]\nclass Base:\n    @property\n    def child(self): return q\n"

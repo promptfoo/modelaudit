@@ -38,6 +38,7 @@ _ContainerValue = TypeVar("_ContainerValue")
 _ScopeKey = TypeVar("_ScopeKey")
 _BUILTINS_MODULE_NAMES = frozenset({"builtins", "__builtin__", "__builtins__"})
 _PYTHON_BUILTIN_NAMES = frozenset(dir(builtins))
+_AMBIGUOUS_CLASS = -1
 
 
 @dataclass
@@ -102,7 +103,7 @@ class _AssignmentValue(NamedTuple):
     identity: int | None
     operator: str | None
     summary: _FunctionAliasSummary | None
-    class_alias: bool
+    class_alias: int | None
     opaque_class: bool
     methods: dict[tuple[str, ...], _FunctionAliasSummary]
     slots: _InstanceSlots | None
@@ -416,6 +417,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._ambiguous_returns: set[str] = set()
         self._replaced_properties: dict[str, None] = {}
         self._getter_globals: dict[str, ast.Name] = {}
+        self._subclasses: dict[int, dict[int, set[str]]] = {}
         self._uncertain_descriptors: set[str] = set()
         self._descriptor_getters: dict[str, _FunctionAliasSummary] = {}
         self.return_binding_stack: list[list[_BuiltinAliasBinding]] = []
@@ -733,11 +735,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return None
 
     def _is_class_name(self, node: ast.AST) -> bool:
-        if not isinstance(node, ast.Name):
-            return False
-        for index in self._visible_scope_indexes(node.id):
-            return self._class_marker(node.id) in self.builtins_module_aliases[index]
-        return False
+        return self._class_identity(node) is not None
+
+    def _class_identity(self, node: ast.AST) -> int | None:
+        if isinstance(node, ast.Name):
+            marker = self._class_marker(node.id)
+            for index in self._visible_scope_indexes(node.id):
+                if marker in self.builtins_module_aliases[index]:
+                    # A branch merge can retain a possible class but lose its identity.
+                    return self.container_identity_scopes[index].get(marker) or _AMBIGUOUS_CLASS
+        return None
 
     @staticmethod
     def _has_named_decorator(
@@ -1006,7 +1013,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if replaced and len(summary[2]) == 1 and self.scope_kinds == ["module"]:
             # The old getter remains a possibility, but its global is read now.
             # An unknown replacement must still mark coverage incomplete.
-            source = self._getter_globals.get(summary[2][0][0])
+            source = self._getter_globals.get(summary[2][0][0].removeprefix("wrapped_"))
             if (
                 source
                 and source.id in self.defined_names[0]
@@ -3773,7 +3780,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             identity,
             self._resolve_operator_helper(value),
             self._function_summary_for_node(value),
-            self._is_class_name(value),
+            self._class_identity(value),
             isinstance(value, ast.Name)
             and (
                 self._has_binding_marker(value.id, self._OPAQUE_CLASS_MARKER)
@@ -3910,7 +3917,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 )
 
             if resolved.class_alias:
-                self.builtins_module_aliases[scope_index].add(self._class_marker(target.id))
+                marker = self._class_marker(target.id)
+                self.container_identity_scopes[scope_index][marker] = resolved.class_alias
+                self.builtins_module_aliases[scope_index].add(marker)
                 if resolved.opaque_class:
                     self.builtins_module_aliases[scope_index].add(self._OPAQUE_CLASS_MARKER + target.id)
             if resolved.slots:
@@ -5108,6 +5117,25 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _invalidate_class_properties(self, owner: str, scope: int, changed: str = "") -> None:
         # Invalidate getter summaries copied to existing instances, class
         # aliases and subclasses without changing other classes' getters.
+        if not changed or changed in {"__getattribute__", "__bases__", "__class__"}:
+            # Use declaration identities so rebinding a class name cannot
+            # detach the getters of an existing subclass or instance.
+            root = self.container_identity_scopes[scope].get(self._class_marker(owner))
+            if root is None or root == _AMBIGUOUS_CLASS:
+                if not self._reserve_index_work(len(self._subclasses)):
+                    return
+                pending = list(self._subclasses)
+            else:
+                pending = [root]
+            visited = set(pending)
+            for base in pending:
+                for subclass, getters in self._subclasses.get(base, {}).items():
+                    if not self._reserve_index_work(1 + len(getters)):
+                        return
+                    self._replaced_properties.update(dict.fromkeys(getters))
+                    if subclass not in visited:
+                        pending.append(subclass)
+                        visited.add(subclass)
         names = self.attribute_function_names[scope]
         if not self._reserve_index_work(len(names)):
             return
@@ -5274,10 +5302,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         members: dict[tuple[str, ...], str | None] = {}
         containers: dict[tuple[str, ...], _ContainerAliases] = {}
         methods: dict[tuple[str, ...], _FunctionAliasSummary] = {}
+        parents = dict.fromkeys(self._class_identity(base) for base in node.bases)
         for base in reversed(node.bases):
             members.update(self._resolve_attribute_aliases(base))
             containers.update(self._resolve_attribute_containers(base))
             methods.update(self._resolve_attribute_function_summaries(base))
+        uncertain_base = (
+            _AMBIGUOUS_CLASS in parents or ("__init_subclass__",) in members or ("__init_subclass__",) in methods
+        )
         self._push_scope(kind="class")
         self._visit_statements(node.body)
         class_aliases = {
@@ -5312,6 +5344,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 and isinstance(stmt.value, (ast.Call, ast.Name, ast.Attribute, ast.Subscript))
                 for stmt in node.body
             )
+            or uncertain_base
             or len(node.bases) > 1
             or bool(node.keywords)
             # An initializer assignment can invoke a setter without storing its input.
@@ -5323,6 +5356,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._bind_name(node.name, None)
         if opaque:
             self.builtins_module_aliases[-1].add(self._OPAQUE_CLASS_MARKER + node.name)
+        getters: set[str] = set()
         for key in members.keys() | containers.keys() | methods.keys():
             summary = methods.get(key)
             if opaque and summary:
@@ -5331,11 +5365,20 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     ("wrapped_" + fid if fid.startswith("property:") else fid, offset) for fid, offset in summary[2]
                 )
                 summary = summary[0], summary[1], wrapped
+            if parents and summary:
+                getters.update(fid for fid, _ in summary[2] if fid.startswith(("property:", "wrapped_property:")))
             self._bind_attribute_key(
                 (node.name, *key), members.get(key), container_aliases=containers.get(key), function_summary=summary
             )
         # Only later writes to __getattribute__ invalidate installed getters.
-        self.builtins_module_aliases[-1].add(self._class_marker(node.name))
+        marker = self._class_marker(node.name)
+        self.builtins_module_aliases[-1].add(marker)
+        self.container_identity_scopes[-1][marker] = id(node)
+        if uncertain_base:
+            self._replaced_properties.update(dict.fromkeys(getters))
+        for parent in parents:
+            if parent is not None and self._reserve_index_work(1 + len(getters)):
+                self._subclasses.setdefault(parent, {})[id(node)] = getters
         for key, builtin in class_attributes.items():
             self._bind_attribute_key((node.name, *key), builtin)
 
