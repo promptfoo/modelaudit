@@ -492,7 +492,7 @@ def _constant_module_shadow(tree: ast.Module) -> bool:
                 return False
         case _:
             return False
-    defined = {name, helper, "sorted"}
+    defined = {name, "sorted", *_SCALAR_SHADOWS}
     used = set()
     for node in ast.walk(tree):
         match node:
@@ -501,6 +501,10 @@ def _constant_module_shadow(tree: ast.Module) -> bool:
             case ast.Assign(targets=[ast.Name(id=key)], value=value) if key == name:
                 if not isinstance(value, ast.Name) or value.id != helper:
                     return False
+            case ast.FunctionDef(name=key, decorator_list=[]) if key in {"__str__", "__int__", "__len__", "__bool__"}:
+                # Bodies are checked below like every ordinary method. Do not
+                # allow explicit dunder lookups through the defined-name set.
+                continue
             case (
                 ast.Assign(targets=[ast.Name(id=key)])
                 | ast.FunctionDef(name=key, decorator_list=[])
