@@ -1059,6 +1059,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             nodes.extend(islice(ast.iter_child_nodes(item), 65 - len(nodes)))
             if len(nodes) > 64:
                 return False
+            if (
+                isinstance(item, ast.Name)
+                and item.id in self.alias_scopes[0]
+                and ("*" in self._uncertain_descriptors or f"<rebound:{item.id}>" in self.container_identity_scopes[0])
+            ):
+                if function_id.startswith("property:") and self.limits is not None:
+                    self.limits.add(_UNRESOLVED_PROPERTY_REASON)
+                return False
             if isinstance(item, ast.Call):
                 if not (
                     isinstance(item.func, ast.Attribute)
@@ -3092,6 +3100,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.container_function_scopes[scope_index][name] = container_functions or {}
         self.function_summary_scopes[scope_index][name] = None
         self.container_identity_scopes[scope_index][name] = container_identity
+        self.container_identity_scopes[scope_index].pop(f"<rebound:{name}>", None)
         markers = self.builtins_module_aliases[scope_index]
         for marker in (
             self._FUNCTOOLS_MODULE_MARKER,
@@ -3825,7 +3834,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return
         if isinstance(target, (ast.Subscript, ast.Attribute)) and self._is_module_namespace(target.value):
             name = target.attr if isinstance(target, ast.Attribute) else self._constant_string(target.slice)
-            if self._bind_descriptor(target.value, name, resolved):
+            if self._bind_namespace_value(target.value, name, resolved):
                 return
         self._bind_target(
             target,
@@ -6715,15 +6724,22 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._reposition_children(identity, parts)
         return True
 
-    def _bind_descriptor(self, owner: ast.expr, name: str | None, value: _AssignmentValue | None) -> bool:
+    def _bind_namespace_value(self, owner: ast.expr, name: str | None, value: _AssignmentValue | None) -> bool:
         if not name or self.scope_kinds[-1] != "module":
-            return False
-        current = self._resolve_builtin_helper(ast.Name(id=name))
-        if name != "property" and current != "property" and current not in self._descriptor_getters:
             return False
         if isinstance(owner, ast.Name) and f"<namespace:{owner.id}>" not in self.defined_names[0]:
             return False
-        if self._is_builtins_namespace(owner):
+        builtins = self._is_builtins_namespace(owner)
+        if not builtins and value and name not in self._NAMESPACE_DESCRIPTORS:
+            container = value.identity is not None and value.identity not in self._instance_identities
+            if container or value.binding[0] or value.binding[6]:
+                # Only the module name moves. Other aliases retain the old object.
+                self._apply_binding(name, value.binding, scope_index=0, container_identity=value.identity)
+                return True
+        current = self._resolve_builtin_helper(ast.Name(id=name))
+        if name != "property" and current != "property" and current not in self._descriptor_getters:
+            return False
+        if builtins:
             if isinstance(owner, ast.Name) and self._resolve_operator_helper(owner) == "globals()":
                 return False
             name = f"<builtins.{name}>"
@@ -6761,11 +6777,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _invalidate_namespace_descriptor(self, name: str | None) -> None:
         if name is None:
-            self._uncertain_descriptors.update(self._NAMESPACE_DESCRIPTORS)
+            self._uncertain_descriptors.update(self._NAMESPACE_DESCRIPTORS, {"*"})
             return
         identity = self.container_identity_scopes[0].get(name)
-        if identity in self._literal_children and self._snapshot_definition_write(identity):
-            self.container_identity_scopes[0][f"<namespace:{identity}>"] = None
+        if name in self.alias_scopes[0] and self._snapshot_definition_write(identity or 0):
+            self.container_identity_scopes[0][f"<rebound:{name}>"] = None
+            if identity in self._literal_children:
+                self.container_identity_scopes[0][f"<namespace:{identity}>"] = None
         # Check the module scope directly, even when a local name shadows it.
         markers = self.builtins_module_aliases[0]
         if (
@@ -6782,10 +6800,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._uncertain_descriptors.add(descriptor)
 
     def _namespace_write(self, owner: ast.expr, name: str | None, value: ast.expr, *, bind: bool = False) -> bool:
-        if name and isinstance(value, ast.Name):
-            if (self._is_class_name(value) or self._is_builtin_helper(value, "property")) and self._bind_descriptor(
-                owner, name, self._assignment_value(value)
-            ):
+        if name and isinstance(value, (ast.Name, ast.List, ast.Tuple, ast.Dict)):
+            if self._bind_namespace_value(owner, name, self._assignment_value(value)):
                 return True
             if name in {"list", "tuple"} and self._is_builtin_helper(value, name):
                 return True
@@ -6818,7 +6834,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return self._namespace_write(owner, self._constant_string(args[0]), args[1])
         if func.attr in {"pop", "__delitem__"} and args:
             name = self._constant_string(args[0])
-            if self._bind_descriptor(owner, name, None):
+            if self._bind_namespace_value(owner, name, None):
                 return True
             self._invalidate_namespace_descriptor(name)
             return False
