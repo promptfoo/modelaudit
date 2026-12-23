@@ -4016,6 +4016,17 @@ def test_torch_package_postpones_only_annotations(statement: str, postponed_risk
     _assert_package_calls("from __future__ import annotations\n" + statement, {"eval"} if postponed_risk else set())
 
 
+@pytest.mark.parametrize("after", ["", "del eval"])
+@pytest.mark.parametrize("declaration", ["global eval", "pass"])
+def test_torch_package_factory_globals_remain_live(declaration: str, after: str) -> None:
+    source = (
+        f"eval = len\ndef build(text):\n {declaration}\n eval = len\n class Box:\n"
+        "  def run(self): return eval(text)\n return Box()\n"
+        f"box = build('1+1')\n{after}\nbox.run()"
+    )
+    _assert_package_calls(source, {"eval"} if after and declaration == "global eval" else set())
+
+
 def test_torch_package_factory_can_rebind_a_captured_builtin() -> None:
     _assert_package_calls(
         "eval = len\ndef build(text):\n class Box:\n  def run(self): return eval(text)\n"

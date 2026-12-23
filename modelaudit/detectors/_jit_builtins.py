@@ -5326,6 +5326,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             # later writes in the enclosing scope. Methods skip class locals.
             if scope:
                 local = names.intersection(self.alias_scopes[scope]) if self.scope_kinds[scope] == "function" else set()
+                local.difference_update(self.global_name_scopes[scope])
                 names.difference_update(local)
                 cost = len(local) * (len(self.builtins_module_aliases[scope]) + len(self.attribute_alias_scopes[scope]))
                 if names and self._reserve_index_work(cost + len(names)):
