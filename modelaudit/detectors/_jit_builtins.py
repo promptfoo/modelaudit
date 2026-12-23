@@ -4752,8 +4752,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if summary is None:
             return
         class_name: str | None = None
+        instance = None
         if isinstance(node.func, ast.Attribute):
             receiver = node.func.value
+            if isinstance(receiver, ast.Name):
+                instance = self._lookup_container_identity(receiver.id)
             if (
                 isinstance(receiver, ast.Call)
                 and isinstance(receiver.func, ast.Name)
@@ -4813,8 +4816,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 else positional_offset
             )
             self._push_function_scope(function_node, default_bindings, call=node, positional_offset=effective_offset)
-            if getter_slots and (params := function_node.args.posonlyargs or function_node.args.args):
+            params = function_node.args.posonlyargs or function_node.args.args
+            if params and getter_slots:
                 self._bind_instance_slots(params[0].arg, getter_slots, -1)
+            if params and effective_offset and instance in self._instance_identities and getter_slots is None:
+                # Copied methods may be stale. Track their implicit receiver
+                # for invalidation without committing speculative slot writes.
+                self.container_identity_scopes[-1][params[0].arg] = instance
+                self.container_identity_scopes[-1][f"<receiver:{instance}>"] = None
             self.active_function_calls.add(function_id)
             if class_name is not None:
                 self.active_class_calls.append(class_name)
@@ -4958,12 +4967,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return
         if not self._snapshot_definition_write(instance):
             return
+        inferred = any(f"<receiver:{instance}>" in names for names in self.container_identity_scopes)
         for scope, identities in enumerate(self.container_identity_scopes):
             for name, candidate in identities.items():
                 if candidate != instance:
                     continue
                 slot = self._attribute_container_name((name, attr))
                 if slot in identities:
+                    if inferred:
+                        self._invalidate_instance_slots(ast.Name(id=owner, ctx=ast.Load()))
+                        return
                     identities[slot] = identity
                     self.container_alias_scopes[scope][slot] = aliases if aliases is not None else {}
 
@@ -6577,8 +6590,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if slot is not None:
             aliases = self._retain_derived_entries(slot[2])
             functions = self._retain_derived_entries(slot[3])
-            if descriptor in {"list", "tuple"} or "*" in self._uncertain_descriptors:
-                self._infer_alias(child)
+            # Either the descriptor or the bound receiver may have been
+            # replaced through a namespace path we cannot resolve.
+            self._infer_alias(child)
             self._save_selection(node, (*slot[:2], aliases, functions, *slot[4:]), child)
 
     def _save_selection(self, node: ast.Call, value: _BuiltinAliasBinding | None, child: int | None) -> None:
@@ -6692,7 +6706,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _invalidate_namespace_descriptor(self, name: str | None) -> None:
         if name is None:
-            self._uncertain_descriptors.update(("list", "tuple", "*"))
+            self._uncertain_descriptors.update(("list", "tuple"))
             return
         identity = self.container_identity_scopes[0].get(name)
         if identity in self._literal_children and self._snapshot_definition_write(identity):

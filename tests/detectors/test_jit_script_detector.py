@@ -9990,6 +9990,42 @@ class TestJITScriptDetector:
             )
             assert limits == {"jit_indirect_getitem"}
 
+    @pytest.mark.parametrize("override", ["", "box.replace = lambda value: None"])
+    def test_instance_method_write_invalidates_only_its_own_property_slots(self, override: str) -> None:
+        setup = (
+            "class Box:\n"
+            "    def __init__(self, slots): self.slots = slots\n"
+            "    def replace(self, value): self.slots = value\n"
+            "    @property\n"
+            "    def child(self): return self.slots\n"
+        )
+        for before, after in (("eval", "len"), ("len", "eval")):
+            limits: set[str] = set()
+            source = (
+                setup + f"q = [{before}]; box = Box(q); other = Box(q); alias = box\n"
+                f"{override}\nalias.replace([{after}])\n"
+            )
+            expected = {"eval"} if before == "eval" else set()
+            tree = ast.parse(source + "other.child[0]('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == expected
+            assert not limits
+            tree = ast.parse(source + f"box.child[0] = {after}; q[0]('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == expected
+            assert limits == {"jit_unresolved_property"}
+
+    def test_bound_getitem_protects_callbacks_after_indirect_receiver_rebinding(self) -> None:
+        for callback in ("eval", "len"):
+            limits: set[str] = set()
+            source = (
+                "import warnings\nclass Fake:\n    def __getitem__(self, index): return [len]\n"
+                f"q = [[{callback}]]; original = q; warnings.sys.modules[__name__].q = Fake()\n"
+                "child = q.__getitem__(0); child[0] = len; original[0][0]('0')"
+            )
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits) == (
+                {"eval"} if callback == "eval" else set()
+            )
+            assert limits == ({"jit_inferred_alias_write"} if callback == "eval" else set())
+
     @pytest.mark.parametrize("mutation", ["Box.child = [len]", "len.__self__.property = lambda fn: fn"])
     def test_unused_descriptor_mutation_leaves_live_getters_intact(self, mutation: str) -> None:
         getter = "class Box:\n    @property\n    def child(self): return q\n"
