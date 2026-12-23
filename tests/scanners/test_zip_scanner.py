@@ -4046,6 +4046,50 @@ def test_torch_package_reflected_method_reads_globals_at_invocation(during: str,
     _assert_package_calls(source, {"eval"} if unsafe else set())
 
 
+@pytest.mark.parametrize("call", ["getattr(C(), 'run')()", "C().run()"])
+@pytest.mark.parametrize(
+    ("binding", "before", "unsafe"),
+    [
+        ("eval=len", "del eval", True),
+        ("eval=builtins.eval", "", False),
+        ("global eval; eval=builtins.eval", "", True),
+        ("global eval; eval=len", "del eval", False),
+    ],
+)
+def test_torch_package_method_skips_caller_locals(call: str, binding: str, before: str, unsafe: bool) -> None:
+    source = (
+        "import builtins\neval=len\nclass C:\n def run(self): return eval('1+1')\n"
+        f"def f():\n {binding}\n return {call}\n{before}\nf()\neval=len"
+    )
+    _assert_package_calls(source, {"eval"} if unsafe else set())
+
+
+@pytest.mark.parametrize("inner", ["def inner(): return cb('1+1')", "inner = (lambda: lambda: cb('1+1'))()"])
+def test_torch_package_method_callback_keeps_its_own_closure(inner: str) -> None:
+    source = (
+        "cb=len\nclass C:\n def run(self,fn): return fn()\n"
+        f"def f():\n cb=len\n {inner}\n cb=eval\n return C().run(inner)\nf()"
+    )
+    _assert_package_calls(source, {"eval"})
+
+
+def test_torch_package_method_callback_reads_pending_global_write() -> None:
+    source = (
+        "cb=len\nclass C:\n def run(self,fn):\n  global cb; cb=eval; ret=fn(); cb=len; return ret\n"
+        "def f():\n def inner(): return cb('1')\n return C().run(inner)\nf()"
+    )
+    _assert_package_calls(source, {"eval"})
+
+
+def test_torch_package_method_reads_globally_rebound_object() -> None:
+    source = (
+        "class A:\n def fn(self): return len\nclass B:\n def fn(self): return eval\ncb=A()\n"
+        "class C:\n def run(self): return cb.fn()('1')\n"
+        "def f():\n global cb; cb=B(); C().run(); cb=A()\nf()"
+    )
+    _assert_package_calls(source, {"eval"})
+
+
 def test_torch_package_stale_reflected_method_cannot_overwrite_a_live_callback() -> None:
     source = (
         "q=[eval]\nclass C:\n def run(self): q[0]=len\n"
@@ -4251,8 +4295,12 @@ def test_nested_torch_packages_share_outer_archive_budget(
         from modelaudit.scanners.pytorch_zip_scanner import PyTorchZipScanner
         from modelaudit.scanners.torchserve_mar_scanner import TorchServeMarScanner
 
-        scanner = {"mar": TorchServeMarScanner, "pt": PyTorchZipScanner, "keras": KerasZipScanner}[outer_type]
-        direct = scanner().scan(str(outer))
+        scanners: dict[str, type[BaseScanner]] = {
+            "mar": TorchServeMarScanner,
+            "pt": PyTorchZipScanner,
+            "keras": KerasZipScanner,
+        }
+        direct = scanners[outer_type]().scan(str(outer))
         assert not direct.success
         checks = direct.checks
     else:

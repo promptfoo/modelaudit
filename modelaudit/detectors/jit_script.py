@@ -497,6 +497,7 @@ def _stable_class_shadow(data: bytes) -> bool:
     bound: set[str] = set()
     reads: set[str] = set()
     cls = None
+    wrappers: set[str] = set()
     called = False
     for stmt in tree.body:
         if isinstance(stmt, ast.Assign) and isinstance(target := stmt.targets[0], ast.Name):
@@ -526,6 +527,36 @@ def _stable_class_shadow(data: bytes) -> bool:
                 if not reads or not reads <= bound or cls.name in bound | protected:
                     return False
                 protected.add(cls.name)
+            case ast.FunctionDef(
+                name=name,
+                args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], vararg=None, kwarg=None),
+                body=[*locals_, ast.Return(value=ast.Call() as call)],
+                decorator_list=[],
+                returns=None,
+            ) if cls is not None:
+                if (
+                    name in protected
+                    or name in bound
+                    or name.startswith("__")
+                    or bool(getattr(stmt, "type_params", ()))
+                ):
+                    return False
+                if _fresh_instance_method(cls, ast.Expr(value=call)) is None:
+                    return False
+                # Local name copies cannot change the method's global binding.
+                for local in locals_:
+                    match local:
+                        case ast.Assign(targets=[ast.Name(id=local_name)], value=ast.Name()) if local_name in reads:
+                            continue
+                        case _:
+                            return False
+                protected.add(name)
+                wrappers.add(name)
+            case (
+                ast.Expr(value=ast.Call(func=ast.Name(id=func), args=[], keywords=[]))
+                | ast.Assign(targets=[ast.Name()], value=ast.Call(func=ast.Name(id=func), args=[], keywords=[]))
+            ) if func in wrappers and reads <= bound:
+                called = True
             case _:
                 if cls is None or not reads <= bound or _fresh_instance_method(cls, stmt) is None:
                     return False

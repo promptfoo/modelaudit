@@ -75,6 +75,17 @@ def test_class_snippets_check_shadow_at_invocation(restore: bool) -> None:
     assert any(f.severity == "CRITICAL" for f in findings) != restore
 
 
+@pytest.mark.parametrize("prefix", ["", "del eval", "globals().pop('eval')"])
+def test_class_snippets_preserve_method_scope_in_simple_wrapper(prefix: str) -> None:
+    source = (
+        "saved=eval\neval=len\nclass Box:\n    def run(self): return eval('1+1')\n"
+        f"def f():\n    eval={'len' if prefix else 'saved'}\n    return getattr(Box(),'run')()\n"
+        f"{prefix}\nanswer=f()\neval=len"
+    )
+    findings = JITScriptDetector().scan_model(source.encode(), "pytorch", "model.pt")
+    assert any(f.severity == "CRITICAL" for f in findings) == bool(prefix)
+
+
 def test_alternative_callees_charge_nested_argument_work_before_replay(monkeypatch: pytest.MonkeyPatch) -> None:
     from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
 
