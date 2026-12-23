@@ -5934,12 +5934,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         writes = method in self._LIST_WRITES
         owner, args = node.func.value, node.args
         original = node
-        if args and self._is_builtin_helper(owner, "dict"):
+        descriptor = self._resolve_builtin_helper(owner) if args else None
+        if args and descriptor == "dict":
             owner, args = args[0], args[1:]
             node = ast.Call(func=node.func, args=args, keywords=node.keywords)
         elif args and (
-            (writes and self._is_builtin_helper(owner, "list"))
-            or (method == "__getitem__" and self._sequence_constructor(owner))
+            (writes and descriptor == "list") or (method == "__getitem__" and descriptor in {"list", "tuple"})
         ):
             owner, args = args[0], args[1:]
         if receiver is not None:
@@ -5947,7 +5947,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if receiver is None or isinstance(owner, ast.Name):
             owner = self._named_list(owner)
         if method == "__getitem__" and len(args) == 1 and not node.keywords:
-            descriptor = self._resolve_builtin_helper(node.func.value)
             if descriptor != "dict":
                 self._save_sequence_child(original, owner, args[0], descriptor)
             if descriptor in {"list", "tuple"}:
