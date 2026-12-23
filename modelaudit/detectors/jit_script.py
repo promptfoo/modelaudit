@@ -31,7 +31,6 @@ from modelaudit.detectors._jit_builtins import (
     _SEQUENCE_LIMIT_REASON,
     _UNRESOLVED_PROPERTY_REASON,
     _BuiltinWork,
-    _ClassInstanceBuiltinVisitor,
     _DangerousBuiltinCallVisitor,
     _visit_callable_defaults,
 )
@@ -13860,15 +13859,13 @@ class JITScriptDetector:
         if not exports:
             unused.update(call for call, name in assigned.items() if name not in reads)
         visitor = _DangerousBuiltinCallVisitor(set(DANGEROUS_BUILTINS), limits=limits, work=work)
-        visitor.package_closures = {}
+        visitor.package_has_peers = package_has_peers
         visitor.discarded_calls = unused
-        classes = _ClassInstanceBuiltinVisitor(visitor)
-        for analyze in (visitor.visit, classes.visit):
-            try:
-                analyze(tree)
-            except RecursionError:
-                limits.add(_SEQUENCE_LIMIT_REASON)
-        return visitor.findings | classes.findings
+        try:
+            visitor.visit(tree)
+        except RecursionError:
+            limits.add(_SEQUENCE_LIMIT_REASON)
+        return visitor.findings
 
     @staticmethod
     def _dangerous_builtin_calls_in_tree(
@@ -13877,14 +13874,12 @@ class JITScriptDetector:
         budgets = _BUILTIN_BUDGETS.get()
         work = None if budgets is None else budgets.probes if probe else budgets.analysis
         visitor = _DangerousBuiltinCallVisitor(set(DANGEROUS_BUILTINS), limits=limits, work=work)
-        class_visitor = _ClassInstanceBuiltinVisitor(visitor)
-        for analysis in (visitor, class_visitor):
-            try:
-                analysis.visit(tree)
-            except RecursionError:
-                if limits is not None:
-                    limits.add(_SEQUENCE_LIMIT_REASON)
-        return visitor.findings | class_visitor.findings
+        try:
+            visitor.visit(tree)
+        except RecursionError:
+            if limits is not None:
+                limits.add(_SEQUENCE_LIMIT_REASON)
+        return visitor.findings
 
     @staticmethod
     def _contextual_dangerous_builtin_sources(data: bytes, *, limits: set[str] | None = None) -> dict[str, str]:

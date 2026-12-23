@@ -15,6 +15,7 @@ import zipfile
 import zlib
 from collections.abc import Callable
 from pathlib import Path
+from textwrap import indent
 from typing import Any, ClassVar, cast
 
 import pytest
@@ -3845,6 +3846,14 @@ def _write_torch_package(path: Path, *modules: str, marker_root: str = "bundle")
     [
         ("if False:\n    class Box:\n        def run(self): return eval('1+1')", set()),
         ("if True:\n    class Box:\n        def run(self): return eval('1+1')", {"S104"}),
+        (
+            "eval = len\nclass C:\n @staticmethod\n def go(): return eval('1+1')\ndel eval; getattr(C(), 'go')()",
+            {"S104"},
+        ),
+        (
+            "builtins = len\nclass C:\n def go(self): return builtins.eval('1+1')\nimport builtins; [C()][0].go()",
+            {"S104"},
+        ),
         ("eval = len\nclass Box:\n    def run(self): return eval('x')", set()),
         ("if True:\n    eval = len\n    class Box:\n        def run(self): return eval('x')", set()),
         ("if True:\n    len = eval\n    class Box:\n        def run(self): return len('1+1')", {"S104"}),
@@ -3884,24 +3893,34 @@ def test_torch_package_python_aliases(tmp_path: Path, source: str, expected: set
     assert core.determine_exit_code(result) == (1 if expected else 0)
 
 
+def _torch_box(callback: str, default: str = "") -> str:
+    return (
+        f"class Box:\n{default}    def __init__(self): self.callback = {callback}\n"
+        "    def run(self): return self.callback('1+1')\n"
+    )
+
+
+def _assert_package_calls(source: str, expected: set[str], *, peers: bool = False) -> None:
+    limits: set[str] = set()
+    calls = high_risk_python_calls_in_source(source.encode(), builtin_limits=limits, package_has_peers=peers)
+    assert {(call.name, call.rule_code) for call in calls} == {(name, "S104") for name in expected}
+    assert not limits
+
+
 @pytest.mark.parametrize(
     ("before", "after", "dangerous"),
     [
         ("eval = len", "Box().run()", False),
         ("", "Box().run(); eval = len", True),
         ("eval = len", "del eval; Box().run()", True),
+        ("if globals().get('flag', False): eval = len", "Box().run()", True),
         ("eval = len", "from builtins import eval; Box().run()", True),
     ],
 )
 def test_torch_package_cross_method_call_in_module_context(
     tmp_path: Path, before: str, after: str, dangerous: bool
 ) -> None:
-    source = (
-        f"{before}\nclass Box:\n"
-        "    def __init__(self): self.callback = eval\n"
-        "    def run(self): return self.callback('1+1')\n"
-        f"{after}\n"
-    )
+    source = f"{before}\n{_torch_box('eval')}{after}"
     path = tmp_path / "bundle.pt"
     _write_torch_package(path, source)
     result = core.scan_model_directory_or_file(str(path), cache_enabled=False)
@@ -3920,18 +3939,8 @@ def test_torch_package_cross_method_call_in_module_context(
 def test_torch_package_factory_preserves_independent_cross_method_calls(
     callback: str, invocations: str, expected: set[str]
 ) -> None:
-    source = (
-        "def build(eval):\n"
-        "    class Box:\n"
-        f"        def __init__(self): self.callback = {callback}\n"
-        "        def run(self): return self.callback('1+1')\n"
-        "    return Box()\n"
-        f"{invocations}\n"
-    )
-    limits: set[str] = set()
-    calls = high_risk_python_calls_in_source(source.encode(), builtin_limits=limits)
-    assert {call.name for call in calls} == expected
-    assert not limits
+    source = f"def build(eval):\n{indent(_torch_box(callback), '    ')}    return Box()\n{invocations}"
+    _assert_package_calls(source, expected)
 
 
 @pytest.mark.parametrize(
@@ -3947,17 +3956,9 @@ def test_torch_package_factory_preserves_independent_cross_method_calls(
     ],
 )
 def test_torch_package_method_keeps_lookup_helper_binding(binding: str, lookup: str, expected: set[str]) -> None:
-    body = (
-        f"{binding}\nclass Box:\n"
-        f"    def __init__(self): self.callback = {lookup}\n"
-        "    def run(self): self.callback('1+1')\nBox().run()"
-    )
-    nested = "def factory():\n" + "\n".join(f"    {line}" for line in body.splitlines()) + "\nfactory()"
-    for program in (body, nested):
-        limits: set[str] = set()
-        calls = high_risk_python_calls_in_source(f"import builtins\n{program}".encode(), builtin_limits=limits)
-        assert {call.name for call in calls} == expected
-        assert not limits
+    body = f"{binding}\n{_torch_box(lookup)}Box().run()"
+    for program in (body, f"def factory():\n{indent(body, '    ')}\nfactory()"):
+        _assert_package_calls(f"import builtins\n{program}", expected)
 
 
 @pytest.mark.parametrize(
@@ -3972,24 +3973,21 @@ def test_torch_package_method_keeps_lookup_helper_binding(binding: str, lookup: 
     ],
 )
 def test_torch_package_postpones_only_annotations(statement: str, postponed_risk: bool) -> None:
-    for prefix, risk in (("", True), ("from __future__ import annotations\n", postponed_risk)):
-        limits: set[str] = set()
-        calls = high_risk_python_calls_in_source((prefix + statement).encode(), builtin_limits=limits)
-        assert {call.rule_code for call in calls} == ({"S104"} if risk else set())
-        assert not limits
+    _assert_package_calls(statement, {"eval"})
+    _assert_package_calls("from __future__ import annotations\n" + statement, {"eval"} if postponed_risk else set())
 
 
 def test_torch_package_factory_can_rebind_a_captured_builtin() -> None:
-    source = (
-        b"import builtins\ndef build():\n"
-        b"    eval = len\n    class Box:\n"
-        b"        def __init__(self): self.callback = eval\n"
-        b"        def run(self): return self.callback('1+1')\n"
-        b"    eval = builtins.eval\n    return Box()\nbuild().run()"
+    _assert_package_calls(
+        "eval = len\ndef build(text):\n class Box:\n  def run(self): return eval(text)\n"
+        " return Box()\nbox = build('1+1'); del eval; box.run()",
+        {"eval"},
     )
-    limits: set[str] = set()
-    assert {call.name for call in high_risk_python_calls_in_source(source, builtin_limits=limits)} == {"eval"}
-    assert not limits
+    body = f"eval = len\n{_torch_box('eval')}eval = builtins.eval\nreturn Box()"
+    _assert_package_calls(f"import builtins\ndef build():\n{indent(body, '    ')}\nbuild().run()", {"eval"})
+    _assert_package_calls(
+        f"eval=len\nclass Outer:\n{indent(_torch_box('eval'), '    ')}del eval; Outer.Box().run()", {"eval"}
+    )
 
 
 @pytest.mark.parametrize("definition", ["class Box:", "def factory():"])
@@ -4041,11 +4039,9 @@ def test_torch_package_callbacks_require_possible_invocation(tmp_path: Path, cal
     ],
 )
 def test_torch_package_reduce_requires_an_accumulator_and_an_item(arguments: str, risk: bool) -> None:
-    limits: set[str] = set()
-    source = f"from functools import reduce; answer = reduce(eval, {arguments})"
-    calls = high_risk_python_calls_in_source(source.encode(), builtin_limits=limits)
-    assert {call.rule_code for call in calls} == ({"S104"} if risk else set())
-    assert not limits
+    _assert_package_calls(
+        f"from functools import reduce; answer = reduce(eval, {arguments})", {"eval"} if risk else set()
+    )
 
 
 @pytest.mark.parametrize("method_last", [True, False])
@@ -4054,10 +4050,30 @@ def test_torch_package_class_attributes_follow_definition_order(method_last: boo
     alias = "    callback = eval\n"
     body = alias + method if method_last else method + alias
     source = f"class Box:\n{body}    def run(self): return self.callback('1+1')\nBox().run()"
-    limits: set[str] = set()
-    calls = high_risk_python_calls_in_source(source.encode(), builtin_limits=limits)
-    assert {call.rule_code for call in calls} == (set() if method_last else {"S104"})
-    assert not limits
+    _assert_package_calls(source, set() if method_last else {"eval"})
+
+
+@pytest.mark.parametrize(
+    ("tail", "unsafe"),
+    [
+        ("answer = Box().run()", False),
+        ("object.__new__(Box).run()", True),
+        ("Box().run(); object.__new__(Box).run()", True),
+        ("    def __setstate__(self, state): self.run()\nBox().run()", True),
+        ("    def __setattr__(self, key, value): pass\nBox().run()", True),
+        ("Box.callback('1+1')", True),
+        ("    def run(self): return self.__class__.callback('1+1')\nBox().run()", True),
+    ],
+)
+def test_torch_package_initializer_shadows_only_fresh_instances(tail: str, unsafe: bool) -> None:
+    from modelaudit.detectors.jit_script import JITScriptDetector
+
+    source = _torch_box("len", "    callback = eval\n") + tail
+    _assert_package_calls(source, {"eval"} if unsafe else set())
+    findings = JITScriptDetector().scan_model(source.encode(), "pytorch")
+    assert any(f.builtin == "eval" for f in findings) is unsafe
+    if not unsafe:
+        _assert_package_calls(source, {"eval"}, peers=True)
 
 
 def test_torch_package_imported_iterator_can_be_consumed(tmp_path: Path) -> None:
