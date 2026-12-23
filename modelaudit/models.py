@@ -801,6 +801,26 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
 
         self._add_scanner_name(scan_result.scanner_name)
 
+    def enforce_deadline(self, deadline: float) -> None:
+        """Cover finalization and work performed outside individual scanners."""
+        if time.monotonic() < deadline:
+            return
+        self.success = False
+        self.has_errors = True
+        self.content_hash = None
+        if not any(issue.details.get("scan_outcome_reason") == "scan_timeout" for issue in self.issues):
+            self.issues.append(
+                Issue(
+                    severity=IssueSeverity.INFO,
+                    message="Scan timed out before all results were finalized",
+                    details={
+                        "analysis_incomplete": True,
+                        "operational_error": True,
+                        "scan_outcome_reason": "scan_timeout",
+                    },
+                )
+            )
+
     def finalize_statistics(self) -> None:
         """Calculate final statistics after all scan results are aggregated."""
         self.duration = time.time() - self.start_time

@@ -435,6 +435,7 @@ def _lookup_or_scan(file_path: str, cache_config: CacheConfiguration, scan: Call
     """Hold the identity from lookup through a miss scan and any conditional write."""
     from ...cache import get_cache_manager
     from ...cache.cache_policy import should_cache_scan_result
+    from ...scanner_results import SCAN_DEADLINE
 
     manager = get_cache_manager(cache_config.cache_dir, enabled=True)
     if manager.cache is None:
@@ -463,7 +464,7 @@ def _lookup_or_scan(file_path: str, cache_config: CacheConfiguration, scan: Call
             if not isinstance(payload, dict):
                 logger.debug(f"Skipping cache store for known uncacheable result from {os.path.basename(file_path)}")
                 return payload
-            if should_cache_scan_result(payload):
+            if should_cache_scan_result(payload) and time.monotonic() < SCAN_DEADLINE.get():
                 manager.store_result(
                     file_path,
                     payload,
