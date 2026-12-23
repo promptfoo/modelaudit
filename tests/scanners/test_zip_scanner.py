@@ -4093,6 +4093,32 @@ def test_torch_package_unresolved_call_during_temporary_global(tmp_path: Path, d
     assert any("jit_unresolved_method" in check.details.get("reasons", []) for check in result.checks) is uncertain
 
 
+@pytest.mark.parametrize("expose", ["from builtins import getattr", "del getattr"])
+def test_torch_package_temporary_resolver_can_expose_a_builtin(expose: str) -> None:
+    source = (
+        "import builtins\ngetattr=lambda obj,key:len\nclass C:\n"
+        " def run(self):return getattr(builtins,'eval')('1+1')\n"
+        f"{expose}\nvars(C)['run'](C())\nfrom builtins import getattr\ngetattr=lambda obj,key:len"
+    )
+    limits: set[str] = set()
+    high_risk_python_calls_in_source(source.encode(), builtin_limits=limits)
+    assert limits == {"jit_unresolved_method"}
+    _assert_package_calls(source.replace("vars(C)['run'](C())", "vars(C)['run']"), set())
+    _assert_package_calls(source.replace("'eval'", "'len'").rsplit("\n", 1)[0], set())
+
+
+def test_torch_package_conditional_resolver_survives_branch_merge() -> None:
+    source = (
+        "import builtins\ngetattr=lambda obj,key:len\nclass C:\n"
+        " def run(self):return getattr(builtins,'eval')('1+1')\n"
+        "if globals().get('flag', True): from builtins import getattr\nelse: getattr=lambda obj,key:len\n"
+        "vars(C)['run'](C())\ngetattr=lambda obj,key:len"
+    )
+    limits: set[str] = set()
+    high_risk_python_calls_in_source(source.encode(), builtin_limits=limits)
+    assert limits == {"jit_unresolved_method"}
+
+
 @pytest.mark.parametrize("call", ["getattr(C(), 'run')()", "C().run()"])
 @pytest.mark.parametrize(
     ("binding", "before", "unsafe"),

@@ -39,6 +39,8 @@ _ScopeKey = TypeVar("_ScopeKey")
 _Method = ast.FunctionDef | ast.AsyncFunctionDef
 _BUILTINS_MODULE_NAMES = frozenset({"builtins", "__builtin__", "__builtins__"})
 _PYTHON_BUILTIN_NAMES = frozenset(dir(builtins))
+_CALLBACK_BUILTINS = frozenset({"filter", "map", "max", "min", "sorted"})
+_BUILTIN_RESOLVERS = frozenset({"getattr", "vars", "globals", "locals", "object", "next", "iter", "staticmethod"})
 _AMBIGUOUS_CLASS = -1
 
 
@@ -46,6 +48,7 @@ class _LateWrite(NamedTuple):
     classes: int
     calls: int
     uncertain_classes: int
+    resolver: str | frozenset[str] | None
 
 
 class _LateClass(NamedTuple):
@@ -729,7 +732,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if not isinstance(node, ast.Name):
             return None
         helper = self._resolve_builtin_helper(node)
-        if helper in {"filter", "map", "max", "min", "sorted"}:
+        if helper in _CALLBACK_BUILTINS:
             return helper
         return self._lookup_callback_invoker(node.id)
 
@@ -3234,36 +3237,47 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         defined: bool = True,
         scope_index: int = -1,
     ) -> None:
-        # Methods and helpers can mutate the same factory cell after it escapes.
-        if self._nonlocal_names and name in self._nonlocal_names.get(scope_index % len(self.scope_kinds), ()):
+        scope = scope_index % len(self.scope_kinds)
+        classes = self._late_methods.get(scope)
+        nonlocal_write = name in self._nonlocal_names.get(scope, ())
+        if classes or nonlocal_write:
+            # Removing a module shadow exposes the implicit builtin again.
+            helper = name if not defined and scope == 0 else builtin_helper
+            resolver: str | frozenset[str] | None = builtin or resolver_marker or callback_invoker or operator_helper
+            if builtins_module:
+                resolver = "builtins"
+            elif helper in self.dangerous_builtins or helper in _BUILTIN_RESOLVERS or helper in _CALLBACK_BUILTINS:
+                resolver = helper
+            elif constant_strings:
+                resolver = frozenset(self.dangerous_builtins & constant_strings) or resolver
             slots = container_aliases or {}
-            if (
-                builtin
-                or builtins_module
-                or resolver_marker
-                or callback_invoker
-                or operator_helper
-                or builtin_helper in {"getattr", "vars", "globals", "locals", "object", "next", "iter", "staticmethod"}
-                or (constant_strings and not self.dangerous_builtins.isdisjoint(constant_strings))
+            if nonlocal_write and (
+                resolver
                 or (self._reserve_index_work(len(slots)) and not self.dangerous_builtins.isdisjoint(slots.values()))
             ):
-                for i in range(scope_index % len(self.scope_kinds) - 1, 0, -1):
+                for i in range(scope - 1, 0, -1):
                     if self.scope_kinds[i] == "function" and name in self.alias_scopes[i]:
                         self._changed_cells.setdefault(i, set()).add(name)
                         break
-        if self._late_methods:
-            scope = scope_index % len(self.scope_kinds)
-            if classes := self._late_methods.get(scope):
+            if classes:
                 writes = self._late_writes.setdefault(scope, {})
                 previous = writes.get(name)
                 uncertain = previous.uncertain_classes if previous else 0
-                if previous and previous.calls != self._unknown_calls:
-                    # Final replay loses an intermediate binding. Only classes
-                    # already defined at the earlier write could have observed it.
-                    old = self.alias_scopes[scope].get(name, name if scope == 0 else None)
-                    if old in self.dangerous_builtins:
+                calls = self._unknown_calls
+                # Branch merging unions markers, even if its last write was harmless.
+                risk = f"<resolver:{name}>"
+                markers = self.builtins_module_aliases[scope]
+                if previous and previous.calls != calls and risk in markers:
+                    if resolver and resolver == previous.resolver:
+                        calls = previous.calls
+                    else:
+                        # Final replay cannot observe the binding lost at this write.
                         uncertain = previous.classes
-                writes[name] = _LateWrite(len(classes), self._unknown_calls, uncertain)
+                if resolver:
+                    markers.add(risk)
+                else:
+                    markers.discard(risk)
+                writes[name] = _LateWrite(len(classes), calls, uncertain, resolver)
         self.alias_scopes[scope_index][name] = builtin
         self.container_alias_scopes[scope_index][name] = container_aliases if container_aliases is not None else {}
         self.container_function_scopes[scope_index][name] = container_functions or {}
@@ -4434,7 +4448,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 else:
                     local_name = alias.asname or alias.name
                     helper = self._builtin_name_helper(alias.name)
-                    callback_invoker = alias.name if alias.name in {"filter", "map", "max", "min", "sorted"} else None
+                    callback_invoker = alias.name if alias.name in _CALLBACK_BUILTINS else None
                     self._bind_name(
                         local_name,
                         alias.name if alias.name in self.dangerous_builtins else None,
