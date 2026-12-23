@@ -4470,6 +4470,25 @@ def test_torch_package_guards_external_method_writes(source: str) -> None:
     assert any(call.name == "eval" for call in calls) or "jit_unresolved_method" in limits
 
 
+@pytest.mark.parametrize(
+    "remove", ["globals().pop('eval')", "ns=globals(); del ns['eval']", "remove=globals().pop; remove('eval')"]
+)
+def test_torch_package_namespace_removal_reveals_builtin(remove: str) -> None:
+    source = "eval=len\nclass C:\n def run(self):return eval('1+1')\n{}\n[C()][0].run()"
+    _assert_package_calls(source.format("globals().pop('unused', None)"), set())
+    limits: set[str] = set()
+    calls = high_risk_python_calls_in_source(source.format(remove).encode(), builtin_limits=limits)
+    assert any(call.name == "eval" for call in calls) or "jit_unresolved_method" in limits
+
+
+def test_torch_package_namespace_size_and_truth_do_not_escape_to_peers() -> None:
+    _assert_package_calls("class C:\n def count(self):return len(vars(self)) or bool(self.__dict__)", set(), peers=True)
+    for source in ("def count(len): return len(vars(peer))", "len(vars(peer).pop('eval'))"):
+        limits: set[str] = set()
+        high_risk_python_calls_in_source(source.encode(), builtin_limits=limits, package_has_peers=True)
+        assert "jit_unresolved_method" in limits
+
+
 def test_torch_package_method_can_expose_a_global_temporarily() -> None:
     source = (
         "eval=len\nclass C:\n"

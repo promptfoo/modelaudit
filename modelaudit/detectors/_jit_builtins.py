@@ -473,6 +473,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._method_globals: dict[ast.AST, set[str]] = {}
         self.discarded_calls: set[ast.Call] = set()
         self.package_has_peers = False
+        self._readonly_peer: ast.expr | None = None
         self._module: ast.Module | None = None
         self._method_aliases: dict[_Method, dict[tuple[str, ...], str]] = {}
         self._reachable_functions: set[str] = set()
@@ -3502,6 +3503,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # namespace. Per-module replay cannot see the new binding.
         if (
             self.package_has_peers
+            and owner is not self._readonly_peer
             and self.limits is not None
             and not (self._is_class_name(owner) or self._plain_instance(owner))
         ):
@@ -4992,7 +4994,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 match body:
                     case [
                         ast.Global() | ast.Nonlocal(),
-                        ast.Assign(targets=[ast.Name()], value=ast.Name(id=helper)),
+                        ast.Assign(targets=[ast.Name()], value=ast.Name(id=helper))
+                        | ast.ImportFrom(module="builtins", level=0, names=[ast.alias(name=helper)]),
                     ]:
                         self._fixed_writes[id(node)] = helper
                     case [
@@ -5794,6 +5797,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._nonlocal_names.pop(scope, None)
         changed_cells = self._changed_cells.pop(scope, set())
         if not scope:
+            changed_cells.update(
+                name for name in self._method_uses & self.dangerous_builtins if self._global_rebound(name)
+            )
             # A surviving writer can also be reached reflectively, without a
             # load of its name. Overwritten, unread declarations do not count.
             for fid, exposed in self._function_exposures.items():
@@ -7585,6 +7591,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if isinstance(owner, ast.Name) and f"<namespace:{owner.id}>" not in self.defined_names[0]:
             return False
         builtins = self._is_builtins_namespace(owner)
+        if not builtins and value is None and name in _PYTHON_BUILTIN_NAMES:
+            self._remove_name_binding(name)
+            return True
         if not builtins and value and name not in self._NAMESPACE_DESCRIPTORS:
             instance = value.identity in self._instance_identities and bool(value.methods)
             if (instance or self._module_receiver(name)) and not value.binding[0]:
@@ -7607,10 +7616,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 return False
             name = f"<builtins.{name}>"
         if value is None:
-            if name != "property":
-                return False
-            self._remove_name_binding(name)  # Removing a module shadow exposes the builtin again.
-            return True
+            return False
         if value.binding[6] == "property":
             self._bind_name(name, None, builtin_helper="property")
             return True
@@ -7998,6 +8004,21 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     and argument is not owner_argument
                 ):
                     self._visit_argument_key(argument)
+                elif (
+                    self.package_has_peers
+                    and len(node.args) == 1
+                    and self._resolve_builtin_helper(node.func) in {"len", "bool"}
+                ):
+                    # A size or truth test consumes the namespace without
+                    # exposing it. Keep all nested evaluations and writes.
+                    previous = self._readonly_peer
+                    match argument:
+                        case ast.Call(func=access, args=[owner]) if self._is_builtin_helper(access, "vars"):
+                            self._readonly_peer = owner
+                        case ast.Attribute(attr="__dict__", value=owner):
+                            self._readonly_peer = owner
+                    self.visit(argument)
+                    self._readonly_peer = previous
                 elif mapping_write and argument is not owner_argument:
                     self._visit_mapping_argument(argument)
                 else:
