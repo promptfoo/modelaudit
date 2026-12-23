@@ -184,7 +184,6 @@ def test_cli_generic_prefix_and_competing_checkpoint(tmp_path: Path) -> None:
 
 
 def test_cli_comment_directory_cannot_substitute_equal_count_members(tmp_path: Path) -> None:
-    zip_scanner = pytest.importorskip("modelaudit.scanners.zip_scanner")
     path = tmp_path / "checkpoint.docx"
     data = bytearray(_checkpoint(_DANGEROUS))
     directory = data[data.index(b"PK\x01\x02") : -22]
@@ -194,9 +193,10 @@ def test_cli_comment_directory_cannot_substitute_equal_count_members(tmp_path: P
     path.write_bytes(data + directory.replace(b"data.pkl", b"data.txt") + end)
     with zipfile.ZipFile(path) as archive:
         assert archive.namelist() == ["m/data.txt", "m/version"]
+    _assert_rejected(path, "local header")
+    zip_scanner = pytest.importorskip("modelaudit.scanners.zip_scanner")
     with pytest.raises(zip_scanner.ZipPreflightRejected), zip_scanner.open_preflighted_zip(path):
         pass
-    _assert_rejected(path, "local header")
 
 
 def test_zip64_cannot_override_conflicting_directory_offset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -328,15 +328,15 @@ def _competing_directories() -> bytes:
 
 @pytest.mark.parametrize("suffix", [".zip", ".pt", ".docx"])
 def test_cli_rejects_competing_single_end_record(tmp_path: Path, suffix: str) -> None:
-    zip_scanner = pytest.importorskip("modelaudit.scanners.zip_scanner")
-    filtering = pytest.importorskip("modelaudit.utils.file.filtering")
     path = tmp_path / ("checkpoint" + suffix)
     path.write_bytes(_competing_directories())
+    _assert_rejected(path, "offsets")
+    zip_scanner = pytest.importorskip("modelaudit.scanners.zip_scanner")
+    filtering = pytest.importorskip("modelaudit.utils.file.filtering")
     assert not filtering.should_skip_file(str(path))
     with pytest.raises(zip_scanner.ZipPreflightRejected), zip_scanner.open_preflighted_zip(path):
         pass
     assert not zip_scanner.ZipScanner().scan(str(path)).success
-    _assert_rejected(path, "offsets")
     cli = pytest.importorskip("modelaudit.cli").cli
     runner = pytest.importorskip("click.testing").CliRunner()
     result = runner.invoke(cli, ["scan", "--no-cache", "--format", "json", str(path)])
@@ -847,3 +847,36 @@ def test_control_limit_does_not_exempt_checkpoint(tmp_path: Path) -> None:
     path = tmp_path / "checkpoint.pkl"
     path.write_bytes(b"V" + b"x" * 262144 + b"\n0B" + len(archive).to_bytes(4, "little") + archive + b".")
     _assert_rejected(path, "Conflicting checkpoint ZIP offsets")
+
+
+def test_layout_rejects_empty_parsed_name() -> None:
+    from modelaudit_picklescan.api import _validate_zip_layout
+
+    entry = zipfile.ZipInfo("")
+    entry.header_offset = 0
+    with pytest.raises(zipfile.BadZipFile, match="member name"):
+        _validate_zip_layout(io.BytesIO(), [entry], 1, 30, float("inf"), 0, set())
+
+
+def test_alias_collision_checks_both_spellings() -> None:
+    from modelaudit_picklescan.zip_reader import has_name_collision
+
+    label = zipfile.ZipInfo("cafe.txt")
+    label.filename = "café.txt"
+    assert has_name_collision([label, zipfile.ZipInfo("cafe.txt")])
+    assert has_name_collision([zipfile.ZipInfo("café.txt"), label])
+    assert not has_name_collision([label, zipfile.ZipInfo("x"), zipfile.ZipInfo("x")])
+
+
+def test_descriptor_signature_can_also_be_the_crc() -> None:
+    from modelaudit_picklescan.zip_reader import descriptor_ends
+
+    signature = b"PK\x07\x08"
+    crc = int.from_bytes(signature, "little")
+    assert descriptor_ends(signature * 4, 100, (crc, crc, crc), wide=False) == {112, 116}
+    expected = (crc, 1 << 32, 9)
+    payload = struct.pack("<IQQ", *expected)
+    assert descriptor_ends(payload, 100, expected, wide=False) == set()
+    assert descriptor_ends(payload, 100, expected, wide=True) == {120}
+    assert descriptor_ends(signature + payload, 100, expected, wide=True) == {124}
+    assert descriptor_ends(payload[:-1], 100, expected, wide=True) == set()

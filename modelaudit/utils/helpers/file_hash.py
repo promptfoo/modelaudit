@@ -2,7 +2,10 @@
 
 import hashlib
 import logging
+import time
 from pathlib import Path
+
+from modelaudit.scanner_results import SCAN_DEADLINE
 
 logger = logging.getLogger("modelaudit")
 
@@ -30,11 +33,14 @@ def compute_sha256_hash(file_path: Path | str, chunk_size: int = 8192) -> str:
     if not file_path.is_file():
         raise ValueError(f"Path is not a file: {file_path}")
 
+    deadline = SCAN_DEADLINE.get()
     sha256 = hashlib.sha256()
 
     try:
         with open(file_path, "rb") as f:
             while True:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("File hashing timed out")
                 chunk = f.read(chunk_size)
                 if not chunk:
                     break

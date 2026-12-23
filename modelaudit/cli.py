@@ -3819,12 +3819,13 @@ def scan_command(
         )
         return text, determine_exit_code(audit_result)
 
-    if not dry_run:
+    expired = not dry_run and time.monotonic() >= scan_deadline
+    if expired:
         audit_result.enforce_deadline(scan_deadline)
     output_text, exit_code = render()
     # Serialization and coverage assessment can themselves exhaust the
     # budget. Never emit a stale clean report when either finished late.
-    if not dry_run and time.monotonic() >= scan_deadline:
+    if not dry_run and not expired and time.monotonic() >= scan_deadline:
         audit_result.enforce_deadline(scan_deadline)
         output_text, exit_code = render()
     _emit_scan_output(

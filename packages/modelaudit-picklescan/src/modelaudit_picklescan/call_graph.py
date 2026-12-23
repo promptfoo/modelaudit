@@ -151,7 +151,7 @@ _MAX_HOOK_IDENTITY_ITEMS = 16
 _MAX_HOOK_IDENTITY_DEPTH = 4
 _UNREUSABLE_HOOK_STATE_IDENTITY = "<unreusable-hook-state>"
 _MAX_BYTECODE_CACHE_BYTES = 4 * _MAX_SOURCE_BYTES
-_MAX_FINALLY_EXPANSION = 64 * 1024
+_MAX_FINALLY_EXPANSION = _source_parser.MAX_FINALLY_EXPANSION
 _MAX_BYTECODE_CACHE_DIRECTORY_BYTES = 64 * 1024
 _MAX_BYTECODE_CACHE_DIRECTORY_ENTRIES = 256
 _BYTECODE_CACHE_OPTIMIZATIONS = (("", 0), ("1", 1), ("2", 2))
@@ -1329,12 +1329,7 @@ def _isolated_source_analysis() -> Iterator[None]:
         raise SyntaxError("isolated source analysis failed") from error
 
 
-def _compiler_helpers_unneeded(source: str) -> bool:
-    # CPython may import _pylong on long decimal literals if the usual
-    # integer conversion bound has been relaxed.
-    digits = sys.get_int_max_str_digits()
-    return source.isascii() and "\\N" not in source and (len(source) <= 4300 or 0 < digits <= 4300)
-
+_compiler_helpers_unneeded = _source_parser.compiler_helpers_unneeded
 
 _SOURCE_WORK_LIMIT = 128 << 20
 
@@ -1363,6 +1358,8 @@ def _parse_source(source: str, filename: str) -> ast.Module:
     if _compiler_helpers_unneeded(source):
         path = Path(filename).resolve()
         if any(path.is_relative_to(root) for root in (*_TRUSTED_STDLIB_PATHS, *_TRUSTED_SITE_PACKAGE_PATHS)):
+            with _isolated_source_analysis():
+                _source_parser.check_source_size(source)
             return ast.parse(source, filename=filename)
     with _isolated_source_analysis():
         return _source_parser.parse(source, filename)
@@ -7965,53 +7962,8 @@ def _module_deleted_export_names(nodes: Iterable[ast.stmt]) -> frozenset[str]:
 def _excessive_finally_expansion(source: str, source_path: Path = Path("<unknown>")) -> bool:
     if "finally" not in source:
         return False
-    remaining = _MAX_FINALLY_EXPANSION
-    lines = source.encode().splitlines()
-    # Repeated compiler warnings can quote a whole decoded source line.
-    base_cost = 1 + max(map(len, lines), default=0) // 1024
-
-    def count(node: ast.AST) -> tuple[int, int, int]:
-        nonlocal remaining
-        size = base_cost
-        returns = int(isinstance(node, ast.Return))
-        jumps = int(isinstance(node, ast.Break | ast.Continue))
-        final_size = final_returns = final_jumps = 0
-        for field_name, value in ast.iter_fields(node):
-            for child in value if isinstance(value, list) else (value,):
-                if not isinstance(child, ast.AST):
-                    # One node can contain many import components or nonlocal names.
-                    if isinstance(child, str | bytes):
-                        size += len(child)
-                    elif isinstance(child, int):
-                        size += child.bit_length() // 8
-                    continue
-                child_size, child_returns, child_jumps = count(child)
-                if remaining < 0:
-                    return 0, 0, 0
-                if field_name == "finalbody":
-                    final_size += child_size
-                    final_returns += child_returns
-                    final_jumps += child_jumps
-                    continue
-                size += child_size
-                returns += child_returns
-                # A loop consumes its body's jumps, but not jumps from its else clause.
-                if field_name != "body" or not isinstance(node, ast.For | ast.AsyncFor | ast.While):
-                    jumps += child_jumps
-        # CPython emits the finalizer on normal and exceptional paths and
-        # can inline it at each early exit. Nested copies multiply.
-        if final_size:
-            copies = 2 + returns + jumps
-            remaining -= (copies - 1) * final_size
-            size += copies * final_size
-            returns += copies * final_returns
-            jumps += copies * final_jumps
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-            returns = jumps = 0
-        return size, returns, jumps
-
-    count(ast.Module(body=list(_module_body(source, source_path)), type_ignores=[]))
-    return remaining < 0
+    tree = ast.Module(body=list(_module_body(source, source_path)), type_ignores=[])
+    return _source_parser.excessive_finally_expansion(source, tree, _MAX_FINALLY_EXPANSION)
 
 
 def _source_has_importable_untrusted_cache(source_path: Path, source: str) -> bool:

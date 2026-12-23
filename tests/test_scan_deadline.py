@@ -230,6 +230,8 @@ def test_streaming_passes_absolute_deadline_to_child(tmp_path: Path) -> None:
 
 
 def test_cli_time_spent_in_discovery_counts(tmp_path: Path) -> None:
+    from modelaudit.cli import _format_scan_output
+
     path = tmp_path / "clean.pkl"
     path.write_bytes(b"N.")
     start = time.monotonic()
@@ -240,10 +242,14 @@ def test_cli_time_spent_in_discovery_counts(tmp_path: Path) -> None:
             clock.monotonic.return_value += 61
             return list(paths)
 
-        with patch("modelaudit.cli._resolve_scan_paths", resolve):
+        with (
+            patch("modelaudit.cli._resolve_scan_paths", resolve),
+            patch("modelaudit.cli._format_scan_output", wraps=_format_scan_output) as render,
+        ):
             result = CliRunner().invoke(cli, ["scan", str(path), "--format", "json", "--timeout", "60"])
     assert result.exit_code == 2
     assert json.loads(result.stdout)["incomplete_coverage"]
+    assert render.call_count == 1
     assert any(i["details"].get("skipped_inputs") == 1 for i in json.loads(result.stdout)["issues"])
 
 
@@ -326,3 +332,33 @@ def test_late_cache_miss_does_not_publish_a_success(tmp_path: Path) -> None:
     _lookup_or_scan(str(artifact), config, complete)
     _lookup_or_scan(str(artifact), config, complete)
     assert calls == 2
+
+
+def test_zero_budget_does_not_start_stream() -> None:
+    from collections.abc import Iterator
+
+    from modelaudit.core import scan_model_streaming
+
+    pulls = []
+
+    def files() -> Iterator[tuple[Path, bool]]:
+        pulls.append(True)
+        yield Path("unexpected-input.pkl"), False
+
+    result = scan_model_streaming(file_generator=files(), timeout=0)
+    assert not pulls
+    assert not result.success and result.has_errors
+
+
+def test_hash_uses_monotonic_deadline(tmp_path: Path) -> None:
+    import hashlib
+
+    from modelaudit.core import _calculate_file_hash
+
+    path = tmp_path / "model.bin"
+    path.write_bytes(b"sample")
+    with patch("modelaudit.core.time", wraps=time) as clock:
+        clock.time.return_value = 2**32
+        clock.monotonic.return_value = 11
+        assert _calculate_file_hash(str(path), deadline=12) == hashlib.sha256(b"sample").hexdigest()
+        clock.time.assert_not_called()

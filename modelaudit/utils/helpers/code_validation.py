@@ -3,7 +3,7 @@
 import ast
 import logging
 
-from modelaudit.utils.helpers.model_text import ParserUnavailable, parse_model_text
+from modelaudit.utils.helpers.model_text import ParserUnavailable, parse_model_text, validate_model_text
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -25,7 +25,7 @@ def validate_python_syntax(code: str, filename: str = "<string>") -> tuple[bool,
         return False, "Empty or invalid code string"
 
     try:
-        parse_model_text(code, validate=True, filename=filename)
+        validate_model_text(code, filename)
         return True, None
 
     except ParserUnavailable:

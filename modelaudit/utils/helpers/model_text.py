@@ -1,9 +1,9 @@
 """Parse model text without importing compiler helpers from the caller's project."""
 
 import ast
-import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
@@ -39,6 +39,17 @@ _budget: ContextVar[_Budget | None] = ContextVar("model_text_budget", default=No
 _P = ParamSpec("_P")
 
 
+@contextmanager
+def _session(timeout: float) -> Iterator[_Budget]:
+    budget = _Budget(time.monotonic() + timeout)
+    token = _budget.set(budget)
+    try:
+        yield budget
+    finally:
+        _budget.reset(token)
+        budget.close()
+
+
 def bounded_parsing(scan: Callable[_P, ScanResult]) -> Callable[_P, ScanResult]:
     """Share a worker allowance and deadline within a parent scan."""
 
@@ -47,9 +58,7 @@ def bounded_parsing(scan: Callable[_P, ScanResult]) -> Callable[_P, ScanResult]:
         if _budget.get() is not None:
             return scan(*args, **kwargs)
         timeout = kwargs.get("timeout") or getattr(args[0], "timeout", 10)
-        budget = _Budget(time.monotonic() + (timeout if isinstance(timeout, (int, float)) else 10))
-        token = _budget.set(budget)
-        try:
+        with _session(timeout if isinstance(timeout, (int, float)) else 10) as budget:
             result = scan(*args, **kwargs)
             if budget.unavailable:
                 reason = "isolated_model_parser_unavailable"
@@ -63,9 +72,6 @@ def bounded_parsing(scan: Callable[_P, ScanResult]) -> Callable[_P, ScanResult]:
                 )
                 result.finish(success=False)
             return result
-        finally:
-            _budget.reset(token)
-            budget.close()
 
     return run
 
@@ -81,16 +87,11 @@ def bounded_detector(incomplete: Callable[[], _T]) -> Callable[[Callable[_P, lis
         def run(*args: _P.args, **kwargs: _P.kwargs) -> list[_T]:
             if _budget.get() is not None:
                 return scan(*args, **kwargs)
-            budget = _Budget(time.monotonic() + 10)
-            token = _budget.set(budget)
-            try:
+            with _session(10) as budget:
                 findings = scan(*args, **kwargs)
                 if budget.unavailable:
                     findings.append(incomplete())
                 return findings
-            finally:
-                _budget.reset(token)
-                budget.close()
 
         return run
 
@@ -98,33 +99,53 @@ def bounded_detector(incomplete: Callable[[], _T]) -> Callable[[Callable[_P, lis
 
 
 def parse_model_text(text: str, *, validate: bool = False, filename: str = "<model text>") -> ast.Module:
-    digits = sys.get_int_max_str_digits()
-    if text.isascii() and "\\N" not in text and (len(text) <= 4300 or 0 < digits <= 4300):
-        tree = ast.parse(text, filename=filename)
-        if validate:
-            compile(tree, filename, "exec", dont_inherit=True)
-        return tree
-    budget = _budget.get() or _Budget(time.monotonic() + 10)
-    if budget.unavailable or not budget.remaining or time.monotonic() >= budget.deadline:
-        budget.unavailable = True
-        raise ParserUnavailable("source inspection budget exhausted")
-    budget.remaining -= 1
+    tree = _inspect(text, filename, validate=validate, tree_needed=True)
+    assert tree is not None
+    return tree
+
+
+def validate_model_text(text: str, filename: str) -> None:
+    """Check syntax without copying a tree out of the worker."""
+    _inspect(text, filename, validate=True, tree_needed=False)
+
+
+def _inspect(text: str, filename: str, *, validate: bool, tree_needed: bool) -> ast.Module | None:
+    active = _budget.get()
+    budget = active or _Budget(time.monotonic() + 10)
     try:
         from modelaudit_picklescan import companion
     except ImportError as exc:
         budget.unavailable = True
         raise ParserUnavailable("isolated parser unavailable") from exc
     try:
-        if _budget.get() is None:
+        if companion.compiler_helpers_unneeded(text):
+            if not tree_needed:
+                companion.validate_local(text, filename)
+                return None
+            companion.check_source_size(text)
+            tree = ast.parse(text, filename=filename)
+            if validate:
+                companion.validate_local(text, filename, tree)
+            return tree
+        if budget.unavailable or not budget.remaining or time.monotonic() >= budget.deadline:
+            raise TimeoutError("source inspection budget exhausted")
+        budget.remaining -= 1
+        if active is None:
+            if not tree_needed:
+                companion.validate_once(text, filename, deadline=budget.deadline)
+                return None
             return companion.parse_once(text, filename, validate=validate, deadline=budget.deadline)
         if budget.worker is None:
             budget.worker = companion.TextParser(budget.deadline)
+        if not tree_needed:
+            budget.worker.validate(text, filename)
+            return None
         return budget.worker.parse(text, filename, validate=validate)
-    except companion.InvalidSource:
+    except SyntaxError:
         raise
     except Exception as exc:
         budget.unavailable = True
-        raise ParserUnavailable("isolated parser failed") from exc
+        raise ParserUnavailable("model text inspection failed") from exc
 
 
 def parse_model_expression(text: str) -> ast.expr:

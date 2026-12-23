@@ -1382,7 +1382,7 @@ def test_streamed_onnx_sidecar_discovery_honors_scan_deadline(tmp_path: Path) ->
     model.write_bytes(create_external_onnx_payload(tmp_path))
 
     with pytest.raises(TimeoutError, match="external_data discovery exceeded"):
-        core._streamed_onnx_external_data_hash_paths(model, deadline=time.time() - 1)
+        core._streamed_onnx_external_data_hash_paths(model, deadline=time.monotonic() - 1)
 
 
 def test_scan_model_streaming_onnx_sidecar_discovery_enforces_timeout(
@@ -1395,7 +1395,7 @@ def test_scan_model_streaming_onnx_sidecar_discovery_enforces_timeout(
     model_path.write_bytes(create_external_onnx_payload(tmp_path))
 
     now = 0.0
-    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(time, "monotonic", lambda: now)
 
     def expire_during_discovery(
         _path: str,
@@ -2562,12 +2562,12 @@ def test_scan_model_streaming_timeout_closes_generator_and_deletes_yielded_file(
 
     retained_generator = file_generator()
     with (
-        patch("modelaudit.core.time.time", lambda: now),
+        patch("modelaudit.core.time.monotonic", lambda: now),
         patch("modelaudit.core.scan_file") as mock_scan,
     ):
         result = scan_model_streaming(
             file_generator=retained_generator,
-            timeout=0,
+            timeout=1,
             delete_after_scan=True,
         )
 
@@ -2594,7 +2594,7 @@ def test_scan_model_streaming_timeout_omits_successful_prefix_hash(
         now = 2.0
         yield second, True
 
-    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(time, "monotonic", lambda: now)
 
     result = scan_model_streaming(
         file_generator=file_generator(),

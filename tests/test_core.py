@@ -1603,7 +1603,7 @@ def test_directory_owner_snapshot_rejects_directory_swapped_to_symlink_before_de
         core_module._capture_directory_owner_namespace_by_descriptor(
             model_dir,
             RecursiveDirectoryOwnerScanner,
-            deadline=core_module.time.time() + 10,
+            deadline=core_module.time.monotonic() + 10,
             max_entries=10,
         )
 
@@ -1690,7 +1690,7 @@ def test_path_fallback_directory_owner_snapshot_uses_lstat_for_child_directory_i
     snapshot = core_module._capture_directory_owner_namespace(
         model_dir,
         JaxCheckpointScanner,
-        deadline=core_module.time.time() + 10,
+        deadline=core_module.time.monotonic() + 10,
         max_entries=10,
     )
 

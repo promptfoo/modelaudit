@@ -192,11 +192,16 @@ Any change to the items above will be announced in [CHANGELOG.md](https://github
 
 The `modelaudit_picklescan.companion` module provides `find_import_origin`
 for metadata-only lookup of a top-level module and `parse_once` for isolated
-syntax checks. A `TextParser(deadline)` reuses one isolated interpreter.
+syntax inspection. `validate_once` checks syntax without returning a tree.
+A `TextParser(deadline)` reuses one isolated interpreter.
 Use a monotonic deadline and call `close()` after inspection. Invalid
 syntax raises `InvalidSource`. Worker failures or exhausted budgets leave
 inspection incomplete. The cumulative transport limit is 64 MiB per parser.
-Parsing and AST objects can require more memory than their serialized size.
+Source text is capped at 1,048,576 characters, 32,768 lines and 131,072
+word runs or punctuation marks. Repeated hash marks count as a single run.
+Packing stops at 65,536 tree nodes or 8 MiB of estimated field storage.
+Valid dense modules can exceed these limits. Parsing and AST objects can
+require more memory than their serialized size.
 
 Distribution ownership requires matching records from a regular, bounded
 RECORD file. Linked metadata cannot provide an independent trust anchor.
