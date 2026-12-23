@@ -23,6 +23,7 @@ from ..core_results import (
     records_have_incomplete_coverage,
     scan_result_has_operational_error,
 )
+from ..detectors._jit_builtins import package_work_scope
 from ..utils import is_absolute_archive_path, sanitize_archive_path
 from ..utils.file.detection import is_nemo_archive
 from ._archive_config import get_archive_depth
@@ -1051,6 +1052,7 @@ class NemoScanner(BaseScanner):
             if issue.details.get("scan_outcome_reason") == "nemo_archive_integrity_incomplete":
                 issue.severity = IssueSeverity.INFO
 
+    @package_work_scope()
     def scan(self, path: str) -> ScanResult:
         budget_scanner = TarScanner(config=dict(self.config))
         with _tar_shared_scan_budget_scope(

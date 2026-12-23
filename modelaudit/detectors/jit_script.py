@@ -27,6 +27,7 @@ from modelaudit.detectors._jit_builtins import (
     _BUILTINS_MODULE_NAMES,
     _INDIRECT_GETITEM_REASON,
     _INFERRED_WRITE_REASON,
+    _PACKAGE_WORK,
     _SEQUENCE_LIMIT_REASON,
     _UNRESOLVED_PROPERTY_REASON,
     _BuiltinWork,
@@ -13813,8 +13814,7 @@ class JITScriptDetector:
     @staticmethod
     def _package_builtin_calls_in_tree(tree: ast.AST, limits: set[str]) -> set[str]:
         """Bound whole-module analysis separately from the generic archive checks."""
-        budgets = _BUILTIN_BUDGETS.get()
-        work = budgets.analysis if budgets else _DangerousBuiltinCallVisitor.new_work()
+        work = _PACKAGE_WORK.get() or _DangerousBuiltinCallVisitor.new_work()
         remaining = min(_MAX_PACKAGE_MODULE_NODES, _MAX_PACKAGE_NODES - work.package_nodes)
         # Walk lazily so a wide module can't enqueue its whole body before the limit.
         stack = [(iter((tree,)), 0)]

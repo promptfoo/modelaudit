@@ -3988,6 +3988,31 @@ def test_torch_package_bounds_scalar_aliases_without_losing_generic_findings(
     assert any("torch_package_ast_limit" in check.details.get("reasons", []) for check in result.checks)
 
 
+@pytest.mark.parametrize("outer_type", ["zip", "tar.gz"])
+def test_nested_torch_packages_share_outer_archive_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outer_type: str
+) -> None:
+    import tarfile
+
+    monkeypatch.setattr("modelaudit.detectors.jit_script._MAX_PACKAGE_NODES", 5)
+    a, b = tmp_path / "a.zip", tmp_path / "b.zip"
+    _write_torch_package(a, "x=1")
+    _write_torch_package(b, "y=2")
+    outer = tmp_path / f"outer.{outer_type}"
+    if outer_type == "zip":
+        with zipfile.ZipFile(outer, "w") as archive:
+            archive.write(a, a.name)
+            archive.write(b, b.name)
+    else:
+        with tarfile.open(outer, "w:gz") as tar:
+            tar.add(a, a.name)
+            tar.add(b, b.name)
+    result = core.scan_model_directory_or_file(str(outer), cache_enabled=False)
+    assert core.determine_exit_code(result) == 2
+    assert any("torch_package_ast_limit" in check.details.get("reasons", []) for check in result.checks)
+    assert ZipScanner().scan(str(b)).success
+
+
 def test_torch_package_node_budget_is_shared_and_reset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("modelaudit.detectors.jit_script._MAX_PACKAGE_NODES", 5)
     path = tmp_path / "bundle.pt"

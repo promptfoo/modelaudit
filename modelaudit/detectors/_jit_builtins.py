@@ -4,6 +4,8 @@ import ast
 import builtins
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import islice
 from typing import NamedTuple, TypeGuard, TypeVar, cast
@@ -303,6 +305,22 @@ class _BuiltinWork:
     index_entries: int
     index_limited: bool = False
     package_nodes: int = 0
+
+
+_PACKAGE_WORK: ContextVar[_BuiltinWork | None] = ContextVar("torch_package_work", default=None)
+
+
+@contextmanager
+def package_work_scope() -> Iterator[None]:
+    """Share package work across sibling and nested archives, independently of other JIT checks."""
+    if _PACKAGE_WORK.get() is not None:
+        yield
+        return
+    token = _PACKAGE_WORK.set(_DangerousBuiltinCallVisitor.new_work())
+    try:
+        yield
+    finally:
+        _PACKAGE_WORK.reset(token)
 
 
 class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
