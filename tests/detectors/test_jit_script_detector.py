@@ -10730,6 +10730,15 @@ class TestJITScriptDetector:
             sample = source.replace("VALUE", value).replace("FIELD", field)
             assert _analyze_aliases(sample) == ({"eval"} if value == "eval" else set(), {"jit_unresolved_property"})
 
+    def test_frame_namespace_escape_prevents_stale_getter_replay(self) -> None:
+        setup = (
+            "cb=eval\nclass Box:\n @property\n def child(self):return cb\ncb=len\ndef holder():yield None\ng=holder()\n"
+        )
+        use = "\nBox().child('1+1')"
+        for owner in ("g.gi_frame.f_globals", "getattr(g.gi_frame,'f_globals')"):
+            assert _analyze_aliases(setup + f"{owner}['cb']=eval" + use) == (set(), {"jit_unresolved_property"})
+        assert _analyze_aliases(setup + "g.gi_frame.f_code" + use) == (set(), set())
+
     def test_unbound_attribute_lookup_can_expose_getter_namespace(self) -> None:
         source = (
             "cb=eval\nclass Box:\n @property\n def child(self):return cb\ncb=len\n"

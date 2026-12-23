@@ -7302,7 +7302,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     _NAMESPACE_DESCRIPTORS = ("list", "tuple", "property", "object")
     _NAMESPACE_WRITES = _MAPPING_WRITES | {"__setattr__", "__delattr__"}
-    _NAMESPACE_ESCAPES = frozenset({"__builtins__", "__globals__"})
+    _NAMESPACE_ESCAPES = frozenset({"__builtins__", "__globals__", "f_builtins", "f_globals", "f_locals"})
     _INSTANCE_ESCAPES = frozenset({"__dict__", "__delattr__", "__setattr__"})
 
     def _escaped_container_method(self, owner: ast.expr, methods: set[str]) -> None:
