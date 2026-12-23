@@ -1,0 +1,1 @@
+SARIF findings inside a file, such as `model.pkl (pos 42)` or `archive.zip:member`, now link to the scanned file. The full location is kept as a logical location. Baselines from older versions still match.
