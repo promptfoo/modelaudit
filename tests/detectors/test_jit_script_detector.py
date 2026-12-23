@@ -10716,7 +10716,10 @@ class TestJITScriptDetector:
         assert "eval" in _analyze_aliases(source.replace("VALUE", "eval"))[0]
         assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
 
-    @pytest.mark.parametrize("call", ["[change][0]()", "globals()['change']()", "fn=change;fn()"])
+    @pytest.mark.parametrize(
+        "call",
+        ["[change][0]()", "globals()['change']()", "fn=change;fn()", "change.__call__()", "fn=change.__call__;fn()"],
+    )
     def test_indirect_global_writes_reach_property(self, call: str) -> None:
         source = (
             "cb=eval\nclass Box:\n @property\n def child(self):return cb\n"
