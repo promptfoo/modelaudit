@@ -10013,6 +10013,23 @@ class TestJITScriptDetector:
             assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == expected
             assert limits == {"jit_unresolved_property"}
 
+    @pytest.mark.parametrize("lookup", ["alias.{method}", "getattr(alias, '{method}')"])
+    def test_escaped_instance_method_can_replace_property_slots(self, lookup: str) -> None:
+        setup = (
+            "class Box:\n"
+            "    def __init__(self, slots): self.slots = slots\n"
+            "    def replace(self, value): self.slots = value\n"
+            "    def read(self, value): return self.slots\n"
+            "    @property\n"
+            "    def child(self): return self.slots\n"
+            "box = Box([len]); alias = box\n"
+        )
+        for method in ("replace", "read"):
+            limits: set[str] = set()
+            source = setup + f"change = {lookup.format(method=method)}; change([eval]); box.child[0]('0')"
+            assert not JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+            assert limits == ({"jit_unresolved_property"} if method == "replace" else set())
+
     def test_bound_getitem_protects_callbacks_after_indirect_receiver_rebinding(self) -> None:
         for callback in ("eval", "len"):
             limits: set[str] = set()
