@@ -9879,6 +9879,13 @@ class TestJITScriptDetector:
                 "box.child[0] = len; q[0]('0')"
             ),
             (
+                "class Box:\n @property\n def slots(self): return [len]\n"
+                " @slots.setter\n def slots(self, value): pass\n"
+                " def __init__(self, slots): self.slots = slots\n"
+                " @property\n def child(self): return self.slots\n"
+                "q = [eval]; box = Box(q); box.child[0] = len; q[0]('0')"
+            ),
+            (
                 "class Base:\n def __setattr__(self, key, value): pass\n"
                 "class Box(Base):\n slots = [len]\n def __init__(self, slots): self.slots = slots\n"
                 " @property\n def child(self): return self.slots\n"
@@ -9967,6 +9974,36 @@ class TestJITScriptDetector:
                 {"eval"} if callback == "eval" else set()
             )
             assert limits == ({"jit_indirect_getitem"} if expose else {"jit_inferred_alias_write"})
+
+    def test_inferred_append_keeps_original_and_new_child(self) -> None:
+        setup = "leaf = [len]; q = [[leaf]]; r = list.__getitem__(q, 0); r.append([eval]); "
+        for call, expected in (
+            ("q[0][0][0]('0')", set()),
+            ("q[0][1][0]('0')", {"eval"}),
+            ("leaf[0] = eval; q[0][0][0]('0')", {"eval"}),
+        ):
+            limits: set[str] = set()
+            assert (
+                JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(setup + call), limits=limits) == expected
+            )
+            assert not limits
+
+    @pytest.mark.parametrize(
+        "definition",
+        [
+            "def replace(): globals().__setitem__('list', tuple)",
+            "replace = lambda: globals().__setitem__('list', tuple)",
+        ],
+    )
+    def test_unused_namespace_mutation_preserves_descriptor(self, definition: str) -> None:
+        for called in (False, True):
+            limits: set[str] = set()
+            tree = ast.parse(
+                f"{definition}\n{'replace()' if called else ''}\nq = [[eval]]; list.__getitem__(q, 0)[0]('0')"
+            )
+            found = JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+            assert found == (set() if called else {"eval"})
+            assert limits == ({"jit_indirect_getitem"} if called else set())
 
     def test_unused_property_read_does_not_affect_later_writes(self) -> None:
         source = (

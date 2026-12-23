@@ -342,7 +342,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.findings: set[str] = set()
         self._capture_callback_slot: Callable[[ast.expr], None] | None = None
         self._evaluated_callables: list[dict[ast.AST, _EvaluatedCallable]] = [{}]
-        self._definition_scopes: list[tuple[int, _BuiltinAliasState | None]] = []
+        self._definition_scopes: list[tuple[int, _BuiltinAliasState | None, set[str]]] = []
         self._optional_mutation = False
         self._sequence_conditions: set[ast.AST] = set()
         self._sequence_branch = True
@@ -4367,7 +4367,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _finish_definition(self) -> None:
         self._pop_scope()
-        _, state = self._definition_scopes.pop()
+        _, state, self._uncertain_descriptors = self._definition_scopes.pop()
         if state is not None:
             depth = len(self.scope_kinds)
             self.container_alias_scopes = state.containers[:depth]
@@ -4394,7 +4394,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         default_bindings = self._argument_default_bindings(node.args, defining=True)
         self._bind_name(node.name, None)
         nonlocal_names = self._push_function_scope(node, default_bindings)
-        self._definition_scopes.append((self.next_container_identity, None))
+        self._definition_scopes.append((self.next_container_identity, None, self._uncertain_descriptors.copy()))
         self.return_binding_stack.append([])
         self.yield_binding_stack.append([])
         self._visit_statements(node.body)
@@ -4846,7 +4846,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def visit_Lambda(self, node: ast.Lambda) -> None:
         default_bindings = self._argument_default_bindings(node.args, defining=True)
         self._push_function_scope(node, default_bindings)
-        self._definition_scopes.append((self.next_container_identity, None))
+        self._definition_scopes.append((self.next_container_identity, None, self._uncertain_descriptors.copy()))
         self.visit(node.body)
         return_binding = self._binding_from_expression(node.body)
         self._finish_definition()
@@ -5085,6 +5085,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if (
             len(node.bases) > 1
             or node.keywords
+            # An initializer assignment can invoke a setter without storing its input.
+            or any(self._has_named_decorator(method, "setter") for method in method_nodes.values())
             or any(name in class_aliases or (name,) in inherited_functions for name in ("__new__", "__setattr__"))
             or node.decorator_list
             or any(not self._is_class_name(base) and not self._is_builtin_helper(base, "object") for base in node.bases)
@@ -6090,14 +6092,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _snapshot_definition_write(self, container_identity: int) -> bool:
         if self._definition_scopes:
-            first_local, snapshot = self._definition_scopes[-1]
+            first_local, snapshot, descriptors = self._definition_scopes[-1]
             if snapshot is None and container_identity < first_local:
                 # Analyze writes inside a definition, but apply them to the
                 # enclosing objects only when the function is actually called.
                 state = self._alias_state()
                 if not self._reserve_index_work(sum(len(scope) for scopes in state for scope in scopes)):
                     return False
-                self._definition_scopes[-1] = first_local, state.copy()
+                self._definition_scopes[-1] = first_local, state.copy(), descriptors
         return True
 
     def _is_inferred_alias(self, identity: int) -> bool:
@@ -6635,7 +6637,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if bindings.length is not None and bindings.length > sys.maxsize:
             return False
         updated = self._slot_binding(bindings)
-        if self._replace_container_identity_contents(identity, updated[2], updated[3]):
+        # Appending preserves existing child references at positive indices.
+        # Still check prior callback slots before publishing the new positions.
+        preserved = method == "append" and bool(parts) and self._is_inferred_alias(identity)
+        if self._replace_container_identity_contents(
+            identity, updated[2], updated[3], replacement={} if preserved else None
+        ):
             self._reposition_children(identity, parts)
         return True
 
