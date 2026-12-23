@@ -1,0 +1,1 @@
+Reject ambiguous checkpoint layouts and conflicting ZIP member names. Skip unsupported PyTorch ZIP compression methods before decoding, preserve readable pickle findings, and report incomplete coverage without trusting partial storage metadata.
