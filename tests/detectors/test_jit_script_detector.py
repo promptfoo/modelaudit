@@ -9464,6 +9464,8 @@ class TestJITScriptDetector:
             ("(p, [other])", "tuple.__getitem__(q, -2)"),
             ("[p, [other]]", "[p, [other]].__getitem__(0)"),
             ("[p, [other]]", "list(q).__getitem__(0)"),
+            ("[p, [other]]; take = list.__getitem__", "take(q, 0)"),
+            ("(p, [other]); take = tuple.__getitem__", "take(q, -2)"),
         ],
     )
     def test_sequence_getitem_retains_live_child(self, parent: str, access: str) -> None:
@@ -9515,6 +9517,13 @@ class TestJITScriptDetector:
         tree = ast.parse(f"q = [len]; take = {indirect}; take(0)('0'); unused = eval")
         assert not JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
         assert not limits
+
+    def test_unresolved_sequence_getitem_reports_only_known_nested_containers(self) -> None:
+        for items, expected in (("[[eval]]", {"jit_indirect_getitem"}), ("[len]", set())):
+            limits: set[str] = set()
+            tree = ast.parse(f"q = {items}; k = 0; child = q.__getitem__(k)")
+            assert not JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits)
+            assert limits == expected
 
     def test_sequence_getitem_charges_retained_slots(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor

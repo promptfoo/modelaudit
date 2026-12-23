@@ -660,6 +660,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             for index in self._visible_scope_indexes(node.id):
                 return self._first_marker_value(index, marker_prefix)
             return None
+        if isinstance(node, ast.Attribute) and node.attr == "__getitem__":
+            owner = self._resolve_builtin_helper(node.value)
+            if owner in {"list", "tuple"}:
+                return f"{owner}.__getitem__"
         if (
             isinstance(node, ast.Attribute)
             and node.attr in {"attrgetter", "getitem", "methodcaller"}
@@ -6073,6 +6077,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             container_identity, container, function_container, replacement={key: None}
         )
 
+    def _getitem_descriptor_alias(self, func: ast.expr) -> str | None:
+        if isinstance(func, ast.Name) and (helper := self._resolve_operator_helper(func)) in {
+            "list.__getitem__",
+            "tuple.__getitem__",
+        }:
+            return helper.partition(".")[0]
+        return None
+
     def _save_sequence_child(self, node: ast.Call, owner: ast.expr, index: ast.expr, descriptor: str | None) -> None:
         if not (
             isinstance(owner, (ast.Name, ast.List, ast.Tuple))
@@ -6085,9 +6097,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if descriptor in {"list", "tuple"} and (descriptor == "list") != (identity in self.mutable_sequence_identities):
             return
         known, key = self._constant_container_key(index)
-        if not known or not isinstance(key, int):
+        children = self._child_ids(identity, read=True)
+        if not known and children and self.limits is not None:
+            self.limits.add(_INDIRECT_GETITEM_REASON)
+        if not isinstance(key, int):
             return
-        child = self._child_ids(identity, read=True).get(key)
+        child = children.get(key)
         if child is None:
             return
         # Project one indexed slot without re-visiting literal elements.
@@ -6272,6 +6287,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         isinstance(receiver.func, ast.Attribute)
                         and (receiver.func.attr in {"copy", "pop"} or receiver.func.attr in self._MAPPING_READS)
                     )
+                    or self._getitem_descriptor_alias(receiver.func) is not None
                     or (receiver is not node.func and self._function_summary_for_node(receiver.func) is not None)
                 )
             )
@@ -6293,6 +6309,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # Bound methods select their object before any argument effects.
         # For list.insert(q, ...), capture q when the first argument is read.
         owner_argument = call_target = None
+        descriptor = self._getitem_descriptor_alias(node.func) if len(node.args) == 2 and not node.keywords else None
+        if descriptor is not None:
+            owner_argument = node.args[0]
         mapping_write = False
         if (
             (node.args or node.keywords)
@@ -6361,6 +6380,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._escaped_container_method(node.args[0], self._constant_strings(node.args[1]))
         self._apply_function_effects(node.func)
         self._bind_attribute_setter_call(node)
+        if descriptor is not None and call_target is not None:
+            self._save_sequence_child(node, call_target, node.args[1], descriptor)
         self._bind_container_call(node, call_target)
         self._bind_runtime_namespace_update_call(node)
 
