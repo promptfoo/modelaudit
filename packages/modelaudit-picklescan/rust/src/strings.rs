@@ -271,7 +271,7 @@ fn strip_url_spans_with_context(
     }
 
     if inside_url {
-        let (end, uncertain) = url_end(bytes, 0, lex_stack.last().copied());
+        let (end, uncertain) = url_end(value, 0, lex_stack.last().copied());
         context_incomplete |= uncertain;
         if end > 0 {
             let stripped = output.get_or_insert_with(|| String::with_capacity(value.len()));
@@ -294,7 +294,7 @@ fn strip_url_spans_with_context(
         }
         if url_scheme_starts(bytes, cursor) {
             url_count += 1;
-            let (end, uncertain) = url_end(bytes, cursor, lex_stack.last().copied());
+            let (end, uncertain) = url_end(value, cursor, lex_stack.last().copied());
             context_incomplete |= uncertain;
             let stripped = output.get_or_insert_with(|| String::with_capacity(value.len()));
             stripped.push_str(&value[copied_through..cursor]);
@@ -332,11 +332,7 @@ fn strip_url_spans_with_context(
             }
             (Some(Quoted(_, _, formatted)), b'\\') => {
                 if !*formatted || bytes.get(cursor + 1) != Some(&b'{') {
-                    cursor += if bytes.get(cursor + 1..cursor + 3) == Some(b"\r\n") {
-                        2
-                    } else {
-                        1
-                    };
+                    cursor += escaped_width(value, cursor);
                 }
             }
             (Some(Quoted(delimiter, width, _)), _)
@@ -497,7 +493,19 @@ fn url_scheme_starts(bytes: &[u8], start: usize) -> bool {
     })
 }
 
-fn url_end(bytes: &[u8], start: usize, context: Option<StringLexFrame>) -> (usize, bool) {
+// An overlap can resume immediately after the backslash. Its reviewed
+// prefix must cover the entire escaped character (or line continuation).
+fn escaped_width(value: &str, backslash: usize) -> usize {
+    let tail = &value[backslash + 1..];
+    if tail.starts_with("\r\n") {
+        2
+    } else {
+        tail.chars().next().map_or(0, char::len_utf8)
+    }
+}
+
+fn url_end(value: &str, start: usize, context: Option<StringLexFrame>) -> (usize, bool) {
+    let bytes = value.as_bytes();
     let (quote, formatted, comment) = match context {
         Some(StringLexFrame::String(delimiter, width, formatted)) => {
             (Some((delimiter, width)), formatted, None)
@@ -519,13 +527,7 @@ fn url_end(bytes: &[u8], start: usize, context: Option<StringLexFrame>) -> (usiz
         }
         if let Some((delimiter, _)) = quote.filter(|_| bytes[end] == b'\\') {
             escaped_single_quote |= delimiter == b'\'' && bytes.get(end + 1) == Some(&b'\'');
-            end = (end
-                + if bytes.get(end + 1..end + 3) == Some(b"\r\n") {
-                    3
-                } else {
-                    2
-                })
-            .min(bytes.len());
+            end += 1 + escaped_width(value, end);
             continue;
         }
         let (code_boundary, padding_end) = if end < known_noncall_padding_until {
@@ -2197,10 +2199,7 @@ mod tests {
             "a".repeat(MAX_SUFFIX_CALL_LOOKAHEAD_CHARS)
         );
         let boundary = bounded_identifier.find(';').unwrap();
-        assert_eq!(
-            url_end(bounded_identifier.as_bytes(), 0, None),
-            (boundary, false)
-        );
+        assert_eq!(url_end(&bounded_identifier, 0, None), (boundary, false));
     }
 
     #[test]
