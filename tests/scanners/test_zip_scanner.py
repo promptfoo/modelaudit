@@ -4258,9 +4258,10 @@ def test_torch_package_indexed_property_reference_requires_call_evidence(
     assert {c.name for c in high_risk_python_calls_in_source(source.encode())} == {"eval"}
 
 
-def test_torch_package_property_uses_default_installed_before_first_read() -> None:
+@pytest.mark.parametrize("write", ["__defaults__=([len],)", "__setattr__('__defaults__', ([len],))"])
+def test_torch_package_property_uses_default_installed_before_first_read(write: str) -> None:
     setup = "q=[eval]\nclass Box:\n @property\n def child(self, callbacks=q):return callbacks[0]\n"
-    replace = "q[0]=len\nBox.child.fget.__defaults__=([len],)\n"
+    replace = f"q[0]=len\nBox.child.fget.{write}\n"
     call = "answer=Box().child('1+1')\n"
     _assert_package_calls(setup + replace + call, set())
     _assert_package_calls(setup + replace.replace("[len]", "[eval]") + call, {"eval"})

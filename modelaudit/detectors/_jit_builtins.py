@@ -379,6 +379,25 @@ class _BuiltinWork:
     package_chars_remaining: int = 1024 * 1024
 
 
+def _getter_default_write(statement: ast.stmt) -> tuple[ast.Attribute, str, ast.expr] | None:
+    match statement:
+        case ast.Assign(targets=[ast.Attribute(value=owner, attr=attr)], value=replacement):
+            pass
+        case ast.Expr(
+            value=ast.Call(
+                func=ast.Attribute(value=owner, attr="__setattr__"),
+                args=[ast.Constant(value=str() as attr), replacement],
+                keywords=[],
+            )
+        ):
+            pass
+        case _:
+            return None
+    if attr not in {"__defaults__", "__kwdefaults__"} or not isinstance(owner, ast.Attribute) or owner.attr != "fget":
+        return None
+    return owner, attr, replacement
+
+
 def _fresh_instance_method(cls: ast.ClassDef, stmt: ast.stmt, *, literal_args: bool = False) -> str | None:
     """Recognize Class().method() on an undecorated, base-free class."""
     if getattr(cls, "type_params", ()) or cls.bases or cls.keywords or cls.decorator_list:
@@ -4747,25 +4766,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _replace_getter_default(self, statement: ast.stmt) -> bool:
         # A definite replacement on a known getter changes only the default,
         # not the identity or contents of the object it used to reference.
-        match statement:
-            case ast.Assign(targets=[ast.Attribute(value=owner, attr=attr)], value=replacement):
-                pass
-            case ast.Expr(
-                value=ast.Call(
-                    func=ast.Attribute(value=owner, attr="__setattr__"),
-                    args=[ast.Constant(value=str() as attr), replacement],
-                    keywords=[],
-                )
-            ):
-                pass
-            case _:
-                return False
-        if (
-            attr not in {"__defaults__", "__kwdefaults__"}
-            or not isinstance(owner, ast.Attribute)
-            or owner.attr != "fget"
-        ):
+        write = _getter_default_write(statement)
+        if write is None:
             return False
+        owner, attr, replacement = write
         prop = owner.value
         if not isinstance(prop, ast.Attribute) or not self._is_class_name(prop.value) or self._custom_lookup(prop):
             return False

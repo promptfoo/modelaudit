@@ -2599,12 +2599,12 @@ def _indexed_property(node: ast.stmt) -> ast.Subscript | None:
 
 def _replaced_property_defaults(tree: ast.AST) -> dict[ast.expr, ast.expr]:
     """Use an installed default only if the original cannot escape or be read."""
-    from ..detectors._jit_builtins import _SCALAR_SHADOWS, _fresh_instance_method
+    from ..detectors._jit_builtins import _SCALAR_SHADOWS, _fresh_instance_method, _getter_default_write
 
     if not isinstance(tree, ast.Module) or len(tree.body) < 3:
         return {}
-    match tree.body[-2]:
-        case ast.Assign(targets=[target], value=ast.Tuple(elts=[ast.List(elts=items) as installed])):
+    match _getter_default_write(tree.body[-2]):
+        case target, "__defaults__", ast.Tuple(elts=[ast.List(elts=items) as installed]):
             if not items or not all(isinstance(item, ast.Name) and item.id in _SCALAR_SHADOWS for item in items):
                 return {}
         case _:
@@ -2634,7 +2634,7 @@ def _replaced_property_defaults(tree: ast.AST) -> dict[ast.expr, ast.expr]:
                     or stmt.name in lists
                     or fn.name.startswith("__")
                     or _fresh_instance_method(stmt, tree.body[-1], literal_args=True) != fn.name
-                    or _resolve_call_name(target) != f"{stmt.name}.{fn.name}.fget.__defaults__"
+                    or _resolve_call_name(target) != f"{stmt.name}.{fn.name}.fget"
                     or bool(getattr(fn, "type_params", ()))
                     or any(not isinstance(a, (ast.arguments, ast.arg, ast.Name, ast.Load)) for a in ast.walk(fn.args))
                 ):
