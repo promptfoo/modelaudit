@@ -9891,6 +9891,38 @@ class TestJITScriptDetector:
         assert _analyze_aliases(setup + "saved.child('1+1')") == (set(), {"jit_unresolved_property"})
         assert _analyze_aliases(setup + "Safe().child('1+1')") == (set(), set())
 
+    @pytest.mark.parametrize(
+        "field",
+        [
+            "trigger = (d := Replacer())",
+            "trigger = Replacer() if True else None",
+            "trigger: object = True and Replacer()",
+            "trigger = [(d := Replacer())]",
+            "trigger, = (Replacer(),)",
+            "if True: trigger = Replacer()",
+            "for trigger in [Replacer()]: pass",
+        ],
+    )
+    def test_class_field_installation_can_replace_a_declared_property(self, field: str) -> None:
+        source = (
+            "cb = eval\nclass Replacer:\n"
+            "    def __set_name__(self, owner, name): owner.child = property(lambda self: eval)\n"
+            f"class Box:\n    {field}\n    @property\n    def child(self): return cb\n"
+            "cb = len; Box().child('1+1')"
+        )
+        assert _analyze_aliases(source) == (set(), {"jit_unresolved_property"})
+
+    def test_plain_class_fields_do_not_hide_current_property_callback(self) -> None:
+        source = (
+            "class Box:\n    version = -1; slots = [len]\n    if True: data = {}\n"
+            "    @property\n    def child(self): return cb\n"
+        )
+        for before, after in (("len", "eval"), ("eval", "len")):
+            assert _analyze_aliases(f"cb = {before}\n{source}cb = {after}; Box().child('1+1')") == (
+                {"eval"} if after == "eval" else set(),
+                set(),
+            )
+
     def test_subclass_installation_can_replace_a_declared_property(self) -> None:
         source = (
             "cb = eval\nclass Base:\n    def __init_subclass__(cls): cls.child = property(lambda self: eval)\n"

@@ -3833,6 +3833,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 binding = resolved.binding
                 resolved = resolved._replace(binding=(*binding[:2], aliases, functions, *binding[4:]))
             self._assign_value(item, resolved, scope_index)
+            if self.scope_kinds[scope_index] == "class":
+                # Check individual bindings, including unpacked targets and
+                # assignment expressions nested inside an otherwise inert literal.
+                literal = isinstance(expr, (ast.Constant, ast.List, ast.Tuple, ast.Dict, ast.Set)) or (
+                    isinstance(expr, ast.UnaryOp) and isinstance(expr.operand, ast.Constant)
+                )
+                if not (isinstance(item, ast.Name) and literal):
+                    self.builtins_module_aliases[scope_index].add(self._OPAQUE_CLASS_MARKER)
             if (
                 isinstance(item, ast.Name)
                 and isinstance(expr, ast.Call)
@@ -4238,6 +4246,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _visit_statements(self, statements: list[ast.stmt]) -> ast.stmt | None:
         for statement in statements:
+            if self.scope_kinds[-1] == "class" and isinstance(statement, (ast.For, ast.With, ast.Match, ast.AugAssign)):
+                # These statements can introduce fields without ordinary assignments.
+                self.builtins_module_aliases[-1].add(self._OPAQUE_CLASS_MARKER)
             self._evaluated_calls[-1].clear()
             visit_result = self.visit(statement)
             if isinstance(statement, (ast.Break, ast.Continue, ast.Raise, ast.Return)):
@@ -5353,18 +5364,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 method = method_nodes.get(name)
                 offset = 0 if method and self._has_named_decorator(method, "staticmethod") else 1
                 methods[(name,)] = (summary[0], summary[1], tuple((fid, offset) for fid, _ in summary[2]))
+        # An unproven field can replace any getter through __set_name__.
+        uncertain_setup = uncertain_base or self._OPAQUE_CLASS_MARKER in self.builtins_module_aliases[-1]
         self._pop_scope()
         opaque = (
             any(
                 isinstance(base, ast.Name) and self._has_binding_marker(base.id, self._OPAQUE_CLASS_MARKER)
                 for base in node.bases
             )
-            or any(
-                isinstance(stmt, (ast.Assign, ast.AnnAssign))
-                and isinstance(stmt.value, (ast.Call, ast.Name, ast.Attribute, ast.Subscript))
-                for stmt in node.body
-            )
-            or uncertain_base
+            or uncertain_setup
             or len(node.bases) > 1
             or bool(node.keywords)
             # An initializer assignment can invoke a setter without storing its input.
@@ -5385,7 +5393,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     ("wrapped_" + fid if fid.startswith("property:") else fid, offset) for fid, offset in summary[2]
                 )
                 summary = summary[0], summary[1], wrapped
-            if parents and summary:
+            if (parents or uncertain_setup) and summary:
                 getters.update(fid for fid, _ in summary[2] if fid.startswith(("property:", "wrapped_property:")))
             self._bind_attribute_key(
                 (node.name, *key), members.get(key), container_aliases=containers.get(key), function_summary=summary
@@ -5394,7 +5402,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         marker = self._class_marker(node.name)
         self.builtins_module_aliases[-1].add(marker)
         self.container_identity_scopes[-1][marker] = id(node)
-        if uncertain_base:
+        if uncertain_setup:
             self._replaced_properties.update(dict.fromkeys(getters))
         for parent in parents:
             if parent is not None and self._reserve_index_work(1 + len(getters)):
