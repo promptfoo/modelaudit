@@ -587,6 +587,7 @@ pub(crate) struct ScanState<'a> {
     instance_state: HashMap<usize, StackValue>,
     restored_chains: HashMap<usize, RestoredChain>,
     bound_receivers: HashMap<usize, StackValue>,
+    partial_maps_used: std::cell::Cell<bool>,
     free_lists: Vec<usize>,
     list_allocations: usize,
     memo_slots: MemoSlots,
@@ -682,6 +683,7 @@ impl<'a> ScanState<'a> {
             instance_state: HashMap::new(),
             restored_chains: HashMap::new(),
             bound_receivers: HashMap::new(),
+            partial_maps_used: std::cell::Cell::new(false),
             free_lists: Vec::new(),
             list_allocations: 0,
             memo_slots: MemoSlots::default(),
@@ -3332,7 +3334,15 @@ impl<'a> ScanState<'a> {
         }
         if let Some(maps) = self.backing_maps(id, &r.name) {
             return Some(match maps {
-                StackValue::List { id, .. } => &self.lists[*id].items,
+                StackValue::List { id, .. } => {
+                    let list = &self.lists[*id];
+                    // Keep evidence from the prefix, but an omitted mapping
+                    // can supply a value or invoke a default factory.
+                    if list.len != Some(list.items.len()) {
+                        self.partial_maps_used.set(true);
+                    }
+                    &list.items
+                }
                 StackValue::Tuple(items) => items,
                 v => std::slice::from_ref(v),
             });
@@ -4023,14 +4033,31 @@ impl<'a> ScanState<'a> {
                         2 * live + size_of::<StackValue>() + Self::stack_value_state_cost(receiver);
                     if self.can_reserve_tracked_bytes(cost, "bound_receiver") {
                         let receiver = self.bound_receivers[&id].clone();
-                        *target =
-                            StackValue::Global(GlobalRef::new(r.module.clone(), method.into(), id));
+                        *target = StackValue::Global(GlobalRef::new(
+                            r.module.clone(),
+                            method.into(),
+                            r.position,
+                        ));
                         *args = std::iter::once(receiver)
                             .chain(args.iter().cloned())
                             .collect();
                     }
                 }
             }
+        }
+        // The sequence mixin uses subscription even on dictionary receivers.
+        // Normalize the omitted index for both the return value and deletion.
+        if matches!(target, StackValue::Global(r)
+            if matches!(r.module.as_str(), "collections.abc" | "_collections_abc")
+                && r.name.trim_end_matches(".__call__") == "MutableSequence.pop")
+            && args.len() == 1
+            && !matches!(args[0], StackValue::List { .. })
+            && self.can_reserve_tracked_bytes(
+                live.saturating_mul(2) + size_of::<StackValue>(),
+                "explicit_call_arguments",
+            )
+        {
+            *args = Arc::from([args[0].clone(), DictKey::Integer(-1).as_value()]);
         }
     }
 
@@ -8929,7 +8956,7 @@ impl<'a> ScanState<'a> {
             return None;
         };
         if !self.can_reserve_tracked_bytes(module.len() + name.len(), "literal_global") {
-            if self.literal_reexport(module, name) {
+            if self.literal_dotted_import(module, name) {
                 return None;
             }
             if let Some(severity) =
@@ -8960,15 +8987,19 @@ impl<'a> ScanState<'a> {
 
     // find_class uses one literal attribute name until protocol 4.
     // Explicit getattr calls are independent of this protocol rule.
-    fn literal_reexport(&self, module: &str, name: &str) -> bool {
-        self.stream_proto_version.unwrap_or(0) < 4
-            && crate::policy::module_reexport(module, name).is_some()
+    fn literal_dotted_import(&self, module: &str, name: &str) -> bool {
+        !crate::policy::ImportLookup::for_protocol(self.stream_proto_version)
+            .permits(name.contains('.'))
+            && (matches!(
+                module,
+                "builtins" | "__builtin__" | "operator" | "_operator" | "copy" | "fractions"
+            ) || crate::policy::module_reexport(module, name).is_some())
     }
 
     fn imported_value(&mut self, reference: GlobalRef, op: &'static str) -> StackValue {
         self.record_global_ref(&reference, op);
-        if self.literal_reexport(&reference.module, &reference.name) {
-            self.incomplete_dispatch("Dotted re-export is a literal name before protocol 4");
+        if self.literal_dotted_import(&reference.module, &reference.name) {
+            self.incomplete_dispatch("Dotted import is a literal name before protocol 4");
             StackValue::Other
         } else {
             StackValue::Global(reference.canonical())
@@ -9075,7 +9106,7 @@ impl<'a> ScanState<'a> {
             if let (Some(module), Some(name)) =
                 (borrow(module, self.payload), borrow(name, self.payload))
             {
-                if self.literal_reexport(module, name) {
+                if self.literal_dotted_import(module, name) {
                     return None;
                 }
                 if let Some(severity) = global_severity(module, name) {
@@ -9792,7 +9823,7 @@ impl<'a> ScanState<'a> {
         }
         self.global_count += 1;
         let symbol = reference.symbol();
-        let literal = self.literal_reexport(&reference.module, &reference.name);
+        let literal = self.literal_dotted_import(&reference.module, &reference.name);
         let severity = if literal {
             None
         } else {
@@ -10566,6 +10597,9 @@ impl<'a> ScanState<'a> {
     }
 
     fn finish_analysis(&mut self) {
+        if self.partial_maps_used.get() {
+            self.unresolved_mapping();
+        }
         if LiteralDeadline::nested_limit_reached() {
             self.status.mark_inconclusive_if_complete();
             self.add_notice(Notice {

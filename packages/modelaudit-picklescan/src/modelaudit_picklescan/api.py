@@ -4398,6 +4398,14 @@ def _canonical_pytorch_storage_import_reference(
     return normalized
 
 
+def _critical_finding_covers_invocation(finding: Finding) -> bool:
+    # A write to a global during BUILD and an invocation of its __setstate__
+    # hook are independent hazards, even for the same imported symbol.
+    return finding.severity == Severity.CRITICAL and not (
+        finding.details.get("opcode") == "BUILD" and "mutation_target" in finding.details
+    )
+
+
 def _call_graph_enrichment_is_redundant(report: PickleReport) -> bool:
     if any(
         report.metadata.get(key)
@@ -4425,7 +4433,7 @@ def _call_graph_enrichment_is_redundant(report: PickleReport) -> bool:
     critical_references = {
         (str(finding.details.get("module", "")), str(finding.details.get("name", "")))
         for finding in report.findings
-        if finding.severity == Severity.CRITICAL
+        if _critical_finding_covers_invocation(finding)
     }
     return references <= critical_references or _nested_execution_finding_covers_builtin_import_references(report)
 
@@ -4502,7 +4510,10 @@ class _ImportProofs:
 def _with_call_graph_findings(report: PickleReport, *, payload: bytes | None = None) -> PickleReport:
     import_references = report.metadata.get("import_references")
     callable_invocations = report.metadata.get("callable_invocations", ())
-    proofs = _ImportProofs(safe_numpy_reconstruct=_pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload))
+    proofs = _ImportProofs(
+        safe_numpy_reconstruct=not any(f.rule_code == "PICKLE_EXPANSION" for f in report.findings)
+        and _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload)
+    )
     enrichment_errors: list[tuple[str, Exception]] = []
 
     @contextmanager
@@ -4622,7 +4633,7 @@ def _with_call_graph_findings(report: PickleReport, *, payload: bytes | None = N
     existing_critical_globals = {
         (str(finding.details.get("module", "")), str(finding.details.get("name", "")))
         for finding in updated_report.findings
-        if finding.severity == Severity.CRITICAL
+        if _critical_finding_covers_invocation(finding)
     }
     rce_findings = tuple(
         Finding(
@@ -5474,6 +5485,7 @@ def _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload: bytes | 
                     value = pop_value()
                     key = pop_value()
                     if stack and isinstance(stack[-1], dict):
+                        _validate_proof_key(key)
                         stack[-1][key] = value
                     else:
                         stack.append(_ABSTRACT_UNKNOWN)
@@ -5547,8 +5559,56 @@ def _abstract_global_is(value: object, references: frozenset[tuple[str, str]]) -
     return isinstance(value, _AbstractGlobal) and (value.module, value.name) in references
 
 
+_PROOF_MAX_KEY_LENGTH = 4096
+_SYMBOLIC_BUILTIN_KEYS = ("int", "str", "bool", "bytes", "float", "tuple", "list")
+
+
+def _validate_proof_key(key: object, *, text_only: bool = False) -> None:
+    # Hashing or comparing composite keys can expand a shared graph exponentially.
+    if type(key) is str and len(key) <= _PROOF_MAX_KEY_LENGTH:
+        return
+    if not text_only and (
+        key is None
+        or (
+            isinstance(key, (_PickleGlobalRef, _AbstractGlobal))
+            and key.module == "builtins"
+            and key.name in _SYMBOLIC_BUILTIN_KEYS
+        )
+        or key is _AbstractValue.BYTES
+        or type(key) in (bool, float)
+        or (type(key) is int and key.bit_length() <= 256)
+        or (type(key) is bytes and len(key) <= _PROOF_MAX_KEY_LENGTH)
+    ):
+        return
+    if not text_only and type(key) is tuple:
+        # Tuple hashing/equality revisit shared children. Charge every edge
+        # before hashing, even when the object identity was already seen.
+        remaining_nodes, remaining_chars = 64, _PROOF_MAX_KEY_LENGTH
+        pending: list[object] = [key]
+        while pending:
+            item = pending.pop()
+            if type(item) is tuple:
+                remaining_nodes -= len(item)
+                if remaining_nodes < 0:
+                    raise ValueError("Expanded tuple key exceeds framework proof budget")
+                pending.extend(item)
+            else:
+                _validate_proof_key(item)
+                if isinstance(item, (str, bytes)):
+                    remaining_chars -= len(item)
+                    if remaining_chars < 0:
+                        raise ValueError("Expanded tuple key exceeds framework proof budget")
+        return
+    raise ValueError("Framework proof requires bounded scalar or tuple dictionary keys")
+
+
 def _abstract_dict_from_items(items: list[object]) -> dict[object, object]:
-    return {items[index]: items[index + 1] for index in range(0, len(items) - 1, 2)}
+    result: dict[object, object] = {}
+    for index in range(0, len(items) - 1, 2):
+        key = items[index]
+        _validate_proof_key(key)
+        result[key] = items[index + 1]
+    return result
 
 
 def _codecs_encode_args_are_safe(args: object) -> bool:

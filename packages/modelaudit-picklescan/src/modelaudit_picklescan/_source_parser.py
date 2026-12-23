@@ -5,18 +5,23 @@ from __future__ import annotations
 import ast
 import marshal
 import os
+import re
 import subprocess
 import symtable
 import sys
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from contextvars import ContextVar
 from time import monotonic
 from typing import Any, NamedTuple, cast
 
 _WORKER = os.path.abspath(__file__)
-_MAX_NODES = 1 << 20
+_MAX_SOURCE_CHARS = 1 << 20
+_MAX_TERMS = 1 << 17
+_MAX_LINES = 1 << 15
+_MAX_NODES = 1 << 16
+_MAX_FIELD_BYTES = 8 << 20
 _MAX_REPLY = 64 << 20
 # Probe the effective compiler setting, including PYTHONNODEBUGRANGES.
 _DEBUG_FLAGS = (
@@ -46,6 +51,29 @@ def worker_timeout() -> float:
     return min(10.0, remaining)
 
 
+def compiler_helpers_unneeded(source: str) -> bool:
+    # CPython may import _pylong on long decimal literals if the usual
+    # integer conversion bound has been relaxed.
+    digits = sys.get_int_max_str_digits()
+    return source.isascii() and "\\N" not in source and (len(source) <= 4300 or 0 < digits <= 4300)
+
+
+def check_source_size(source: str) -> None:
+    """Bound dense input before CPython builds a syntax tree."""
+    if len(source) > _MAX_SOURCE_CHARS:
+        raise ValueError("source text exceeds analysis limit")
+    if len(source) >= _MAX_LINES:
+        lines = source.count("\n") + source.count("\r") - source.count("\r\n")
+        if lines + int(not source.endswith(("\r", "\n"))) > _MAX_LINES:
+            raise ValueError("source line count exceeds analysis limit")
+    # Include punctuation in comments, but charge decorative hash marks
+    # as a run. Tokenization here could itself load compiler helpers.
+    if len(source) > _MAX_TERMS:
+        for count, _ in enumerate(re.finditer(r"\w+|#+|[^\w\s]", source)):
+            if count >= _MAX_TERMS:
+                raise ValueError("source complexity exceeds analysis limit")
+
+
 class InvalidSource(SyntaxError):
     """The worker completed and rejected the companion syntax."""
 
@@ -61,6 +89,13 @@ class Binding(NamedTuple):
 # expression depth. Parents always precede their children.
 def _pack(root: ast.AST) -> list[tuple[str, dict[str, Any]]]:
     nodes = [root]
+    remaining = _MAX_FIELD_BYTES
+
+    def charge(size: int) -> None:
+        nonlocal remaining
+        remaining -= size
+        if remaining < 0:
+            raise ValueError("source fields exceed analysis limit")
 
     def encode(item: Any) -> Any:
         if isinstance(item, ast.AST):
@@ -68,21 +103,25 @@ def _pack(root: ast.AST) -> list[tuple[str, dict[str, Any]]]:
                 raise ValueError("source tree exceeds analysis limit")
             nodes.append(item)
             return (len(nodes) - 1,)
+        if isinstance(item, list):
+            charge(8 * len(item))
+            return [encode(child) for child in item]
+        if isinstance(item, (str, bytes, int)):
+            charge(sys.getsizeof(item))
         return item
 
     return [
         (
             type(node).__name__,
-            {
-                key: list(map(encode, value)) if isinstance(value, list) else encode(value)
-                for key, value in vars(node).items()
-            },
+            {key: encode(value) for key, value in vars(node).items()},
         )
         for node in nodes
     ]
 
 
 def _unpack(records: list[tuple[str, dict[str, Any]]]) -> ast.AST:
+    if len(records) > _MAX_NODES:
+        raise ValueError("source tree exceeds analysis limit")
     nodes: list[ast.AST] = []
 
     def decode(item: Any) -> Any:
@@ -154,13 +193,76 @@ def distribution_records(root: str, origins: tuple[str, ...]) -> _Records | None
     return cast(_Records | None, _run("records", "", root, (sys.path[:], origins)))
 
 
+MAX_FINALLY_EXPANSION = 64 * 1024
+
+
+def excessive_finally_expansion(source: str, tree: ast.Module, remaining: int) -> bool:
+    lines = source.encode().splitlines()
+    # Repeated compiler warnings can quote a whole decoded source line.
+    base_cost = 1 + max(map(len, lines), default=0) // 1024
+
+    def count(node: ast.AST) -> tuple[int, int, int]:
+        nonlocal remaining
+        size = base_cost
+        returns = int(isinstance(node, ast.Return))
+        jumps = int(isinstance(node, ast.Break | ast.Continue))
+        final_size = final_returns = final_jumps = 0
+        for field_name, value in ast.iter_fields(node):
+            for child in value if isinstance(value, list) else (value,):
+                if not isinstance(child, ast.AST):
+                    # One node can contain many import components or nonlocal names.
+                    if isinstance(child, str | bytes):
+                        size += len(child)
+                    elif isinstance(child, int):
+                        size += child.bit_length() // 8
+                    continue
+                child_size, child_returns, child_jumps = count(child)
+                if remaining < 0:
+                    return 0, 0, 0
+                if field_name == "finalbody":
+                    final_size += child_size
+                    final_returns += child_returns
+                    final_jumps += child_jumps
+                    continue
+                size += child_size
+                returns += child_returns
+                # A loop consumes its body's jumps, but not jumps from its else clause.
+                if field_name != "body" or not isinstance(node, ast.For | ast.AsyncFor | ast.While):
+                    jumps += child_jumps
+        # CPython emits the finalizer on normal and exceptional paths and
+        # can inline it at each early exit. Nested copies multiply.
+        if final_size:
+            copies = 2 + returns + jumps
+            remaining -= (copies - 1) * final_size
+            size += copies * final_size
+            returns += copies * final_returns
+            jumps += copies * final_jumps
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            returns = jumps = 0
+        return size, returns, jumps
+
+    count(tree)
+    return remaining < 0
+
+
+def _validate(source: str, filename: str, tree: ast.Module | None = None) -> None:
+    if "finally" in source:
+        tree = tree or ast.parse(source, filename)
+        if excessive_finally_expansion(source, tree, MAX_FINALLY_EXPANSION):
+            raise ValueError("source finalizer expansion exceeds analysis limit")
+    compile(tree or source, filename, "exec", dont_inherit=True)
+
+
 def _analyze(operation: str, source: str, filename: str, argument: Any) -> Any:
     if operation == "records":
         return _distribution_records(filename, *argument)
+    if operation == "validate":
+        _validate(source, filename)
+        return None
     if operation == "parse":
         tree = ast.parse(source, filename)
         if argument:
-            compile(tree, filename, "exec", dont_inherit=True)
+            _validate(source, filename, tree)
         return _pack(tree)
     if operation == "compile":
         optimize, retained = argument
@@ -184,6 +286,8 @@ def _analyze(operation: str, source: str, filename: str, argument: Any) -> Any:
             for symbol in scope.get_symbols()
         }
 
+    if operation != "readers":
+        raise ValueError("unknown source analysis operation")
     readers: set[tuple[str, int]] = set()
     pending = [symtable.symtable(source, filename, "exec")]
     while pending:
@@ -226,18 +330,26 @@ class TextParser:
             self._proc = None
 
     def parse(self, text: str, filename: str, *, validate: bool = False) -> ast.Module:
+        return cast(ast.Module, self._request("parse", text, filename, validate))
+
+    def validate(self, text: str, filename: str) -> None:
+        """Check syntax and compiler restrictions without transporting an AST."""
+        self._request("validate", text, filename)
+
+    def _request(self, operation: str, text: str, filename: str, argument: Any = None) -> Any:
         # Contexts can be copied across threads. Never interleave requests.
         with self._lock, scan_budget(self._deadline):
             if self._closed or len(text) + len(filename) > self._remaining:
                 raise ValueError("model text parser unavailable or over budget")
             worker_timeout()
-            request = marshal.dumps(("parse", text, filename, validate))
+            check_source_size(text)
+            request = marshal.dumps((operation, text, filename, argument))
             self._remaining -= len(request)
             if self._remaining < 0:
                 raise ValueError("source analysis request exceeds budget")
             if self._proc is None:
                 self._proc = subprocess.Popen(
-                    [*_command(), "--text"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+                    _command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
                 )
             proc = self._proc
             assert proc.stdin is not None and proc.stdout is not None
@@ -260,25 +372,19 @@ class TextParser:
             finally:
                 watchdog.cancel()
                 watchdog.join()
-            tree = cast(ast.Module, _unpack(_decode_reply(response)))
+            reply = _decode_reply(response)
+            if operation == "parse":
+                reply = _unpack(reply)
+                if not isinstance(reply, ast.Module):
+                    raise ValueError("invalid syntax tree")
             worker_timeout()
-            return tree
+            return reply
 
 
 def _run(operation: str, source: str, filename: str, argument: Any = None) -> Any:
-    # Only the installed worker is executed. Source travels as decoded text,
-    # never as a script or a command-line argument. Discovery paths are
-    # never installed on the worker's sys.path.
-    worker_timeout()
-    result = subprocess.run(
-        _command(),
-        input=marshal.dumps((operation, source, filename, argument)),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        check=True,
-        timeout=worker_timeout(),
-    )
-    return _decode_reply(result.stdout)
+    # Discovery paths and source are data, never part of the command line.
+    with closing(TextParser(monotonic() + worker_timeout())) as parser:
+        return parser._request(operation, source, filename, argument)
 
 
 def _decode_reply(response: bytes) -> Any:
@@ -293,7 +399,7 @@ def _decode_reply(response: bytes) -> Any:
 
 
 def parse(source: str, filename: str, *, validate: bool = False) -> ast.Module:
-    return cast(ast.Module, _unpack(_run("parse", source, filename, validate)))
+    return cast(ast.Module, _run("parse", source, filename, validate))
 
 
 def compile_bytes(source: str, filename: str, optimize: int, retained: bool = False) -> bytes:
@@ -322,15 +428,12 @@ def _respond() -> bytes:
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--text"]:
-        while True:
-            try:
-                response = _respond()
-            except EOFError:
-                break
-            sys.stdout.buffer.write(len(response).to_bytes(4, "big"))
-            sys.stdout.buffer.write(response)
-            sys.stdout.buffer.flush()
-            del response
-    else:
-        sys.stdout.buffer.write(_respond())
+    while True:
+        try:
+            response = _respond()
+        except EOFError:
+            break
+        sys.stdout.buffer.write(len(response).to_bytes(4, "big"))
+        sys.stdout.buffer.write(response)
+        sys.stdout.buffer.flush()
+        del response
