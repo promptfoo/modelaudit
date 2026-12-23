@@ -50,6 +50,25 @@ def rewrite_extracted_member_location(
     return f"{archive_location} {location}"
 
 
+def rewrite_extracted_member(
+    finding: Issue | Check,
+    extracted_path: str,
+    archive_location: str,
+    *,
+    preserve_non_delimited_suffix: bool = True,
+) -> None:
+    """Replace a temporary path in the location and in the details that repeat it."""
+    finding.location = rewrite_extracted_member_location(
+        finding.location,
+        extracted_path,
+        archive_location,
+        preserve_non_delimited_suffix=preserve_non_delimited_suffix,
+    )
+    for key, value in list((finding.details or {}).items()):
+        if isinstance(value, str) and (value == extracted_path or value.startswith(f"{extracted_path}:")):
+            finding.details[key] = f"{archive_location}{value[len(extracted_path) :]}"
+
+
 def rewrite_nested_member(
     result: ScanResult,
     extracted_path: str,
@@ -62,8 +81,6 @@ def rewrite_nested_member(
     archive_location = f"{archive_path}:{member_name}"
     findings: Iterator[Issue | Check] = chain(result.issues, result.checks)
     for finding in findings:
-        finding.location = rewrite_extracted_member_location(
-            finding.location, extracted_path, archive_location, preserve_non_delimited_suffix=False
-        )
+        rewrite_extracted_member(finding, extracted_path, archive_location, preserve_non_delimited_suffix=False)
         child = finding.details.get(entry_key)
         finding.details[entry_key] = f"{member_name}:{child}" if isinstance(child, str) and child else member_name

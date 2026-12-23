@@ -27,7 +27,7 @@ from ..utils.file.detection import (
 from ..utils.file.handlers import private_scan_directory
 from ..utils.tokenizer_audit import tokenizer_audit_scope
 from ._archive_config import get_archive_depth
-from ._archive_locations import rewrite_extracted_member_location
+from ._archive_locations import rewrite_extracted_member
 from ._archive_outcomes import member_scan_incomplete
 from .archive_dispatch import _merge_composed_scan_result
 from .archive_member_security import scan_archive_member_for_known_risks
@@ -596,9 +596,7 @@ class CompressedScanner(BaseScanner):
     def _rewrite_inner_locations(inner_result: ScanResult, temp_path: str, provenance: str) -> None:
         findings: Iterator[Issue | Check] = chain(inner_result.issues, inner_result.checks)
         for finding in findings:
-            finding.location = rewrite_extracted_member_location(
-                finding.location, temp_path, provenance, preserve_non_delimited_suffix=False
-            )
+            rewrite_extracted_member(finding, temp_path, provenance, preserve_non_delimited_suffix=False)
 
             if finding.details:
                 finding.details["compressed_wrapper"] = provenance

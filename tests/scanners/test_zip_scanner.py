@@ -23,6 +23,8 @@ from modelaudit import core
 from modelaudit.cache import get_cache_manager, reset_cache_manager
 from modelaudit.cache.optimized_config import build_cache_version_context
 from modelaudit.config import ModelAuditConfig, reset_config, set_config
+from modelaudit.integrations._sarif_baseline import load_sarif_baseline
+from modelaudit.integrations.sarif_formatter import format_sarif_output
 from modelaudit.rules import Severity
 from modelaudit.scanner_selection import normalize_scanner_selection_config
 from modelaudit.scanners import _registry, archive_dispatch, archive_member_security
@@ -214,6 +216,42 @@ def test_archive_symlink_policies_are_independent() -> None:
         isinstance(policy, list) and tuple(policy) == pytorch_zip_scanner.CRITICAL_SYSTEM_PATHS for policy in policies
     )
     assert len({id(policy) for policy in policies}) == len(policies)
+
+
+@pytest.mark.parametrize("container", ["zip", "nested_zip", "tar", "gzip"])
+def test_repeated_archive_scan_matches_its_baseline(tmp_path: Path, container: str) -> None:
+    """Members are extracted to random paths, which must not reach the report."""
+    payload = b"cos\nsystem\n(S'id'\ntR."
+    if container == "gzip":
+        archive = tmp_path / "weights.pkl.gz"
+        archive.write_bytes(gzip.compress(payload))
+    elif container == "tar":
+        archive = tmp_path / "bundle.tar"
+        with tarfile.open(archive, "w") as tar:
+            member = tarfile.TarInfo("weights.pkl")
+            member.size = len(payload)
+            tar.addfile(member, io.BytesIO(payload))
+    else:
+        archive = tmp_path / "bundle.zip"
+        inner = io.BytesIO()
+        with zipfile.ZipFile(inner, "w") as bundle:
+            bundle.writestr("weights.pkl", payload)
+        with zipfile.ZipFile(archive, "w") as bundle:
+            if container == "nested_zip":
+                bundle.writestr("inner.zip", inner.getvalue())
+            else:
+                bundle.writestr("weights.pkl", payload)
+
+    baseline = tmp_path / "prior.sarif"
+    first = core.scan_model_directory_or_file(str(archive), cache_enabled=False)
+    baseline.write_text(format_sarif_output(first, [str(archive)]), encoding="utf-8")
+    second = core.scan_model_directory_or_file(str(archive), cache_enabled=False)
+    report = format_sarif_output(second, [str(archive)], baseline=load_sarif_baseline(baseline))
+
+    rows = json.loads(report)["runs"][0]["results"]
+    assert rows and {row["baselineState"] for row in rows} == {"unchanged"}
+    sources = {row["properties"]["pickle_source"] for row in rows if "pickle_source" in row["properties"]}
+    assert sources and all(source.startswith(str(archive)) for source in sources)
 
 
 def test_rewrite_extracted_member_location_preserves_scanner_specific_suffix_policy() -> None:

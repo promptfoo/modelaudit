@@ -21,7 +21,7 @@ from ..utils.file.detection import (
 )
 from ..utils.model_extensions import get_model_extensions
 from ._archive_config import get_archive_depth
-from ._archive_locations import DEFAULT_CRITICAL_SYSTEM_PATHS, rewrite_extracted_member_location
+from ._archive_locations import DEFAULT_CRITICAL_SYSTEM_PATHS, rewrite_extracted_member
 from .base import BaseScanner, IssueSeverity, ScanResult
 
 # Try to import yaml for YAML manifests
@@ -1006,9 +1006,9 @@ class OciLayerScanner(BaseScanner):
             member_location = f"{manifest_path}:{layer_ref}:{name}"
             # A provider may resolve issues while iterating its checks.
             for check in file_result.checks:
-                check.location = rewrite_extracted_member_location(check.location, tmp_path, member_location)
+                rewrite_extracted_member(check, tmp_path, member_location)
             for issue in file_result.issues:
-                issue.location = rewrite_extracted_member_location(issue.location, tmp_path, member_location)
+                rewrite_extracted_member(issue, tmp_path, member_location)
                 if issue.details is None:
                     issue.details = {}
                 issue.details["layer"] = layer_ref
