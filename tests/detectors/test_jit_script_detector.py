@@ -9563,6 +9563,7 @@ class TestJITScriptDetector:
             "setattr(alias, 'slots', replacement)",
             "\ndef replace(): alias.slots = replacement\nreplace()",
             "alias.slots = replacement\ndef unused(): box.slots = q",
+            "alias.slots = replacement\ndef unused(): delattr(box, 'slots')",
         ],
     )
     def test_property_replacement_follows_instance_not_shared_container(self, write: str) -> None:
@@ -9589,6 +9590,42 @@ class TestJITScriptDetector:
                     {"eval"} if callback == "eval" else set()
                 )
                 assert not limits
+
+    @pytest.mark.parametrize(
+        "remove",
+        [
+            "del alias.slots",
+            "delattr(alias, 'slots')",
+            "erase = delattr; erase(alias, 'slots')",
+            "object.__delattr__(alias, 'slots')",
+            "alias.__delattr__('slots')",
+            "erase = alias.__delattr__; erase('slots')",
+            "vars(alias).pop('slots')",
+            "ns = alias.__dict__; del ns['slots']",
+            "getattr(alias, '__dict__').clear()",
+            "alias.__dict__ = {}",
+            "setattr(alias, '__dict__', {})",
+            "alias.__setattr__('slots', [len])",
+            "setattr(alias, unknown, [len])",
+        ],
+    )
+    def test_property_cannot_reuse_a_deleted_or_escaped_instance_slot(self, remove: str) -> None:
+        source = (
+            "class Box:\n"
+            "    slots = [len]\n"
+            "    def __init__(self, slots): self.slots = slots\n"
+            "    @property\n"
+            "    def child(self): return self.slots\n"
+            "q = [eval]; box = Box(q); alias = box; other = Box(q)\n"
+            f"{remove}\n"
+        )
+        for name in ("box", "other"):
+            limits: set[str] = set()
+            tree = ast.parse(source + f"{name}.child[0] = len; q[0]('0')")
+            assert JITScriptDetector._dangerous_builtin_calls_in_tree(tree, limits=limits) == (
+                {"eval"} if name == "box" else set()
+            )
+            assert limits == ({"jit_unresolved_property"} if name == "box" else set())
 
     @pytest.mark.parametrize("access", ["Box().child", "box.child", "[box.child][0]", "box.child.__call__"])
     def test_scalar_property_uses_current_global_binding(self, access: str) -> None:

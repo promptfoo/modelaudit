@@ -966,7 +966,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             fid.startswith("property:") and fid not in self._replaced_properties for fid, _ in summary[2]
         ):
             override = ast.Attribute(value=node.value, attr="__getattribute__", ctx=ast.Load())
-            if self._function_summary_for_node(override) is None:
+            identity = self._lookup_container_identity(node.value.id) if isinstance(node.value, ast.Name) else None
+            if (
+                f"<escaped-instance:{identity}>" not in self.container_identity_scopes[0]
+                and self._function_summary_for_node(override) is None
+            ):
                 return summary
         if any(fid.startswith(("property:", "wrapped_property:")) for fid, _ in summary[2]):
             # A stack or branch may have replaced the descriptor. Applying its
@@ -3123,6 +3127,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.visit(target.value)
             attribute_key = self._attribute_alias_key(target)
             if attribute_key is not None:
+                self._invalidate_instance_slots(target.value, target.attr)
                 self._bind_attribute_key(attribute_key, None)
         elif isinstance(target, ast.Subscript):
             target = self._subscript_destination(target)
@@ -3186,6 +3191,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             attribute_key = self._attribute_alias_key(target)
             if attribute_key is not None:
                 if isinstance(target.value, ast.Name):
+                    if target.attr in {"__dict__", "__class__"}:
+                        self._invalidate_instance_slots(target.value)
                     self._replace_instance_slot(target.value.id, target.attr, container_identity, container_aliases)
                 self._bind_attribute_key(
                     attribute_key,
@@ -4816,6 +4823,23 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.container_identity_scopes[scope][name] = identity
             self.container_alias_scopes[scope][name] = aliases
 
+    def _invalidate_instance_slots(self, owner: ast.AST, attr: str | None = None) -> None:
+        if not isinstance(owner, ast.Name):
+            return
+        instance = self._lookup_container_identity(owner.id)
+        if instance is None or instance not in self._instance_identities:
+            return
+        if (
+            attr is not None
+            and attr not in {"__dict__", "__class__"}
+            and self._container_expression_identity(ast.Attribute(value=owner, attr=attr, ctx=ast.Load())) is None
+        ):
+            return
+        # Deletion can reveal a class attribute. Keep the original list alive,
+        # but stop trusting this instance's slot snapshots through every alias.
+        if self._snapshot_definition_write(instance):
+            self.container_identity_scopes[0][f"<escaped-instance:{instance}>"] = instance
+
     def _replace_instance_slot(
         self, owner: str, attr: str, identity: int | None, aliases: _ContainerAliases | None
     ) -> None:
@@ -5911,7 +5935,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         target: ast.AST | None = None
         name_node: ast.AST | None = None
         value: ast.AST | None = None
-        is_builtin_setattr = self._is_builtin_helper(node.func, "setattr")
+        helper = self._resolve_builtin_helper(node.func)
+        if helper == "vars" and len(node.args) == 1:
+            self._invalidate_instance_slots(node.args[0])
+        elif helper == "delattr" and len(node.args) == 2:
+            self._invalidate_instance_slots(node.args[0], self._constant_string(node.args[1]))
+        elif isinstance(node.func, ast.Attribute) and node.func.attr in {"__delattr__", "__setattr__"}:
+            if node.func.attr == "__delattr__" and len(node.args) == 2:
+                self._invalidate_instance_slots(node.args[0], self._constant_string(node.args[1]))
+            elif node.args:
+                self._invalidate_instance_slots(node.func.value, self._constant_string(node.args[0]))
+        is_builtin_setattr = helper == "setattr"
         is_object_setattr = (
             isinstance(node.func, ast.Attribute)
             and node.func.attr == "__setattr__"
@@ -5923,7 +5957,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return
         target_key = self._attribute_alias_key(target)
         if target_key is not None:
-            for attribute_name in self._constant_strings(name_node):
+            names = self._constant_strings(name_node)
+            if len(names) != 1 or names & {"__dict__", "__class__"}:
+                self._invalidate_instance_slots(target)
+            for attribute_name in names:
                 if (
                     isinstance(target, ast.Name)
                     and self._lookup_container_identity(target.id) in self._instance_identities
@@ -6051,7 +6088,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     _CONTAINER_WRITES = _LIST_WRITES | _MAPPING_WRITES
     _CONTAINER_CALLS = _CONTAINER_WRITES | _MAPPING_READS
 
+    _INSTANCE_ESCAPES = frozenset({"__dict__", "__delattr__", "__setattr__"})
+
     def _escaped_container_method(self, owner: ast.expr, methods: set[str]) -> None:
+        if methods & self._INSTANCE_ESCAPES:
+            self._invalidate_instance_slots(owner)
         if not methods & self._CONTAINER_WRITES and "__getitem__" not in methods:
             return
         identity = self._container_expression_identity(owner)
@@ -6087,7 +6128,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if (result := self._evaluated_calls[-1].pop(call, None)) and result.returned_sequence is not None:
                 self._evaluated_calls[-1][node] = result
                 self._evaluated_callables[-1][node] = _EvaluatedCallable(None, None)
-        if isinstance(node.ctx, ast.Load) and (node.attr in self._CONTAINER_WRITES or node.attr == "__getitem__"):
+        if isinstance(node.ctx, ast.Load) and (
+            node.attr in self._CONTAINER_WRITES or node.attr in self._INSTANCE_ESCAPES or node.attr == "__getitem__"
+        ):
             self._escaped_container_method(node.value, {node.attr})
 
     def _invalidate_mapping(self, identity: int) -> None:
