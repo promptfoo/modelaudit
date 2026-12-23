@@ -97,6 +97,7 @@ class _EvaluatedCallable(NamedTuple):
     summary: _FunctionAliasSummary | None
     identity: int | None = None
     strings: set[str] | None = None
+    namespace: bool = False
 
 
 class _AssignmentValue(NamedTuple):
@@ -423,7 +424,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._method_scopes = [(0, 0)]
         self._method_writes: dict[str, set[str]] = {}
         self._declared_writers: set[str] = set()
-        self._module_writers: set[ast.AST] = set()
+        self._writer_owners: dict[ast.AST, tuple[int, object]] = {}
         self._deferred_bodies: set[str] = set()
         self._deferred_reads: set[str] = set()
         self._builtin_fields: dict[str, bool] = {}
@@ -503,8 +504,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if call is not None:
             # Callbacks can close over the caller. A method instead sees
             # the frame in which its class was defined, skipping callers.
-            # A module writer sees pending globals but no caller locals.
-            self._method_scopes[-1] = (0, len(self.scope_kinds) - 1 if node in self._module_writers else 0)
+            self._method_scopes[-1] = (0, 0)
         for i in reversed(range(len(self._declared_methods) - 1)):
             if node in self._declared_methods[i]:
                 self._method_scopes[-1] = (i, len(self._declared_methods) - 1)
@@ -798,7 +798,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             for index in self._visible_scope_indexes(node.id):
                 return self._first_marker_value(index, marker_prefix)
             return None
-        if isinstance(node, ast.Call) and not node.args and self._is_module_namespace(node):
+        if (
+            isinstance(node, ast.Subscript) or (isinstance(node, ast.Call) and not node.args)
+        ) and self._is_module_namespace(node):
             return "globals()"
         if isinstance(node, ast.Attribute) and node.attr == "__getitem__":
             owner = self._resolve_builtin_helper(node.value)
@@ -2836,6 +2838,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return None
 
     def _is_module_namespace(self, node: ast.AST) -> bool:
+        if isinstance(node, ast.Subscript):
+            slot = self._evaluated_callables[-1].get(node)
+            return slot is not None and slot.namespace
         if isinstance(node, ast.Name):
             marker = self._operator_helper_marker_prefix(node.id) + "globals()"
             for index in self._visible_scope_indexes(node.id):
@@ -3151,6 +3156,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     self.visit(element)
                     self._snapshot_literal_entry(element)
                     slots[node] = _EvaluatedCallable(builtin, self._function_summary_for_node(element))
+                if self._resolve_operator_helper(element) == "globals()":
+                    if not isinstance(element, ast.Name) or f"<namespace:{element.id}>" in self.defined_names[0]:
+                        slots[node] = slots[node]._replace(namespace=True)
+                    else:
+                        self._invalidate_namespace_descriptor(None)
             self.visit(node.slice)
         return slots[node].builtin
 
@@ -4974,8 +4984,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._method_writes[function_id] = global_writes
             if self.scope_kinds[-2] == "class":
                 self._declared_writers.add(function_id)
-            elif self.scope_kinds[-2] == "module":
-                self._module_writers.add(node)
+            else:
+                frame = len(self.scope_kinds) - 2
+                self._writer_owners[node] = frame, self._cell_frames.setdefault(frame, object())
             if len(global_writes) == 1 and len(node.body) <= 3 and not node.decorator_list:
                 body = node.body
                 match body[-1]:
@@ -5376,6 +5387,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 else positional_offset
             )
             self._push_function_scope(function_node, default_bindings, call=node, positional_offset=effective_offset)
+            if capture := self._writer_owners.get(function_node):
+                parent, token = capture
+                frame = len(self.scope_kinds) - 1
+                if self._cell_frames.get(parent) is token:
+                    self._method_scopes[-1] = (parent, frame)
+                elif self.global_name_scopes[-1] or any(i >= 0 for i in self._nonlocal_names.get(frame, {}).values()):
+                    # A lost capture cannot justify a write to live state.
+                    if self.limits is not None:
+                        self.limits.add(_UNRESOLVED_PROPERTY_REASON)
+                    self._pop_scope()
+                    continue
             params = function_node.args.posonlyargs or function_node.args.args
             if params and getter_slots:
                 self._bind_instance_slots(params[0].arg, getter_slots, -1)
