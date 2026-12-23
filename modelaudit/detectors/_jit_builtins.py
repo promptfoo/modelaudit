@@ -465,17 +465,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.package_has_peers = False
         self._module: ast.Module | None = None
         self._method_aliases: dict[_Method, dict[tuple[str, ...], str]] = {}
-        self._read_methods: set[str] = set()
+        self._reachable_functions: set[str] = set()
         self._nonlocal_names: dict[int, set[str]] = {}
         self._changed_cells: dict[int, set[str]] = {}
-        self._exposed_globals: set[str] = set()
-        self._method_exposures: dict[_Method, set[str]] = {}
+        self._function_exposures: dict[str, set[str]] = {}
         self._checking_methods = False
         self._late_methods: dict[int, list[_LateClass]] = {}
         self._late_writes: dict[int, dict[str, _LateWrite]] = {}
         self._unknown_calls = 0
         self._protocol_reads: set[str] = set()
         self._method_uses: set[str] = set()
+        self._method_fields: set[str] = set()
+        self._possible_field_calls: set[str] = set()
         self.global_name_scopes: list[set[str]] = [set()]
         self.next_container_identity = 1
         self.mutable_sequence_identities: set[int] = set()
@@ -3596,6 +3597,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         function_summary: _FunctionAliasSummary | None = None,
         scope_index: int = -1,
     ) -> None:
+        # Different owners may alias the same object. An implicit call
+        # can observe a new field even if a later write restores it.
+        if builtin and self._method_fields and isinstance(target, (ast.Attribute, ast.Subscript)):
+            member = target.attr if isinstance(target, ast.Attribute) else self._constant_string(target.slice)
+            if member in self._method_fields:
+                self._possible_field_calls.add(builtin)
         if isinstance(target, ast.Subscript) and self._is_module_namespace(target.value):
             name = self._constant_string(target.slice)
             if name is not None and self._is_runtime_namespace(target.value):
@@ -4481,6 +4488,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 alternate.visit(node)
             finally:
                 self.findings.update(alternate.findings)
+        if self.limits is not None and self._possible_field_calls - self.findings:
+            self.limits.add(_UNRESOLVED_METHOD_REASON)
 
     def _replace_getter_default(self, assignment: ast.Assign) -> bool:
         # A definite replacement on a known getter changes only the default,
@@ -4974,9 +4983,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         )
                     ] if self._is_module_namespace(owner):
                         self._fixed_writes[id(node)] = helper
+        if exposed := self._definition_scopes[-1].exposed_globals:
+            self._function_exposures[function_id] = exposed
         if self.scope_kinds[-2] == "class":
-            if exposed := self._definition_scopes[-1].exposed_globals:
-                self._method_exposures[node] = exposed
             receiver = self._method_receiver(node)
             writes = self._method_aliases.setdefault(node, {})
             if receiver:
@@ -5752,7 +5761,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._nonlocal_names.pop(scope, None)
         changed_cells = self._changed_cells.pop(scope, set())
         if not scope:
-            changed_cells.update(self._exposed_globals & self._method_uses)
+            # A surviving writer can also be reached reflectively, without a
+            # load of its name. Overwritten, unread declarations do not count.
+            for fid, exposed in self._function_exposures.items():
+                node = self.function_nodes[fid]
+                summary = self.function_summary_scopes[0].get(getattr(node, "name", ""))
+                if fid in self._reachable_functions or (
+                    summary and self._reserve_index_work(len(summary[2])) and (fid, 0) in summary[2]
+                ):
+                    changed_cells.update((exposed & self._method_uses) - self.findings)
         for index, context in enumerate(classes):
             methods, aliases, names, cells, global_reads = context
             names.update(global_reads if not scope else global_reads & self.global_name_scopes[scope])
@@ -5919,7 +5936,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # declarations that could escape through a decorator or class-body read.
         live = {fid for summary in methods.values() for fid, _ in summary[2]}
         retained = [
-            m for m in writes if exposed or m.decorator_list or str(id(m)) in live or str(id(m)) in self._read_methods
+            m
+            for m in writes
+            if exposed or m.decorator_list or str(id(m)) in live or str(id(m)) in self._reachable_functions
         ]
         aliases = {key: value for m in retained for key, value in writes[m].items()}
         initializer = method_nodes.get("__init__")
@@ -5933,7 +5952,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             global_reads: set[str] = set()
             nested_globals: set[str] = set()
             for method in retained:
-                self._exposed_globals.update(self._method_exposures.get(method, ()))
+                self._reachable_functions.add(str(id(method)))
                 declared = self._method_globals.get(method, ())
                 special = method.name.startswith("__") and method.name.endswith("__")
                 match method.body:
@@ -5950,6 +5969,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                                 self._method_uses.add(ref.id)
                             if special or method.decorator_list:
                                 self._protocol_reads.add(ref.id)
+                        elif isinstance(ref, ast.Attribute) and isinstance(ref.ctx, ast.Load):
+                            if not isinstance(ref.value, ast.Name) or ref.value.id not in parameters:
+                                self._method_fields.add(ref.attr)
                         elif isinstance(ref, ast.Global):
                             # A nested helper can read the global while its
                             # enclosing method still captures a same-named cell.
@@ -7161,12 +7183,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._report_work_limit()
 
     def visit_Name(self, node: ast.Name) -> None:
-        if (
-            self.scope_kinds[-1] == "class"
-            and isinstance(node.ctx, ast.Load)
-            and (summary := self.function_summary_scopes[-1].get(node.id))
-        ):
-            self._read_methods.update(fid for fid, _ in summary[2])
+        if isinstance(node.ctx, ast.Load) and (self.scope_kinds[-1] == "class" or self._function_exposures):
+            summary = self._lookup_function_summary(node.id)[1]
+            if summary and self._reserve_index_work(len(summary[2])):
+                self._reachable_functions.update(fid for fid, _ in summary[2])
         if node.id == "__builtins__" and isinstance(node.ctx, ast.Load) and self._is_module_namespace(node):
             self._invalidate_namespace_descriptor(None)
 

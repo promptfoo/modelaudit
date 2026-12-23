@@ -4451,6 +4451,25 @@ def test_torch_package_initializer_shadows_only_fresh_instances(tail: str, unsaf
         _assert_package_calls(source, {"eval"}, peers=True)
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "eval=len\nclass C:\n def run(self):return eval('1+1')\n"
+        "def enable():global eval;from builtins import CB as eval\n[enable][0]()\nC().run()",
+        *[
+            "class Q:pass\nq=Q()\nq.cb=len\nclass C:\n"
+            f" def __add__(self,other):return q.cb('1+1')\n{write}\nC()+1\nq.cb=len"
+            for write in ("q.cb=CB", "alias=q;alias.cb=CB", "vars(q)['cb']=CB", "setattr(q,'cb',CB)")
+        ],
+    ],
+)
+def test_torch_package_guards_external_method_writes(source: str) -> None:
+    _assert_package_calls(source.replace("CB", "len"), set())
+    limits: set[str] = set()
+    calls = high_risk_python_calls_in_source(source.replace("CB", "eval").encode(), builtin_limits=limits)
+    assert any(call.name == "eval" for call in calls) or "jit_unresolved_method" in limits
+
+
 def test_torch_package_method_can_expose_a_global_temporarily() -> None:
     source = (
         "eval=len\nclass C:\n"
