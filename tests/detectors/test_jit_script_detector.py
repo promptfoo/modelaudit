@@ -9711,6 +9711,32 @@ class TestJITScriptDetector:
                 set() if change == "reset(self)" else {"jit_unresolved_property"},
             )
 
+    @pytest.mark.parametrize(
+        "write", ["ns['q'] = [len]", "ns.update(q=[len])", "ns.__setitem__('q', [len])", "vars()['q'] = [len]"]
+    )
+    def test_namespace_rebound_property_returns_only_the_current_list(self, write: str) -> None:
+        source = (
+            "class Box:\n    @property\n    def child(self): return q\n"
+            f"q = [len]; original = q; ns = globals(); {write}; Box().child[0] = eval\n"
+        )
+        assert _analyze_aliases(source + "original[0]('1+1')") == (set(), set())
+        assert _analyze_aliases(source + "q[0]('1+1')") == ({"eval"}, set())
+
+    @pytest.mark.parametrize(
+        "write",
+        [
+            "if flag: ns = {}\nns['q'] = [len]",
+            "setter = ns.__setitem__; setter('q', [len])",
+            "dict.__setitem__(ns, 'q', [len])",
+        ],
+    )
+    def test_unknown_namespace_write_invalidates_property_replay(self, write: str) -> None:
+        prefix = "class Box:\n    @property\n    def child(self): return q\nns = globals(); "
+        sequence = prefix + f"q = [len]; original = q\n{write}\nBox().child[0] = eval; original[0]('1+1')"
+        assert _analyze_aliases(sequence) == (set(), {"jit_unresolved_property"})
+        scalar = prefix + f"q = len\n{write.replace('[len]', 'eval')}\nBox().child('1+1')"
+        assert _analyze_aliases(scalar)[1] == {"jit_unresolved_property"}
+
     @pytest.mark.parametrize("parameters", ["self, cb=callback", "self, *, cb=callback"])
     def test_property_default_keeps_definition_time_callback(self, parameters: str) -> None:
         for before, after in (("eval", "len"), ("len", "eval")):
@@ -9720,12 +9746,28 @@ class TestJITScriptDetector:
             )
             assert _analyze_aliases(source) == ({"eval"} if before == "eval" else set(), set())
 
+    @pytest.mark.parametrize(
+        "returned, access",
+        [("return Box", "instance()"), ("return Box()", "instance"), ("b = Box(); return b", "instance")],
+    )
+    def test_escaped_factory_property_marks_lost_callback_coverage(self, returned: str, access: str) -> None:
+        factory = (
+            "def factory(cb):\n    class Box:\n        @property\n"
+            f"        def child(self, fn=cb): return fn\n    {returned}\n"
+        )
+        assert _analyze_aliases(factory.replace("fn=cb", "fn=eval")) == (set(), set())
+        for first, second in (("len", "eval"), ("eval", "len"), ("len", "str")):
+            calls = f"instance = factory({first}); other = factory({second}); {access}.child('1+1')"
+            limits = {"jit_unresolved_property"} if "eval" in (first, second) else set()
+            assert _analyze_aliases(factory + calls) == (set(), limits)
+
     @pytest.mark.parametrize("access", ["Box().child", "box.child", "[box.child][0]", "box.child.__call__"])
-    def test_scalar_property_uses_current_global_binding(self, access: str) -> None:
+    @pytest.mark.parametrize("target", ["cb", "ns = globals(); ns['cb']"])
+    def test_scalar_property_uses_current_global_binding(self, access: str, target: str) -> None:
         for before, after in (("eval", "len"), ("len", "eval")):
             source = (
                 f"cb = {before}\nclass Box:\n    @property\n    def child(self): return cb\n"
-                f"box = Box(); cb = {after}; {access}('0')"
+                f"box = Box(); {target} = {after}; {access}('0')"
             )
             assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source)) == (
                 {"eval"} if after == "eval" else set()
