@@ -276,9 +276,16 @@ class _ScopeBindings(ast.NodeVisitor):
         self.nonlocal_names: set[str] = set()
         # Loop replay only treats explicit stores, deletions and definitions as rebindings.
         self.stores: set[str] = set()
+        self.yields = False
         for node in nodes:
             self.visit(node)
         self.local_names = self.local_names - (self.global_names | self.nonlocal_names)
+
+    def visit_Yield(self, node: ast.Yield | ast.YieldFrom) -> None:
+        self.yields = True
+        self.generic_visit(node)
+
+    visit_YieldFrom = visit_Yield
 
     def _store(self, name: str) -> None:
         self.local_names.add(name)
@@ -457,6 +464,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._method_scopes = [(0, 0)]
         self._method_writes: dict[str, set[str]] = {}
         self._declared_writers: set[str] = set()
+        self._deferred_bodies: set[str] = set()
+        self._awaited: set[ast.expr] = set()
+        self._invoked_properties: set[ast.expr] = set()
         self._implicit_writers: dict[int, list[tuple[str, bool]]] = {}
         self._fixed_writes: dict[int, str] = {}
         self._shadowed_builtins: set[str] = set()
@@ -537,6 +547,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if call is not None:
             evaluated = self._call_arguments(call)
         bindings = _ScopeBindings([node.body] if isinstance(node, ast.Lambda) else node.body)
+        if isinstance(node, ast.AsyncFunctionDef) or bindings.yields:
+            self._deferred_bodies.add(str(id(node)))
         self._push_scope(kind="function")
         if call is not None:
             # Callbacks can close over the caller. A method instead sees
@@ -1226,7 +1238,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         ):
             self.limits.add(_UNRESOLVED_PROPERTY_REASON)
 
-    def _read_only_getter(self, function_id: str) -> bool:
+    def _read_only_getter(self, function_id: str) -> bool | None:
+        """None means even the definition-time return is only a guess."""
         getter = self.function_nodes.get(function_id)
         if not isinstance(getter, ast.FunctionDef) or len(getter.body) > 2 or not (ret := _simple_return(getter.body)):
             return False
@@ -1273,8 +1286,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     and self._function_summary_for_node(item.func) is None
                 ):
                     return False
-            elif isinstance(item, (ast.NamedExpr, ast.comprehension, ast.Yield, ast.YieldFrom, ast.Await)):
-                return False
+            elif isinstance(item, ast.expr) and not (
+                isinstance(item, (ast.Name, ast.Constant, ast.List, ast.Tuple, ast.Attribute))
+                or (isinstance(item, ast.Subscript) and isinstance(item.slice, ast.Constant))
+                or (isinstance(item, ast.IfExp) and isinstance(item.test, ast.Constant))
+                or (isinstance(item, ast.Dict) and all(isinstance(key, ast.Constant) for key in item.keys))
+            ):
+                # Operators and implicit truth/iteration can invoke unknown user code.
+                return None
         return True
 
     def _binding_from_expression(self, node: ast.AST) -> _BuiltinAliasBinding:
@@ -1424,7 +1443,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         owner_index, summary = self._lookup_function_summary(node.id)
         if summary is None:
             return
-        effects, _return_binding, _functions = summary
+        effects, _return_binding, functions = summary
+        if node not in self._awaited and any(fid in self._deferred_bodies for fid, _ in functions):
+            return  # Creating a coroutine or generator cannot publish definite writes.
         for kind, target_name, binding in effects:
             target_scope = 0 if kind == "global" else owner_index
             if kind == "global_delete":
@@ -4965,8 +4986,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._declared_writers.add(function_id)
             if len(global_writes) == 1 and len(node.body) <= 3 and not node.decorator_list:
                 body = node.body
-                if isinstance(body[-1], ast.Return) and isinstance(body[-1].value, ast.Constant):
-                    body = body[:-1]
+                match body[-1]:
+                    case ast.Return(value=ast.Constant()) | ast.Expr(value=ast.Yield(value=ast.Constant() | None)):
+                        body = body[:-1]
                 match body:
                     case [
                         ast.Global() | ast.Nonlocal(),
@@ -5378,6 +5400,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 # for invalidation without committing speculative slot writes.
                 self.container_identity_scopes[-1][params[0].arg] = instance
                 self.container_identity_scopes[-1][f"<receiver:{instance}>"] = None
+            deferred = function_id in self._deferred_bodies and node.func not in self._awaited
+            if deferred:
+                self._start_definition()
             self.active_function_calls.add(function_id)
             if class_name is not None:
                 self.active_class_calls.append(class_name)
@@ -5460,7 +5485,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         # Other return sites may refer to a different list.
                         self._report_work_limit()
             finally:
-                self._pop_scope()
+                if deferred:
+                    # Keep evidence from the body but roll back speculative
+                    # mutations. The consumer may execute it later or never.
+                    if self._definition_scopes[-1].state and self.limits is not None:
+                        self.limits.add(_UNRESOLVED_PROPERTY_REASON)
+                    self._finish_definition()
+                    self._guard_method_writes(function_id, implicit=True)
+                else:
+                    self._pop_scope()
                 if class_name is not None:
                     self.active_class_calls.pop()
                 self.active_function_calls.discard(function_id)
@@ -7196,10 +7229,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             # Introspection exposes mutable defaults and writable closure cells.
             self._written_attribute(node)
         if isinstance(node.ctx, ast.Load) and (getter := self._property_summary(node)):
-            if not all(self._read_only_getter(fid) for fid, _ in getter[2]):
+            replay = [self._read_only_getter(fid) for fid, _ in getter[2]]
+            if None in replay:
+                possible_callback = node in self._invoked_properties or bool(getter[1] and getter[1][0])
+                self._unresolved_property(node, uncertain=possible_callback)
+                return
+            if not all(replay):
                 # Never replay speculative writes from a descriptor. Preserve
                 # any known return without erasing live callbacks.
-                uncertain = any(
+                uncertain = node in self._invoked_properties or any(
                     (fn := self.function_nodes.get(fid)) and fn.args in self._uncaptured_defaults
                     for fid, _ in getter[2]
                 )
@@ -7656,6 +7694,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 key = f"<implicit:{name}>"
                 markers[key] = id(method) if helper and markers.get(key, id(method)) == id(method) else None
             if not self._same_builtin(name, helper):
+                if implicit and fid in self._deferred_bodies and self.limits is not None:
+                    self.limits.add(_UNRESOLVED_PROPERTY_REASON)
                 self._invalidate_namespace_descriptor(None if name == "*" else name)
 
     def _global_rebound(self, name: str, *, wildcard: bool = True) -> bool:
@@ -7805,6 +7845,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # Recheck its body without propagating receiver writes or live returns.
         return [], None, tuple((f"reflected:{fid}", offset) for fid, offset in method[2])
 
+    def visit_Await(self, node: ast.Await) -> None:
+        if isinstance(node.value, ast.Call):
+            self._awaited.add(node.value.func)
+        self.visit(node.value)
+
     def visit_Call(self, node: ast.Call) -> None:
         # A locals() or vars() alias can retain methods without reading their names.
         if (
@@ -7843,6 +7888,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             )
         )
         if visit_first:
+            if isinstance(receiver, ast.Attribute):
+                self._invoked_properties.add(receiver.value if receiver.attr == "__call__" else receiver)
             self.visit(node.func)
         if builtin := self._resolve_builtin(node.func):
             self.findings.add(builtin)

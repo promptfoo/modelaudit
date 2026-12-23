@@ -10680,6 +10680,47 @@ class TestJITScriptDetector:
         field = source.replace("class Fake:", "class Fake:\n cb=len").replace("VALUE", ordinary)
         assert _analyze_aliases(field) == (set(), set())
 
+    @pytest.mark.parametrize(
+        "writer",
+        ["async def change():global cb;cb=len", "def change():global cb;cb=len;yield"],
+    )
+    def test_delayed_writes_do_not_publish_at_creation(self, writer: str) -> None:
+        setup = "cb=VALUE\nclass Box:\n @property\n def child(self):return cb\n"
+        source = f"{setup}{writer}\nc=change()\nBox().child('1+1')\nc.close()"
+        assert "eval" in _analyze_aliases(source.replace("VALUE", "eval"))[0]
+        assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
+
+    @pytest.mark.parametrize(
+        "writer",
+        [
+            "async def change():global cb;cb=eval\nimport asyncio;asyncio.run(change())",
+            "def change():global cb;cb=eval;yield\nnext(change())",
+        ],
+    )
+    def test_indirectly_consumed_writer_cannot_clear_direct_calls(self, writer: str) -> None:
+        calls, limits = _analyze_aliases(f"cb=len\n{writer}\ncb('1+1')")
+        assert "eval" in calls or "jit_unresolved_property" in limits
+
+    def test_awaiting_writer_publishes_its_effects(self) -> None:
+        source = (
+            "cb=eval\nclass Box:\n @property\n def child(self):return cb\n"
+            "async def change():global cb;cb=VALUE\nasync def run():\n await change()\n Box().child('1')"
+        )
+        assert "eval" in _analyze_aliases(source.replace("VALUE", "eval"))[0]
+        assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
+
+    def test_getter_operator_cannot_establish_a_callback(self) -> None:
+        source = (
+            "q=[eval]\nclass Box:\n @property\n def child(self):return (q+[])[0]\n"
+            "class Fake:\n def __add__(self,other):return [VALUE]\nq=Fake()\nBox().child('1+1')"
+        )
+        for callback in ("eval", "len"):
+            assert _analyze_aliases(source.replace("VALUE", callback)) == (set(), {"jit_unresolved_property"})
+        assert _analyze_aliases("class C:\n x=1\n @property\n def width(self):return self.x*2\nC().width") == (
+            set(),
+            set(),
+        )
+
     def test_nested_hook_does_not_establish_the_enclosing_expression_result(self) -> None:
         source = (
             "q=[eval]\nclass Box:\n @property\n def child(self):return q[0] if enabled else len\n"
