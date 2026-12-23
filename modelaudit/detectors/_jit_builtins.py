@@ -383,6 +383,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.work = work or self.new_work()
         self._captured_defaults: dict[ast.expr, _DefaultArgumentBinding] = {}
         self._conflicting_defaults: set[ast.expr] = set()
+        self._uncaptured_defaults: dict[ast.arguments, set[str]] = {}
         self._resolving_arguments: set[ast.Call | ast.arguments] = set()
         self._path_indexes: dict[int, _PathIndex] = {}
         self.alias_scopes: list[dict[str, str | None]] = [{}]
@@ -1064,12 +1065,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if not isinstance(getter, ast.FunctionDef) or len(getter.body) > 2 or not (ret := _simple_return(getter.body)):
             return False
         # Bound the frontier too: ast.walk eagerly queues all literal siblings.
+        uncaptured = self._uncaptured_defaults.get(getter.args, ())
         nodes: list[ast.AST] = [ret]
         for item in nodes:
             if isinstance(item, ast.Dict) and len(item.keys) > 64:
                 return False
             nodes.extend(islice(ast.iter_child_nodes(item), 65 - len(nodes)))
             if len(nodes) > 64:
+                return False
+            # A property implicitly uses its defaults. Resolving an uncaptured
+            # argument again could read an entirely different class or object.
+            if isinstance(item, ast.Name) and item.id in uncaptured:
                 return False
             if (
                 isinstance(item, ast.Name)
@@ -4504,17 +4510,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return binding, identity
 
         bindings: dict[str, _DefaultArgumentBinding | None] = {}
-        positional_arguments = [*arguments.posonlyargs, *arguments.args]
-        if arguments.defaults:
-            for argument, default in zip(
-                positional_arguments[-len(arguments.defaults) :],
-                arguments.defaults,
-                strict=True,
-            ):
-                bindings[argument.arg] = bind(default)
-        for argument, kw_default in zip(arguments.kwonlyargs, arguments.kw_defaults, strict=True):
-            if kw_default is not None:
-                bindings[argument.arg] = bind(kw_default)
+        positional = [*arguments.posonlyargs, *arguments.args]
+        parameters = positional[len(positional) - len(arguments.defaults) :] + arguments.kwonlyargs
+        for param, default in zip(parameters, chain(arguments.defaults, arguments.kw_defaults), strict=True):
+            if default is None:
+                continue
+            bindings[param.arg] = bind(default)
+            if defining and self.scope_kinds[-1] == "class" and not isinstance(default, ast.Constant):
+                saved = self._captured_defaults.get(default)
+                if saved is None or (saved[1] is None and not any(saved[0])):
+                    self._uncaptured_defaults.setdefault(arguments, set()).add(param.arg)
         return bindings
 
     def _start_definition(self) -> None:
@@ -6461,7 +6466,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if not all(self._read_only_getter(fid) for fid, _ in getter[2]):
                 # Never replay speculative writes from a descriptor. Preserve
                 # any known return without erasing live callbacks.
-                self._unresolved_property(node, getter[1][0] if getter[1] else None)
+                uncertain = any(
+                    (fn := self.function_nodes.get(fid)) and fn.args in self._uncaptured_defaults
+                    for fid, _ in getter[2]
+                )
+                self._unresolved_property(node, getter[1][0] if getter[1] else None, uncertain=uncertain)
                 return
             # A property read invokes the getter on the current state. Reuse
             # the helper call budget and capture the return before scope exit.

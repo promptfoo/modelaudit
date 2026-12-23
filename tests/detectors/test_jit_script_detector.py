@@ -9736,6 +9736,35 @@ class TestJITScriptDetector:
                 set(),
             )
 
+    @pytest.mark.parametrize("params", ["h=Holder", "*, h=Holder()"])
+    def test_uncaptured_property_default_does_not_resolve_a_replacement_name(self, params: str) -> None:
+        for before, after in (("eval", "len"), ("len", "eval")):
+            source = (
+                f"class Holder: cb = {before}\nclass Other: cb = {after}\n"
+                f"class Box:\n    @property\n    def child(self, {params}): return h.cb\n"
+                "Holder = Other\nBox().child('1+1')"
+            )
+            assert _analyze_aliases(source) == (
+                {"eval"} if before == "eval" else set(),
+                {"jit_unresolved_property"},
+            )
+
+    def test_unused_uncaptured_default_does_not_hide_current_callback(self) -> None:
+        for before, after in (("eval", "len"), ("len", "eval")):
+            source = (
+                f"cb = {before}; n = 2\nclass Box:\n    @property\n"
+                f"    def child(self, unused=n): return cb\ncb = {after}; Box().child('1+1')"
+            )
+            assert _analyze_aliases(source) == ({"eval"} if after == "eval" else set(), set())
+
+    def test_empty_class_default_can_gain_a_callback_after_definition(self) -> None:
+        source = (
+            "class Holder: pass\nclass Box:\n    @property\n    def child(self, h=Holder): return h.cb\n"
+            "Holder.cb = eval; Box().child('1+1')"
+        )
+        for read in ("h.cb", "getattr(h, 'cb')"):
+            assert _analyze_aliases(source.replace("h.cb", read))[1] == {"jit_unresolved_property"}
+
     @pytest.mark.parametrize("parameters", ["self, cb=callback", "self, *, cb=callback"])
     def test_property_default_keeps_definition_time_callback(self, parameters: str) -> None:
         for before, after in (("eval", "len"), ("len", "eval")):
