@@ -8915,7 +8915,7 @@ class TestJITScriptDetector:
         visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
         definitions = "\n".join(f"def saved{i}(x=[len, len, len, len]): pass" for i in range(12))
         visitor.visit(ast.parse(definitions + "\neval('0')"))
-        assert sum(len(binding[2]) for binding, _ in visitor._sequence_defaults.values()) <= 16
+        assert sum(len(binding[2]) for binding, _ in visitor._captured_defaults.values()) <= 16
         assert visitor.limits == {"jit_sequence_work_limit"}
         assert visitor.findings == {"eval"}
 
@@ -9691,6 +9691,15 @@ class TestJITScriptDetector:
                 {"eval"} if before == "eval" else set(),
                 set() if change == "reset(self)" else {"jit_unresolved_property"},
             )
+
+    @pytest.mark.parametrize("parameters", ["self, cb=callback", "self, *, cb=callback"])
+    def test_property_default_keeps_definition_time_callback(self, parameters: str) -> None:
+        for before, after in (("eval", "len"), ("len", "eval")):
+            source = (
+                f"callback = {before}\nclass Box:\n    @property\n    def child({parameters}): return cb\n"
+                f"callback = {after}\nBox().child('1+1')"
+            )
+            assert _analyze_aliases(source) == ({"eval"} if before == "eval" else set(), set())
 
     @pytest.mark.parametrize("access", ["Box().child", "box.child", "[box.child][0]", "box.child.__call__"])
     def test_scalar_property_uses_current_global_binding(self, access: str) -> None:

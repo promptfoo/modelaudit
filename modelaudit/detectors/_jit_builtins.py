@@ -381,7 +381,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._argument_contents: dict[int, tuple[_ContainerAliases, _ContainerFunctions]] = {}
         self._evaluated_calls: list[dict[ast.AST, _CallBindings]] = [{}]
         self.work = work or self.new_work()
-        self._sequence_defaults: dict[ast.expr, _DefaultArgumentBinding] = {}
+        self._captured_defaults: dict[ast.expr, _DefaultArgumentBinding] = {}
         self._conflicting_defaults: set[ast.expr] = set()
         self._resolving_arguments: set[ast.Call | ast.arguments] = set()
         self._path_indexes: dict[int, _PathIndex] = {}
@@ -4420,15 +4420,22 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         def bind(default: ast.expr) -> _DefaultArgumentBinding | None:
             if not defining and default in self._conflicting_defaults:
                 return None
-            if not defining and (saved := self._sequence_defaults.get(default)) is not None:
+            if not defining and (saved := self._captured_defaults.get(default)) is not None:
                 return saved
             if defining:
                 self.visit(default)
             binding = self._binding_from_expression(default)
             identity = self._container_expression_identity(default)
             if defining and default not in self._conflicting_defaults:
-                previous = self._sequence_defaults.pop(default, None)
-                if previous is not None and (identity is None or previous[1] != identity):
+                scalar = (
+                    self.scope_kinds[-1] == "class"
+                    and identity is None
+                    and not (binding[2] or binding[3] or binding[5])
+                )
+                previous = self._captured_defaults.pop(default, None)
+                if previous is not None and (
+                    previous[1] != identity or (identity is None and not (scalar and previous[0] == binding))
+                ):
                     # Callable summaries identify a declaration, not a particular
                     # factory invocation. Never attribute a later default to an
                     # earlier callable that may still be in scope.
@@ -4437,13 +4444,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if (
                     identity in self.mutable_sequence_identities
                     or self._sequence_container_length(binding[2]) is not None
+                    or scalar
                 ):
                     # Rebinding the source name does not change a function's default.
                     # Keep bounded snapshots; list writes publish updates keyed by identity.
                     aliases = self._retain_derived_entries(binding[2])
                     functions = self._retain_derived_entries(binding[3])
                     saved = ((*binding[:2], aliases, functions, *binding[4:]), identity)
-                    self._sequence_defaults[default] = saved
+                    self._captured_defaults[default] = saved
                     if identity in self.mutable_sequence_identities:
                         self._referenced_children.add(identity)
             return binding, identity
