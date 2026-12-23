@@ -10562,6 +10562,18 @@ class TestJITScriptDetector:
         )
         assert _analyze_aliases(source) == ({"eval"} if callback == "eval" else set(), {"jit_unresolved_property"})
 
+    @pytest.mark.parametrize("hook", ["__getattribute__", "__getattr__"])
+    def test_property_field_may_use_custom_dispatch(self, hook: str) -> None:
+        source = (
+            "class Holder: cb=eval\nh=Holder()\nclass Box:\n @property\n def child(self): return h.cb\n"
+            f"class Fake:\n def {hook}(self, key): return VALUE\nh=Fake()\nBox().child('1')"
+        )
+        assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, {"jit_unresolved_property"})
+        assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), {"jit_unresolved_property"})
+        ordinary = "eval" if hook == "__getattr__" else "object.__getattribute__(self, key)"
+        field = source.replace("class Fake:", "class Fake:\n cb=len").replace("VALUE", ordinary)
+        assert _analyze_aliases(field) == (set(), set())
+
     def test_property_cell_escape_preserves_live_binding_without_trusting_it(self) -> None:
         setup = "def outer():\n cb=eval\n class Box:\n  @property\n  def child(self):return cb\n"
         read = "\n return Box().child('1')\nouter()"
