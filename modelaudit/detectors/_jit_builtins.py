@@ -219,6 +219,13 @@ def _visit_callable_defaults(self: ast.NodeVisitor, node: ast.Lambda | ast.Funct
             self.visit(default)
 
 
+def _selected_expression(expr: ast.expr) -> ast.expr:
+    """Select only branches whose test is a literal and cannot invoke a hook."""
+    while isinstance(expr, ast.IfExp) and isinstance(expr.test, ast.Constant):
+        expr = expr.body if expr.test.value else expr.orelse
+    return expr
+
+
 def _simple_return(body: list[ast.stmt]) -> ast.Return | None:
     result = None
     for stmt in body:
@@ -803,7 +810,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _lookup_function_summary(self, name: str) -> tuple[int, _FunctionAliasSummary | None]:
         for index in self._visible_scope_indexes(name):
-            return index, self.function_summary_scopes[index].get(name)
+            summary = self.function_summary_scopes[index].get(name)
+            if (
+                summary
+                and self._replaced_properties
+                and any(f"<metadata:{fid}>" in self._replaced_properties for fid, _ in summary[2])
+            ):
+                return index, None
+            return index, summary
         return -1, None
 
     def _merge_function_summaries(self, *summaries: _FunctionAliasSummary | None) -> _FunctionAliasSummary | None:
@@ -3318,12 +3332,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return ast.Subscript(value=owner, slice=node.slice, ctx=node.ctx)
 
     _DESCRIPTOR_HOOKS = ("__init__", "__new__", "__set_name__")
+    _MUTABLE_METADATA = ("__defaults__", "__kwdefaults__", "__closure__")
 
     def _written_attribute(self, target: ast.Attribute, helper: str | None = None) -> tuple[str, ...] | None:
         owner = target.value
         if target.attr == "cell_contents":
             self.visit(owner)
-        if target.attr in {"__code__", "__defaults__", "__kwdefaults__", "__closure__"}:
+        if target.attr == "__code__" or target.attr in self._MUTABLE_METADATA:
             function = owner.value if isinstance(owner, ast.Attribute) and owner.attr == "fget" else owner
             if isinstance(function, ast.Attribute) and function is not owner:
                 self._written_attribute(function)
@@ -3331,6 +3346,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if target.attr == "__closure__":
                     self._replaced_properties.update(dict.fromkeys(f"<cell:{fid}>" for fid, _ in method[2]))
                 self._invalidate_getters(method)
+                for fid, _ in method[2]:
+                    if not fid.startswith(("property:", "wrapped_property:")):
+                        # Aliases share the function object. Its return and write
+                        # summaries cease to be reliable after a metadata edit.
+                        self._replaced_properties[f"<metadata:{fid}>"] = None
+                        if self.limits is not None:
+                            self.limits.add(_UNRESOLVED_PROPERTY_REASON)
                 if any(
                     getattr(self.function_nodes.get(fid), "name", None) in self._DESCRIPTOR_HOOKS
                     for fid, _ in method[2]
@@ -3338,6 +3360,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     self._uncertain_descriptors.add("__get__")
                 if self._forwards_lookup(method):
                     self._uncertain_descriptors.add("object")
+            elif not isinstance(target.ctx, ast.Load) and self.limits is not None:
+                # An indirect target may be an alias of any recorded function.
+                self.limits.add(_UNRESOLVED_PROPERTY_REASON)
         if isinstance(owner, ast.Subscript) and self._is_module_namespace(owner.value):
             name = self._constant_string(owner.slice)
             if name and self._class_marker(name) in self.builtins_module_aliases[0]:
@@ -5135,7 +5160,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 return
             self.work.sequence_entries -= work
         for function_id, positional_offset in functions:
-            if function_id in self.active_function_calls:
+            if function_id in self.active_function_calls or f"<metadata:{function_id}>" in self._replaced_properties:
                 continue
             function_node = self.function_nodes.get(function_id)
             if function_node is None:
@@ -5202,6 +5227,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     and returned is not None
                     and (call := self._evaluated_calls[-2].get(node)) is not None
                 ):
+                    if getter_slots is not None:
+                        returned = _selected_expression(returned)
+                        # _read_only_getter bounds this tree to 64 nodes. A nested
+                        # hook can change the final value without returning it.
+                        if self.limits is not None and any(
+                            isinstance(part, (ast.Attribute, ast.Subscript))
+                            and part is not returned
+                            and self._custom_lookup(part)
+                            for part in ast.walk(returned)
+                        ):
+                            self.limits.add(_UNRESOLVED_PROPERTY_REASON)
                     if getter_slots is not None and (dispatch := self._custom_lookup(returned)):
                         # A user-defined lookup need not return the tracked field or slot.
                         if self.limits is not None:
@@ -6502,6 +6538,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if self.scope_kinds[-1] == "class" and helper in {"locals", "vars"} and not args:
             # The live namespace can install a descriptor without a normal assignment.
             self.builtins_module_aliases[-1].add(self._OPAQUE_CLASS_MARKER)
+        if (
+            helper == "getattr"
+            and len(args) >= 2
+            and (member := self._constant_string(args[1])) in self._MUTABLE_METADATA
+        ):
+            self._written_attribute(ast.Attribute(value=args[0], attr=member, ctx=ast.Load()))
         if (helper == "vars" and len(args) == 1) or (helper == "delattr" and len(args) == 2):
             self._invalidate_instance_slots(args[0])
             if helper == "delattr" and (member := self._constant_string(args[1])):
@@ -6723,7 +6765,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
         self.visit(node.value)
-        if node.attr in {"__defaults__", "__kwdefaults__", "__closure__"} and isinstance(node.ctx, ast.Load):
+        if node.attr in self._MUTABLE_METADATA and isinstance(node.ctx, ast.Load):
             # Introspection exposes mutable defaults and writable closure cells.
             self._written_attribute(node)
         if isinstance(node.ctx, ast.Load) and (getter := self._property_summary(node)):

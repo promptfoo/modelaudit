@@ -14326,7 +14326,7 @@ class JITScriptDetector:
                     framework=framework,
                     context=context,
                     reason=_UNRESOLVED_PROPERTY_REASON,
-                    message="Embedded Python analysis could not resolve a property or instance attribute read",
+                    message="Embedded Python analysis could not resolve an attribute read or function metadata",
                 )
             )
         if _INDIRECT_GETITEM_REASON in builtin_limits:
