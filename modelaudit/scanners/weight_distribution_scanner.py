@@ -10,6 +10,8 @@ from collections.abc import Iterator
 from contextlib import suppress
 from typing import Any, BinaryIO, ClassVar
 
+from modelaudit_picklescan.zip_reader import open_member
+
 from ..scanner_results import mark_inconclusive_scan_result
 from .base import BaseScanner, IssueSeverity, ScanResult, logger
 from .zip_scanner import ZipPreflightRejected
@@ -482,6 +484,11 @@ class WeightDistributionScanner(BaseScanner):
             archive_handle.seek(0)
             if is_zip:
                 with zipfile.ZipFile(archive_handle) as archive:
+                    from .zip_scanner import zip_member_has_bounded_decoder
+
+                    if not all(zip_member_has_bounded_decoder(info) for info in archive.infolist()):
+                        self._record_extraction_incomplete("unsupported_zip_compression")
+                        return False
                     selected = self._select_pytorch_data_pickle(archive)
                     if selected is None:
                         return not self.extraction_incomplete
@@ -752,7 +759,7 @@ class WeightDistributionScanner(BaseScanner):
         if oversized(member_info.file_size):
             return None
         data = bytearray()
-        with archive.open(member_info, "r") as member:
+        with open_member(archive, member_info, max_bytes) as member:
             while chunk := member.read(_ZIP_MEMBER_READ_CHUNK_SIZE):
                 if oversized(len(data) + len(chunk)):
                     return None

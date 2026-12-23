@@ -20,6 +20,8 @@ from pathlib import PurePosixPath
 from typing import Any, ClassVar, Generic, Literal, NamedTuple, Protocol, TypeVar
 from urllib.parse import urlparse, urlunparse
 
+from modelaudit_picklescan.zip_reader import open_member
+
 from ..scanner_results import INCONCLUSIVE_SCAN_OUTCOME, mark_inconclusive_scan_result
 from ..utils import is_absolute_archive_path, is_critical_system_path, sanitize_archive_path
 from ..utils.file.detection import _normalize_archive_member_name
@@ -518,7 +520,7 @@ class TorchServeMarScanner(BaseScanner):
             )
 
         data = bytearray()
-        with archive.open(member_info, "r") as handle:
+        with open_member(archive, member_info, max_bytes) as handle:
             while True:
                 chunk = handle.read(64 * 1024)
                 if not chunk:
@@ -542,7 +544,7 @@ class TorchServeMarScanner(BaseScanner):
         try:
             with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp_file:
                 temp_path = temp_file.name
-                with archive.open(member_info, "r") as entry_file:
+                with open_member(archive, member_info, max_bytes) as entry_file:
                     while True:
                         chunk = entry_file.read(64 * 1024)
                         if not chunk:

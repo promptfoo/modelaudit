@@ -32,6 +32,7 @@ from modelaudit.detectors._jit_builtins import (
     _visit_callable_defaults,
 )
 from modelaudit.utils.helpers.evidence import format_evidence_string
+from modelaudit.utils.helpers.model_text import bounded_detector, parse_model_expression, parse_model_text
 
 if TYPE_CHECKING:
     from modelaudit.models import JITScriptFinding
@@ -411,7 +412,7 @@ def _resolve_alias_aware_high_risk_calls(tree: ast.AST) -> set[tuple[str, str]]:
 def _parse_embedded_python_snippet(code_str: str) -> tuple[ast.AST, int] | None:
     """Parse an extracted Python snippet, trimming trailing binary framing when needed."""
     try:
-        return ast.parse(code_str), len(code_str)
+        return parse_model_text(code_str), len(code_str)
     except (SyntaxError, ValueError) as exc:
         initial_error = exc
 
@@ -438,7 +439,7 @@ def _parse_embedded_python_snippet(code_str: str) -> tuple[ast.AST, int] | None:
         if candidate.strip() == "":
             continue
         try:
-            return ast.parse(f"{candidate}\n"), length
+            return parse_model_text(f"{candidate}\n"), length
         except (SyntaxError, ValueError):
             continue
     return None
@@ -821,7 +822,7 @@ def _compact_tail_module_lines(tail: bytes) -> Iterator[tuple[bytes, tuple[ast.s
     def parse_module_scope_statements(chunk: bytes) -> tuple[ast.stmt, ...] | None:
         decoded_chunk = chunk.decode("utf-8", errors="ignore").lstrip("\x00\ufeff")
         try:
-            tree = ast.parse(decoded_chunk)
+            tree = parse_model_text(decoded_chunk)
         except (RecursionError, SyntaxError, ValueError):
             return None
         parents, executed_statement_ids = _compact_module_scope_context(tree)
@@ -1407,7 +1408,7 @@ def _priority_assignment_aliases(source: str, tree: ast.AST, priority_aliases: s
         expensive_probes += 1
         probe = f"{source}\n" + "\n".join(_priority_assignment_probe_calls(target))
         try:
-            probe_tree = ast.parse(probe)
+            probe_tree = parse_model_text(probe)
         except (SyntaxError, ValueError):
             continue
         if _resolve_alias_aware_high_risk_calls(probe_tree):
@@ -4410,7 +4411,7 @@ def _simple_late_binding_name(code_line: bytes) -> str | None:
 
 def _parse_dedented_statement(statement: bytes) -> ast.Module | None:
     try:
-        return ast.parse(textwrap.dedent(statement.decode("utf-8", errors="ignore")))
+        return parse_model_text(textwrap.dedent(statement.decode("utf-8", errors="ignore")))
     except (RecursionError, SyntaxError, ValueError):
         return None
 
@@ -4428,7 +4429,7 @@ def _parse_late_replay_tree(source: str) -> ast.Module | None:
     ) and normalized_source.rstrip().endswith(":"):
         normalized_source += "\n    pass\n"
     try:
-        return ast.parse(normalized_source)
+        return parse_model_text(normalized_source)
     except (RecursionError, SyntaxError, ValueError):
         return None
 
@@ -4952,7 +4953,7 @@ def _preceding_static_scalar_guard_value(candidate: bytes, header_start: int, na
                 continue
             source = previous_line.strip().decode("utf-8", errors="ignore")
             try:
-                statement = ast.parse(source).body[0]
+                statement = parse_model_text(source).body[0]
             except (IndexError, SyntaxError, ValueError):
                 return "uncertain"
             if (
@@ -5114,7 +5115,7 @@ def _preceding_static_scalar_guard_value(candidate: bytes, header_start: int, na
             return None
         source = previous_line.strip().decode("utf-8", errors="ignore")
         try:
-            statement = ast.parse(source).body[0]
+            statement = parse_model_text(source).body[0]
         except (IndexError, SyntaxError, ValueError):
             return None
         writes_name, value = static_write_value(statement, previous_start)
@@ -5615,7 +5616,7 @@ def _constant_late_header_value(
     if guard_match is not None:
         guard_source = guard_match.group(1).decode("utf-8", errors="ignore")
         try:
-            guard_expression = ast.parse(guard_source, mode="eval").body
+            guard_expression = parse_model_expression(guard_source)
         except (SyntaxError, ValueError):
             guard_expression = None
         if guard_expression is not None:
@@ -5633,7 +5634,7 @@ def _constant_late_header_value(
     if raw_header.startswith(b"for "):
         loop_source = (raw_header + b"\n    pass\n").decode("utf-8", errors="ignore")
         try:
-            loop_statement = ast.parse(loop_source).body[0]
+            loop_statement = parse_model_text(loop_source).body[0]
         except (SyntaxError, ValueError):
             loop_statement = None
         if isinstance(loop_statement, ast.For) and _static_late_iter_truth(loop_statement.iter) is True:
@@ -5673,7 +5674,7 @@ def _constant_late_header_value(
 def _deterministic_abrupt_exception_name(code_line: bytes) -> str | None:
     source = code_line.decode("utf-8", errors="ignore")
     try:
-        statement = ast.parse(textwrap.dedent(source)).body[0]
+        statement = parse_model_text(textwrap.dedent(source)).body[0]
     except (IndexError, RecursionError, SyntaxError, ValueError):
         return None
     if isinstance(statement, ast.Raise) and isinstance(statement.exc, ast.Call):
@@ -5723,7 +5724,7 @@ def _deterministic_handler_catches_exception(
         return None
     source = (b"try:\n    pass\n" + raw_header + b"\n    pass\n").decode("utf-8", errors="ignore")
     try:
-        statement = ast.parse(source).body[0]
+        statement = parse_model_text(source).body[0]
     except (RecursionError, SyntaxError, ValueError):
         return None
     if not isinstance(statement, ast.Try) or not statement.handlers:
@@ -5845,7 +5846,7 @@ def _preceding_literal_loop_else_value(candidate: bytes, header_start: int) -> b
         if indent == header_indent and structural_line.startswith(b"for "):
             loop_source = (structural_line + b"\n    pass\n").decode("utf-8", errors="ignore")
             try:
-                loop_statement = ast.parse(loop_source).body[0]
+                loop_statement = parse_model_text(loop_source).body[0]
             except (SyntaxError, ValueError):
                 return None
             if not isinstance(loop_statement, ast.For) or _static_late_iter_truth(loop_statement.iter) is None:
@@ -5954,7 +5955,7 @@ def _preceding_late_branch_guards_are_false(candidate: bytes, header_start: int)
             return None
         guard_source = guard_match.group(1).decode("utf-8", errors="ignore")
         try:
-            expression = ast.parse(guard_source, mode="eval").body
+            expression = parse_model_expression(guard_source)
         except (SyntaxError, ValueError):
             expression = None
         if not isinstance(expression, ast.Constant):
@@ -6594,7 +6595,7 @@ def _alias_reference_root_names(node: ast.AST) -> set[str]:
 def _alias_binding_dependency_names(statement: bytes) -> set[str]:
     source = statement.decode("utf-8", errors="ignore")
     try:
-        tree = ast.parse(textwrap.dedent(source))
+        tree = parse_model_text(textwrap.dedent(source))
     except (SyntaxError, ValueError):
         return set()
     dependencies: set[str] = set()
@@ -6606,7 +6607,7 @@ def _alias_binding_dependency_names(statement: bytes) -> set[str]:
 def _assignment_value_dependency_names(statement: bytes) -> set[str]:
     source = statement.decode("utf-8", errors="ignore")
     try:
-        tree = ast.parse(textwrap.dedent(source))
+        tree = parse_model_text(textwrap.dedent(source))
     except (SyntaxError, ValueError):
         return set()
     dependencies: set[str] = set()
@@ -6623,7 +6624,7 @@ def _assignment_may_bind_priority_alias(
 ) -> bool:
     source = statement.decode("utf-8", errors="ignore")
     try:
-        tree = ast.parse(textwrap.dedent(source))
+        tree = parse_model_text(textwrap.dedent(source))
     except (SyntaxError, ValueError):
         return False
 
@@ -6847,10 +6848,10 @@ def _callable_root_names(fragment: bytes) -> set[str]:
     source = fragment.decode("utf-8", errors="ignore")
     source = textwrap.dedent(source)
     try:
-        tree = ast.parse(source)
+        tree = parse_model_text(source)
     except (SyntaxError, ValueError):
         try:
-            tree = ast.parse("def _candidate():\n" + textwrap.indent(source, "    "))
+            tree = parse_model_text("def _candidate():\n" + textwrap.indent(source, "    "))
         except (SyntaxError, ValueError):
             return set()
     root_names: set[str] = set()
@@ -6864,7 +6865,7 @@ def _callable_root_names(fragment: bytes) -> set[str]:
 def _member_load_root_names(fragment: bytes) -> set[str]:
     source = fragment.decode("utf-8", errors="ignore")
     try:
-        tree = ast.parse(textwrap.dedent(source))
+        tree = parse_model_text(textwrap.dedent(source))
     except (SyntaxError, ValueError):
         return set()
     root_names: set[str] = set()
@@ -7878,12 +7879,12 @@ def _late_shadow_aliases(
     """Return definite bindings and all possible with-targets from the same statement."""
     source = textwrap.dedent(code_line.decode("utf-8", errors="ignore"))
     try:
-        tree = ast.parse(source)
+        tree = parse_model_text(source)
     except SyntaxError:
         if not source.rstrip().endswith(":"):
             return frozenset(), frozenset()
         try:
-            tree = ast.parse(f"{source.rstrip()}\n    pass\n")
+            tree = parse_model_text(f"{source.rstrip()}\n    pass\n")
         except (SyntaxError, ValueError):
             return frozenset(), frozenset()
     except ValueError:
@@ -8473,7 +8474,7 @@ def _is_priority_assignment_context(context: bytes, statement: bytes, statement_
     code_str = (context + statement).decode("utf-8", errors="ignore")
     probe = code_str + "\n" + "\n".join(call for target in targets for call in _priority_assignment_probe_calls(target))
     try:
-        probe_tree = ast.parse(probe)
+        probe_tree = parse_model_text(probe)
     except (RecursionError, SyntaxError, ValueError):
         return False
     try:
@@ -8512,7 +8513,7 @@ def _compact_tracked_builtins_import_statement(statement: bytes) -> bytes | None
 def _canonical_builtins_member_import_aliases(statement: bytes, member_names: frozenset[str]) -> list[ast.alias]:
     source = statement.decode("utf-8", errors="ignore")
     try:
-        tree = ast.parse(source)
+        tree = parse_model_text(source)
     except (SyntaxError, ValueError):
         return []
 
@@ -8622,7 +8623,7 @@ def _is_priority_prefix_context_statement(
         return True
     code_str = statement.decode("utf-8", errors="ignore")
     try:
-        tree = ast.parse(code_str)
+        tree = parse_model_text(code_str)
     except (RecursionError, SyntaxError, ValueError):
         return False
     if aliases:
@@ -8658,7 +8659,7 @@ def _statement_bindings(statement: bytes) -> _StatementBindings:
     bound: set[str] = set()
     affected: set[str] = set()
     try:
-        tree = ast.parse(statement.decode("utf-8", errors="ignore"))
+        tree = parse_model_text(statement.decode("utf-8", errors="ignore"))
     except (SyntaxError, ValueError):
         return _StatementBindings(bound, affected)
 
@@ -9057,6 +9058,15 @@ def _embedded_python_analysis_incomplete_finding(
         details=details,
         framework=framework,
         type="analysis_incomplete",
+    )
+
+
+def _parser_failure() -> "JITScriptFinding":
+    return _embedded_python_analysis_incomplete_finding(
+        framework="unknown",
+        context="",
+        reason="isolated_parser_unavailable",
+        message="Embedded Python could not be inspected with the isolated parser",
     )
 
 
@@ -9529,7 +9539,7 @@ def _compact_builtins_mutation_alias_state(
 def _parse_compact_body(code_str: str) -> ast.Module | None:
     """Parse the complete snippet, allowing leading NUL padding but no partial-source recovery."""
     try:
-        return ast.parse(textwrap.dedent(code_str.lstrip("\x00")))
+        return parse_model_text(textwrap.dedent(code_str.lstrip("\x00")))
     except (RecursionError, SyntaxError, ValueError):
         return None
 
@@ -10015,7 +10025,7 @@ def _compact_snippet_shadowed_delattr_runpy_print_overwrite_calls(
         return set()
     source = textwrap.dedent(code_str)
     try:
-        tree = ast.parse(source)
+        tree = parse_model_text(source)
     except (RecursionError, SyntaxError, ValueError):
         return set()
     if _compact_snippet_has_shadowed_print(code_str, tree):
@@ -11114,7 +11124,7 @@ def _compact_snippet_typed_print_overwrite_replay(
     if "print" not in source and not inherited_typed_member_aliases:
         return set(), set()
     try:
-        tree = ast.parse(source)
+        tree = parse_model_text(source)
     except (RecursionError, SyntaxError, ValueError):
         return set(), set()
     deferred_annotations = _source_defers_annotations(source.encode("utf-8"))
@@ -12854,7 +12864,7 @@ def _compact_snippet_inactive_restore_high_risk_calls(
 ) -> set[tuple[str, str]]:
     source = textwrap.dedent(code_str)
     try:
-        tree = ast.parse(source)
+        tree = parse_model_text(source)
     except (RecursionError, SyntaxError, ValueError):
         return set()
     builtins_aliases = {"builtins"}
@@ -13715,7 +13725,7 @@ class JITScriptDetector:
     def _looks_like_dangerous_python_source(data: bytes) -> bool:
         """Return whether marker-free bytes look like dangerous embedded Python source."""
         try:
-            full_tree = ast.parse(textwrap.dedent(data.decode("utf-8")))
+            full_tree = parse_model_text(textwrap.dedent(data.decode("utf-8")))
         except (SyntaxError, UnicodeDecodeError, ValueError):
             return False
 
@@ -13858,6 +13868,7 @@ class JITScriptDetector:
             if op in text
         ]
 
+    @bounded_detector(_parser_failure)
     def scan_torchscript(
         self,
         data: bytes,
@@ -13914,6 +13925,7 @@ class JITScriptDetector:
 
         return findings
 
+    @bounded_detector(_parser_failure)
     def scan_tensorflow(self, data: bytes, context: str = "") -> list["JITScriptFinding"]:
         """Scan TensorFlow SavedModel for dangerous operations.
 
@@ -13961,6 +13973,7 @@ class JITScriptDetector:
 
         return findings
 
+    @bounded_detector(_parser_failure)
     def scan_onnx(self, data: bytes, context: str = "") -> list["JITScriptFinding"]:
         """Scan ONNX model for custom operators and dangerous patterns.
 
@@ -14109,7 +14122,7 @@ class JITScriptDetector:
         if not skips_unbounded_ast_prepass:
             try:
                 bounded_source = bounded.decode("utf-8")
-                bounded_tree = ast.parse(textwrap.dedent(bounded_source))
+                bounded_tree = parse_model_text(textwrap.dedent(bounded_source))
                 bounded_high_risk_calls = _resolve_alias_aware_high_risk_calls(bounded_tree)
                 bounded_suppressed_calls, bounded_explicit_high_risk_calls = (
                     _compact_snippet_typed_print_overwrite_replay(bounded_source)
@@ -14429,6 +14442,7 @@ class JITScriptDetector:
         DangerousNodeVisitor().visit(tree)
         return findings
 
+    @bounded_detector(_parser_failure)
     def scan_advanced_torchscript_vulnerabilities(self, data: bytes, context: str = "") -> list["JITScriptFinding"]:
         """Advanced TorchScript vulnerability scanning for sophisticated attacks"""
         findings: list[JITScriptFinding] = []
@@ -14586,6 +14600,7 @@ class JITScriptDetector:
         return findings
 
     @_builtin_work_scope()
+    @bounded_detector(_parser_failure)
     def scan_model(self, data: bytes, model_type: str = "unknown", context: str = "") -> list["JITScriptFinding"]:
         """Main entry point to scan a model for JIT/Script code execution risks.
 

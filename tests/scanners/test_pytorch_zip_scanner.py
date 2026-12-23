@@ -6640,6 +6640,23 @@ def test_pytorch_zip_discovery_marks_repeated_trivial_streams_filling_expanded_p
     assert discovery_check.details["entries"][0]["exception_type"] == "ValueError"
 
 
+@pytest.mark.parametrize("framed", [False, True])
+def test_exhausted_storage_probe_retains_critical_tail_evidence(tmp_path: Path, framed: bool) -> None:
+    tail = _malicious_proto0_system_payload()
+    if framed:
+        literal = b"X" + (70000).to_bytes(4, "little") + b"A" * 70000
+        blob = b"N." + _pickle_frame(b"J\x01\x00\x00\x00" + literal + tail)
+    else:
+        blob = b"N." * 32769 + tail
+    result = _scan_referenced_float_storage(tmp_path / "ambiguous.pt", blob, pad_with=b" ")
+    assert not result.success
+    assert "pytorch_zip_pickle_discovery_incomplete" in result.metadata["scan_outcome_reasons"]
+    assert any(
+        check.severity == IssueSeverity.CRITICAL and check.details.get("zip_entry") == "archive/data/0"
+        for check in result.checks
+    )
+
+
 def test_pytorch_zip_complete_stream_check_bounds_repeated_trivial_streams_after_padding() -> None:
     sample = b"N." + (b"\x00" * (256 * 1024 - len(b"N."))) + (b"I1\n." * (768 * 1024 // 4))
 
@@ -20972,3 +20989,70 @@ def test_rounded_initial_page_keeps_macho_probe_bounded(
     result = scanner.scan(str(path))
     assert "pytorch_zip_executable_member_probe_failed" not in result.metadata.get("scan_outcome_reasons", [])
     assert any(i.rule_code == "S503" for i in result.issues) == (arch_count == 1)
+
+
+@pytest.mark.parametrize("method", [zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA])
+def test_unsupported_peer_preserves_readable_pickle_finding(
+    tmp_path: Path, method: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "model.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("m/x.png", b"opaque", compress_type=method)
+        archive.writestr("m/data.pkl", b"cbuiltins\neval\n(V6*7\ntR.")
+        archive.writestr("m/version", b"3\n")
+
+    original_open = zipfile.ZipFile.open
+
+    def checked_open(archive: zipfile.ZipFile, name: str | zipfile.ZipInfo, *args: Any, **kwargs: Any) -> IO[bytes]:
+        info = archive.getinfo(name) if isinstance(name, str) else name
+        if info.compress_type == method:
+            pytest.fail("unsupported member opened")
+        return original_open(archive, name, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", checked_open)
+    result = PyTorchZipScanner().scan(str(path))
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+    assert any(issue.severity == IssueSeverity.CRITICAL and "eval" in issue.message.lower() for issue in result.issues)
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [b"\x880", b"\x80\x04B" + (66000).to_bytes(4, "little") + b"!" * 66000 + b"0"],
+    ids=["headerless", "oversized"],
+)
+@pytest.mark.parametrize("effect", [True, False])
+def test_hidden_auxiliary_after_discarded_operand(tmp_path: Path, prefix: bytes, effect: bool) -> None:
+    path = tmp_path / "model.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("m/data.pkl", b"N.")
+        archive.writestr("m/version", b"3\n")
+        archive.writestr("m/other", prefix + (b"cbuiltins\neval\n(V6*7\ntR." if effect else b"N."))
+    result = PyTorchZipScanner().scan(str(path))
+    assert any(issue.severity == IssueSeverity.CRITICAL for issue in result.issues) == effect
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [b"\x880", b"B" + (66000).to_bytes(4, "little") + b"!" * 66000 + b"0"],
+    ids=["headerless", "raw-oversized"],
+)
+@pytest.mark.parametrize("effect", [True, False])
+@pytest.mark.parametrize("strict", [True, False])
+def test_cli_routes_headerless_auxiliary_member(tmp_path: Path, prefix: bytes, effect: bool, strict: bool) -> None:
+    from click.testing import CliRunner
+
+    from modelaudit.cli import cli
+
+    path = tmp_path / "model.pt"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("m/data.pkl", b"N.")
+        archive.writestr("m/version", b"3\n")
+        archive.writestr("m/other", prefix + (b"cbuiltins\neval\n(V6*7\ntR." if effect else b"N."))
+    flags = ["--strict"] if strict else []
+    result = CliRunner().invoke(cli, ["scan", str(path), "--format", "json", "--no-cache", *flags])
+    report = json.loads(result.stdout)
+    assert result.exit_code == int(effect) and not report["incomplete_coverage"]
+    if effect:
+        assert any("m/other" in issue["location"] and "builtins.eval" in issue["message"] for issue in report["issues"])
+    else:
+        assert not report["issues"]

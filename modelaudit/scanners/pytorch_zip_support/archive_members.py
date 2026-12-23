@@ -3,8 +3,11 @@
 import contextlib
 import tempfile
 import zipfile
+from copy import copy
 from dataclasses import dataclass, field
 from typing import Any
+
+from modelaudit_picklescan.zip_reader import open_member
 
 from ..base import IssueSeverity, ScanResult
 
@@ -46,9 +49,16 @@ def _open_zip_member(
     name: str | zipfile.ZipInfo,
     *,
     relaxed_crc: bool = False,
+    limit: int | None = None,
 ) -> Any:
     """Open a ZIP member, optionally disabling CRC enforcement on the stream."""
-    handle: Any = zip_file.open(name, "r")
+    _, info = _resolve_member_info(zip_file, name)
+    if info.compress_type == zipfile.ZIP_STORED and limit is not None and limit < info.file_size < info.compress_size:
+        # A paged prefix probe may temporarily shrink the reported size.
+        # Retain the physical extent and CRC when sampling strictly inside it.
+        info = copy(info)
+        info.file_size = info.compress_size
+    handle: Any = open_member(zip_file, info, limit)
     if relaxed_crc and hasattr(handle, "_expected_crc"):
         # PyTorch-generated archives can have incorrect member CRCs. Disable
         # per-member CRC enforcement only after a strict read failed so the
@@ -153,13 +163,13 @@ def read_member_prefix(
         crc_tracker.record_usage(member_name, phase, result, archive_path=archive_path)
 
     try:
-        with _open_zip_member(zip_file, name, relaxed_crc=relaxed_crc) as handle:
+        with _open_zip_member(zip_file, name, relaxed_crc=relaxed_crc, limit=limit) as handle:
             return handle.read(limit)
     except zipfile.BadZipFile as exc:
         if relaxed_crc or not _is_crc_mismatch_error(exc):
             raise
         crc_tracker.record_usage(member_name, phase, result, archive_path=archive_path, error=exc)
-    with _open_zip_member(zip_file, name, relaxed_crc=True) as handle:
+    with _open_zip_member(zip_file, name, relaxed_crc=True, limit=limit) as handle:
         return handle.read(limit)
 
 

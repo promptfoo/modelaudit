@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import suppress
 from functools import lru_cache
 from importlib.resources import files
-from io import BytesIO
+from io import StringIO
 from itertools import pairwise
 from operator import itemgetter
 from typing import Any, ClassVar, TypeVar
@@ -23,6 +23,7 @@ from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit, urlunsplit
 
 from modelaudit.detectors._metadata import metadata_string_spans
 from modelaudit.utils.file.detection import _read_proto_varint, _skip_proto_value
+from modelaudit.utils.helpers.model_text import bounded_detector, parse_model_text
 
 METADATA_NETWORK_CALL_PATTERN = re.compile(
     r"(?<![\w./-])(?:(?:requests|httpx)\.(?:get|post|put|patch|delete|request)|"
@@ -2094,7 +2095,7 @@ def _contains_executable_requests_reference(data: bytes) -> bool:
         return False
     if len(data) <= _MAX_README_IMAGE_EXAMPLE_BYTES:
         try:
-            tree = ast.parse(data.decode("utf-8"))
+            tree = parse_model_text(data.decode("utf-8"))
         except (SyntaxError, UnicodeDecodeError, RecursionError, ValueError):
             pass
         else:
@@ -2112,7 +2113,7 @@ def _contains_executable_requests_reference(data: bytes) -> bool:
         if len(line) > _MAX_README_IMAGE_EXAMPLE_BYTES:
             return True
         try:
-            tokens = list(tokenize.tokenize(BytesIO(line).readline))
+            tokens = list(tokenize.generate_tokens(StringIO(line.decode("utf-8")).readline))
         except (tokenize.TokenError, UnicodeDecodeError, SyntaxError):
             return True
         if any(token.type == tokenize.NAME and token.string == "requests" for token in tokens):
@@ -2292,7 +2293,7 @@ def _is_valid_official_readme_sample_image_example(
     if b"import requests" not in example or b"requests.get" not in example:
         return False
     try:
-        tree = ast.parse(example.decode("utf-8"))
+        tree = parse_model_text(example.decode("utf-8"))
     except (SyntaxError, UnicodeDecodeError, RecursionError, ValueError):
         return False
 
@@ -4381,7 +4382,7 @@ _DOCUMENTED_IMAGE_EXAMPLE_SOURCES = (
     ),
 )
 _DOCUMENTED_IMAGE_EXAMPLE_AST_DUMPS = frozenset(
-    ast.dump(ast.parse(source), include_attributes=False) for source in _DOCUMENTED_IMAGE_EXAMPLE_SOURCES
+    ast.dump(parse_model_text(source), include_attributes=False) for source in _DOCUMENTED_IMAGE_EXAMPLE_SOURCES
 )
 
 
@@ -4475,7 +4476,7 @@ def _is_official_readme_urlopen_image_example(example: bytes) -> bool:
     ):
         return False
     try:
-        tree = ast.parse(example.decode("utf-8"))
+        tree = parse_model_text(example.decode("utf-8"))
     except (SyntaxError, UnicodeDecodeError, RecursionError, ValueError):
         return False
 
@@ -4864,6 +4865,16 @@ class NetworkCommDetector:
         if "custom_blacklist" in self.config:
             self.blacklisted_domains.extend(_to_lower_bytes(d) for d in self.config["custom_blacklist"])
 
+    @bounded_detector(
+        lambda: {
+            "type": "detector_finding_limit",
+            "detector": "network_communication",
+            "severity": "INFO",
+            "analysis_incomplete": True,
+            "message": "Isolated model text parser unavailable",
+            "context": "",
+        }
+    )
     def scan(
         self,
         data: bytes,

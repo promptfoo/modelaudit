@@ -14,6 +14,8 @@ import zipfile
 from contextlib import suppress
 from typing import Any, ClassVar
 
+from modelaudit_picklescan.zip_reader import open_member
+
 from ..utils.file.detection import (
     PROTO0_1_MAX_PROBE_BYTES,
     _is_complete_declared_text_payload,
@@ -77,7 +79,7 @@ class SkopsScanner(BaseScanner):
         details: dict[str, Any]
         try:
             if info.file_size <= limit:
-                with zip_file.open(info, "r") as entry:
+                with open_member(zip_file, info, limit) as entry:
                     content = entry.read(limit + 1)
                 if len(content) <= limit:
                     return content

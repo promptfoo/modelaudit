@@ -5,7 +5,6 @@ import base64
 import binascii
 import codecs
 import hashlib
-import importlib.machinery
 import io
 import json
 import logging
@@ -18,10 +17,11 @@ import struct
 import tempfile
 import time
 import zipfile
+import zlib
 from collections import deque
 from collections.abc import Callable, Container, Iterator, Mapping
 from contextlib import suppress
-from copy import copy, deepcopy
+from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial
 from itertools import chain, islice
@@ -35,6 +35,9 @@ from modelaudit_picklescan._storage_literals import (
     base64_token_segments,
     normalize_continuations,
 )
+from modelaudit_picklescan.zip_reader import open_member
+
+from modelaudit.utils.helpers.model_text import bounded_parsing
 
 from ..detectors.jit_script import _builtin_work_scope
 from ..detectors.suspicious_symbols import CVE_COMBINED_PATTERNS, SUSPICIOUS_STRING_PATTERNS
@@ -47,6 +50,7 @@ from ..scanner_results import (
     MEMBER_FILE_HASHES_TRUNCATED_METADATA_KEY,
     RAW_DETECTOR_FAILED_DETECTORS_METADATA_KEY,
     RAW_DETECTOR_FAILURES_METADATA_KEY,
+    SCAN_DEADLINE,
     mark_inconclusive_scan_result,
 )
 from ..scanner_selection import add_scanner_selection_skip_check, embedded_pickle_scanner
@@ -67,7 +71,6 @@ from ..utils.repository_context import (
 from ._archive_config import get_archive_depth
 from ._archive_locations import DEFAULT_CRITICAL_SYSTEM_PATHS, rewrite_nested_member
 from ._evidence_redaction import redact_evidence_string, redact_untrusted_error_message
-from ._pickle_memo import _coerce_memo_key
 from .archive_dispatch import NESTED_SCAN_CALLBACK_CONFIG_KEY, scan_nested_file
 from .archive_member_security import (
     executable_archive_member_content_rule_code_from_bytes,
@@ -83,6 +86,7 @@ from .pickle_scanner import (
     _has_active_shell_substitution,
     _has_adjacent_python_string_tokens,
     _is_passive_literal_ast,
+    _parse_model_text,
     _pickle_literal_url_is_proven_inert,
     _pickle_literal_url_stripped_scan_view,
 )
@@ -99,7 +103,7 @@ from .pytorch_zip_support import (
 )
 from .pytorch_zip_support.tensor_usage import uses_only_raw_tensors
 from .rule_mapper import get_generic_rule_code
-from .zip_scanner import ZipPreflightRejected
+from .zip_scanner import ZipPreflightRejected, zip_member_has_bounded_decoder
 
 logger = logging.getLogger(__name__)
 _INSTALLED_PYTORCH_VERSION_UNSET = object()
@@ -688,13 +692,23 @@ class PyTorchZipScanner(BaseScanner):
         return True
 
     @_builtin_work_scope()
-    def scan(self, path: str, timeout: int | None = None) -> ScanResult:
+    @bounded_parsing
+    def scan(self, path: str, timeout: float | None = None) -> ScanResult:
         """Scan a PyTorch model file for suspicious code"""
         # Override timeout if provided
         if timeout is not None:
             self.timeout = timeout
 
-        # Start timeout tracking
+        deadline = min(SCAN_DEADLINE.get(), time.monotonic() + self.timeout)
+        token = SCAN_DEADLINE.set(deadline)
+        try:
+            result = self._scan_archive(path)
+            result.enforce_deadline(deadline)
+            return result
+        finally:
+            SCAN_DEADLINE.reset(token)
+
+    def _scan_archive(self, path: str) -> ScanResult:
         self._start_scan_timer()
         self._relaxed_crc_tracker.reset()
         result: ScanResult | None = None
@@ -715,7 +729,7 @@ class PyTorchZipScanner(BaseScanner):
 
             from .zip_scanner import open_preflighted_zip
 
-            with open_preflighted_zip(path, self.config) as zip_file:
+            with open_preflighted_zip(path, self.config, _legacy_result=result) as zip_file:
                 # Validate ZIP entries and check for path traversal
                 safe_entries = self._validate_zip_entries(zip_file, result, path)
                 self._check_timeout()  # Check timeout after entry validation
@@ -845,7 +859,7 @@ class PyTorchZipScanner(BaseScanner):
     @staticmethod
     def _has_torchscript_generated_ast_shape(text: str) -> bool:
         try:
-            tree = ast.parse(text)
+            tree = _parse_model_text(text)
         except (SyntaxError, ValueError):
             return False
 
@@ -989,12 +1003,8 @@ class PyTorchZipScanner(BaseScanner):
             ):
                 raise ValueError("Legacy TorchScript stored record size or CRC mismatch")
             return stored_payload
-        # ZipExtFile truncates at the declared size. Probe past it so a forged
-        # harmless prefix and matching CRC cannot hide appended code.
-        probe = copy(entry)
-        probe.file_size += 1
-        with archive.open(probe) as stream:
-            payload = stream.read(probe.file_size)
+        with open_member(archive, entry, limit) as stream:
+            payload = stream.read(entry.file_size + 1)
         if len(payload) != entry.file_size:
             raise ValueError("Legacy TorchScript record size mismatch")
         return payload
@@ -1103,11 +1113,9 @@ class PyTorchZipScanner(BaseScanner):
         self, zip_file: zipfile.ZipFile, info: zipfile.ZipInfo, result: ScanResult
     ) -> tuple[str, bool]:
         """Read a bounded ZIP symlink target and report whether it was complete."""
-        bounded_info = copy(info)
-        bounded_info.file_size = self.MAX_SYMLINK_TARGET_BYTES + 1
         target = self._read_member_prefix(
             zip_file,
-            bounded_info,
+            info,
             self.MAX_SYMLINK_TARGET_BYTES + 1,
             phase="symlink_target_validation",
             result=result,
@@ -1336,6 +1344,19 @@ class PyTorchZipScanner(BaseScanner):
                 details={"entry_count": entry_count, "max_entries": self.max_archive_entries},
             )
 
+        unsupported = sum(not zip_member_has_bounded_decoder(info) for info in entries_to_process)
+        if unsupported:
+            mark_inconclusive_scan_result(result, "pytorch_zip_unsupported_compression")
+            result.add_check(
+                name="ZIP Member Analysis Coverage",
+                passed=False,
+                message=f"Skipped {unsupported} ZIP members with unsupported compression methods",
+                severity=IssueSeverity.INFO,
+                rule_code="S902",
+                location=path,
+                details={"analysis_incomplete": True, "skipped_member_count": unsupported},
+            )
+
         for info in entries_to_process:
             self._check_timeout()
             name = info.filename
@@ -1396,6 +1417,13 @@ class PyTorchZipScanner(BaseScanner):
                     details={"entry": name},
                 )
                 path_traversal_found = True
+                continue
+
+            if not zip_member_has_bounded_decoder(info):
+                # Keep path and duplicate checks above, but never probe an
+                # unsupported member, even to read a symlink target.
+                symlink_seen |= _is_zip_symlink(info)
+                compression_issues_found = True
                 continue
 
             if _is_zip_symlink(info):
@@ -1996,7 +2024,7 @@ class PyTorchZipScanner(BaseScanner):
         try:
             with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as temp_file:
                 temp_path = temp_file.name
-                with zip_file.open(entry) as source:
+                with open_member(zip_file, entry, self.max_nested_zip_member_bytes) as source:
                     while chunk := source.read(1024 * 1024):
                         copied_bytes += len(chunk)
                         if copied_bytes > self.max_nested_zip_member_bytes:
@@ -2108,16 +2136,21 @@ class PyTorchZipScanner(BaseScanner):
         if not data_start:
             return False
 
-        if data_start.startswith(_PICKLE_BINARY_PROTOCOL_PREFIXES):
-            sample = read_prefix(_PICKLE_DISCOVERY_LONG_PROBE_BYTES)
-            return self._looks_like_binary_pickle_prefix(sample, sample_is_prefix=entry.file_size > len(sample))
-
-        if data_start[0] not in PROTO0_1_START_BYTES:
+        binary = data_start.startswith(_PICKLE_BINARY_PROTOCOL_PREFIXES)
+        headerless = _picklescan_api._may_start_binary_operand(data_start)
+        if not binary and not headerless and data_start[0] not in PROTO0_1_START_BYTES:
             return False
 
         sample = data_start
-        if entry.file_size > len(data_start):
-            sample = read_prefix(PROTO0_1_MAX_PROBE_BYTES)
+        if binary or entry.file_size > len(data_start):
+            sample = read_prefix(_PICKLE_DISCOVERY_LONG_PROBE_BYTES if binary else PROTO0_1_MAX_PROBE_BYTES)
+        probe = _picklescan_api._NestedProbe(deadline=SCAN_DEADLINE.get())
+        if _picklescan_api._extra_member_needs_scan(sample, entry.file_size, probe):
+            return True
+        if binary:
+            return self._looks_like_binary_pickle_prefix(sample, sample_is_prefix=entry.file_size > len(sample))
+        if data_start[0] not in PROTO0_1_START_BYTES:
+            return False
         return _looks_like_proto0_or_1_pickle(
             sample,
             sample_is_prefix=entry.file_size > len(sample),
@@ -2573,7 +2606,7 @@ class PyTorchZipScanner(BaseScanner):
                     result,
                     archive_path=archive_path,
                 )
-            with zip_file.open(entry, "r") as member:
+            with open_member(zip_file, entry, verified_prefix_bytes + remaining_bytes) as member:
                 if relaxed_crc and hasattr(member, "_expected_crc"):
                     member._expected_crc = None
 
@@ -2685,6 +2718,10 @@ class PyTorchZipScanner(BaseScanner):
             return True
         trivial_trailing = PyTorchZipScanner._trivial_complete_pickle_prefix_trailing(sample)
         if sample_is_prefix and trivial_trailing is not None:
+            # A prefix filled by empty streams needs the expanded storage
+            # probe. The general format sniffer cannot certify its tail.
+            if PyTorchZipScanner._repeated_none_stream_trailing(sample) == b"":
+                return False
             candidate = trivial_trailing.lstrip(PROTO0_1_IGNORABLE_TRAILING_BYTES)
             if PyTorchZipScanner._looks_like_malformed_separator_run_prefix(candidate):
                 return True
@@ -2705,6 +2742,14 @@ class PyTorchZipScanner(BaseScanner):
             return False
         if PyTorchZipScanner._contains_pickle_frame_opcode(sample):
             return False
+        # The frame-specific trailing probe already checked for executable
+        # and structural evidence. Defer an unresolved frame to expansion.
+        if trivial_trailing is not None:
+            tail = trivial_trailing.lstrip(PROTO0_1_IGNORABLE_TRAILING_BYTES)
+            if tail.startswith(_PICKLE_FRAME_OPCODE) and len(tail) >= _PICKLE_FRAME_OPCODE_BYTES:
+                declared = int.from_bytes(tail[1:_PICKLE_FRAME_OPCODE_BYTES], "little")
+                if declared > len(tail) - _PICKLE_FRAME_OPCODE_BYTES:
+                    return False
         return _looks_like_proto0_or_1_pickle(sample, sample_is_prefix=True)
 
     @staticmethod
@@ -5118,14 +5163,14 @@ class PyTorchZipScanner(BaseScanner):
                         # value of the original slot. MEMOIZE uses its cardinality.
                         if opcode.name in {"PUT", "BINPUT", "LONG_BINPUT", "MEMOIZE"}:
                             memo_key = len(memo_aliases) if opcode.name == "MEMOIZE" else arg
-                            if not isinstance(memo_key, int) or memo_key < 0:
+                            if not isinstance(memo_key, int) or not 0 <= memo_key <= 0xFFFFFFFF:
                                 operands_valid = False
                                 break
                             memo_aliases[memo_key] = next_memo_alias
                             memo_rewrites.append((pos, parsed_end, ord("r"), next_memo_alias))
                             next_memo_alias += 1
                         elif opcode.name in {"GET", "BINGET", "LONG_BINGET"}:
-                            if arg not in memo_aliases:
+                            if not isinstance(arg, int) or not 0 <= arg <= 0xFFFFFFFF or arg not in memo_aliases:
                                 operands_valid = False
                                 break
                             memo_rewrites.append((pos, parsed_end, ord("j"), memo_aliases[arg]))
@@ -6889,47 +6934,46 @@ class PyTorchZipScanner(BaseScanner):
             cfg = self.config or {}
             max_in_mem = int(cfg.get("pickle_max_memory_read", 32 * 1024 * 1024))  # 32MB default
             in_memory_pickle_data: bytes | None = None
-            if pickle_data_size <= max_in_mem:
-                data = self._read_member_bytes(
-                    zip_file,
-                    info,
-                    phase="pickle_scan",
-                    result=result,
+            stream: BinaryIO
+            try:
+                if pickle_data_size <= max_in_mem:
+                    in_memory_pickle_data = self._read_member_bytes(zip_file, info, phase="pickle_scan", result=result)
+                    member_size = len(in_memory_pickle_data)
+                    stream = io.BytesIO(in_memory_pickle_data)
+                else:
+                    stream, member_size = self._read_member_to_spooled_file(
+                        zip_file, info, phase="pickle_scan", result=result, max_size=max_in_mem
+                    )
+            except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
+                # This member failed integrity validation. Preserve other members' findings.
+                mark_inconclusive_scan_result(result, self.SCAN_INCONCLUSIVE_REASON)
+                result.add_check(
+                    name="PyTorch ZIP Pickle Member Read",
+                    passed=False,
+                    message=f"Unable to read pickle member: {redact_untrusted_error_message(exc)}",
+                    severity=IssueSeverity.INFO,
+                    location=pickle_source,
+                    details={"pickle_filename": name, "analysis_incomplete": True},
+                    rule_code="S902",
                 )
-                in_memory_pickle_data = data
-                bytes_scanned += len(data)
-                with io.BytesIO(data) as file_like:
-                    sub_result = self.pickle_scanner.scan_stream(
-                        file_like,
-                        len(data),
-                        source=pickle_source,
-                        _pytorch_zip_storage_member_sizes=pytorch_data_pickle_storage_sizes,
-                    )
-            else:
-                # Stream to a spooled temp file to avoid OOM and provide seek()
-                with self._read_member_to_spooled_file(
-                    zip_file,
-                    info,
-                    phase="pickle_scan",
-                    result=result,
-                    max_size=max_in_mem,
-                )[0] as spool:
-                    spool.seek(0, io.SEEK_END)
-                    member_size = spool.tell()
-                    bytes_scanned += member_size
-                    spool.seek(0)
-                    sub_result = self.pickle_scanner.scan_stream(
-                        spool,  # type: ignore[arg-type]
-                        member_size,
-                        source=pickle_source,
-                        _pytorch_zip_storage_member_sizes=pytorch_data_pickle_storage_sizes,
-                    )
+                self._record_pickle_member_outcome(result, name, None, analysis_state="failed", location=pickle_source)
+                continue
+
+            with stream:
+                bytes_scanned += member_size
+                sub_result = self.pickle_scanner.scan_stream(
+                    stream,
+                    member_size,
+                    source=pickle_source,
+                    _pytorch_zip_storage_member_sizes=pytorch_data_pickle_storage_sizes,
+                )
+                if in_memory_pickle_data is None:
                     if trusted_storage_keys is not None:
                         self._downgrade_trusted_storage_persistent_ids(sub_result, trusted_storage_keys)
-                    spool.seek(0)
+                    stream.seek(0)
                     self._preserve_literal_suspicious_text_finding(
                         sub_result,
-                        (spool, member_size),
+                        (stream, member_size),
                         pickle_source=pickle_source,
                         pickle_filename=name,
                     )
@@ -7031,7 +7075,7 @@ class PyTorchZipScanner(BaseScanner):
                     if charge_work is not None:
                         charge_work(len(text))
                     try:
-                        tree = ast.parse(text)
+                        tree = _parse_model_text(text)
                     except (MemoryError, RecursionError, SyntaxError, ValueError):
                         pass
                     else:
@@ -7379,7 +7423,7 @@ class PyTorchZipScanner(BaseScanner):
             ):
                 return False
             try:
-                with archive.open(entry) as stream:
+                with open_member(archive, entry, 41) as stream:
                     name = entry.filename.removeprefix(prefix)
                     if name in _TENSOR_LOADER_SETTINGS and (
                         entry.file_size > 6 or stream.read(7) not in _TENSOR_LOADER_SETTINGS[name]
@@ -7497,6 +7541,7 @@ class PyTorchZipScanner(BaseScanner):
             reference_parse = self._trusted_storage_keys_from_pickle_bytes(
                 pickle_data,
                 opcode_budget_remaining=storage_reference_opcodes_remaining,
+                deadline=time.monotonic() + self._get_remaining_time(),
             )
             if pid_validator is not None:
                 pid_trust = pid_validator.validate(
@@ -7658,7 +7703,10 @@ class PyTorchZipScanner(BaseScanner):
     ) -> tuple[str, _PytorchStorageRef] | str | None:
         """Return a proven reference, a structural key with no size proof, or no storage evidence."""
         fields = None
+        limit = getattr(_picklescan_api, "_PROOF_MAX_KEY_LENGTH", 4096)
         if protocol0:
+            if not isinstance(pid, (bytes, str)) or len(pid) > limit:
+                return None
             text = cls._coerce_pickle_string_arg(pid)
             fields = cls._split_protocol0_persid_fields(text) if text is not None else None
             if fields is None or (len(fields) < 4 if key_only else len(fields) != 5):
@@ -7679,6 +7727,10 @@ class PyTorchZipScanner(BaseScanner):
             if not isinstance(pid[1], _PickleGlobalRef):
                 return None
             module, name = pid[1].module, pid[1].name
+            # Memo reads can repeat these checks thousands of times.
+            # Bound scalar work before decoding, hashing, or comparing IDs.
+            if any(not isinstance(v, (str, bytes)) or len(v) > limit for v in (module, name, pid[2], pid[3])):
+                return None
             key = cls._coerce_pickle_string_arg(pid[2])
             location = cls._coerce_pickle_string_arg(pid[3])
 
@@ -7737,6 +7789,8 @@ class PyTorchZipScanner(BaseScanner):
         pickle_data: bytes,
         trusted_storage_keys: set[str] | None = None,
         opcode_budget_remaining: list[int] | None = None,
+        *,
+        deadline: float | None = None,
     ) -> _PytorchStorageReferenceParse:
         """Extract validated PyTorch storage keys without running the embedded pickle scanner."""
         marker = object()
@@ -7766,14 +7820,27 @@ class PyTorchZipScanner(BaseScanner):
             )
 
         try:
-            for opcode_count, (opcode, arg, _pos) in enumerate(pickletools.genops(pickle_data), start=1):
-                if opcode_budget_remaining is not None:
-                    if opcode_budget_remaining[0] <= 0:
-                        return _PytorchStorageReferenceParse(set(), {}, False, False)
-                    opcode_budget_remaining[0] -= 1
-                if opcode_count > _PYTORCH_STORAGE_TRUST_MAX_OPCODES:
-                    return _PytorchStorageReferenceParse(set(), {}, False, False)
+            budget = (
+                opcode_budget_remaining if opcode_budget_remaining is not None else [_PYTORCH_STORAGE_TRUST_MAX_OPCODES]
+            )
+            stream = io.BytesIO(pickle_data)
+            for opcode, arg, _pos in _picklescan_api._framework_replay_ops(
+                stream,
+                limit=_PYTORCH_STORAGE_TRUST_MAX_OPCODES,
+                remaining=budget,
+                deadline=deadline,
+            ):
                 opcode_name = opcode.name
+                if opcode_name == "STOP" and _pos != len(pickle_data) - 1:
+                    # Preserve the primary storage evidence only when all
+                    # appended streams are bounded and introduce no new IDs.
+                    # The main scanner still inspects every loading call.
+                    while stream.tell() < len(pickle_data):
+                        for sibling, _, _ in _picklescan_api._framework_replay_ops(
+                            stream, limit=_PYTORCH_STORAGE_TRUST_MAX_OPCODES, remaining=budget, deadline=deadline
+                        ):
+                            if sibling.name in {"PERSID", "BINPERSID"}:
+                                return _PytorchStorageReferenceParse(set(), {}, False, False)
                 if opcode_name in {"PROTO", "FRAME", "STOP"}:
                     continue
                 if opcode_name == "MARK":
@@ -7827,15 +7894,15 @@ class PyTorchZipScanner(BaseScanner):
                 elif opcode_name == "NEWFALSE":
                     stack.append(False)
                 elif opcode_name in {"BINPUT", "LONG_BINPUT", "PUT"}:
-                    key = _coerce_memo_key(arg)
-                    if key is not None and stack:
+                    key = _picklescan_api._proof_memo_index(arg)
+                    if stack:
                         memo[key] = stack[-1]
                 elif opcode_name == "MEMOIZE":
                     if stack:
                         memo[len(memo)] = stack[-1]
                 elif opcode_name in {"BINGET", "LONG_BINGET", "GET"}:
-                    key = _coerce_memo_key(arg)
-                    stack.append(memo.get(key) if key is not None else None)
+                    key = _picklescan_api._proof_memo_index(arg)
+                    stack.append(memo.get(key))
                 elif opcode_name == "POP":
                     if stack:
                         stack.pop()
@@ -7915,6 +7982,7 @@ class PyTorchZipScanner(BaseScanner):
             pickle_data,
             trusted_storage_keys,
             opcode_budget_remaining=opcode_budget_remaining,
+            deadline=time.monotonic() + self._get_remaining_time(),
         )
         if not reference_parse.parse_complete or not reference_parse.all_persistent_ids_are_pytorch_storage:
             return
@@ -8497,6 +8565,7 @@ class PyTorchZipScanner(BaseScanner):
                 file_type = "binary"
 
         for pattern in blacklist_patterns:
+            self._check_timeout()
             matched = pattern.encode("utf-8") in data if text is None else pattern in text
             if matched:
                 self._report_blacklist_match(result, name, pattern, file_type, "direct")
@@ -8851,7 +8920,10 @@ class PyTorchZipScanner(BaseScanner):
     def _resolve_installed_pytorch_version(self) -> tuple[str | None, str | None]:
         """Resolve active PyTorch runtime metadata from trusted environment paths."""
         trusted_roots = self._trusted_python_package_roots()
-        import_origin = self._resolve_torch_import_origin()
+        try:
+            import_origin = self._resolve_torch_import_origin()
+        except ImportError:
+            return None, None
 
         try:
             from importlib import metadata
@@ -8960,19 +9032,9 @@ class PyTorchZipScanner(BaseScanner):
 
     @staticmethod
     def _resolve_torch_import_origin() -> Path | None:
-        with suppress(Exception):
-            spec = importlib.machinery.PathFinder.find_spec("torch")
-            if spec is None:
-                return None
-            raw_origin = spec.origin
-            if isinstance(raw_origin, str) and raw_origin not in {"built-in", "frozen", "namespace"}:
-                return Path(raw_origin).resolve()
-            locations = getattr(spec, "submodule_search_locations", None)
-            if locations:
-                for location in locations:
-                    if isinstance(location, str) and location.strip():
-                        return Path(location).resolve()
-        return None
+        from modelaudit_picklescan.companion import find_import_origin
+
+        return find_import_origin("torch")
 
     def _trusted_imported_torch_module_version(
         self,
@@ -9573,7 +9635,7 @@ class PyTorchZipScanner(BaseScanner):
                 )
                 if version_entry is not None:
                     with suppress(Exception):
-                        with zip_file.open(version_entry) as version_file:
+                        with open_member(zip_file, version_entry, self.MAX_VERSION_METADATA_BYTES + 1) as version_file:
                             version_data = version_file.read(self.MAX_VERSION_METADATA_BYTES + 1)
                         if len(version_data) <= self.MAX_VERSION_METADATA_BYTES:
                             metadata["pytorch_version"] = version_data.decode("utf-8").strip()

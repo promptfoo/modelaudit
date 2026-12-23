@@ -3,6 +3,8 @@
 import ast
 import logging
 
+from modelaudit.utils.helpers.model_text import ParserUnavailable, parse_model_text
+
 logger: logging.Logger = logging.getLogger(__name__)
 
 
@@ -23,10 +25,11 @@ def validate_python_syntax(code: str, filename: str = "<string>") -> tuple[bool,
         return False, "Empty or invalid code string"
 
     try:
-        tree = ast.parse(code, filename=filename)
-        compile(tree, filename, "exec", dont_inherit=True)
+        parse_model_text(code, validate=True, filename=filename)
         return True, None
 
+    except ParserUnavailable:
+        return False, "isolated parser unavailable"
     except SyntaxError as e:
         error_msg = f"Syntax error at line {e.lineno}: {e.msg}"
         if e.offset:
@@ -78,7 +81,7 @@ def extract_dangerous_constructs(code: str) -> dict[str, list[str]]:
         "variadic_lambdas": [],
     }
     try:
-        for node in ast.walk(ast.parse(code)):
+        for node in ast.walk(parse_model_text(code)):
             if isinstance(node, ast.Import):
                 dangerous["imports"].extend(alias.name for alias in node.names if alias.name in _IMPORTS)
             elif isinstance(node, ast.ImportFrom) and node.module in _IMPORTS:

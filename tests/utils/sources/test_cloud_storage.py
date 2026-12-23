@@ -4695,3 +4695,18 @@ def test_cloud_random_access_merges_ranges_without_recharging() -> None:
         reader.seek(offset)
         assert reader.read(length) == data[offset : offset + length]
         assert budget.remaining_bytes == remaining
+
+
+@pytest.mark.parametrize("prepend_checkpoint", [False, True])
+def test_cloud_zip_filter_accounts_for_prefix(prepend_checkpoint: bool) -> None:
+    document = make_zip_payload({"[Content_Types].xml": b"<Types />"})
+    checkpoint = make_zip_payload({"m/data.pkl": b"N.", "m/version": b"3"}) if prepend_checkpoint else b""
+    payload = checkpoint + document
+    _assert_cloud_probe(
+        "document.docx",
+        payload,
+        "zip" if prepend_checkpoint else None,
+        declared_size=len(payload),
+        budget=len(payload),
+        expected_bytes=len(payload),
+    )

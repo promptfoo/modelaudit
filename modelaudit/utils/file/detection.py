@@ -4021,6 +4021,12 @@ def _looks_like_binary_pickle_protocol(header: bytes) -> bool:
 SAFETENSORS_ROUTING_HEADER_PARSE_BYTES: int = 16 * 1024 * 1024
 
 
+def _oversized_memo_operand(name: str, arg: Any) -> bool:
+    # dis() hashes these decimal operands. Route ambiguous samples to the
+    # scanner before validation; binary memo indices are already uint32.
+    return name in {"PUT", "GET"} and (not isinstance(arg, int) or not 0 <= arg <= 0xFFFFFFFF)
+
+
 def _looks_like_proto0_or_1_pickle(
     sample: bytes,
     *,
@@ -4031,16 +4037,31 @@ def _looks_like_proto0_or_1_pickle(
     if len(sample) < 2:
         return False
 
-    def _matches_proto_stream(candidate: bytes) -> bool:
-        # Only attempt expensive parsing for likely text-protocol starters.
-        if len(candidate) < 2 or candidate[0] not in PROTO0_1_START_BYTES:
+    # Scalar siblings advance one cursor and share a single work limit.
+    # Recursing on suffix copies can lose a later executable stream when
+    # the caller already has a deep stack.
+    stream = BytesIO(sample)
+    offset = 0
+    while offset < len(sample):
+        if sample[offset] == ord("#"):
+            offset += 1
+        if offset and _looks_like_binary_pickle_protocol(sample[offset : offset + 2]):
+            return True
+        if offset and offset < len(sample) and sample[offset] >= 0x80:
+            return (
+                _classify_protocolless_binary_pickle_security_signal(sample[offset:], sample_is_prefix=sample_is_prefix)
+                is not False
+            )
+        if len(sample) - offset < 2 or sample[offset] not in PROTO0_1_START_BYTES:
             return False
-
+        stream.seek(offset)
         opcode_count = 0
         has_non_trivial_opcode = False
         has_security_opcode = False
         try:
-            for opcode, _arg, _pos in pickletools.genops(candidate):
+            for opcode, _arg, _pos in pickletools.genops(stream):
+                if _oversized_memo_operand(opcode.name, _arg):
+                    return True
                 opcode_count += 1
                 if opcode.name == "STOP":
                     stop_pos = 0 if _pos is None else _pos
@@ -4049,7 +4070,7 @@ def _looks_like_proto0_or_1_pickle(
                         # an invalid stack. Keep execution-bearing prefixes even
                         # when a later opcode makes the stream malformed.
                         try:
-                            pickletools.dis(candidate[: stop_pos + 1], out=StringIO())
+                            pickletools.dis(sample[offset : stop_pos + 1], out=StringIO(), indentlevel=0)
                         except ValueError as exc:
                             # Unpicklers allow residual values and memo overwrite;
                             # dis() enforces stricter compiler-style invariants.
@@ -4061,27 +4082,25 @@ def _looks_like_proto0_or_1_pickle(
                                 return False
                         except Exception:
                             return False
-                    trailing = candidate[stop_pos + 1 :]
-                    if not trailing or not trailing.strip(PROTO0_1_IGNORABLE_TRAILING_BYTES):
-                        return opcode_count >= 2
-                    # Python's unpickler ignores trailing bytes after STOP. Accept
-                    # junk-suffixed streams once the parsed prefix contains any
-                    # non-trivial opcode, while still rejecting scalar/container
-                    # prefixes followed by plain text near-matches.
                     if has_non_trivial_opcode:
                         return opcode_count >= 2
-                    stripped_trailing = trailing.lstrip(PROTO0_1_IGNORABLE_TRAILING_BYTES)
-                    return bool(stripped_trailing) and _looks_like_proto0_or_1_pickle(
-                        stripped_trailing,
-                        sample_is_prefix=sample_is_prefix,
-                        max_probe_opcodes=max_probe_opcodes,
-                    )
+                    offset = stop_pos + 1
+                    while offset < len(sample) and sample[offset] in PROTO0_1_IGNORABLE_TRAILING_BYTES:
+                        offset += 1
+                    if offset == len(sample):
+                        return opcode_count >= 2
+                    max_probe_opcodes -= opcode_count
+                    if max_probe_opcodes <= 0:
+                        return True
+                    break
                 if opcode.name not in PROTO0_1_TRIVIAL_LEADING_OPCODES:
                     has_non_trivial_opcode = True
                 if opcode.name in _BINARY_PICKLE_SECURITY_OPCODES:
                     has_security_opcode = True
                 if opcode_count >= max_probe_opcodes:
-                    return False
+                    return offset > 0
+            else:
+                return sample_is_prefix and opcode_count >= 2 and has_non_trivial_opcode
         except ValueError as exc:
             exc_message = str(exc)
             return (
@@ -4094,18 +4113,7 @@ def _looks_like_proto0_or_1_pickle(
             )
         except Exception:
             return False
-        # A cleanly parsed prefix without STOP at the probe boundary is only a
-        # pickle indicator when a non-trivial opcode has already appeared. This
-        # avoids routing large plain-text files made of scalar opcode lookalikes
-        # (for example repeated ``I0\n0``) into pickle scanning.
-        return sample_is_prefix and opcode_count >= 2 and has_non_trivial_opcode
-
-    if _matches_proto_stream(sample):
-        return True
-
-    # Regression hardening: a single leading "#" token should not suppress
-    # protocol 0/1 detection for otherwise valid pickle streams.
-    return sample.startswith(b"#") and _matches_proto_stream(sample[1:])
+    return False
 
 
 def _has_bounded_binary_pickle_security_signal(sample: bytes) -> bool:
@@ -4117,6 +4125,8 @@ def _has_bounded_binary_pickle_security_signal(sample: bytes) -> bool:
     has_pre_stop_security_opcode = False
     try:
         for opcode, _arg, position in pickletools.genops(sample):
+            if _oversized_memo_operand(opcode.name, _arg):
+                return True
             if opcode.name == "PROTO":
                 protocol_opcode_count += 1
             if opcode.name in _BINARY_PICKLE_SECURITY_OPCODES:
@@ -4150,6 +4160,8 @@ def _classify_protocolless_binary_pickle_security_signal(
     has_pre_stop_security_opcode = False
     try:
         for opcode, _arg, position in pickletools.genops(sample):
+            if _oversized_memo_operand(opcode.name, _arg):
+                return True
             opcode_count += 1
             opcode_name = opcode.name
             if opcode_count == 1:
@@ -4820,6 +4832,8 @@ def _apply_pickle_stack_effect(
     hashability_cache: dict[bool, tuple[str, bool]],
 ) -> bool:
     """Apply pickle stack semantics, returning False when execution cannot continue."""
+    if _oversized_memo_operand(opcode.name, argument):
+        return False
     before = opcode.stack_before
     after = opcode.stack_after
     num_to_pop = len(before)
@@ -5410,7 +5424,9 @@ def _read_zip_member_bounded(
         raise ValueError("ZIP member exceeds bounded read size")
 
     data = bytearray()
-    with archive.open(member_info, "r") as handle:
+    from modelaudit_picklescan.zip_reader import open_member
+
+    with open_member(archive, member_info, max_bytes) as handle:
         while True:
             chunk = handle.read(64 * 1024)
             if not chunk:
@@ -5427,7 +5443,9 @@ def _read_zip_member_prefix(
     max_bytes: int,
 ) -> bytes:
     """Read only a bounded prefix from a ZIP member."""
-    with archive.open(member_info, "r") as handle:
+    from modelaudit_picklescan.zip_reader import open_member
+
+    with open_member(archive, member_info, max_bytes) as handle:
         return handle.read(max_bytes)
 
 
