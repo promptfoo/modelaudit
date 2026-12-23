@@ -10013,7 +10013,10 @@ class TestGetModelInfo:
             path_size_deadlines.append(deadline if isinstance(deadline, float) else None)
             return {"model.safetensors": 1000, "renamed.payload": 2000}, _HF_TEST_REVISION
 
+        ticks = iter([100.0])
+        clock = SimpleNamespace(monotonic=lambda: next(ticks, 102.0))
         with (
+            patch("modelaudit.utils.sources.huggingface.time", clock),
             patch(
                 "modelaudit.utils.sources.huggingface._detect_huggingface_content_route_format",
                 side_effect=detect_side_effect,
@@ -10026,11 +10029,8 @@ class TestGetModelInfo:
             info = get_model_info("hf://test/model", timeout_seconds=12)
 
         assert info["total_size"] == 3000
-        repo_info_timeout = mock_api.repo_info.call_args.kwargs["timeout"]
-        assert 0 < repo_info_timeout <= 12
-        assert probe_deadlines and all(deadline is not None for deadline in probe_deadlines)
-        assert path_size_deadlines and all(deadline is not None for deadline in path_size_deadlines)
-        assert path_size_deadlines[0] == probe_deadlines[0]
+        assert mock_api.repo_info.call_args.kwargs["timeout"] == 10.0
+        assert set(probe_deadlines) == set(path_size_deadlines) == {112.0}
 
     @patch("huggingface_hub.HfApi")
     def test_get_model_info_still_counts_renamed_detected_payload(

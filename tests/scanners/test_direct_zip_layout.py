@@ -36,7 +36,9 @@ def test_direct_pytorch_analyses_prefix_without_complete_markers(tmp_path: Path,
         if marker:
             archive.writestr("m/version", b"3\n")
         archive.writestr("m/visible.pkl" if marker else "m/data.pkl", b"N.")
-    path.write_bytes(b"MZ\x000" + (_CALL if dangerous else b"N.") + path.read_bytes())
+    # End pickle decoding here. Otherwise the ZIP header can encode a second
+    # stream's PERSID depending on its timestamp and member contents.
+    path.write_bytes(b"MZ\x000" + (_CALL if dangerous else b"N.") + b"\xff" + path.read_bytes())
     result = PyTorchZipScanner().scan(str(path))
     assert any("eval" in issue.message for issue in result.issues) is dangerous
     if not dangerous:

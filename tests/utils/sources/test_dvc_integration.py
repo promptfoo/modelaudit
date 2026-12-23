@@ -882,7 +882,7 @@ class TestDvcIntegration:
         original_scan = core_module.scan_model_directory_or_file
         calls: list[tuple[int, int]] = []
         now = [100.0]
-        monkeypatch.setattr(core_module.time, "time", lambda: now[0])
+        monkeypatch.setattr(core_module.time, "monotonic", lambda: now[0])
 
         def fake_recursive_scan(path: str, *args: Any, **kwargs: Any) -> Any:
             assert Path(path).is_dir()
@@ -923,7 +923,7 @@ class TestDvcIntegration:
         dvc_file = tmp_path / "timeout.dvc"
         dvc_file.write_text(f"outs:\n- path: {target.name}\n")
         now = [100.0]
-        monkeypatch.setattr(core_module.time, "time", lambda: now[0])
+        monkeypatch.setattr(core_module.time, "monotonic", lambda: now[0])
 
         if target_kind == "file":
 
