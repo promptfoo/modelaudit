@@ -484,9 +484,44 @@ def _priority_sample(starts: set[int], budget: int) -> list[int]:
     return ordered[:leading] + ordered[-trailing:]
 
 
+def _constant_module_shadow(tree: ast.Module) -> bool:
+    """A tiny closed module may call a shadow through nested methods or eager callbacks."""
+    match tree.body[0]:
+        case ast.Assign(targets=[ast.Name(id=name)], value=ast.Name(id=helper)):
+            if name not in DANGEROUS_BUILTINS or helper not in _SCALAR_SHADOWS:
+                return False
+        case _:
+            return False
+    defined = {name, helper, "sorted"}
+    used = set()
+    for node in ast.walk(tree):
+        match node:
+            case ast.Name(id=key) | ast.Attribute(attr=key):
+                used.add(key)
+            case ast.Assign(targets=[ast.Name(id=key)], value=value) if key == name:
+                if not isinstance(value, ast.Name) or value.id != helper:
+                    return False
+            case (
+                ast.Assign(targets=[ast.Name(id=key)])
+                | ast.FunctionDef(name=key, decorator_list=[])
+                | ast.ClassDef(name=key, bases=[], keywords=[], decorator_list=[])
+                | ast.arg(arg=key)
+            ):
+                if key.startswith("__") or key in vars(builtins):
+                    return False
+                defined.add(key)
+            case ast.Return() | ast.Expr() | ast.Global() | ast.Call() | ast.List() | ast.Constant():
+                continue
+            case ast.Module() | ast.arguments() | ast.Load() | ast.Store() | ast.keyword():
+                continue
+            case _:
+                return False
+    return used <= defined
+
+
 def _stable_class_shadow(data: bytes) -> bool:
     """Keep a whole module if splitting or synthesizing windows could lose a stable binding."""
-    if len(data) > _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES or b"\nclass " not in data or b"=" not in data:
+    if len(data) > _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES or b"class " not in data or b"=" not in data:
         return False
     try:
         tree = parse_model_text(data.decode("utf-8"))
@@ -494,6 +529,8 @@ def _stable_class_shadow(data: bytes) -> bool:
         return False
     if not isinstance(tree, ast.Module) or len(tree.body) < 3:
         return False
+    if _constant_module_shadow(tree):
+        return True
     protected = {"getattr", "vars", *_SCALAR_SHADOWS}
     bound: set[str] = set()
     reads: set[str] = set()

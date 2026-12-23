@@ -89,6 +89,20 @@ def test_class_snippets_preserve_method_scope_in_simple_wrapper(prefix: str) -> 
     assert any(f.severity == "CRITICAL" for f in findings) == bool(prefix)
 
 
+@pytest.mark.parametrize(
+    "calls",
+    [
+        "class Box:\n def run(self):return eval('1+1')\nsorted([Box()], key=Box.run)",
+        "def make():\n class Box:\n  def run(self):\n   def f():\n    global eval\n"
+        "    return eval('1+1')\n   return f()\n return Box()\nmake().run()",
+    ],
+)
+def test_class_snippets_keep_closed_module_bindings(calls: str) -> None:
+    for prefix, risk in (("eval=len", False), ("eval=len; del eval", True), ("eval=len; globals().pop('eval')", True)):
+        findings = JITScriptDetector().scan_model(f"{prefix}\n{calls}".encode(), "pytorch", "model.pt")
+        assert any(f.severity == "CRITICAL" for f in findings) is risk
+
+
 def test_alternative_callees_charge_nested_argument_work_before_replay(monkeypatch: pytest.MonkeyPatch) -> None:
     from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
 
