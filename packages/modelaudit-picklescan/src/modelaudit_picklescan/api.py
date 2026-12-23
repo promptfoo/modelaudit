@@ -69,8 +69,14 @@ from .call_graph import (
 from .call_graph import _PYTORCH_STORAGE_REFERENCES as _PYTORCH_STORAGE_GLOBALS
 from .options import ScanOptions
 from .report import CoverageSummary, Finding, Notice, PickleReport, SafetyVerdict, ScanError, ScanStatus, Severity
-from .zip_reader import at_deflate_end, open_member, valid_empty_deflate
-from .zip_reader import equivalent_name as _equivalent_zip_name
+from .zip_reader import (
+    at_deflate_end,
+    descriptor_ends,
+    has_name_collision,
+    open_member,
+    valid_empty_deflate,
+    valid_member_name,
+)
 
 _CANONICAL_DISTRIBUTION_LOOKUP = importlib_metadata.distribution
 _RUST_STREAM_READ_CHUNK_SIZE = 1024 * 1024
@@ -1096,23 +1102,11 @@ def _validate_zip_layout(
     records = sorted({id(entry): entry for entry in entries}.values(), key=lambda entry: entry.header_offset)
     if len(records) != count or (records[0].header_offset if records else directory_start) != literal_start:
         raise zipfile.BadZipFile("ZIP directory omits or miscounts local records")
-    aliases = {
-        name for item in records if item.orig_filename != item.filename for name in (item.orig_filename, item.filename)
-    }
-    if aliases:
-        used: set[str] = set()
-        for item in records:
-            touched = {item.orig_filename, item.filename} & aliases
-            if used & touched:
-                raise zipfile.BadZipFile("Conflicting ZIP member names")
-            used.update(touched)
+    if has_name_collision(records):
+        raise zipfile.BadZipFile("Conflicting ZIP member names")
     for index, entry in enumerate(records):
         _check_pytorch_zip_deadline(deadline)
-        if (
-            not entry.filename
-            or not _equivalent_zip_name(entry.orig_filename, entry.filename)
-            or (entry.filename.endswith("/") and entry.file_size)
-        ):
+        if not valid_member_name(entry):
             raise zipfile.BadZipFile("Conflicting ZIP member name or nonempty directory")
         boundary = records[index + 1].header_offset if index + 1 < count else directory_start
         if not entry.header_offset + 30 <= boundary <= directory_start:
@@ -1166,7 +1160,7 @@ def _validate_zip_layout(
             handle.seek(end)
             descriptor = handle.read(min(24, boundary - end))
             is_wide = local_wide or id(entry) in wide
-            packed = [struct.pack("<IQQ" if is_wide else "<III", *expected)]
+            ends = descriptor_ends(descriptor, end, expected, wide=is_wide)
             # PyTorch may use zero local sizes with a partial ZIP64
             # extra field. Only that marker admits both descriptor widths.
             pos = 0
@@ -1176,16 +1170,10 @@ def _validate_zip_layout(
                 if pos > len(extra):
                     raise zipfile.BadZipFile("Invalid ZIP descriptor metadata")
                 if field == 1:
-                    packed.append(struct.pack("<IQQ", *expected))
+                    ends.update(descriptor_ends(descriptor, end, expected, wide=True))
                     break
-            ends = [
-                end + len(prefix) + len(values)
-                for prefix in (b"", b"PK\x07\x08")
-                for values in packed
-                if descriptor.startswith(prefix + values)
-            ]
         else:
-            ends = [end]
+            ends = {end}
         if boundary not in ends and not (
             index == count - 1 and any(_zip_extra_records_cover(handle, pos, boundary, deadline) for pos in ends)
         ):

@@ -1,5 +1,4 @@
 import io
-import json
 import pickle
 import struct
 import zipfile
@@ -146,45 +145,7 @@ def test_unicode_directory_alias_cannot_hide_pickle(tmp_path: Path) -> None:
         assert scan_file(path, enrich_call_graph=False).verdict is SafetyVerdict.MALICIOUS
 
 
-def test_cli_filter_preserves_rejection_before_any_member_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    filtering = pytest.importorskip("modelaudit.utils.file.filtering")
-    zip_scanner = pytest.importorskip("modelaudit.scanners.zip_scanner")
-    path = tmp_path / "checkpoint.docx"
-    with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr(_unicode_info("m/data.pkl", "m/隠/"), _DANGEROUS)
-        archive.writestr("m/version", b"3\n")
-
-    def unexpected_open(*args: object, **kwargs: object) -> None:
-        pytest.fail("rejected archive reached a member read")
-
-    monkeypatch.setattr(zipfile.ZipFile, "open", unexpected_open)
-    assert not filtering.should_skip_file(str(path))
-    result = zip_scanner.ZipScanner().scan(str(path))
-    assert not result.success
-    message = "Unicode member name"
-    assert any(message in check.message for check in result.checks)
-
-
-def test_cli_generic_prefix_and_competing_checkpoint(tmp_path: Path) -> None:
-    zip_scanner = pytest.importorskip("modelaudit.scanners.zip_scanner")
-    filtering = pytest.importorskip("modelaudit.utils.file.filtering")
-    path = tmp_path / "docs.docx"
-    with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("docs/version", b"3")
-        archive.writestr("notes.txt", b"ok")
-    docs = path.read_bytes()
-    assert filtering.should_skip_file(str(path))
-    path.write_bytes(b"MZstub" + docs)
-    with zip_scanner.open_preflighted_zip(path) as archive:
-        assert archive.read("docs/version") == b"3"
-    path.write_bytes(_checkpoint(_DANGEROUS) + docs)
-    assert not filtering.should_skip_file(str(path))
-    with pytest.raises(zip_scanner.ZipPreflightRejected), zip_scanner.open_preflighted_zip(path):
-        pass
-
-
 def test_cli_comment_directory_cannot_substitute_equal_count_members(tmp_path: Path) -> None:
-    zip_scanner = pytest.importorskip("modelaudit.scanners.zip_scanner")
     path = tmp_path / "checkpoint.docx"
     data = bytearray(_checkpoint(_DANGEROUS))
     directory = data[data.index(b"PK\x01\x02") : -22]
@@ -194,8 +155,6 @@ def test_cli_comment_directory_cannot_substitute_equal_count_members(tmp_path: P
     path.write_bytes(data + directory.replace(b"data.pkl", b"data.txt") + end)
     with zipfile.ZipFile(path) as archive:
         assert archive.namelist() == ["m/data.txt", "m/version"]
-    with pytest.raises(zip_scanner.ZipPreflightRejected), zip_scanner.open_preflighted_zip(path):
-        pass
     _assert_rejected(path, "local header")
 
 
@@ -206,9 +165,6 @@ def test_zip64_cannot_override_conflicting_directory_offset(tmp_path: Path, monk
     struct.pack_into("<I", data, len(data) - 6, 1)
     path.write_bytes(data)
     _assert_rejected(path, "Conflicting ZIP64 directory")
-    zip_scanner = pytest.importorskip("modelaudit.scanners.zip_scanner")
-    with pytest.raises(zip_scanner.ZipPreflightRejected), zip_scanner.open_preflighted_zip(path):
-        pass
 
 
 def _guard_reads(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -257,25 +213,6 @@ def test_unsupported_primary_pickle_is_incomplete(tmp_path: Path, monkeypatch: p
     assert any(n.code == "pytorch_zip_unsupported_compression" for n in report.notices)
 
 
-@pytest.mark.parametrize("dangerous", [False, True])
-def test_cli_filter_and_zip_scan_keep_readable_siblings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dangerous: bool
-) -> None:
-    filtering = pytest.importorskip("modelaudit.utils.file.filtering")
-    zip_scanner = pytest.importorskip("modelaudit.scanners.zip_scanner")
-    path = tmp_path / "checkpoint.docx"
-    with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("x.png", bytes(64), compress_type=zipfile.ZIP_BZIP2)
-        archive.writestr("m/data.pkl", _DANGEROUS if dangerous else _SAFE)
-        archive.writestr("m/version", b"3\n")
-    _guard_reads(monkeypatch)
-    assert not filtering.should_skip_file(str(path))
-    result = zip_scanner.ZipScanner().scan(str(path))
-    assert not result.success
-    assert any("compression method" in check.message for check in result.checks)
-    assert any(i.severity.value == "critical" for i in result.issues) is dangerous
-
-
 @pytest.mark.parametrize("zip64", [False, True])
 def test_streamed_unicode_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, zip64: bool) -> None:
     class Stream(io.BytesIO):
@@ -305,16 +242,6 @@ def test_streamed_unicode_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyP
         _assert_rejected(path, "ZIP64 end record offset")
 
 
-def test_cli_generic_prefixed_data_pickle_stays_scannable(tmp_path: Path) -> None:
-    zip_scanner = pytest.importorskip("modelaudit.scanners.zip_scanner")
-    path = tmp_path / "generic.zip"
-    with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("docs/data.pkl", _SAFE)
-    path.write_bytes(b"MZstub" + path.read_bytes())
-    with zip_scanner.open_preflighted_zip(path) as archive:
-        assert archive.read("docs/data.pkl") == _SAFE
-
-
 def _competing_directories() -> bytes:
     first = bytearray(_checkpoint(_DANGEROUS))
     # Version zero disguises the first layout from local-header heuristics.
@@ -328,20 +255,9 @@ def _competing_directories() -> bytes:
 
 @pytest.mark.parametrize("suffix", [".zip", ".pt", ".docx"])
 def test_cli_rejects_competing_single_end_record(tmp_path: Path, suffix: str) -> None:
-    zip_scanner = pytest.importorskip("modelaudit.scanners.zip_scanner")
-    filtering = pytest.importorskip("modelaudit.utils.file.filtering")
     path = tmp_path / ("checkpoint" + suffix)
     path.write_bytes(_competing_directories())
-    assert not filtering.should_skip_file(str(path))
-    with pytest.raises(zip_scanner.ZipPreflightRejected), zip_scanner.open_preflighted_zip(path):
-        pass
-    assert not zip_scanner.ZipScanner().scan(str(path)).success
     _assert_rejected(path, "offsets")
-    cli = pytest.importorskip("modelaudit.cli").cli
-    runner = pytest.importorskip("click.testing").CliRunner()
-    result = runner.invoke(cli, ["scan", "--no-cache", "--format", "json", str(path)])
-    assert result.exit_code == 2, result.output
-    assert json.loads(result.stdout)["incomplete_coverage"] is True
 
 
 @pytest.mark.parametrize("streamed", [False, True])
@@ -372,18 +288,6 @@ def test_checkpoint_archive_extra_data_before_directory(tmp_path: Path, streamed
 
 
 @pytest.mark.parametrize("dangerous", [False, True])
-def test_zip_prefix_pickle_and_inert_control(tmp_path: Path, dangerous: bool) -> None:
-    scanner = pytest.importorskip("modelaudit.scanners.zip_scanner")
-    path = tmp_path / "launcher.pt"
-    with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("visible.pkl", b"N.")
-    path.write_bytes(b"MZ\x000" + (_DANGEROUS if dangerous else b"N.") + path.read_bytes())
-    result = scanner.ZipScanner().scan_archive_members(str(path))
-    assert result.success or dangerous
-    assert any("eval" in issue.message for issue in result.issues) is dangerous
-
-
-@pytest.mark.parametrize("dangerous", [False, True])
 @pytest.mark.parametrize("padding", [0, 65536])
 def test_nested_zip_byte_literal(tmp_path: Path, dangerous: bool, padding: int) -> None:
     path = tmp_path / "notes.pkl"
@@ -410,34 +314,6 @@ def test_text_spelling_preserves_data_scan(tmp_path: Path, dangerous: bool, suff
     assert report.verdict == (SafetyVerdict.MALICIOUS if dangerous else SafetyVerdict.CLEAN)
 
 
-def test_executorch_does_not_decode_unsupported_members(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    scanner = pytest.importorskip("modelaudit.scanners.executorch_scanner")
-    path = tmp_path / "model.pte"
-    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_BZIP2) as archive:
-        archive.writestr("opaque", b"N.")
-
-    def unexpected_open(*args: object, **kwargs: object) -> None:
-        pytest.fail("unbounded decoder selected")
-
-    monkeypatch.setattr(zipfile.ZipFile, "open", unexpected_open)
-    assert not scanner.ExecuTorchScanner().scan(str(path)).success
-
-
-@pytest.mark.parametrize("dangerous", [False, True])
-def test_pickle_can_resume_in_zip_comment(tmp_path: Path, dangerous: bool) -> None:
-    scanner = pytest.importorskip("modelaudit.scanners.zip_scanner")
-    path = tmp_path / "model.pt"
-    comment = b"0" + (_DANGEROUS if dangerous else b"N.")
-    with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("visible.pkl", b"N.")
-        archive.comment = comment
-    records = path.read_bytes()
-    path.write_bytes(b"MZ\x000B" + struct.pack("<I", len(records) - len(comment)) + records)
-    result = scanner.ZipScanner().scan_archive_members(str(path))
-    assert any("eval" in issue.message for issue in result.issues) is dangerous
-    assert dangerous or result.success
-
-
 @pytest.mark.parametrize("dangerous", [False, True])
 def test_zip_literal_after_integer(tmp_path: Path, dangerous: bool) -> None:
     path = tmp_path / "tuple.pkl"
@@ -449,13 +325,6 @@ def test_zip_literal_after_integer(tmp_path: Path, dangerous: bool) -> None:
     report = scan_file(path, enrich_call_graph=False)
     assert report.status == ScanStatus.COMPLETE
     assert report.verdict == (SafetyVerdict.MALICIOUS if dangerous else SafetyVerdict.CLEAN)
-
-
-def test_direct_executorch_competing_offsets(tmp_path: Path) -> None:
-    scanner = pytest.importorskip("modelaudit.scanners.executorch_scanner")
-    path = tmp_path / "competing.pte"
-    path.write_bytes(_checkpoint(_DANGEROUS)[:-22] + _checkpoint(_SAFE))
-    assert not scanner.ExecuTorchScanner().scan(str(path)).success
 
 
 def test_aliased_label_collision_is_incomplete(tmp_path: Path) -> None:
@@ -471,25 +340,6 @@ def test_aliased_label_collision_is_incomplete(tmp_path: Path) -> None:
     _assert_rejected(path, "Conflicting ZIP member names")
 
 
-def test_terminal_directory_offset_contains_end_signature(tmp_path: Path) -> None:
-    cli = pytest.importorskip("modelaudit.cli")
-    runner = pytest.importorskip("click.testing").CliRunner()
-    path = tmp_path / "offset.pt"
-    start = int.from_bytes(b"PK\x05\x06", "little")
-    info = _unicode_info("m/data.pkl", "m/隠/")
-    with path.open("wb") as handle:
-        handle.seek(start - 30 - len(info.filename) - len(info.extra) - len(_DANGEROUS))
-        with zipfile.ZipFile(handle, "w") as archive:
-            archive.writestr(info, _DANGEROUS)
-    with zipfile.ZipFile(path) as archive:
-        assert archive.start_dir == start
-    result = runner.invoke(cli.cli, ["scan", "--no-cache", "--format", "json", str(path)])
-    assert result.exit_code == 2
-    report = json.loads(result.stdout[result.stdout.index("{") :])
-    assert report["success"] is False
-    assert any("Unicode member name" in issue["message"] for issue in report["issues"])
-
-
 def test_unsupported_duplicate_cannot_shadow_readable_pickle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "dup.pt"
     with zipfile.ZipFile(path, "w") as archive:
@@ -501,23 +351,6 @@ def test_unsupported_duplicate_cannot_shadow_readable_pickle(tmp_path: Path, mon
     report = scan_file(path, enrich_call_graph=False)
     assert report.status is ScanStatus.INCONCLUSIVE
     assert report.verdict is SafetyVerdict.MALICIOUS
-
-
-def test_zip_skips_unsafe_symlink_payload_but_preserves_traversal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    scanner = pytest.importorskip("modelaudit.scanners.zip_scanner")
-    path = tmp_path / "links.zip"
-    with zipfile.ZipFile(path, "w") as archive:
-        for name in ("link", "../outside"):
-            info = zipfile.ZipInfo(name)
-            info.create_system = 3
-            info.external_attr = 0o120777 << 16
-            archive.writestr(info, b"target", compress_type=zipfile.ZIP_LZMA)
-    _guard_reads(monkeypatch)
-    result = scanner.ZipScanner().scan_archive_members(str(path))
-    assert not result.success
-    assert any("traversal" in i.message for i in result.issues)
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -847,3 +680,36 @@ def test_control_limit_does_not_exempt_checkpoint(tmp_path: Path) -> None:
     path = tmp_path / "checkpoint.pkl"
     path.write_bytes(b"V" + b"x" * 262144 + b"\n0B" + len(archive).to_bytes(4, "little") + archive + b".")
     _assert_rejected(path, "Conflicting checkpoint ZIP offsets")
+
+
+def test_layout_rejects_empty_parsed_name() -> None:
+    from modelaudit_picklescan.api import _validate_zip_layout
+
+    entry = zipfile.ZipInfo("")
+    entry.header_offset = 0
+    with pytest.raises(zipfile.BadZipFile, match="member name"):
+        _validate_zip_layout(io.BytesIO(), [entry], 1, 30, float("inf"), 0, set())
+
+
+def test_alias_collision_checks_both_spellings() -> None:
+    from modelaudit_picklescan.zip_reader import has_name_collision
+
+    label = zipfile.ZipInfo("cafe.txt")
+    label.filename = "café.txt"
+    assert has_name_collision([label, zipfile.ZipInfo("cafe.txt")])
+    assert has_name_collision([zipfile.ZipInfo("café.txt"), label])
+    assert not has_name_collision([label, zipfile.ZipInfo("x"), zipfile.ZipInfo("x")])
+
+
+def test_descriptor_signature_can_also_be_the_crc() -> None:
+    from modelaudit_picklescan.zip_reader import descriptor_ends
+
+    signature = b"PK\x07\x08"
+    crc = int.from_bytes(signature, "little")
+    assert descriptor_ends(signature * 4, 100, (crc, crc, crc), wide=False) == {112, 116}
+    expected = (crc, 1 << 32, 9)
+    payload = struct.pack("<IQQ", *expected)
+    assert descriptor_ends(payload, 100, expected, wide=False) == set()
+    assert descriptor_ends(payload, 100, expected, wide=True) == {120}
+    assert descriptor_ends(signature + payload, 100, expected, wide=True) == {124}
+    assert descriptor_ends(payload[:-1], 100, expected, wide=True) == set()

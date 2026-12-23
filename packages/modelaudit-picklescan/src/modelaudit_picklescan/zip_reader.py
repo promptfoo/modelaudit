@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import struct
 import weakref
 import zipfile
 import zlib
@@ -34,6 +35,43 @@ def equivalent_name(original: str, decoded: str) -> bool:
     plain = local.translate(_ZIP_LABEL_ACCENTS)
     plain = re.sub(r"(?<=[a-zA-Z])[\u0300-\u036f]+", "", plain)
     return plain.isascii() and plain.lower() == stem.lower()
+
+
+def valid_member_name(entry: zipfile.ZipInfo) -> bool:
+    """Validate the parsed name and reject directories with payloads."""
+    return (
+        bool(entry.filename)
+        and equivalent_name(entry.orig_filename, entry.filename)
+        and not (entry.filename.endswith("/") and entry.file_size)
+    )
+
+
+def has_name_collision(entries: list[zipfile.ZipInfo]) -> bool:
+    """Check both spellings of an alias without rejecting unrelated duplicates."""
+    aliases = {
+        name for item in entries if item.orig_filename != item.filename for name in (item.orig_filename, item.filename)
+    }
+    if aliases:
+        used: set[str] = set()
+        for item in entries:
+            touched = {item.orig_filename, item.filename} & aliases
+            if used & touched:
+                return True
+            used.update(touched)
+    return False
+
+
+def descriptor_ends(data: bytes, offset: int, expected: tuple[int, int, int], *, wide: bool) -> set[int]:
+    """Return every matching end for the size width selected by the caller."""
+    fmt = "<IQQ" if wide else "<III"
+    length = struct.calcsize(fmt)
+    # A CRC can equal the optional signature. Check both interpretations.
+    starts = (0, 4) if data.startswith(b"PK\x07\x08") else (0,)
+    return {
+        offset + start + length
+        for start in starts
+        if start + length <= len(data) and struct.unpack_from(fmt, data, start) == expected
+    }
 
 
 class _BoundedDeflate:
