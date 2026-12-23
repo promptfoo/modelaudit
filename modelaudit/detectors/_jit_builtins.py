@@ -6449,6 +6449,20 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._invalidate_namespace_descriptor(None)
         if methods & self._INSTANCE_ESCAPES:
             self._invalidate_instance_slots(owner)
+        elif isinstance(owner, ast.Name) and self._lookup_container_identity(owner.id) in self._instance_identities:
+            # Saving a bound method loses the implicit receiver at its later
+            # call. A possible writer makes this instance's slots uncertain.
+            for method in methods:
+                name = self._attribute_function_name((owner.id, method))
+                summary = self._lookup_function_summary(name)[1]
+                if summary and any(
+                    offset
+                    and not fid.startswith(("property:", "wrapped_property:"))
+                    and not self._read_only_getter(fid)
+                    for fid, offset in summary[2]
+                ):
+                    self._invalidate_instance_slots(owner)
+                    break
         if methods & self._NAMESPACE_WRITES and self._is_module_namespace(owner):
             self._invalidate_namespace_descriptor(None)
         if not methods & self._CONTAINER_WRITES and "__getitem__" not in methods:
@@ -6492,12 +6506,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     self._infer_alias(result.return_identity)
                 self._evaluated_calls[-1][node] = result
                 self._evaluated_callables[-1][node] = _EvaluatedCallable(None, None)
-        if isinstance(node.ctx, ast.Load) and (
-            node.attr in self._CONTAINER_WRITES
-            or node.attr in self._NAMESPACE_ESCAPES
-            or node.attr in self._INSTANCE_ESCAPES
-            or node.attr == "__getitem__"
-        ):
+        if isinstance(node.ctx, ast.Load):
             self._escaped_container_method(node.value, {node.attr})
 
     def _invalidate_mapping(self, identity: int) -> None:
