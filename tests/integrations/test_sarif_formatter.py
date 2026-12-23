@@ -70,6 +70,8 @@ class TestFormatSarifOutput:
         assert properties["securityCoverageComplete"] is True
         assert properties["incompleteCoverage"] is False
         assert properties["operationalErrors"] is False
+        # SARIF 2.1.0 omits unknown values. A null fails its schema, and with it a code scanning upload.
+        assert [name for name, value in invocation.items() if value is None] == []
 
     def test_results_reference_shared_rules_and_distinct_locations(self) -> None:
         result = create_initial_audit_result()
