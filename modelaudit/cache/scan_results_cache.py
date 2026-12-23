@@ -31,6 +31,7 @@ from modelaudit_picklescan.call_graph import (
     _resolution_candidate_fingerprint,
     _resolution_context_allows_trusted_cache_population,
     _search_path_has_untrusted_importer,
+    _source_search_context,
 )
 from modelaudit_picklescan.call_graph import _source_resolution_context as _picklescan_source_resolution_context
 
@@ -1583,10 +1584,6 @@ class ScanResultsCache:
             return False
 
     @staticmethod
-    def _source_search_context() -> list[str]:
-        return [str(Path(entry or os.getcwd()).absolute()) for entry in sys.path]
-
-    @staticmethod
     def _bounded_source_fingerprint(path: Path) -> str | None:
         reusable, fingerprint = _resolution_candidate_fingerprint(path)
         if not reusable:
@@ -1631,7 +1628,7 @@ class ScanResultsCache:
             )
         if fingerprint_metadata.get("reusable") is not True:
             return False
-        if fingerprint_metadata.get("search_context") != self._source_search_context():
+        if fingerprint_metadata.get("search_context") != list(_source_search_context()):
             return False
         expected_resolution_context = fingerprint_metadata.get("resolution_context")
         current_resolution_context = _source_resolution_context()

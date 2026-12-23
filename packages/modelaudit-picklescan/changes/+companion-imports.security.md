@@ -1,0 +1,1 @@
+Prevent companion analysis from importing project-supplied helpers when inspecting source, ZIP paths and distribution records. Isolated workers respect the scan deadline and the interpreter's integer conversion limit.

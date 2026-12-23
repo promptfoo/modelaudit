@@ -10868,7 +10868,7 @@ def test_bytecode_cache_validation_limits_duplicated_finalizers(
 
     monkeypatch.setattr(call_graph, "_MAX_FINALLY_EXPANSION", budget)
     with monkeypatch.context() as guard:
-        guard.setattr(call_graph, "compile", reject_compile, raising=False)
+        guard.setattr(call_graph._source_parser, "compile_bytes", reject_compile)
         assert call_graph._bytecode_cache_can_override_source(cache, module, source, 0)
 
     monkeypatch.syspath_prepend(str(tmp_path))

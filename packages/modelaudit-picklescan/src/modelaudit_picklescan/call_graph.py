@@ -13,7 +13,6 @@ import os
 import re
 import stat
 import struct
-import symtable
 import sys
 import sysconfig
 import threading
@@ -55,8 +54,13 @@ from types import (
     ModuleType,
     WrapperDescriptorType,
 )
-from typing import Any, Protocol, TypeGuard, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, TypeVar, cast
 from zipimport import zipimporter
+
+from . import _source_parser
+
+if TYPE_CHECKING:
+    from importlib.abc import Loader
 
 _MAX_DISTRIBUTIONS_PER_TOP_LEVEL = 16
 _MAX_STARTUP_DISTRIBUTION_NAMES = 4096
@@ -94,14 +98,15 @@ def _capture_startup_distribution_roots() -> Mapping[str, tuple[tuple[Path, Path
                 try:
                     installed_distribution = distribution(distribution_name)
                     metadata_location = getattr(installed_distribution, "_path", None)
-                    candidate = (
-                        (
-                            Path(str(metadata_location)).resolve(),
-                            Path(str(installed_distribution.locate_file(""))).resolve(),
-                        )
-                        if metadata_location is not None
-                        else None
-                    )
+                    candidate = None
+                    if metadata_location is not None:
+                        metadata = Path(str(metadata_location))
+                        resolved = metadata.resolve()
+                        # A linked dist-info entry can point into site-packages while
+                        # locate_file("") still names the untrusted model directory.
+                        # Allow a linked environment prefix, but no metadata redirection.
+                        if resolved == metadata.parent.resolve() / metadata.name:
+                            candidate = (resolved, Path(str(installed_distribution.locate_file(""))).resolve())
                 except Exception:
                     candidate = None
                 roots_by_distribution[distribution_name] = candidate
@@ -146,7 +151,7 @@ _MAX_HOOK_IDENTITY_ITEMS = 16
 _MAX_HOOK_IDENTITY_DEPTH = 4
 _UNREUSABLE_HOOK_STATE_IDENTITY = "<unreusable-hook-state>"
 _MAX_BYTECODE_CACHE_BYTES = 4 * _MAX_SOURCE_BYTES
-_MAX_FINALLY_EXPANSION = 64 * 1024
+_MAX_FINALLY_EXPANSION = _source_parser.MAX_FINALLY_EXPANSION
 _MAX_BYTECODE_CACHE_DIRECTORY_BYTES = 64 * 1024
 _MAX_BYTECODE_CACHE_DIRECTORY_ENTRIES = 256
 _BYTECODE_CACHE_OPTIMIZATIONS = (("", 0), ("1", 1), ("2", 2))
@@ -1310,6 +1315,65 @@ _TRUSTED_SITE_PACKAGE_PATHS = tuple(
 )
 
 
+_SHARED_SOURCE_SENSITIVE_SNAPSHOT: ContextVar[_SharedSourceSnapshot | None] = ContextVar(
+    "_SHARED_SOURCE_SENSITIVE_SNAPSHOT",
+    default=None,
+)
+
+
+@contextmanager
+def _isolated_source_analysis() -> Iterator[None]:
+    try:
+        yield
+    except _source_parser.InvalidSource:
+        raise
+    except Exception as error:
+        # A negative context may already be cached when a later coverage
+        # probe succeeds. Keep the failure until the next report clears it.
+        snapshot = _SHARED_SOURCE_SENSITIVE_SNAPSHOT.get()
+        if snapshot is not None:
+            with snapshot.lock:
+                snapshot.parser_error = snapshot.parser_error or type(error).__name__
+                snapshot.reusable = False
+        raise SyntaxError("isolated source analysis failed") from error
+
+
+_compiler_helpers_unneeded = _source_parser.compiler_helpers_unneeded
+
+_SOURCE_WORK_LIMIT = 128 << 20
+
+
+def _charge_source_work(cost: int) -> None:
+    snapshot = _SHARED_SOURCE_SENSITIVE_SNAPSHOT.get()
+    if snapshot is None:
+        return
+    snapshot.source_work += cost
+    if snapshot.source_work > _SOURCE_WORK_LIMIT:
+        snapshot.parser_error = "companion source traversal or alias work limit"
+        snapshot.reusable = False
+        raise _CallGraphAnalysisLimitError(snapshot.parser_error)
+
+
+def _bounded_walk(root: ast.AST) -> Iterator[ast.AST]:
+    for node in ast.walk(root):
+        _charge_source_work(32)
+        yield node
+
+
+def _parse_source(source: str, filename: str) -> ast.Module:
+    _charge_source_work(4 * len(source) + 65536)
+    # Keep routine interpreter/library checks local. Even trusted text can
+    # request a shadowable normalization or Unicode-name helper.
+    if _compiler_helpers_unneeded(source):
+        path = Path(filename).resolve()
+        if any(path.is_relative_to(root) for root in (*_TRUSTED_STDLIB_PATHS, *_TRUSTED_SITE_PACKAGE_PATHS)):
+            with _isolated_source_analysis():
+                _source_parser.check_source_size(source)
+            return ast.parse(source, filename=filename)
+    with _isolated_source_analysis():
+        return _source_parser.parse(source, filename)
+
+
 def _site_package_root_from_pth_value(value: str, trusted_root: Path) -> Path | None:
     candidate = Path(value)
     if not candidate.is_absolute():
@@ -1367,7 +1431,7 @@ def _pth_delegated_site_package_paths(pth_path: Path, trusted_root: Path) -> tup
         values: list[str] = []
         if line.startswith(("import ", "import\t")):
             try:
-                tree = ast.parse(line, filename=str(pth_path))
+                tree = _parse_source(line, str(pth_path))
             except SyntaxError:
                 continue
             for statement in tree.body:
@@ -1621,10 +1685,6 @@ _PICKLE_ENTERED_IMPORT_EXECUTION_METHODS = (
     *_PICKLE_CONSTRUCTOR_ENTRYPOINT_METHODS,
     *_PICKLE_BUILD_ENTRYPOINT_METHODS,
 )
-_SHARED_SOURCE_SENSITIVE_SNAPSHOT: ContextVar[_SharedSourceSnapshot | None] = ContextVar(
-    "_SHARED_SOURCE_SENSITIVE_SNAPSHOT",
-    default=None,
-)
 _SHARED_SOURCE_SENSITIVE_CACHE_LOCK = threading.RLock()
 _CachedFunctionT = TypeVar("_CachedFunctionT", bound=Callable[..., object])
 
@@ -1690,6 +1750,9 @@ class _SharedSourceSnapshot:
     active_report_stability_details: dict[str, Any] | None = None
     stability_reason: str | None = None
     reusable: bool = True
+    int_max_str_digits: int = field(default_factory=sys.get_int_max_str_digits)
+    source_work: int = 0
+    parser_error: str | None = None
     lock: Any = field(default_factory=threading.RLock)
     parse_module: Callable[[str, str], tuple[ast.stmt, ...]] | None = None
 
@@ -2002,6 +2065,32 @@ _InheritedClassMethod = tuple[ast.FunctionDef | ast.AsyncFunctionDef, _ClassScop
 _ImportCallPath = tuple[str, str, tuple[str, ...]]
 
 
+def _loaded_callable_alias_sink(module: str, name: str) -> str | None:
+    """Supplement source analysis with positive identity matches, without importing the target."""
+    if len(name) > _MAX_MODULE_NAME_CHARS or name.count(".") >= _MAX_MODULE_COMPONENTS:
+        return None
+    target = name
+    while target.endswith(".__call__"):
+        target = target.removesuffix(".__call__")
+    owner = target.removesuffix(".__class__")
+    found, value = _current_loaded_interpreter_reference_state(module, owner)
+    if not found:
+        return None
+    if owner != target:
+        value = type(value)
+    for primitive, sink in (
+        (compile, "builtins.compile"),
+        (eval, "builtins.eval"),
+        (exec, "builtins.exec"),
+        (FunctionType, "types.FunctionType"),
+        (CodeType, "types.CodeType"),
+        (MethodType, "types.MethodType"),
+    ):
+        if value is primitive and f"{module}.{target}" != sink:
+            return sink
+    return None
+
+
 def find_dangerous_call_graphs(
     import_references: object,
     callable_invocations: object | None = None,
@@ -2053,7 +2142,8 @@ def find_dangerous_call_graphs(
                 first_error = first_error or _CallGraphAnalysisLimitError(
                     "string.Template mapping callbacks cannot be proven covered"
                 )
-        if not entrypoints:
+        alias_sink = _loaded_callable_alias_sink(module, name) if reference.get("invocation_import_reference") else None
+        if not entrypoints and alias_sink is None:
             continue
         allow_invoked_non_lifecycle_entrypoint = _is_explicit_method_import_reference(name)
         try:
@@ -2068,6 +2158,8 @@ def find_dangerous_call_graphs(
         except _CallGraphAnalysisLimitError as error:
             first_error = first_error or error
             sink_path = error.partial_path
+        if sink_path is None and alias_sink is not None:
+            sink_path = (f"{module}.{name}", alias_sink)
         if sink_path is None:
             for entrypoint in entrypoints:
                 entrypoint_arg_count = _pickle_entrypoint_positional_arg_count(reference, entrypoint)
@@ -2415,6 +2507,38 @@ def _module_source_context_initialization_is_proven_inert(context: _ModuleSource
     ) and all(_module_initialization_statement_is_inert(statement) for statement in context.module_statements)
 
 
+@_register_source_sensitive_cache
+@lru_cache(maxsize=4096)
+def module_annotation_lookup_is_inert(module_name: str) -> bool:
+    """PEP 649 permits an explicit module hook to run on reading __annotations__."""
+    context = _module_source_context(module_name)
+    return context is not None and not any(
+        _module_statement_binds_name(statement, "__annotate__") for statement in context.module_statements
+    )
+
+
+@_register_source_sensitive_cache
+@lru_cache(maxsize=4096)
+def _stdlib_imports_are_shadowed(module_name: str) -> bool:
+    """Check direct standard-library imports in the module's initializer without loading them."""
+    if _interpreter_module_origin_without_import_hooks(module_name) is not None:
+        return False
+    context = _module_source_context(module_name)
+    if context is None:
+        return False
+    dependencies: set[str] = set()
+    for statement in context.module_body:
+        if isinstance(statement, ast.Import):
+            dependencies.update(alias.name.partition(".")[0] for alias in statement.names)
+        elif isinstance(statement, ast.ImportFrom) and statement.level == 0 and statement.module:
+            dependencies.add(statement.module.partition(".")[0])
+    return any(
+        _trusted_module_origin_kind(dependency) != "stdlib"
+        for dependency in sorted(dependencies & sys.stdlib_module_names)
+        if _interpreter_module_origin_without_import_hooks(dependency) is None
+    )
+
+
 def import_only_reference_is_proven_trusted(
     module_name: str,
     name: str,
@@ -2426,6 +2550,8 @@ def import_only_reference_is_proven_trusted(
     if _legacy_pickle_compat_reference_is_trusted(module_name, name):
         return True
     origin_kind = _trusted_module_origin_kind(module_name)
+    if origin_kind == "stdlib" and _stdlib_imports_are_shadowed(module_name):
+        return False
     reference = (module_name, name)
     if (
         origin_kind == "stdlib"
@@ -2488,7 +2614,9 @@ def import_only_module_requires_origin_review(module_name: str, name: str) -> bo
     if interpreter_trusted is not None:
         return not interpreter_trusted
     origin_kind = _trusted_module_origin_kind(module_name)
-    return origin_kind not in {"stdlib", "site_packages"} and not (
+    if origin_kind == "stdlib":
+        return _stdlib_imports_are_shadowed(module_name)
+    return origin_kind != "site_packages" and not (
         origin_kind == "unresolved" and (module_name, name) in _TRUSTED_UNRESOLVED_IMPORT_ONLY_REFERENCES
     )
 
@@ -3009,7 +3137,11 @@ def _trusted_source_code_objects(source_path: str) -> tuple[CodeType, ...]:
     path = Path(source_path)
     try:
         source = _read_bounded_source_text(path)
-        module_code = compile(source, source_path, "exec", dont_inherit=True, optimize=sys.flags.optimize)
+        if _compiler_helpers_unneeded(source):
+            module_code = compile(source, source_path, "exec", dont_inherit=True, optimize=sys.flags.optimize)
+        else:
+            with _isolated_source_analysis():
+                module_code = marshal.loads(_source_parser.compile_bytes(source, source_path, sys.flags.optimize))
     except Exception:
         return ()
     return tuple(_iter_code_objects(module_code))
@@ -3096,9 +3228,27 @@ def _cached_trusted_module_origin_kind(module_name: str) -> str | None:
     if type(spec_origin) is not str:
         return None
     try:
-        origin = Path(spec_origin).resolve()
+        path = Path(spec_origin)
+        origin = path.resolve()
+        # Import caches are selected beside the visible source, even when
+        # that source is a symlink into an installed package.
+        if path.parent.resolve() != origin.parent:
+            return None
     except (OSError, RuntimeError, ValueError):
         return None
+    # A trusted leaf cannot vouch for an earlier package initializer.
+    # Namespace packages have no initializer; keep walking past those.
+    parent = module_name.rpartition(".")[0]
+    while parent:
+        if _cached_trusted_module_origin_kind(parent) in {"stdlib", "site_packages"}:
+            break  # Its own parent chain was checked.
+        namespace = _find_module_spec_without_imports(parent)
+        if namespace is None:
+            return None
+        parent_origin, parent_loader = _module_spec_fields_without_hooks(namespace)
+        if parent_origin is not None or parent_loader is not None or namespace.submodule_search_locations is None:
+            return None
+        parent = parent.rpartition(".")[0]
     if _path_is_in_trusted_package_environment(origin):
         return "site_packages"
     if any(origin.is_relative_to(path) for path in _TRUSTED_STDLIB_PATHS):
@@ -3385,35 +3535,35 @@ def _iter_call_graph_references(
         for item in callable_references
         if not _is_skippable_torch_extension_global_reference(str(item["module"]), str(item["name"]))
     ]
-    for item in _iter_import_references(import_references):
-        module = str(item.get("module", ""))
-        name = str(item.get("name", ""))
-        if not module or not name or (module, name) in invoked_references:
-            continue
-        if not _is_skippable_torch_extension_global_reference(module, name):
-            references.append(item)
+    references.extend(
+        item
+        for item in _iter_import_references(import_references)
+        if (str(item["module"]), str(item["name"])) not in invoked_references
+    )
     return tuple(references)
 
 
-def _iter_import_references(import_references: object) -> tuple[dict[str, object], ...]:
+def _iter_import_references(import_references: object, *, lookahead: bool = False) -> Iterator[dict[str, object]]:
+    """Count only references we can analyze. Coverage checks need the first item over budget."""
     if not isinstance(import_references, list | tuple):
-        return ()
-    normalized: list[dict[str, object]] = []
-    seen: set[tuple[str, str]] = set()
+        return
+    seen: set[tuple[str, str, bool]] = set()
     for item in import_references:
         if not isinstance(item, Mapping):
             continue
         module = str(item.get("module", ""))
         name = str(item.get("name", ""))
-        if not module or not name or (module, name) in seen:
+        key = (module, name, item.get("literal_dotted_import") is True)
+        if not module or not name or key in seen:
             continue
-        if _is_skippable_pytorch_storage_persistent_id_reference(item):
+        if _is_skippable_pytorch_storage_persistent_id_reference(
+            item
+        ) or _is_skippable_torch_extension_global_reference(module, name):
             continue
-        seen.add((module, name))
-        normalized.append(dict(item))
-        if len(normalized) >= _MAX_IMPORT_REFERENCES:
-            break
-    return tuple(normalized)
+        seen.add(key)
+        yield dict(item)
+        if len(seen) >= _MAX_IMPORT_REFERENCES + lookahead:
+            return
 
 
 def _optional_bool_reference_detail(value: object) -> bool | None:
@@ -3535,6 +3685,10 @@ def _resolved_call_graph_entrypoints_for_reference(
     name: str,
     reference: Mapping[str, object],
 ) -> tuple[str, ...]:
+    if reference.get("literal_dotted_import") is True:
+        # Before protocol 4, find_class looks up one name. The module
+        # hook can run, but traversal of the re-export is not established.
+        return _safe_call_graph_entrypoints(f"{module}.__getattr__")
     entrypoints = _safe_call_graph_entrypoints(f"{module}.{name}")
     if not entrypoints:
         return ()
@@ -3741,6 +3895,10 @@ def _is_pytorch_storage_persistent_id_reference(item: Mapping[str, object]) -> b
 def _is_skippable_pytorch_storage_persistent_id_reference(item: Mapping[str, object]) -> bool:
     if not _is_pytorch_storage_persistent_id_reference(item):
         return False
+    # A missing source file is not evidence of an absent import: .pyc,
+    # zipimport and native-extension shadows can still run initialization.
+    if _trusted_module_origin_kind("torch") not in {"site_packages", "unresolved"}:
+        return False
     source_path = _resolve_module_source("torch")
     return source_path is None or _is_library_source_path(source_path)
 
@@ -3752,8 +3910,7 @@ def _is_torch_extension_global_reference(module: str, name: str) -> bool:
 def _is_skippable_torch_extension_global_reference(module: str, name: str) -> bool:
     if not _is_torch_extension_global_reference(module, name):
         return False
-    source_path = _resolve_module_source(module)
-    if source_path is not None and not _is_library_source_path(source_path):
+    if _trusted_module_origin_kind(module) not in {"site_packages", "unresolved"}:
         return False
     try:
         return not _has_static_torch_extension_global_target(module, name)
@@ -3776,24 +3933,7 @@ def _has_static_torch_extension_global_target(module: str, name: str) -> bool:
 
 
 def has_unanalyzed_call_graph_import_references(import_references: object) -> bool:
-    if not isinstance(import_references, list | tuple):
-        return False
-    seen: set[tuple[str, str]] = set()
-    for item in import_references:
-        if not isinstance(item, Mapping):
-            continue
-        module = str(item.get("module", ""))
-        name = str(item.get("name", ""))
-        if not module or not name:
-            continue
-        if _is_skippable_pytorch_storage_persistent_id_reference(
-            item
-        ) or _is_skippable_torch_extension_global_reference(module, name):
-            continue
-        seen.add((module, name))
-        if len(seen) > _MAX_IMPORT_REFERENCES:
-            return True
-    return False
+    return sum(1 for _ in _iter_import_references(import_references, lookahead=True)) > _MAX_IMPORT_REFERENCES
 
 
 def _clear_source_sensitive_caches() -> None:
@@ -3821,7 +3961,7 @@ def _source_search_context() -> tuple[str, ...]:
     search_path = _runtime_search_path_without_hooks()
     if search_path is None:
         return (_UNREUSABLE_HOOK_STATE_IDENTITY,)
-    return tuple(str(Path(entry or os.getcwd()).absolute()) for entry in search_path)
+    return tuple(os.path.join(os.getcwd(), entry) if entry else os.getcwd() for entry in search_path)
 
 
 def _bounded_hook_value_identity(value: object, depth: int = 0) -> str:
@@ -4516,7 +4656,9 @@ def _zipimport_read_missing_directory_files(
     return files if not dict.__contains__(directory_cache, archive) else None
 
 
-def _zipimporter_resolution_identity(finder: object, cache_key: str) -> str | None:
+def _validated_zip_directory(
+    finder: object, cache_key: str
+) -> tuple[str, str, dict[str, tuple[object, ...] | None]] | None:
     if type(finder) is not zipimporter or not all(
         _runtime_value_matches_snapshot(_type_member_without_hooks(zipimporter, name)[1], snapshot)
         for name, snapshot in _TRUSTED_ZIPIMPORTER_METHODS
@@ -4578,10 +4720,15 @@ def _zipimporter_resolution_identity(finder: object, cache_key: str) -> str | No
         and dict.get(instance_state, "prefix") == prefix
     ):
         return None
-    files_identity = _string_sequence_identity(
-        f"{path}\0{metadata!r}"
-        for path, metadata in sorted(dict.items(cast(dict[str, tuple[object, ...] | None], files)))
-    )
+    return archive, prefix, cast(dict[str, tuple[object, ...] | None], files)
+
+
+def _zipimporter_resolution_identity(finder: object, cache_key: str) -> str | None:
+    directory = _validated_zip_directory(finder, cache_key)
+    if directory is None:
+        return None
+    archive, prefix, files = directory
+    files_identity = _string_sequence_identity(f"{path}\0{metadata!r}" for path, metadata in sorted(files.items()))
     state_identity = _string_sequence_identity((archive, prefix, files_identity))
     return f"trusted:zipimport.zipimporter:{state_identity}"
 
@@ -4815,6 +4962,23 @@ def _file_finder_spec_from_summary(
     return spec if type(spec) is ModuleSpec else None
 
 
+def _file_finder_hit_matches_canonical_state(finder: object, module_name: str, spec: ModuleSpec) -> bool:
+    # A stale positive can conceal a higher-priority package even when a
+    # cached plain .py is still present and the directory mtime matches.
+    with _FILE_FINDER_IDENTITY_LOCK:
+        summary = _cached_file_finder_resolution_summary(id(finder)).resolution
+        if summary is None or summary.finder is not finder:
+            return False
+        if summary.validated == summary.canonical:
+            return True
+    fresh = _file_finder_spec_from_summary(finder, module_name, canonical=True)
+    return isinstance(fresh, ModuleSpec) and (spec.origin, type(spec.loader), spec.submodule_search_locations) == (
+        fresh.origin,
+        type(fresh.loader),
+        fresh.submodule_search_locations,
+    )
+
+
 def _file_finder_miss_matches_canonical_state(finder: object, module_name: str) -> bool:
     with _FILE_FINDER_IDENTITY_LOCK:
         summary = _cached_file_finder_resolution_summary(id(finder)).resolution
@@ -4977,12 +5141,17 @@ def _resolution_candidate_fingerprint(path: Path) -> tuple[bool, bytes | str | N
             _, file_stat = _read_bounded_regular_file(path, None)
             return True, _regular_file_identity_fingerprint(file_stat)
         max_bytes = _MAX_SOURCE_BYTES * 2 if str(path).endswith(tuple(BYTECODE_SUFFIXES)) else _MAX_SOURCE_BYTES
-        source, _ = _read_bounded_regular_file(path, max_bytes)
+        source, file_stat = _read_bounded_regular_file(path, max_bytes)
     except (FileNotFoundError, NotADirectoryError):
         return True, None
     except OSError:
         return False, None
-    return True, hashlib.sha256(source).digest()
+    digest = hashlib.sha256(source)
+    if path.suffix.lower() == ".py":
+        # CPython validates timestamp-based bytecode against the source
+        # mtime. Identical source bytes alone cannot establish cache safety.
+        digest.update(b"\0py-mtime:" + str(file_stat.st_mtime_ns).encode("ascii"))
+    return True, digest.digest()
 
 
 def _read_candidate_fingerprint(
@@ -5039,6 +5208,7 @@ def _reset_shared_source_snapshot(snapshot: _SharedSourceSnapshot) -> None:
     snapshot.loaded_interpreter_modules.clear()
     snapshot.loaded_interpreter_references.clear()
     snapshot.generation += 1
+    snapshot.int_max_str_digits = sys.get_int_max_str_digits()
     snapshot.stability_reason = None
     snapshot.stability_details = None
     snapshot.reusable = snapshot.import_runtime_trusted and all(
@@ -5121,6 +5291,8 @@ def _shared_source_snapshot_staleness_reason(snapshot: _SharedSourceSnapshot) ->
         return "import_runtime_untrusted"
     if not _interpreter_import_runtime_matches_snapshot():
         return "interpreter_import_runtime_changed"
+    if snapshot.int_max_str_digits != sys.get_int_max_str_digits():
+        return "compiler_limit_changed"
     if snapshot.search_context != _source_search_context():
         return "source_search_context_changed"
     if not _snapshot_resolution_context_is_current(snapshot):
@@ -5183,9 +5355,15 @@ def _begin_shared_source_report() -> int | None:
     if snapshot is None:
         return None
     with snapshot.lock:
-        if not snapshot.reusable or _shared_source_snapshot_staleness_reason(snapshot) is not None:
+        if (
+            snapshot.parser_error
+            or not snapshot.reusable
+            or _shared_source_snapshot_staleness_reason(snapshot) is not None
+        ):
+            snapshot.parser_error = None
             _clear_source_sensitive_caches_now()
             _reset_shared_source_snapshot(snapshot)
+        snapshot.source_work = 0
         snapshot.active_report_generation = snapshot.generation
         snapshot.active_report_stability_reason = snapshot.stability_reason
         snapshot.active_report_stability_details = _matching_source_stability_details(
@@ -5199,6 +5377,17 @@ def _ensure_shared_source_snapshot_stable(report_generation: int | None) -> None
     if snapshot is None or report_generation is None:
         return
     with snapshot.lock:
+        reason = (
+            _shared_source_snapshot_staleness_reason(snapshot) if snapshot.generation == report_generation else None
+        )
+        try:
+            _source_parser.worker_timeout()
+        except TimeoutError as error:
+            snapshot.reusable = False
+            raise _CallGraphAnalysisLimitError(str(error)) from error
+        if snapshot.parser_error:
+            snapshot.reusable = False
+            raise _CallGraphAnalysisLimitError(f"isolated source analysis failed ({snapshot.parser_error})")
         if snapshot.generation != report_generation:
             reason = (
                 snapshot.active_report_stability_reason
@@ -5214,7 +5403,6 @@ def _ensure_shared_source_snapshot_stable(report_generation: int | None) -> None
                     else None
                 ),
             )
-        reason = _shared_source_snapshot_staleness_reason(snapshot)
         if reason is None:
             return
         _mark_shared_source_snapshot_unstable(snapshot, reason)
@@ -5369,7 +5557,9 @@ def _track_resolution_source_candidates(parts: tuple[str, ...]) -> None:
     if runtime_search_path is None:
         _mark_shared_source_snapshot_unreusable()
         return
-    search_path = [str(Path(entry or os.getcwd())) for entry in runtime_search_path]
+    # A ZIP prefix can contain a literal './'. Path would normalize it
+    # before lookup and silently select a different companion.
+    search_path = [entry or os.getcwd() for entry in runtime_search_path]
     for index, part in enumerate(parts):
         qualified_name = ".".join(parts[: index + 1])
         if index < len(parts) - 1:
@@ -5418,7 +5608,8 @@ def _track_resolution_source_candidates(parts: tuple[str, ...]) -> None:
             and (resolved_spec.loader is None or index < len(parts) - 1)
         ):
             namespace_search_path = tuple(
-                str(Path(entry or os.getcwd()).absolute()) for entry in resolved_spec.submodule_search_locations
+                os.path.join(os.getcwd(), entry) if entry else os.getcwd()
+                for entry in resolved_spec.submodule_search_locations
             )
             if len(namespace_search_path) > _MAX_SOURCE_FINGERPRINT_CANDIDATES or _search_path_has_untrusted_importer(
                 namespace_search_path
@@ -5563,7 +5754,7 @@ def _call_graph_source_unavailable_reason(module_name: str) -> str | None:
             _mark_shared_source_snapshot_unreusable()
             return "untrusted_bytecode_cache"
         try:
-            ast.parse(source, filename=str(source_path))
+            _module_body(source, source_path)
         except SyntaxError:
             return "source_parse_error"
         return None
@@ -5621,7 +5812,9 @@ def _find_standard_filesystem_spec(module_name: str) -> ModuleSpec | _UnsafePath
     runtime_search_path = _runtime_search_path_without_hooks()
     if runtime_search_path is None:
         return None
-    search_path = [str(Path(entry or os.getcwd())) for entry in runtime_search_path]
+    # A ZIP prefix can contain a literal './'. Path would normalize it
+    # before lookup and silently select a different companion.
+    search_path = [entry or os.getcwd() for entry in runtime_search_path]
     spec: ModuleSpec | None = None
     for index in range(len(parts)):
         qualified_name = ".".join(parts[: index + 1])
@@ -5867,19 +6060,41 @@ def _trusted_path_importer_spec(
             spec = _file_finder_spec_from_summary(finder, module_name)
             if isinstance(spec, _UnsafePathResolution):
                 continue
-            if spec is None and not _file_finder_miss_matches_canonical_state(finder, module_name):
+            if spec is None:
+                if not _file_finder_miss_matches_canonical_state(finder, module_name):
+                    continue
+            elif not _file_finder_hit_matches_canonical_state(finder, module_name, spec):
                 continue
             return spec
         return _UNSAFE_PATH_RESOLUTION
-    try:
-        spec = zipimporter.find_spec(cast(zipimporter, finder), module_name)
-    except Exception:
+    # find_spec can call get_filename, which compiles a member and looks
+    # up its source-controlled codec. Only import precedence is needed here.
+    directory = _validated_zip_directory(finder, cache_key)
+    if directory is None:
+        if _cached_bounded_zipimporter_excludes_module(finder, module_name, cache_key):
+            return None
         return _UNSAFE_PATH_RESOLUTION
-    if spec is None:
-        return None
-    if type(spec) is ModuleSpec:
+    archive, prefix, files = directory
+    base = prefix + module_name.rsplit(".", 1)[-1]
+    location = os.path.join(archive, base)
+    for package in (True, False):
+        stem = base + os.sep + "__init__" if package else base
+        for suffix in (".pyc", ".py"):
+            if stem + suffix in files:
+                spec = ModuleSpec(
+                    module_name,
+                    cast("Loader", finder),
+                    origin=os.path.join(archive, stem + suffix),
+                    is_package=package,
+                )
+                if package:
+                    spec.submodule_search_locations = [location]
+                return spec
+    if base + os.sep in files:
+        spec = ModuleSpec(module_name, loader=None, is_package=True)
+        spec.submodule_search_locations = [location]
         return spec
-    return _UNSAFE_PATH_RESOLUTION
+    return None
 
 
 def _find_standard_path_spec(
@@ -5902,9 +6117,9 @@ def _find_standard_path_spec(
             cached_finder = dict.__getitem__(path_importer_cache, cache_key)
             if cached_finder is None:
                 continue
-            if not _is_trusted_standard_path_importer(cached_finder, cache_key):
-                if _cached_bounded_zipimporter_excludes_module(cached_finder, module_name, cache_key):
-                    continue
+            if type(cached_finder) is not zipimporter and not _is_trusted_standard_path_importer(
+                cached_finder, cache_key
+            ):
                 _mark_shared_source_snapshot_unreusable()
                 return _UNSAFE_PATH_RESOLUTION
             finder = cast(FileFinder | zipimporter, cached_finder)
@@ -6176,7 +6391,7 @@ def _template_import_requires_keywords(function_name: str, keyword_arg_names: tu
         "    from collections import ChainMap\n"
         "    mapping = ChainMap(kws, mapping)\n"
     ).body[0]
-    imports = [node for node in ast.walk(function) if isinstance(node, ast.Import | ast.ImportFrom)]
+    imports = [node for node in _bounded_walk(function) if isinstance(node, ast.Import | ast.ImportFrom)]
     expected_calls = (
         ast.dump(ast.parse("ChainMap(kws, mapping)", mode="eval").body),
         ast.dump(ast.parse("self.pattern.sub(convert, self.template)", mode="eval").body),
@@ -6541,7 +6756,7 @@ def _canonical_template_pattern_text() -> str | None:
         return None
     expressions = [
         node.value
-        for node in ast.walk(context[2])
+        for node in _bounded_walk(context[2])
         if isinstance(node, ast.Assign)
         and any(isinstance(target, ast.Name) and target.id == "pattern" for target in node.targets)
         and isinstance(node.value, ast.JoinedStr)
@@ -6642,6 +6857,8 @@ def _resolve_dotted_alias_prefix(
     alias_target = analysis.aliases.get(first_component)
     if alias_target is None:
         return None
+    if len(alias_target) + len(remaining) >= 2 * _MAX_SOURCE_MODULE_NAME_CHARS:
+        raise _CallGraphAnalysisLimitError("expanded alias exceeds source lookup limits")
     resolved = f"{alias_target}.{remaining}"
     if resolved == f"{module_name}.{qualified_name}":
         return None
@@ -7160,7 +7377,7 @@ def _module_getattr_binding_statements(
                     *(visit(handler.body, handler_bindings) for handler in statement.handlers),
                 ]
                 if before is not None and any(
-                    node is before for final_statement in statement.finalbody for node in ast.walk(final_statement)
+                    node is before for final_statement in statement.finalbody for node in _bounded_walk(final_statement)
                 ):
                     visit(statement.finalbody, bounded(node for path, _ in paths for node in path))
                     return (), True
@@ -7337,18 +7554,15 @@ def _returned_class_entrypoints_for_getter(
     ):
         return ()
     parameter_name = parameters[0].arg if parameters else ""
-    scope = symtable.symtable(ast.unparse(getter), str(context.source_path), "exec")
-    while scope.get_type() != "function":
-        children = [child for child in scope.get_children() if child.get_name() == getter.name]
-        if not children:
-            return ()
-        scope = children[0]
-    symbols = {symbol.get_name(): symbol for symbol in scope.get_symbols()}
+    with _isolated_source_analysis():
+        symbols = _source_parser.getter_bindings(getter, str(context.source_path))
+    if symbols is None:
+        return ()
     parameter_symbol = symbols.get(parameter_name)
     condition_parameter = parameter_name
     condition_value: object = export_name
     parameter_assigned = parameter_name in runtime_assignments
-    if parameter_symbol is not None and (parameter_assigned or parameter_symbol.is_imported()):
+    if parameter_symbol is not None and (parameter_assigned or parameter_symbol.is_imported):
         parameter_name = ""
         if parameter_assigned:
             condition_parameter = ""
@@ -7357,7 +7571,7 @@ def _returned_class_entrypoints_for_getter(
     globals_is_builtin = "globals" not in analysis.direct_names and parameter_name != "globals"
     globals_symbol = symbols.get("globals")
     globals_is_builtin &= globals_symbol is None or not (
-        not globals_symbol.is_global() or globals_symbol.is_assigned() or globals_symbol.is_imported()
+        not globals_symbol.is_global or globals_symbol.is_assigned or globals_symbol.is_imported
     )
     remaining_values = _MAX_CALLS_PER_FUNCTION
 
@@ -7455,14 +7669,12 @@ def _returned_class_entrypoints_for_getter(
             raise _CallGraphAnalysisLimitError("module __getattr__ export name exceeds analysis limit")
         root_name, separator, remainder = target_name.partition(".")
         symbol = symbols.get(root_name) if in_function else None
-        function_binding = symbol is not None and (
-            symbol.is_assigned() or symbol.is_imported() or not symbol.is_global()
-        )
-        if force_global and symbol is not None and not symbol.is_global():
+        function_binding = symbol is not None and (symbol.is_assigned or symbol.is_imported or not symbol.is_global)
+        if force_global and symbol is not None and not symbol.is_global:
             function_binding = False
         module_bindings = (
             _module_getattr_binding_statements(context.module_body, root_name)
-            if function_binding and symbol is not None and symbol.is_global()
+            if function_binding and symbol is not None and symbol.is_global
             else ()
         )
         bindings = _module_getattr_binding_statements(
@@ -7591,7 +7803,7 @@ def _class_entrypoints(class_name: str) -> tuple[str, ...]:
 @_register_source_sensitive_cache
 @lru_cache(maxsize=4096)
 def _split_function_name(function_name: str) -> tuple[str | None, str]:
-    parts = function_name.split(".")
+    parts = _bounded_qualified_parts(function_name)
     for index in range(len(parts) - 1, 0, -1):
         module_name = ".".join(parts[:index])
         qualified_name = ".".join(parts[index:])
@@ -7660,7 +7872,7 @@ def _typing_uses_reviewed_annotationlib_proxy(context: _ModuleSourceContext) -> 
 
 def _parse_module_body(source: str, filename: str) -> tuple[ast.stmt, ...]:
     # Reuse only syntax. Both callers reread the bounded source and select live branches.
-    return tuple(ast.parse(source, filename=filename).body)
+    return tuple(_parse_source(source, filename).body)
 
 
 def _module_body(source: str, source_path: Path) -> tuple[ast.stmt, ...]:
@@ -7730,18 +7942,8 @@ def _lazy_import_names(statements: tuple[ast.stmt, ...], module_name: str, is_pa
 
 def _lazy_import_readers(source: str, source_path: Path, names: frozenset[str]) -> frozenset[tuple[str, int]]:
     """Use lexical scopes so parameters and local variables can shadow deferred bindings."""
-    readers: set[tuple[str, int]] = set()
-    pending = [symtable.symtable(source, str(source_path), "exec")]
-    while pending:
-        scope = pending.pop()
-        pending.extend(scope.get_children())
-        if scope.get_type() == "function":
-            for name in names.intersection(scope.get_identifiers()):
-                symbol = scope.lookup(name)
-                if symbol.is_global() and symbol.is_referenced():
-                    readers.add((scope.get_name(), scope.get_lineno()))
-                    break
-    return frozenset(readers)
+    with _isolated_source_analysis():
+        return _source_parser.lazy_readers(source, str(source_path), names)
 
 
 def _module_deleted_export_names(nodes: Iterable[ast.stmt]) -> frozenset[str]:
@@ -7760,56 +7962,11 @@ def _module_deleted_export_names(nodes: Iterable[ast.stmt]) -> frozenset[str]:
     return frozenset(deleted_names)
 
 
-def _excessive_finally_expansion(source: str) -> bool:
+def _excessive_finally_expansion(source: str, source_path: Path = Path("<unknown>")) -> bool:
     if "finally" not in source:
         return False
-    remaining = _MAX_FINALLY_EXPANSION
-    lines = source.encode().splitlines()
-    # Repeated compiler warnings can quote a whole decoded source line.
-    base_cost = 1 + max(map(len, lines), default=0) // 1024
-
-    def count(node: ast.AST) -> tuple[int, int, int]:
-        nonlocal remaining
-        size = base_cost
-        returns = int(isinstance(node, ast.Return))
-        jumps = int(isinstance(node, ast.Break | ast.Continue))
-        final_size = final_returns = final_jumps = 0
-        for field_name, value in ast.iter_fields(node):
-            for child in value if isinstance(value, list) else (value,):
-                if not isinstance(child, ast.AST):
-                    # One node can contain many import components or nonlocal names.
-                    if isinstance(child, str | bytes):
-                        size += len(child)
-                    elif isinstance(child, int):
-                        size += child.bit_length() // 8
-                    continue
-                child_size, child_returns, child_jumps = count(child)
-                if remaining < 0:
-                    return 0, 0, 0
-                if field_name == "finalbody":
-                    final_size += child_size
-                    final_returns += child_returns
-                    final_jumps += child_jumps
-                    continue
-                size += child_size
-                returns += child_returns
-                # A loop consumes its body's jumps, but not jumps from its else clause.
-                if field_name != "body" or not isinstance(node, ast.For | ast.AsyncFor | ast.While):
-                    jumps += child_jumps
-        # CPython emits the finalizer on normal and exceptional paths and
-        # can inline it at each early exit. Nested copies multiply.
-        if final_size:
-            copies = 2 + returns + jumps
-            remaining -= (copies - 1) * final_size
-            size += copies * final_size
-            returns += copies * final_returns
-            jumps += copies * final_jumps
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-            returns = jumps = 0
-        return size, returns, jumps
-
-    count(ast.parse(source))
-    return remaining < 0
+    tree = ast.Module(body=list(_module_body(source, source_path)), type_ignores=[])
+    return _source_parser.excessive_finally_expansion(source, tree, _MAX_FINALLY_EXPANSION)
 
 
 def _source_has_importable_untrusted_cache(source_path: Path, source: str) -> bool:
@@ -7882,7 +8039,8 @@ def _other_cpython_cache_targets_source(
 ) -> bool:
     if candidate_name in expected_cache_names:
         return False
-    prefix = f"{source_path.stem}.cpython-"
+    prefix = f"{source_path.stem}.cpython-".casefold()
+    candidate_name = candidate_name.casefold()
     if not candidate_name.startswith(prefix) or not candidate_name.endswith(".pyc"):
         return False
     tag_and_optimization = candidate_name[len(prefix) : -4]
@@ -7927,18 +8085,15 @@ def _bytecode_cache_can_override_source(
         if cached_mtime != int(source_stat.st_mtime) & 0xFFFFFFFF or cached_size != source_stat.st_size & 0xFFFFFFFF:
             return False
     try:
-        if _excessive_finally_expansion(source):
+        if _excessive_finally_expansion(source, source_path):
             return True
-        source_code = compile(source, str(source_path), "exec", dont_inherit=True, optimize=optimize_level)
+        body = cache_bytes[16:]
+        retained = bool(body and body[0] & 0x80)
+        with _isolated_source_analysis():
+            expected_body = _source_parser.compile_bytes(source, str(source_path), optimize_level, retained)
     except (RecursionError, SyntaxError, ValueError):
         return True
-    body = cache_bytes[16:]
-    # On CPython 3.15, py_compile can serialize a singly referenced code object.
-    # Match importlib's extra reference when the root sets marshal's FLAG_REF.
-    if body and body[0] & 0x80:
-        retained_code = source_code
-        return body != marshal.dumps(retained_code)
-    return body != marshal.dumps(source_code)
+    return body != expected_body
 
 
 def _typing_extensions_runtime_guard_value(
@@ -8056,6 +8211,16 @@ def _runtime_selected_module_statements(
 
 
 def _module_initialization_statement_is_inert(statement: ast.stmt) -> bool:
+    # Class bodies execute in a new frame. Rebinding the builtins mapping
+    # can turn a nested class statement into a call to a local class builder.
+    if _module_statement_binds_name(statement, "__builtins__"):
+        return False
+    # Subsequent annotated names write to this mapping. Rebinding it can
+    # redirect an otherwise ordinary declaration into another namespace.
+    if _module_statement_binds_name(statement, "__annotations__") and not (
+        isinstance(statement, ast.Assign | ast.AnnAssign) and isinstance(statement.value, ast.Dict)
+    ):
+        return False
     if isinstance(statement, ast.Pass):
         return True
     if isinstance(statement, ast.Expr):
@@ -8067,7 +8232,7 @@ def _module_initialization_statement_is_inert(statement: ast.stmt) -> bool:
             statement.level == 0
             and statement.module is not None
             and all(alias.name != "*" for alias in statement.names)
-            and (statement.module == "__future__" or _stdlib_import_is_reviewed_inert(statement.module))
+            and _stdlib_import_is_reviewed_inert(statement.module)
         )
     if isinstance(statement, ast.Assign):
         return all(_inert_assignment_target(target) for target in statement.targets) and _inert_definition_expression(
@@ -8093,7 +8258,10 @@ def _module_initialization_statement_is_inert(statement: ast.stmt) -> bool:
 
 
 def _stdlib_import_is_reviewed_inert(module_name: str) -> bool:
-    return module_name in _REVIEWED_INERT_STDLIB_IMPORTS and _trusted_module_origin_kind(module_name) == "stdlib"
+    # A future directive also emits a runtime import. Its module can be shadowed.
+    return (module_name == "__future__" or module_name in _REVIEWED_INERT_STDLIB_IMPORTS) and (
+        _trusted_module_origin_kind(module_name) == "stdlib"
+    )
 
 
 def _statement_binds_name(statement: ast.stmt, name: str, *, class_body: bool = False) -> bool:
@@ -8192,7 +8360,7 @@ def _definition_scope_child_bodies(statement: ast.stmt) -> tuple[Iterable[ast.st
     if isinstance(statement, ast.If):
         if all(
             isinstance(node, ast.Constant | ast.UnaryOp | ast.Not | ast.BoolOp | ast.And | ast.Or)
-            for node in ast.walk(statement.test)
+            for node in _bounded_walk(statement.test)
         ):
             condition = _module_getattr_condition_value(statement.test, "", "")
             if condition is not None:
@@ -8260,7 +8428,9 @@ def _collect_import_aliases(nodes: Iterable[ast.AST], module_name: str, is_packa
                 if alias.name == "*":
                     continue
                 local_name = alias.asname or alias.name
-                aliases[local_name] = f"{imported_module}.{alias.name}" if imported_module else alias.name
+                aliases[local_name] = (
+                    _qualify_source_name(imported_module, alias.name) if imported_module else alias.name
+                )
     return aliases
 
 
@@ -8299,7 +8469,7 @@ def _collect_local_class_entrypoints(scope: _ClassScope) -> dict[str, tuple[str,
         method_names = _class_method_nodes(statement)
         inherited_method_names = _inherited_class_methods(_ClassSourceContext(scope, statement))
         entrypoints = tuple(
-            f"{class_name}.{method_name}"
+            _qualify_source_name(class_name, method_name)
             for method_name in _CLASS_ENTRYPOINT_METHODS
             if method_name in method_names
             or (method_name in inherited_method_names and method_name in _PICKLE_ENTERED_IMPORT_EXECUTION_METHODS)
@@ -8821,6 +8991,7 @@ def _collect_assignment_aliases(
         passes += 1
         last_changed: dict[str, ast.AST] = {}
         last_resolved: dict[str, ast.AST] = {}
+        _charge_source_work(32 * (len(aliases) + len(assignment_aliases) + len(node_list)))
         scoped_aliases = {**aliases, **assignment_aliases}
         for node in node_list:
             resolved = _assignment_alias_value(
@@ -8837,6 +9008,9 @@ def _collect_assignment_aliases(
                 last_resolved[target_name] = node
                 if assignment_aliases.get(target_name) == resolved:
                     continue
+                _charge_source_work(4 * (len(resolved) + len(target_name)))
+                if len(resolved) > 2 * _MAX_SOURCE_MODULE_NAME_CHARS:
+                    raise _CallGraphAnalysisLimitError("assignment alias exceeds source lookup limits")
                 assignment_aliases[target_name] = resolved
                 last_changed[target_name] = node
                 if len(assignment_aliases) >= _MAX_ASSIGNMENT_ALIASES:
@@ -8946,7 +9120,7 @@ def _assignment_value_read_names(node: ast.Assign | ast.AnnAssign) -> set[str]:
     names: set[str] = set()
 
     def binding_names(target: ast.AST) -> set[str]:
-        return {child.id for child in ast.walk(target) if isinstance(child, ast.Name)}
+        return {child.id for child in _bounded_walk(target) if isinstance(child, ast.Name)}
 
     def visit(value: ast.AST, bound_names: set[str]) -> None:
         if isinstance(value, ast.Name):
@@ -9012,10 +9186,9 @@ def _should_expand_imported_class_reference(function_name: str, module_name: str
 
 
 def _is_library_source_path(source_path: Path) -> bool:
-    return (
-        _is_stdlib_source_path(str(source_path))
-        or "site-packages" in source_path.parts
-        or "dist-packages" in source_path.parts
+    return _is_stdlib_source_path(str(source_path)) or (
+        ("site-packages" in source_path.parts or "dist-packages" in source_path.parts)
+        and _path_is_in_trusted_package_environment(source_path)
     )
 
 
@@ -9051,7 +9224,7 @@ def _constructor_writes(
     init: ast.FunctionDef | ast.AsyncFunctionDef, parameters: Container[str]
 ) -> Iterator[tuple[str, str]]:
     """Yield parameter and attribute pairs in alias budget order."""
-    for node in ast.walk(init):
+    for node in _bounded_walk(init):
         if not isinstance(node, ast.Assign | ast.AnnAssign) or not isinstance(node.value, ast.Name):
             continue
         if node.value.id not in parameters:
@@ -9075,7 +9248,7 @@ def _collect_class_instance_default_aliases(scope: _ClassScope, local_class_targ
         if not default_aliases:
             continue
         for parameter, target_name in _constructor_writes(init_node, default_aliases):
-            instance_aliases[f"{statement.name}.{target_name}"] = default_aliases[parameter]
+            instance_aliases[_qualify_source_name(statement.name, target_name)] = default_aliases[parameter]
             if len(instance_aliases) >= _MAX_CLASS_INSTANCE_ALIASES:
                 return instance_aliases
         for call_node in _iter_call_nodes(init_node):
@@ -9087,7 +9260,7 @@ def _collect_class_instance_default_aliases(scope: _ClassScope, local_class_targ
             for base_target in scope.base_targets(statement):
                 for parameter_name, resolved in forwarded_defaults.items():
                     for target_name in _constructor_parameter_self_attribute_targets(base_target, parameter_name):
-                        instance_aliases[f"{statement.name}.{target_name}"] = resolved
+                        instance_aliases[_qualify_source_name(statement.name, target_name)] = resolved
                         if len(instance_aliases) >= _MAX_CLASS_INSTANCE_ALIASES:
                             return instance_aliases
     return instance_aliases
@@ -9146,8 +9319,17 @@ def _constructor_parameter_self_attribute_targets(class_name: str, parameter_nam
     return tuple(sorted({attr for _, attr in _constructor_writes(init_node, {parameter_name})}))
 
 
+def _bounded_qualified_parts(function_name: str) -> list[str]:
+    # Resolution constructs successively shorter prefixes. Bound both
+    # dimensions before splitting or caching any of those strings.
+    if len(function_name) > 2 * _MAX_SOURCE_MODULE_NAME_CHARS or function_name.count(".") >= 2 * _MAX_MODULE_COMPONENTS:
+        raise _CallGraphAnalysisLimitError("qualified name exceeds source lookup limits")
+    _charge_source_work(len(function_name) * (function_name.count(".") + 1))
+    return function_name.split(".")
+
+
 def _split_source_qualified_name(function_name: str) -> tuple[str | None, str]:
-    parts = function_name.split(".")
+    parts = _bounded_qualified_parts(function_name)
     for index in range(len(parts) - 1, 0, -1):
         module_name = ".".join(parts[:index])
         if _resolve_module_source(module_name) is not None:
@@ -9235,14 +9417,14 @@ def _collect_function_calls(
 
     for statement in scope.statements:
         if isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef):
-            record_calls(f"{module_name}.{statement.name}", statement, aliases)
+            record_calls(_qualify_source_name(module_name, statement.name), statement, aliases)
         elif isinstance(statement, ast.ClassDef):
-            prefix = f"{module_name}.{statement.name}."
+            prefix = _qualify_source_name(module_name, statement.name)
             for method_name, child in _class_method_nodes(statement).items():
-                record_calls(prefix + method_name, child, aliases, statement.name)
+                record_calls(_qualify_source_name(prefix, method_name), child, aliases, statement.name)
             context = _ClassSourceContext(scope, statement)
             for method_name, (node, owner) in _inherited_class_methods(context).items():
-                function_name = prefix + method_name
+                function_name = _qualify_source_name(prefix, method_name)
                 if function_name in calls_by_function:
                     continue
                 record_calls(function_name, node, inherited_aliases(owner), statement.name, owner.module_name)
@@ -9501,7 +9683,9 @@ def _function_assignments(
 ) -> tuple[ast.Assign | ast.AnnAssign | ast.For | ast.AsyncFor, ...]:
     """Share the full walk across alias resolution and parameter propagation, including nested scopes."""
     return tuple(
-        node for node in ast.walk(function_node) if isinstance(node, (ast.Assign, ast.AnnAssign, ast.For, ast.AsyncFor))
+        node
+        for node in _bounded_walk(function_node)
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.For, ast.AsyncFor))
     )
 
 
@@ -9645,7 +9829,7 @@ def _propagate_parameter_controlled_names(
         if tcl_command:
             value = _tcl_command_expression(value)
         if value is not None:
-            for child in ast.walk(value):
+            for child in _bounded_walk(value):
                 if isinstance(child, ast.Name):
                     readers.setdefault(child.id, []).append(index)
 
@@ -9721,7 +9905,14 @@ def _tcl_command_expression(expression: ast.expr | None) -> ast.expr | None:
 
 
 def _expr_uses_names(expression: ast.AST, names: set[str]) -> bool:
-    return any(isinstance(node, ast.Name) and node.id in names for node in ast.walk(expression))
+    return any(isinstance(node, ast.Name) and node.id in names for node in _bounded_walk(expression))
+
+
+def _qualify_source_name(prefix: str, name: str) -> str:
+    # Bound each new string before allocation, including intermediate
+    # attributes, class bases and eagerly collected getattr defaults.
+    _charge_source_work(4 * (len(prefix) + 1 + len(name)))
+    return f"{prefix}.{name}"
 
 
 def _resolve_expr(
@@ -9733,18 +9924,18 @@ def _resolve_expr(
 ) -> str | None:
     if isinstance(expression, ast.Name):
         if class_name is not None and expression.id in {"self", "cls"}:
-            return f"{module_name}.{class_name}"
+            return _qualify_source_name(module_name, class_name)
         if expression.id in aliases:
             return aliases[expression.id]
         if expression.id in local_defs:
-            return f"{module_name}.{expression.id}"
+            return _qualify_source_name(module_name, expression.id)
         if expression.id in _BUILTIN_SINK_NAMES:
-            return f"builtins.{expression.id}"
+            return _qualify_source_name("builtins", expression.id)
         return expression.id
     if isinstance(expression, ast.Attribute):
         base = _resolve_expr(expression.value, module_name, aliases, local_defs, class_name)
         if base is not None:
-            return f"{base}.{expression.attr}"
+            return _qualify_source_name(base, expression.attr)
     return None
 
 
