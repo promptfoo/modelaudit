@@ -4327,6 +4327,51 @@ def test_torch_package_method_reads_globally_rebound_object() -> None:
     _assert_package_calls(source, {"eval"})
 
 
+@pytest.mark.parametrize(
+    "definition, call",
+    [
+        ("def run(self, cb=[eval][0]): return cb('1+1')", "getattr(C(), 'run')(eval)"),
+        ("def run(self, cb=len): return cb('1+1')", "saved=getattr(C(), 'run'); saved(cb=eval)"),
+        (
+            "def make(self):\n  class Inner:\n   cb=eval\n   def run(self): return self.cb('1+1')\n  return Inner()",
+            "obj=getattr(C(), 'make')(); obj.run()",
+        ),
+    ],
+)
+def test_torch_package_reflection_rechecks_live_arguments_and_nested_classes(definition: str, call: str) -> None:
+    setup = f"eval=len\nclass C:\n {definition}\n"
+    _assert_package_calls(setup + call, set())
+    _assert_package_calls(setup + "del eval\n" + call, {"eval"})
+
+
+def test_torch_package_reflected_write_cannot_discard_a_risky_argument() -> None:
+    source = "q=[len]\nclass C:\n def change(self,cb=len):q[0]=cb\ngetattr(C(),'change')({})\nq[0]('1+1')"
+    _assert_package_calls(source.format("len"), set())
+    limits: set[str] = set()
+    calls = high_risk_python_calls_in_source(source.format("eval").encode(), builtin_limits=limits)
+    assert any(call.name == "eval" for call in calls) or "jit_unresolved_property" in limits
+
+
+def test_torch_package_exception_target_removes_global_shadow() -> None:
+    source = (
+        "eval=len\nclass C:\n def run(self): return eval('1+1')\n"
+        "try: 1/0\nexcept Exception as {}: pass\nC().run()\neval=len"
+    )
+    _assert_package_calls(source.format("exc"), set())
+    _assert_package_calls(source.format("eval"), {"eval"})
+
+
+def test_torch_package_inert_invoker_replacement_does_not_consume_key() -> None:
+    # Static only. Never modify the process's real builtins.
+    setup = "import builtins as b\nsaved=b.sorted\n"
+    store = "b.sorted=lambda *args, **kwargs: []\n"
+    call = "answer=b.sorted(['1+1', '10'], key=eval)"
+    _assert_package_calls(setup + store + call, set())
+    _assert_package_calls(setup + store + "b.sorted=saved\n" + call, {"eval"})
+    _assert_package_calls(setup + "if flag: " + store + call, {"eval"})
+    _assert_package_calls(setup + store + call.replace("'10'", "eval('10')"), {"eval"})
+
+
 def test_torch_package_stale_reflected_method_cannot_overwrite_a_live_callback() -> None:
     source = (
         "q=[eval]\nclass C:\n def run(self): q[0]=len\n"

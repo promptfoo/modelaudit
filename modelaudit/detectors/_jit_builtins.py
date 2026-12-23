@@ -495,6 +495,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._implicit_dispatch = False
         self._protocol_aliases: set[str] = set()
         self._lazy_callback = False
+        self._inert_invoker: ast.Call | None = None
         self._method_uses: set[str] = set()
         self._method_fields: set[str] = set()
         self._possible_field_calls: set[str] = set()
@@ -665,7 +666,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 # A conditional module shadow still permits the implicit builtin.
                 # Function locals never fall back to the builtin on an unbound path.
                 if (
-                    self._checking_methods
+                    (self._checking_methods or self.active_function_calls)
                     and index == 0
                     and name not in self.defined_names[0]
                     and name in _PYTHON_BUILTIN_NAMES
@@ -4637,6 +4638,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if not (isinstance(statement, ast.Assign) and self._replace_getter_default(statement)):
                 self.visit(statement)
             self._overwritten_field = None
+            if index + 1 < len(node.body):
+                self._inert_invoker = self._replaced_invoker(statement, node.body[index + 1])
 
         self._check_late_methods()
         if alternate := self._alternate_sequence_pass():
@@ -4646,6 +4649,24 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self.findings.update(alternate.findings)
         if self.limits is not None and self._possible_field_calls - self.findings:
             self.limits.add(_UNRESOLVED_METHOD_REASON)
+
+    def _replaced_invoker(self, first: ast.stmt, second: ast.stmt) -> ast.Call | None:
+        # A later restoration through any alias makes cached attribute summaries
+        # unsafe. Only trust the immediate selection after an inert replacement.
+        match first:
+            case ast.Assign(
+                targets=[ast.Attribute(value=ast.Name(id=owner), attr=name)],
+                value=ast.Lambda(body=ast.Constant() | ast.List(elts=[])),
+            ):
+                if (
+                    name in _CALLBACK_BUILTINS
+                    and self._is_builtins_module_name(owner)
+                    and isinstance(second, (ast.Expr, ast.Assign))
+                    and isinstance(second.value, ast.Call)
+                    and self._attribute_alias_key(second.value.func) == (owner, name)
+                ):
+                    return second.value
+        return None
 
     def _unobserved_store(self, first: ast.stmt, second: ast.stmt) -> ast.Attribute | None:
         # Only skip the speculative callback for adjacent scalar stores. Both
@@ -5535,13 +5556,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 return
             self.work.sequence_entries -= work
         for function_id, positional_offset in functions:
+            reflected = function_id.startswith("reflected:")
+            function_id = function_id.removeprefix("reflected:")
             if function_id in self.active_function_calls or f"<metadata:{function_id}>" in self._replaced_properties:
-                continue
-            if function_id.startswith("reflected:"):
-                method = self.function_nodes.get(function_id.removeprefix("reflected:"))
-                if isinstance(method, ast.FunctionDef) and self._reserve_call_expansion():
-                    self._call_arguments(node)
-                    self._check_receiver_calls([method], {}, rebound=True)
                 continue
             function_node = self.function_nodes.get(function_id)
             if function_node is None:
@@ -5572,7 +5589,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 # for invalidation without committing speculative slot writes.
                 self.container_identity_scopes[-1][params[0].arg] = instance
                 self.container_identity_scopes[-1][f"<receiver:{instance}>"] = None
-            deferred = lazy or (function_id in self._deferred_bodies and node.func not in self._awaited)
+            deferred = reflected or lazy or (function_id in self._deferred_bodies and node.func not in self._awaited)
             if deferred:
                 self._start_definition()
             self.active_function_calls.add(function_id)
@@ -5632,7 +5649,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 # Retain a fresh list or a live alias before the callee scope
                 # disappears. Return summaries alone store only the slots.
                 if (
-                    len(functions) == 1
+                    not reflected
+                    and len(functions) == 1
                     and returned is not None
                     and (call := self._evaluated_calls[-2].get(node)) is not None
                 ):
@@ -5693,7 +5711,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if deferred:
                     # Keep evidence from the body but roll back speculative
                     # mutations. The consumer may execute it later or never.
-                    if self._definition_scopes[-1].state and self.limits is not None:
+                    frame = self._definition_scopes[-1]
+                    if frame.state and self.limits is not None and (not reflected or frame.exposed_globals):
                         self.limits.add(_UNRESOLVED_PROPERTY_REASON)
                     self._finish_definition()
                     self._guard_method_writes(function_id, implicit=True)
@@ -8171,7 +8190,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.findings.add(descriptor_builtin)
         if wrapper_builtin := self._operator_wrapper_builtin(node):
             self.findings.add(wrapper_builtin)
-        invoker = self._resolve_callback_invoker(node.func)
+        invoker = None if node is self._inert_invoker else self._resolve_callback_invoker(node.func)
         if invoker in {"map", "filter"} and node in self.discarded_calls:
             # Creating a lazy iterator evaluates arguments but never calls its callback.
             invoker = None
