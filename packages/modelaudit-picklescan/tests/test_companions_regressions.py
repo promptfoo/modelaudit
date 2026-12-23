@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 import modelaudit_picklescan
-from modelaudit_picklescan import _source_parser
+import modelaudit_picklescan._source_parser as _source_parser
 
 
 def test_checkpoint_lookup_does_not_import_project_csv(tmp_path: Path) -> None:
