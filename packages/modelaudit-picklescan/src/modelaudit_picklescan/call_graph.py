@@ -747,6 +747,15 @@ def _capture_trusted_loaded_interpreter_modules() -> Mapping[
                 loader,
                 MappingProxyType({name: module_namespace[name] for name in trusted_names}),
             )
+    # CPython 3.13+ installs the frozen implementation as collections.abc
+    # instead of shipping collections/abc.py. Capture only the actual alias.
+    abc = trusted.get("_collections_abc")
+    if (
+        abc is not None
+        and abc[3] is FrozenImporter
+        and _loaded_module_state_without_hooks("collections.abc")[1] is abc[0]
+    ):
+        trusted["collections.abc"] = abc
     return MappingProxyType(trusted)
 
 
@@ -2588,6 +2597,19 @@ def import_only_module_requires_origin_review(module_name: str, name: str) -> bo
     """Return whether a module resolves outside trusted install paths."""
     if module_name == "__builtin__" or _legacy_pickle_compat_reference_is_trusted(module_name, name):
         return False
+    if module_name == "collections.abc" and module_name in _TRUSTED_LOADED_INTERPRETER_MODULES:
+        if not (
+            _loaded_interpreter_module_matches_startup(module_name)
+            and _loaded_interpreter_module_matches_startup("_collections_abc")
+        ):
+            return True
+        spec = _TRUSTED_LOADED_INTERPRETER_MODULES[module_name][1]
+        spec_name = dict.get(vars(spec), "name")
+        return (
+            type(spec_name) is not str
+            or spec_name != "_collections_abc"
+            or _trusted_module_origin_kind("collections") != "stdlib"
+        )
     interpreter_trusted = _interpreter_module_resolution_is_trusted(module_name)
     if interpreter_trusted is not None:
         return not interpreter_trusted
@@ -3513,20 +3535,18 @@ def _iter_call_graph_references(
         for item in callable_references
         if not _is_skippable_torch_extension_global_reference(str(item["module"]), str(item["name"]))
     ]
-    for item in _iter_import_references(import_references):
-        module = str(item.get("module", ""))
-        name = str(item.get("name", ""))
-        if not module or not name or (module, name) in invoked_references:
-            continue
-        if not _is_skippable_torch_extension_global_reference(module, name):
-            references.append(item)
+    references.extend(
+        item
+        for item in _iter_import_references(import_references)
+        if (str(item["module"]), str(item["name"])) not in invoked_references
+    )
     return tuple(references)
 
 
-def _iter_import_references(import_references: object) -> tuple[dict[str, object], ...]:
+def _iter_import_references(import_references: object, *, lookahead: bool = False) -> Iterator[dict[str, object]]:
+    """Count only references we can analyze. Coverage checks need the first item over budget."""
     if not isinstance(import_references, list | tuple):
-        return ()
-    normalized: list[dict[str, object]] = []
+        return
     seen: set[tuple[str, str, bool]] = set()
     for item in import_references:
         if not isinstance(item, Mapping):
@@ -3536,13 +3556,14 @@ def _iter_import_references(import_references: object) -> tuple[dict[str, object
         key = (module, name, item.get("literal_dotted_import") is True)
         if not module or not name or key in seen:
             continue
-        if _is_skippable_pytorch_storage_persistent_id_reference(item):
+        if _is_skippable_pytorch_storage_persistent_id_reference(
+            item
+        ) or _is_skippable_torch_extension_global_reference(module, name):
             continue
         seen.add(key)
-        normalized.append(dict(item))
-        if len(normalized) >= _MAX_IMPORT_REFERENCES:
-            break
-    return tuple(normalized)
+        yield dict(item)
+        if len(seen) >= _MAX_IMPORT_REFERENCES + lookahead:
+            return
 
 
 def _optional_bool_reference_detail(value: object) -> bool | None:
@@ -3912,25 +3933,7 @@ def _has_static_torch_extension_global_target(module: str, name: str) -> bool:
 
 
 def has_unanalyzed_call_graph_import_references(import_references: object) -> bool:
-    if not isinstance(import_references, list | tuple):
-        return False
-    seen: set[tuple[str, str, bool]] = set()
-    for item in import_references:
-        if not isinstance(item, Mapping):
-            continue
-        module = str(item.get("module", ""))
-        name = str(item.get("name", ""))
-        key = (module, name, item.get("literal_dotted_import") is True)
-        if not module or not name:
-            continue
-        if _is_skippable_pytorch_storage_persistent_id_reference(
-            item
-        ) or _is_skippable_torch_extension_global_reference(module, name):
-            continue
-        seen.add(key)
-        if len(seen) > _MAX_IMPORT_REFERENCES:
-            return True
-    return False
+    return sum(1 for _ in _iter_import_references(import_references, lookahead=True)) > _MAX_IMPORT_REFERENCES
 
 
 def _clear_source_sensitive_caches() -> None:

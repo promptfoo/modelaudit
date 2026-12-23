@@ -801,10 +801,10 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
 
         self._add_scanner_name(scan_result.scanner_name)
 
-    def enforce_deadline(self, deadline: float) -> None:
-        """Cover finalization and work performed outside individual scanners."""
+    def enforce_deadline(self, deadline: float) -> bool:
+        """Mark the aggregate incomplete if expired and return whether the deadline elapsed."""
         if time.monotonic() < deadline:
-            return
+            return False
         self.success = False
         self.has_errors = True
         self.content_hash = None
@@ -820,6 +820,7 @@ class ModelAuditResultModel(BaseModel, DictCompatMixin):
                     },
                 )
             )
+        return True
 
     def finalize_statistics(self) -> None:
         """Calculate final statistics after all scan results are aggregated."""

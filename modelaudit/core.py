@@ -2418,7 +2418,7 @@ def _calculate_file_hash(
                 read_chunk_size = DEFAULT_READ_CHUNK_SIZE
                 if deadline is not None:
                     remaining_seconds = deadline - time.monotonic()
-                    if remaining_seconds < 0:
+                    if remaining_seconds <= 0:
                         raise TimeoutError(f"File hashing timed out: {file_path}")
                     if remaining_seconds <= fine_read_window:
                         read_chunk_size = _DEADLINE_HASH_FINE_READ_CHUNK_SIZE

@@ -3773,8 +3773,7 @@ def scan_command(
         )
     audit_result.finalize_statistics()
     audit_result.deduplicate_issues()
-    if not dry_run:
-        audit_result.enforce_deadline(scan_deadline)
+    expired = not dry_run and audit_result.enforce_deadline(scan_deadline)
 
     if dry_run and huggingface_preview_paths and path_state.has_no_scan_content(audit_result):
         try:
@@ -3819,14 +3818,12 @@ def scan_command(
         )
         return text, determine_exit_code(audit_result)
 
-    expired = not dry_run and time.monotonic() >= scan_deadline
-    if expired:
-        audit_result.enforce_deadline(scan_deadline)
+    if not dry_run and not expired:
+        expired = audit_result.enforce_deadline(scan_deadline)
     output_text, exit_code = render()
     # Serialization and coverage assessment can themselves exhaust the
     # budget. Never emit a stale clean report when either finished late.
-    if not dry_run and not expired and time.monotonic() >= scan_deadline:
-        audit_result.enforce_deadline(scan_deadline)
+    if not dry_run and not expired and audit_result.enforce_deadline(scan_deadline):
         output_text, exit_code = render()
     _emit_scan_output(
         output_text,

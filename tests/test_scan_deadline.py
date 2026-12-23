@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from click.testing import CliRunner
 
 from modelaudit.cli import cli
@@ -361,4 +362,6 @@ def test_hash_uses_monotonic_deadline(tmp_path: Path) -> None:
         clock.time.return_value = 2**32
         clock.monotonic.return_value = 11
         assert _calculate_file_hash(str(path), deadline=12) == hashlib.sha256(b"sample").hexdigest()
+        with pytest.raises(TimeoutError, match="File hashing timed out"):
+            _calculate_file_hash(str(path), deadline=11)
         clock.time.assert_not_called()

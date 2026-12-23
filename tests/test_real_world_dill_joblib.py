@@ -41,12 +41,15 @@ class TestRealDillFiles:
         result = scanner.scan(str(dill_file))
 
         assert result.bytes_scanned > 0
+        # dill reconstructs the local class at load time. Its identity cannot
+        # be established statically, even when the factory itself is flagged.
+        assert result.success is False
+        assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+        assert any(check.details.get("notice_code") == "unresolved_dynamic_callable" for check in result.checks)
         if sys.version_info[:2] == (3, 14):
             # RESUME/LOAD_CONST bytecode overlaps PROTO/REDUCE. Keep nested
             # analysis fail-closed instead of exempting executable code bytes.
             assert ComplexClass.__init__.__code__.co_code.startswith(b"\x80\x00\x52")
-            assert result.success is False
-            assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
             assert "nested_pickle_incomplete" in result.metadata["scan_outcome_reasons"]
             assert any(
                 issue.severity == IssueSeverity.CRITICAL
@@ -54,8 +57,6 @@ class TestRealDillFiles:
                 and issue.details.get("nested_encoding") == "raw"
                 for issue in result.issues
             )
-        else:
-            assert result.success is True
         assert any(
             issue.severity == IssueSeverity.CRITICAL
             and str(issue.details.get("import_reference", "")).startswith("dill._dill.")

@@ -69,7 +69,7 @@ def test_nonempty_zip_literal_preserves_raw_scan(tmp_path: Path, dangerous: bool
     path = tmp_path / "raw.pkl"
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr("notes.txt", b"memo")
+        archive.writestr(zipfile.ZipInfo("notes.txt"), b"memo")
     literal = buffer.getvalue()
     payload = leading + (
         b"\x80\x04C" + bytes([len(literal)]) + literal + b"0" + _DANGEROUS
@@ -376,7 +376,7 @@ def test_zip_prefix_pickle_and_inert_control(tmp_path: Path, dangerous: bool) ->
     scanner = pytest.importorskip("modelaudit.scanners.zip_scanner")
     path = tmp_path / "launcher.pt"
     with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("visible.pkl", b"N.")
+        archive.writestr(zipfile.ZipInfo("visible.pkl"), b"N.")
     path.write_bytes(b"MZ\x000" + (_DANGEROUS if dangerous else b"N.") + path.read_bytes())
     result = scanner.ZipScanner().scan_archive_members(str(path))
     assert result.success or dangerous
@@ -388,7 +388,7 @@ def test_zip_prefix_pickle_and_inert_control(tmp_path: Path, dangerous: bool) ->
 def test_nested_zip_byte_literal(tmp_path: Path, dangerous: bool, padding: int) -> None:
     path = tmp_path / "notes.pkl"
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_BZIP2) as archive:
-        archive.writestr("notes.txt", b"notes")
+        archive.writestr(zipfile.ZipInfo("notes.txt"), b"notes", compress_type=zipfile.ZIP_BZIP2)
     raw = pickle.dumps(([b"z" * padding] if padding else []) + [path.read_bytes()], protocol=3)
     path.write_bytes(raw[:-1] + b"0" + _DANGEROUS if dangerous else raw)
     report = scan_file(path, enrich_call_graph=False)
@@ -442,7 +442,7 @@ def test_pickle_can_resume_in_zip_comment(tmp_path: Path, dangerous: bool) -> No
 def test_zip_literal_after_integer(tmp_path: Path, dangerous: bool) -> None:
     path = tmp_path / "tuple.pkl"
     with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("notes.txt", b"notes")
+        archive.writestr(zipfile.ZipInfo("notes.txt"), b"notes")
     literal = path.read_bytes()
     tail = b"\x860" + _DANGEROUS if dangerous else b"\x86."
     path.write_bytes(b"\x80\x04K\x01B" + struct.pack("<I", len(literal)) + literal + tail)
@@ -525,7 +525,7 @@ def test_zip_skips_unsafe_symlink_payload_but_preserves_traversal(
 def test_literal_can_extend_on_either_side_of_zip(tmp_path: Path, nested: bool, dangerous: bool) -> None:
     path = tmp_path / "buffer.pkl"
     with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("notes.txt", b"notes")
+        archive.writestr(zipfile.ZipInfo("notes.txt"), b"notes")
     data = path.read_bytes()
     obj = [b"x" * 4200, data] if nested else b"abc" + data + b"xyz"
     raw = pickle.dumps(obj, protocol=3)
@@ -880,3 +880,19 @@ def test_descriptor_signature_can_also_be_the_crc() -> None:
     assert descriptor_ends(payload, 100, expected, wide=True) == {120}
     assert descriptor_ends(signature + payload, 100, expected, wide=True) == {124}
     assert descriptor_ends(payload[:-1], 100, expected, wide=True) == set()
+
+
+@pytest.mark.parametrize("wide_index", [0, 1])
+def test_partial_zip64_size_binds_only_its_marked_field(wide_index: int) -> None:
+    from modelaudit_picklescan.zip_reader import local_descriptor_widths
+
+    sizes = [13, 29]
+    extra = struct.pack("<HHQ", 1, 8, sizes[wide_index])
+    sizes[wide_index] = 0xFFFFFFFF
+    header = bytearray(30)
+    header[6] = 8
+    struct.pack_into("<II", header, 18, *sizes)
+    expected = (5, 13, 29)
+    assert local_descriptor_widths(bytes(header), extra, expected, wide=False) == (True,)
+    with pytest.raises(zipfile.BadZipFile):
+        local_descriptor_widths(bytes(header), extra[:-1], expected, wide=False)

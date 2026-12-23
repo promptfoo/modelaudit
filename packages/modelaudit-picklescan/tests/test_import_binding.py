@@ -1,10 +1,24 @@
 """Inspect binding semantics statically, without invoking imported callables."""
 
 import pickle
+import sys
+from importlib.machinery import FrozenImporter
+from types import ModuleType
 
 import pytest
 
 from modelaudit_picklescan import ScanStatus, scan_bytes
+
+
+def test_forged_collections_abc_alias_still_requires_origin_review(monkeypatch: pytest.MonkeyPatch) -> None:
+    data = b"\x80\x04ccollections.abc\nMutableSequence.reverse\n]\x85R."
+    assert scan_bytes(data, enrich_call_graph=False).is_clean
+    shadow = ModuleType("_collections_abc")
+    shadow.__spec__ = FrozenImporter.find_spec("_collections_abc")
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "collections.abc", shadow)
+        report = scan_bytes(data, enrich_call_graph=False)
+    assert any(f.rule_code == "NON_ALLOWLISTED_GLOBAL" for f in report.findings)
 
 
 def _expands(data: bytes) -> bool:

@@ -6098,11 +6098,8 @@ impl<'a> ScanState<'a> {
             match bytes[cursor] {
                 b'[' => {
                     // A literal brace inside a subscript is part of the key.
-                    if let Some(end) = bytes[cursor + 1..].iter().position(|c| *c == b']') {
-                        cursor += end + 2;
-                    } else {
-                        return None;
-                    }
+                    let end = bytes[cursor + 1..].iter().position(|c| *c == b']')?;
+                    cursor += end + 2;
                 }
                 b'{' if bytes.get(cursor + 1) == Some(&b'{') => {
                     cursor += 2;
