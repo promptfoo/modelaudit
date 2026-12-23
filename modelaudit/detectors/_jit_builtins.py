@@ -303,6 +303,7 @@ class _BuiltinWork:
     index_entries: int
     index_limited: bool = False
     package_nodes: int = 0
+    package_chars_remaining: int = 1024 * 1024
 
 
 class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
@@ -2641,6 +2642,19 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             )
         )
 
+    def _reserve_string_product(self, prefixes: set[str], parts: set[str]) -> bool:
+        """Charge output before copying strings into products or alias markers."""
+        if not self.work.package_nodes or not prefixes or not parts:
+            return True
+        if len(prefixes) * len(parts) <= self._MAX_CONSTANT_STRING_CANDIDATES:
+            chars = len(parts) * sum(map(len, prefixes)) + len(prefixes) * sum(map(len, parts))
+            if chars <= self.work.package_chars_remaining:
+                self.work.package_chars_remaining -= chars
+                return True
+        if self.limits is not None:
+            self.limits.add("torch_package_string_limit")
+        return False
+
     def _constant_strings(self, node: ast.AST) -> set[str]:
         saved = self._evaluated_callables[-1].get(node)
         if saved is not None and saved.strings is not None:
@@ -2662,6 +2676,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     parts = self._constant_strings(value.value)
                 else:
                     return set()
+                if not self._reserve_string_product(candidates, parts):
+                    return set()
                 candidates = {prefix + part for prefix in candidates for part in parts}
                 if not candidates or len(candidates) > self._MAX_CONSTANT_STRING_CANDIDATES:
                     return set(sorted(candidates)[: self._MAX_CONSTANT_STRING_CANDIDATES])
@@ -2670,6 +2686,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             combined = {""}
             for part_node in _add_operands(node):
                 parts = self._constant_strings(part_node)
+                if not self._reserve_string_product(combined, parts):
+                    return set()
                 combined = {prefix + part for prefix in combined for part in parts}
                 if not combined or len(combined) > self._MAX_CONSTANT_STRING_CANDIDATES:
                     return set(sorted(combined)[: self._MAX_CONSTANT_STRING_CANDIDATES])
@@ -3090,9 +3108,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             and not marker.startswith(builtin_helper_prefix)
             and not marker.startswith(operator_helper_prefix)
         }
-        self.builtins_module_aliases[scope_index].update(
-            f"{constant_string_prefix}{value}" for value in (constant_strings or set())
-        )
+        if constant_strings and self._reserve_string_product({constant_string_prefix}, constant_strings):
+            self.builtins_module_aliases[scope_index].update(
+                f"{constant_string_prefix}{value}" for value in constant_strings
+            )
         if callback_invoker is not None:
             self.builtins_module_aliases[scope_index].add(f"{callback_invoker_prefix}{callback_invoker}")
         # Every alias adds to later marker scans, including dynamic list classes.

@@ -4065,6 +4065,26 @@ def test_nested_torch_packages_share_outer_archive_budget(
     assert ZipScanner().scan(str(b)).success
 
 
+@pytest.mark.parametrize("join", ["a + a", "f'{a}{a}'"])
+def test_torch_package_limits_string_products_before_expansion(tmp_path: Path, join: str) -> None:
+    path = tmp_path / "bundle.pt"
+    choices = " if flag else ".join(repr(str(i)) for i in range(8))
+    source = f"a = {choices}\nx = {join}\neval('0')"
+    _write_torch_package(path, source)
+    result = ZipScanner().scan(str(path))
+    assert not result.success
+    assert any("torch_package_string_limit" in check.details.get("reasons", []) for check in result.checks)
+    assert any(issue.rule_code == "S104" for issue in result.issues)
+
+
+def test_torch_package_limits_copied_string_characters(tmp_path: Path) -> None:
+    path = tmp_path / "bundle.pt"
+    _write_torch_package(path, "a = " + repr("z" * 400_000) + "\nb = a\nc = a")
+    result = ZipScanner().scan(str(path))
+    assert not result.success
+    assert any("torch_package_string_limit" in check.details.get("reasons", []) for check in result.checks)
+
+
 def test_torch_package_node_budget_is_shared_and_reset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("modelaudit.detectors.jit_script._MAX_PACKAGE_NODES", 5)
     path = tmp_path / "bundle.pt"
