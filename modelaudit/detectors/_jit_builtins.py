@@ -6183,12 +6183,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     _CONTAINER_WRITES = _LIST_WRITES | _MAPPING_WRITES
     _CONTAINER_CALLS = _CONTAINER_WRITES | _MAPPING_READS
 
+    _NAMESPACE_WRITES = _MAPPING_WRITES | {"__setattr__", "__delattr__"}
     _INSTANCE_ESCAPES = frozenset({"__dict__", "__delattr__", "__setattr__"})
 
     def _escaped_container_method(self, owner: ast.expr, methods: set[str]) -> None:
         if methods & self._INSTANCE_ESCAPES:
             self._invalidate_instance_slots(owner)
-        if methods & self._MAPPING_WRITES and self._is_module_namespace(owner):
+        if methods & self._NAMESPACE_WRITES and self._is_module_namespace(owner):
             self._invalidate_namespace_descriptor(None)
         if not methods & self._CONTAINER_WRITES and "__getitem__" not in methods:
             return
@@ -6558,11 +6559,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._invalidate_namespace_descriptor(None)
         if not (
             isinstance(node.func, ast.Attribute)
-            and node.func.attr in self._MAPPING_WRITES
+            and node.func.attr in self._NAMESPACE_WRITES
             and self._is_module_namespace(node.func.value)
         ):
             return
-        if node.func.attr == "__setitem__" and len(node.args) == 2:
+        if node.func.attr in {"__setitem__", "__setattr__"} and len(node.args) == 2:
             name = self._constant_string(node.args[0])
             if (
                 name in {"list", "tuple"}

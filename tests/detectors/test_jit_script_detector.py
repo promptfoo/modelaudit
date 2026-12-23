@@ -9511,6 +9511,9 @@ class TestJITScriptDetector:
             "vars().__setitem__(unknown_key, Fake)",
             "vars().update(mapping)",
             "import builtins; builtins.list = Fake",
+            "import builtins as b; b.__setattr__('list', Fake)",
+            "import builtins as b; put = b.__setattr__; put('list', Fake)",
+            "import builtins as b; getattr(b, '__setattr__')('list', Fake)",
             "import builtins; setattr(builtins, 'list', Fake)",
             "import builtins; vars(builtins)['list'] = Fake",
             "import builtins, operator; operator.setitem(vars(builtins), 'list', Fake)",
@@ -9530,6 +9533,7 @@ class TestJITScriptDetector:
         ("write", "read"),
         [
             ("print(len(vars()))", "list.__getitem__(q, 0)"),
+            ("import builtins as b; b.__setattr__('other', len)", "list.__getitem__(q, 0)"),
             ("vars().__setitem__('other', len)", "list.__getitem__(q, 0)"),
             ("vars().__setitem__('list', list)", "list.__getitem__(q, 0)"),
             ("ns = vars(); ns = {}; ns['list'] = len", "list.__getitem__(q, 0)"),
