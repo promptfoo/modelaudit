@@ -648,6 +648,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if node.attr == "property" and self._lookup_attribute_alias(node)[0]:
                 return None
             return self._builtin_name_helper(node.attr)
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr in {"__delattr__", "__setattr__"}
+            and self._resolve_builtin_helper(node.value) in {"object", "type"}
+        ):
+            return node.attr.strip("_")
         # Canonicalize a tracked list's class before binding aliases. Direct
         # unbound calls and escaped methods then share the ordinary list paths.
         instance = None
@@ -700,10 +706,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return None
         if isinstance(node, ast.Call) and not node.args and self._is_module_namespace(node):
             return "globals()"
-        if isinstance(node, ast.Attribute) and node.attr in {"__delattr__", "__getitem__"}:
+        if isinstance(node, ast.Attribute) and node.attr == "__getitem__":
             owner = self._resolve_builtin_helper(node.value)
-            if owner in ({"object"} if node.attr == "__delattr__" else {"list", "tuple"}):
-                return f"{owner}.{node.attr}"
+            if owner in {"list", "tuple"}:
+                return f"{owner}.__getitem__"
         if (
             isinstance(node, ast.Attribute)
             and node.attr in {"attrgetter", "getitem", "methodcaller"}
@@ -989,7 +995,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if summary is None:
             return None
         if summary[2] and all(
-            fid.startswith("property:") and fid not in self._replaced_properties for fid, _ in summary[2]
+            fid.startswith("property:")
+            and fid not in self._replaced_properties
+            and not ("__get__" in self._uncertain_descriptors and fid in self._descriptor_getters)
+            for fid, _ in summary[2]
         ):
             override = ast.Attribute(value=node.value, attr="__getattribute__", ctx=ast.Load())
             escaped = isinstance(node.value, ast.Name) and self._instance_escaped(node.value.id)
@@ -3184,6 +3193,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._bind_name(target.id, None, defined=False)
         elif isinstance(target, ast.Attribute):
             self.visit(target.value)
+            if target.attr == "__get__" and not self._is_class_name(target.value):
+                self._uncertain_descriptors.add("__get__")
             attribute_key = self._attribute_alias_key(target)
             if attribute_key is not None:
                 self._invalidate_instance_slots(target.value)
@@ -3255,6 +3266,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if function_summary is not None:
                 self.function_summary_scopes[scope_index][target.id] = function_summary
         elif isinstance(target, ast.Attribute):
+            if target.attr == "__get__" and not self._is_class_name(target.value):
+                self._uncertain_descriptors.add("__get__")
             attribute_key = self._attribute_alias_key(target)
             if attribute_key is not None:
                 if target.attr in {"list", "tuple"} and (
@@ -6063,27 +6076,22 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _bind_attribute_setter_call(self, node: ast.Call) -> None:
         func, args = node.func, node.args
         helper = self._resolve_builtin_helper(func)
-        if (helper == "vars" and len(args) == 1) or (
-            len(args) == 2 and (helper == "delattr" or self._resolve_operator_helper(func) == "object.__delattr__")
-        ):
+        if (helper == "vars" and len(args) == 1) or (helper == "delattr" and len(args) == 2):
             self._invalidate_instance_slots(args[0])
         elif isinstance(func, ast.Attribute) and args:
             if (
                 func.attr == "__getattribute__" and "__dict__" in self._constant_strings(args[-1])
             ) or func.attr == "__delattr__":
                 self._invalidate_instance_slots(args[0] if len(args) == 2 else func.value)
-            elif func.attr == "__setattr__":
-                if self._is_builtin_helper(func.value, "object"):
-                    helper = "setattr"
-                else:
-                    self._invalidate_instance_slots(args[0] if len(args) == 3 else func.value)
+            elif func.attr == "__setattr__" and helper != "setattr":
+                self._invalidate_instance_slots(args[0] if len(args) == 3 else func.value)
         if helper != "setattr" or len(args) < 3:
             return
         target, name_node, value = args[:3]
         names = self._constant_strings(name_node)
         if len(names) != 1:
             self._invalidate_instance_slots(target)
-        if names and self._attribute_alias_key(target) is not None:
+        if names:
             resolved = self._assignment_value(value)
             for name in names:
                 self._assign_value(ast.Attribute(value=target, attr=name, ctx=ast.Store()), resolved, -1)

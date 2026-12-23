@@ -10127,6 +10127,27 @@ class TestJITScriptDetector:
             )
             assert limits == {"jit_unresolved_property"}
 
+    @pytest.mark.parametrize(
+        "replace",
+        [
+            "Descriptor.__get__ = lambda *args: q",
+            "ns['Descriptor'].__get__ = lambda *args: q",
+            "setter = type.__setattr__; setter(Descriptor, '__get__', lambda *args: q)",
+            "setattr(ns['Descriptor'], '__get__', lambda *args: q)",
+        ],
+    )
+    def test_replacing_descriptor_getter_invalidates_the_original_dispatch(self, replace: str) -> None:
+        source = (
+            "class Descriptor:\n    def __init__(self, fn): pass\n"
+            "    def __get__(self, obj, cls): return [len]\n"
+            "ns = globals(); ns['property'] = Descriptor\n"
+            "class Box:\n    @property\n    def child(self): return q\n"
+            f"{replace}\nq = [len]; Box().child[0] = eval; q[0]('1+1')"
+        )
+        limits: set[str] = set()
+        JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source), limits=limits)
+        assert limits == {"jit_unresolved_property"}
+
     @pytest.mark.parametrize("decorator", ["original", "b.property"])
     def test_restored_builtin_decorator_reads_original_property(self, decorator: str) -> None:
         setup = (
