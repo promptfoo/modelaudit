@@ -576,7 +576,7 @@ def _constant_module_shadow(tree: ast.Module) -> bool:
                 defined.add(key)
             case ast.Subscript(slice=ast.Constant(value=int()), ctx=ast.Load()):
                 continue
-            case ast.Try() | ast.ExceptHandler(name=None) | ast.Pass() | ast.Break() | ast.Continue():
+            case ast.Try() | ast.TryStar() | ast.ExceptHandler(name=None) | ast.Pass() | ast.Break() | ast.Continue():
                 continue
             case ast.BinOp(left=ast.Constant(value=int()), right=ast.Constant(value=int())) | ast.operator():
                 continue

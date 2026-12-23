@@ -4366,13 +4366,45 @@ def test_torch_package_finally_sees_exception_cleanup_on_early_exit(terminal: st
     _assert_package_calls(source.format("eval"), {"eval"})
 
 
-def test_torch_package_exception_target_removes_global_shadow() -> None:
+@pytest.mark.parametrize("handler", ["except", "except*"])
+def test_torch_package_exception_target_removes_global_shadow(handler: str) -> None:
     source = (
         "eval=len\nclass C:\n def run(self): return eval('1+1')\n"
-        "try: 1/0\nexcept Exception as {}: pass\nC().run()\neval=len"
+        f"try: 1/0\n{handler} Exception as {{}}: pass\nC().run()\neval=len"
     )
     _assert_package_calls(source.format("exc"), set())
     _assert_package_calls(source.format("eval"), {"eval"})
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        "def run(self): callback=len; ",
+        "def run(self,callback=len): ",
+        "def run(self): from builtins import len as callback; ",
+    ],
+)
+def test_torch_package_local_callback_ignores_temporary_global(binding: str) -> None:
+    source = (
+        f"callback=len\nclass C:\n {binding}return callback('1+1')\n"
+        "from builtins import eval as callback\nanswer=[C()][0].run()\ncallback=len"
+    )
+    _assert_package_calls(source, set())
+    unsafe = source.replace(binding, binding.replace("len", "eval"))
+    calls = high_risk_python_calls_in_source(unsafe.encode(), builtin_limits=set())
+    assert any(call.name == "eval" and call.rule_code == "S104" for call in calls)
+
+
+def test_torch_package_nested_global_bypasses_method_local() -> None:
+    source = (
+        "callback=len\nclass C:\n def run(self):\n  callback=len\n"
+        "  def nested(): global callback; return callback('1+1')\n  return nested()\n"
+        "from builtins import eval as callback\nanswer=[C()][0].run()\ncallback=len"
+    )
+    limits: set[str] = set()
+    calls = high_risk_python_calls_in_source(source.encode(), builtin_limits=limits)
+    assert any(call.name == "eval" for call in calls) or "jit_unresolved_method" in limits
+    _assert_package_calls(source.replace("global callback; ", ""), set())
 
 
 def test_torch_package_inert_invoker_replacement_does_not_consume_key() -> None:

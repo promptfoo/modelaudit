@@ -480,7 +480,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._implicit_writers: dict[int, list[tuple[str, bool]]] = {}
         self._fixed_writes: dict[int, str] = {}
         self._shadowed_builtins: set[str] = set()
-        self._method_globals: dict[ast.AST, set[str]] = {}
+        self._method_bindings: dict[ast.AST, tuple[set[str], set[str]]] = {}
         self.discarded_calls: set[ast.Call] = set()
         self.package_has_peers = False
         self._readonly_peer: ast.expr | None = None
@@ -576,8 +576,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if node in self._declared_methods[i]:
                 self._method_scopes[-1] = (i, len(self._declared_methods) - 1)
                 break
-        if bindings.global_names and self.scope_kinds[-2] == "class":
-            self._method_globals[node] = bindings.global_names
+        if self.scope_kinds[-2] == "class":
+            self._method_bindings[node] = bindings.local_names, bindings.global_names
         self._declare_writes(node, bindings, capture=call is None)
         for name in bindings.local_names:
             self._bind_name(name, None, defined=False)
@@ -6309,17 +6309,20 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         elif retained:
             names: set[str] = set()
             global_reads: set[str] = set()
-            nested_globals: set[str] = set()
             for method in retained:
                 self._reachable_functions.add(str(id(method)))
-                declared = self._method_globals.get(method, ())
+                parameters = {arg.arg for arg in ast.iter_child_nodes(method.args) if isinstance(arg, ast.arg)}
+                local, declared = self._method_bindings[method]
                 special = method.name.startswith("__") and method.name.endswith("__")
                 match method.body:
                     # A bare return reads the binding without calling it or indexing it.
                     case [ast.Return(value=ast.Name(id=name))] if not special:
-                        names.add(name)
+                        if name not in parameters:
+                            names.add(name)
                         continue
-                parameters = {arg.arg for arg in ast.iter_child_nodes(method.args) if isinstance(arg, ast.arg)}
+                reads: set[str] = set()
+                uses: set[str] = set()
+                explicit: set[str] = set()
                 stores: set[ast.expr] = set()
                 for stmt in method.body:
                     for ref in ast.walk(stmt):
@@ -6334,19 +6337,22 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         if isinstance(ref, ast.Subscript) and isinstance(ref.ctx, ast.Store):
                             stores.add(ref.value)
                         elif isinstance(ref, ast.Name) and isinstance(ref.ctx, ast.Load):
-                            (global_reads if ref.id in declared else names).add(ref.id)
-                            if ref.id not in parameters and ref not in stores:
-                                self._method_uses.add(ref.id)
-                            if special or method.decorator_list:
-                                self._protocol_reads.add(ref.id)
+                            reads.add(ref.id)
+                            if ref not in stores:
+                                uses.add(ref.id)
                         elif isinstance(ref, ast.Attribute) and isinstance(ref.ctx, ast.Load):
                             if not isinstance(ref.value, ast.Name) or ref.value.id not in parameters:
                                 self._method_fields.add(ref.attr)
                         elif isinstance(ref, ast.Global):
                             # A nested helper can read the global while its
                             # enclosing method still captures a same-named cell.
-                            nested_globals.update(ref.names)
-            global_reads.update(nested_globals & names)
+                            explicit.update(ref.names)
+                free = reads - local - parameters
+                names.update(free - declared)
+                global_reads.update(reads & explicit)
+                self._method_uses.update(uses & (free | explicit))
+                if special or method.decorator_list:
+                    self._protocol_reads.update(free, reads & explicit)
             optional = (
                 (names | global_reads) & _PYTHON_BUILTIN_NAMES & self.alias_scopes[0].keys()
             ) - self.defined_names[0]
@@ -6763,7 +6769,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     visit_AsyncWith = visit_With
 
-    def visit_Try(self, node: ast.Try) -> ast.stmt | None:
+    def visit_Try(self, node: ast.Try | ast.TryStar) -> ast.stmt | None:
         original = self._snapshot_alias_state()
         handler_entry_states: list[
             tuple[
@@ -6833,6 +6839,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if not variants:
             return body_terminal
         return None
+
+    visit_TryStar = visit_Try
 
     def _comprehension_sequence(self, binding: _BuiltinAliasBinding, width: int | None) -> _BuiltinAliasBinding:
         if width is None:
