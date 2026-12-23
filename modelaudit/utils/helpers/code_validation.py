@@ -8,6 +8,11 @@ from modelaudit.utils.helpers.model_text import ParserUnavailable, parse_model_t
 logger: logging.Logger = logging.getLogger(__name__)
 
 
+def syntax_error_message(error: SyntaxError) -> str:
+    message = f"Syntax error at line {error.lineno}: {error.msg}"
+    return f"{message} (column {error.offset})" if error.offset else message
+
+
 def validate_python_syntax(code: str, filename: str = "<string>") -> tuple[bool, str | None]:
     """
     Validate Python code syntax entirely in memory without executing it.
@@ -31,10 +36,7 @@ def validate_python_syntax(code: str, filename: str = "<string>") -> tuple[bool,
     except ParserUnavailable:
         return False, "isolated parser unavailable"
     except SyntaxError as e:
-        error_msg = f"Syntax error at line {e.lineno}: {e.msg}"
-        if e.offset:
-            error_msg += f" (column {e.offset})"
-        return False, error_msg
+        return False, syntax_error_message(e)
     except Exception as e:
         return False, f"Validation error: {e!s}"
 
@@ -69,7 +71,7 @@ _RISKS = (
 )
 
 
-def extract_dangerous_constructs(code: str) -> dict[str, list[str]]:
+def extract_dangerous_constructs(code: str | ast.Module) -> dict[str, list[str]]:
     """Collect risky operations by inspecting syntax alone."""
     dangerous: dict[str, list[str]] = {
         "imports": [],
@@ -81,7 +83,7 @@ def extract_dangerous_constructs(code: str) -> dict[str, list[str]]:
         "variadic_lambdas": [],
     }
     try:
-        for node in ast.walk(parse_model_text(code)):
+        for node in ast.walk(code if isinstance(code, ast.Module) else parse_model_text(code)):
             if isinstance(node, ast.Import):
                 dangerous["imports"].extend(alias.name for alias in node.names if alias.name in _IMPORTS)
             elif isinstance(node, ast.ImportFrom) and node.module in _IMPORTS:
@@ -100,12 +102,14 @@ def extract_dangerous_constructs(code: str) -> dict[str, list[str]]:
                     dangerous["variadic_lambdas"].append(f"*{node.args.vararg.arg}")
                 if node.args.kwarg:
                     dangerous["variadic_lambdas"].append(f"**{node.args.kwarg.arg}")
+    except ParserUnavailable:
+        raise
     except Exception:
         logger.debug("Failed to parse code for dangerous construct analysis", exc_info=True)
     return dangerous
 
 
-def is_code_potentially_dangerous(code: str, threshold: str = "medium") -> tuple[bool, str]:
+def is_code_potentially_dangerous(code: str | ast.Module, threshold: str = "medium") -> tuple[bool, str]:
     """Score each occurrence and report the contributing operations."""
     constructs = extract_dangerous_constructs(code)
     score = 0
