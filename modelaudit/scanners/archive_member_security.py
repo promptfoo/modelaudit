@@ -6028,7 +6028,7 @@ def high_risk_python_calls_in_tree(tree: ast.AST) -> set[HighRiskPythonCall]:
 
 
 def high_risk_python_calls_in_source(
-    source_bytes: bytes, *, builtin_limits: set[str] | None = None
+    source_bytes: bytes, *, builtin_limits: set[str] | None = None, package_has_peers: bool = False
 ) -> set[HighRiskPythonCall]:
     """Return the set of high-risk Python calls resolvable from ``source_bytes``.
 
@@ -6055,7 +6055,9 @@ def high_risk_python_calls_in_source(
         if builtin_limits is not None:
             from ..detectors.jit_script import JITScriptDetector
 
-            for name in JITScriptDetector._package_builtin_calls_in_tree(tree, builtin_limits):
+            for name in JITScriptDetector._package_builtin_calls_in_tree(
+                tree, builtin_limits, package_has_peers=package_has_peers
+            ):
                 if name in _HIGH_RISK_PYTHON_CALLS:
                     calls.add(HighRiskPythonCall(name=name, rule_code=_rule_code_for_high_risk_call(name)))
         return calls
@@ -6145,6 +6147,7 @@ def scan_archive_member_for_known_risks(
     analyze_executable_content: bool = True,
     sniff_python_source: bool = False,
     torch_package_module: bool = False,
+    package_has_peers: bool = False,
 ) -> None:
     """Inspect generic archive members that nested dispatch would otherwise ignore.
 
@@ -6185,7 +6188,9 @@ def scan_archive_member_for_known_risks(
                 checks.executable("detected")
                 return
             builtin_limits: set[str] | None = set() if torch_package_module else None
-            calls = high_risk_python_calls_in_source(source_bytes, builtin_limits=builtin_limits)
+            calls = high_risk_python_calls_in_source(
+                source_bytes, builtin_limits=builtin_limits, package_has_peers=package_has_peers
+            )
             if builtin_limits:
                 checks.incomplete_python("has unresolved PyTorch aliases", reasons=sorted(builtin_limits))
         except PythonArchiveMemberParseError as exc:

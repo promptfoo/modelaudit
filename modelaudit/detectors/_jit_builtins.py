@@ -368,6 +368,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.attribute_container_names: list[set[str]] = [set()]
         self.attribute_function_names: list[set[str]] = [set()]
         self.scope_kinds = ["module"]
+        self.discarded_calls: set[ast.Call] = set()
         self.package_closures: dict[ast.ClassDef, dict[str, str | None]] | None = None
         self._closure_reads: dict[int, set[tuple[ast.ClassDef, str]]] = {}
         self.global_name_scopes: list[set[str]] = [set()]
@@ -4101,6 +4102,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if self._sequence_branch and self._sequence_conditions:
             alternate = _DangerousBuiltinCallVisitor(self.dangerous_builtins, limits=self.limits, work=self.work)
             alternate.package_closures = self.package_closures
+            alternate.discarded_calls = self.discarded_calls
             alternate._sequence_branch = False
             alternate._sequence_conditions.update(self._sequence_conditions)
             return alternate
@@ -6873,6 +6875,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if wrapper_builtin := self._operator_wrapper_builtin(node):
             self.findings.add(wrapper_builtin)
         invoker = self._resolve_callback_invoker(node.func)
+        if invoker in {"map", "filter"} and node in self.discarded_calls:
+            # Creating a lazy iterator evaluates arguments but never calls its callback.
+            invoker = None
         self.findings.update(self._dangerous_callback_builtins(node, invoker))
         if not visit_first:
             # Direct attribute calls are modeled below. Only a method used
@@ -6994,6 +6999,7 @@ class _ClassInstanceBuiltinVisitor(ast.NodeVisitor):
         if self.primary.package_closures is None:
             return True
         visitor.package_closures = {}
+        visitor.discarded_calls = self.primary.discarded_calls
         visitor.deferred_annotations = self.primary.deferred_annotations
         for name, builtin in self._closure.items():
             if not visitor._reserve_index_work(1 + len(visitor.builtins_module_aliases[0])):

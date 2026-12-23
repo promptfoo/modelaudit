@@ -13812,11 +13812,15 @@ class JITScriptDetector:
         return import_pattern.search(source) is not None or from_pattern.search(source) is not None
 
     @staticmethod
-    def _package_builtin_calls_in_tree(tree: ast.AST, limits: set[str]) -> set[str]:
+    def _package_builtin_calls_in_tree(tree: ast.AST, limits: set[str], *, package_has_peers: bool = False) -> set[str]:
         """Bound whole-module analysis separately from the generic archive checks."""
         work = package_work()
         remaining = min(_MAX_PACKAGE_MODULE_NODES, _MAX_PACKAGE_NODES - work.package_nodes)
         # Walk lazily so a wide module can't enqueue its whole body before the limit.
+        unused: set[ast.Call] = set()
+        assigned: dict[ast.Call, str] = {}
+        reads: set[str] = set()
+        exports = package_has_peers
         stack = [(iter((tree,)), 0)]
         while stack:
             siblings, depth = stack[-1]
@@ -13833,9 +13837,31 @@ class JITScriptDetector:
                 return set()
             remaining -= cost
             work.package_nodes += cost
+            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+                unused.add(node.value)
+            elif (
+                not depth
+                and isinstance(node, ast.Assign)
+                and isinstance(node.value, ast.Call)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+            ):
+                assigned[node.value] = node.targets[0].id
+            elif isinstance(node, ast.Name):
+                if isinstance(node.ctx, ast.Load):
+                    reads.add(node.id)
+                if node.id in {"__all__", "__builtins__", "__import__", "globals", "locals", "vars", "getattr"}:
+                    exports = True
+            elif isinstance(node, (ast.Import, ast.ImportFrom, ast.Attribute)):
+                exports = True
             stack.append((ast.iter_child_nodes(node), depth))
+        # Only infer an unused module binding if no other packaged source
+        # or explicit namespace access could consume it.
+        if not exports:
+            unused.update(call for call, name in assigned.items() if name not in reads)
         visitor = _DangerousBuiltinCallVisitor(set(DANGEROUS_BUILTINS), limits=limits, work=work)
         visitor.package_closures = {}
+        visitor.discarded_calls = unused
         classes = _ClassInstanceBuiltinVisitor(visitor)
         for analyze in (visitor.visit, classes.visit):
             try:

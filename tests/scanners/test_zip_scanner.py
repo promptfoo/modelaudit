@@ -4004,6 +4004,12 @@ def test_torch_package_bounds_nested_definition_replay(definition: str) -> None:
     [
         ("sorted([], key=eval)", False),
         ("list(map(eval, []))", False),
+        ("map(eval, ['0'])", False),
+        ("filter(eval, ['0'])", False),
+        ("map(eval('len'), ['0'])", True),
+        ("filter(eval, ['0']); next(answer)", True),
+        ("map(eval, ['0']); list(globals()['answer'])", True),
+        ("map(eval, ['0']); __all__ = ['answer']", True),
         ("list(filter(eval, ()))", False),
         ("min({}, key=eval, default=None)", False),
         ("sorted([], key=eval('len'))", True),
@@ -4012,11 +4018,25 @@ def test_torch_package_bounds_nested_definition_replay(definition: str) -> None:
         ("list(map(eval, items))", True),
     ],
 )
-def test_torch_package_callbacks_on_empty_inputs(tmp_path: Path, call: str, unsafe: bool) -> None:
+def test_torch_package_callbacks_require_possible_invocation(tmp_path: Path, call: str, unsafe: bool) -> None:
     path = tmp_path / "bundle.pt"
     _write_torch_package(path, "answer = " + call)
     result = ZipScanner().scan(str(path))
     assert any(issue.rule_code == "S104" for issue in result.issues) == unsafe
+
+
+def test_torch_package_imported_iterator_can_be_consumed(tmp_path: Path) -> None:
+    path = tmp_path / "bundle.pt"
+    _write_torch_package(path, "answer = map(eval, ['0'])", "from .entry0 import answer; list(answer)")
+    result = ZipScanner().scan(str(path))
+    assert any(
+        issue.rule_code == "S104" and issue.location == f"{path}:bundle/lib/entry0.py" for issue in result.issues
+    )
+
+    _write_torch_package(path, "filter(eval, ['0'])", "from . import entry0")
+    result = ZipScanner().scan(str(path))
+    assert result.success
+    assert not any(issue.rule_code == "S104" for issue in result.issues)
 
 
 def test_torch_package_bounds_scalar_aliases_without_losing_generic_findings(

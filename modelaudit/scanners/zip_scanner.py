@@ -1914,6 +1914,8 @@ class ZipScanner(BaseArchiveScanner):
                 and (f"{root}/.data/version" in z.NameToInfo or f"{root}/version" in z.NameToInfo)
             }
 
+            package_has_peers = bool(package_roots) and sum(info.filename.endswith(".py") for info in entries) > 1
+
             # Scan each file in the archive
             extracted_uncompressed_size = 0
             for info in extractable_entries:
@@ -2040,6 +2042,7 @@ class ZipScanner(BaseArchiveScanner):
                             scan_archive_member_for_known_risks(
                                 archive_kind="ZIP",
                                 torch_package_module=is_package_module,
+                                package_has_peers=package_has_peers,
                                 archive_path=path,
                                 member_name=name,
                                 tmp_path=tmp_path,
