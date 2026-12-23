@@ -18,6 +18,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any, BinaryIO, ClassVar, Literal, cast
 
+from .._package_budget import package_work_scope
 from ..utils import is_absolute_archive_path, is_critical_system_path, sanitize_archive_path
 from ..utils.file.detection import (
     _NEMO_ROUTE_MAX_LINK_RESOLUTION_VISITS,
@@ -474,6 +475,7 @@ class TarScanner(BaseArchiveScanner):
             return False
 
     @tokenizer_audit_scope()
+    @package_work_scope()
     def scan(self, path: str) -> ScanResult:
         result = self._check_path(path)
         if not result.success or result.has_errors:

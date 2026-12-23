@@ -45,6 +45,146 @@ def test_alternative_callees_share_argument_evaluation_but_not_mutations(
     assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in findings) is expected
 
 
+@pytest.mark.parametrize(
+    ("prefix", "after", "risk"),
+    [
+        ("eval = len", "", False),
+        ("saved = eval; eval = len", "", False),
+        ("saved = eval\neval = len", "", False),
+        ("len = eval; eval = len", "", True),
+        ("eval = eval", "", True),
+        ("eval = len", "del eval", True),
+        ("eval=len", "globals().pop('eval')", True),
+        ("eval=len", "del globals()['eval']", True),
+    ],
+)
+def test_class_snippets_keep_module_bindings(prefix: str, after: str, risk: bool) -> None:
+    source = f"{prefix}\nclass Box:\n    def run(self): return eval('1+1')\n{after}\nanswer=Box().run()\n"
+    findings = JITScriptDetector().scan_model(source.encode(), "pytorch", "model.pt")
+    assert any(f.severity == "CRITICAL" for f in findings) is risk
+
+
+@pytest.mark.parametrize("restore", [True, False])
+@pytest.mark.parametrize("call", ["getattr(Box(),'run')()", "vars(Box)['run'](Box())", "make().run()"])
+def test_class_snippets_check_shadow_at_invocation(restore: bool, call: str) -> None:
+    source = (
+        "eval=len\nclass Box:\n    def run(self): return eval('1+1')\n"
+        + ("def make():return Box()\n" if "make" in call else "")
+        + "del eval\n"
+        + ("eval=len\n" if restore else "")
+        + f"answer={call}\neval=len"
+    )
+    findings = JITScriptDetector().scan_model(source.encode(), "pytorch", "model.pt")
+    assert any(f.severity == "CRITICAL" for f in findings) != restore
+
+
+@pytest.mark.parametrize("prefix", ["", "del eval", "globals().pop('eval')"])
+def test_class_snippets_preserve_method_scope_in_simple_wrapper(prefix: str) -> None:
+    source = (
+        "saved=eval\neval=len\nclass Box:\n    def run(self): return eval('1+1')\n"
+        f"def f():\n    eval={'len' if prefix else 'saved'}\n    return getattr(Box(),'run')()\n"
+        f"{prefix}\nanswer=f()\neval=len"
+    )
+    findings = JITScriptDetector().scan_model(source.encode(), "pytorch", "model.pt")
+    assert any(f.severity == "CRITICAL" for f in findings) == bool(prefix)
+
+
+@pytest.mark.parametrize(
+    "calls",
+    [
+        "class Box:\n def run(self):return eval('1+1')\nsorted([Box()], key=Box.run)",
+        "class Box:\n def __str__(self):return str(eval('1+1'))\nint(str(Box()))",
+        "class Box:\n def run(self):return eval('1+1')\n __len__=run\nlen(Box())",
+        "class Box:\n def run(self,cb):return cb('1+1')\ngetattr(Box(),'run')(eval)",
+        "class Box:\n def run(self):return eval('1+1')\nvars(Box)['run'](Box())",
+        "def make():\n class Box:\n  def run(self):\n   def f():\n    global eval\n"
+        "    return eval('1+1')\n   return f()\n return Box()\nmake().run()",
+    ],
+)
+def test_class_snippets_keep_closed_module_bindings(calls: str) -> None:
+    for prefix, risk in (("eval=len", False), ("eval=len; del eval", True), ("eval=len; globals().pop('eval')", True)):
+        findings = JITScriptDetector().scan_model(f"{prefix}\n{calls}".encode(), "pytorch", "model.pt")
+        assert any(f.severity == "CRITICAL" for f in findings) is risk
+
+
+@pytest.mark.parametrize("target", ["exc", "eval"])
+@pytest.mark.parametrize("handler", ["except", "except*", "break"])
+def test_exception_cleanup_can_remove_a_builtin_shadow(target: str, handler: str) -> None:
+    body = (
+        f"for _ in [0]:\n try:1/0\n except Exception as {target}:break\n finally:Box().run()"
+        if handler == "break"
+        else f"try:1/0\n{handler} Exception as {target}:pass\nBox().run()"
+    )
+    source = f"eval=len\nclass Box:\n def run(self):return eval('1+1')\n{body}\neval=len"
+    findings = JITScriptDetector().scan_model(source.encode(), "pytorch", "model.pt")
+    assert any(f.severity == "CRITICAL" for f in findings) is (target == "eval")
+
+
+@pytest.mark.parametrize("change", ["", "del eval", "globals().pop('eval')"])
+def test_generator_snippets_keep_stable_builtin_shadows(change: str) -> None:
+    source = f"eval=len\ndef values():yield eval('1+1')\ng=values()\n{change}\nnext(g)\neval=len"
+    findings = JITScriptDetector().scan_model(source.encode(), "pytorch", "model.pt")
+    assert any(f.severity == "CRITICAL" for f in findings) is bool(change)
+
+
+@pytest.mark.parametrize("writer", ["from builtins import len as fn", "from builtins import eval as fn"])
+def test_embedded_builtin_map_requires_a_stable_writer(writer: str) -> None:
+    source = (
+        writer + "\n__builtins__={'eval':len}\nclass C:\n"
+        " def install(self):__builtins__['eval']=fn\n"
+        " def run(self):return __builtins__['eval']('1+1')\n"
+        "c=C()\nvars(C)['install'](c)\n[c][0].run()"
+    )
+    findings = JITScriptDetector().scan_model(source.encode(), "pytorch", "model.pt")
+    assert any(f.severity == "CRITICAL" for f in findings) is ("eval" in writer)
+
+
+@pytest.mark.parametrize("exposed", [False, True])
+@pytest.mark.parametrize(
+    ("source", "change"),
+    [
+        (
+            "eval=len\nclass C:\n @property\n def payload(self):return eval('1+1')\n{}\nC().payload\neval=len",
+            "del eval",
+        ),
+        (
+            "eval=len\nclass C:\n @property\n def payload(self):return sorted(['1+1','10'],key=eval)[1]\n"
+            "{}\nC().payload\neval=len",
+            "del eval",
+        ),
+        (
+            "eval=len\nclass C:\n def enable(self):global eval; from builtins import len as eval{}\n"
+            " def run(self):return eval('1+1')\nc=C()\nc.enable()\nc.run()",
+            "; from builtins import eval",
+        ),
+        *[
+            (
+                "__builtins__={{'eval':len}}\nclass C:\n def run(self):" + lookup + "('1+1')\n"
+                "{}\nvars(C)['run'](C())\n__builtins__['eval']=len",
+                "__builtins__['eval']=eval",
+            )
+            for lookup in (
+                "return __builtins__['eval']",
+                "return __builtins__.get('eval')",
+                "d=__builtins__;return d['eval']",
+            )
+        ],
+    ],
+)
+def test_methods_reading_temporarily_exposed_builtins(source: str, change: str, exposed: bool) -> None:
+    from modelaudit.scanners.archive_member_security import high_risk_python_calls_in_source
+
+    data = source.format(change if exposed else "").encode()
+    limits: set[str] = set()
+    calls = high_risk_python_calls_in_source(data, builtin_limits=limits)
+    if exposed:
+        assert any(call.name == "eval" for call in calls) or "jit_unresolved_method" in limits
+    else:
+        assert not calls and not limits
+    findings = JITScriptDetector().scan_model(data, "pytorch", "model.pt")
+    assert any(f.severity == "CRITICAL" for f in findings) is exposed
+
+
 def test_alternative_callees_charge_nested_argument_work_before_replay(monkeypatch: pytest.MonkeyPatch) -> None:
     from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
 
@@ -10614,7 +10754,7 @@ class TestJITScriptDetector:
         setup = "def outer():\n cb=eval\n class Box:\n  @property\n  def child(self):return cb\n cb=len\n"
         run = " def run():nonlocal cb;cb=VALUE;return Box().child('1')\n return run()"
         source = setup + run + "\nouter()"
-        assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, set())
+        assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, {"jit_unresolved_method"})
         assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
         other_cell = setup + " def nested(cb):\n" + indent(run, " ") + "\n return nested(len)\nouter()"
         assert _analyze_aliases(other_cell.replace("VALUE", "eval")) == (set(), set())
@@ -10694,7 +10834,10 @@ class TestJITScriptDetector:
         source = setup + "cb=BEFORE\n" + change + "\nBox().child('1')"
         if writer != "class_global":
             source = "def run():\n" + indent(source, " ") + "\nrun()"
-        assert _analyze_aliases(source.replace("BEFORE", "len").replace("VALUE", "eval")) == ({"eval"}, set())
+        # The getter resolves the immediate call. Other methods can still observe
+        # an intermediate value of a shared closure cell.
+        limits = set() if writer == "class_global" else {"jit_unresolved_method"}
+        assert _analyze_aliases(source.replace("BEFORE", "len").replace("VALUE", "eval")) == ({"eval"}, limits)
         assert _analyze_aliases(source.replace("BEFORE", "eval").replace("VALUE", "len")) == (set(), set())
 
     def test_escaped_cell_writer_cannot_replace_a_different_callers_cell(self) -> None:
@@ -10777,7 +10920,11 @@ class TestJITScriptDetector:
         source = (writer + setup if early else setup + writer) + (
             "q[0]=INITIAL\ndef run(q):change();return Box().child('0')\nrun([len])"
         )
-        assert _analyze_aliases(source.replace("INITIAL", "len").replace("VALUE", "eval")) == ({"eval"}, set())
+        # The getter call is proven, but the surviving writer can mutate the same cell again.
+        assert _analyze_aliases(source.replace("INITIAL", "len").replace("VALUE", "eval")) == (
+            {"eval"},
+            {"jit_unresolved_method"},
+        )
         assert _analyze_aliases(source.replace("INITIAL", "eval").replace("VALUE", "len")) == (set(), set())
 
     @pytest.mark.parametrize("marker", ["cb: change()", "class C: marker: change() = 1"])
@@ -11123,7 +11270,10 @@ class TestJITScriptDetector:
             "def outer():\n cb=eval\n class Box:\n  def __init__(self): nonlocal cb; cb=VALUE\n"
             "  @property\n  def child(self):return cb\n cb=len\n return Box().child('1')\nouter()"
         )
-        assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, {"jit_unresolved_property"})
+        assert _analyze_aliases(source.replace("VALUE", "eval")) == (
+            {"eval"},
+            {"jit_unresolved_property", "jit_unresolved_method"},
+        )
         assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
 
     @pytest.mark.parametrize(

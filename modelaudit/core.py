@@ -22,6 +22,7 @@ from pydantic import AnyUrl, BaseModel
 from modelaudit_picklescan import shared_source_sensitive_caches
 
 import modelaudit.core_results as core_results
+from modelaudit._package_budget import package_work_scope
 from modelaudit.finding_identity import preserve_finding_identity
 from modelaudit.integrations._sarif_identity_urls import (
     redact_cloud_error_for_display,
@@ -3040,7 +3041,7 @@ def scan_model_directory_or_file(
         **kwargs,
     }
     scan = _ScanRun(options, deadline, progress_callback)
-    with within_scan_deadline(scan.deadline):
+    with within_scan_deadline(scan.deadline), package_work_scope():
         return _dispatch_scan_run(scan, path, dvc, kwargs)
 
 
@@ -5567,7 +5568,7 @@ def scan_file(path: str, config: dict[str, Any] | None = None) -> ScanResult:
     deadline = SCAN_DEADLINE.get()
     if isinstance(budget, (float, int)) and budget > 0:
         deadline = min(deadline, time.monotonic() + budget)
-    with within_scan_deadline(deadline):
+    with within_scan_deadline(deadline), package_work_scope():
         result = _cached_scan_file(path, config=config)
         result.enforce_deadline(deadline)
         return result
@@ -6417,6 +6418,7 @@ def _scan_file_internal(path: str, config: dict[str, Any]) -> ScanResult:
 
 
 @tokenizer_audit_scope()
+@package_work_scope()
 def scan_model_streaming(
     file_generator: Iterator[
         tuple[Path, bool]

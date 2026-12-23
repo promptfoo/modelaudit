@@ -22,6 +22,7 @@ from urllib.parse import urlparse, urlunparse
 
 from modelaudit_picklescan.zip_reader import open_member
 
+from .._package_budget import package_work_scope
 from ..scanner_results import INCONCLUSIVE_SCAN_OUTCOME, mark_inconclusive_scan_result
 from ..utils import is_absolute_archive_path, is_critical_system_path, sanitize_archive_path
 from ..utils.file.detection import _normalize_archive_member_name
@@ -423,6 +424,7 @@ class TorchServeMarScanner(BaseScanner):
         except Exception:
             return False
 
+    @package_work_scope()
     def scan(self, path: str) -> ScanResult:
         result = self._run_preflight_checks(path)
         if not result.success or result.has_errors:

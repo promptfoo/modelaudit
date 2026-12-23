@@ -15,6 +15,7 @@ from ._archive_outcomes import mark_archive_scan_incomplete
 from .base import IssueSeverity
 
 if TYPE_CHECKING:
+    from .._package_budget import PackageImports
     from .base import ScanResult
 
 _EXECUTABLE_ARCHIVE_MEMBER_MAGIC_READ_BYTES = 1024
@@ -2528,8 +2529,206 @@ class _InitializerContext:
     loader_indices: tuple[int, ...]
 
 
+def _methods_stay_dormant(tree: ast.AST) -> bool:
+    """Recognize plain classes whose methods cannot run before a final call.
+
+    Definition-time expressions, saved attributes and any intermediate call
+    other than plain construction could invoke a writer. Keep those effects.
+    """
+    if not isinstance(tree, ast.Module):
+        return False
+    identities: set[str] = set()
+    classes: set[str] = set()
+
+    def plain(fn: ast.FunctionDef) -> bool:
+        # Exclude calls between methods, including implicit calls inside nested definitions.
+        simple = (ast.Assign, ast.Subscript, ast.Name, ast.Constant, ast.Load, ast.Store, ast.Return, ast.Pass)
+        return (
+            not fn.returns
+            and not getattr(fn, "type_params", ())
+            and all(isinstance(n, (ast.arguments, ast.arg)) for n in ast.walk(fn.args))
+            and all(isinstance(n, simple) for stmt in fn.body for n in ast.walk(stmt))
+        )
+
+    for stmt in tree.body:
+        match stmt:
+            case ast.FunctionDef(body=[ast.Return(value=ast.Name(id=ret))], decorator_list=[]):
+                params = stmt.args.posonlyargs + stmt.args.args
+                if stmt.name.startswith("__") or not plain(stmt) or not params or params[0].arg != ret:
+                    return False
+                identities.add(stmt.name)
+            case ast.ClassDef(bases=[], keywords=[], decorator_list=[]) if not getattr(stmt, "type_params", ()):
+                for method in stmt.body:
+                    if not isinstance(method, ast.FunctionDef) or not plain(method):
+                        return False
+                    if method.name.startswith("__") or method.name in identities:
+                        return False
+                    if any(not isinstance(d, ast.Name) or d.id not in identities for d in method.decorator_list):
+                        return False
+                classes.add(stmt.name)
+            case ast.Expr(value=ast.Attribute(value=ast.Name())):
+                continue
+            case ast.Assign(targets=[ast.Name(id=name)]) if name in classes or name in identities:
+                return False
+            case ast.Assign(targets=[ast.Name()]) | ast.Expr():
+                match stmt.value:
+                    case ast.Call(func=ast.Name(id=name), args=[], keywords=[]) if name in classes:
+                        continue
+                    case ast.Call(func=ast.Subscript(value=ast.Name(), slice=ast.Constant()), args=args, keywords=[]):
+                        if stmt is not tree.body[-1] or not all(isinstance(a, ast.Constant) for a in args):
+                            return False
+                    case _:
+                        simple = (ast.Constant, ast.Name, ast.List, ast.Tuple, ast.Load)
+                        if not all(isinstance(n, simple) for n in ast.walk(stmt.value)):
+                            return False
+            case _:
+                return False
+    return bool(classes) and not classes.intersection(identities)
+
+
+def _indexed_property(node: ast.stmt) -> ast.Subscript | None:
+    match node:
+        case ast.FunctionDef(decorator_list=[ast.Name(id="property")], body=[ast.Return(value=ast.expr() as result)]):
+            from ..detectors._jit_builtins import _selected_expression
+
+            match _selected_expression(result):
+                case ast.Subscript(value=ast.Name(), slice=ast.Constant()) as item:
+                    return item
+    return None
+
+
+def _replaced_property_defaults(tree: ast.AST) -> dict[ast.expr, ast.expr]:
+    """Use an installed default only if the original cannot escape or be read."""
+    from ..detectors._jit_builtins import _SCALAR_SHADOWS, _fresh_instance_method, _getter_default_write
+
+    if not isinstance(tree, ast.Module) or len(tree.body) < 3:
+        return {}
+    match _getter_default_write(tree.body[-2]):
+        case target, "__defaults__", ast.Tuple(elts=[ast.List(elts=items) as installed]):
+            if not items or not all(isinstance(item, ast.Name) and item.id in _SCALAR_SHADOWS for item in items):
+                return {}
+        case _:
+            return {}
+    default = None
+    lists: set[str] = set()
+    protected = _SCALAR_SHADOWS | {"property", "getattr", "__builtins__"}
+    for stmt in tree.body[:-2]:
+        match stmt:
+            case ast.Assign(targets=[ast.Name(id=name)], value=ast.List(elts=values)) if default is None:
+                if name in protected or not all(isinstance(v, (ast.Name, ast.Constant)) for v in values):
+                    return {}
+                lists.add(name)
+            case ast.Assign(
+                targets=[ast.Subscript(value=ast.Name(id=name), slice=ast.Constant())], value=ast.Name(id=helper)
+            ):
+                if name not in lists or helper not in _SCALAR_SHADOWS:
+                    return {}
+            case ast.ClassDef(
+                body=[ast.FunctionDef(returns=None, args=ast.arguments(defaults=[ast.Name(id=source) as arg])) as fn]
+            ):
+                if (
+                    not _indexed_property(fn)
+                    or default is not None
+                    or source not in lists
+                    or stmt.name in protected
+                    or stmt.name in lists
+                    or fn.name.startswith("__")
+                    or _fresh_instance_method(stmt, tree.body[-1], literal_args=True) != fn.name
+                    or _resolve_call_name(target) != f"{stmt.name}.{fn.name}.fget"
+                    or bool(getattr(fn, "type_params", ()))
+                    or any(not isinstance(a, (ast.arguments, ast.arg, ast.Name, ast.Load)) for a in ast.walk(fn.args))
+                ):
+                    return {}
+                default = arg
+            case _:
+                return {}
+    return {default: installed} if default is not None else {}
+
+
+def _final_callback_binding(tree: ast.Module) -> ast.Assign | None:
+    """Resolve a final callback immediately following a plain method's global store.
+
+    Only follow simple aliases. Any intervening opaque code could replace the
+    method, change a binding, or install a custom attribute lookup.
+    """
+    instances: set[str] = set()
+    saved: set[str] = set()
+    cls: str | None = None
+    method = None
+    store = None
+
+    def instance(value: ast.expr) -> bool:
+        match value:
+            case ast.Call(func=ast.Name(id=name), args=[], keywords=[]):
+                return name == cls
+        return isinstance(value, ast.Name) and value.id in instances
+
+    if len(tree.body) < 4 or not isinstance(last := tree.body[-1], (ast.Assign, ast.Expr)):
+        return None
+    call = last.value
+    if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+        return None
+    if call.keywords or not all(isinstance(arg, ast.Constant) for arg in call.args):
+        return None
+
+    for stmt in tree.body:
+        match stmt:
+            case ast.ClassDef(bases=[], keywords=[], decorator_list=[], body=[ast.FunctionDef() as fn]):
+                if cls or stmt.name == "getattr" or fn.decorator_list or fn.returns:
+                    break
+                if getattr(stmt, "type_params", ()) or getattr(fn, "type_params", ()):
+                    break
+                args = fn.args
+                params = args.posonlyargs + args.args
+                if len(params) != 1 or params[0].annotation or list(ast.iter_child_nodes(args)) != params:
+                    break
+                match fn.body:
+                    case [
+                        ast.Global(names=[key]),
+                        ast.Assign(targets=[ast.Name(id=dest)], value=ast.Name(id=src)) as write,
+                    ]:
+                        if key != dest or key != call.func.id or src == params[0].arg:
+                            break
+                        if any(n.startswith("__") for n in (stmt.name, fn.name, src, key)):
+                            break
+                        cls, method, store = stmt.name, fn.name, write
+                    case _:
+                        break
+            case ast.Assign(targets=[ast.Name(id=name)], value=value):
+                if name in {cls, "getattr"} or name.startswith("__") or name in saved or name in instances:
+                    break
+                if instance(value):
+                    instances.add(name)
+                elif isinstance(value, ast.Name) and value.id in saved:
+                    saved.add(name)
+                elif not isinstance(value, (ast.Name, ast.Constant)):
+                    match value:
+                        case (
+                            ast.Attribute(value=owner, attr=member)
+                            | ast.Call(
+                                func=ast.Name(id="getattr"), args=[owner, ast.Constant(value=str(member))], keywords=[]
+                            )
+                        ):
+                            if member != method or not instance(owner):
+                                break
+                            saved.add(name)
+                        case _:
+                            break
+            case ast.Expr(value=ast.Call(func=ast.Name(id=alias), args=[], keywords=[])):
+                return store if alias in saved and stmt is tree.body[-2] else None
+            case _:
+                break
+    return None
+
+
 class _HighRiskPythonCallVisitor(ast.NodeVisitor):
-    def __init__(self) -> None:
+    def __init__(self, *, isolate_methods: bool = False) -> None:
+        self._isolate_methods = isolate_methods
+        self._installed_defaults: dict[ast.expr, ast.expr] = {}
+        self._callback_binding: ast.Assign | None = None
+        self._deferred_builtins: frozenset[str] = frozenset()
+        self._returned_item: ast.Subscript | None = None
+        self.returned_builtins: set[str] = set()
         self.alias_scopes: _AliasScopes = [{}]
         self._member_binding_roots: set[str] = set()
         self._class_scope_ids: set[int] = set()
@@ -2558,6 +2757,8 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         )
         try:
             for statement in node.body:
+                if self._callback_binding is not None and statement is node.body[-1]:
+                    self.visit(self._callback_binding)
                 self.visit(statement)
         finally:
             self._annotations_are_postponed = annotations_are_postponed
@@ -3344,7 +3545,8 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         for scope in self.alias_scopes:
             for name, value in tuple(scope.items()):
                 if isinstance(value, frozenset) and identity in value:
-                    scope[name] = updated_aliases
+                    target = self.alias_scopes[-1] if self._isolate_methods and self._non_module_scope_depth else scope
+                    target[name] = updated_aliases
                     rebound = True
         if not rebound:
             self._bind_name(target_name, updated_aliases)
@@ -4220,6 +4422,8 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             default = (
                 arguments.defaults[index - positional_default_start] if index >= positional_default_start else None
             )
+            if default is not None:
+                default = self._installed_defaults.get(default, default)
             resolved_bindings.append(
                 (
                     arg.arg,
@@ -4469,7 +4673,14 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             self._pop_alias_scope()
 
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        if (
+            self._deferred_builtins
+            and id(self.alias_scopes[-1]) in self._class_scope_ids
+            and not _lookup_bound_alias("property", self.alias_scopes)[1]
+        ):
+            self._returned_item = _indexed_property(node)
         self._visit_function_scope(node)
+        self._returned_item = None
         self._bind_name(node.name, None)
 
     visit_AsyncFunctionDef = visit_FunctionDef
@@ -5988,7 +6199,12 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                 for resolved_name in resolved_names:
                     normalized_name = _normalized_high_risk_python_call_name(resolved_name)
                     if normalized_name is not None:
-                        self.risky_calls.add(normalized_name)
+                        # A property can return a callback without invoking it.
+                        # The initial slot may change before an instance reads it.
+                        if node is self._returned_item and normalized_name in self._deferred_builtins:
+                            self.returned_builtins.add(normalized_name)
+                        else:
+                            self.risky_calls.add(normalized_name)
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
@@ -6018,21 +6234,58 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def high_risk_python_calls_in_tree(tree: ast.AST) -> set[HighRiskPythonCall]:
+def high_risk_python_calls_in_tree(
+    tree: ast.AST,
+    *,
+    builtin_limits: set[str] | None = None,
+    package_has_peers: bool = False,
+    peer: tuple[str, PackageImports] | None = None,
+) -> set[HighRiskPythonCall]:
     """Return high-risk calls resolvable from an already parsed Python tree."""
-    visitor = _HighRiskPythonCallVisitor()
+    names: set[str] = set()
+    isolate = False
+    if builtin_limits is not None:
+        from ..detectors.jit_script import JITScriptDetector
+
+        names = JITScriptDetector._package_builtin_calls_in_tree(
+            tree, builtin_limits, package_has_peers=package_has_peers, peer=peer
+        )
+        isolate = not package_has_peers and not builtin_limits and _methods_stay_dormant(tree)
+    visitor = _HighRiskPythonCallVisitor(isolate_methods=isolate)
+    if builtin_limits is not None and not package_has_peers:
+        from ..detectors.jit_script import DANGEROUS_BUILTINS
+
+        visitor._deferred_builtins = frozenset(DANGEROUS_BUILTINS)
+        if not (builtin_limits or isolate):
+            visitor._installed_defaults = _replaced_property_defaults(tree)
+            if isinstance(tree, ast.Module):
+                visitor._callback_binding = _final_callback_binding(tree)
     visitor.visit(tree)
+    visitor.risky_calls.update(names & _HIGH_RISK_PYTHON_CALLS)
+    if builtin_limits is not None and visitor.returned_builtins - visitor.risky_calls:
+        from ..detectors._jit_builtins import _UNRESOLVED_PROPERTY_REASON
+
+        builtin_limits.add(_UNRESOLVED_PROPERTY_REASON)
     return {
         HighRiskPythonCall(name=name, rule_code=_rule_code_for_high_risk_call(name)) for name in visitor.risky_calls
     }
 
 
-def high_risk_python_calls_in_source(source_bytes: bytes) -> set[HighRiskPythonCall]:
+def high_risk_python_calls_in_source(
+    source_bytes: bytes,
+    *,
+    builtin_limits: set[str] | None = None,
+    package_has_peers: bool = False,
+    peer: tuple[str, PackageImports] | None = None,
+) -> set[HighRiskPythonCall]:
     """Return the set of high-risk Python calls resolvable from ``source_bytes``.
 
     Passes ``source_bytes`` to ``ast.parse`` directly so PEP 263 encoding
     declarations (``# -*- coding: latin-1 -*-``) are honored instead of being
     lossily replaced before parsing.
+
+    Supplying ``builtin_limits`` also analyzes PyTorch package aliases and
+    collects reasons for incomplete coverage without discarding resolved calls.
 
     Raises:
         PythonArchiveMemberParseError: when the source cannot be parsed or
@@ -6046,7 +6299,9 @@ def high_risk_python_calls_in_source(source_bytes: bytes) -> set[HighRiskPythonC
         raise PythonArchiveMemberParseError(str(exc)) from exc
 
     try:
-        return high_risk_python_calls_in_tree(tree)
+        return high_risk_python_calls_in_tree(
+            tree, builtin_limits=builtin_limits, package_has_peers=package_has_peers, peer=peer
+        )
     except RecursionError as exc:
         raise PythonArchiveMemberParseError(f"analysis exceeded recursion limit: {exc}") from exc
 
@@ -6132,6 +6387,9 @@ def scan_archive_member_for_known_risks(
     analyze_python_source: bool = True,
     analyze_executable_content: bool = True,
     sniff_python_source: bool = False,
+    torch_package_module: bool = False,
+    package_has_peers: bool = False,
+    package_imports: PackageImports | None = None,
 ) -> None:
     """Inspect generic archive members that nested dispatch would otherwise ignore.
 
@@ -6171,7 +6429,15 @@ def scan_archive_member_for_known_risks(
             if analyze_executable_content and _python_member_has_non_python_shebang(source_bytes):
                 checks.executable("detected")
                 return
-            calls = high_risk_python_calls_in_source(source_bytes)
+            builtin_limits: set[str] | None = set() if torch_package_module else None
+            calls = high_risk_python_calls_in_source(
+                source_bytes,
+                builtin_limits=builtin_limits,
+                package_has_peers=package_has_peers,
+                peer=(member_name, package_imports) if package_imports else None,
+            )
+            if builtin_limits:
+                checks.incomplete_python("has unresolved PyTorch aliases", reasons=sorted(builtin_limits))
         except PythonArchiveMemberParseError as exc:
             if analyze_executable_content:
                 outcome = _probe_extracted_member(tmp_path, "python").outcome

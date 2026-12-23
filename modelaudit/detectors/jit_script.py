@@ -23,15 +23,18 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
 
+from modelaudit._package_budget import PackageImports, PeerLookups, package_work
 from modelaudit.detectors._jit_builtins import (
     _BUILTINS_MODULE_NAMES,
     _INDIRECT_GETITEM_REASON,
     _INFERRED_WRITE_REASON,
+    _SCALAR_SHADOWS,
     _SEQUENCE_LIMIT_REASON,
+    _UNRESOLVED_METHOD_REASON,
     _UNRESOLVED_PROPERTY_REASON,
     _BuiltinWork,
-    _ClassInstanceBuiltinVisitor,
     _DangerousBuiltinCallVisitor,
+    _fresh_instance_method,
     _visit_callable_defaults,
 )
 from modelaudit.utils.helpers.evidence import format_evidence_string
@@ -43,6 +46,13 @@ if TYPE_CHECKING:
 _ContainerValue = TypeVar("_ContainerValue")
 _TypedMemberCallableValue = frozenset[tuple[str, str, bool]]
 _RunpyMutatorOwner = Literal["mapping", "dict", "builtins.dict", "inactive"]
+
+
+# The package pass visits entire modules. Scalar alias bookkeeping can be
+# quadratic even if no sequence entries or helper expansions are consumed.
+_MAX_PACKAGE_MODULE_NODES = 4096
+_MAX_PACKAGE_NODES = 65536
+_MAX_PACKAGE_SCOPE_DEPTH = 8
 
 
 class _BuiltinBudgets(NamedTuple):
@@ -474,11 +484,264 @@ def _priority_sample(starts: set[int], budget: int) -> list[int]:
     return ordered[:leading] + ordered[-trailing:]
 
 
+def _closed_property_callbacks(tree: ast.AST) -> bool:
+    """Can property dispatch only select local values or inert builtins?"""
+    defined = {"len", "property"}
+    reads = set()
+    for node in ast.walk(tree):
+        match node:
+            case ast.FunctionDef(name="__init__" | "__new__" | "__setattr__"):
+                continue
+            case ast.Attribute(attr="__class__" | "__getattribute__", ctx=ast.Store()):
+                continue
+            case (
+                ast.Name(id=name, ctx=ast.Store())
+                | ast.Attribute(attr=name, ctx=ast.Store())
+                | ast.arg(arg=name)
+                | ast.FunctionDef(name=name)
+                | ast.ClassDef(name=name, keywords=[])
+            ):
+                if name.startswith("_") or name in vars(builtins) or name in DANGEROUS_BUILTINS:
+                    return False
+                defined.add(name)
+            case ast.Name(id=name) | ast.Attribute(attr=name):
+                reads.add(name)
+            case ast.Subscript(slice=ast.Constant(value=int())):
+                continue
+            case ast.Module() | ast.arguments() | ast.Load() | ast.Store() | ast.List() | ast.Constant():
+                continue
+            case ast.Assign() | ast.Return() | ast.Expr() | ast.Pass() | ast.Call() | ast.Lambda():
+                continue
+            case _:
+                return False
+    return reads <= defined
+
+
+def _constant_module_shadow(tree: ast.Module) -> bool:
+    """A tiny closed module may call a shadow through methods, generators or eager callbacks."""
+    # A single-key builtin namespace can also be shadowed. Its initial
+    # binding must precede any executable code other than scalar imports.
+    aliases = set()
+    for initial in tree.body:
+        match initial:
+            case ast.ImportFrom(module="builtins", level=0, names=[ast.alias(name=scalar, asname=str() as alias)]):
+                if scalar not in _SCALAR_SHADOWS or alias.startswith("__") or alias in vars(builtins):
+                    return False
+                aliases.add(alias)
+            case _:
+                break
+    else:
+        return False
+    slot = None
+    match initial:
+        case ast.Assign(targets=[ast.Name(id=name)], value=ast.Name(id=helper)) if not aliases:
+            if name not in DANGEROUS_BUILTINS or helper not in _SCALAR_SHADOWS:
+                return False
+        case ast.Assign(
+            targets=[ast.Name(id="__builtins__")],
+            value=ast.Dict(keys=[ast.Constant(value=str() as entry)], values=[ast.Name(id=helper)]),
+        ) if entry in DANGEROUS_BUILTINS and helper in _SCALAR_SHADOWS:
+            slot = entry
+            name = "__builtins__"
+        case _:
+            return False
+    defined = {name, "property", "sorted", "next", "iter", "Exception", *_SCALAR_SHADOWS, *aliases}
+    class_reads = set()
+    used = set()
+    for node in ast.walk(tree):
+        match node:
+            case ast.Call(
+                func=ast.Name(id="getattr") as access,
+                args=[ast.Call(func=ast.Name(), args=[], keywords=[]), ast.Constant(value=str() as key)],
+                keywords=[],
+            ) if not key.startswith("__"):
+                class_reads.add(access)
+                used.add(key)
+            case ast.Subscript(
+                value=ast.Call(func=ast.Name(id="vars") as access, args=[ast.Name()], keywords=[]),
+                slice=ast.Constant(value=str() as key),
+                ctx=ast.Load(),
+            ) if not key.startswith("__"):
+                class_reads.add(access)
+                used.add(key)
+            case ast.Name() if node in class_reads or isinstance(node.ctx, ast.Store):
+                continue
+            case ast.Assign(value=ast.Dict()) | ast.Dict() if node is initial or node is initial.value:
+                continue
+            case ast.Assign(
+                targets=[ast.Subscript(value=ast.Name(id="__builtins__"), slice=ast.Constant(value=key))],
+                value=ast.Name(id=value),
+            ) if slot and key == slot and (value in _SCALAR_SHADOWS or value in aliases):
+                continue
+            case ast.Subscript(value=ast.Name(), slice=ast.Constant(value=key)) if slot and key == slot:
+                continue
+            case ast.Attribute(attr="get", ctx=ast.Load()) if slot:
+                continue
+            case ast.Name(id=key) | ast.Attribute(attr=key):
+                used.add(key)
+            case ast.ImportFrom(module="builtins", level=0, names=[ast.alias(name=key, asname=target)]):
+                if slot and key in _SCALAR_SHADOWS and target in aliases:
+                    continue
+                if slot or key != helper or target != name:
+                    return False
+            case ast.alias():
+                continue
+            case ast.Assign(targets=[ast.Name(id=key)], value=value) if key == name:
+                if slot or not isinstance(value, ast.Name) or value.id != helper:
+                    return False
+            case (
+                ast.FunctionDef(name=key, decorator_list=[]) | ast.Assign(targets=[ast.Name(id=key)], value=ast.Name())
+            ) if key in {"__str__", "__int__", "__len__", "__bool__"}:
+                # Bodies and alias sources are checked like other reads. Do not
+                # allow explicit dunder lookups through the defined-name set.
+                continue
+            case (
+                ast.Assign(targets=[ast.Name(id=key)])
+                | ast.FunctionDef(name=key, decorator_list=[] | [ast.Name(id="property")])
+                | ast.ClassDef(name=key, bases=[], keywords=[], decorator_list=[])
+                | ast.arg(arg=key)
+                | ast.ExceptHandler(name=str() as key)
+                | ast.For(target=ast.Name(id=key), iter=ast.List())
+            ):
+                if key in aliases or key.startswith("__") or key in vars(builtins):
+                    return False
+                defined.add(key)
+            case ast.Subscript(slice=ast.Constant(value=int()), ctx=ast.Load()):
+                continue
+            case ast.Try() | ast.TryStar() | ast.ExceptHandler(name=None) | ast.Pass() | ast.Break() | ast.Continue():
+                continue
+            case ast.BinOp(left=ast.Constant(value=int()), right=ast.Constant(value=int())) | ast.operator():
+                continue
+            case ast.Return() | ast.Expr() | ast.Global() | ast.Call() | ast.List() | ast.Constant() | ast.Yield():
+                continue
+            case ast.Module() | ast.arguments() | ast.Load() | ast.Store() | ast.keyword():
+                continue
+            case _:
+                return False
+    return used <= defined
+
+
+def _stable_builtin_shadow(data: bytes) -> bool:
+    """Keep a whole module if splitting or synthesizing windows could lose a stable binding."""
+    if (
+        len(data) > _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES
+        or (b"class " not in data and b"yield" not in data)
+        or b"=" not in data
+    ):
+        return False
+    try:
+        tree = parse_model_text(data.decode("utf-8"))
+    except (SyntaxError, UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(tree, ast.Module) or len(tree.body) < 3:
+        return False
+    if _constant_module_shadow(tree):
+        return True
+    protected = {"getattr", "vars", *_SCALAR_SHADOWS}
+    bound: set[str] = set()
+    reads: set[str] = set()
+    cls = None
+    wrappers: set[str] = set()
+    factories: set[str] = set()
+    called = False
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and isinstance(target := stmt.targets[0], ast.Name):
+            if target.id in protected or target.id.startswith("__"):
+                return False
+            bound.discard(target.id)
+        match stmt:
+            case ast.Assign(targets=[ast.Name(id=name)], value=ast.Name(id=value)):
+                if name in DANGEROUS_BUILTINS:
+                    if value not in _SCALAR_SHADOWS:
+                        return False
+                    bound.add(name)
+            case ast.Delete(targets=[ast.Name(id=name)]) if name in bound:
+                bound.remove(name)
+            case ast.ClassDef(bases=[], keywords=[], decorator_list=[]) if cls is None and bound:
+                cls = stmt
+                if getattr(cls, "type_params", ()):
+                    return False
+                for method in cls.body:
+                    if not isinstance(method, ast.FunctionDef):
+                        return False
+                    for node in ast.walk(method):
+                        match node:
+                            case ast.FunctionDef(name=name, decorator_list=[]) if not name.startswith("__"):
+                                continue
+                            case ast.Name(id=name):
+                                reads.add(name)
+                            case ast.arguments() | ast.arg() | ast.Load() | ast.Store():
+                                continue
+                            case ast.Return() | ast.Call() | ast.Constant():
+                                continue
+                            case _:
+                                return False
+                if not reads or not reads <= bound or cls.name in bound | protected:
+                    return False
+                protected.add(cls.name)
+            case ast.FunctionDef(
+                name=name,
+                args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], vararg=None, kwarg=None),
+                body=[*locals_, ast.Return(value=ast.Call() as call)],
+                decorator_list=[],
+                returns=None,
+            ) if cls is not None:
+                if (
+                    name in protected
+                    or name in bound
+                    or name.startswith("__")
+                    or bool(getattr(stmt, "type_params", ()))
+                ):
+                    return False
+                if isinstance(call.func, ast.Name) and call.func.id == cls.name and not (call.args or call.keywords):
+                    factories.add(name)
+                elif _fresh_instance_method(cls, ast.Expr(value=call)) is None:
+                    return False
+                # Local name copies cannot change the method's global binding.
+                for local in locals_:
+                    match local:
+                        case ast.Assign(targets=[ast.Name(id=local_name)], value=ast.Name()) if local_name in reads:
+                            continue
+                        case _:
+                            return False
+                protected.add(name)
+                wrappers.add(name)
+            case ast.Expr(value=expr) | ast.Assign(targets=[ast.Name()], value=expr) if cls and reads <= bound:
+                match expr:
+                    case ast.Call(func=ast.Name(id=func), args=[], keywords=[]) if func in wrappers:
+                        pass
+                    case ast.Call(
+                        func=ast.Attribute(value=ast.Call(func=ast.Name(id=factory), args=[], keywords=[])),
+                        args=[],
+                        keywords=[],
+                    ) if factory in factories:
+                        pass
+                    case ast.Call(
+                        func=ast.Subscript(
+                            value=ast.Call(func=ast.Name(id="vars"), args=[ast.Name(id=owner)], keywords=[]),
+                            slice=ast.Constant(value=str()),
+                        ),
+                        args=[ast.Call(func=ast.Name(id=instance), args=[], keywords=[])],
+                        keywords=[],
+                    ) if owner == instance == cls.name:
+                        pass
+                    case _:
+                        if _fresh_instance_method(cls, stmt) is None:
+                            return False
+                called = True
+            case _:
+                return False
+    return called and reads <= bound
+
+
 def _candidate_embedded_python_snippets(
     bounded: bytes,
     *,
     include_full_source: bool = False,
 ) -> list[_EmbeddedPythonCandidate]:
+    if _stable_builtin_shadow(bounded):
+        span = (0, len(bounded))
+        return [(bounded, span, (span,))]
     candidates: list[_EmbeddedPythonCandidate] = []
     bounded_view = memoryview(bounded)
     block_spans: list[tuple[int, int]] = []
@@ -8873,6 +9136,8 @@ def _append_single_window_prefix_context_windows(
 
 def _embedded_python_extraction_windows(data: bytes) -> list[tuple[bytes, bool]]:
     """Build analysis windows, preserving the first copy of each exact window."""
+    if _stable_builtin_shadow(data):
+        return [(data, True)]
     windows = _embedded_python_scan_windows(data)
     if len(windows) == 1:
         extraction_windows = [(windows[0], False), *_contextual_priority_framed_windows(windows[0])]
@@ -13804,20 +14069,118 @@ class JITScriptDetector:
         return import_pattern.search(source) is not None or from_pattern.search(source) is not None
 
     @staticmethod
+    def _package_builtin_calls_in_tree(
+        tree: ast.AST,
+        limits: set[str],
+        *,
+        package_has_peers: bool = False,
+        peer: tuple[str, PackageImports] | None = None,
+    ) -> set[str]:
+        """Bound whole-module analysis separately from the generic archive checks."""
+        work = package_work()
+        remaining = min(_MAX_PACKAGE_MODULE_NODES, _MAX_PACKAGE_NODES - work.package_nodes)
+        # Walk lazily so a wide module can't enqueue its whole body before the limit.
+        unused: set[ast.Call] = set()
+        assigned: dict[ast.Call, str] = {}
+        reads: set[str] = set()
+        peer_nodes: list[tuple[ast.AST, bool]] = []
+        exports = package_has_peers
+        stack = [(iter((tree,)), 0)]
+        while stack:
+            siblings, depth = stack[-1]
+            node = next(siblings, None)
+            if node is None:
+                stack.pop()
+                continue
+            # Nested definitions can replay the same subtree at each level.
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                depth += 1
+            cost = 1 << max(0, depth - 1)
+            if depth > _MAX_PACKAGE_SCOPE_DEPTH or cost > remaining:
+                limits.add("torch_package_ast_limit")
+                return set()
+            remaining -= cost
+            work.package_nodes += cost
+            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+                unused.add(node.value)
+            elif (
+                not depth
+                and isinstance(node, ast.Assign)
+                and isinstance(node.value, ast.Call)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+            ):
+                assigned[node.value] = node.targets[0].id
+            elif isinstance(node, ast.Name):
+                if isinstance(node.ctx, ast.Load):
+                    reads.add(node.id)
+                if node.id in {"__all__", "__builtins__", "__import__", "globals", "locals", "vars", "getattr"}:
+                    exports = True
+            elif isinstance(node, (ast.Import, ast.ImportFrom, ast.Attribute)):
+                exports = True
+            if peer and isinstance(
+                node,
+                (
+                    ast.Assign,
+                    ast.AnnAssign,
+                    ast.NamedExpr,
+                    ast.Attribute,
+                    ast.Call,
+                    ast.Import,
+                    ast.ImportFrom,
+                    ast.FunctionDef,
+                ),
+            ):
+                peer_nodes.append((node, depth == (1 if isinstance(node, ast.FunctionDef) else 0)))
+            stack.append((ast.iter_child_nodes(node), depth))
+        # Only infer an unused module binding if no other packaged source
+        # or explicit namespace access could consume it.
+        if not exports:
+            unused.update(call for call, name in assigned.items() if name not in reads)
+        isolated = not (limits or package_has_peers or peer)
+        visitor = _DangerousBuiltinCallVisitor(set(DANGEROUS_BUILTINS), limits=limits, work=work)
+        visitor.package_has_peers = package_has_peers
+        getters = PeerLookups()
+        if peer:
+            visitor.peer_getters = getters
+        visitor.discarded_calls = unused
+        try:
+            visitor.visit(tree)
+        except RecursionError:
+            limits.add(_SEQUENCE_LIMIT_REASON)
+        # In a complete, isolated module the exact getter need not be known
+        # if none of its possible targets can carry a dangerous builtin.
+        if isolated and limits == {_UNRESOLVED_PROPERTY_REASON} and _closed_property_callbacks(tree):
+            limits.remove(_UNRESOLVED_PROPERTY_REASON)
+        if peer and isinstance(tree, ast.Module):
+            member, links = peer
+            dangerous = frozenset(visitor.dangerous_builtins)
+            exported: list[tuple[str, frozenset[str] | None]] = []
+            for name, value in visitor.alias_scopes[0].items():
+                if visitor._builtin_helper_marker_prefix(name) + "getattr" in visitor.builtins_module_aliases[0]:
+                    getters.exports.add(name)
+                if value in dangerous:
+                    exported.append((name, None))
+                if name in visitor.builtins_module_aliases[0]:
+                    # Only seed public slots still bound to the builtin namespace.
+                    exported.append((name, dangerous))
+            if links.record(member, peer_nodes, reads, getters, exported, visitor._reserve_index_work):
+                limits.add(_UNRESOLVED_METHOD_REASON)
+        return visitor.findings
+
+    @staticmethod
     def _dangerous_builtin_calls_in_tree(
         tree: ast.AST, *, limits: set[str] | None = None, probe: bool = False
     ) -> set[str]:
         budgets = _BUILTIN_BUDGETS.get()
         work = None if budgets is None else budgets.probes if probe else budgets.analysis
         visitor = _DangerousBuiltinCallVisitor(set(DANGEROUS_BUILTINS), limits=limits, work=work)
-        class_visitor = _ClassInstanceBuiltinVisitor(visitor)
-        for analysis in (visitor, class_visitor):
-            try:
-                analysis.visit(tree)
-            except RecursionError:
-                if limits is not None:
-                    limits.add(_SEQUENCE_LIMIT_REASON)
-        return visitor.findings | class_visitor.findings
+        try:
+            visitor.visit(tree)
+        except RecursionError:
+            if limits is not None:
+                limits.add(_SEQUENCE_LIMIT_REASON)
+        return visitor.findings
 
     @staticmethod
     def _contextual_dangerous_builtin_sources(data: bytes, *, limits: set[str] | None = None) -> dict[str, str]:
@@ -14311,42 +14674,28 @@ class JITScriptDetector:
             if builtin not in reported_builtins:
                 report_builtin(builtin, code_str)
 
-        if _INFERRED_WRITE_REASON in builtin_limits:
-            findings.append(
-                _embedded_python_analysis_incomplete_finding(
-                    framework=framework,
-                    context=context,
-                    reason=_INFERRED_WRITE_REASON,
-                    message="A dangerous callback may still be reachable after a write through an inferred alias",
+        for reason, message in (
+            (
+                _INFERRED_WRITE_REASON,
+                "A dangerous callback may still be reachable after a write through an inferred alias",
+            ),
+            (_UNRESOLVED_METHOD_REASON, "A method may have used a dangerous callback while its binding changed"),
+            (
+                _UNRESOLVED_PROPERTY_REASON,
+                "Embedded Python analysis could not resolve an attribute read or function metadata",
+            ),
+            (
+                _INDIRECT_GETITEM_REASON,
+                "Embedded Python analysis cannot track indirect __getitem__ reads of nested containers",
+            ),
+            (_SEQUENCE_LIMIT_REASON, "Embedded Python alias analysis exceeded its work or recursion limit"),
+        ):
+            if reason in builtin_limits:
+                findings.append(
+                    _embedded_python_analysis_incomplete_finding(
+                        framework=framework, context=context, reason=reason, message=message
+                    )
                 )
-            )
-        if _UNRESOLVED_PROPERTY_REASON in builtin_limits:
-            findings.append(
-                _embedded_python_analysis_incomplete_finding(
-                    framework=framework,
-                    context=context,
-                    reason=_UNRESOLVED_PROPERTY_REASON,
-                    message="Embedded Python analysis could not resolve an attribute read or function metadata",
-                )
-            )
-        if _INDIRECT_GETITEM_REASON in builtin_limits:
-            findings.append(
-                _embedded_python_analysis_incomplete_finding(
-                    framework=framework,
-                    context=context,
-                    reason=_INDIRECT_GETITEM_REASON,
-                    message="Embedded Python analysis cannot track indirect __getitem__ reads of nested containers",
-                )
-            )
-        if _SEQUENCE_LIMIT_REASON in builtin_limits:
-            findings.append(
-                _embedded_python_analysis_incomplete_finding(
-                    framework=framework,
-                    context=context,
-                    reason=_SEQUENCE_LIMIT_REASON,
-                    message="Embedded Python alias analysis exceeded its work or recursion limit",
-                )
-            )
 
         uncovered_omitted_spans = [
             span for span in omitted_budgeted_spans if not _is_span_inside_parsed_spans(span, parsed_snippet_spans)

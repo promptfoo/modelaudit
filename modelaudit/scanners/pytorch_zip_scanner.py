@@ -39,6 +39,7 @@ from modelaudit_picklescan.zip_reader import open_member
 
 from modelaudit.utils.helpers.model_text import bounded_parsing
 
+from .._package_budget import package_work_scope
 from ..detectors.jit_script import _builtin_work_scope
 from ..detectors.suspicious_symbols import CVE_COMBINED_PATTERNS, SUSPICIOUS_STRING_PATTERNS
 from ..scanner_results import (
@@ -693,6 +694,7 @@ class PyTorchZipScanner(BaseScanner):
 
     @_builtin_work_scope()
     @bounded_parsing
+    @package_work_scope()
     def scan(self, path: str, timeout: float | None = None) -> ScanResult:
         """Scan a PyTorch model file for suspicious code"""
         # Override timeout if provided

@@ -24,6 +24,7 @@ from modelaudit_picklescan.zip_reader import (
 )
 from modelaudit_picklescan.zip_reader import equivalent_name as _equivalent_zip_name
 
+from .._package_budget import PackageImports, package_work_scope
 from ..core_results import mark_operational_scan_error
 from ..utils import is_absolute_archive_path, is_critical_system_path, sanitize_archive_path
 from ..utils.helpers.assets import asset_from_scan_result
@@ -1572,6 +1573,7 @@ class ZipScanner(BaseArchiveScanner):
         result.metadata["file_size"] = os.path.getsize(path)
         return result
 
+    @package_work_scope()
     def scan_archive_members(self, path: str, archive: zipfile.ZipFile | None = None) -> ScanResult:
         """Recursively scan entries of an already validated ZIP container."""
         # Shared archive depth must survive scanner handoffs, while nested ZIP
@@ -1902,6 +1904,20 @@ class ZipScanner(BaseArchiveScanner):
                 result.finish(success=False)
                 return result
 
+            # PackageImporter reads .data/extern_modules below the archive's
+            # first path component. Its Python modules need not neighbor data.pkl.
+            package_roots = {
+                root
+                for info in entries
+                if (root := info.filename.partition("/")[0])
+                and info.filename == f"{root}/.data/extern_modules"
+                and (f"{root}/.data/version" in z.NameToInfo or f"{root}/version" in z.NameToInfo)
+            }
+
+            package_has_peers = bool(package_roots) and sum(info.filename.endswith(".py") for info in entries) > 1
+
+            package_imports = PackageImports() if package_has_peers else None
+
             # Scan each file in the archive
             extracted_uncompressed_size = 0
             for info in extractable_entries:
@@ -2018,9 +2034,18 @@ class ZipScanner(BaseArchiveScanner):
                                 result.merge_member_result(mar_python_result, name)
                                 if not mar_python_result.success:
                                     scan_complete = False
-                        else:
+                        root, _, module_name = name.partition("/")
+                        is_package_module = (
+                            root in package_roots
+                            and module_name.endswith(".py")
+                            and not module_name.startswith(".data/")
+                        )
+                        if not is_mar_python_fallback or is_package_module:
                             scan_archive_member_for_known_risks(
                                 archive_kind="ZIP",
+                                torch_package_module=is_package_module,
+                                package_has_peers=package_has_peers,
+                                package_imports=package_imports,
                                 archive_path=path,
                                 member_name=name,
                                 tmp_path=tmp_path,

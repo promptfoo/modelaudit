@@ -52,6 +52,7 @@ from modelaudit.core import (
 )
 
 from . import __version__
+from ._package_budget import package_work_scope
 from .cache.trusted_config_store import TrustedConfigStore
 from .config import ModelAuditConfig, set_config
 from .config.local_config import find_local_config_for_paths
@@ -3673,7 +3674,7 @@ def scan_command(
     )
 
     # Scan each path with interrupt handling
-    with within_scan_deadline(scan_deadline), interruptible_scan() as interrupt_handler:
+    with within_scan_deadline(scan_deadline), package_work_scope(), interruptible_scan() as interrupt_handler:
         for index, path in enumerate(expanded_paths):
             if not dry_run:
                 remaining = scan_deadline - time.monotonic()
