@@ -47,6 +47,7 @@ from modelaudit.scanner_results import (
     Issue,
     IssueSeverity,
     ScanResult,
+    remaining_scan_timeout,
     within_scan_deadline,
 )
 from modelaudit.scanner_selection import (
@@ -4468,7 +4469,7 @@ class _ScanRun:
                         merge_directory_owner_result(directory_owner_result, dispatched=False)
                     else:
                         owner_config = dict(config)
-                        owner_config["timeout"] = max(1, math.ceil(deadline - time.monotonic()))
+                        owner_config["timeout"] = max(1, remaining_scan_timeout(deadline - time.monotonic(), timeout))
                         owner_scan_started = False
                         owner_scan_returned = False
                         try:
@@ -4837,7 +4838,7 @@ class _ScanRun:
             target_max_total_size = max_total_size
             target_config = config
             if is_dvc_pointer:
-                target_timeout = math.ceil(deadline - time.monotonic())
+                target_timeout = remaining_scan_timeout(deadline - time.monotonic(), timeout)
                 if target_timeout <= 0:
                     self.aggregate_hash_complete = False
                     self.record_dvc_budget_error(path, "timeout", timeout)
@@ -7027,7 +7028,7 @@ def scan_model_streaming(
                 # Build config before skip filtering so bin-first OpenVINO
                 # sidecars can wait for their selected XML owner.
                 scan_config = {
-                    "timeout": math.ceil(deadline - time.monotonic()),
+                    "timeout": remaining_scan_timeout(deadline - time.monotonic(), timeout),
                     **scan_kwargs,
                 }
                 scan_repository_inventory_context = streaming_repository_inventory_context()
@@ -7095,7 +7096,7 @@ def scan_model_streaming(
 
                 # Build config dict for scan_file
                 scan_config = {
-                    "timeout": math.ceil(deadline - time.monotonic()),
+                    "timeout": remaining_scan_timeout(deadline - time.monotonic(), timeout),
                     **scan_kwargs,
                 }
                 if compressed_source_alias is not None:

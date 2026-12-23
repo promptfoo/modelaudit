@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -17,6 +18,11 @@ logger = logging.getLogger("modelaudit.scanners")
 # Keep a nested checkpoint/member scan inside the caller's monotonic budget.
 # Context-local state lets independent scans use their own timeouts.
 SCAN_DEADLINE: ContextVar[float] = ContextVar("scan_deadline", default=float("inf"))
+
+
+def remaining_scan_timeout(remaining: float, timeout: int) -> int:
+    """Round up partial seconds without exceeding the caller's budget."""
+    return min(timeout, math.ceil(remaining))
 
 
 @contextmanager
