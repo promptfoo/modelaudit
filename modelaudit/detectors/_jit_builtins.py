@@ -890,6 +890,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return node.attr
         return None
 
+    def _fresh_instance(self, node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and self._is_class_name(node.func)
+            and not self._has_binding_marker(node.func.id, self._OPAQUE_CLASS_MARKER)
+        )
+
     def _is_class_name(self, node: ast.AST) -> bool:
         return self._class_identity(node) is not None
 
@@ -988,7 +996,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if summary and any(fid in self._method_writes for fid, _ in summary[2]):
                     # A copied slot summary may predate a write through another
                     # alias. Check when selecting, so already saved methods survive.
-                    instance = self._lookup_container_identity(attribute_key[0])
+                    call = self._evaluated_calls[-1].get(node.value)
+                    instance = call.return_identity if call else self._lookup_container_identity(attribute_key[0])
                     markers = self.container_identity_scopes[0]
                     if (
                         f"<escaped-instance:{instance}>" in markers
@@ -4185,7 +4194,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 )
                 if not (isinstance(item, ast.Name) and literal):
                     self.builtins_module_aliases[scope_index].add(self._OPAQUE_CLASS_MARKER)
-            if isinstance(item, ast.Name) and isinstance(expr, ast.Call) and self._plain_instance(expr):
+            if isinstance(item, ast.Name) and self._fresh_instance(expr):
                 self.defined_names[scope_index].add(f"<instance:{item.id}>")
 
     def _splice_sequence(self, owner: ast.expr, bounds: ast.Slice, value: _AssignmentValue | None = None) -> None:
@@ -8013,12 +8022,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _plain_instance(self, owner: ast.AST) -> bool:
         if isinstance(owner, ast.Name):
             return any(f"<instance:{owner.id}>" in self.defined_names[i] for i in self._visible_scope_indexes(owner.id))
-        return (
-            isinstance(owner, ast.Call)
-            and isinstance(owner.func, ast.Name)
-            and self._is_class_name(owner.func)
-            and not self._has_binding_marker(owner.func.id, self._OPAQUE_CLASS_MARKER)
-        )
+        return self._fresh_instance(owner)
 
     def _reflected_method(self, owner: ast.expr, name: str) -> _FunctionAliasSummary | None:
         if not self._plain_instance(owner):
@@ -8255,8 +8259,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     if summary := self._function_summary_for_node(target):
                         if (
                             len(node.args) == 2
-                            and isinstance(node.args[0], ast.Name)
-                            and self._lookup_container_identity(node.args[0].id) in self._instance_identities
+                            and (
+                                self._fresh_instance(target.value)
+                                or (
+                                    isinstance(target.value, ast.Name)
+                                    and self._lookup_container_identity(target.value.id) in self._instance_identities
+                                )
+                            )
                             and isinstance(node.args[1], ast.Constant)
                             and len(summary[2]) == 1
                             and summary[2][0][1]
