@@ -574,10 +574,14 @@ def test_nested_zip_timestamp_can_terminate_persistent_id(truncated: bool) -> No
     assert report.status is ScanStatus.INCONCLUSIVE
     assert report.verdict is SafetyVerdict.MALICIOUS
     assert any(f.rule_code == "PERSISTENT_ID" for f in report.findings)
-    prefix = next(f for f in report.findings if f.details.get("nested_has_execution_opcode"))
-    assert prefix.rule_code == "S213"
+    (prefix,) = [f for f in report.findings if f.rule_code == "S213"]
+    assert prefix.details["nested_has_execution_opcode"] is True
     assert prefix.details["analysis_incomplete"] is True
     assert prefix.details["payload_size"] == len(data)
+    assert "persistent_load" in (prefix.why or "")
+    diagnostic = next(n for n in report.notices if n.code == "nested_pickle_incomplete")
+    assert prefix.details["nested_status"] == diagnostic.details["nested_status"]
+    assert diagnostic.details["nested_notices"]
     assert ("byte limit" in prefix.message) is truncated
     if not truncated:
         assert "ZIP signature also starts a persistent ID" in prefix.message

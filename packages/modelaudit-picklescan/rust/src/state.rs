@@ -201,9 +201,16 @@ const REGEX_FLAG_IGNORECASE: isize = 2;
 const REGEX_FLAG_MULTILINE: isize = 8;
 const REGEX_FLAG_DOTALL: isize = 16;
 
+enum NestedProbe {
+    Complete,
+    Partial,
+    RawExecutionPrefix(usize),
+}
+
 enum NestedFailure {
     DepthLimit,
     Partial {
+        probe: NestedProbe,
         status: ScanStatus,
         errors: Vec<ScanError>,
         notices: Vec<Notice>,
@@ -9318,7 +9325,7 @@ impl<'a> ScanState<'a> {
                         candidate,
                         "raw",
                         position + offset,
-                        true,
+                        NestedProbe::Complete,
                     );
                     if surface_outcome.should_stop_raw_probe_scan() {
                         return;
@@ -9328,7 +9335,12 @@ impl<'a> ScanState<'a> {
                 }
                 _ if complete_only => continue,
                 Err(error) if error.scan_incomplete_prefix => {
-                    self.surface_nested_pickle_findings(probe, "raw", position + offset, false);
+                    self.surface_nested_pickle_findings(
+                        probe,
+                        "raw",
+                        position + offset,
+                        NestedProbe::Partial,
+                    );
                     return;
                 }
                 Ok(None) | Err(_) => {}
@@ -9339,8 +9351,12 @@ impl<'a> ScanState<'a> {
                     || has_binary_pickle_prefix(probe)
                     || protocol0_global_or_inst_prefix_has_import_reference_lines(probe))
             {
-                let outcome =
-                    self.scan_raw_execution_prefix(probe, position + offset, remaining_len);
+                let outcome = self.surface_nested_pickle_findings(
+                    probe,
+                    "raw",
+                    position + offset,
+                    NestedProbe::RawExecutionPrefix(remaining_len),
+                );
                 if probe[0] != b'P' || outcome.depth_limited || outcome.has_critical_finding {
                     return;
                 }
@@ -9483,10 +9499,11 @@ impl<'a> ScanState<'a> {
             {
                 return;
             }
-            self.scan_raw_execution_prefix(
+            self.surface_nested_pickle_findings(
                 &value[offset..],
+                "raw",
                 raw_position.saturating_add(offset),
-                value.len() - offset,
+                NestedProbe::RawExecutionPrefix(value.len() - offset),
             );
             return;
         }
@@ -9623,7 +9640,11 @@ impl<'a> ScanState<'a> {
                     decoded,
                     encoding,
                     position,
-                    !analysis_incomplete,
+                    if analysis_incomplete {
+                        NestedProbe::Partial
+                    } else {
+                        NestedProbe::Complete
+                    },
                 );
             }
         }
@@ -9709,7 +9730,7 @@ impl<'a> ScanState<'a> {
             )
         };
         if outcome.promote_complete_payload(has_execution) {
-            self.add_nested_payload_finding(encoding, position, message, details);
+            self.add_finding(self.nested_payload_finding(encoding, position, message, details));
         } else {
             self.add_notice(Notice {
                 message: message.to_string(),
@@ -9721,30 +9742,36 @@ impl<'a> ScanState<'a> {
         }
     }
 
-    fn scan_raw_execution_prefix(
+    fn record_raw_execution_prefix(
         &mut self,
         probe: &[u8],
         position: usize,
         remaining_len: usize,
-    ) -> NestedSurfaceOutcome {
-        let outcome = self.surface_nested_pickle_findings(probe, "raw", position, false);
-        if !outcome.depth_limited {
-            let message = if probe.len() < remaining_len {
-                RAW_NESTED_LIMIT_MESSAGE
-            } else if probe.starts_with(b"PK\x03\x04")
-                || probe.starts_with(b"PK\x01\x02")
-                || probe.starts_with(b"PK\x05\x06")
-            {
-                // has_execution_opcode rejects invalid leading PERSID operands.
-                "ZIP signature also starts a persistent ID in an incomplete nested pickle"
-            } else {
-                "Incomplete nested pickle contains an execution opcode"
-            };
-            let mut details = self.nested_payload_details("raw", remaining_len, true);
-            details.push(("nested_has_execution_opcode", DetailValue::Bool(true)));
-            self.add_nested_payload_finding("raw", position, message, details);
+        status: ScanStatus,
+    ) {
+        let message = if probe.len() < remaining_len {
+            RAW_NESTED_LIMIT_MESSAGE
+        } else if probe.starts_with(b"PK\x03\x04")
+            || probe.starts_with(b"PK\x01\x02")
+            || probe.starts_with(b"PK\x05\x06")
+        {
+            "ZIP signature also starts a persistent ID in an incomplete nested pickle"
+        } else {
+            "Incomplete nested pickle contains an execution opcode"
+        };
+        let mut details = self.nested_payload_details("raw", remaining_len, true);
+        details.push(("nested_has_execution_opcode", DetailValue::Bool(true)));
+        if !status.is_complete() {
+            details.push(text_field("nested_encoding", Some("raw")));
+            details.push(text_field("nested_status", Some(status.as_str())));
         }
-        outcome
+        let mut finding = self.nested_payload_finding("raw", position, message, details);
+        finding.why = Some(if probe.first() == Some(&b'P') {
+            "If unpickled, these bytes can invoke a loader's persistent_load callback before parsing fails."
+        } else {
+            "A pickle loader can execute opcodes even if it cannot finish loading the stream."
+        });
+        self.add_finding(finding);
     }
 
     fn record_oversized_nested_payload(
@@ -9769,7 +9796,7 @@ impl<'a> ScanState<'a> {
         let details = self.nested_payload_details(encoding, size, true);
         let mut finding_details = details.clone();
         finding_details.push(("nested_has_execution_opcode", DetailValue::Bool(false)));
-        self.add_nested_payload_finding(encoding, position, message, finding_details);
+        self.add_finding(self.nested_payload_finding(encoding, position, message, finding_details));
         self.status.mark_inconclusive_if_complete();
         self.add_notice(Notice {
             message: notice.to_string(),
@@ -9780,14 +9807,14 @@ impl<'a> ScanState<'a> {
         });
     }
 
-    fn add_nested_payload_finding(
-        &mut self,
+    fn nested_payload_finding(
+        &self,
         encoding: &'static str,
         position: usize,
         message: &'static str,
         details: Vec<Detail>,
-    ) {
-        self.add_finding(Finding {
+    ) -> Finding {
+        Finding {
             message: message.to_string(),
             severity: "critical",
             location: Some(format!("{} (pos {})", self.source, position)),
@@ -9798,7 +9825,7 @@ impl<'a> ScanState<'a> {
             } else {
                 "Encoded nested pickle payloads can hide deserialization gadgets inside apparently inert metadata strings."
             }),
-        });
+        }
     }
 
     fn record_global_ref(&mut self, reference: &GlobalRef, op_name: &'static str) {
@@ -10861,8 +10888,9 @@ impl<'a> ScanState<'a> {
         payload: &[u8],
         encoding: &'static str,
         position: usize,
-        complete_payload: bool,
+        probe: NestedProbe,
     ) -> NestedSurfaceOutcome {
+        let complete_payload = matches!(probe, NestedProbe::Complete);
         let nested_source = format!(
             "{} (nested {} pickle at pos {})",
             self.source, encoding, position
@@ -10933,6 +10961,9 @@ impl<'a> ScanState<'a> {
             });
         }
 
+        if let NestedProbe::RawExecutionPrefix(size) = probe {
+            self.record_raw_execution_prefix(payload, position, size, nested_scan.status);
+        }
         if incomplete {
             self.record_incomplete_nested_scan(
                 encoding,
@@ -10941,6 +10972,7 @@ impl<'a> ScanState<'a> {
                     status: nested_scan.status,
                     errors: nested_scan.errors,
                     notices: nested_scan.notices,
+                    probe,
                 },
             );
         }
@@ -10964,13 +10996,16 @@ impl<'a> ScanState<'a> {
     ) {
         self.status.mark_inconclusive_if_complete();
         let depth_limited = matches!(failure, NestedFailure::DepthLimit);
-        let (status, errors, notices, why) = match failure {
+        let (status, errors, notices, finding_reason) = match failure {
             NestedFailure::DepthLimit => (
                 ScanStatus::Inconclusive, Vec::new(), Vec::new(),
-                "Incomplete nested pickle analysis is treated as unsafe because depth-limited nested payloads can hide deserialization gadgets.",
+                Some("Incomplete nested pickle analysis is treated as unsafe because depth-limited nested payloads can hide deserialization gadgets."),
             ),
-            NestedFailure::Partial { status, errors, notices } => (status, errors, notices,
-                "Incomplete nested pickle analysis is treated as unsafe because truncated or budget-limited nested payloads can hide deserialization gadgets.",
+            NestedFailure::Partial { status, errors, notices, probe } => (status, errors, notices,
+                // Raw execution prefixes already report a critical finding with the failure status.
+                (!matches!(probe, NestedProbe::RawExecutionPrefix(_))).then_some(
+                    "Incomplete nested pickle analysis is treated as unsafe because truncated or budget-limited nested payloads can hide deserialization gadgets.",
+                ),
             ),
         };
         let mut details = vec![
@@ -10989,14 +11024,16 @@ impl<'a> ScanState<'a> {
         }
         details.push(("analysis_incomplete", DetailValue::Bool(true)));
         let message = "Nested pickle analysis did not complete";
-        self.add_finding(Finding {
-            message: message.to_owned(),
-            severity: "critical",
-            location: Some(source.clone()),
-            rule_code: Some(nested_rule_code_for_encoding(encoding)),
-            details: details.clone(),
-            why: Some(why),
-        });
+        if let Some(why) = finding_reason {
+            self.add_finding(Finding {
+                message: message.to_owned(),
+                severity: "critical",
+                location: Some(source.clone()),
+                rule_code: Some(nested_rule_code_for_encoding(encoding)),
+                details: details.clone(),
+                why: Some(why),
+            });
+        }
 
         let diagnostics = [
             (
@@ -12063,10 +12100,10 @@ mod tests {
             b"\x80\x04cstring\nTemplate.substitute\ncstring\nTemplate\n\x8c\x05plain\x85R}\x86R.";
         let mut scan = run_test_scan("template-outer.pkl", direct, &options);
         assert!(scan.template_execution_is_complete());
-        scan.surface_nested_pickle_findings(b"\x80\x04N.", "raw", 0, true);
+        scan.surface_nested_pickle_findings(b"\x80\x04N.", "raw", 0, NestedProbe::Complete);
         assert!(scan.template_execution_is_complete());
         let nested = b"\x80\x04cfunctools\npartial\ncstring\nTemplate.substitute\n\x85R.";
-        scan.surface_nested_pickle_findings(nested, "raw", 0, true);
+        scan.surface_nested_pickle_findings(nested, "raw", 0, NestedProbe::Complete);
         assert!(scan.template_execution_may_be_unmodeled);
         assert!(!scan.template_execution_is_complete());
 
@@ -12074,7 +12111,8 @@ mod tests {
         limited_options.max_nested_depth = 0;
         let mut limited = run_test_scan("template-depth.pkl", direct, &limited_options);
         assert!(limited.template_execution_is_complete());
-        let outcome = limited.surface_nested_pickle_findings(b"\x80\x04N.", "raw", 0, true);
+        let outcome =
+            limited.surface_nested_pickle_findings(b"\x80\x04N.", "raw", 0, NestedProbe::Complete);
         assert!(outcome.incomplete);
         assert!(has_notice_code(&limited, "nested_pickle_incomplete"));
         assert!(!limited.template_execution_is_complete());
