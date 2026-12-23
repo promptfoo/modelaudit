@@ -65,11 +65,12 @@ def test_class_snippets_keep_module_bindings(prefix: str, after: str, risk: bool
 
 
 @pytest.mark.parametrize("restore", [True, False])
-def test_class_snippets_check_shadow_at_invocation(restore: bool) -> None:
+@pytest.mark.parametrize("call", ["getattr(Box(),'run')()", "vars(Box)['run'](Box())"])
+def test_class_snippets_check_shadow_at_invocation(restore: bool, call: str) -> None:
     source = (
         "eval=len\nclass Box:\n    def run(self): return eval('1+1')\ndel eval\n"
         + ("eval=len\n" if restore else "")
-        + "answer=getattr(Box(),'run')()\neval=len"
+        + f"answer={call}\neval=len"
     )
     findings = JITScriptDetector().scan_model(source.encode(), "pytorch", "model.pt")
     assert any(f.severity == "CRITICAL" for f in findings) != restore

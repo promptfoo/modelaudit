@@ -493,7 +493,7 @@ def _stable_class_shadow(data: bytes) -> bool:
     if not isinstance(tree, ast.Module) or len(tree.body) < 3:
         return False
     helpers = {"len", "str", "int", "bool"}
-    protected = helpers | {"getattr"}
+    protected = helpers | {"getattr", "vars"}
     bound: set[str] = set()
     reads: set[str] = set()
     cls = None
@@ -512,7 +512,7 @@ def _stable_class_shadow(data: bytes) -> bool:
                     bound.add(name)
             case ast.Delete(targets=[ast.Name(id=name)]) if name in bound:
                 bound.remove(name)
-            case ast.ClassDef() if cls is None and bound:
+            case ast.ClassDef(bases=[], keywords=[], decorator_list=[]) if cls is None and bound:
                 cls = stmt
                 for node in ast.walk(cls):
                     if isinstance(node, ast.FunctionDef):
@@ -552,15 +552,25 @@ def _stable_class_shadow(data: bytes) -> bool:
                             return False
                 protected.add(name)
                 wrappers.add(name)
-            case (
-                ast.Expr(value=ast.Call(func=ast.Name(id=func), args=[], keywords=[]))
-                | ast.Assign(targets=[ast.Name()], value=ast.Call(func=ast.Name(id=func), args=[], keywords=[]))
-            ) if func in wrappers and reads <= bound:
+            case ast.Expr(value=expr) | ast.Assign(targets=[ast.Name()], value=expr) if cls and reads <= bound:
+                match expr:
+                    case ast.Call(func=ast.Name(id=func), args=[], keywords=[]) if func in wrappers:
+                        pass
+                    case ast.Call(
+                        func=ast.Subscript(
+                            value=ast.Call(func=ast.Name(id="vars"), args=[ast.Name(id=owner)], keywords=[]),
+                            slice=ast.Constant(value=str()),
+                        ),
+                        args=[ast.Call(func=ast.Name(id=instance), args=[], keywords=[])],
+                        keywords=[],
+                    ) if owner == instance == cls.name:
+                        pass
+                    case _:
+                        if _fresh_instance_method(cls, stmt) is None:
+                            return False
                 called = True
             case _:
-                if cls is None or not reads <= bound or _fresh_instance_method(cls, stmt) is None:
-                    return False
-                called = True
+                return False
     return called and reads <= bound
 
 
