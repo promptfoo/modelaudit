@@ -4534,6 +4534,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         ) = state.copy()
         self._sync_argument_contents()
 
+    def _retain_builtin_fallbacks(self, skipped: _BuiltinAliasState, applied: _BuiltinAliasState) -> None:
+        # Without a module shadow, the skipped path still sees the builtin.
+        for name in self.dangerous_builtins & applied.aliases[0].keys():
+            skipped.aliases[0].setdefault(name, name)
+
     def _merge_alias_state_variants(self, original: _BuiltinAliasState, variants: list[_BuiltinAliasState]) -> None:
         def first_alias(*aliases: str | None) -> str | None:
             for alias in aliases:
@@ -4950,7 +4955,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.visit(node.value)
             self._bind_targets_from_value((node.target,), node.value)
         else:
-            self._bind_target(node.target, None)
+            self.visit(node.target)
+        if self.scope_kinds[-1] in {"module", "class"} and not self.deferred_annotations:
+            # Eager annotations run after the store. Lazy annotations can
+            # leave the same callback untouched until a later read.
+            self._visit_optional(node.annotation)
 
     def _extend_sequence(self, target: ast.AST, value: ast.AST) -> bool:
         if not isinstance(target, ast.Name):
@@ -5833,6 +5842,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 variants.append(self._snapshot_alias_state())
         if original is not None and variants:
             if optional or len(variants) < len(functions):
+                for variant in variants:
+                    self._retain_builtin_fallbacks(original, variant)
                 variants.append(original)
             self._merge_alias_state_variants(original, variants)
 
@@ -6682,6 +6693,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 body_terminal = visit_result
                 break
         body_state = self._snapshot_alias_state()
+        if isinstance(body_terminal, ast.Raise) and node.handlers:
+            # The exception or cause can write callbacks before control
+            # reaches a handler. Operand evaluation can itself fail early.
+            before, args = handler_entry_states[-1]
+            if before != body_state and self._reserve_index_work(before.size() + body_state.size()):
+                self._retain_builtin_fallbacks(before, body_state)
+                self._merge_alias_state_variants(before, [before, body_state])
+                handler_entry_states[-1] = self._snapshot_alias_state(), args
         variants = []
         if body_terminal is None:
             orelse_terminal = self._visit_statements(node.orelse)
@@ -8062,10 +8081,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return True
         skipped = state.copy()
         handled = self._mutate_namespace(node, func)
-        # Without a module shadow, the skipped path still sees the builtin.
-        for name in self.dangerous_builtins & self.alias_scopes[0].keys():
-            skipped.aliases[0].setdefault(name, name)
-        self._merge_alias_state_variants(skipped, [skipped, self._alias_state()])
+        applied = self._alias_state()
+        self._retain_builtin_fallbacks(skipped, applied)
+        self._merge_alias_state_variants(skipped, [skipped, applied])
         return handled
 
     def _mutate_namespace(self, node: ast.Call, func: ast.Attribute) -> bool:

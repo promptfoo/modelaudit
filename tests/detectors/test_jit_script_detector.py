@@ -10780,6 +10780,36 @@ class TestJITScriptDetector:
         assert _analyze_aliases(source.replace("INITIAL", "len").replace("VALUE", "eval")) == ({"eval"}, set())
         assert _analyze_aliases(source.replace("INITIAL", "eval").replace("VALUE", "len")) == (set(), set())
 
+    @pytest.mark.parametrize("marker", ["cb: change()", "class C: marker: change() = 1"])
+    def test_variable_annotation_may_write_a_live_getter_global(self, marker: str) -> None:
+        source = (
+            "cb = len\nclass Box:\n @property\n def child(self): return cb\n"
+            f"def change(): global cb; cb = eval\n{marker}\nBox().child('1+1')"
+        )
+        assert _analyze_aliases(source) == ({"eval"}, set())
+        assert _analyze_aliases(source.replace("cb = eval", "cb = len")) == (set(), set())
+        assert _analyze_aliases("from __future__ import annotations\n" + source) == (set(), set())
+        assert _analyze_aliases(source.replace(marker, "def f(): marker: change()\nf()")) == (set(), set())
+
+    @pytest.mark.parametrize("operand", ["change()", "ValueError from change()"])
+    def test_raise_operands_can_write_a_handler_getter_global(self, operand: str) -> None:
+        source = (
+            "cb = len\nclass Box:\n @property\n def child(self): return cb\n"
+            "def change(): global cb; cb = eval; return 1\n"
+            f"try: raise {operand}\nexcept TypeError: Box().child('1+1')"
+        )
+        assert _analyze_aliases(source) == ({"eval"}, set())
+        assert _analyze_aliases(source.replace("cb = eval", "cb = len")) == (set(), set())
+
+    @pytest.mark.parametrize("effect", ["marker: change(0)", "try: raise change(1/0)\nexcept ZeroDivisionError: pass"])
+    def test_skipped_writer_cannot_shadow_a_live_getter_builtin(self, effect: str) -> None:
+        source = (
+            "class Box:\n @property\n def child(self): return eval\n"
+            f"def change(_): global eval; eval = len\n{effect}\nBox().child('1+1')"
+        )
+        assert _analyze_aliases(source) == ({"eval"}, set())
+        assert _analyze_aliases("eval = len\n" + source) == (set(), set())
+
     def test_free_container_and_replacement_use_same_scope(self) -> None:
         source = "q=[eval];value=CB\ndef change():q[0]=value\ndef f(q,value):change()\nf([len],len)\nq[0]('1')"
         assert _analyze_aliases(source.replace("CB", "eval")) == ({"eval"}, set())
