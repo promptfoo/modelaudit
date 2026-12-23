@@ -6490,6 +6490,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 nested.update(arg.arg for arg in ast.iter_child_nodes(node.args) if isinstance(arg, ast.arg))
                 inner = set(body)
                 stack.extend((child, nested if child in inner else local) for child in ast.iter_child_nodes(node))
+            elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                bindings = _ScopeBindings(gen.target for gen in node.generators)
+                if not self._reserve_index_work(len(local) + len(bindings.local_names)):
+                    return
+                nested = local | bindings.local_names
+                # Python evaluates only the first iterable in the enclosing scope.
+                first = node.generators[0]
+                stack.extend((child, nested) for child in ast.iter_child_nodes(node) if child is not first)
+                stack.extend((child, local if child is first.iter else nested) for child in ast.iter_child_nodes(first))
             else:
                 # A nested class can redirect lookups through its namespace.
                 if isinstance(node, ast.ClassDef):

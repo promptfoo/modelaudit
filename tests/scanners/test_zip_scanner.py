@@ -4450,6 +4450,26 @@ def test_torch_package_nested_reflection_bypasses_shadowing(lookup: str) -> None
     assert any(call.name == "eval" for call in calls) or "jit_unresolved_method" in limits
 
 
+@pytest.mark.parametrize(
+    "result",
+    [
+        "[cb('1') for cb in INPUT]",
+        "{cb('1') for cb in INPUT}",
+        "{0:cb('1') for cb in INPUT}",
+        "list(cb('1') for cb in INPUT)",
+    ],
+)
+def test_torch_package_comprehension_keeps_the_outer_iterable(result: str) -> None:
+    source = (
+        f"cb=len\nclass C:\n def run(self):return {result}\n"
+        "from builtins import eval as cb\nanswer=[C()][0].run()\ncb=len"
+    )
+    _assert_package_calls(source.replace("INPUT", "[len]"), set())
+    limits: set[str] = set()
+    calls = high_risk_python_calls_in_source(source.replace("INPUT", "[cb]").encode(), builtin_limits=limits)
+    assert any(call.name == "eval" for call in calls) or "jit_unresolved_method" in limits
+
+
 def test_torch_package_nested_global_bypasses_method_local() -> None:
     source = (
         "callback=len\nclass C:\n def run(self):\n  callback=len\n"
