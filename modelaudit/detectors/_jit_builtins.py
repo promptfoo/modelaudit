@@ -36,6 +36,7 @@ _InstanceSlots = dict[tuple[str, ...], tuple[int, _ContainerAliases]]
 _ArgumentPath = tuple[object, ...]
 _ContainerValue = TypeVar("_ContainerValue")
 _ScopeKey = TypeVar("_ScopeKey")
+_Method = ast.FunctionDef | ast.AsyncFunctionDef
 _BUILTINS_MODULE_NAMES = frozenset({"builtins", "__builtin__", "__builtins__"})
 _PYTHON_BUILTIN_NAMES = frozenset(dir(builtins))
 _AMBIGUOUS_CLASS = -1
@@ -398,6 +399,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.attribute_container_names: list[set[str]] = [set()]
         self.attribute_function_names: list[set[str]] = [set()]
         self.scope_kinds = ["module"]
+        self._module_methods: set[_Method] = set()
+        self._method_scopes = [0]
         self.global_name_scopes: list[set[str]] = [set()]
         self.next_container_identity = 1
         self.mutable_sequence_identities: set[int] = set()
@@ -442,6 +445,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.attribute_container_names.append(set())
         self.attribute_function_names.append(set())
         self.scope_kinds.append(kind)
+        self._method_scopes.append(self._method_scopes[-1])
         self.global_name_scopes.append(set())
 
     def _push_function_scope(
@@ -457,6 +461,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             evaluated = self._call_arguments(call)
         bindings = _ScopeBindings([node.body] if isinstance(node, ast.Lambda) else node.body)
         self._push_scope(kind="function")
+        if node in self._module_methods:
+            self._method_scopes[-1] = len(self.scope_kinds) - 1
+        elif call is not None:
+            # A callback can close over the caller of the method.
+            self._method_scopes[-1] = 0
         self.global_name_scopes[-1].update(bindings.global_names)
         for name in bindings.local_names:
             self._bind_name(name, None, defined=False)
@@ -492,6 +501,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return bindings.nonlocal_names
 
     def _pop_scope(self) -> None:
+        self._method_scopes.pop()
         self._evaluated_callables.pop()
         self._evaluated_calls.pop()
         self.alias_scopes.pop()
@@ -516,6 +526,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if name is None:
                 yield index
             elif name in self.alias_scopes[index]:
+                # Pending global writes and synthetic attribute bindings can
+                # live in the caller's frame even for a module-level object.
+                if (
+                    0 < index < self._method_scopes[-1]
+                    and name not in self.global_name_scopes[index]
+                    and not name.startswith((self._ATTRIBUTE_FUNCTION_MARKER, self._ATTRIBUTE_CONTAINER_MARKER))
+                ):
+                    continue
                 yield index
                 return
 
@@ -4585,6 +4603,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.visit(annotation)
         default_bindings = self._argument_default_bindings(node.args, defining=True)
         self._bind_name(node.name, None)
+        if self.scope_kinds[-1] == "class" and "function" not in self.scope_kinds:
+            self._module_methods.add(node)
         nonlocal_names = self._push_function_scope(node, default_bindings)
         self._start_definition()
         self.return_binding_stack.append([])

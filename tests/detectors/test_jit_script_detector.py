@@ -10307,6 +10307,17 @@ class TestJITScriptDetector:
         )
         assert "eval" in _analyze_aliases(source)[0]
 
+    @pytest.mark.parametrize(
+        "caller",
+        ["def run(cb):return Box().child('0')\nrun(LOCAL)", "def run():cb=LOCAL;return Box().child('0')\nrun()"],
+    )
+    def test_module_property_skips_caller_shadows(self, caller: str) -> None:
+        for outer, inner in (("eval", "len"), ("len", "eval")):
+            source = f"cb={outer}\nclass Box:\n @property\n def child(self):return cb\n" + caller.replace(
+                "LOCAL", inner
+            )
+            assert _analyze_aliases(source) == ({"eval"} if outer == "eval" else set(), set())
+
     def test_scalar_descriptor_distinguishes_metadata_and_getter_changes(self) -> None:
         setup = (
             "class Descriptor:\n    def __init__(self, fn): pass\n"
