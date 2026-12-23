@@ -672,7 +672,9 @@ def test_scan_bytes_bounds_strict_base64_junk_runtime() -> None:
     report = scan_bytes(
         pickle.dumps(payload, protocol=5),
         source="bounded-strict-base64-junk.pkl",
-        options=ScanOptions(timeout_s=0.05),
+        # The timeout includes Python finalization. Use the same one-second
+        # bound as the wall-clock assertion for this complete, clean control.
+        options=ScanOptions(timeout_s=1.0),
     )
     elapsed = time.monotonic() - started
 

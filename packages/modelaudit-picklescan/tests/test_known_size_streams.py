@@ -159,7 +159,7 @@ def test_scan_file_uses_open_descriptor_size_after_path_replacement(
         SystemCommandPayload("echo pwned", lambda: os.system), protocol=4
     )
     payload_path.write_bytes(benign_prefix)
-    original_open = Path.open
+    original_open = package_api._open_scan_file
     replaced = False
 
     def replace_before_open(self: Path, *args: Any, **kwargs: Any) -> Any:
@@ -169,7 +169,7 @@ def test_scan_file_uses_open_descriptor_size_after_path_replacement(
             payload_path.write_bytes(replacement_payload)
         return original_open(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", replace_before_open)
+    monkeypatch.setattr(package_api, "_open_scan_file", replace_before_open)
 
     report = scan_file(payload_path)
 
@@ -269,3 +269,69 @@ def test_partial_malicious_prefix_distinguishes_early_eof_from_cap(early_eof: bo
         assert report.errors == ()
         assert report.notices[-1].code == "known_stream_truncated"
         assert report.notices[-1].details["max_known_stream_read_bytes"] == limit
+
+
+@pytest.mark.parametrize("size", [None, 2])
+def test_read_timeout_is_not_a_byte_limit(size: int | None) -> None:
+    report = PickleScanner(options=ScanOptions(timeout_s=1e-9)).scan_stream(io.BytesIO(b"N."), size=size)
+    codes = {n.code for n in report.notices}
+    assert report.status == ScanStatus.INCONCLUSIVE
+    assert "timeout" in codes
+    assert not codes.intersection({"unbounded_stream_truncated", "known_stream_truncated"})
+
+
+def test_named_pipe_replacement_never_blocks_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mkfifo = getattr(os, "mkfifo", None)
+    if mkfifo is None:
+        pytest.skip("requires POSIX named pipes")
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    path = tmp_path / "sample.pkl"
+    path.write_bytes(b"N.")
+    assert scan_file(path).is_clean
+    original = os.open
+
+    def replace(target: Path, flags: int) -> int:
+        assert target == path
+        assert flags & nonblock
+        path.unlink()
+        mkfifo(path)
+        return original(target, flags)
+
+    with monkeypatch.context() as swapped:
+        swapped.setattr(os, "open", replace)
+        r = scan_file(path)
+    assert not r.is_clean and r.status != ScanStatus.COMPLETE
+    assert not scan_file(path).is_clean
+
+
+def test_deflate_final_block_can_be_in_the_next_input_chunk() -> None:
+    import io
+    import struct
+    import zlib
+
+    from modelaudit_picklescan.zip_reader import open_member
+
+    payload = b"x" * 4091
+    compressed = b"\x00" + struct.pack("<HH", len(payload), 0xFFFF - len(payload)) + payload + b"\x03\x00"
+    # Store a real multi-block raw DEFLATE stream. Patch only the method,
+    # output CRC and output length on both otherwise valid ZIP headers.
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as out:
+        out.writestr("a", compressed)
+    raw = bytearray(stream.getvalue())
+    cd = raw.index(b"PK\x01\x02")
+    for method, crc, size in ((8, 14, 22), (cd + 10, cd + 16, cd + 24)):
+        struct.pack_into("<H", raw, method, zipfile.ZIP_DEFLATED)
+        struct.pack_into("<I", raw, crc, zlib.crc32(payload))
+        struct.pack_into("<I", raw, size, len(payload))
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive, open_member(archive, archive.infolist()[0]) as member:
+        assert member.read(4091) == payload
+
+
+def test_empty_deflate_checks_multiblock_and_trailing_bytes() -> None:
+    from modelaudit_picklescan.zip_reader import valid_empty_deflate
+
+    value = b"\0\0\0\xff\xff\x01\0\0\xff\xff"
+    assert valid_empty_deflate(io.BytesIO(value), len(value))
+    for bad in [value + b"x", value[:-1], b"\x01\x01\0\xfe\xffx"]:
+        assert not valid_empty_deflate(io.BytesIO(bad), len(bad))

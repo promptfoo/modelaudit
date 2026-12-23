@@ -3406,14 +3406,15 @@ def test_scan_file_bounds_expanded_probes_for_complete_proto_prefixes(
     _assert_critical_system_finding(expanded)
 
 
+@pytest.mark.parametrize("prefix", [b"N." * 32, b"N.  " * 16, b"I12\n.   " * 8])
 def test_trusted_scalar_prefix_keeps_priority_when_members_compete_for_probe_bytes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: bytes
 ) -> None:
     # A small window lets the ordinary short probe recognize the entire scalar run.
     monkeypatch.setattr(package_api, "_TRUSTED_STORAGE_PICKLE_PROBE_BYTES", 64)
     monkeypatch.setattr(package_api, "_MAX_PYTORCH_ZIP_PICKLE_DISCOVERY_PROBE_BYTES", 512)
     archive_path = tmp_path / "model.pt"
-    blob = (b"N." * 32) + b"cposix\nsystem\n(S'echo hidden'\ntR."
+    blob = prefix + b"cposix\nsystem\n(S'echo hidden'\ntR."
     _write_float_storage_zip(archive_path, blob + b" " * (-len(blob) % 4))
     with zipfile.ZipFile(archive_path, "a") as archive:
         archive.writestr("archive/extra", b"N" * 512)
@@ -6576,7 +6577,7 @@ def test_scan_file_scans_punctuation_base64_nested_pickle_literal(
 
 
 def test_raw_nested_literal_candidates_fail_closed_after_budget(monkeypatch: pytest.MonkeyPatch) -> None:
-    no_security_opcode = create_autospec(lambda _candidate: False, return_value=False)
+    no_security_opcode = create_autospec(lambda _candidate, probe: False, return_value=False)
 
     monkeypatch.setattr(package_api, "_has_security_relevant_pickle_opcode", no_security_opcode)
 
@@ -6619,7 +6620,7 @@ def test_nested_candidate_fallback_preserves_origin(suffix: bytes, raw: bool, de
 def test_raw_nested_structural_fallback_bounds_binary_opcode_candidates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    no_binary_signal = create_autospec(lambda _candidate, *, candidate_is_prefix: False, return_value=False)
+    no_binary_signal = create_autospec(lambda _candidate, *, candidate_is_prefix, probe: False, return_value=False)
 
     monkeypatch.setattr(package_api, "_raw_nested_binary_candidate_should_scan", no_binary_signal)
 
@@ -7957,49 +7958,16 @@ def test_scan_file_scans_pytorch_zip_member_partial_bytes_on_short_read(
     tmp_path: Path,
 ) -> None:
     archive_path = tmp_path / "short-read.pt"
-    archive_path.write_bytes(b"fake zip placeholder")
     payload = pickle.dumps(MaliciousPayload(), protocol=4)
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("data.pkl", payload + bytes(8))
+        archive.writestr("version", b"3\n")
 
-    data_entry = zipfile.ZipInfo("data.pkl")
-    data_entry.file_size = len(payload) + 8
-    version_entry = zipfile.ZipInfo("version")
-    version_entry.file_size = 2
+    def short_read(archive: zipfile.ZipFile, entry: zipfile.ZipInfo, mode: str) -> io.BytesIO:
+        return io.BytesIO(payload if entry.filename == "data.pkl" else b"3\n")
 
-    class ShortReadArchive:
-        def __init__(self, path: Path, mode: str) -> None:
-            self.path = path
-            self.mode = mode
-
-        def __enter__(self) -> ShortReadArchive:
-            return self
-
-        def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
-            return None
-
-        def infolist(self) -> list[zipfile.ZipInfo]:
-            return [data_entry, version_entry]
-
-        def open(
-            self,
-            name: str | zipfile.ZipInfo,
-            mode: str = "r",
-            pwd: bytes | None = None,
-            *,
-            force_zip64: bool = False,
-        ) -> io.BytesIO:
-            del mode, pwd, force_zip64
-            member_name = name.filename if isinstance(name, zipfile.ZipInfo) else name
-            if member_name == "data.pkl":
-                return io.BytesIO(payload)
-            return io.BytesIO(b"3\n")
-
-    monkeypatch.setattr(package_api.zipfile, "ZipFile", ShortReadArchive)
-
-    report = PickleScanner()._scan_pytorch_zip_file(
-        archive_path,
-        source=str(archive_path),
-        size=archive_path.stat().st_size,
-    )
+    monkeypatch.setattr(zipfile.ZipFile, "open", short_read)
+    report = scan_file(archive_path)
 
     assert report is not None
     _assert_report_state(report, ScanStatus.ERROR, SafetyVerdict.MALICIOUS)
@@ -16202,11 +16170,12 @@ def test_literal_raw_nested_extension_scan_shares_candidate_budget(monkeypatch: 
         _candidate: bytes,
         parse_budget_remaining: list[int],
         *,
+        probe: package_api._NestedProbe,
         fail_closed_on_unknown_after_extension: bool = False,
     ) -> bool:
         assert fail_closed_on_unknown_after_extension is True
         remaining_budget_seen.append(parse_budget_remaining[0])
-        package_api._consume_raw_nested_structural_parse_budget(parse_budget_remaining)
+        package_api._consume_raw_nested_structural_parse_budget(parse_budget_remaining, probe=probe)
         return False
 
     monkeypatch.setattr(package_api, "_raw_nested_extension_opcode_candidate_has_structural_signal", no_signal)
@@ -16729,19 +16698,37 @@ def _assert_report_state(report: PickleReport, status: ScanStatus, verdict: Safe
     assert report.verdict == verdict
 
 
-def test_concatenated_storage_streams_are_split_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    original = package_api._complete_pickle_stream_payloads
-    sizes: list[int] = []
+def test_concatenated_storage_streams_decode_each_paid_opcode_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    import pickletools
 
-    def split(payload: bytes) -> list[tuple[int, bytes]] | None:
-        sizes.append(len(payload))
-        return original(payload)
+    original = pickletools.genops
+    positions: list[int | None] = []
 
-    monkeypatch.setattr(package_api, "_complete_pickle_stream_payloads", split)
-    budget = [16]
-    parsed = package_api._pytorch_storage_keys_from_pickle_bytes(b"N." * 8, opcode_budget_remaining=budget)
-    assert parsed.parse_complete and budget == [0]
-    assert sizes == [16]
+    def counted(stream: Any) -> collections.abc.Iterator[tuple[pickletools.OpcodeInfo, Any, int | None]]:
+        for item in original(stream):
+            positions.append(item[2])
+            yield item
+
+    monkeypatch.setattr(pickletools, "genops", counted)
+    payload = b"N." * 8
+    with pytest.raises(package_api._PytorchZipDeadlineExceeded):
+        package_api._pytorch_storage_keys_from_pickle_bytes(payload, deadline=0)
+    assert not positions
+    for limit in (0, 2, 15, 16):
+        positions.clear()
+        budget = [limit]
+        parsed = package_api._pytorch_storage_keys_from_pickle_bytes(payload, opcode_budget_remaining=budget)
+        assert parsed.parse_complete is (limit == 16)
+        assert positions == list(range(limit))
+        assert budget == [0]
+
+
+def test_pid_discovered_before_budget_exhaustion_remains_unverified() -> None:
+    first = _pytorch_storage_persistent_id_payload("0")
+    parsed = package_api._pytorch_storage_keys_from_pickle_bytes(first + b"N.", opcode_budget_remaining=[12])
+    assert not parsed.parse_complete
+    assert not parsed.referenced_keys
+    assert parsed.unverified_keys == {"0"}
 
 
 @pytest.mark.parametrize("conflict", [False, True])

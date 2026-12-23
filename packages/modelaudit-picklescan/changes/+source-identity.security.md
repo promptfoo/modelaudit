@@ -1,0 +1,1 @@
+Check companion precedence and timestamp-dependent bytecode, reject non-regular input paths, bound qualified names and retain reached callbacks during analysis of regular expressions and mutable binary data.
