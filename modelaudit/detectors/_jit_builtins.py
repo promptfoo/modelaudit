@@ -355,6 +355,12 @@ def _fresh_instance_method(cls: ast.ClassDef, stmt: ast.stmt) -> str | None:
             match call.func:
                 case ast.Attribute(value=ast.Call(func=ast.Name(id=name), args=[], keywords=[]), attr=method):
                     return method if name == cls.name else None
+                case ast.Call(
+                    func=ast.Name(id="getattr"),
+                    args=[ast.Call(func=ast.Name(id=name), args=[], keywords=[]), ast.Constant(value=str(method))],
+                    keywords=[],
+                ) if name == cls.name and name != "getattr":
+                    return method
     return None
 
 

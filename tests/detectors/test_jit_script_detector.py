@@ -64,6 +64,17 @@ def test_class_snippets_keep_module_bindings(prefix: str, after: str, risk: bool
     assert any(f.severity == "CRITICAL" for f in findings) is risk
 
 
+@pytest.mark.parametrize("restore", [True, False])
+def test_class_snippets_check_shadow_at_invocation(restore: bool) -> None:
+    source = (
+        "eval=len\nclass Box:\n    def run(self): return eval('1+1')\ndel eval\n"
+        + ("eval=len\n" if restore else "")
+        + "answer=getattr(Box(),'run')()\neval=len"
+    )
+    findings = JITScriptDetector().scan_model(source.encode(), "pytorch", "model.pt")
+    assert any(f.severity == "CRITICAL" for f in findings) != restore
+
+
 def test_alternative_callees_charge_nested_argument_work_before_replay(monkeypatch: pytest.MonkeyPatch) -> None:
     from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
 

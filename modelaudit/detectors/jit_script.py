@@ -492,35 +492,45 @@ def _stable_class_shadow(data: bytes) -> bool:
         return False
     if not isinstance(tree, ast.Module) or len(tree.body) < 3:
         return False
-    *prefix, binding, cls, stmt = tree.body
-    if not isinstance(cls, ast.ClassDef) or _fresh_instance_method(cls, stmt) is None:
-        return False
-    match binding:
-        case ast.Assign(targets=[ast.Name(id=name)], value=ast.Name(id=helper)):
-            if name not in DANGEROUS_BUILTINS or helper not in {"len", "str", "int", "bool"}:
+    helpers = {"len", "str", "int", "bool"}
+    protected = helpers | {"getattr"}
+    bound: set[str] = set()
+    reads: set[str] = set()
+    cls = None
+    called = False
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and isinstance(target := stmt.targets[0], ast.Name):
+            if target.id in protected or target.id.startswith("__"):
                 return False
-        case _:
-            return False
-    for earlier in prefix:
-        match earlier:
-            case ast.Assign(targets=[ast.Name(id=target)], value=ast.Name()) if (
-                target != helper and not target.startswith("__")
-            ):
-                continue
+            bound.discard(target.id)
+        match stmt:
+            case ast.Assign(targets=[ast.Name(id=name)], value=ast.Name(id=value)):
+                if name in DANGEROUS_BUILTINS:
+                    if value not in helpers:
+                        return False
+                    bound.add(name)
+            case ast.Delete(targets=[ast.Name(id=name)]) if name in bound:
+                bound.remove(name)
+            case ast.ClassDef() if cls is None and bound:
+                cls = stmt
+                for node in ast.walk(cls):
+                    if isinstance(node, ast.FunctionDef):
+                        if node.name.startswith("__") or node.decorator_list:
+                            return False
+                    elif isinstance(node, ast.Name):
+                        reads.add(node.id)
+                    elif node is not cls and not isinstance(
+                        node, (ast.arguments, ast.arg, ast.Return, ast.Call, ast.Constant, ast.Load)
+                    ):
+                        return False
+                if not reads or not reads <= bound or cls.name in bound | protected:
+                    return False
+                protected.add(cls.name)
             case _:
-                return False
-    for node in ast.walk(cls):
-        if isinstance(node, ast.FunctionDef):
-            if node.name.startswith("__") or node.decorator_list:
-                return False
-        elif isinstance(node, ast.Name):
-            if node.id != name:
-                return False
-        elif node is not cls and not isinstance(
-            node, (ast.arguments, ast.arg, ast.Return, ast.Call, ast.Constant, ast.Load)
-        ):
-            return False
-    return True
+                if cls is None or not reads <= bound or _fresh_instance_method(cls, stmt) is None:
+                    return False
+                called = True
+    return called and reads <= bound
 
 
 def _candidate_embedded_python_snippets(
