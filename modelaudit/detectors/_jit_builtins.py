@@ -7809,7 +7809,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         fn = self.function_nodes.get(fid)
         if fn is None or fid in self._protocol_aliases:
             return
-        if getattr(fn, "name", None) == name and fn in self._declared_methods[-1]:
+        if getattr(fn, "name", None) == name and any(fn in group for group in self._declared_methods):
             return
         self._protocol_aliases.add(fid)
         scope = _ScopeBindings([fn.body] if isinstance(fn, ast.Lambda) else fn.body)
