@@ -331,6 +331,20 @@ class _BuiltinWork:
     package_chars_remaining: int = 1024 * 1024
 
 
+def _fresh_instance_method(cls: ast.ClassDef, stmt: ast.stmt) -> str | None:
+    """Recognize Class().method() on an undecorated, base-free class."""
+    if cls.bases or cls.keywords or cls.decorator_list or getattr(cls, "type_params", ()):
+        return None
+    match stmt:
+        case ast.Expr(value=call) | ast.Assign(targets=[ast.Name()], value=call):
+            if not isinstance(call, ast.Call) or call.args or call.keywords:
+                return None
+            match call.func:
+                case ast.Attribute(value=ast.Call(func=ast.Name(id=name), args=[], keywords=[]), attr=method):
+                    return method if name == cls.name else None
+    return None
+
+
 class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     _SAMPLED_LENGTH = -1  # Preserve unknown shape even when paths are nested or merged.
     _SEQUENCE_INDEX_MARKER = "__modelaudit_sequence_index__"
@@ -5176,20 +5190,19 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _initialized_attribute(self, cls: ast.ClassDef, init: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
         # Pickle can skip __init__. Only narrow a plain class followed by an
         # immediate call on a fresh instance, with no other entry points.
-        if self.package_has_peers or not self._module or cls.bases or cls.keywords or cls.decorator_list:
+        if self.package_has_peers or not self._module or len(self._module.body) != 2:
             return None
-        match self._module.body:
-            case [top, ast.Expr(value=call) | ast.Assign(targets=[ast.Name()], value=call)] if top is cls:
-                if not isinstance(call, ast.Call) or call.args or call.keywords:
-                    return None
-            case _:
-                return None
-        match call.func, init.body:
-            case (
-                ast.Attribute(value=ast.Call(func=ast.Name(id=name), args=[], keywords=[]), attr=method),
-                [ast.Assign(targets=[ast.Attribute(value=ast.Name(id=owner)) as field], value=ast.Name(id=helper))],
-            ) if name == cls.name and owner == self._method_receiver(init):
-                if helper not in _PYTHON_BUILTIN_NAMES or helper in self.dangerous_builtins:
+        top, stmt = self._module.body
+        method = _fresh_instance_method(cls, stmt) if top is cls else None
+        if method is None:
+            return None
+        match init.body:
+            case [ast.Assign(targets=[ast.Attribute(value=ast.Name(id=owner)) as field], value=ast.Name(id=helper))]:
+                if (
+                    owner != self._method_receiver(init)
+                    or helper not in _PYTHON_BUILTIN_NAMES
+                    or helper in self.dangerous_builtins
+                ):
                     return None
             case _:
                 return None

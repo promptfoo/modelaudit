@@ -39,6 +39,22 @@ def test_alternative_callees_share_argument_evaluation_but_not_mutations(
     assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in findings) is expected
 
 
+@pytest.mark.parametrize(
+    ("prefix", "after", "risk"),
+    [
+        ("eval = len", "", False),
+        ("eval = eval", "", True),
+        ("eval = len", "del eval", True),
+        ("eval=len", "globals().pop('eval')", True),
+        ("eval=len", "del globals()['eval']", True),
+    ],
+)
+def test_class_snippets_keep_module_bindings(prefix: str, after: str, risk: bool) -> None:
+    source = f"{prefix}\nclass Box:\n    def run(self): return eval('1+1')\n{after}\nanswer=Box().run()\n"
+    findings = JITScriptDetector().scan_model(source.encode(), "pytorch", "model.pt")
+    assert any(f.severity == "CRITICAL" for f in findings) is risk
+
+
 def test_alternative_callees_charge_nested_argument_work_before_replay(monkeypatch: pytest.MonkeyPatch) -> None:
     from modelaudit.detectors._jit_builtins import _DangerousBuiltinCallVisitor
 

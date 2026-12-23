@@ -32,6 +32,7 @@ from modelaudit.detectors._jit_builtins import (
     _UNRESOLVED_PROPERTY_REASON,
     _BuiltinWork,
     _DangerousBuiltinCallVisitor,
+    _fresh_instance_method,
     _visit_callable_defaults,
 )
 from modelaudit.utils.helpers.evidence import format_evidence_string
@@ -479,6 +480,33 @@ def _priority_sample(starts: set[int], budget: int) -> list[int]:
     leading = budget // 2
     trailing = budget - leading
     return ordered[:leading] + ordered[-trailing:]
+
+
+def _stable_class_shadow(tree: ast.AST) -> bool:
+    """Only join a split preamble when no later dispatch can change the binding."""
+    if not isinstance(tree, ast.Module) or len(tree.body) != 3:
+        return False
+    binding, cls, stmt = tree.body
+    if not isinstance(cls, ast.ClassDef) or _fresh_instance_method(cls, stmt) is None:
+        return False
+    match binding:
+        case ast.Assign(targets=[ast.Name(id=name)], value=ast.Name(id=helper)):
+            if name not in DANGEROUS_BUILTINS or helper not in {"len", "str", "int", "bool"}:
+                return False
+        case _:
+            return False
+    for node in ast.walk(cls):
+        if isinstance(node, ast.FunctionDef):
+            if node.name.startswith("__") or node.decorator_list:
+                return False
+        elif isinstance(node, ast.Name):
+            if node.id != name:
+                return False
+        elif node is not cls and not isinstance(
+            node, (ast.arguments, ast.arg, ast.Return, ast.Call, ast.Constant, ast.Load)
+        ):
+            return False
+    return True
 
 
 def _candidate_embedded_python_snippets(
@@ -14239,6 +14267,18 @@ class JITScriptDetector:
             try:
                 if _is_span_inside_parsed_spans(span, parsed_snippet_spans):
                     continue
+                # A class marker can split a parsed module from its leading
+                # name bindings. Keep the preamble for a contiguous suffix.
+                if (
+                    bounded_builtin_calls is not None
+                    and 0 < span[0] < span[1] == len(bounded) <= _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPET_BYTES
+                    and match.startswith(b"class ")
+                    and real_ranges == (span,)
+                    and _stable_class_shadow(bounded_tree)
+                ):
+                    match = bounded
+                    span = (0, len(bounded))
+                    real_ranges = (span,)
                 code_str, byte_offsets = _decode_utf8_with_byte_offsets(match)
                 parsed_snippet = _parse_embedded_python_snippet(code_str)
                 if parsed_snippet is None or parsed_snippet[1] < len(code_str):
