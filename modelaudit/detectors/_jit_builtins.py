@@ -1164,6 +1164,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._unresolved_property(node, builtin, uncertain=uncertain)
         return None
 
+    def _custom_lookup(self, expr: ast.expr) -> _FunctionAliasSummary | None:
+        if isinstance(expr, ast.Subscript):
+            return self._function_summary_for_node(ast.Attribute(value=expr.value, attr="__getitem__", ctx=ast.Load()))
+        if not isinstance(expr, ast.Attribute) or self._is_class_name(expr.value):
+            return None
+        lookup = ast.Attribute(value=expr.value, attr="__getattribute__", ctx=ast.Load())
+        if (method := self._function_summary_for_node(lookup)) and not self._forwards_lookup(method):
+            return method
+        if not self._lookup_attribute_alias(expr)[0]:
+            return self._function_summary_for_node(ast.Attribute(value=expr.value, attr="__getattr__", ctx=ast.Load()))
+        return None
+
     def _forwards_lookup(self, lookup: _FunctionAliasSummary) -> bool:
         if len(lookup[2]) != 1 or not self._is_unshadowed_name("object") or "object" in self._uncertain_descriptors:
             return False
@@ -5348,17 +5360,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     and returned is not None
                     and (call := self._evaluated_calls[-2].get(node)) is not None
                 ):
-                    if getter_slots is not None and isinstance(returned, ast.Subscript):
-                        lookup = ast.Attribute(value=returned.value, attr="__getitem__", ctx=ast.Load())
-                        if dispatch := self._function_summary_for_node(lookup):
-                            # A user-defined lookup need not return a tracked slot.
-                            if self.limits is not None:
-                                self.limits.add(_UNRESOLVED_PROPERTY_REASON)
-                            binding = dispatch[1] if dispatch[1] and dispatch[1][6] else result
-                            self._evaluated_callables[-2][node.func] = _EvaluatedCallable(
-                                binding[0] if binding else None, None
-                            )
-                            continue
+                    if getter_slots is not None and (dispatch := self._custom_lookup(returned)):
+                        # A user-defined lookup need not return the tracked field or slot.
+                        if self.limits is not None:
+                            self.limits.add(_UNRESOLVED_PROPERTY_REASON)
+                        binding = dispatch[1] if dispatch[1] and dispatch[1][6] else result
+                        self._evaluated_callables[-2][node.func] = _EvaluatedCallable(
+                            binding[0] if binding else None, None
+                        )
+                        continue
                     if result is not None and self._sequence_container_length(result[2]) is not None:
                         call.returned_sequence = result
                     # Names and indexed or attribute references may become lists
