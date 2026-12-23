@@ -4541,6 +4541,27 @@ def test_protocol_names_apply_to_aliased_methods(installation: str) -> None:
     assert "jit_unresolved_method" in limits
 
 
+@pytest.mark.parametrize(
+    ("entry", "operation"),
+    [
+        (" def __len__(self):return self.run()", "len(C())"),
+        (" def hop(self):return self.run()\n def __neg__(self):return self.hop()", "-C()"),
+        ("class Sub(C):\n def __len__(self):return self.run()", "len(Sub())"),
+        (" def hop(self):return self.run()\nC.__len__=C.hop", "len(C())"),
+        (" payload=property(run)", "C().payload"),
+        ("C.payload=property(fget=C.run)", "C().payload"),
+    ],
+)
+def test_torch_package_implicit_dispatch_can_delegate(entry: str, operation: str) -> None:
+    source = f"eval=len\nclass C:\n def run(self):return eval('1+1')\n{entry}\n{{}}\n{{}}\neval=len"
+    _assert_package_calls(source.format("eval=len", operation), set())
+    _assert_package_calls(source.format("del eval", f"if False: {operation}"), set())
+    limits: set[str] = set()
+    active = source.format("if True:\n from builtins import eval", f" {operation}")
+    high_risk_python_calls_in_source(active.encode(), builtin_limits=limits)
+    assert "jit_unresolved_method" in limits
+
+
 def test_immediate_plain_field_overwrite_needs_no_abstention() -> None:
     source = "class Q:pass\nq=Q()\nq.cb=len\nclass C:\n def run(self):return q.cb('1+1')\nq.cb=eval\n"
     _assert_package_calls(source + "q.cb=len\nC().run()", set())

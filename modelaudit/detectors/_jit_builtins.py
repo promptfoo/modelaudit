@@ -489,6 +489,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._late_writes: dict[int, dict[str, _LateWrite]] = {}
         self._unknown_calls = 0
         self._protocol_reads: set[str] = set()
+        self._implicit_dispatch = False
         self._protocol_aliases: set[str] = set()
         self._lazy_callback = False
         self._method_uses: set[str] = set()
@@ -4601,6 +4602,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def visit_Module(self, node: ast.Module) -> None:
         self._module = node
         for index, statement in enumerate(node.body):
+            self._observe_implicit_dispatch(statement)
             if self._method_fields and index + 1 < len(node.body):
                 self._overwritten_field = self._unobserved_store(statement, node.body[index + 1])
             self._argument_children.clear()
@@ -4687,6 +4689,19 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return alternate
         return None
 
+    def _observe_implicit_dispatch(self, statement: ast.stmt) -> None:
+        # Once a protocol or descriptor can delegate, even an operator
+        # or attribute access can enter another class's ordinary method.
+        # Final replay cannot recover bindings lost across those effects.
+        if (
+            self._implicit_dispatch
+            and self._late_methods
+            and not self._definition_scopes
+            and not (isinstance(statement, ast.If) and isinstance(statement.test, ast.Constant))
+            and self._statement_may_raise_before_completion(statement)
+        ):
+            self._unknown_calls += 1
+
     def _visit_statements(self, statements: list[ast.stmt]) -> ast.stmt | None:
         for statement in statements:
             if self.scope_kinds[-1] == "class" and not (
@@ -4699,6 +4714,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 # without passing through individual assignment checks.
                 self.builtins_module_aliases[-1].add(self._OPAQUE_CLASS_MARKER)
             self._evaluated_calls[-1].clear()
+            self._observe_implicit_dispatch(statement)
             visit_result = self.visit(statement)
             if isinstance(statement, (ast.Break, ast.Continue, ast.Raise, ast.Return)):
                 return statement
@@ -6170,6 +6186,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 stores: set[ast.expr] = set()
                 for stmt in method.body:
                     for ref in ast.walk(stmt):
+                        if (special or method.decorator_list) and (
+                            (isinstance(ref, ast.Attribute) and isinstance(ref.ctx, ast.Load))
+                            or (
+                                isinstance(ref, ast.Call)
+                                and self._resolve_builtin_helper(ref.func) not in _SCALAR_SHADOWS
+                            )
+                        ):
+                            self._implicit_dispatch = True
                         if isinstance(ref, ast.Subscript) and isinstance(ref.ctx, ast.Store):
                             stores.add(ref.value)
                         elif isinstance(ref, ast.Name) and isinstance(ref.ctx, ast.Load):
@@ -6614,6 +6638,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if isinstance(statement, ast.Raise) and isinstance(statement.exc, ast.Call)
                 else None
             )
+            self._observe_implicit_dispatch(statement)
             visit_result = self.visit(statement)
             if self._statement_may_raise_before_completion(statement):
                 handler_entry_states.append((entry_state, exception_args))
@@ -7861,6 +7886,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if getattr(fn, "name", None) == name and any(fn in group for group in self._declared_methods):
             return
         self._protocol_aliases.add(fid)
+        self._implicit_dispatch = True
         scope = _ScopeBindings([fn.body] if isinstance(fn, ast.Lambda) else fn.body)
         parameters = {arg.arg for arg in ast.iter_child_nodes(fn.args) if isinstance(arg, ast.arg)}
         reads = scope.reads - scope.local_names - parameters
@@ -8245,6 +8271,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     self._visit_mapping_argument(keyword.value)
         if unknown:
             self._unknown_calls += 1
+        if self._is_builtin_helper(node.func, "property"):
+            self._implicit_dispatch = True
         if len(node.args) >= 2 and self._is_builtin_helper(node.func, "getattr"):
             owner = node.args[0]
             names = self._constant_strings(node.args[1])
