@@ -469,6 +469,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._declared_writers: set[str] = set()
         self._deferred_bodies: set[str] = set()
         self._deferred_reads: set[str] = set()
+        self._builtin_fields: dict[str, bool] = {}
         self._awaited: set[ast.expr] = set()
         self._invoked_properties: set[ast.expr] = set()
         self._implicit_writers: dict[int, list[tuple[str, bool]]] = {}
@@ -1265,6 +1266,20 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             or self._literal_children
         ):
             self.limits.add(_UNRESOLVED_PROPERTY_REASON)
+
+    def _definite_getter_value(self, expr: ast.expr) -> bool:
+        # Losing a dangerous binding alone cannot establish that it was removed.
+        if isinstance(expr, ast.Attribute):
+            return self._builtin_fields.get(expr.attr, False) and self._lookup_attribute_alias(expr)[0]
+        if isinstance(expr, ast.Subscript):
+            identity = self._container_expression_identity(expr.value)
+            return (
+                identity in self._literal_children
+                or identity in self.mutable_sequence_identities
+                or identity in self.mutable_mapping_identities
+            )
+        # Calls already passed the read-only builtin container checks.
+        return isinstance(expr, (ast.Constant, ast.Call)) or self._resolve_builtin_helper(expr) is not None
 
     def _read_only_getter(self, function_id: str) -> bool | None:
         """None means even the definition-time return is only a guess."""
@@ -4197,6 +4212,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self, target: ast.AST, resolved: _AssignmentValue, scope_index: int, rhs: ast.AST | None = None
     ) -> None:
         binding = resolved.binding
+        # Attribute tables conflate an unknown value with a harmless builtin.
+        # Trust a field only while *all* its observed stores are builtin copies.
+        if isinstance(target, ast.Attribute) or (
+            isinstance(target, ast.Name) and self.scope_kinds[scope_index] == "class"
+        ):
+            field = target.attr if isinstance(target, ast.Attribute) else target.id
+            known = binding[6] in _PYTHON_BUILTIN_NAMES or (
+                isinstance(rhs, ast.Attribute) and self._builtin_fields.get(rhs.attr, False)
+            )
+            self._builtin_fields[field] = self._builtin_fields.get(field, True) and known
         if isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Slice):
             self._splice_sequence(target.value, target.slice, resolved)
             return
@@ -5023,7 +5048,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if len(global_writes) == 1 and len(node.body) <= 3 and not node.decorator_list:
                 body = node.body
                 match body[-1]:
-                    case ast.Return(value=ast.Constant()) | ast.Expr(value=ast.Yield(value=ast.Constant() | None)):
+                    case (
+                        ast.Return(value=ast.Constant() | ast.Name())
+                        | ast.Expr(value=ast.Yield(value=ast.Constant() | None))
+                    ):
                         body = body[:-1]
                 match body:
                     case [
@@ -5534,8 +5562,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     if function_id not in self._ambiguous_returns:
                         self._capture_sequence_return(call, returned, identity)
                         if getter_slots is not None and call.returned_sequence is None:
+                            live = self._resolve_builtin(returned)
+                            if (
+                                self.limits is not None
+                                and not live
+                                and ((result and result[0]) or node.func in self._invoked_properties)
+                                and not self._definite_getter_value(returned)
+                            ):
+                                self.limits.add(_UNRESOLVED_PROPERTY_REASON)
                             self._evaluated_callables[-2][node.func] = _EvaluatedCallable(
-                                self._resolve_builtin(returned), self._function_summary_for_node(returned)
+                                live, self._function_summary_for_node(returned)
                             )
                     elif identity in self.mutable_sequence_identities:
                         # Other return sites may refer to a different list.
@@ -6020,6 +6056,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._replaced_properties.update(dict.fromkeys(getters))
         for parent in parents:
             if parent is not None and self._reserve_index_work(1 + len(getters)):
+                if uncertain_base:
+                    # Class creation can invoke inherited hooks without a call.
+                    self._guard_implicit_writers(parent)
                 self._subclasses.setdefault(parent, {})[id(node)] = getters
         for key, builtin in class_attributes.items():
             self._bind_attribute_key((node.name, *key), builtin)
@@ -7027,11 +7066,19 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _bind_attribute_setter_call(self, node: ast.Call) -> None:
         func, args = node.func, node.args
         helper = self._resolve_builtin_helper(func)
-        if helper is None:
-            for arg in chain(args, (kw.value for kw in node.keywords)):
-                if (identity := self._class_identity(arg)) is not None:
-                    self._guard_implicit_writers(identity)
-                    self._invalidate_instance_slots(arg)
+        for arg in chain(args, (kw.value for kw in node.keywords)):
+            if helper is None and (identity := self._class_identity(arg)) is not None:
+                self._guard_implicit_writers(identity)
+                self._invalidate_instance_slots(arg)
+            # Builtins can invoke an escaped callback just like user functions.
+            if not self._method_writes or helper in {"getattr", "setattr", "delattr", "vars"}:
+                continue
+            value = arg.value if isinstance(arg, ast.Starred) else arg
+            callback = self._function_summary_for_node(value)
+            packed = self._resolve_function_container(value)
+            if self._reserve_index_work(len(packed) + sum(map(len, packed.values()))):
+                for fid, _ in chain(callback[2] if callback else (), chain.from_iterable(packed.values())):
+                    self._guard_method_writes(fid, implicit=True)
         if self.scope_kinds[-1] == "class" and helper in {"locals", "vars"} and not args:
             # The live namespace can install a descriptor without a normal assignment.
             self.builtins_module_aliases[-1].add(self._OPAQUE_CLASS_MARKER)

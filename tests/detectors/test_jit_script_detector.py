@@ -10720,6 +10720,29 @@ class TestJITScriptDetector:
         calls, limits = _analyze_aliases(f"cb=len\n{writer}\ncb('1+1')")
         assert "eval" in calls or "jit_unresolved_property" in limits
 
+    @pytest.mark.parametrize(
+        "use",
+        [
+            "def restore(x):global cb;cb=VALUE;return x\nsorted([1], key=restore)",
+            "def restore(x):global cb;cb=VALUE;return x\nkw={'key':restore}\nmin([1], **kw)",
+            "class Base:\n def __init_subclass__(cls):global cb;cb=VALUE\nclass Child(Base):pass",
+        ],
+    )
+    def test_escaped_writers_cannot_erase_getter_evidence(self, use: str) -> None:
+        source = "cb=eval\nclass Box:\n @property\n def child(self):return cb\ncb=len\n" + use + "\nBox().child('1')"
+        assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
+        assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, {"jit_unresolved_property"})
+
+    def test_getter_requires_positive_field_provenance(self) -> None:
+        source = (
+            "class Holder:cb=eval\nh=Holder()\nclass Box:\n @property\n def child(self):return h.cb\n"
+            "class D:\n def __get__(self,obj,cls):return VALUE\nclass Other:cb=D()\nh=Other()\nBox().child('1')"
+        )
+        for callback in ("eval", "len"):
+            assert _analyze_aliases(source.replace("VALUE", callback)) == (set(), {"jit_unresolved_property"})
+        ordinary = source.replace("VALUE", "eval").replace("cb=D()", "cb=len")
+        assert _analyze_aliases(ordinary) == (set(), set())
+
     def test_awaiting_writer_publishes_its_effects(self) -> None:
         source = (
             "cb=eval\nclass Box:\n @property\n def child(self):return cb\n"
