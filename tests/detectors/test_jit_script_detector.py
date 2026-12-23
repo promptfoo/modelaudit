@@ -10856,10 +10856,30 @@ class TestJITScriptDetector:
         for value, field in (("len", "eval"), ("eval", "len")):
             sample = source.replace("VALUE", value).replace("FIELD", field)
             assert _analyze_aliases(sample) == (set(), {"jit_unresolved_property"})
+            unpacked = sample.replace("metaclass=Meta", "**{'metaclass': Meta}")
+            assert _analyze_aliases(unpacked) == (set(), {"jit_unresolved_property"})
             assert _analyze_aliases(sample.replace("metaclass=Meta", "metaclass=type")) == (
                 {"eval"} if field == "eval" else set(),
                 set(),
             )
+
+    def test_published_receiver_keeps_its_attribute_dispatch(self) -> None:
+        source = (
+            "class Holder: cb=eval\nh=Holder()\nclass Box:\n @property\n def child(self): return h.cb\n"
+            "class Other:\n cb=FIELD\n def __getattribute__(self,name): return VALUE\n"
+            "def change():global h;h=Other()\nchange()\nBox().child('1')"
+        )
+        for value, field in (("len", "eval"), ("eval", "len")):
+            sample = source.replace("VALUE", value).replace("FIELD", field)
+            assert _analyze_aliases(sample) == ({"eval"} if value == "eval" else set(), {"jit_unresolved_property"})
+
+    def test_unbound_attribute_lookup_can_expose_getter_namespace(self) -> None:
+        source = (
+            "cb=eval\nclass Box:\n @property\n def child(self):return cb\ncb=len\n"
+            "ns=object.__getattribute__(Box.child.fget,'__globals__')\nns['cb']=VALUE\nBox().child('1')"
+        )
+        for value in ("eval", "len"):
+            assert _analyze_aliases(source.replace("VALUE", value)) == (set(), {"jit_unresolved_property"})
 
     def test_awaiting_writer_publishes_its_effects(self) -> None:
         source = (
@@ -10873,6 +10893,9 @@ class TestJITScriptDetector:
         "call",
         [
             "(change if True else len)()",
+            "(True and change)()",
+            "(False or change)()",
+            "(writer := change)()",
             "[change][0]()",
             "globals()['change']()",
             "fn=change;fn()",
@@ -10980,7 +11003,11 @@ class TestJITScriptDetector:
 
     @pytest.mark.parametrize(
         ("param", "replacement"),
-        [("callbacks=q", "__defaults__=([VALUE],)"), ("*, callbacks=q", "__kwdefaults__={'callbacks':[VALUE]}")],
+        [
+            ("callbacks=q", "__defaults__=([VALUE],)"),
+            ("callbacks=q", "__setattr__('__defaults__',([VALUE],))"),
+            ("*, callbacks=q", "__kwdefaults__={'callbacks':[VALUE]}"),
+        ],
     )
     def test_replaced_getter_defaults_detach_the_previous_container(self, param: str, replacement: str) -> None:
         setup = f"q=[eval]\nclass Box:\n @property\n def child(self, {param}):return callbacks[0]\nq[0]=len\n"
