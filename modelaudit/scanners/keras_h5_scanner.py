@@ -12,10 +12,8 @@ from collections.abc import Callable
 from contextlib import suppress
 from typing import Any, ClassVar
 
-from modelaudit.utils.helpers.code_validation import (
-    is_code_potentially_dangerous,
-    validate_python_syntax,
-)
+from modelaudit.utils.helpers.code_validation import is_code_potentially_dangerous
+from modelaudit.utils.helpers.model_text import ParserUnavailable, bounded_parsing, parse_model_text
 
 from ..config.explanations import (
     get_cve_2025_9905_explanation,
@@ -223,6 +221,7 @@ class KerasH5Scanner(BaseKerasScanner):
         except Exception:
             return False
 
+    @bounded_parsing
     def scan(self, path: str) -> ScanResult:
         """Scan a Keras model file for suspicious configurations"""
         # Initialize context for this file
@@ -1694,7 +1693,8 @@ class KerasH5Scanner(BaseKerasScanner):
         message: str | None = None
         why: str | None = None
         severity: IssueSeverity | None = IssueSeverity.WARNING
-        details = callback.copy()
+        details: dict[str, Any] = callback.copy()
+        rule_code = "S507"
 
         if isinstance(function, dict):
             requires_review = check_lambda_dict_function(function, result, self.current_file_path, callback_layer)
@@ -1707,29 +1707,38 @@ class KerasH5Scanner(BaseKerasScanner):
             requires_review = check_lambda_list_function(function, result, self.current_file_path, callback_layer)
         elif isinstance(function, str) and not named:
             source = function.strip()
-            valid = bool(source) and validate_python_syntax(source)[0]
-            if not valid:
+            try:
+                if not source:
+                    raise SyntaxError("Empty Lambda source")
+                tree = parse_model_text(source, validate=True)
+            except ParserUnavailable:
+                message = "Lambda layer Python source inspection was incomplete"
+                severity = IssueSeverity.INFO
+                rule_code = "S902"
+                details.update(validation_status="unavailable", analysis_incomplete=True)
+            except SyntaxError:
                 message = "Lambda layer contains malformed Python source"
                 details.update(
                     validation_status="invalid_python",
                     validation_error_omitted="lambda_code_may_contain_sensitive_literals",
                 )
                 why = "Malformed Lambda source cannot be safely classified."
-            elif self._is_lambda_source_allowlisted(source):
-                message = "Lambda layer contains safe normalization pattern"
-                severity = None
-                details["pattern_type"] = "safe_normalization"
             else:
-                details.update(
-                    code_analysis_omitted="lambda_code_analysis_may_contain_sensitive_identifiers",
-                    code_preview_omitted="lambda_code_may_contain_sensitive_literals",
-                )
-                if is_code_potentially_dangerous(source, "low")[0]:
-                    message = "Lambda layer contains dangerous Python code"
-                    severity = IssueSeverity.CRITICAL
+                if self._is_lambda_source_allowlisted(source, tree):
+                    message = "Lambda layer contains safe normalization pattern"
+                    severity = None
+                    details["pattern_type"] = "safe_normalization"
                 else:
-                    message = "Lambda layer contains non-allowlisted Python code"
-                    details.update(validation_status="valid_python", allowlist_status="not_allowlisted")
+                    details.update(
+                        code_analysis_omitted="lambda_code_analysis_may_contain_sensitive_identifiers",
+                        code_preview_omitted="lambda_code_may_contain_sensitive_literals",
+                    )
+                    if is_code_potentially_dangerous(tree, "low")[0]:
+                        message = "Lambda layer contains dangerous Python code"
+                        severity = IssueSeverity.CRITICAL
+                    else:
+                        message = "Lambda layer contains non-allowlisted Python code"
+                        details.update(validation_status="valid_python", allowlist_status="not_allowlisted")
         elif function is not None and not named:
             message = "Lambda layer uses malformed function metadata"
             details.update(
@@ -1748,7 +1757,7 @@ class KerasH5Scanner(BaseKerasScanner):
                 location=self.current_file_path,
                 details=details,
                 why=why,
-                rule_code="S507" if requires_review else None,
+                rule_code=rule_code if requires_review else None,
             )
 
         references: list[tuple[Any, Any, str]] = []
@@ -1884,14 +1893,14 @@ class KerasH5Scanner(BaseKerasScanner):
         return allow_zero or node.value != 0
 
     @classmethod
-    def _is_lambda_source_allowlisted(cls, source: str) -> bool:
+    def _is_lambda_source_allowlisted(cls, source: str, tree: ast.Module) -> bool:
         """Accept only simple normalization or framework activation Lambda expressions."""
-        try:
-            expression = ast.parse(source.strip(), mode="eval")
-        except SyntaxError:
+        if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Expr):
             return False
-
-        lambda_node = expression.body
+        # A module AST drops trailing semicolons. Allowlisted forms have no string literals.
+        if ";" in source and any(";" in line.partition("#")[0] for line in source.splitlines()):
+            return False
+        lambda_node = tree.body[0].value
         if not isinstance(lambda_node, ast.Lambda):
             return False
         args = lambda_node.args
