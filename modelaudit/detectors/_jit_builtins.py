@@ -994,9 +994,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         summary = self._function_summary_for_node(node)
         if summary is None:
             return None
+        indexed_write = ".*" in self._replaced_properties or f".{node.attr}" in self._replaced_properties
         replaced = any(
             fid in self._replaced_properties
-            or (f".{node.attr}" in self._replaced_properties and fid.startswith("property:"))
+            or (indexed_write and fid.startswith("property:"))
             or ("__get__" in self._uncertain_descriptors and fid in self._descriptor_getters)
             for fid, _ in summary[2]
         )
@@ -3199,9 +3200,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if name and self._class_marker(name) in self.builtins_module_aliases[0]:
                     self._invalidate_class_properties(name, 0, target.attr)
                     return None
-            # An indexed receiver can hide a class alias. Only reads of
-            # descriptors with this attribute name become uncertain.
-            self._replaced_properties[f".{target.attr}"] = None
+            # An indexed receiver can hide a class alias. Changing attribute
+            # lookup or inheritance can affect any descriptor on the class.
+            member = "*" if target.attr in {"__getattribute__", "__bases__", "__class__"} else target.attr
+            self._replaced_properties[f".{member}"] = None
         if target.attr == "__get__" and not self._is_class_name(owner):
             instance = isinstance(owner, ast.Name) and any(
                 f"<instance:{owner.id}>" in self.defined_names[i] for i in self._visible_scope_indexes(owner.id)
