@@ -3115,7 +3115,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         function_summary: _FunctionAliasSummary | None = None,
         scope_index: int = -1,
     ) -> None:
-        if len(key) == 2 and key[1] == "property" and self._is_builtins_module_name(key[0]):
+        if key[-1] == "property" and (
+            (len(key) == 2 and self._is_builtins_module_name(key[0])) or key[-2:] == ("__self__", "property")
+        ):
             self._property_builtin_rebound = True
         self.attribute_alias_scopes[scope_index][key] = builtin
         synthetic_name = self._attribute_container_name(key)
@@ -6118,7 +6120,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             pending.extend(children.values())
 
     def _preserves_callbacks(
-        self, identity: int, updated: _ContainerAliases, replacement: dict[object, int | None] | None
+        self,
+        identity: int,
+        updated: _ContainerAliases,
+        functions: _ContainerFunctions,
+        replacement: dict[object, int | None] | None,
     ) -> bool:
         # A child can have newer contents than the parent's flattened slots.
         # Include live snapshots of children whose positions may change.
@@ -6139,22 +6145,34 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 return False
             pending.extend(children.values())
 
-        snapshots: dict[tuple[int, int], _ContainerAliases] = {}
+        snapshots: dict[tuple[int, int, int], tuple[_ContainerAliases, _ContainerFunctions]] = {}
+
+        def capture(owner: int, slots: _ContainerAliases | None, targets: _ContainerFunctions | None) -> None:
+            if slots or targets:
+                snapshots[owner, id(slots or None), id(targets or None)] = slots or {}, targets or {}
+
         for current in affected:
             if contents := self._argument_contents.get(current):
-                snapshots[current, id(contents[0])] = contents[0]
-            if live := self.container_alias_scopes[0].get(f"<list:{current}>"):
-                snapshots[current, id(live)] = live
+                capture(current, *contents)
+            name = f"<list:{current}>"
+            capture(current, self.container_alias_scopes[0].get(name), self.container_function_scopes[0].get(name))
         for scope, identities in enumerate(self.container_identity_scopes):
             for name, candidate in identities.items():
-                if candidate in affected and (slots := self.container_alias_scopes[scope].get(name)):
-                    snapshots[candidate, id(slots)] = slots
-        for (owner, _), old in snapshots.items():
-            if not self._reserve_index_work(len(old)):
+                if candidate in affected:
+                    capture(
+                        candidate,
+                        self.container_alias_scopes[scope].get(name),
+                        self.container_function_scopes[scope].get(name),
+                    )
+        for (owner, _, _), (old, targets) in snapshots.items():
+            if not self._reserve_index_work(len(old) + len(targets)):
                 return False
+            # A local function can receive a dangerous callback only at invocation.
             if any(
                 value in self.dangerous_builtins and (owner != identity or updated.get(path) != value)
                 for path, value in old.items()
+            ) or any(
+                callees and (owner != identity or functions.get(path) != callees) for path, callees in targets.items()
             ):
                 if self.limits is not None:
                     self.limits.add(_INFERRED_WRITE_REASON)
@@ -6174,7 +6192,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         container = self._retain_derived_entries(container)
         function_container = self._retain_derived_entries(function_container)
         if self._is_inferred_alias(container_identity) and not self._preserves_callbacks(
-            container_identity, container, replacement
+            container_identity, container, function_container, replacement
         ):
             return False
         if container_identity in self._argument_contents:
