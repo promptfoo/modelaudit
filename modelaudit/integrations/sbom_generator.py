@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import stat
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -20,6 +21,8 @@ from .source_serialization import serialize_source_identifier, serialize_source_
 
 SCANNER_VERSION = f"v{_pkg_version('modelaudit')}"
 _MAX_SYMLINK_HOPS = 40
+# Scanners locate evidence inside a file as "model.pkl (pos 42)", "archive.zip:member" or both.
+_LOCATION_IN_FILE = re.compile(r"(?::.*)?(?: \([^()]*\))*", re.DOTALL)
 _DESCRIPTOR_WALK_SUPPORTED = (
     hasattr(os, "O_DIRECTORY")
     and hasattr(os, "O_NOFOLLOW")
@@ -505,6 +508,15 @@ def _trusted_metadata_fallback_paths(assets: Iterable[Any] | None) -> set[str]:
     return streamed
 
 
+def _is_location_in_file(location: Any, path: str) -> bool:
+    return (
+        type(location) is str
+        and isinstance(path, str)
+        and location.startswith(path)
+        and _LOCATION_IN_FILE.fullmatch(location, len(path)) is not None
+    )
+
+
 def _calculate_risk_score(path: str, issues: Iterable[Issue | Mapping[str, Any]], *, typed: bool) -> int:
     """Score producer locations using the original severity representation."""
     critical, warning, info = (
@@ -516,12 +528,13 @@ def _calculate_risk_score(path: str, issues: Iterable[Issue | Mapping[str, Any]]
     for record in issues:
         issue = finding_identity(record)
         if typed:
-            matches = issue.location == path
+            matches = issue.location == path or _is_location_in_file(issue.location, path)
             if not matches:
                 continue
             severity = issue.severity
         else:
-            if issue.get("location") != path:
+            location = issue.get("location")
+            if location != path and not _is_location_in_file(location, path):
                 continue
             severity = issue.get("severity")
         if severity == critical:

@@ -1,0 +1,1 @@
+Count findings inside a file in the SBOM `risk_score`. Locations such as `model.pkl (pos 42)` and `archive.zip:member` were skipped, so a pickle file with a critical finding could be listed with a score of 0.

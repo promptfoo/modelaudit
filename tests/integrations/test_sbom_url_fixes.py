@@ -764,7 +764,7 @@ def _scan_sbom_stream(payload: bytes, source: str) -> ModelAuditResultModel:
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize(
     "payload, expected_risk",
-    [(b"cos\nsystem\n(S'printf sample'\ntR.", "5"), (b"\x80\x04N.", "0"), (b"", "2"), (b"\x80\x04", "1")],
+    [(b"cos\nsystem\n(S'printf sample'\ntR.", "10"), (b"\x80\x04N.", "0"), (b"", "2"), (b"\x80\x04", "4")],
     ids=["malicious", "benign", "empty", "incomplete"],
 )
 def test_sbom_emitted_stream_paths_keep_producer_type_and_risk(
@@ -807,7 +807,7 @@ def test_sbom_stream_variants_keep_historical_logical_risk_after_deduplication(
     # Query variants historically share a logical source score, even when their bytes differ.
     assert all(component["type"] == "machine-learning-model" for component in components)
     assert all(
-        next(prop["value"] for prop in component["properties"] if prop["name"] == "risk_score") == "5"
+        next(prop["value"] for prop in component["properties"] if prop["name"] == "risk_score") == "10"
         for component in components
     )
 
@@ -850,7 +850,7 @@ def test_cli_auto_stream_sbom_preserves_producer_component_semantics(tmp_path: P
     }
     assert all(component["type"] == "machine-learning-model" for component in remote)
     assert all(
-        next(prop["value"] for prop in component["properties"] if prop["name"] == "risk_score") == "5"
+        next(prop["value"] for prop in component["properties"] if prop["name"] == "risk_score") == "10"
         for component in remote
     )
 
@@ -1036,7 +1036,7 @@ def test_sbom_saved_oversized_streams_keep_source_associations(legacy: bool, sca
     from modelaudit.cli import _format_scan_output
 
     records = [
-        ("malicious", b"cos\nsystem\n(S'printf sample'\ntR.", "5" if scanner_backed else "6"),
+        ("malicious", b"cos\nsystem\n(S'printf sample'\ntR.", "10" if scanner_backed else "6"),
         ("benign", b"\x80\x04N.", "0" if scanner_backed else "3"),
     ]
     exports = []
@@ -1113,6 +1113,32 @@ def test_sbom_scores_accumulate_and_cap_independently_by_source(legacy: bool) ->
     result = _scan_result(files_scanned=2, issues=issues)
     text = generate_sbom([a, b], result.model_dump()) if legacy else generate_sbom_pydantic([a, b], result)
     assert _component_property_values(json.loads(text)["components"], "risk_score") == {a: "10", b: "3"}
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_sbom_scores_findings_located_inside_the_file(tmp_path: Path, legacy: bool) -> None:
+    from modelaudit.core import scan_model_directory_or_file
+
+    malicious = tmp_path / "malicious.pkl"
+    malicious.write_bytes(b"\x80\x04\x8c\x05posix\x8c\x06system\x93\x8c\x07echo hi\x85R.")
+    scanned = scan_model_directory_or_file(str(malicious), cache_enabled=False)
+    (finding,) = scanned.issues
+    assert finding.severity == IssueSeverity.CRITICAL
+    assert finding.location == f"{malicious} (pos 28)"
+    assert _sbom_property_values([str(malicious)], scanned, legacy, "risk_score") == {str(malicious): "5"}
+
+    # The names of other files can start with the name of this one.
+    archive, bare, other = "s3://example/a.zip", "s3://example/model", "s3://example/model (1).pkl"
+    locations = [f"{archive}:data.pkl (pos 3)", f"{archive} (nested raw pickle at pos 9) (pos 4)", f"{other} (pos 1)"]
+    result = _scan_result(
+        files_scanned=3,
+        issues=[Issue(message="test", location=location, severity=IssueSeverity.WARNING) for location in locations],
+    )
+    assert _sbom_property_values([archive, bare, other], result, legacy, "risk_score") == {
+        archive: "4",
+        bare: "0",
+        other: "2",
+    }
 
 
 def test_legacy_sbom_exports_indexed_license_and_ml_context_values() -> None:
