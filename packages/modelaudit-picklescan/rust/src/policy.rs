@@ -1,10 +1,258 @@
 const MAX_DOTTED_GLOBAL_BYTES: usize = 4096;
 const MAX_DOTTED_GLOBAL_SEGMENTS: usize = 64;
 
+// Earlier protocols look up one literal name. Select this mode at import
+// so subsequent protocol changes do not change an already bound value.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum ImportLookup {
+    #[default]
+    Literal,
+    Dotted,
+}
+
+impl ImportLookup {
+    pub(crate) fn for_protocol(protocol: Option<i64>) -> Self {
+        if protocol.is_some_and(|version| version >= 4) {
+            Self::Dotted
+        } else {
+            Self::Literal
+        }
+    }
+
+    pub(crate) fn permits(self, dotted: bool) -> bool {
+        !dotted || matches!(self, Self::Dotted)
+    }
+}
+
+pub(crate) fn module_reexport<'a>(module: &str, name: &'a str) -> Option<(&'static str, &'a str)> {
+    if name.len() > MAX_DOTTED_GLOBAL_BYTES {
+        return None;
+    }
+    let (attr, member) = name.split_once('.')?;
+    let owner = match (module, attr) {
+        ("fractions", "operator") => "operator",
+        ("random" | "threading", "_os") => "os",
+        _ => return None,
+    };
+    (!member.is_empty() && bounded_dotted_name(name) == name).then_some((owner, member))
+}
+
+// Resolve bounded symbolic paths without importing modules or running descriptors.
+pub(crate) fn canonical_global<'a>(mut module: &'a str, name: &str) -> Option<(&'a str, String)> {
+    // Resolve known CPython module exports before descriptor normalization.
+    // The scanner retains the original import for provenance checks; dispatch,
+    // receiver updates and call policy must use the same underlying symbol.
+    if let Some((owner, member)) = module_reexport(module, name) {
+        return canonical_global(owner, member).or_else(|| Some((owner, member.to_owned())));
+    }
+    if module == "logging" && matches!(name, "weakref.ref" | "weakref.proxy" | "weakref.WeakMethod")
+    {
+        return Some(("weakref", name["weakref.".len()..].into()));
+    }
+    if module == "__main__" {
+        return None;
+    }
+    if name.len() <= MAX_DOTTED_GLOBAL_BYTES
+        && matches!(
+            (module, name.trim_end_matches(".__call__")),
+            (
+                "decimal" | "_decimal",
+                "DecimalTuple.__getitem__" | "DecimalTuple.__base__.__getitem__"
+            ) | (
+                "functools",
+                "_CacheInfo.__getitem__" | "_CacheInfo.__base__.__getitem__"
+            )
+        )
+    {
+        return Some(("builtins", "tuple.__getitem__".into()));
+    }
+    if matches!(
+        module,
+        "collections" | "_collections" | "collections.abc" | "_collections_abc"
+    ) && name.len() <= MAX_DOTTED_GLOBAL_BYTES
+    {
+        let path = name.trim_end_matches(".__call__");
+        if let Some((class, member)) = path.split_once('.') {
+            let dict_base = matches!(class, "Counter" | "OrderedDict" | "defaultdict");
+            if dict_base {
+                let (head, tail) = member.split_once('.').unwrap_or((member, ""));
+                // Only normalize descriptors inherited from dict. Do not
+                // erase overrides such as Counter.update or OrderedDict.popitem.
+                let inherited = head == "__base__"
+                    || (class == "OrderedDict" && matches!(head, "get" | "__getitem__"))
+                    || (class != "OrderedDict"
+                        && matches!(
+                            head,
+                            "get"
+                                | "items"
+                                | "keys"
+                                | "values"
+                                | "clear"
+                                | "pop"
+                                | "popitem"
+                                | "setdefault"
+                                | "__iter__"
+                                | "__len__"
+                                | "__contains__"
+                                | "__setitem__"
+                        ))
+                    || (class == "defaultdict"
+                        && matches!(head, "update" | "__ior__" | "__delitem__"));
+                if inherited || (head == "__getitem__" && tail.starts_with("__objclass__")) {
+                    let method = if head == "__base__" { tail } else { member };
+                    let descriptor = format!("dict.{method}");
+                    return canonical_global("builtins", &descriptor)
+                        .or(Some(("builtins", descriptor)));
+                }
+            }
+            if let Some(method) = [
+                "ChainMap.__base__.",
+                "UserDict.__base__.",
+                "_collections_abc.MutableMapping.",
+                "abc.MutableMapping.",
+                "MutableMapping.",
+            ]
+            .iter()
+            .find_map(|p| path.strip_prefix(p))
+            {
+                return Some(("collections.abc", format!("MutableMapping.{method}")));
+            }
+            if let Some(method) = [
+                "_collections_abc.MutableSequence.",
+                "abc.MutableSequence.",
+                "MutableSequence.",
+            ]
+            .iter()
+            .find_map(|p| path.strip_prefix(p))
+            {
+                return Some(("collections.abc", format!("MutableSequence.{method}")));
+            }
+            if class == "ChainMap" && path != name {
+                return Some((module, path.into()));
+            }
+        }
+    }
+    if matches!(module, "operator" | "_operator") {
+        if let Some(method) = name
+            .trim_end_matches(".__call__")
+            .strip_prefix("__")
+            .and_then(|s| s.strip_suffix("__"))
+        {
+            if matches!(
+                method,
+                "call" | "getitem" | "setitem" | "delitem" | "iadd" | "iconcat" | "imul" | "ior"
+            ) {
+                return Some((module, method.into()));
+            }
+        }
+    }
+    if !name.contains('.')
+        || name.len() > MAX_DOTTED_GLOBAL_BYTES
+        || !(name.contains(".__") || name.starts_with("_sys."))
+        || bounded_dotted_name(name) != name
+    {
+        return None;
+    }
+    let original_module = module;
+    let mut path: Vec<&str> = Vec::new();
+    for part in name.split('.') {
+        let builtin = BUILTIN_MODULES.contains(&module);
+        match (path.as_slice(), part) {
+            ([], "_sys") if module == "collections" => module = "sys",
+            (["PosixPath" | "WindowsPath"], "__base__") if PATHLIB_MODULES.contains(&module) => {
+                path[0] = "Path"
+            }
+            (
+                [.., "__call__" | "__repr__" | "__str__" | "__get__" | "__eq__" | "__ne__" | "__hash__"],
+                "__self__",
+            ) => {
+                path.pop();
+            }
+            ([_], "__self__") if builtin => path.clear(),
+            ([class, _], "__objclass__") if builtin && builtin_class(class) => {
+                path.pop();
+            }
+            ([_, _], "__self__") if builtin => {
+                path.pop();
+            }
+            ([class], "__class__") if builtin && builtin_class(class) => {
+                path.clear();
+                path.push("type");
+            }
+            ([.., "__code__"], "__class__") => {
+                module = "types";
+                path.clear();
+                path.push("CodeType");
+            }
+            _ => path.push(part),
+        }
+    }
+    while path.len() > 1 && path.last() == Some(&"__call__") {
+        let owner = path[path.len() - 2];
+        // Preserve unbound descriptors and arbitrary classes' own __call__
+        // methods. Strip explicit dispatch on the functions modeled below.
+        if owner == "__class__"
+            || (path.len() == 2 && owner == "type")
+            || (owner != "__call__"
+                && !BUILTIN_MODULES.contains(&module)
+                && !matches!(
+                    module,
+                    "heapq" | "operator" | "_operator" | "re" | "weakref" | "tokenize"
+                ))
+        {
+            break;
+        }
+        path.pop();
+    }
+    let resolved = path.join(".");
+    (module != original_module || resolved != name).then_some((module, resolved))
+}
+
+fn builtin_class(name: &str) -> bool {
+    matches!(
+        name,
+        "type"
+            | "object"
+            | "int"
+            | "bool"
+            | "float"
+            | "complex"
+            | "str"
+            | "bytes"
+            | "bytearray"
+            | "dict"
+            | "list"
+            | "tuple"
+            | "set"
+            | "frozenset"
+            | "range"
+            | "enumerate"
+            | "reversed"
+            | "zip"
+            | "filter"
+            | "map"
+            | "slice"
+            | "memoryview"
+            | "property"
+            | "classmethod"
+            | "staticmethod"
+            | "super"
+    ) || LEGACY_BUILTIN_EXCEPTION_NAMES.contains(&name)
+}
+
 pub(crate) fn global_severity(module: &str, name: &str) -> Option<&'static str> {
     let mut severity = direct_global_severity(module, name);
     if severity == Some("critical") {
         return severity;
+    }
+
+    if let Some((owner, target)) = canonical_global(module, name) {
+        if let Some(level) = direct_global_severity(owner, &target) {
+            if level == "critical" {
+                return Some(level);
+            }
+            severity = Some(level);
+        }
     }
 
     // Only complete segments are eligible for dotted tail lookup. Truncation
@@ -526,6 +774,7 @@ fn dangerous_global_is_listed(module: &str, name: &str) -> bool {
                 | "FrameType.f_globals.__get__"
                 | "FrameType.f_locals.__get__"
                 | "FunctionType"
+                | "LambdaType"
                 | "GetSetDescriptorType.__get__"
                 | "LazyImportType.resolve"
                 | "MemberDescriptorType.__get__"

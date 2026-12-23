@@ -742,6 +742,15 @@ def _capture_trusted_loaded_interpreter_modules() -> Mapping[
                 loader,
                 MappingProxyType({name: module_namespace[name] for name in trusted_names}),
             )
+    # CPython 3.13+ installs the frozen implementation as collections.abc
+    # instead of shipping collections/abc.py. Capture only the actual alias.
+    abc = trusted.get("_collections_abc")
+    if (
+        abc is not None
+        and abc[3] is FrozenImporter
+        and _loaded_module_state_without_hooks("collections.abc")[1] is abc[0]
+    ):
+        trusted["collections.abc"] = abc
     return MappingProxyType(trusted)
 
 
@@ -2462,6 +2471,19 @@ def import_only_module_requires_origin_review(module_name: str, name: str) -> bo
     """Return whether a module resolves outside trusted install paths."""
     if module_name == "__builtin__" or _legacy_pickle_compat_reference_is_trusted(module_name, name):
         return False
+    if module_name == "collections.abc" and module_name in _TRUSTED_LOADED_INTERPRETER_MODULES:
+        if not (
+            _loaded_interpreter_module_matches_startup(module_name)
+            and _loaded_interpreter_module_matches_startup("_collections_abc")
+        ):
+            return True
+        spec = _TRUSTED_LOADED_INTERPRETER_MODULES[module_name][1]
+        spec_name = dict.get(vars(spec), "name")
+        return (
+            type(spec_name) is not str
+            or spec_name != "_collections_abc"
+            or _trusted_module_origin_kind("collections") != "stdlib"
+        )
     interpreter_trusted = _interpreter_module_resolution_is_trusted(module_name)
     if interpreter_trusted is not None:
         return not interpreter_trusted

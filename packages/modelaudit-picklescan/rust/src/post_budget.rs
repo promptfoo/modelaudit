@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::opcode::{parse_opcode, ArgValue, ParsedOpcode, STACK_GLOBAL_STRING_OPCODES};
 use crate::policy::global_severity;
@@ -14,6 +14,55 @@ const MAX_RAW_LINE_WORK_BYTES: usize = 256 * 1024;
 const MAX_EVIDENCE_BYTES_PER_SEVERITY: usize = 256 * 1024;
 const MIN_EVIDENCE_COST: usize = 256;
 const MAX_TAIL_STATE_ENTRIES: usize = 65_536;
+
+// Even an unresolved write cannot remove an occupied public slot. Thus
+// MEMOIZE targets a slot in [occupied, occupied + unresolved_writes].
+// Build an ordered index only after uncertainty arises. Remove invalidated
+// keys from it so repeated writes never rescan a large unaffected memo.
+#[derive(Default)]
+pub(crate) struct MemoSlots {
+    occupied: i64,
+    pub(crate) unresolved_writes: i64,
+    live: Option<BTreeSet<i64>>,
+}
+
+impl MemoSlots {
+    pub(crate) fn next_index(&self) -> Option<i64> {
+        (self.unresolved_writes == 0).then_some(self.occupied)
+    }
+
+    pub(crate) fn record_write(&mut self, index: i64, fresh: bool) {
+        if index >= 0 {
+            self.occupied += i64::from(fresh);
+            if let Some(live) = self.live.as_mut() {
+                live.insert(index);
+            }
+        }
+    }
+
+    pub(crate) fn invalidate(
+        &mut self,
+        opcode: &ParsedOpcode,
+        keys: impl Iterator<Item = i64>,
+    ) -> Vec<i64> {
+        let upper = self.occupied.saturating_add(self.unresolved_writes);
+        self.unresolved_writes = self.unresolved_writes.saturating_add(1);
+        if matches!(opcode.arg, ArgValue::OversizedMemoIndex) {
+            return vec![];
+        }
+        let live = self
+            .live
+            .get_or_insert_with(|| keys.filter(|key| *key >= 0).collect());
+        if opcode.name != "MEMOIZE" {
+            return std::mem::take(live).into_iter().collect();
+        }
+        let aliases: Vec<_> = live.range(self.occupied..=upper).copied().collect();
+        for index in &aliases {
+            live.remove(index);
+        }
+        aliases
+    }
+}
 
 pub(crate) struct PostBudgetGlobalMatch {
     pub(crate) module: String,
@@ -116,12 +165,20 @@ pub(crate) fn post_budget_global_matches(
     position_offset: usize,
     initial_stack: &[StackValue],
     initial_memo: &HashMap<i64, StackValue>,
+    unresolved_writes: i64,
 ) -> (Vec<PostBudgetGlobalMatch>, bool) {
     let mut sink = PostBudgetMatches {
         position_offset,
         ..Default::default()
     };
-    record_post_budget_opcode_stream(payload, tail_start, initial_stack, initial_memo, &mut sink);
+    record_post_budget_opcode_stream(
+        payload,
+        tail_start,
+        initial_stack,
+        initial_memo,
+        unresolved_writes,
+        &mut sink,
+    );
     sink.work_bytes = 0;
 
     // Raw GLOBAL and INST candidates on one line share their name and
@@ -218,6 +275,7 @@ fn record_post_budget_opcode_stream(
     mut index: usize,
     initial_stack: &[StackValue],
     initial_memo: &HashMap<i64, StackValue>,
+    unresolved_writes: i64,
     sink: &mut PostBudgetMatches,
 ) {
     let mut stack: Vec<_> = initial_stack.iter().map(inherited_stack_value).collect();
@@ -225,15 +283,29 @@ fn record_post_budget_opcode_stream(
     // The main interpreter uses negative keys for internal object identities.
     // Only public slots contribute to pickle's len(memo) for MEMOIZE.
     let initial_memo_len = initial_memo.keys().filter(|key| **key >= 0).count() as i64;
-    let mut memo_len = initial_memo_len;
+    let mut slots = MemoSlots {
+        occupied: initial_memo_len,
+        unresolved_writes,
+        ..MemoSlots::default()
+    };
 
     while index < payload.len() {
         let parsed = match parse_opcode(payload, index, payload.len()) {
             Ok(parsed) => parsed,
             Err(error) if error.report_index.is_none() => {
                 stack.clear();
-                memo_overlay.clear();
-                memo_len = initial_memo_len;
+                // Do not restore inherited bindings invalidated by an uncertain write.
+                if slots.next_index().is_some() {
+                    // HashMap::clear keeps its allocation. Many tiny valid
+                    // writes followed by errors would repeatedly sweep the
+                    // previous high-water capacity. Retain only small maps.
+                    if memo_overlay.capacity() > 64 {
+                        memo_overlay = HashMap::new();
+                    } else {
+                        memo_overlay.clear();
+                    }
+                    slots.occupied = initial_memo_len;
+                }
                 index += 1;
                 continue;
             }
@@ -249,7 +321,7 @@ fn record_post_budget_opcode_stream(
             payload,
             &mut stack,
             &mut memo_overlay,
-            &mut memo_len,
+            &mut slots,
             initial_memo,
             sink,
         )
@@ -270,7 +342,7 @@ fn handle_post_budget_opcode(
     payload: &[u8],
     stack: &mut Vec<StackValue>,
     memo_overlay: &mut HashMap<i64, StackValue>,
-    memo_len: &mut i64,
+    slots: &mut MemoSlots,
     initial_memo: &HashMap<i64, StackValue>,
     sink: &mut PostBudgetMatches,
 ) -> Option<()> {
@@ -314,27 +386,40 @@ fn handle_post_budget_opcode(
         }
         "PUT" | "BINPUT" | "LONG_BINPUT" | "MEMOIZE" => {
             let index = if opcode.name == "MEMOIZE" {
-                Some(*memo_len)
+                slots.next_index()
             } else {
                 opcode.arg.as_i64().filter(|&key| key >= 0)
             };
-            if let (Some(index), Some(value)) = (index, stack.last()) {
+            let Some(index) = index else {
+                // The live-key filter also masks inherited values without
+                // copying them into the bounded tail overlay.
+                slots.invalidate(
+                    opcode,
+                    initial_memo.keys().chain(memo_overlay.keys()).copied(),
+                );
+                return Some(());
+            };
+            if let Some(value) = stack.last() {
                 sink.charge_work(copy_cost(value, false))?;
-                if memo_overlay.insert(index, value.clone()).is_none()
-                    && !initial_memo.contains_key(&index)
-                {
-                    *memo_len = (*memo_len).saturating_add(1);
-                }
+                let fresh = memo_overlay.insert(index, value.clone()).is_none()
+                    && !initial_memo.contains_key(&index);
+                slots.record_write(index, fresh);
             }
         }
         "GET" | "BINGET" | "LONG_BINGET" => {
-            if let Some(index) = opcode.arg.as_i64() {
+            if let Some(index) = opcode
+                .arg
+                .as_i64()
+                .filter(|index| slots.live.as_ref().is_none_or(|live| live.contains(index)))
+            {
                 let value = memo_overlay
                     .get(&index)
-                    .or_else(|| initial_memo.get(&index).filter(|_| index >= 0))
+                    .or_else(|| initial_memo.get(&index))
                     .unwrap_or(&StackValue::Other);
                 sink.charge_work(copy_cost(value, false))?;
                 stack.push(inherited_stack_value(value));
+            } else {
+                stack.push(StackValue::Other);
             }
         }
         "GLOBAL" | "INST" | "STACK_GLOBAL" | "EXT1" | "EXT2" | "EXT4" => {
@@ -484,9 +569,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn uncertain_memo_targets_keep_occupied_slots_and_discard_live_aliases_once() {
+        let mut slots = MemoSlots::default();
+        let keys = [-1, 0, 3];
+        for key in keys {
+            slots.record_write(key, true);
+        }
+        assert_eq!(slots.next_index(), Some(2));
+        let parse = |payload: &[u8]| parse_opcode(payload, 0, payload.len()).ok().unwrap();
+        let oversized = parse(b"p9223372036854775808\n");
+        assert!(slots.invalidate(&oversized, keys.into_iter()).is_empty());
+        let implicit = parse(b"\x94");
+        assert_eq!(slots.invalidate(&implicit, keys.into_iter()), [3]);
+        assert!(slots.invalidate(&implicit, keys.into_iter()).is_empty());
+        slots.record_write(3, false);
+        assert_eq!(slots.occupied, 2);
+        assert_eq!(slots.invalidate(&implicit, keys.into_iter()), [3]);
+        let invalid = parse(b"p?\n");
+        assert_eq!(slots.invalidate(&invalid, keys.into_iter()), [0]);
+        assert!(slots.invalidate(&invalid, keys.into_iter()).is_empty());
+    }
+
+    #[test]
     fn raw_lines_preserve_offsets_and_interleaved_extensions_after_stop() {
         let tail = b".\xffcos\nsystem\n\x82\x0ai__main__\nf\nc\nignored\ncos\nsystem";
-        let (matches, incomplete) = post_budget_global_matches(tail, 0, 100, &[], &HashMap::new());
+        let (matches, incomplete) =
+            post_budget_global_matches(tail, 0, 100, &[], &HashMap::new(), 0);
         assert!(!incomplete);
         let observed: Vec<_> = matches
             .iter()
@@ -506,7 +614,7 @@ mod tests {
     fn structured_and_raw_hits_share_opcode_keys_but_keep_distinct_offsets() {
         let payload = b"cos\nsystem\nios\nsystem\n.cos\nsystem\n";
         let (matches, incomplete) =
-            post_budget_global_matches(payload, 0, 100, &[], &HashMap::new());
+            post_budget_global_matches(payload, 0, 100, &[], &HashMap::new(), 0);
         assert!(!incomplete);
         let positions: Vec<_> = matches.iter().map(|m| m.position).collect();
         assert_eq!(positions, [100, 111, 124]);
@@ -518,7 +626,8 @@ mod tests {
         let mut tail = b".\n".to_vec();
         tail.extend_from_slice(&[b'c'; 16384]);
         tail.extend_from_slice(b"\x83\x01\x00R");
-        let (matches, incomplete) = post_budget_global_matches(&tail, 0, 0, &[], &HashMap::new());
+        let (matches, incomplete) =
+            post_budget_global_matches(&tail, 0, 0, &[], &HashMap::new(), 0);
         assert!(!incomplete);
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].position, 16386);
@@ -530,7 +639,8 @@ mod tests {
         let mut tail = b".".to_vec();
         tail.extend_from_slice(&[b'c'; 4096]);
         tail.extend_from_slice(b"cos\nsystem\n");
-        let (matches, incomplete) = post_budget_global_matches(&tail, 0, 0, &[], &HashMap::new());
+        let (matches, incomplete) =
+            post_budget_global_matches(&tail, 0, 0, &[], &HashMap::new(), 0);
         assert!(incomplete);
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].pattern(), "os\nsystem");
@@ -562,13 +672,13 @@ mod tests {
     #[test]
     fn repeated_memo_copies_stop_without_disabling_raw_evidence() {
         let value = StackValue::Text {
-            value: "v".repeat(64 * 1024),
+            value: "v".repeat(64 * 1024).into(),
             memo_read: false,
         };
         let mut payload = b"h\x000".repeat(MAX_PASS_WORK_BYTES / (64 * 1024) + 1);
         payload.extend_from_slice(b".cos\nsystem\n");
         let (matches, incomplete) =
-            post_budget_global_matches(&payload, 0, 0, &[], &HashMap::from([(0, value)]));
+            post_budget_global_matches(&payload, 0, 0, &[], &HashMap::from([(0, value)]), 0);
         assert!(incomplete);
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].pattern(), "os\nsystem");
@@ -585,7 +695,7 @@ mod tests {
         };
         let bounded = &payload[..payload.len() - 1];
         let (matches, incomplete) =
-            post_budget_global_matches(bounded, start, 160, &[inherited], &HashMap::new());
+            post_budget_global_matches(bounded, start, 160, &[inherited], &HashMap::new(), 0);
         assert!(!incomplete);
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].position, 160 + start + 8);

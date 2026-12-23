@@ -1,7 +1,10 @@
 use crate::opcode::{decode_hex_byte, parse_opcode, ParseError, ParseErrorKind, ParsedOpcode};
-use crate::options::DEFAULT_MAX_STRING_LITERAL_SCAN_CHARS;
+use crate::options::{
+    LiteralDeadline, DEFAULT_MAX_STRING_LITERAL_SCAN_CHARS, TIME_CHECK_INTERVAL_OPCODES,
+};
 use crate::policy::global_severity;
 
+const TIME_CHECK_INTERVAL_OFFSETS: usize = 256;
 const ENCODED_LITERAL_PROBE_CHARS: usize = 64;
 const MIN_BASE64_LITERAL_CHARS: usize = 4;
 const MIN_GENERAL_ENCODED_LITERAL_CHARS: usize = 16;
@@ -46,6 +49,7 @@ pub(crate) fn decode_possible_encoded_pickle(
         return Vec::new();
     }
 
+    let mut retained_bytes = 0usize;
     let mut decoded_values: Vec<DecodedNestedPayload> = Vec::new();
     let decoded_probe_bytes = max_nested_pickle_bytes.max(DEFAULT_MAX_STRING_LITERAL_SCAN_CHARS);
     let max_base64_nested_pickle_chars = decoded_probe_bytes.div_ceil(3).saturating_mul(4);
@@ -84,6 +88,13 @@ pub(crate) fn decode_possible_encoded_pickle(
                             && existing.payload == payload
                             && existing.analysis_incomplete == analysis_incomplete
                     }) {
+                        retained_bytes = retained_bytes.saturating_add(payload.len());
+                        if decoded_values.len() >= MAX_NESTED_PAYLOAD_PROBES
+                            || retained_bytes > 16 * 1024 * 1024
+                        {
+                            LiteralDeadline::charge_nested(usize::MAX);
+                            return decoded_values;
+                        }
                         decoded_values.push(DecodedNestedPayload {
                             encoding: "base64",
                             payload: payload.to_vec(),
@@ -107,6 +118,13 @@ pub(crate) fn decode_possible_encoded_pickle(
                 for (payload, analysis_incomplete) in
                     decoded_pickle_payloads(&decoded, max_nested_pickle_bytes)
                 {
+                    retained_bytes = retained_bytes.saturating_add(payload.len());
+                    if decoded_values.len() >= MAX_NESTED_PAYLOAD_PROBES
+                        || retained_bytes > 16 * 1024 * 1024
+                    {
+                        LiteralDeadline::charge_nested(usize::MAX);
+                        return decoded_values;
+                    }
                     decoded_values.push(DecodedNestedPayload {
                         encoding,
                         payload: payload.to_vec(),
@@ -211,6 +229,10 @@ fn decoded_pickle_payloads(decoded: &[u8], max_nested_pickle_bytes: usize) -> Ve
                 }
                 Ok(None) | Err(_) => continue,
             };
+        if payloads.len() >= MAX_NESTED_PAYLOAD_PROBES {
+            LiteralDeadline::charge_nested(usize::MAX);
+            break;
+        }
         payloads.push((&probe[..payload_len], analysis_incomplete));
         if analysis_incomplete {
             break;
@@ -320,11 +342,27 @@ pub(crate) fn pickle_payload_extent_result(
 // but extent and truncation checks need the error to report incomplete scans.
 fn first_stream(value: &[u8]) -> impl Iterator<Item = Result<ParsedOpcode, ParseError>> + '_ {
     let mut index = 0;
+    let mut count = 0usize;
     std::iter::from_fn(move || {
-        if index >= value.len() {
+        count += 1;
+        if index >= value.len()
+            || (count % TIME_CHECK_INTERVAL_OPCODES == 0 && LiteralDeadline::expired())
+        {
+            return None;
+        }
+        if LiteralDeadline::nested_limit_reached() {
             return None;
         }
         let parsed = parse_opcode(value, index, value.len());
+        let cost = match &parsed {
+            Ok(op) => op.next.saturating_sub(index).max(1),
+            // Line operands can search the remaining suffix before failing.
+            Err(_) if b"VSPILFcgpi".contains(&value[index]) => value.len() - index,
+            Err(_) => 1,
+        };
+        if !LiteralDeadline::charge_nested(cost) {
+            return None;
+        }
         index = match &parsed {
             Ok(op) if op.name != "STOP" => op.next,
             _ => value.len(),
@@ -728,7 +766,12 @@ fn is_protocol0_import_reference(value: &[u8]) -> bool {
 }
 
 pub(crate) fn nested_pickle_probe_offsets(value: &[u8]) -> impl Iterator<Item = usize> + '_ {
-    (0..value.len().saturating_sub(1)).filter(|&index| has_nested_probe_prefix(&value[index..]))
+    // Poll before prefix and Unicode filtering: rejected probes can each
+    // parse the entire suffix without ever consuming a probe budget.
+    (0..value.len().saturating_sub(1))
+        .take_while(|index| index % TIME_CHECK_INTERVAL_OFFSETS != 0 || !LiteralDeadline::expired())
+        .filter(|&index| has_nested_probe_prefix(&value[index..]))
+        .take_while(|_| !LiteralDeadline::nested_limit_reached() && !LiteralDeadline::expired())
 }
 
 pub(crate) fn is_unicode_nested_probe(value: &[u8], max_bytes: usize) -> bool {
@@ -840,6 +883,9 @@ pub(crate) fn encoded_nested_literal_probe_windows_with_limit(
         .or(limit_exceeded_encoding);
     let mid_scan_len = value.len().min(MAX_ENCODED_LITERAL_MID_SCAN_BYTES);
     for index in padded_prefix_end..mid_scan_len {
+        if index % TIME_CHECK_INTERVAL_OFFSETS == 0 && LiteralDeadline::expired() {
+            break;
+        }
         if !value.is_char_boundary(index) {
             continue;
         }
@@ -947,6 +993,9 @@ pub(crate) fn encoded_literal_may_contain_pickle(value: &str) -> bool {
     }
 
     for index in 0..stripped.len() {
+        if index % TIME_CHECK_INTERVAL_OFFSETS == 0 && LiteralDeadline::expired() {
+            break;
+        }
         if stripped.is_char_boundary(index)
             && (starts_encoded_pickle_at(stripped, index)
                 || encoded_pickle_prefix_probe_limit_kind_at(stripped, index).is_some())
@@ -969,6 +1018,9 @@ fn embedded_long_protocol0_base64_probe_windows(
     let mut raw_positions = Vec::with_capacity(value.len().min(max_compact_chars));
     let mut compact_chars_at_mid_scan = None;
     for (raw_index, byte) in value.bytes().enumerate() {
+        if raw_index % TIME_CHECK_INTERVAL_OFFSETS == 0 && LiteralDeadline::expired() {
+            break;
+        }
         if raw_index >= MAX_ENCODED_LITERAL_MID_SCAN_BYTES {
             let compact_chars_at_mid_scan = *compact_chars_at_mid_scan.get_or_insert(compact.len());
             if compact.len().saturating_sub(compact_chars_at_mid_scan) >= tail_compact_chars {
@@ -1271,11 +1323,11 @@ fn encoded_pickle_kind_at(value: &str, index: usize) -> Option<&'static str> {
     {
         return None;
     }
-    let normalized_base64_token =
-        normalize_base64_literal(probe, MIN_GENERAL_ENCODED_LITERAL_CHARS, probe.len());
     let is_short_base64_candidate = base64_data_len < MIN_GENERAL_ENCODED_LITERAL_CHARS
         && (!starts_base64_token
-            || normalized_base64_token.len() < MIN_GENERAL_ENCODED_LITERAL_CHARS);
+            || normalize_base64_literal(probe, MIN_GENERAL_ENCODED_LITERAL_CHARS, probe.len())
+                .len()
+                < MIN_GENERAL_ENCODED_LITERAL_CHARS);
     let base64_has_pickle_prefix = if is_short_base64_candidate {
         (starts_base64_token
             || base64_token.ends_with('=')
@@ -1575,10 +1627,14 @@ fn has_raw_persistent_id_prefix(value: &[u8], last_q: usize) -> bool {
 fn raw_persistent_id_offsets(value: &[u8]) -> impl Iterator<Item = usize> + '_ {
     let last_q = value.iter().rposition(|&byte| byte == b'Q');
     last_q.into_iter().flat_map(move |last_q| {
-        (0..=last_q).filter(move |&offset| {
-            is_pickle_prefix_start_byte(value[offset])
-                && has_raw_persistent_id_prefix(&value[offset..], last_q - offset)
-        })
+        (0..=last_q)
+            .take_while(|index| {
+                index % TIME_CHECK_INTERVAL_OFFSETS != 0 || !LiteralDeadline::expired()
+            })
+            .filter(move |&offset| {
+                is_pickle_prefix_start_byte(value[offset])
+                    && has_raw_persistent_id_prefix(&value[offset..], last_q - offset)
+            })
     })
 }
 
@@ -1764,6 +1820,21 @@ fn base64_prefix_has_pickle_prefix_with_probe_chars(
 }
 
 fn base64_prefix_has_nested_probe_prefix(value: &str, max_input_bytes: usize) -> bool {
+    // Interior probes require a viable opcode at decoded offset zero.
+    // Strict and lenient decoders agree on two leading alphabet characters.
+    if let [a, b, ..] = value.as_bytes() {
+        if let (Some(a), Some(b)) = (base64_value(*a), base64_value(*b)) {
+            let opcode = (a << 2) | (b >> 4);
+            // NEWOBJ(_EX) needs a nonempty stack. For 8-byte lengths the
+            // high nibble of the first length byte alone may exceed the probe.
+            if matches!(opcode, 0x81 | 0x92)
+                || (matches!(opcode, 0x8d | 0x8e | 0x96)
+                    && usize::from(b << 4) > ENCODED_LITERAL_PROBE_CHARS)
+            {
+                return false;
+            }
+        }
+    }
     base64_literal_candidates(value, ENCODED_LITERAL_PROBE_CHARS, max_input_bytes).any(|prefix| {
         decode_base64_candidate(prefix.text())
             .is_some_and(|decoded| has_nested_probe_prefix(&decoded))
@@ -2202,7 +2273,36 @@ fn take_bytes_str_slice(value: &str, count: usize) -> &str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn decoded_candidates_charge_before_retaining_unbounded_views() {
+        let _scope =
+            LiteralDeadline::enter(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        let encoded = b"\x80\x02N.".repeat(2 * MAX_NESTED_PAYLOAD_PROBES);
+        assert!(
+            decoded_pickle_payloads(&encoded, encoded.len()).len() <= MAX_NESTED_PAYLOAD_PROBES
+        );
+        assert!(LiteralDeadline::nested_limit_reached());
+    }
+
     const TEST_MAX_NESTED_PICKLE_BYTES: usize = 2 * 1024 * 1024;
+
+    #[test]
+    fn base64_interior_probe_keeps_viable_length_prefixed_payloads() {
+        for opcode in [0x8d, 0x8e, 0x96] {
+            let mut data = vec![opcode];
+            data.extend(16_u64.to_le_bytes());
+            data.extend([b'x'; 16]);
+            data.extend(b"Q.");
+            let mut token = encode_base64_for_test(&data);
+            assert!(base64_prefix_has_nested_probe_prefix(&token, token.len()));
+            token.insert(2, '!');
+            assert!(base64_prefix_has_nested_probe_prefix(&token, token.len()));
+        }
+        // A token boundary still probes subsequent decoded offsets.
+        let token = encode_base64_for_test(b"\x92\x80\x04N.");
+        assert!(!base64_prefix_has_nested_probe_prefix(&token, token.len()));
+        assert!(base64_prefix_has_pickle_prefix(&token));
+    }
 
     #[test]
     fn base64_tokens_preserve_origin_and_bounds() {

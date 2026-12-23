@@ -3997,10 +3997,44 @@ def _computed_del_binding() -> bytes:
     return _dynamic_dunder_name_payload("del") + _global_operand("pathlib", "Path.touch")
 
 
-def _del_namespace_from_pairs() -> bytes:
+def _del_namespace_from_pairs(*, opaque: bool = True) -> bytes:
     pair = _tuple_payload_operands([_dynamic_dunder_name_payload("del"), _global_operand("pathlib", "Path.touch")])
     pairs = _tuple_payload_operands([pair])
+    if opaque:
+        # iter(pairs) has the same bindings but exercises the untracked input path.
+        pairs = _global_operand("builtins", "iter") + _tuple_payload_operands([pairs]) + b"R"
     return _global_operand("builtins", "dict") + _tuple_payload_operands([pairs]) + b"R"
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        None,
+        ("builtins", "dict.__init__"),
+        ("builtins", "dict.update"),
+        ("builtins", "dict.__ior__"),
+        ("operator", "ior"),
+    ],
+)
+def test_scan_bytes_tracks_tuple_pair_finalizer(tmp_path: Path, mutation: tuple[str, str] | None) -> None:
+    marker = tmp_path / "touched"
+    source = _del_namespace_from_pairs(opaque=False)
+    setup = _global_operand("builtins", "type")
+    if mutation is None:
+        load_class = setup + b"(" + _build_path_type(marker, source) + b"h\x00"
+    else:
+        setup += b"}\x940" + _global_operand(*mutation) + b"h\x00" + source + b"\x86R0"
+        load_class = setup + b"(" + _build_path_type(marker, b"h\x00") + b"h\x01"
+    instance = b"\x80\x04" + load_class + _text_operand(str(marker)) + b"\x85R"
+    for suffix in [b".", b"0N."]:
+        report = scan_bytes(instance + suffix)
+        _assert_suspicious_callable_attribute(report)
+        assert any(
+            f.rule_code == "DYNAMIC_TYPE_CALLABLE_ATTRIBUTE"
+            and f.details.get("attribute_name") == "__del__"
+            and f.details.get("callable_import_reference") == "pathlib.Path.touch"
+            for f in report.findings
+        )
 
 
 def _assert_path_finalizer(marker: Path, load_class: bytes, check: Callable[[PickleReport], None]) -> None:
