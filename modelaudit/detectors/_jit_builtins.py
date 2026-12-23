@@ -1534,7 +1534,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 for name, (owner, token) in self._cell_owners.get(node, {}).items()
             }
 
-    def _publish_writes(self) -> None:
+    def _publish_writes(self, fixed: str | None = None) -> None:
         frame = len(self.scope_kinds) - 1
         cells = self._nonlocal_names.get(frame, {})
         # Summaries describe declarations. Only completed bodies can publish
@@ -1543,6 +1543,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if name not in self.alias_scopes[-1]:
                 continue
             owner = cells.get(name, 0)
+            # An escaped cell is no longer addressable. A single definite
+            # scalar assignment cannot introduce a risky callable there.
+            if owner < 0 and fixed in _SCALAR_SHADOWS and self._same_builtin(name, fixed, -1):
+                continue
             deleted = self._global_delete_marker(name) in self.builtins_module_aliases[-1]
             if not 0 <= owner < frame or (
                 name not in self.defined_names[-1] and not (deleted and name in self.dangerous_builtins)
@@ -5639,7 +5643,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     terminal = self._visit_statements(function_node.body)
                     returned = terminal.value if isinstance(terminal, ast.Return) else None
                 if not deferred:
-                    self._publish_writes()
+                    self._publish_writes(self._fixed_writes.get(id(function_node)))
                 elif summary[0] and self.limits is not None:
                     self.limits.add(_UNRESOLVED_PROPERTY_REASON)
                 if function_id in self._declared_writers or (
