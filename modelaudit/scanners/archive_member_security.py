@@ -2585,6 +2585,16 @@ def _methods_stay_dormant(tree: ast.AST) -> bool:
     return bool(classes) and not classes.intersection(identities)
 
 
+def _indexed_property(node: ast.stmt) -> ast.Subscript | None:
+    match node:
+        case ast.FunctionDef(
+            decorator_list=[ast.Name(id="property")],
+            body=[ast.Return(value=ast.Subscript(value=ast.Name(), slice=ast.Constant()) as item)],
+        ):
+            return item
+    return None
+
+
 def _replaced_property_defaults(tree: ast.AST) -> dict[ast.expr, ast.expr]:
     """Use an installed default only if the original cannot escape or be read."""
     from ..detectors._jit_builtins import _SCALAR_SHADOWS, _fresh_instance_method
@@ -2612,17 +2622,11 @@ def _replaced_property_defaults(tree: ast.AST) -> dict[ast.expr, ast.expr]:
                 if name not in lists or helper not in _SCALAR_SHADOWS:
                     return {}
             case ast.ClassDef(
-                body=[
-                    ast.FunctionDef(
-                        decorator_list=[ast.Name(id="property")],
-                        returns=None,
-                        body=[ast.Return(value=ast.Subscript(value=ast.Name(), slice=ast.Constant()))],
-                        args=ast.arguments(defaults=[ast.Name(id=source) as arg]),
-                    ) as fn
-                ]
+                body=[ast.FunctionDef(returns=None, args=ast.arguments(defaults=[ast.Name(id=source) as arg])) as fn]
             ):
                 if (
-                    default is not None
+                    not _indexed_property(fn)
+                    or default is not None
                     or source not in lists
                     or stmt.name in protected
                     or stmt.name in lists
@@ -2643,6 +2647,9 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
     def __init__(self, *, isolate_methods: bool = False) -> None:
         self._isolate_methods = isolate_methods
         self._installed_defaults: dict[ast.expr, ast.expr] = {}
+        self._deferred_builtins: frozenset[str] = frozenset()
+        self._returned_item: ast.Subscript | None = None
+        self.returned_builtins: set[str] = set()
         self.alias_scopes: _AliasScopes = [{}]
         self._member_binding_roots: set[str] = set()
         self._class_scope_ids: set[int] = set()
@@ -4585,7 +4592,14 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             self._pop_alias_scope()
 
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        if (
+            self._deferred_builtins
+            and id(self.alias_scopes[-1]) in self._class_scope_ids
+            and not _lookup_bound_alias("property", self.alias_scopes)[1]
+        ):
+            self._returned_item = _indexed_property(node)
         self._visit_function_scope(node)
+        self._returned_item = None
         self._bind_name(node.name, None)
 
     visit_AsyncFunctionDef = visit_FunctionDef
@@ -6104,7 +6118,12 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                 for resolved_name in resolved_names:
                     normalized_name = _normalized_high_risk_python_call_name(resolved_name)
                     if normalized_name is not None:
-                        self.risky_calls.add(normalized_name)
+                        # A property can return a callback without invoking it.
+                        # The initial slot may change before an instance reads it.
+                        if node is self._returned_item and normalized_name in self._deferred_builtins:
+                            self.returned_builtins.add(normalized_name)
+                        else:
+                            self.risky_calls.add(normalized_name)
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
@@ -6148,10 +6167,18 @@ def high_risk_python_calls_in_tree(
         )
         isolate = not package_has_peers and not builtin_limits and _methods_stay_dormant(tree)
     visitor = _HighRiskPythonCallVisitor(isolate_methods=isolate)
-    if builtin_limits is not None and not (package_has_peers or builtin_limits or isolate):
-        visitor._installed_defaults = _replaced_property_defaults(tree)
+    if builtin_limits is not None and not package_has_peers:
+        from ..detectors.jit_script import DANGEROUS_BUILTINS
+
+        visitor._deferred_builtins = frozenset(DANGEROUS_BUILTINS)
+        if not (builtin_limits or isolate):
+            visitor._installed_defaults = _replaced_property_defaults(tree)
     visitor.visit(tree)
     visitor.risky_calls.update(names & _HIGH_RISK_PYTHON_CALLS)
+    if builtin_limits is not None and visitor.returned_builtins - visitor.risky_calls:
+        from ..detectors._jit_builtins import _UNRESOLVED_PROPERTY_REASON
+
+        builtin_limits.add(_UNRESOLVED_PROPERTY_REASON)
     return {
         HighRiskPythonCall(name=name, rule_code=_rule_code_for_high_risk_call(name)) for name in visitor.risky_calls
     }

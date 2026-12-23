@@ -4222,6 +4222,26 @@ def test_torch_package_method_can_replace_captured_resolver(mutation: str, looku
     _assert_package_calls(source.replace(mutation, "getattr=lambda obj,key:len"), set())
 
 
+@pytest.mark.parametrize("callback", ["len", "eval"])
+def test_torch_package_indexed_property_reference_requires_call_evidence(tmp_path: Path, callback: str) -> None:
+    setup = "q=[eval]\nclass Box:\n @property\n def child(self):return q[0]\n"
+    change = f"class Other:\n def __getitem__(self,key):return {callback}\nq=Other()\n"
+    call = "answer=Box().child('1+1')\n"
+    source = setup + change + call
+    path = tmp_path / "bundle.pt"
+    _write_torch_package(path, source)
+    result = core.scan_model_directory_or_file(str(path), cache_enabled=False)
+    finding = any(issue.rule_code == "S104" for issue in result.issues)
+    assert not finding or callback == "eval"
+    assert core.determine_exit_code(result) == (1 if finding else 2)
+    if not finding:
+        assert any("jit_unresolved_property" in check.details.get("reasons", []) for check in result.checks)
+    for code, peers in ((setup + call + change + call, False), (source, True)):
+        calls = high_risk_python_calls_in_source(code.encode(), builtin_limits=set(), package_has_peers=peers)
+        assert {c.name for c in calls} == {"eval"}
+    assert {c.name for c in high_risk_python_calls_in_source(source.encode())} == {"eval"}
+
+
 def test_torch_package_property_uses_default_installed_before_first_read() -> None:
     setup = "q=[eval]\nclass Box:\n @property\n def child(self, callbacks=q):return callbacks[0]\n"
     replace = "q[0]=len\nBox.child.fget.__defaults__=([len],)\n"
