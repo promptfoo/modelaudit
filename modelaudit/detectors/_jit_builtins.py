@@ -215,6 +215,17 @@ def _visit_callable_defaults(self: ast.NodeVisitor, node: ast.Lambda | ast.Funct
             self.visit(default)
 
 
+def _simple_return(body: list[ast.stmt]) -> ast.Return | None:
+    result = None
+    for stmt in body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+            continue
+        if result is not None or not isinstance(stmt, ast.Return):
+            return None
+        result = stmt
+    return result
+
+
 def _function_annotations(node: ast.FunctionDef | ast.AsyncFunctionDef) -> Iterator[tuple[str, ast.expr]]:
     args = node.args
     for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
@@ -956,25 +967,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if function_node is None:
                 continue
             if isinstance(function_node, ast.Lambda):
-                direct_return = function_node.body if isinstance(function_node.body, ast.Name) else None
+                direct_return = function_node.body
+            elif (ret := _simple_return(function_node.body)) and ret.value:
+                direct_return = ret.value
             else:
-                executable_statements = [
-                    statement
-                    for statement in function_node.body
-                    if not (
-                        isinstance(statement, ast.Expr)
-                        and isinstance(statement.value, ast.Constant)
-                        and isinstance(statement.value.value, str)
-                    )
-                ]
-                direct_return = (
-                    executable_statements[0].value
-                    if len(executable_statements) == 1
-                    and isinstance(executable_statements[0], ast.Return)
-                    and isinstance(executable_statements[0].value, ast.Name)
-                    else None
-                )
-            if direct_return is None:
+                continue
+            if not isinstance(direct_return, ast.Name):
                 continue
             if not self._reserve_call_expansion():
                 break
@@ -1001,38 +999,60 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             or ("__get__" in self._uncertain_descriptors and fid in self._descriptor_getters)
             for fid, _ in summary[2]
         )
-        if replaced and self.limits is not None:
-            self.limits.add(_UNRESOLVED_PROPERTY_REASON)
+        uncertain = replaced
+        builtin = summary[1][0] if summary[1] else None
         if not replaced and summary[2] and all(fid.startswith("property:") for fid, _ in summary[2]):
             override = ast.Attribute(value=node.value, attr="__getattribute__", ctx=ast.Load())
-            escaped = isinstance(node.value, ast.Name) and self._instance_escaped(node.value.id)
-            if not escaped and not self.work.index_limited and self._function_summary_for_node(override) is None:
+            lookup = self._function_summary_for_node(override)
+            uncertain = isinstance(node.value, ast.Name) and self._instance_escaped(node.value.id)
+            if lookup and not self._forwards_lookup(lookup):
+                uncertain = True
+                builtin = (lookup[1] and lookup[1][0]) or builtin
+            if not uncertain and not self.work.index_limited:
                 return summary
         if any(fid.startswith(("property:", "wrapped_property:")) for fid, _ in summary[2]):
             # A stack or branch may have replaced the descriptor. Applying its
             # effects unconditionally could erase a live callback.
-            self._unresolved_property(node, summary[1][0] if summary[1] else None)
+            self._unresolved_property(node, builtin, uncertain=uncertain)
         return None
 
-    def _unresolved_property(self, node: ast.Attribute, builtin: str | None = None) -> None:
+    def _forwards_lookup(self, lookup: _FunctionAliasSummary) -> bool:
+        if len(lookup[2]) != 1 or not self._is_unshadowed_name("object") or "object" in self._uncertain_descriptors:
+            return False
+        method = self.function_nodes.get(lookup[2][0][0])
+        if not isinstance(method, ast.FunctionDef) or method.decorator_list or len(method.body) > 2:
+            return False
+        args = method.args
+        if args.posonlyargs or args.kwonlyargs or args.kwarg or args.vararg or len(args.args) != 2:
+            return False
+        ret = _simple_return(method.body)
+        match ret.value if ret else None:
+            case ast.Call(
+                func=ast.Attribute(value=ast.Name(id="object"), attr="__getattribute__"),
+                args=[ast.Name(id=x), ast.Name(id=y)],
+                keywords=[],
+            ):
+                return (x, y) == (args.args[0].arg, args.args[1].arg) and "object" not in (x, y)
+        return False
+
+    def _unresolved_property(self, node: ast.Attribute, builtin: str | None = None, *, uncertain: bool = False) -> None:
         # Suppress replay as an ordinary method if the attribute is called.
         self._evaluated_callables[-1][node] = _EvaluatedCallable(builtin, None)
         if self.limits is not None and (
-            builtin or self.mutable_sequence_identities or self.mutable_mapping_identities or self._literal_children
+            uncertain
+            or builtin
+            or self.mutable_sequence_identities
+            or self.mutable_mapping_identities
+            or self._literal_children
         ):
             self.limits.add(_UNRESOLVED_PROPERTY_REASON)
 
     def _read_only_getter(self, function_id: str) -> bool:
         getter = self.function_nodes.get(function_id)
-        if not isinstance(getter, ast.FunctionDef):
-            return False
-        body = getter.body
-        if len(body) == 2 and ast.get_docstring(getter, clean=False) is not None:
-            body = body[1:]
-        if len(body) != 1 or not isinstance(body[0], ast.Return):
+        if not isinstance(getter, ast.FunctionDef) or len(getter.body) > 2 or not (ret := _simple_return(getter.body)):
             return False
         # Bound the frontier too: ast.walk eagerly queues all literal siblings.
-        nodes: list[ast.AST] = [body[0]]
+        nodes: list[ast.AST] = [ret]
         for item in nodes:
             if isinstance(item, ast.Dict) and len(item.keys) > 64:
                 return False
@@ -1513,7 +1533,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return identity
         if isinstance(node, ast.Name):
             return self._lookup_container_identity(node.id)
-        if (saved := self._evaluated_calls[-1].get(node)) is not None and saved.returned_sequence is not None:
+        saved = self._evaluated_calls[-1].get(node)
+        if saved and (saved.returned_sequence is not None or saved.instance is not None):
             return saved.return_identity
         if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
             origin = self._container_expression_identity(node.value)
@@ -3142,10 +3163,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         function_summary: _FunctionAliasSummary | None = None,
         scope_index: int = -1,
     ) -> None:
-        if key[-1] == "property" and (
-            (len(key) == 2 and self._is_builtins_module_name(key[0])) or key[-2:] == ("__self__", "property")
+        if key[-1] in {"property", "object"} and (
+            (len(key) == 2 and self._is_builtins_module_name(key[0])) or key[-2:] == ("__self__", key[-1])
         ):
-            self._uncertain_descriptors.add("property")
+            self._uncertain_descriptors.add(key[-1])
         self.attribute_alias_scopes[scope_index][key] = builtin
         synthetic_name = self._attribute_container_name(key)
         self.container_alias_scopes[scope_index][synthetic_name] = (
@@ -3194,6 +3215,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             function = owner.value if isinstance(owner, ast.Attribute) and owner.attr == "fget" else owner
             if method := self._function_summary_for_node(function):
                 self._invalidate_getters(method)
+                if self._forwards_lookup(method):
+                    self._uncertain_descriptors.add("object")
         if isinstance(owner, ast.Subscript):
             if self._is_module_namespace(owner.value):
                 name = self._constant_string(owner.slice)
@@ -3821,10 +3844,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             scope_index=scope_index,
         )
         if isinstance(target, ast.Name):
-            if resolved.class_alias:
-                self.builtins_module_aliases[scope_index].add(self._class_marker(target.id))
-                if resolved.opaque_class:
-                    self.builtins_module_aliases[scope_index].add(self._OPAQUE_CLASS_MARKER + target.id)
             for path, summary in resolved.methods.items():
                 key = (target.id, *path)
                 self._bind_attribute_key(
@@ -3834,6 +3853,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     scope_index=scope_index,
                 )
 
+            if resolved.class_alias:
+                self.builtins_module_aliases[scope_index].add(self._class_marker(target.id))
+                if resolved.opaque_class:
+                    self.builtins_module_aliases[scope_index].add(self._OPAQUE_CLASS_MARKER + target.id)
             if resolved.slots:
                 self._bind_instance_slots(target.id, resolved.slots, scope_index)
 
@@ -5029,12 +5052,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._replaced_properties[f"property:{fid}"] = None
 
     def _invalidate_instance_slots(self, owner: ast.AST) -> None:
-        if not isinstance(owner, ast.Name):
+        if not isinstance(owner, (ast.Name, ast.Subscript)):
             return
-        if self._is_class_name(owner):
+        if isinstance(owner, ast.Name) and self._is_class_name(owner):
             self._invalidate_class_properties(owner.id, next(self._visible_scope_indexes(owner.id)))
             return
-        instance = self._lookup_container_identity(owner.id)
+        instance = self._container_expression_identity(owner)
         if instance is None or instance not in self._instance_identities:
             return
         # A function argument may retain the instance ID without its slots.
@@ -5080,10 +5103,28 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return {}, {}
 
         receiver_name = positional_arguments[0].arg
+        saved = self._evaluated_calls[-1].get(call) if call is not None else None
+        methods = {}
+        if saved and call and self._reserve_index_work(sum(map(len, self.attribute_function_names))):
+            methods = self._resolve_attribute_function_summaries(call.func)
         default_bindings = self._argument_default_bindings(constructor.args)
         self._push_function_scope(constructor, default_bindings, call=call, positional_offset=1)
         try:
+            if saved:
+                # Attribute writers and helpers may escape the receiver before
+                # construction finishes. Keep the same identity after return.
+                identity = self._new_container_identity()
+                self._instance_identities.add(identity)
+                self.container_identity_scopes[-1][receiver_name] = saved.return_identity = identity
+                for path, method in methods.items():
+                    name = self._attribute_function_name((receiver_name, *path))
+                    self.alias_scopes[-1][name] = None
+                    self.function_summary_scopes[-1][name] = method
+                    self.attribute_function_names[-1].add(name)
             self._visit_statements(constructor.body)
+            if saved and self._lookup_container_identity(receiver_name) != saved.return_identity:
+                self.container_identity_scopes[0][f"<escaped-instance:{identity}>"] = identity
+                return {}, {}
             attribute_aliases = {
                 key[1:]: builtin
                 for key, builtin in self.attribute_alias_scopes[-1].items()
@@ -5094,7 +5135,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 for name, container in self.container_alias_scopes[-1].items()
                 if (key := self._attribute_container_key(name)) is not None and len(key) > 1 and key[0] == receiver_name
             }
-            if call is not None and (saved := self._evaluated_calls[-2].get(call)):
+            if saved and not self._instance_escaped(receiver_name):
                 saved.instance_slots = self._instance_slots(ast.Name(id=receiver_name, ctx=ast.Load()))
             return attribute_aliases, container_aliases
         finally:
@@ -5191,7 +5232,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             or any(not self._is_class_name(base) and not self._is_builtin_helper(base, "object") for base in node.bases)
         )
         self._bind_name(node.name, None)
-        self.builtins_module_aliases[-1].add(self._class_marker(node.name))
         if opaque:
             self.builtins_module_aliases[-1].add(self._OPAQUE_CLASS_MARKER + node.name)
         for key in members.keys() | containers.keys() | methods.keys():
@@ -5205,6 +5245,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._bind_attribute_key(
                 (node.name, *key), members.get(key), container_aliases=containers.get(key), function_summary=summary
             )
+        # Only later writes to __getattribute__ invalidate installed getters.
+        self.builtins_module_aliases[-1].add(self._class_marker(node.name))
         for key, builtin in class_attributes.items():
             self._bind_attribute_key((node.name, *key), builtin)
 
@@ -6275,7 +6317,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     _CONTAINER_WRITES = _LIST_WRITES | _MAPPING_WRITES
     _CONTAINER_CALLS = _CONTAINER_WRITES | _MAPPING_READS
 
-    _NAMESPACE_DESCRIPTORS = ("list", "tuple", "property")
+    _NAMESPACE_DESCRIPTORS = ("list", "tuple", "property", "object")
     _NAMESPACE_WRITES = _MAPPING_WRITES | {"__setattr__", "__delattr__"}
     _NAMESPACE_ESCAPES = frozenset({"__builtins__", "__globals__"})
     _INSTANCE_ESCAPES = frozenset({"__dict__", "__delattr__", "__setattr__"})
@@ -6338,7 +6380,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             # A property read invokes the getter on the current state. Reuse
             # the helper call budget and capture the return before scope exit.
             call = ast.Call(func=node, args=[], keywords=[])
-            self._analyze_function_call(call, summary=getter, getter_slots=self._instance_slots(node.value))
+            slots = self._instance_slots(node.value)
+            instance = self._evaluated_calls[-1].get(node.value)
+            if instance and f"<escaped-instance:{instance.return_identity}>" in self.container_identity_scopes[0]:
+                self._unresolved_property(node, getter[1][0] if getter[1] else None, uncertain=True)
+                return
+            self._analyze_function_call(call, summary=getter, getter_slots=slots)
             if (result := self._evaluated_calls[-1].pop(call, None)) and result.returned_sequence is not None:
                 if result.return_identity is not None:
                     result.return_identity = _InferredReference(result.return_identity)

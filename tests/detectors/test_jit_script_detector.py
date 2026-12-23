@@ -9667,6 +9667,31 @@ class TestJITScriptDetector:
                 {"jit_unresolved_property"} if name == "box" else set(),
             )
 
+    @pytest.mark.parametrize(
+        "change",
+        [
+            "self.__dict__.clear()",
+            "proxy = [self]; proxy[0].__dict__.clear()",
+            "clear(self)",
+            "self.reset()",
+            "reset(self)",
+        ],
+    )
+    @pytest.mark.parametrize("receiver", ["Box(q)", "box = Box(q); box"])
+    def test_constructor_slot_changes_do_not_reuse_original_identity(self, change: str, receiver: str) -> None:
+        setup = (
+            "def clear(obj): vars(obj).clear()\ndef reset(obj): obj.slots = [len]\n"
+            "class Box:\n    slots = [len]\n    def reset(self): self.slots = [len]\n"
+            f"    def __init__(self, slots): self.slots = slots; {change}\n"
+            "    @property\n    def child(self): return self.slots\n"
+        )
+        for before, after in (("len", "eval"), ("eval", "len")):
+            source = setup + f"q = [{before}]; {receiver}.child[0] = {after}; q[0]('1+1')"
+            assert _analyze_aliases(source) == (
+                {"eval"} if before == "eval" else set(),
+                set() if change == "reset(self)" else {"jit_unresolved_property"},
+            )
+
     @pytest.mark.parametrize("access", ["Box().child", "box.child", "[box.child][0]", "box.child.__call__"])
     def test_scalar_property_uses_current_global_binding(self, access: str) -> None:
         for before, after in (("eval", "len"), ("len", "eval")):
@@ -9785,7 +9810,19 @@ class TestJITScriptDetector:
             "    @property\n    def child(self): return {}\nBox().child('0')"
         )
         _assert_eval_builtin_detected(source.format("eval").encode())
-        _assert_no_critical_builtin_findings(source.format("len").encode())
+        assert _analyze_aliases(source.format("len")) == (set(), set())
+        assert _analyze_aliases(source.format("len").replace("Box().child", "Alias = Box; Alias().child")) == (
+            set(),
+            set(),
+        )
+        current = "later = len\n" + source.format("later").replace("Box().child", "later = eval; Box().child")
+        assert _analyze_aliases(current) == ({"eval"}, set())
+        escaped = current.replace("class Box:", "class Box:\n    def __init__(self): self.__dict__.clear()")
+        assert _analyze_aliases(escaped)[1] == {"jit_unresolved_property"}
+        override = source.format("len").replace("object.__getattribute__(self, key)", "eval")
+        assert _analyze_aliases(override) == ({"eval"}, {"jit_unresolved_property"})
+        dynamic = override.replace("return eval", "return later").replace("Box().child", "later = eval; Box().child")
+        assert _analyze_aliases(dynamic)[1] == {"jit_unresolved_property"}
 
     def test_mutated_builtin_namespace_cannot_establish_property_provenance(self) -> None:
         source = (
