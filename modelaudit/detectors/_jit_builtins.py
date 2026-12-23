@@ -5382,12 +5382,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         default_bindings = self._argument_default_bindings(constructor.args)
         self._push_function_scope(constructor, default_bindings, call=call, positional_offset=1)
         try:
+            # Helpers receive an instance even when summarizing the class
+            # definition. They must not mistake a slot write for a class edit.
+            identity = self._new_container_identity()
+            self._instance_identities.add(identity)
+            self.container_identity_scopes[-1][receiver_name] = identity
             if saved:
-                # Attribute writers and helpers may escape the receiver before
-                # construction finishes. Keep the same identity after return.
-                identity = self._new_container_identity()
-                self._instance_identities.add(identity)
-                self.container_identity_scopes[-1][receiver_name] = saved.return_identity = identity
+                saved.return_identity = identity
                 for path, method in methods.items():
                     name = self._attribute_function_name((receiver_name, *path))
                     self.alias_scopes[-1][name] = None
