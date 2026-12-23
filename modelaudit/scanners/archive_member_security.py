@@ -2585,9 +2585,64 @@ def _methods_stay_dormant(tree: ast.AST) -> bool:
     return bool(classes) and not classes.intersection(identities)
 
 
+def _replaced_property_defaults(tree: ast.AST) -> dict[ast.expr, ast.expr]:
+    """Use an installed default only if the original cannot escape or be read."""
+    from ..detectors._jit_builtins import _SCALAR_SHADOWS, _fresh_instance_method
+
+    if not isinstance(tree, ast.Module) or len(tree.body) < 3:
+        return {}
+    match tree.body[-2]:
+        case ast.Assign(targets=[target], value=ast.Tuple(elts=[ast.List(elts=items) as installed])):
+            if not items or not all(isinstance(item, ast.Name) and item.id in _SCALAR_SHADOWS for item in items):
+                return {}
+        case _:
+            return {}
+    default = None
+    lists: set[str] = set()
+    protected = _SCALAR_SHADOWS | {"property", "getattr", "__builtins__"}
+    for stmt in tree.body[:-2]:
+        match stmt:
+            case ast.Assign(targets=[ast.Name(id=name)], value=ast.List(elts=values)) if default is None:
+                if name in protected or not all(isinstance(v, (ast.Name, ast.Constant)) for v in values):
+                    return {}
+                lists.add(name)
+            case ast.Assign(
+                targets=[ast.Subscript(value=ast.Name(id=name), slice=ast.Constant())], value=ast.Name(id=helper)
+            ):
+                if name not in lists or helper not in _SCALAR_SHADOWS:
+                    return {}
+            case ast.ClassDef(
+                body=[
+                    ast.FunctionDef(
+                        decorator_list=[ast.Name(id="property")],
+                        returns=None,
+                        body=[ast.Return(value=ast.Subscript(value=ast.Name(), slice=ast.Constant()))],
+                        args=ast.arguments(defaults=[ast.Name(id=source) as arg]),
+                    ) as fn
+                ]
+            ):
+                if (
+                    default is not None
+                    or source not in lists
+                    or stmt.name in protected
+                    or stmt.name in lists
+                    or fn.name.startswith("__")
+                    or _fresh_instance_method(stmt, tree.body[-1], literal_args=True) != fn.name
+                    or _resolve_call_name(target) != f"{stmt.name}.{fn.name}.fget.__defaults__"
+                    or bool(getattr(fn, "type_params", ()))
+                    or any(not isinstance(a, (ast.arguments, ast.arg, ast.Name, ast.Load)) for a in ast.walk(fn.args))
+                ):
+                    return {}
+                default = arg
+            case _:
+                return {}
+    return {default: installed} if default is not None else {}
+
+
 class _HighRiskPythonCallVisitor(ast.NodeVisitor):
     def __init__(self, *, isolate_methods: bool = False) -> None:
         self._isolate_methods = isolate_methods
+        self._installed_defaults: dict[ast.expr, ast.expr] = {}
         self.alias_scopes: _AliasScopes = [{}]
         self._member_binding_roots: set[str] = set()
         self._class_scope_ids: set[int] = set()
@@ -4279,6 +4334,8 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             default = (
                 arguments.defaults[index - positional_default_start] if index >= positional_default_start else None
             )
+            if default is not None:
+                default = self._installed_defaults.get(default, default)
             resolved_bindings.append(
                 (
                     arg.arg,
@@ -6091,6 +6148,8 @@ def high_risk_python_calls_in_tree(
         )
         isolate = not package_has_peers and not builtin_limits and _methods_stay_dormant(tree)
     visitor = _HighRiskPythonCallVisitor(isolate_methods=isolate)
+    if builtin_limits is not None and not (package_has_peers or builtin_limits or isolate):
+        visitor._installed_defaults = _replaced_property_defaults(tree)
     visitor.visit(tree)
     visitor.risky_calls.update(names & _HIGH_RISK_PYTHON_CALLS)
     return {

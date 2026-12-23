@@ -359,13 +359,15 @@ class _BuiltinWork:
     package_chars_remaining: int = 1024 * 1024
 
 
-def _fresh_instance_method(cls: ast.ClassDef, stmt: ast.stmt) -> str | None:
+def _fresh_instance_method(cls: ast.ClassDef, stmt: ast.stmt, *, literal_args: bool = False) -> str | None:
     """Recognize Class().method() on an undecorated, base-free class."""
     if getattr(cls, "type_params", ()) or cls.bases or cls.keywords or cls.decorator_list:
         return None
     match stmt:
         case ast.Expr(value=call) | ast.Assign(targets=[ast.Name()], value=call):
-            if not isinstance(call, ast.Call) or call.args or call.keywords:
+            if not isinstance(call, ast.Call) or call.keywords:
+                return None
+            if call.args and not (literal_args and all(isinstance(arg, ast.Constant) for arg in call.args)):
                 return None
             match call.func:
                 case ast.Attribute(value=ast.Call(func=ast.Name(id=name), args=[], keywords=[]), attr=method):

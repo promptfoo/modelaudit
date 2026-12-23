@@ -4222,6 +4222,17 @@ def test_torch_package_method_can_replace_captured_resolver(mutation: str, looku
     _assert_package_calls(source.replace(mutation, "getattr=lambda obj,key:len"), set())
 
 
+def test_torch_package_property_uses_default_installed_before_first_read() -> None:
+    setup = "q=[eval]\nclass Box:\n @property\n def child(self, callbacks=q):return callbacks[0]\n"
+    replace = "q[0]=len\nBox.child.fget.__defaults__=([len],)\n"
+    call = "answer=Box().child('1+1')\n"
+    _assert_package_calls(setup + replace + call, set())
+    _assert_package_calls(setup + replace.replace("[len]", "[eval]") + call, {"eval"})
+    _assert_package_calls(setup + call + replace + call, {"eval"})
+    _assert_package_calls(setup + "saved=Box().child\n" + replace + "saved('1+1')\n" + call, {"eval"})
+    _assert_package_calls(setup + replace + call, {"eval"}, peers=True)
+
+
 def test_torch_package_method_updates_captured_mapping_in_place() -> None:
     source = (
         "def make():\n __builtins__={'eval':len}\n alias=__builtins__\n class C:\n"
