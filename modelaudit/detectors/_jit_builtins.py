@@ -677,6 +677,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return None
         if isinstance(node, ast.Call) and not node.args and self._is_module_namespace(node):
             return "globals()"
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == "__delattr__"
+            and self._is_builtin_helper(node.value, "object")
+        ):
+            return "object.__delattr__"
         if isinstance(node, ast.Attribute) and node.attr == "__getitem__":
             owner = self._resolve_builtin_helper(node.value)
             if owner in {"list", "tuple"}:
@@ -5971,8 +5977,20 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         name_node: ast.AST | None = None
         value: ast.AST | None = None
         helper = self._resolve_builtin_helper(node.func)
-        if (helper == "vars" and len(node.args) == 1) or (helper == "delattr" and len(node.args) == 2):
+        if (helper == "vars" and len(node.args) == 1) or (
+            len(node.args) == 2
+            and (
+                helper == "delattr"
+                or (
+                    isinstance(node.func, ast.Name) and self._resolve_operator_helper(node.func) == "object.__delattr__"
+                )
+            )
+        ):
             self._invalidate_instance_slots(node.args[0])
+        elif isinstance(node.func, ast.Attribute) and node.func.attr == "__getattribute__" and node.args:
+            if "__dict__" in self._constant_strings(node.args[-1]):
+                owner = node.args[0] if len(node.args) == 2 else node.func.value
+                self._invalidate_instance_slots(owner)
         elif isinstance(node.func, ast.Attribute) and node.func.attr in {"__delattr__", "__setattr__"}:
             if node.func.attr == "__delattr__" and len(node.args) == 2:
                 self._invalidate_instance_slots(node.args[0])
