@@ -9718,7 +9718,10 @@ class TestJITScriptDetector:
         scalar = prefix + f"q = len\n{write.replace('[len]', 'eval')}\nBox().child('1+1')"
         assert _analyze_aliases(scalar)[1] == {"jit_unresolved_property"}
 
-    @pytest.mark.parametrize("ret, read", [("table['fn']", "Box().child"), ("table", "Box().child['fn']")])
+    @pytest.mark.parametrize(
+        "ret, read",
+        [("table['fn']", "Box().child"), ("table.get('fn')", "Box().child"), ("table", "Box().child['fn']")],
+    )
     def test_property_default_keeps_live_mapping_after_rebinding(self, ret: str, read: str) -> None:
         for before, after in (("eval", "len"), ("len", "eval")):
             setup = (
@@ -10198,11 +10201,11 @@ class TestJITScriptDetector:
         assert _analyze_aliases(source) == (set(), set() if "Benign" in replace else {"jit_unresolved_property"})
 
     @pytest.mark.parametrize("hook", ["__init__", "__set_name__"])
-    def test_descriptor_setup_can_replace_a_simple_getter(self, hook: str) -> None:
+    @pytest.mark.parametrize("register", ["property = Descriptor\n", "ns = globals(); ns['property'] = Descriptor\n"])
+    def test_descriptor_setup_can_replace_a_simple_getter(self, hook: str, register: str) -> None:
         descriptor = (
             "class Descriptor:\n    def __init__(self, fn): pass\n    def __get__(self, obj, cls): return len\n"
         )
-        register = "ns = globals(); ns['property'] = Descriptor\n"
         call = "class Box:\n    @property\n    def child(self): return len\nBox().child('1+1')"
         change = "Descriptor.__get__ = lambda *args: eval"
         method = f"    def {hook}(self, *args): {change}\n"

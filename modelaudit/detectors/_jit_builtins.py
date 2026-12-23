@@ -1068,14 +1068,27 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     self.limits.add(_UNRESOLVED_PROPERTY_REASON)
                 return False
             if isinstance(item, ast.Call):
-                if not (
-                    isinstance(item.func, ast.Attribute)
-                    and item.func.attr == "__getitem__"
-                    and isinstance(item.func.value, ast.Name)
-                    and self._lookup_container_identity(item.func.value.id) in self._literal_children
+                if not isinstance(item.func, ast.Attribute) or not isinstance(item.func.value, ast.Name):
+                    return False
+                if len(item.args) != 1 or item.keywords:
+                    return False
+                owner = item.func.value.id
+                if item.func.attr == "get" and item is ret.value and function_id.startswith("property:"):
+                    # Only the captured mapping proves this is a dictionary lookup.
+                    args = getter.args
+                    if len(args.args) < 2 or args.args[-1].arg != owner or not args.defaults:
+                        return False
+                    saved = self._captured_defaults.get(args.defaults[-1])
+                    if (
+                        not saved
+                        or saved[1] not in self.mutable_mapping_identities
+                        or not isinstance(item.args[0], ast.Constant)
+                    ):
+                        return False
+                elif not (
+                    item.func.attr == "__getitem__"
+                    and self._lookup_container_identity(owner) in self._literal_children
                     and self._function_summary_for_node(item.func) is None
-                    and len(item.args) == 1
-                    and not item.keywords
                 ):
                     return False
             elif isinstance(item, (ast.NamedExpr, ast.comprehension, ast.Yield, ast.YieldFrom, ast.Await)):
@@ -3849,6 +3862,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             name = target.attr if isinstance(target, ast.Attribute) else self._constant_string(target.slice)
             if self._bind_namespace_value(target.value, name, resolved):
                 return
+        helper = binding[6]
+        if isinstance(target, ast.Name) and target.id == "property" and self.scope_kinds[-1] == "module":
+            helper = self._descriptor_key(resolved) or helper
         self._bind_target(
             target,
             binding[0],
@@ -3858,7 +3874,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             constant_strings=binding[4],
             attribute_aliases=binding[5],
             callback_invoker=binding[7],
-            builtin_helper=binding[6],
+            builtin_helper=helper,
             operator_helper=resolved.operator,
             container_functions=binding[3],
             function_summary=resolved.summary
@@ -4565,8 +4581,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         )
         self._finish_definition()
         self.function_nodes[function_id] = node
-        # A descriptor replacement dispatches to __get__ on attribute access.
-        self.function_summary_scopes[-1][node.name] = getter or (effects, return_binding, ((function_id, 0),))
+        self.function_summary_scopes[-1][node.name] = (effects, return_binding, ((function_id, 0),))
         if not self.deferred_annotations:
             annotation_bindings = {
                 name: self._binding_from_expression(annotation) for name, annotation in _function_annotations(node)
@@ -4579,6 +4594,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     container_aliases=annotations[2],
                 )
         self._apply_decorators(node)
+        if getter:
+            # Access dispatches to __get__, even if construction rebound this name.
+            self.function_summary_scopes[-1][node.name] = getter
 
     def _apply_decorators(self, node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         for decorator in reversed(node.decorator_list):
@@ -6783,11 +6801,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if value.binding[6] == "property":
             self._bind_name(name, None, builtin_helper="property")
             return True
-        if not value.class_alias:
-            return False
+        if key := self._descriptor_key(value):
+            self._bind_name(name, None, builtin_helper=key)
+            return True
+        return False
+
+    def _descriptor_key(self, value: _AssignmentValue) -> str | None:
         getter = value.methods.get(("__get__",))
-        if not getter or not getter[2]:
-            return False
+        if not value.class_alias or not getter or not getter[2]:
+            return None
         fid = getter[2][0][0]
         key = f"property:{fid}"
         if len(getter[2]) == 1 and self._stable_descriptor(value, fid):
@@ -6796,8 +6818,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             # Construction and __set_name__ can replace even a simple __get__.
             self._replaced_properties[key] = None
         self._descriptor_getters[key] = getter[0], getter[1], ((key, 1),)
-        self._bind_name(name, None, builtin_helper=key)
-        return True
+        return key
 
     def _stable_descriptor(self, value: _AssignmentValue, fid: str) -> bool:
         init = value.methods.get(("__init__",))
