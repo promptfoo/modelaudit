@@ -755,12 +755,14 @@ class NumPyScanner(BaseScanner):
                                 shape,
                                 order="F" if fortran_order else "C",
                             )
+                            # Sums of float16 and float32 values can overflow their own type.
+                            sum_dtype = np.float64 if dtype.kind == "f" and dtype.itemsize < 8 else None
                             metadata.update(
                                 {
                                     "min_value": float(np.min(array)),
                                     "max_value": float(np.max(array)),
-                                    "mean_value": float(np.mean(array)),
-                                    "std_value": float(np.std(array)),
+                                    "mean_value": float(np.mean(array, dtype=sum_dtype)),
+                                    "std_value": float(np.std(array, dtype=sum_dtype)),
                                 }
                             )
                         except Exception:

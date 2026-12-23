@@ -127,6 +127,28 @@ def test_cli_metadata_table_limit_preserves_structured_output(tmp_path: Path, ou
     assert metadata["summary"]["total_files"] == 3
 
 
+def test_cli_metadata_numpy_statistics(tmp_path: Path) -> None:
+    from click.testing import CliRunner
+
+    from modelaudit.cli import cli
+
+    np = pytest.importorskip("numpy")
+    np.save(tmp_path / "gaps.npy", np.array([1.0, np.nan, np.inf]))
+    # The sum of squares does not fit in float16.
+    np.save(tmp_path / "half.npy", np.tile(np.array([-1, 1], dtype=np.float16), 50_000))
+
+    result = CliRunner().invoke(cli, ["metadata", str(tmp_path), "--format", "json"])
+
+    def reject(constant: str) -> None:
+        raise AssertionError(f"{constant} is not valid JSON")
+
+    assert result.exit_code == 0, result.output
+    files = {entry["file"]: entry for entry in json.loads(result.stdout, parse_constant=reject)["files"]}
+    fields = ("min_value", "max_value", "mean_value", "std_value")
+    assert [files["gaps.npy"][field] for field in fields] == [None] * 4
+    assert [files["half.npy"][field] for field in fields] == [-1.0, 1.0, 0.0, 1.0]
+
+
 @pytest.mark.parametrize("output_file", [False, True])
 def test_cli_metadata_yaml_fallback_keeps_json_output_parseable(
     tmp_path: Path,

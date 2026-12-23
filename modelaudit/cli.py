@@ -4315,7 +4315,7 @@ def metadata(
         metadata = extractor.extract(path, security_only=security_only, allow_deserialization=trust_loaders)
 
         if output_format == "json":
-            output_text = json.dumps(metadata, indent=2)
+            output_text = _format_metadata_json(metadata)
         elif output_format == "yaml":
             try:
                 import yaml
@@ -4323,7 +4323,7 @@ def metadata(
                 output_text = yaml.dump(metadata, default_flow_style=False, sort_keys=False)
             except ImportError:
                 click.secho("Warning: PyYAML not installed, falling back to JSON", fg="yellow", err=True)
-                output_text = json.dumps(metadata, indent=2)
+                output_text = _format_metadata_json(metadata)
         else:  # table format
             output_text = _format_metadata_table(metadata, table_limit=table_limit)
 
@@ -4338,6 +4338,12 @@ def metadata(
     except Exception as e:
         click.secho(f"Error extracting metadata: {_display_error(e, path)}", fg="red")
         sys.exit(1)
+
+
+def _format_metadata_json(metadata: dict[str, Any]) -> str:
+    """Format metadata as JSON, which has no NaN or infinity."""
+    finite = json.loads(json.dumps(metadata), parse_constant=lambda _: None)
+    return json.dumps(finite, indent=2)
 
 
 def _format_metadata_table(metadata: dict[str, Any], table_limit: int = 10) -> str:
