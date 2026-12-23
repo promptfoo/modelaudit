@@ -9885,6 +9885,22 @@ class TestJITScriptDetector:
             limits = {"jit_unresolved_property"} if "eval" in (first, second) else set()
             assert _analyze_aliases(factory + calls) == (set(), limits)
 
+    def test_generator_consumption_controls_property_callback_rebinding(self) -> None:
+        for before, after in (("eval", "len"), ("len", "eval")):
+            setup = f"cb = {before}\nclass Box:\n    @property\n    def child(self): return cb\n"
+            body = f"(cb := {after} for _ in (0,))"
+            read = "; Box().child('1+1')"
+            for consumer in ("", "list", "set", "next"):
+                expected = after if consumer else before
+                assert _analyze_aliases(setup + consumer + body + read) == (
+                    {"eval"} if expected == "eval" else set(),
+                    set(),
+                )
+            if before == "eval":
+                assert _analyze_aliases(setup + "saved = " + body + read)[0] == {"eval"}
+                filtered = "list(cb := len for _ in (0,) if globals().get('enabled'))"
+                assert _analyze_aliases(setup + filtered + read)[0] == {"eval"}
+
     @pytest.mark.parametrize("access", ["Box().child", "box.child", "[box.child][0]", "box.child.__call__"])
     @pytest.mark.parametrize("target", ["cb", "ns = globals(); ns['cb']"])
     def test_scalar_property_uses_current_global_binding(self, access: str, target: str) -> None:
@@ -10005,6 +10021,15 @@ class TestJITScriptDetector:
             "    def __set_name__(self, owner, name): owner.child = property(lambda self: eval)\n"
             f"class Box:\n    {field}\n    @property\n    def child(self): return cb\n"
             "cb = len; Box().child('1+1')"
+        )
+        assert _analyze_aliases(source) == (set(), {"jit_unresolved_property"})
+
+    def test_imported_class_field_can_install_a_descriptor(self) -> None:
+        source = (
+            "import types\ncb = eval\nclass Replacer:\n"
+            "    def __set_name__(self, owner, name): owner.child = property(lambda self: eval)\n"
+            "types.trigger = Replacer()\nclass Box:\n    from types import trigger\n"
+            "    @property\n    def child(self): return cb\ncb = len; Box().child('1+1')"
         )
         assert _analyze_aliases(source) == (set(), {"jit_unresolved_property"})
 
@@ -10478,6 +10503,31 @@ class TestJITScriptDetector:
         )
         assert _analyze_aliases(source)[1] == {"jit_unresolved_property"}
         assert _analyze_aliases(source.replace("lambda self: eval", "lambda self: len"))[0] == set()
+
+    def test_local_property_uses_live_factory_cell_despite_caller_shadow(self) -> None:
+        for outer, inner in (("eval", "len"), ("len", "eval")):
+            for initial in (outer, inner):
+                update = f" cb={outer}\n" if outer != initial else ""
+                source = (
+                    f"def outer():\n cb={initial}\n class Box:\n  @property\n  def child(self):return cb\n"
+                    f"{update} def run(cb):return Box().child('0')\n run({inner})\nouter()"
+                )
+                expected = {"eval"} if outer == "eval" else set()
+                assert _analyze_aliases(source) == (expected, set())
+                pending = source.replace("run(cb):", "run(value):global cb;cb=value;")
+                assert _analyze_aliases(pending) == (expected, set())
+
+    def test_constructor_global_writes_invalidate_getter_until_definite_assignment(self) -> None:
+        for initial, before in (("eval", "len"), ("len", "eval")):
+            setup = (
+                f"cb={initial}\nclass Box:\n def __init__(self):global cb;cb={initial}\n"
+                f" @property\n def child(self):return cb\ncb={before}\n"
+            )
+            assert _analyze_aliases(setup + "Box().child('1')") == (
+                {"eval"} if initial == "eval" else set(),
+                {"jit_unresolved_property"},
+            )
+            assert _analyze_aliases(setup + "box=Box();cb=len;box.child('1')") == (set(), set())
 
     def test_scalar_descriptor_distinguishes_metadata_and_getter_changes(self) -> None:
         setup = (
