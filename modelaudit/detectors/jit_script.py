@@ -523,7 +523,7 @@ def _constant_module_shadow(tree: ast.Module) -> bool:
                 ctx=ast.Load(),
             ) if slot and not key.startswith("__"):
                 class_reads.add(access)
-            case ast.Name() if node in class_reads:
+            case ast.Name() if node in class_reads or isinstance(node.ctx, ast.Store):
                 continue
             case ast.Assign(value=ast.Dict()) | ast.Dict() if node is initial or node is initial.value:
                 continue
@@ -548,8 +548,10 @@ def _constant_module_shadow(tree: ast.Module) -> bool:
             case ast.Assign(targets=[ast.Name(id=key)], value=value) if key == name:
                 if slot or not isinstance(value, ast.Name) or value.id != helper:
                     return False
-            case ast.FunctionDef(name=key, decorator_list=[]) if key in {"__str__", "__int__", "__len__", "__bool__"}:
-                # Bodies are checked below like every ordinary method. Do not
+            case (
+                ast.FunctionDef(name=key, decorator_list=[]) | ast.Assign(targets=[ast.Name(id=key)], value=ast.Name())
+            ) if key in {"__str__", "__int__", "__len__", "__bool__"}:
+                # Bodies and alias sources are checked like other reads. Do not
                 # allow explicit dunder lookups through the defined-name set.
                 continue
             case (

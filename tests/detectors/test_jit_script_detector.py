@@ -94,6 +94,7 @@ def test_class_snippets_preserve_method_scope_in_simple_wrapper(prefix: str) -> 
     [
         "class Box:\n def run(self):return eval('1+1')\nsorted([Box()], key=Box.run)",
         "class Box:\n def __str__(self):return str(eval('1+1'))\nint(str(Box()))",
+        "class Box:\n def run(self):return eval('1+1')\n __len__=run\nlen(Box())",
         "def make():\n class Box:\n  def run(self):\n   def f():\n    global eval\n"
         "    return eval('1+1')\n   return f()\n return Box()\nmake().run()",
     ],
