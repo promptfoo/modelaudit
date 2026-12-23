@@ -10546,6 +10546,14 @@ class TestJITScriptDetector:
         assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, {"jit_unresolved_property"})
         assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
 
+    def test_escaped_bound_writer_can_outlive_its_declaring_scope(self) -> None:
+        source = (
+            "cb=eval\nclass Box:\n @property\n def child(self):return cb\ndef make():\n class C:\n"
+            "  def restore(self):global cb;cb=VALUE\n return C().restore\nfn=make()\ncb=len\nfn()\nBox().child('1')"
+        )
+        assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, {"jit_unresolved_property"})
+        assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
+
     def test_constructor_writing_getters_nonlocal_cell(self) -> None:
         source = (
             "def outer():\n cb=eval\n class Box:\n  def __init__(self): nonlocal cb; cb=VALUE\n"

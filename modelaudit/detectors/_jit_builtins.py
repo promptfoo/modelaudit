@@ -404,6 +404,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._declared_methods: list[set[_Method]] = [set()]
         self._method_scopes = [(0, 0)]
         self._method_writes: dict[str, set[str]] = {}
+        self._declared_writers: set[str] = set()
         self._implicit_writers: dict[int, list[tuple[str, bool]]] = {}
         self._fixed_writes: dict[int, str] = {}
         self._shadowed_builtins: set[str] = set()
@@ -4733,6 +4734,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         global_writes.update(name for _, name, _ in effects)
         if global_writes:
             self._method_writes[function_id] = global_writes
+            if self.scope_kinds[-2] == "class":
+                self._declared_writers.add(function_id)
             if len(global_writes) == 1 and len(node.body) <= 3 and not node.decorator_list:
                 body = node.body
                 if isinstance(body[-1], ast.Return) and isinstance(body[-1].value, ast.Constant):
@@ -5142,7 +5145,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 else:
                     terminal = self._visit_statements(function_node.body)
                     returned = terminal.value if isinstance(terminal, ast.Return) else None
-                if self._method_scopes[-1][1] or isinstance(node.func, ast.Attribute):
+                if function_id in self._declared_writers or isinstance(node.func, ast.Attribute):
                     self._guard_method_writes(function_id)
                 owner = returned.func if isinstance(returned, ast.Call) else returned
                 if (
