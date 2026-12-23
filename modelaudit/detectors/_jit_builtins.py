@@ -5781,8 +5781,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if deferred:
                     # Keep evidence from the body but roll back speculative
                     # mutations. The consumer may execute it later or never.
-                    frame = self._definition_scopes[-1]
-                    if frame.state and self.limits is not None and (not reflected or frame.exposed_globals):
+                    definition = self._definition_scopes[-1]
+                    if definition.state and self.limits is not None and (not reflected or definition.exposed_globals):
                         self.limits.add(_UNRESOLVED_PROPERTY_REASON)
                     self._finish_definition()
                     self._guard_method_writes(function_id, implicit=True)
