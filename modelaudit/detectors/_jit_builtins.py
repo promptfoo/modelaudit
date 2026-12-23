@@ -964,6 +964,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         summary = self._lookup_function_summary(node.value.id)[1]
         if summary and len(summary[2]) == 1:
             fid, offset = summary[2][0]
+            if fid == self._NAMESPACE_ACCESSOR:
+                return summary
             func = self.function_nodes.get(fid)
             if not offset and isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)) and not func.decorator_list:
                 return summary
@@ -5622,6 +5624,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 continue
             function_node = self.function_nodes.get(function_id)
             if function_node is None:
+                self._guard_method_writes(function_id)
                 continue
 
             if not self._reserve_call_expansion():
@@ -7265,6 +7268,29 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return None
         return self._resolve_builtin(node.args[0])
 
+    _NAMESPACE_ACCESSOR = "operator:namespace"
+
+    def _capture_namespace_accessor(self, node: ast.Call, invoker: str | None) -> None:
+        # Creating the accessor is inert. Retain it as a callable so aliases
+        # and containers invalidate namespace assumptions only when used.
+        if invoker == "operator.attrgetter":
+            exposed = any(
+                self._NAMESPACE_ESCAPES.intersection(path.split("."))
+                for arg in node.args
+                for path in self._constant_strings(arg)
+                if self._reserve_index_work(len(path))
+            )
+        elif invoker == "operator.methodcaller" and len(node.args) == 2:
+            exposed = bool(
+                "__getattribute__" in self._constant_strings(node.args[0])
+                and self._NAMESPACE_ESCAPES.intersection(self._constant_strings(node.args[1]))
+            )
+        else:
+            return
+        if exposed:
+            self._method_writes[self._NAMESPACE_ACCESSOR] = {"*"}
+            self._evaluated_callables[-1][node] = _EvaluatedCallable(None, ([], None, ((self._NAMESPACE_ACCESSOR, 0),)))
+
     def _operator_wrapper_builtin(self, node: ast.Call) -> str | None:
         if not isinstance(node.func, ast.Call):
             return None
@@ -8051,6 +8077,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._guard_method_writes(fid, implicit=deferred)
 
     def _guard_method_writes(self, fid: str, *, implicit: bool = False) -> None:
+        if fid == self._NAMESPACE_ACCESSOR:
+            self._invalidate_namespace_descriptor(None)
+            return
         for name in self._method_writes.get(fid, ()):
             if not self._reserve_index_work(1):
                 return
@@ -8462,6 +8491,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         else:
                             for fid, _ in summary[2]:
                                 self._guard_method_writes(fid, implicit=True)
+        self._capture_namespace_accessor(node, invoker)
         self._guard_construction(node.func)
         if self._bind_namespace_call(node):
             return

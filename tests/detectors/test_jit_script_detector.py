@@ -10881,6 +10881,21 @@ class TestJITScriptDetector:
         for value in ("eval", "len"):
             assert _analyze_aliases(source.replace("VALUE", value)) == (set(), {"jit_unresolved_property"})
 
+    @pytest.mark.parametrize(
+        "builder",
+        ["op.attrgetter('__globals__')", "op.methodcaller('__getattribute__', '__globals__')"],
+    )
+    def test_operator_namespace_accessors_invalidate_only_when_used(self, builder: str) -> None:
+        setup = (
+            "import operator as op\ncb=eval\nclass Box:\n @property\n def child(self):return cb\n"
+            f"cb=len\nfn=lambda:None\nread={builder}\n"
+        )
+        use = "Box().child('1')"
+        assert _analyze_aliases(setup + use) == (set(), set())
+        assert _analyze_aliases(setup.replace("__globals__", "__name__") + "read(fn)\n" + use) == (set(), set())
+        for call in (f"{builder}(fn)", "[read][0](fn)", "op.call(read, fn)", "read.__call__(fn)"):
+            assert _analyze_aliases(setup + f"{call}['cb']=eval\n" + use) == (set(), {"jit_unresolved_property"})
+
     def test_awaiting_writer_publishes_its_effects(self) -> None:
         source = (
             "cb=eval\nclass Box:\n @property\n def child(self):return cb\n"
