@@ -10273,3 +10273,20 @@ def test_duplicate_zip_members_retain_direct_and_nested_budget_globals(tmp_path:
     result = core.scan_model_directory_or_file(str(path), max_opcodes=5, cache_enabled=False)
     hits = [i for i in result.issues if i.details.get("pickle_rule_code") == "POST_BUDGET_GLOBAL"]
     assert {i.rule_code for i in hits} == {"S101", "S206"}
+
+
+def test_uncertain_property_requires_a_possible_callback_source() -> None:
+    source = (
+        "q=[len]\nclass Box:\n @property\n def child(self):return q\n"
+        "class Other:child=[len]\nclass Combined(Other,Box):pass\n"
+        "b=Combined();b.child[0]=len\nanswer=q[0]('1+1')"
+    )
+    _assert_package_calls(source, set())
+    for replacement, peers in (("len", True), ("eval", False), ("__builtins__['eval']", False)):
+        limits: set[str] = set()
+        calls = high_risk_python_calls_in_source(
+            source.replace("q=[len]", f"q=[{replacement}]").encode(),
+            builtin_limits=limits,
+            package_has_peers=peers,
+        )
+        assert calls or "jit_unresolved_property" in limits

@@ -485,6 +485,39 @@ def _priority_sample(starts: set[int], budget: int) -> list[int]:
     return ordered[:leading] + ordered[-trailing:]
 
 
+def _closed_property_callbacks(tree: ast.AST) -> bool:
+    """Can property dispatch only select local values or inert builtins?"""
+    defined = {"len", "property"}
+    reads = set()
+    for node in ast.walk(tree):
+        match node:
+            case ast.FunctionDef(name="__init__" | "__new__" | "__setattr__"):
+                continue
+            case ast.Attribute(attr="__class__" | "__getattribute__", ctx=ast.Store()):
+                continue
+            case (
+                ast.Name(id=name, ctx=ast.Store())
+                | ast.Attribute(attr=name, ctx=ast.Store())
+                | ast.arg(arg=name)
+                | ast.FunctionDef(name=name)
+                | ast.ClassDef(name=name, keywords=[])
+            ):
+                if name.startswith("_") or name in vars(builtins) or name in DANGEROUS_BUILTINS:
+                    return False
+                defined.add(name)
+            case ast.Name(id=name) | ast.Attribute(attr=name):
+                reads.add(name)
+            case ast.Subscript(slice=ast.Constant(value=int())):
+                continue
+            case ast.Module() | ast.arguments() | ast.Load() | ast.Store() | ast.List() | ast.Constant():
+                continue
+            case ast.Assign() | ast.Return() | ast.Expr() | ast.Pass() | ast.Call() | ast.Lambda():
+                continue
+            case _:
+                return False
+    return reads <= defined
+
+
 def _constant_module_shadow(tree: ast.Module) -> bool:
     """A tiny closed module may call a shadow through methods, generators or eager callbacks."""
     # A single-key builtin namespace can also be shadowed. Its initial
@@ -14090,6 +14123,7 @@ class JITScriptDetector:
         # or explicit namespace access could consume it.
         if not exports:
             unused.update(call for call, name in assigned.items() if name not in reads)
+        isolated = not (limits or package_has_peers or peer)
         visitor = _DangerousBuiltinCallVisitor(set(DANGEROUS_BUILTINS), limits=limits, work=work)
         visitor.package_has_peers = package_has_peers
         visitor.discarded_calls = unused
@@ -14097,6 +14131,10 @@ class JITScriptDetector:
             visitor.visit(tree)
         except RecursionError:
             limits.add(_SEQUENCE_LIMIT_REASON)
+        # In a complete, isolated module the exact getter need not be known
+        # if none of its possible targets can carry a dangerous builtin.
+        if isolated and limits == {_UNRESOLVED_PROPERTY_REASON} and _closed_property_callbacks(tree):
+            limits.remove(_UNRESOLVED_PROPERTY_REASON)
         if peer and isinstance(tree, ast.Module):
             # Canonical module names keep imports and exports comparable in
             # either order. resolve_name is a string operation, never an import.
