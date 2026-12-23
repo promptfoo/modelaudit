@@ -1141,6 +1141,31 @@ def test_sbom_scores_findings_located_inside_the_file(tmp_path: Path, legacy: bo
     }
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("suffix", [" (copy)", ":member.pkl"])
+def test_sbom_scores_only_the_most_specific_source(legacy: bool, suffix: str) -> None:
+    source = "s3://example/model.pkl"
+    other = source + suffix
+    result = _scan_result(
+        issues=[
+            Issue(message="exact", location=other, severity=IssueSeverity.CRITICAL),
+            Issue(message="position", location=other + " (pos 3)", severity=IssueSeverity.WARNING),
+            Issue(message="original", location=source + " (pos 7)", severity=IssueSeverity.INFO),
+        ]
+    )
+    assert _sbom_property_values([source, other], result, legacy, "risk_score") == {source: "1", other: "7"}
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_sbom_distinguishes_overlapping_directory_entries(tmp_path: Path, legacy: bool) -> None:
+    source = tmp_path / "model.pkl"
+    source.touch()
+    other = tmp_path / "model.pkl (copy)"
+    other.touch()
+    result = _scan_result(issues=[Issue(message="copy", location=str(other), severity=IssueSeverity.CRITICAL)])
+    assert _sbom_property_values([str(tmp_path)], result, legacy, "risk_score") == {str(source): "0", str(other): "5"}
+
+
 def test_legacy_sbom_exports_indexed_license_and_ml_context_values() -> None:
     class WrappedFields(dict[str, Any]):
         def __getitem__(self, key: str) -> Any:
