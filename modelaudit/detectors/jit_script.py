@@ -528,8 +528,9 @@ def _constant_module_shadow(tree: ast.Module) -> bool:
                 value=ast.Call(func=ast.Name(id="vars") as access, args=[ast.Name()], keywords=[]),
                 slice=ast.Constant(value=str() as key),
                 ctx=ast.Load(),
-            ) if slot and not key.startswith("__"):
+            ) if not key.startswith("__"):
                 class_reads.add(access)
+                used.add(key)
             case ast.Name() if node in class_reads or isinstance(node.ctx, ast.Store):
                 continue
             case ast.Assign(value=ast.Dict()) | ast.Dict() if node is initial or node is initial.value:
@@ -567,13 +568,14 @@ def _constant_module_shadow(tree: ast.Module) -> bool:
                 | ast.ClassDef(name=key, bases=[], keywords=[], decorator_list=[])
                 | ast.arg(arg=key)
                 | ast.ExceptHandler(name=str() as key)
+                | ast.For(target=ast.Name(id=key), iter=ast.List())
             ):
                 if key in aliases or key.startswith("__") or key in vars(builtins):
                     return False
                 defined.add(key)
             case ast.Subscript(slice=ast.Constant(value=int()), ctx=ast.Load()):
                 continue
-            case ast.Try() | ast.ExceptHandler(name=None) | ast.Pass():
+            case ast.Try() | ast.ExceptHandler(name=None) | ast.Pass() | ast.Break() | ast.Continue():
                 continue
             case ast.BinOp(left=ast.Constant(value=int()), right=ast.Constant(value=int())) | ast.operator():
                 continue
