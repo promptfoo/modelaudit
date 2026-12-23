@@ -14504,6 +14504,33 @@ def test_optional_writer_argument_cannot_erase_the_skipped_callback() -> None:
     assert "eval" in calls or "jit_unresolved_property" in limits
 
 
+def test_decorator_can_replace_a_writer_with_an_inert_callable() -> None:
+    source = (
+        "cb=INITIAL\nclass Box:\n @property\n def child(self):return cb\n"
+        "def deco(f):return TARGET\n@deco\ndef change():global cb;cb=VALUE\n"
+        "change()\nBox().child('0')"
+    )
+    for initial, value in [("eval", "len"), ("len", "eval")]:
+        program = source.replace("INITIAL", initial).replace("VALUE", value)
+        assert _analyze_aliases(program.replace("TARGET", "lambda:None")) == ({initial} & {"eval"}, set())
+        assert _analyze_aliases(program.replace("TARGET", "f")) == ({value} & {"eval"}, set())
+        assert "eval" in _analyze_aliases(program.replace("TARGET", "unknown"))[0]
+
+
+def test_writer_publishes_effects_when_both_branches_return() -> None:
+    source = (
+        "cb=eval\nclass Box:\n @property\n def child(self):return cb\ncb=INITIAL\n"
+        "def change(flag):\n global cb\n if flag:cb=LEFT;return\n else:cb=RIGHT;return\n"
+        "change(bool())\nBox().child('0')"
+    )
+    for left, right in [("eval", "eval"), ("len", "eval"), ("len", "len")]:
+        program = source.replace("INITIAL", "len" if right == "eval" else "eval")
+        assert _analyze_aliases(program.replace("LEFT", left).replace("RIGHT", right)) == (
+            {left, right} & {"eval"},
+            set(),
+        )
+
+
 @pytest.mark.parametrize(
     "iteration",
     [

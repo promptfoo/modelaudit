@@ -431,6 +431,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._method_scopes = [(0, 0)]
         self._method_writes: dict[str, set[str]] = {}
         self._declared_writers: set[str] = set()
+        self._uncertain_decorated_writers: set[str] = set()
+        self._plain_writer_def: ast.FunctionDef | None = None
         self._writer_owners: dict[ast.AST, tuple[int, object]] = {}
         self._deferred_bodies: set[str] = set()
         self._deferred_reads: set[str] = set()
@@ -4624,6 +4626,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if declarations_only and not self._plain_declaration(statement):
                 declarations_only = False
                 match statement:
+                    case ast.FunctionDef(
+                        decorator_list=[ast.Name()], args=ast.arguments(defaults=[], kw_defaults=[])
+                    ) if not any(_function_annotations(statement)) and not getattr(statement, "type_params", ()):
+                        self._plain_writer_def = statement
                     case ast.Expr(value=ast.Call(func=selected)) | ast.Assign(targets=[ast.Name()], value=selected):
                         match selected:
                             case (
@@ -5334,6 +5340,19 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             decorator_binding = self._binding_from_expression(decorator_call)
             if self._binding_has_tracked_value(decorator_binding):
                 self._apply_binding(node.name, decorator_binding, scope_index=-1)
+            elif str(id(node)) in self._method_writes and self.scope_kinds[-1] != "class":
+                # The lambda summary is created after its return binding.
+                # Trust it only if it is the decorator's sole possible result.
+                target = self._function_summary_for_node(decorator) if node is self._plain_writer_def else None
+                if target and len(target[2]) == 1:
+                    match self.function_nodes.get(target[2][0][0]):
+                        case ast.FunctionDef(
+                            decorator_list=[],
+                            body=[ast.Return(value=ast.Lambda(body=ast.Constant()) as replacement)],
+                        ) if not (replacement.args.defaults or replacement.args.kw_defaults):
+                            self._apply_binding(node.name, self._binding_from_expression(replacement), scope_index=-1)
+                            continue
+                self._uncertain_decorated_writers.add(str(id(node)))
 
     def _sequence_binding(self, bindings: list[_BuiltinAliasBinding]) -> _BuiltinAliasBinding:
         if not bindings:
@@ -5631,9 +5650,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         _effects, result, functions = summary
         original = None
         variants: list[_BuiltinAliasState] = []
-        # An unresolved short-circuit can skip a writer altogether. Include
+        # A short-circuit or unknown decorator may skip the writer. Include
         # that path in the same bounded join as alternative call targets.
-        optional = self._optional_mutation and any(fid in self._method_writes for fid, _ in functions)
+        optional = bool(self._optional_mutation or self._uncertain_decorated_writers) and any(
+            fid in self._uncertain_decorated_writers or (self._optional_mutation and fid in self._method_writes)
+            for fid, _ in functions
+        )
         if optional or len(functions) > 1:
             # All possible callees start after the same argument effects.
             arguments = self._call_arguments(node).arguments
@@ -6365,7 +6387,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if variants:
             self._merge_alias_state_variants(original, variants)
             return None
-        self._restore_alias_state(original)
+        if (
+            isinstance(body_terminal, ast.Return)
+            and isinstance(orelse_terminal, ast.Return)
+            and (self.global_name_scopes[-1] or self._nonlocal_names.get(len(self.scope_kinds) - 1))
+            and self._reserve_index_work(body.size() + orelse.size())
+        ):
+            # Neither arm falls through, but their writes do reach the caller.
+            self._merge_alias_state_variants(original, [body, orelse])
+        else:
+            self._restore_alias_state(original)
         return body_terminal or orelse_terminal
 
     def _bind_match_pattern_from_aliases(
