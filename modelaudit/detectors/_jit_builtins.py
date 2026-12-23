@@ -796,10 +796,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if isinstance(node, ast.Name):
             marker_prefix = self._operator_helper_marker_prefix(node.id)
             for index in self._visible_scope_indexes(node.id):
+                aliases = self.builtins_module_aliases[index]
+                if marker_prefix + "globals()" in aliases:
+                    if f"<namespace:{node.id}>" in self.defined_names[index] and node.id not in aliases:
+                        return "globals()"
+                    # Copying a possible alias must not make it definite.
+                    self._invalidate_namespace_descriptor(None)
+                    return None
                 return self._first_marker_value(index, marker_prefix)
             return None
         if (
-            isinstance(node, ast.Subscript) or (isinstance(node, ast.Call) and not node.args)
+            isinstance(node, (ast.Subscript, ast.NamedExpr)) or (isinstance(node, ast.Call) and not node.args)
         ) and self._is_module_namespace(node):
             return "globals()"
         if isinstance(node, ast.Attribute) and node.attr == "__getitem__":
@@ -1727,6 +1734,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.container_identity_scopes[0][f"<children:{parent}>"] = positions
 
     def _named_list(self, node: ast.expr, *, capture: bool = False) -> ast.expr:
+        if isinstance(node, (ast.Subscript, ast.NamedExpr)) and self._is_module_namespace(node):
+            # Later entries or keys may have rebound the selected name to a list or dict.
+            return node
         while isinstance(node, (ast.IfExp, ast.NamedExpr, ast.Await)):
             if isinstance(node, ast.IfExp):
                 truth = self._constant_truth(node.test)
@@ -1790,6 +1800,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return node
 
     def _container_expression_identity(self, node: ast.AST) -> int | None:
+        if isinstance(node, (ast.Subscript, ast.NamedExpr)) and self._is_module_namespace(node):
+            return None
         if (identity := self._slot_identity(node)) is not None:
             return identity
         if isinstance(node, ast.Name):
@@ -2838,7 +2850,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return None
 
     def _is_module_namespace(self, node: ast.AST) -> bool:
-        if isinstance(node, ast.Subscript):
+        if isinstance(node, (ast.Subscript, ast.NamedExpr)):
             slot = self._evaluated_callables[-1].get(node)
             return slot is not None and slot.namespace
         if isinstance(node, ast.Name):
@@ -4148,6 +4160,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self, target: ast.AST, resolved: _AssignmentValue, scope_index: int, rhs: ast.AST | None = None
     ) -> None:
         binding = resolved.binding
+        if resolved.operator == "globals()" and (
+            not isinstance(target, ast.Name) or self.scope_kinds[scope_index] == "class"
+        ):
+            # A field or container slot loses the module marker. A later write
+            # through that reference could rebind any getter dependency.
+            self._invalidate_namespace_descriptor(None)
         # Attribute tables conflate an unknown value with a harmless builtin.
         # Trust a field only while *all* its observed stores are builtin copies.
         if isinstance(target, ast.Attribute) or (
@@ -4797,6 +4815,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         while scope_index > 0 and self.scope_kinds[scope_index] == "comprehension":
             scope_index -= 1
         self._bind_targets_from_value((node.target,), node.value, scope_index=scope_index)
+        if self._is_module_namespace(node.target) and self._resolve_operator_helper(node.target) == "globals()":
+            self._evaluated_callables[-1][node] = _EvaluatedCallable(None, None, namespace=True)
         # A later literal element can mutate a named copy before the
         # enclosing container has recorded references to its children.
         if (

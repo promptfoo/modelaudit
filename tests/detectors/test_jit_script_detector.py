@@ -10768,12 +10768,31 @@ class TestJITScriptDetector:
         assert _analyze_aliases(source.replace("CAPTURED", "eval").replace("ARG", "len")) == ({"eval"}, set())
         assert _analyze_aliases(source.replace("CAPTURED", "len").replace("ARG", "eval")) == (set(), set())
 
-    @pytest.mark.parametrize("owner", ["[globals()][0]", "ns=(globals(),)[-1];ns"])
+    @pytest.mark.parametrize(
+        "owner",
+        ["[globals()][0]", "ns=(globals(),)[-1];ns", "[(g:=globals())][0]", "g=globals();[g,(g:={})][0]"],
+    )
     def test_selected_namespace_slot_keeps_module_identity(self, owner: str) -> None:
         setup = "cb=eval\nclass Box:\n @property\n def child(self):return cb\ncb=len\n"
         source = setup + owner + "['cb']=VALUE\nBox().child('1')"
         assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, set())
         assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
+
+    def test_copying_a_possible_namespace_cannot_erase_a_known_callback(self) -> None:
+        source = (
+            "cb=eval\nclass Box:\n @property\n def child(self):return cb\n"
+            "if flag:g=globals()\nelse:g={}\n[(h:=g)][0]['cb']=len\nBox().child('1')"
+        )
+        assert _analyze_aliases(source) == ({"eval"}, {"jit_unresolved_property"})
+
+    @pytest.mark.parametrize("store", ["class C:g=ns\nC.g", "class C:pass\nc=C();c.g=ns;c.g", "ns['g']=ns;g"])
+    def test_untracked_namespace_store_prevents_getter_replay(self, store: str) -> None:
+        setup = "cb=eval\nclass Box:\n @property\n def child(self):return cb\ncb=len\nns=globals()\n"
+        for value in ("eval", "len"):
+            assert _analyze_aliases(f"{setup}{store}['cb']={value}\nBox().child('1')") == (
+                set(),
+                {"jit_unresolved_property"},
+            )
 
     def test_class_deletion_obeys_global_declaration(self) -> None:
         source = (
