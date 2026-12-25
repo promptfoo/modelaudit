@@ -7120,7 +7120,8 @@ class TestZipScanner:
     def test_sfx_local_header_near_match_with_invalid_crc_remains_clean(self, tmp_path: Path) -> None:
         archive_bytes = io.BytesIO()
         with zipfile.ZipFile(archive_bytes, "w") as archive:
-            archive.writestr("safe.txt", "safe")
+            # A clock-derived timestamp can terminate the prefix's pickle PERSID operand.
+            archive.writestr(zipfile.ZipInfo("safe.txt"), "safe")
 
         filename = b"launcher.bin"
         payload = b"ordinary self-extracting launcher bytes"
