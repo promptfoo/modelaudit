@@ -1,0 +1,1 @@
+Rule codes S111, S112, S113 and S114 are now in the rule catalog. The scanner already reported them for `pty`, `code`, `types` and `ast` references, but `modelaudit rules S111` answered "Rule S111 not found" and `--suppress` and `--severity` rejected them as unknown. Detection and finding severity are unchanged.
