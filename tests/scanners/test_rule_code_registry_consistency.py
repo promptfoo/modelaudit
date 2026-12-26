@@ -1,6 +1,7 @@
 """Consistency checks for scanner rule code literals."""
 
 import ast
+import re
 from pathlib import Path
 
 from modelaudit.rules import RuleRegistry
@@ -44,3 +45,19 @@ def test_scanner_literal_rule_codes_are_registered() -> None:
             unknown_by_file[scanner_file.name] = unknown_codes
 
     assert not unknown_by_file, f"Scanner files contain unknown rule code literals: {unknown_by_file}"
+
+
+def test_rule_mapper_table_codes_are_registered() -> None:
+    """Every rule code written in rule_mapper.py, including its lookup tables, should be registered."""
+    tree = ast.parse((SCANNERS_DIR / "rule_mapper.py").read_text(encoding="utf-8"))
+    mapper_codes = {
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and re.fullmatch(r"S\d{3,4}", node.value)
+    }
+    known_codes = set(RuleRegistry.get_all_rules().keys())
+
+    assert mapper_codes
+    assert not sorted(mapper_codes - known_codes), (
+        f"rule_mapper.py returns unregistered rule codes: {sorted(mapper_codes - known_codes)}"
+    )

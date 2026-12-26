@@ -44,6 +44,21 @@ class TestRuleRegistry:
         """Empty, missing, and partial messages should not match rule patterns."""
         assert RuleRegistry.find_matching_rule(message) is None
 
+    @pytest.mark.parametrize(
+        ("rule_code", "expected_severity"),
+        [
+            ("S111", Severity.CRITICAL),
+            ("S112", Severity.CRITICAL),
+            ("S113", Severity.HIGH),
+            ("S114", Severity.MEDIUM),
+        ],
+    )
+    def test_get_import_mapper_rules(self, rule_code: str, expected_severity: Severity) -> None:
+        rule = RuleRegistry.get_rule(rule_code)
+
+        assert rule is not None
+        assert rule.default_severity == expected_severity
+
     def test_get_rules_by_range(self) -> None:
         assert set(RuleRegistry.get_rules_by_range(101, 102)) == {"S101", "S102"}
         assert set(RuleRegistry.get_rules_by_range(201, 201)) == {"S201"}
@@ -164,6 +179,13 @@ S301 = "HIGH"
         assert "S801" in config.suppress
         assert config.severity["S301"] == Severity.HIGH
         assert config.severity["S701"] == Severity.CRITICAL
+
+    def test_from_cli_args_accepts_import_mapper_rule_codes(self) -> None:
+        config = ModelAuditConfig.from_cli_args(suppress=["S111", "S112"], severity={"S113": "HIGH", "S114": "MEDIUM"})
+
+        assert {"S111", "S112"} <= config.suppress
+        assert config.severity["S113"] == Severity.HIGH
+        assert config.severity["S114"] == Severity.MEDIUM
 
     def test_from_cli_args_rejects_unknown_rule_codes(self):
         """Unknown CLI rule codes should fail fast."""
@@ -522,6 +544,10 @@ class TestRulePatterns:
             ("import runpy", "S108"),
             ("import webbrowser", "S109"),
             ("import ctypes", "S110"),
+            ("pty.spawn('/bin/sh')", "S111"),
+            ("code.InteractiveConsole()", "S112"),
+            ("types.FunctionType(code, globals())", "S113"),
+            ("ast.parse(source)", "S114"),
         ]
 
         for message, expected_code in test_cases:
