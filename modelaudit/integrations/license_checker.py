@@ -55,9 +55,11 @@ LICENSE_PATTERNS = {
     r"GNU\s+Affero\s+General\s+Public\s+License|AGPL-3\.0|AGPLv3|SPDX-License-Identifier:\s*AGPL-3\.0": _license(
         "AGPL-3.0", "GNU Affero General Public License v3.0"
     ),
-    # The GPL-2.0 preamble says other software "is covered by the GNU Lesser General Public License
-    # instead". That sentence points away from the LGPL, so it is not an LGPL declaration.
-    r"GNU\s+Lesser\s+General\s+Public\s+License(?!\s+instead\b)|LGPL-2\.1|LGPL-3\.0|LGPLv[23]|"
+    # The GPL texts mention the LGPL without declaring it: "is covered by the GNU Lesser General Public
+    # License instead.)" in the GPL-2.0 preamble, and "use the GNU Lesser General Public License instead
+    # of this License." at the end of GPL-3.0. Only those two endings are skipped.
+    r"GNU\s+Lesser\s+General\s+Public\s+License(?!\s+instead(?:\.\)|\s+of\s+this\s+License))|"
+    r"LGPL-2\.[01]|LGPL-3\.0|LGPLv[23]|"
     r"SPDX-License-Identifier:\s*LGPL-[23]\.": _license("LGPL-2.1+", "GNU Lesser General Public License"),
     # Creative Commons licenses
     rf"Creative\s+Commons[\s:,-]+Attribution{_CC_VERSION_4}|CC(?:\s+|-)BY(?:\s+|-)4\.0": _license(
