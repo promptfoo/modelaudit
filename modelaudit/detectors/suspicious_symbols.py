@@ -410,7 +410,7 @@ CVE_COMBINED_PATTERNS = {
         "description": "joblib NumpyArrayWrapper deserialization vulnerability",
         "severity": "HIGH",
         "cwe": "CWE-502",  # Deserialization of Untrusted Data
-        "cvss": 8.1,  # High severity
+        "cvss": 7.5,  # High severity
         "affected_versions": "joblib v1.4.2",
         "remediation": "Update joblib, validate cache integrity, avoid untrusted NumpyArrayWrapper data",
     },
