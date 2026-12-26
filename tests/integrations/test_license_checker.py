@@ -103,11 +103,20 @@ class TestLicenseDetection:
             ("SPDX-License-Identifier: AGPL-3.0-only\n", ["AGPL-3.0"]),
             ("SPDX-License-Identifier: LGPL-3.0-only\n", ["LGPL-2.1+"]),
             ("SPDX-License-Identifier: LGPL-2.0-only\n", ["LGPL-2.1+"]),
+            ("# License: LGPL-2.0-only\n", ["LGPL-2.1+"]),
+            (
+                "This library is licensed under the GNU Lesser General Public License instead of proprietary terms.\n",
+                ["LGPL-2.1+"],
+            ),
             ("Licensed under AGPLv3\n", ["AGPL-3.0"]),
             ("Licensed under LGPLv3\n", ["LGPL-2.1+"]),
             ("License: GPLv3\n", ["GPL-3.0"]),
             ("License: GPL-2.0\n", ["GPL-2.0"]),
             (GPL_3_TEXT, ["GPL-3.0"]),
+            (
+                GPL_3_TEXT + "If you want that, use the GNU Lesser General Public License instead of this License.\n",
+                ["GPL-3.0"],
+            ),
             (GPL_2_TEXT, ["GPL-2.0"]),
         ],
     )
