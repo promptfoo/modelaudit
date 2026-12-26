@@ -41,6 +41,19 @@ AGPL_HEADER = """# Licensed under the GNU Affero General Public License
 # SPDX-License-Identifier: AGPL-3.0
 """
 
+# The first lines of the official license texts. The version is on the line after the title.
+GPL_3_TEXT = """                    GNU GENERAL PUBLIC LICENSE
+                       Version 3, 29 June 2007
+"""
+
+# The GPL-2.0 preamble mentions the LGPL without declaring it.
+GPL_2_TEXT = """                    GNU GENERAL PUBLIC LICENSE
+                       Version 2, June 1991
+
+(Some other Free Software Foundation software is covered by
+the GNU Lesser General Public License instead.)
+"""
+
 CC_BY_NC_HEADER = """Creative Commons Attribution NonCommercial License
 This work is licensed under CC BY-NC 4.0
 """
@@ -82,6 +95,35 @@ class TestLicenseDetection:
         path.write_text(AGPL_HEADER)
         [agpl] = [lic for lic in scan_for_license_headers(str(path)) if lic.spdx_id == "AGPL-3.0"]
         assert agpl.commercial_allowed is True
+
+    @pytest.mark.parametrize(
+        ("text", "identifiers"),
+        [
+            (AGPL_HEADER, ["AGPL-3.0"]),
+            ("SPDX-License-Identifier: AGPL-3.0-only\n", ["AGPL-3.0"]),
+            ("SPDX-License-Identifier: LGPL-3.0-only\n", ["LGPL-2.1+"]),
+            ("SPDX-License-Identifier: LGPL-2.0-only\n", ["LGPL-2.1+"]),
+            ("# License: LGPL-2.0-only\n", ["LGPL-2.1+"]),
+            (
+                "This library is licensed under the GNU Lesser General Public License instead of proprietary terms.\n",
+                ["LGPL-2.1+"],
+            ),
+            ("Licensed under AGPLv3\n", ["AGPL-3.0"]),
+            ("Licensed under LGPLv3\n", ["LGPL-2.1+"]),
+            ("License: GPLv3\n", ["GPL-3.0"]),
+            ("License: GPL-2.0\n", ["GPL-2.0"]),
+            (GPL_3_TEXT, ["GPL-3.0"]),
+            (
+                GPL_3_TEXT + "If you want that, use the GNU Lesser General Public License instead of this License.\n",
+                ["GPL-3.0"],
+            ),
+            (GPL_2_TEXT, ["GPL-2.0"]),
+        ],
+    )
+    def test_gnu_licenses_are_not_confused(self, tmp_path: Path, text: str, identifiers: list[str]) -> None:
+        path = tmp_path / "LICENSE"
+        path.write_text(text)
+        assert [lic.spdx_id for lic in scan_for_license_headers(str(path))] == identifiers
 
     @pytest.mark.parametrize("notice", ["RAIL License", "Responsible AI License", "OpenRAIL-M"])
     def test_rail_license_detection(self, tmp_path: Path, notice: str) -> None:
