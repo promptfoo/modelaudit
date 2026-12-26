@@ -1242,7 +1242,7 @@ class KerasH5Scanner(BaseKerasScanner):
         location = f"{source_path} (weights)"
         details = {
             "cve_id": "CVE-2026-1669",
-            "cvss": 8.1,
+            "cvss": 7.1,
             "cwe": "CWE-200, CWE-73",
             "description": (
                 "HDF5 external storage, ExternalLink, or Virtual Dataset entries can cause Keras weight loading to "
