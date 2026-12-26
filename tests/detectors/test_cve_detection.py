@@ -192,7 +192,7 @@ def test_joblib_reports_cves_and_embedded_pickle_rules(tmp_path: Path) -> None:
     ("content", "cve_id", "severity", "cvss", "description", "evidence"),
     [
         ("joblib.load sklearn __reduce__ os.system", _SKLEARN_CVE, "CRITICAL", 9.8, "scikit-learn", "os.system"),
-        ("NumpyArrayWrapper read_array pickle.load", _WRAPPER_CVE, "HIGH", 8.1, "joblib", "read_array"),
+        ("NumpyArrayWrapper read_array pickle.load", _WRAPPER_CVE, "HIGH", 7.5, "joblib", "read_array"),
     ],
 )
 def test_cve_pattern_evidence(
@@ -355,6 +355,7 @@ def test_setitem_on_rebuilt_tensor(tmp_path: Path, payload: bytes) -> None:
     [issue] = [issue for issue in result.issues if issue.rule_code == "S209"]
     assert issue.severity == IssueSeverity.CRITICAL
     assert issue.details["cve_id"] == "CVE-2026-24747"
+    assert issue.details["cvss"] == 8.8
     assert "SETITEM opcode" in issue.details["patterns_matched"]
 
 
@@ -367,6 +368,7 @@ def test_setitem_on_dangerous_global(tmp_path: Path) -> None:
     assert "os.system" in check.message
     assert check.details["pattern_type"] == "setitem_near_dangerous_global"
     assert check.details["cve_id"] == "CVE-2026-24747"
+    assert check.details["cvss"] == 8.8
 
 
 @pytest.mark.parametrize(
