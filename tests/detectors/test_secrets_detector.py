@@ -3,6 +3,7 @@
 import base64
 import json
 import pickle
+import string
 
 import pytest
 
@@ -84,6 +85,60 @@ class TestSecretsDetector:
         _assert_secret_type_detection(
             ("OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ12"), ("OpenAI")
         )
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            '{{"hf_token": "{token}"}}',
+            "HF_TOKEN={token}",
+            "login(token='{token}')",
+            "see {token} for access",
+        ],
+        ids=["json", "env", "call", "bare"],
+    )
+    def test_detect_hugging_face_tokens(self, text: str) -> None:
+        token = "hf_" + "aB3dE6gH9k" * 3 + "Lm4N"
+        [finding] = SecretsDetector().scan_text(text.format(token=token))
+        assert finding["secret_type"] == "Hugging Face Token"
+        assert finding["length"] == len(token)
+        assert finding["confidence"] >= 0.8
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "hf_" + "aB3dE6gH9k" * 3 + "Lm4",
+            "hf_" + "aB3dE6gH9k" * 3 + "Lm4N5",
+            "xhf_" + "aB3dE6gH9k" * 3 + "Lm4N",
+            "hf_hub_download_and_cache_the_model_files_locally",
+        ],
+        ids=["too-short", "too-long", "inside-a-word", "function-name"],
+    )
+    def test_hugging_face_token_shape_is_exact(self, text: str) -> None:
+        findings = SecretsDetector().scan_text(text)
+        assert [finding["secret_type"] for finding in findings if finding["secret_type"] == "Hugging Face Token"] == []
+
+    @pytest.mark.parametrize(
+        "text",
+        ['{{"project_key": "{key}"}}', "OPENAI_API_KEY={key}", 'client = OpenAI("{key}")'],
+        ids=["json", "env", "call"],
+    )
+    def test_detect_openai_project_keys(self, text: str) -> None:
+        # Project keys are longer than the legacy 48 characters and use the URL-safe alphabet.
+        key = "sk-proj-" + (string.ascii_letters + string.digits + "-_") * 2 + string.ascii_letters[:28]
+        [finding] = SecretsDetector().scan_text(text.format(key=key))
+        assert finding["secret_type"] == "OpenAI Project Key"
+        assert finding["length"] == len(key)
+        assert finding["confidence"] >= 0.8
+
+    def test_openai_project_key_candidate_is_bounded(self) -> None:
+        """A long run of key characters after the prefix is matched up to a fixed length."""
+        detector = SecretsDetector()
+        text = "sk-proj-" + "A" * 32_000 + "1"
+
+        findings = [f for f in detector.scan_text(text, "config") if f["secret_type"] == "OpenAI Project Key"]
+
+        assert len(findings) == 1
+        assert findings[0]["length"] == len("sk-proj-") + 256
 
     def test_detect_github_tokens(self):
         """Test detection of GitHub tokens."""

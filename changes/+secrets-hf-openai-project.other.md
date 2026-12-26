@@ -1,0 +1,1 @@
+Embedded secret detection now reports Hugging Face access tokens (`hf_` followed by 34 characters) and OpenAI project keys in their current format, which is longer than 48 characters and contains `-` and `_`. Before, a model file holding either one scanned clean.

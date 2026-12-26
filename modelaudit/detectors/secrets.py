@@ -66,7 +66,10 @@ SECRET_PATTERNS: list[tuple[str, str]] = [
     (r"AIza[0-9A-Za-z\-_]{35}", "Google API Key"),
     (r"AKIA[0-9A-Z]{16}", "AWS Access Key"),
     (r"sk-[a-zA-Z0-9]{48}", "OpenAI API Key"),
-    (r"sk-proj-[a-zA-Z0-9]{48}", "OpenAI Project Key"),
+    # Project keys are longer than 48 characters and contain "-" and "_". The upper bound keeps a long
+    # run of key characters from reaching the placeholder check, which is quadratic on such input.
+    (r"sk-proj-[a-zA-Z0-9_-]{48,256}", "OpenAI Project Key"),
+    (r"(?<![a-zA-Z0-9])hf_[a-zA-Z0-9]{34}(?![a-zA-Z0-9])", "Hugging Face Token"),
     (r"aws_access_key_id\s*=\s*['\"]?([A-Z0-9]{20})['\"]?", "AWS Access Key ID"),
     (r"aws_secret_access_key\s*=\s*['\"]?([A-Za-z0-9/+=]{40})['\"]?", "AWS Secret Key"),
     (r"ghp_[a-zA-Z0-9]{36}", "GitHub Personal Token"),
@@ -356,6 +359,8 @@ def _is_obvious_placeholder_secret(text: str) -> bool:
 HIGH_CONFIDENCE_PATTERN_HINTS = (
     "AWS Access Key",
     "OpenAI API Key",
+    "OpenAI Project Key",
+    "Hugging Face Token",
     "GitHub Personal Token",
     "Private Key",
     "JWT Token",
