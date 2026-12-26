@@ -282,6 +282,7 @@ def test_keras_h5_scanner_detects_cve_2026_1669_external_link(tmp_path: Path) ->
     cve_issues = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2026-1669"]
     assert len(cve_issues) == 1
     assert cve_issues[0].severity == IssueSeverity.WARNING
+    assert cve_issues[0].details["cvss"] == 7.1
     assert cve_issues[0].details["keras_version"] == "3.13.1"
     assert cve_issues[0].details["external_references"] == [
         {

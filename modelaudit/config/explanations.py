@@ -859,7 +859,7 @@ def get_cve_2026_1669_explanation(vulnerability_type: str) -> str:
     """Get specific explanation for CVE-2026-1669 (Keras HDF5 external reference disclosure)."""
     explanations = {
         "hdf5_external_reference": (
-            "CVE-2026-1669 (CVSS 8.1): Keras weight loading can follow HDF5 "
+            "CVE-2026-1669 (CVSS 7.1): Keras weight loading can follow HDF5 "
             "ExternalLink entries or external storage segments embedded in an "
             "HDF5 weight file, causing bytes from attacker-chosen host paths "
             "to be read into model tensors during deserialization. A crafted "

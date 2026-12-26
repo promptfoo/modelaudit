@@ -2445,7 +2445,7 @@ class KerasZipScanner(BaseKerasScanner):
         location = f"{self.current_file_path}:{self._redact_archive_member_name(weights_info.filename)}"
         details = {
             "cve_id": "CVE-2026-1669",
-            "cvss": 8.1,
+            "cvss": 7.1,
             "cwe": "CWE-200, CWE-73",
             "description": (
                 "HDF5 external storage, virtual datasets, or ExternalLink entries can cause Keras weight loading "
