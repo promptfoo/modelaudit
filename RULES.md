@@ -32,23 +32,27 @@ modelaudit scan --suppress S101 --severity S301=HIGH model.pkl
 
 ## Rule Catalog
 
-The catalog currently contains 114 rules.
+The catalog currently contains 118 rules.
 
 ### Module And Import Security
 
-| Code   | Default severity | Name                           | Description                                                 |
-| ------ | ---------------- | ------------------------------ | ----------------------------------------------------------- |
-| `S101` | CRITICAL         | os module import               | Operating system command execution via os module            |
-| `S102` | CRITICAL         | sys module import              | System manipulation via sys module                          |
-| `S103` | CRITICAL         | subprocess module import       | Process spawning via subprocess module                      |
-| `S104` | CRITICAL         | eval/exec usage                | Dynamic code execution via eval or exec                     |
-| `S105` | CRITICAL         | compile usage                  | Code compilation at runtime                                 |
-| `S106` | CRITICAL         | `__import__` usage             | Dynamic module importing                                    |
-| `S107` | HIGH             | importlib usage                | Dynamic import machinery via importlib                      |
-| `S108` | CRITICAL         | runpy module usage             | Running Python modules as scripts                           |
-| `S109` | CRITICAL         | webbrowser module usage        | Opening web browsers programmatically                       |
-| `S110` | HIGH             | ctypes module usage            | Foreign function interface via ctypes                       |
-| `S115` | HIGH             | Builtins code-execution access | Access to dangerous builtins that can enable code execution |
+| Code   | Default severity | Name                                | Description                                                 |
+| ------ | ---------------- | ----------------------------------- | ----------------------------------------------------------- |
+| `S101` | CRITICAL         | os module import                    | Operating system command execution via os module            |
+| `S102` | CRITICAL         | sys module import                   | System manipulation via sys module                          |
+| `S103` | CRITICAL         | subprocess module import            | Process spawning via subprocess module                      |
+| `S104` | CRITICAL         | eval/exec usage                     | Dynamic code execution via eval or exec                     |
+| `S105` | CRITICAL         | compile usage                       | Code compilation at runtime                                 |
+| `S106` | CRITICAL         | `__import__` usage                  | Dynamic module importing                                    |
+| `S107` | HIGH             | importlib usage                     | Dynamic import machinery via importlib                      |
+| `S108` | CRITICAL         | runpy module usage                  | Running Python modules as scripts                           |
+| `S109` | CRITICAL         | webbrowser module usage             | Opening web browsers programmatically                       |
+| `S110` | HIGH             | ctypes module usage                 | Foreign function interface via ctypes                       |
+| `S111` | CRITICAL         | pty process spawn usage             | Pseudo-terminal process spawning via pty.spawn              |
+| `S112` | CRITICAL         | interactive code execution usage    | Interactive code execution via the code module              |
+| `S113` | HIGH             | dynamic function construction usage | Runtime construction of code or function objects via types  |
+| `S114` | MEDIUM           | AST code parsing usage              | Runtime parsing of executable Python syntax via ast         |
+| `S115` | HIGH             | Builtins code-execution access      | Access to dangerous builtins that can enable code execution |
 
 ### Pickle Execution And Structure
 
