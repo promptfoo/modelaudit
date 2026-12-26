@@ -130,6 +130,16 @@ class TestSecretsDetector:
         assert finding["length"] == len(key)
         assert finding["confidence"] >= 0.8
 
+    def test_openai_project_key_candidate_is_bounded(self) -> None:
+        """A long run of key characters after the prefix is matched up to a fixed length."""
+        detector = SecretsDetector()
+        text = "sk-proj-" + "A" * 32_000 + "1"
+
+        findings = [f for f in detector.scan_text(text, "config") if f["secret_type"] == "OpenAI Project Key"]
+
+        assert len(findings) == 1
+        assert findings[0]["length"] == len("sk-proj-") + 256
+
     def test_detect_github_tokens(self):
         """Test detection of GitHub tokens."""
         # Test GitHub personal token
