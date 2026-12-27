@@ -1660,16 +1660,18 @@ class SecretsDetector:
                     ):
                         continue
 
-                    # In exact text a longer run of letters and digits is not a token. Lossy binary text
-                    # has dropped the bytes around a string, so a pickle opcode such as "q" or "s" can
-                    # follow the token directly.
+                    # In exact text a longer run of letters and digits is not a token, and a match at the
+                    # end of truncated input may be the start of one. Lossy binary text has dropped the
+                    # bytes around a string, so a pickle opcode such as "q" or "s" can follow the token.
                     if (
                         exact_text
                         and description == "Hugging Face Token"
                         and pattern.pattern == HUGGING_FACE_TOKEN_PATTERN
-                        and text[match.end() : match.end() + 1] in _ASCII_ALPHANUMERIC
                     ):
-                        continue
+                        following = text[match.end() : match.end() + 1]
+                        unproven_end = not following and not complete_input
+                        if following in _ASCII_ALPHANUMERIC or unproven_end:
+                            continue
 
                     if len(secret_text) < self.min_secret_length or self._is_whitelisted(secret_text):
                         continue
