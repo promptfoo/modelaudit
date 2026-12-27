@@ -828,6 +828,18 @@ def test_expensive_raw_prefilters_skip_realistic_torch_state_dict_names(tmp_path
     assert not result.issues
 
 
+@pytest.mark.parametrize("protocol", [2, 4])
+def test_hugging_face_token_alone_reaches_the_secret_detector(tmp_path: Path, protocol: int) -> None:
+    token = "hf_" + "aB3dE6gH9k" * 3 + "Lm4N"
+    path = tmp_path / "config.pkl"
+    path.write_bytes(pickle.dumps({"hf": token, "format": "v1"}, protocol=protocol))
+
+    result = PickleScanner().scan(str(path))
+
+    assert result.metadata.get("pickle_secrets_raw_detector_skipped") is None
+    assert any("Hugging Face Token" in issue.message for issue in result.issues)
+
+
 def test_raw_prefilters_skip_review_style_state_dict_without_detector_seeds(tmp_path: Path) -> None:
     path = tmp_path / "review-style-state-dict.pkl"
     state_dict = {f"model.layers.{index}.self_attn.q_proj.weight": index / 100.0 for index in range(50_000)}
