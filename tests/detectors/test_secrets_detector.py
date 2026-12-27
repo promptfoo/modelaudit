@@ -117,6 +117,18 @@ class TestSecretsDetector:
         findings = SecretsDetector().scan_text(text)
         assert [finding["secret_type"] for finding in findings if finding["secret_type"] == "Hugging Face Token"] == []
 
+    def test_hugging_face_token_at_the_end_of_truncated_text_is_not_reported(self) -> None:
+        # The next character was cut off, so the 34 characters may be the start of a longer value.
+        text = "HF_TOKEN=hf_" + "aB3dE6gH9k" * 3 + "Lm4N"
+
+        truncated = SecretsDetector(complete_input=False).scan_text(text)
+        complete = SecretsDetector().scan_text(text)
+
+        assert [f["secret_type"] for f in truncated if f["secret_type"] == "Hugging Face Token"] == []
+        assert [f["secret_type"] for f in complete if f["secret_type"] == "Hugging Face Token"] == [
+            "Hugging Face Token"
+        ]
+
     @pytest.mark.parametrize("protocol", [2, 4])
     @pytest.mark.parametrize("payload", [{"credential": "{token}"}, {"hf_token": "{token}", "format": "v1"}])
     def test_detect_hugging_face_tokens_in_pickle_bytes(self, payload: dict[str, str], protocol: int) -> None:
