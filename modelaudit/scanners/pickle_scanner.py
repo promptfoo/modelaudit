@@ -300,6 +300,7 @@ _SECRET_SCAN_SEEDS: tuple[bytes, ...] = (
     b"ghp_",
     b"ghs_",
     b"glpat-",
+    b"hf_",
     b"hooks.slack.com",
     b"mailgun",
     b"mongodb+srv://",
