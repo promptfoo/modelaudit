@@ -40,6 +40,10 @@ BASIC_AUTH_PATTERN = (
 )
 BASIC_AUTH_HEADER_VALUE_CONTEXT_MAX_BYTES = BASIC_AUTH_TOKEN_MAX_LENGTH + 64
 BITCOIN_ADDRESS_PATTERN = r"\b[13][a-km-zA-HJ-NP-Z1-9]{25,34}\b"
+# A user access token is "hf_" and 34 letters or digits. The end of the token is checked in scan_text,
+# because binary framing can put a letter directly after it.
+HUGGING_FACE_TOKEN_PATTERN = r"(?<![a-zA-Z0-9])hf_[a-zA-Z0-9]{34}"
+_ASCII_ALPHANUMERIC = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
 
@@ -69,7 +73,7 @@ SECRET_PATTERNS: list[tuple[str, str]] = [
     # Project keys are longer than 48 characters and contain "-" and "_". The upper bound keeps a long
     # run of key characters from reaching the placeholder check, which is quadratic on such input.
     (r"sk-proj-[a-zA-Z0-9_-]{48,256}", "OpenAI Project Key"),
-    (r"(?<![a-zA-Z0-9])hf_[a-zA-Z0-9]{34}(?![a-zA-Z0-9])", "Hugging Face Token"),
+    (HUGGING_FACE_TOKEN_PATTERN, "Hugging Face Token"),
     (r"aws_access_key_id\s*=\s*['\"]?([A-Z0-9]{20})['\"]?", "AWS Access Key ID"),
     (r"aws_secret_access_key\s*=\s*['\"]?([A-Za-z0-9/+=]{40})['\"]?", "AWS Secret Key"),
     (r"ghp_[a-zA-Z0-9]{36}", "GitHub Personal Token"),
@@ -1653,6 +1657,17 @@ class SecretsDetector:
                         description == "Bitcoin Address"
                         and pattern.pattern == BITCOIN_ADDRESS_PATTERN
                         and not _is_mainnet_bitcoin_address(secret_text)
+                    ):
+                        continue
+
+                    # In exact text a longer run of letters and digits is not a token. Lossy binary text
+                    # has dropped the bytes around a string, so a pickle opcode such as "q" or "s" can
+                    # follow the token directly.
+                    if (
+                        exact_text
+                        and description == "Hugging Face Token"
+                        and pattern.pattern == HUGGING_FACE_TOKEN_PATTERN
+                        and text[match.end() : match.end() + 1] in _ASCII_ALPHANUMERIC
                     ):
                         continue
 
