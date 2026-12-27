@@ -117,6 +117,17 @@ class TestSecretsDetector:
         findings = SecretsDetector().scan_text(text)
         assert [finding["secret_type"] for finding in findings if finding["secret_type"] == "Hugging Face Token"] == []
 
+    @pytest.mark.parametrize("protocol", [2, 4])
+    @pytest.mark.parametrize("payload", [{"credential": "{token}"}, {"hf_token": "{token}", "format": "v1"}])
+    def test_detect_hugging_face_tokens_in_pickle_bytes(self, payload: dict[str, str], protocol: int) -> None:
+        # A pickle opcode letter follows the string once the non-UTF-8 framing bytes are dropped.
+        token = "hf_" + "aB3dE6gH9k" * 3 + "Lm4N"
+        data = pickle.dumps({key: value.format(token=token) for key, value in payload.items()}, protocol=protocol)
+
+        findings = [f for f in SecretsDetector().scan_bytes(data) if f["secret_type"] == "Hugging Face Token"]
+
+        assert [finding["redacted_value"] for finding in findings] == [token]
+
     @pytest.mark.parametrize(
         "text",
         ['{{"project_key": "{key}"}}', "OPENAI_API_KEY={key}", 'client = OpenAI("{key}")'],
