@@ -4829,6 +4829,7 @@ def test_cached_scan_skips_persisting_scan_timed_out_messages(
     calls = {"count": 0}
     cache_manager = get_cache_manager(str(cache_dir), enabled=True)
     assert cache_manager.cache is not None
+    scope_cache_ancestor_identity_to_tree(cache_manager.cache, tmp_path, monkeypatch)
     pre_scan_identities = [cache_manager.cache.capture_file_identity(str(file_path)) for _ in range(2)]
 
     def get_cached_result_with_identity(*_args: Any, **_kwargs: Any) -> tuple[dict[str, Any] | None, Any]:
