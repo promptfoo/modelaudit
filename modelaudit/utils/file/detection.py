@@ -7525,7 +7525,7 @@ def _jax_json_checkpoint_prefix_failure_result(
 
 
 def _read_jax_json_checkpoint_prefix(file_path: Path) -> tuple[int, bytes] | Literal["unavailable"] | None:
-    """Read the routing prefix without following a changed lexical entry."""
+    """Read bounded routing evidence without following a changed lexical entry."""
     try:
         expected_stat = file_path.lstat()
     except OSError:
@@ -7551,13 +7551,21 @@ def _read_jax_json_checkpoint_prefix(file_path: Path) -> tuple[int, bytes] | Lit
             opened_stat = os.fstat(descriptor)
             if not _same_regular_file_identity(opened_stat, expected_stat):
                 return None
-            read_limit = min(expected_stat.st_size, JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES + 1)
+            prefix_limit = min(expected_stat.st_size, JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES + 1)
+            read_limit = prefix_limit
+            if (
+                file_path.name.lower() == "model.safetensors.index.json"
+                and JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES < expected_stat.st_size <= INDEX_PROBE_BYTES
+            ):
+                read_limit = expected_stat.st_size
             chunks: list[bytes] = []
             remaining = read_limit
             while remaining > 0:
                 try:
                     chunk = os.read(descriptor, remaining)
                 except OSError:
+                    if read_limit - remaining >= prefix_limit:
+                        break
                     return _jax_json_checkpoint_prefix_failure_result(file_path, expected_stat)
                 if not chunk:
                     break
@@ -7580,6 +7588,14 @@ def _probe_jax_json_checkpoint_file_state(file_path: Path) -> _JaxJsonCheckpoint
     if snapshot is None:
         return None
     file_size, prefix = snapshot
+
+    if (
+        file_path.name.lower() == "model.safetensors.index.json"
+        and JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES < file_size == len(prefix)
+        and is_plain_safetensors_index(prefix)
+    ):
+        return False
+    prefix = prefix[: JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES + 1]
 
     if not _could_start_json_object(prefix):
         normalized_prefix = prefix.lstrip()

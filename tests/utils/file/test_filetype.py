@@ -96,6 +96,44 @@ from tests.helpers.file_creators import (
 from tests.helpers.tar import add_tar_bytes, make_tar_link
 
 
+@pytest.mark.parametrize("plain_index", [True, False])
+def test_large_safetensors_index_jax_routing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plain_index: bool
+) -> None:
+    monkeypatch.setattr(file_detection, "JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES", 32)
+    metadata = {"total_size": 128}
+    weight_map = {"encoder.layer.0.weight": "model-00001-of-00001.safetensors"}
+    if not plain_index:
+        metadata["other_metadata"] = 1
+    path = tmp_path / "model.safetensors.index.json"
+    path.write_text(json.dumps({"metadata": metadata, "weight_map": weight_map}), encoding="utf-8")
+
+    assert file_detection.is_jax_json_checkpoint_file(path) is not plain_index
+
+
+def test_safetensors_index_preserves_jax_routing_when_full_read_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(file_detection, "JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES", 32)
+    path = tmp_path / "model.safetensors.index.json"
+    path.write_text(
+        json.dumps({"weight_map": {"encoder.weight": "model-00001-of-00001.safetensors"}}), encoding="utf-8"
+    )
+    read = os.read
+    reads = 0
+
+    def read_prefix(fd: int, size: int) -> bytes:
+        nonlocal reads
+        reads += 1
+        if reads > 1:
+            raise OSError("cannot read remaining index bytes")
+        return read(fd, min(size, 33))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", read_prefix)
+        assert file_detection.is_jax_json_checkpoint_file(path)
+
+
 def _assert_magic_and_full_format(path: Path, expected: str) -> None:
     assert detect_file_format_from_magic(str(path)) == expected
     assert detect_file_format(str(path)) == expected
