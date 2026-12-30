@@ -10641,16 +10641,25 @@ def test_scan_file_routes_misnamed_mxnet_symbol_and_detects_custom_library(tmp_p
     )
 
 
+@pytest.mark.parametrize("exclude_scanners", [[], ["pickle"]], ids=["default", "pickle-excluded"])
 def test_scan_file_large_safetensors_index_keeps_manifest_checks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exclude_scanners: list[str]
 ) -> None:
-    monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", 128)
+    routing_prefix_bytes = 128
+    monkeypatch.setattr(file_detection, "JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES", routing_prefix_bytes)
+    monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", routing_prefix_bytes)
     index_path = tmp_path / "model.safetensors.index.json"
     weight_map = {f"layers.{i}.weight": "model-00001-of-00001.safetensors" for i in range(16)}
     index = {"metadata": {"total_size": 1024, "total_parameters": 512}, "weight_map": weight_map}
     index_path.write_text(json.dumps(index), encoding="utf-8")
-    config = {"cache_scan_results": False, "jinja_template_collection_max_items": 8}
+    config = {
+        "cache_scan_results": False,
+        "exclude_scanners": exclude_scanners,
+        "jinja_template_collection_max_items": 8,
+    }
 
+    assert index_path.stat().st_size > routing_prefix_bytes
+    assert not file_detection.is_jax_json_checkpoint_file(index_path)
     result = scan_file(str(index_path), config=config)
 
     assert result.success
@@ -10665,10 +10674,19 @@ def test_scan_file_large_safetensors_index_keeps_manifest_checks(
         json.dumps({**index, "chat_template": "{{ cycler.__init__.__globals__.os.system('id') }}"}),
         encoding="utf-8",
     )
+    assert index_path.read_bytes().index(b'"chat_template"') > routing_prefix_bytes + 1
+    assert file_detection.is_jax_json_checkpoint_file(index_path)
     overlap = scan_file(str(index_path), config=config)
 
-    assert "MXNet Symbol Routing" in _failed_check_names(overlap)
-    assert any(check.status == CheckStatus.FAILED and "Jinja2" in check.name for check in overlap.checks)
+    failed_checks = _failed_check_names(overlap)
+    assert "MXNet Symbol Routing" in failed_checks
+    assert "Jinja2 Template Injection Detection" in failed_checks
+    assert any(
+        issue.type == "jinja2_template_check"
+        and issue.severity == IssueSeverity.CRITICAL
+        and issue.details.get("template_location") == "chat_template"
+        for issue in overlap.issues
+    )
 
 
 @pytest.mark.parametrize(
