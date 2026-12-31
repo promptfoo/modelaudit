@@ -34,7 +34,7 @@ dependencies = [
     # Python 3.11: NumPy 2.4.x (NumPy 2.5 requires Python >=3.12)
     # Python 3.12+: NumPy 2.5.x
     "numpy>=2.4.3,<2.5; python_version == '3.11'",
-    "numpy>=2.5,<2.6; python_version >= '3.12'",
+    "numpy>=2.6,<2.7; python_version >= '3.12'",
     "scipy>=1.7.0",
     "cyclonedx-python-lib>=11.0.0",
     "defusedxml>=0.7.1",
