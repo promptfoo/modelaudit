@@ -5429,7 +5429,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.visit(node.value)
         self._capture_callable(node, node.value)
         scope_index = len(self.scope_kinds) - 1
-        while scope_index > 0 and self.scope_kinds[scope_index] == "comprehension":
+        while scope_index > 0 and self.scope_kinds[scope_index] in {"comprehension", "generator"}:
             scope_index -= 1
         self._bind_targets_from_value((node.target,), node.value, scope_index=scope_index)
         if prior and self.limits is not None and self._resolve_builtin(node.target) != prior:
@@ -7498,7 +7498,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if nonempty is False:
             return
 
-        self._push_scope(kind="comprehension")
+        lazy = isinstance(owner, ast.GeneratorExp) and not eager
+        self._push_scope(kind="generator" if lazy else "comprehension")
         initial_comprehension_state = self._snapshot_alias_state()
         prior_optional = self._optional_mutation
         try:
@@ -8557,8 +8558,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         )
 
     def _bind_namespace_value(self, owner: ast.expr, name: str | None, value: _AssignmentValue | None) -> bool:
-        if not name or self.scope_kinds[-1] != "module":
+        # Eager comprehensions have local loop targets but share module
+        # globals. Follow deletions and risky writes, never a speculative reset.
+        if not name:
             return False
+        if self.scope_kinds[-1] != "module":
+            if value is not None and not value.binding[0]:
+                return False
+            if any(kind != "comprehension" for kind in self.scope_kinds[1:]):
+                return False
         if isinstance(owner, ast.Name) and f"<namespace:{owner.id}>" not in self.defined_names[0]:
             return False
         builtins = self._is_builtins_namespace(owner)
@@ -8573,7 +8581,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if value and not value.binding[0] and self.alias_scopes[0].get(name):
                 return True
         if not builtins and value is None and name in _PYTHON_BUILTIN_NAMES:
-            self._remove_name_binding(name)
+            self._remove_name_binding(name, scope_index=0)
             return True
         if not builtins and value and name not in self._NAMESPACE_DESCRIPTORS:
             instance = value.identity in self._instance_identities and bool(value.methods)
@@ -8855,7 +8863,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return self._fresh_instance(owner)
 
     def _reflected_method(self, owner: ast.expr, name: str) -> _FunctionAliasSummary | None:
-        if not self._plain_instance(owner):
+        on_class = self._is_class_name(owner)
+        if not on_class and not self._plain_instance(owner):
             return None
         method = self._function_summary_for_node(ast.Attribute(value=owner, attr=name, ctx=ast.Load()))
         if not method or not self._reserve_index_work(len(method[2])):
@@ -8863,18 +8872,25 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         lookup = self._function_summary_for_node(ast.Attribute(value=owner, attr="__getattribute__", ctx=ast.Load()))
         if lookup and not self._forwards_lookup(lookup):
             return None
-        for fid, _ in method[2]:
+        targets = []
+        for fid, offset in method[2]:
             target = self.function_nodes.get(fid)
             if not isinstance(target, ast.FunctionDef) or f"method:{fid}" in self._replaced_properties:
                 return None
+            helper = None
             for decorator in target.decorator_list:
-                if not isinstance(decorator, (ast.Name, ast.Attribute)) or self._resolve_builtin_helper(
-                    decorator
-                ) not in {"staticmethod", "classmethod"}:
+                if not isinstance(decorator, (ast.Name, ast.Attribute)):
                     return None
+                helper = self._resolve_builtin_helper(decorator)
+                if helper not in {"staticmethod", "classmethod"}:
+                    return None
+            # Only classmethod supplies a receiver when accessed on a class.
+            if on_class:
+                offset = int(helper == "classmethod")
+            targets.append((f"reflected:{fid}", offset))
         # A copied method may be stale after an untracked instance override.
         # Recheck its body without propagating receiver writes or live returns.
-        return [], None, tuple((f"reflected:{fid}", offset) for fid, offset in method[2])
+        return [], None, tuple(targets)
 
     _FULL_CONSUMERS = frozenset({"list", "tuple", "sum", "min", "max", "sorted", "set", "frozenset", "dict"})
 
@@ -9121,7 +9137,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     and not self._callback_input_too_short(node, "sorted")
                 ):
                     self.peer_uses.risks.add((node.func, PeerRisk.KEY))
-        if self.peer_uses and self.peer_uses.callback_reads != reads:
+        if self.peer_uses and node not in self.discarded_calls and self.peer_uses.callback_reads != reads:
             self.peer_uses.risks.add((node.func, PeerRisk.CONTAINER))
         if unknown:
             self._unknown_calls += 1

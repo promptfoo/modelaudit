@@ -4324,6 +4324,10 @@ def test_torch_package_method_reads_globally_rebound_object() -> None:
     "definition, call",
     [
         ("def run(self, cb=[eval][0]): return cb('1+1')", "getattr(C(), 'run')(eval)"),
+        ("def run(self, cb=[eval][0]): return cb('1+1')", "getattr(C, 'run')(C(), eval)"),
+        ("def run(self, cb=len): return cb('1+1')", "saved=getattr(C, 'run'); saved(C(), cb=eval)"),
+        ("@classmethod\n def run(cls, cb=len): return cb('1+1')", "getattr(C, 'run')(eval)"),
+        ("@staticmethod\n def run(cb=len): return cb('1+1')", "getattr(C, 'run')(eval)"),
         ("def run(self, cb=len): return cb('1+1')", "saved=getattr(C(), 'run'); saved(cb=eval)"),
         (
             "def make(self):\n  class Inner:\n   cb=eval\n   def run(self): return self.cb('1+1')\n  return Inner()",
@@ -4663,6 +4667,25 @@ def test_torch_package_namespace_removal_reveals_builtin(remove: str) -> None:
     _assert_package_eval_risk(source.format(remove))
 
 
+@pytest.mark.parametrize(
+    ("expression", "exposed"),
+    [
+        ("[globals().pop('eval') for _ in [0]]", True),
+        ("[[globals().pop('eval') for eval in [0]] for _ in [0]]", True),
+        ("ns=globals(); [ns.pop('eval') for _ in [0]]", True),
+        ("from builtins import eval as cb; [globals().__setitem__('eval', cb) for _ in [0]]", True),
+        ("[globals().pop('eval') for _ in []]", False),
+        ("[globals().pop('eval') for _ in [0] if False]", False),
+        ("(globals().pop('eval') for _ in [0])", False),
+        ("g=(globals().pop('eval') for _ in [0])", False),
+        ("def dormant():[globals().pop('eval') for _ in [0]]", False),
+    ],
+)
+def test_torch_package_comprehension_global_writes(expression: str, exposed: bool) -> None:
+    source = f"eval=len\nclass C:\n def run(self):return eval('1+1')\n{expression}\nanswer=C().run()\neval=len"
+    _assert_package_calls(source, {"eval"} if exposed else set())
+
+
 def test_torch_package_namespace_size_and_truth_do_not_escape_to_peers() -> None:
     _assert_package_calls("class C:\n def count(self):return len(vars(self)) or bool(self.__dict__)", set(), peers=True)
     _assert_package_calls("def size(args):return len([*args])", set(), peers=True)
@@ -4898,14 +4921,16 @@ def test_torch_package_immediate_peer_replacement(
             "from . import entry0; lookup=getattr; lookup=lambda *args: len; answer=lookup(entry0, 'cb')('1+1')",
         ),
         ("filter(eval, ['0'])", "from . import entry0"),
+        ("from builtins import list", "from .entry0 import list; list([eval])"),
         (
             "from builtins import map, sorted",
             "from .entry0 import map, sorted; list(map(str,[eval])); sorted([eval],key=id)",
         ),
     ],
 )
-def test_torch_package_peer_callbacks_not_invoked(tmp_path: Path, source: str, consumer: str) -> None:
-    _assert_peer_scan(tmp_path / "bundle.pt", False, source, consumer)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_torch_package_peer_callbacks_not_invoked(tmp_path: Path, source: str, consumer: str, reverse: bool) -> None:
+    _check_peer_modules(tmp_path / "bundle.pt", [("entry0", source), ("entry1", consumer)], reverse, False)
 
 
 @pytest.mark.parametrize("exporter", [0, 1])
@@ -4982,6 +5007,7 @@ def test_torch_package_cyclic_wildcard_reexports(tmp_path: Path, exporter: int, 
         ("cb=[CB]", "from .src import cb; cb[0]('0')"),
         ("import builtins as b; g=b.getattr", "from .src import b,g; g(b,'CB')('0')"),
         ("import builtins as b; g=b.getattr", "from .src import b,g; key='CB'; g(b,key)('0')"),
+        ("from builtins import list", "from .src import list; callbacks=list([CB])"),
         ("from builtins import sorted as f", "from .src import f; f(['1'],key=CB)"),
         ("import builtins as b", "from .src import b; b.min(['1'],key=CB)"),
         ("from builtins import max as f", "from .src import f; f(['1'],key=CB)"),
