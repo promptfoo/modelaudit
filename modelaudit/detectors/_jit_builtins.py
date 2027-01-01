@@ -40,6 +40,7 @@ _Method = ast.FunctionDef | ast.AsyncFunctionDef
 _BUILTINS_MODULE_NAMES = frozenset({"builtins", "__builtin__", "__builtins__"})
 _PYTHON_BUILTIN_NAMES = frozenset(dir(builtins))
 _AMBIGUOUS_CLASS = -1
+_BIND_ON_INSTANCE = -1
 
 
 @dataclass
@@ -927,6 +928,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 return summary
         return None
 
+    def _select_method(self, owner: ast.expr, name: str) -> _FunctionAliasSummary | None:
+        summary = self._lookup_function_summary(name)[1]
+        if not summary or not any(offset == _BIND_ON_INSTANCE for _, offset in summary[2]):
+            return summary
+        # Resolve descriptors once. A saved bound method keeps its receiver
+        # even if it is subsequently stored on a different class.
+        receiver = int(not self._is_class_name(owner))
+        targets = tuple((fid, receiver if offset == _BIND_ON_INSTANCE else offset) for fid, offset in summary[2])
+        return summary[0], summary[1], targets
+
     def _function_summary_for_node(
         self, node: ast.AST, *, implicit_lookup: bool = False
     ) -> _FunctionAliasSummary | None:
@@ -947,11 +958,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 and self._is_builtin_helper(node.value.func, "super")
             ):
                 function_name = self._attribute_function_name((self.active_class_calls[-1], node.attr))
-                if summary := self._lookup_function_summary(function_name)[1]:
+                if summary := self._select_method(node.value, function_name):
                     return summary
             attribute_key = self._attribute_alias_key(node)
             if attribute_key is not None:
-                summary = self._lookup_function_summary(self._attribute_function_name(attribute_key))[1]
+                summary = self._select_method(node.value, self._attribute_function_name(attribute_key))
                 # Even a method without its own writes can call another writer.
                 if (
                     summary
@@ -1018,7 +1029,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if allocator_return is not None and any(allocator_return):
                     callable_functions = allocator_return[8]
                     return ([], None, callable_functions) if callable_functions else None
-                callable_method = ast.Attribute(value=node.func, attr="__call__", ctx=ast.Load())
+                callable_method = ast.Attribute(value=node, attr="__call__", ctx=ast.Load())
                 if summary := self._function_summary_for_node(callable_method):
                     return summary
             callee_summary = self._function_summary_for_node(node.func)
@@ -5713,24 +5724,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if original is not None and variants:
                 self._restore_alias_state(original, same_call=True)
             default_bindings = self._argument_default_bindings(function_node.args)
-            effective_offset = (
-                0
-                if positional_offset
-                and isinstance(node.func, ast.Attribute)
-                and self._is_class_name(node.func.value)
-                and not (
-                    isinstance(function_node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                    and self._has_named_decorator(function_node, "classmethod")
-                )
-                else positional_offset
-            )
             if (
                 call_args
                 and hasattr(node, "lineno")
-                and not call_args.may_bind(function_node.args, effective_offset, default_bindings)
+                and not call_args.may_bind(function_node.args, positional_offset, default_bindings)
             ):
                 continue
-            self._push_function_scope(function_node, default_bindings, call=node, positional_offset=effective_offset)
+            self._push_function_scope(function_node, default_bindings, call=node, positional_offset=positional_offset)
             if capture := self._writer_owners.get(function_node):
                 parent, token = capture
                 frame = len(self.scope_kinds) - 1
@@ -5745,7 +5745,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             params = function_node.args.posonlyargs or function_node.args.args
             if params and getter_slots:
                 self._bind_instance_slots(params[0].arg, getter_slots, -1)
-            if params and effective_offset and instance in self._instance_identities and getter_slots is None:
+            if params and positional_offset and instance in self._instance_identities and getter_slots is None:
                 # Copied methods may be stale. Track their implicit receiver
                 # for invalidation without committing speculative slot writes.
                 self.container_identity_scopes[-1][params[0].arg] = instance
@@ -6198,8 +6198,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             methods.pop((name,), None)
             if summary := self._lookup_function_summary(name)[1]:
                 method = method_nodes.get(name)
-                offset = 0 if method and self._has_named_decorator(method, "staticmethod") else 1
-                methods[(name,)] = (summary[0], summary[1], tuple((fid, offset) for fid, _ in summary[2]))
+                offset = _BIND_ON_INSTANCE
+                if method and self._has_named_decorator(method, "staticmethod"):
+                    offset = 0
+                elif method and self._has_named_decorator(method, "classmethod"):
+                    offset = 1
+                methods[(name,)] = (summary[0], summary[1], tuple((fid, bound or offset) for fid, bound in summary[2]))
         # An unproven field can replace any getter through __set_name__.
         uncertain_setup = uncertain_base or self._OPAQUE_CLASS_MARKER in self.builtins_module_aliases[-1]
         self._pop_scope()

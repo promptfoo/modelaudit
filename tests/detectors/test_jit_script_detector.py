@@ -10576,10 +10576,27 @@ class TestJITScriptDetector:
         assert _analyze_aliases(other_cell.replace("VALUE", "eval")) == (set(), set())
 
     @pytest.mark.parametrize(("before", "after"), [("len", "eval"), ("eval", "len")])
-    @pytest.mark.parametrize("select", ["f=C().change", "f=getattr(C(),'change')", "b=C();f=getattr(b,'change')"])
-    def test_saved_bound_method_publishes_live_global_effect(self, before: str, after: str, select: str) -> None:
-        source = f"cb={before}\nclass C:\n def change(self):global cb;cb={after}\n{select}\nf()\ncb('1')"
+    @pytest.mark.parametrize(
+        "call",
+        [
+            "C.change(C())",
+            "f=C.change;f(C())",
+            "class D:x=C().change\nf=D.x;f()",
+            "f=C().change;f()",
+            "f=getattr(C(),'change');f()",
+            "b=C();f=getattr(b,'change');f()",
+        ],
+    )
+    def test_method_call_publishes_live_global_effect(self, before: str, after: str, call: str) -> None:
+        source = f"cb={before}\nclass C:\n def change(self):global cb;cb={after}\n{call}\ncb('1')"
         assert _analyze_aliases(source) == ({after} & {"eval"}, set())
+
+    @pytest.mark.parametrize("decorator", ["", "@classmethod"])
+    def test_saved_class_attribute_requires_receiver_unless_bound(self, decorator: str) -> None:
+        source = (
+            f"cb=eval\nclass C:\n {decorator}\n def reset(cls):global cb;cb=len\nf=C.reset\ntry:f()\nfinally:cb('1')"
+        )
+        assert _analyze_aliases(source) == (set() if decorator else {"eval"}, set())
 
     @pytest.mark.parametrize("override", ["alias=b;alias.change=lambda:None", "vars(b)['change']=lambda:None"])
     def test_method_summary_cannot_clear_evidence_after_override(self, override: str) -> None:
