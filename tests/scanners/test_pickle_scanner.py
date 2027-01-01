@@ -841,19 +841,18 @@ def test_hugging_face_token_alone_reaches_the_secret_detector(tmp_path: Path, pr
 
 
 @pytest.mark.parametrize("budget", ["pickle_expensive_raw_scan_limit_bytes", "pickle_root_raw_scan_limit_bytes"])
-@pytest.mark.parametrize("protocol", [2, 4])
+@pytest.mark.parametrize("protocol", [1, 2, 4])
 def test_hf_token_requires_a_known_end_in_pickle_windows(tmp_path: Path, protocol: int, budget: str) -> None:
     token = "hf_" + "aB3dE6gH9k" * 3 + "Lm4N"
     path = tmp_path / "metadata.pkl"
     for value in (token + "Z", token):
         data = pickle.dumps({"hf": value, "rest": "x" * 1200}, protocol=protocol)
         path.write_bytes(data)
-        # Cut the longer string at the apparent token boundary. For the valid
-        # token, include its framing but still truncate the following literal.
-        limit = data.index(token.encode()) + len(token) if value != token else 120
-        result = PickleScanner({budget: limit}).scan(str(path))
-        matches = [i.details["redacted_value"] for i in result.issues if i.rule_code == "S708"]
-        assert matches == ([token] if value == token else [])
+        # Stop at the apparent boundary, then inside the following literal.
+        for limit in (data.index(token.encode()) + len(token), 120):
+            result = PickleScanner({budget: limit}).scan(str(path))
+            matches = [i.details["redacted_value"] for i in result.issues if i.rule_code == "S708"]
+            assert matches == ([token] if value == token else [])
 
 
 def test_raw_prefilters_skip_review_style_state_dict_without_detector_seeds(tmp_path: Path) -> None:

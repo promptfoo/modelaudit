@@ -573,28 +573,17 @@ def _canonical_basic_auth_header_object_name_value(value: object) -> str | None:
     return _canonical_basic_auth_header_key(value)
 
 
-def _base64_neighbors(data: bytes, start: int, end: int) -> tuple[bytes, bytes]:
-    """Look one quantum either side of a decoded window without extending its evidence."""
-    before = after = b""
-    if start >= 4 and data[start - 1] != ord("="):
-        with contextlib.suppress(binascii.Error):
-            before = base64.b64decode(data[start - 4 : start], validate=True)[-1:]
-    if data[end - 1] != ord("="):
-        with contextlib.suppress(binascii.Error):
-            after = base64.b64decode(data[end : end + 4], validate=True)[:1]
-    return before, after
-
-
 def _binary_literal_text(data: bytes) -> str:
     """Keep one character per byte and separate strings from adjacent opcodes."""
     framed: bytearray | None = None
-    for start, end in pickle_literal_spans(data):
+    prefixes = tuple(p for values in _BINARY_LITERAL_PREFIXES.values() for p in values)
+    for start, end in pickle_literal_spans(data, prefixes):
         if framed is None:
             framed = bytearray(data)
         if start:
             framed[start - 1] = ord(" ")
-        if end < len(framed):
-            framed[end] = ord(" ")
+        # Append a boundary when a complete literal ends exactly at the scan limit.
+        framed[end : end + 1] = b" "
     return (framed if framed is not None else data).decode("latin-1")
 
 
@@ -1565,20 +1554,13 @@ class SecretsDetector:
                     # Moderate entropy - might be a secret or just compressed data
                     # Try to decode as base64 or hex to check for secrets
                     try:
-                        # Check if it might be base64
-                        import base64
-
                         decoded = base64.b64decode(window, validate=True)
                         decoded_text = decoded.decode("utf-8", errors="ignore")
                         if len(decoded_text) > 10:
-                            decoded_findings = self.scan_text(
-                                decoded_text,
-                                f"{context} (base64 decoded)",
-                                raw_data=decoded,
-                                window_edges=_base64_neighbors(data, i, i + window_size),
+                            literal = _base64_literal_bytes(data, i, i + window_size, decoded)
+                            findings.extend(
+                                self.scan_text(decoded_text, f"{context} (base64 decoded)", raw_data=literal)
                             )
-                            if decoded_findings:
-                                findings.extend(decoded_findings)
                     except Exception as e:
                         logger.debug("Failed to decode/analyze base64 content: %s", e)
 
@@ -1638,7 +1620,6 @@ class SecretsDetector:
         *,
         exact_text: bool = True,
         raw_data: bytes | None = None,
-        window_edges: tuple[bytes, bytes] = (b"", b""),
     ) -> list[dict[str, Any]]:
         """Scan text content for embedded secrets using regex patterns.
 
@@ -1648,7 +1629,6 @@ class SecretsDetector:
             is_binary_source: Whether the input came from a binary artifact
             exact_text: Whether decoding preserved the original text
             raw_data: Original bytes for patterns requiring literal boundaries
-            window_edges: Bytes immediately before and after a decoded scan window
 
         Returns:
             List of detected secrets with details
@@ -1679,11 +1659,6 @@ class SecretsDetector:
             for match in pattern.finditer(match_text):
                 secret_text = match.group(group)
                 position = match.start(group)
-                if match_text is literal_text and (
-                    (position == 0 and window_edges[0].isalnum())
-                    or (match.end() == len(match_text) and window_edges[1].isalnum())
-                ):
-                    continue
 
                 if description == BASIC_AUTH_SECRET_TYPE and pattern.pattern == BASIC_AUTH_PATTERN and match.lastindex:
                     # Validated headers also count in binary weights. The token locates
@@ -1871,6 +1846,28 @@ class SecretsDetector:
         if root_scan and self._findings_truncated:
             findings.append(self._finding_limit_marker(context))
         return findings
+
+
+def _base64_literal_bytes(data: bytes, start: int, end: int, decoded: bytes) -> bytes:
+    # A 64-byte Base64 window fits at most one HF token and no project key.
+    # Check adjacent quanta without adding them to the evidence.
+    if b"hf_" not in decoded or not (token := re.search(HUGGING_FACE_TOKEN_PATTERN, _binary_literal_text(decoded))):
+        return decoded
+    with contextlib.suppress(binascii.Error):
+        if token.start() == 0 and start >= 4:
+            before = data[max(0, start - 6) : start].rstrip(b"\r\n")[-4:]
+            if not before.endswith(b"=") and base64.b64decode(before, validate=True)[-1:].isalnum():
+                return b""
+        elif token.end() == len(token.string):
+            if data[end - 1] == ord("="):
+                return decoded + b" "
+            # Validate a wrapped line up to one window to distinguish prose.
+            size = end - start if data.startswith((b"\r", b"\n"), end) else 4
+            after = data[end : end + size + 2].lstrip(b"\r\n")[:size].partition(b"\n")[0].rstrip(b"\r")
+            if after:
+                neighbor = base64.b64decode(after + b"=" * (-len(after) % 4), validate=True)[:1]
+                return b"" if neighbor.isalnum() else decoded + b" "
+    return decoded
 
 
 def detect_secrets_in_file(file_path: str, max_size: int = 500 * 1024 * 1024) -> list[dict[str, Any]]:

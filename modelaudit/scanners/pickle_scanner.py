@@ -3464,7 +3464,7 @@ class PickleScanner(BaseScanner):
         source: str,
         *,
         position_offset: int = 0,
-        complete_input: bool = True,
+        end_offset: int | None = None,
     ) -> None:
         """Run non-pickle-specific ModelAudit detectors over a bounded raw window."""
         skip_expensive_detectors = self._should_skip_expensive_raw_detectors(result, data)
@@ -3544,7 +3544,7 @@ class PickleScanner(BaseScanner):
             expensive_present_bytes,
         ) or _has_alnum_secret_shape(expensive_data, expensive_lower, expensive_present_bytes):
             self.check_for_embedded_secrets(
-                expensive_data, result, source, complete_input=complete_input and len(expensive_data) == len(data)
+                expensive_data, result, source, complete_input=position_offset + len(expensive_data) == end_offset
             )
         else:
             result.metadata["pickle_secrets_raw_detector_skipped"] = True
@@ -4667,20 +4667,11 @@ class PickleScanner(BaseScanner):
             raw_position_offset = 0
         base_success = result.success
         # Keep detector calls at the same depth for recursion-limited embedded Python analysis.
-        self._run_root_raw_detectors(
-            raw_data,
-            result,
-            source,
-            position_offset=raw_position_offset,
-            complete_input=standalone_size == len(raw_data),
-        )
+        end = None if standalone_size is None else raw_position_offset + standalone_size
+        self._run_root_raw_detectors(raw_data, result, source, position_offset=raw_position_offset, end_offset=end)
         if suffix_raw_data and storage_end is not None:
             self._run_root_raw_detectors(
-                suffix_raw_data,
-                result,
-                source,
-                position_offset=raw_position_offset + storage_end,
-                complete_input=standalone_size == storage_end + len(suffix_raw_data),
+                suffix_raw_data, result, source, position_offset=raw_position_offset + storage_end, end_offset=end
             )
         if allow_binary_tail_scan and stream_is_seekable and start_position is not None:
             self._scan_seekable_stream_binary_tail_if_needed(file_obj, start_position, standalone_size, result, source)
@@ -4811,14 +4802,10 @@ class PickleScanner(BaseScanner):
                     legacy_control_incomplete = True
                 detector_data = raw_data
             result.merge(scan_result)
-            self._run_root_raw_detectors(detector_data, result, path, complete_input=file_size == len(detector_data))
+            self._run_root_raw_detectors(detector_data, result, path, end_offset=file_size)
             if suffix_raw_data and storage_end is not None:
                 self._run_root_raw_detectors(
-                    suffix_raw_data,
-                    result,
-                    path,
-                    position_offset=storage_end,
-                    complete_input=file_size == storage_end + len(suffix_raw_data),
+                    suffix_raw_data, result, path, position_offset=storage_end, end_offset=file_size
                 )
             if (legacy_layout is None and not legacy_control_incomplete) or storage_end is not None:
                 self._scan_file_binary_tail_if_needed(path, file_size, result)

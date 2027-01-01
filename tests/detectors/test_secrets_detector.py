@@ -17,6 +17,15 @@ from modelaudit.scanners.pickle_scanner import PickleScanner
 
 _UUID_V4 = "8bf64a2c-4ac8-43e1-8a4b-8cf49df0850a"
 _UUID_V1 = "550e8400-e29b-11d4-a716-446655440000"
+_HF_TOKEN = "hf_" + "aB3dE6gH9k" * 3 + "Lm4N"
+_PROJECT_KEY = "sk-proj-" + (string.ascii_letters + string.digits + "-_") * 2 + string.ascii_letters[:28]
+
+
+def _assert_binary_credentials(data: bytes, *expected: str) -> None:
+    findings = SecretsDetector().scan_bytes(data)
+    assert sorted((f["position"], f["redacted_value"]) for f in findings if "secret_type" in f) == sorted(
+        (data.index(value.encode()), value) for value in expected
+    )
 
 
 def _basic_auth_token(credentials: bytes) -> str:
@@ -87,168 +96,107 @@ class TestSecretsDetector:
         )
 
     @pytest.mark.parametrize(
-        "text",
+        ("template", "token", "kind"),
         [
-            '{{"hf_token": "{token}"}}',
-            "HF_TOKEN={token}",
-            "login(token='{token}')",
-            "see {token} for access",
+            ('{{"hf_token": "{}"}}', _HF_TOKEN, "Hugging Face Token"),
+            ("HF_TOKEN={}", _HF_TOKEN, "Hugging Face Token"),
+            ("login(token='{}')", _HF_TOKEN, "Hugging Face Token"),
+            ("see {} for access", _HF_TOKEN, "Hugging Face Token"),
+            ('{{"project_key": "{}"}}', _PROJECT_KEY, "OpenAI Project Key"),
+            ("OPENAI_API_KEY={}", _PROJECT_KEY, "OpenAI Project Key"),
+            ('client = OpenAI("{}")', _PROJECT_KEY, "OpenAI Project Key"),
         ],
-        ids=["json", "env", "call", "bare"],
     )
-    def test_detect_hugging_face_tokens(self, text: str) -> None:
-        token = "hf_" + "aB3dE6gH9k" * 3 + "Lm4N"
-        [finding] = SecretsDetector().scan_text(text.format(token=token))
-        assert finding["secret_type"] == "Hugging Face Token"
+    def test_provider_credentials(self, template: str, token: str, kind: str) -> None:
+        [finding] = SecretsDetector().scan_text(template.format(token))
+        assert finding["secret_type"] == kind
         assert finding["length"] == len(token)
         assert finding["confidence"] >= 0.8
 
     @pytest.mark.parametrize(
-        "text",
-        [
-            "hf_" + "aB3dE6gH9k" * 3 + "Lm4",
-            "hf_" + "aB3dE6gH9k" * 3 + "Lm4N5",
-            "xhf_" + "aB3dE6gH9k" * 3 + "Lm4N",
-            "hf_hub_download_and_cache_the_model_files_locally",
-        ],
-        ids=["too-short", "too-long", "inside-a-word", "function-name"],
+        "text", [_HF_TOKEN[:-1], _HF_TOKEN + "5", "x" + _HF_TOKEN, "hf_hub_download_and_cache_the_model_files_locally"]
     )
     def test_hugging_face_token_shape_is_exact(self, text: str) -> None:
-        findings = SecretsDetector().scan_text(text)
-        assert [finding["secret_type"] for finding in findings if finding["secret_type"] == "Hugging Face Token"] == []
+        assert not SecretsDetector().scan_text(text)
 
-    def test_hugging_face_token_at_the_end_of_truncated_text_is_not_reported(self) -> None:
-        # The next character was cut off, so the 34 characters may be the start of a longer value.
-        text = "HF_TOKEN=hf_" + "aB3dE6gH9k" * 3 + "Lm4N"
+    def test_hugging_face_token_requires_a_known_end(self) -> None:
+        text = "HF_TOKEN=" + _HF_TOKEN
+        assert not SecretsDetector(complete_input=False).scan_text(text)
+        assert not SecretsDetector(complete_input=False).scan_bytes(b"\xff" + _HF_TOKEN.encode())
+        assert SecretsDetector().scan_text(text)[0]["secret_type"] == "Hugging Face Token"
 
-        truncated = SecretsDetector(complete_input=False).scan_text(text)
-        complete = SecretsDetector().scan_text(text)
-
-        assert [f["secret_type"] for f in truncated if f["secret_type"] == "Hugging Face Token"] == []
-        assert [f["secret_type"] for f in complete if f["secret_type"] == "Hugging Face Token"] == [
-            "Hugging Face Token"
-        ]
-
-    @pytest.mark.parametrize("protocol", [0, 1, 2, 4, 5])
-    @pytest.mark.parametrize("payload", [{"credential": "{token}"}, {"hf_token": "{token}", "format": "v1"}])
-    def test_detect_hugging_face_tokens_in_pickle_bytes(self, payload: dict[str, str], protocol: int) -> None:
-        # Pickle framing may put an alphanumeric opcode on either side of the literal.
-        token = "hf_" + "aB3dE6gH9k" * 3 + "Lm4N"
-        data = pickle.dumps({key: value.format(token=token) for key, value in payload.items()}, protocol=protocol)
-
-        findings = [f for f in SecretsDetector().scan_bytes(data) if f["secret_type"] == "Hugging Face Token"]
-
-        assert [(f["redacted_value"], f["position"]) for f in findings] == [(token, data.index(token.encode()))]
-
-    @pytest.mark.parametrize("protocol", [1, 2, 4, 5])
-    @pytest.mark.parametrize("length", [33, 35])
-    def test_pickle_framing_cannot_complete_or_shorten_hf_token(self, protocol: int, length: int) -> None:
-        token = "hf_" + ("aB3dE6gH9k" * 4)[:length]
-        data = pickle.dumps({"credential": token}, protocol=protocol)
-        assert not [f for f in SecretsDetector().scan_bytes(data) if f.get("secret_type") == "Hugging Face Token"]
+    @pytest.mark.parametrize("protocol", range(6))
+    def test_pickle_opcodes_cannot_extend_credentials(self, protocol: int) -> None:
+        for token in (_HF_TOKEN, _PROJECT_KEY):
+            _assert_binary_credentials(pickle.dumps({"credential": token}, protocol), token)
+        _assert_binary_credentials(pickle.dumps({"hf_token": _HF_TOKEN, "format": "v1"}, protocol), _HF_TOKEN)
+        for invalid in (_HF_TOKEN[:-1], _HF_TOKEN + "5"):
+            _assert_binary_credentials(pickle.dumps({"credential": invalid}, protocol))
 
     def test_base64_window_cannot_join_or_truncate_hf_tokens(self) -> None:
-        token = b"hf_" + b"aB3dE6gH9k" * 3 + b"Lm4N"
+        token = _HF_TOKEN.encode()
         complete = b"field_name=" + token
-        split = b"bin=" + token[:20] + b"\xff" + token[20:] + b"; end!"
-        inside_word = b"x" * 24 + token + b";recipient context"
         for value, valid in (
             (complete, True),
+            (pickle.dumps([" " + _HF_TOKEN], 2), True),
             (complete + b"\nnext", True),
             (complete + b"777", False),
-            (split, False),
-            (inside_word, False),
+            (b"bin=" + token[:20] + b"\xff" + token[20:] + b"; end!", False),
+            (b"x" * 24 + token + b";recipient context", False),
         ):
             findings = SecretsDetector().scan_bytes(base64.b64encode(value))
             matches = [f["redacted_value"] for f in findings if f.get("secret_type") == "Hugging Face Token"]
-            assert matches == ([token.decode()] if valid else [])
+            assert matches == ([_HF_TOKEN] if valid else [])
+
+    def test_base64_window_checks_the_next_quantum(self) -> None:
+        window = base64.b64encode(b"field_name=" + _HF_TOKEN.encode())
+        for suffix in (b"WA", b"WA\n", b"\r\nWA==", b"\r\nWA\r\n"):
+            assert not SecretsDetector().scan_bytes(window + suffix)  # X extends the token
+        assert SecretsDetector().scan_bytes(window + b"\nNext steps")[0]["redacted_value"] == _HF_TOKEN
+        [finding] = SecretsDetector(complete_input=False).scan_bytes(window + b"Cg==")
+        assert finding["redacted_value"] == _HF_TOKEN
 
     @pytest.mark.parametrize("protocol", [3, 4, 5])
     def test_binary_credentials_in_concatenated_pickles(self, protocol: int) -> None:
-        token = b"hf_" + b"aB3dE6gH9k" * 3 + b"Lm4N"
-        key = b"sk-proj-" + b"aB3dE6gH9k-Lm4N_mP1sT2uVwX0yZ5Qr" * 2
-        data = pickle.dumps({"short": token[:-1]}, protocol=protocol) + pickle.dumps([token, key], protocol=protocol)
-        findings = SecretsDetector().scan_bytes(data)
-        assert sorted((f["position"], f["redacted_value"]) for f in findings) == [
-            (data.index(token), token.decode()),
-            (data.index(key), key.decode()),
-        ]
+        token, key = _HF_TOKEN.encode(), _PROJECT_KEY.encode()
+        data = pickle.dumps({"short": token[:-1]}, protocol) + pickle.dumps([token, key], protocol)
+        _assert_binary_credentials(data, _HF_TOKEN, _PROJECT_KEY)
 
-    @pytest.mark.parametrize("protocol", [2, 3])
+    @pytest.mark.parametrize("protocol", range(4))
     def test_credentials_after_large_pickle_prefix(self, protocol: int) -> None:
-        # These protocols can append an alphanumeric memo opcode to each literal.
-        token = "hf_" + "aB3dE6gH9k" * 3 + "Lm4N"
-        key = "sk-proj-" + "aB3dE6gH9k-Lm4N_mP1sT2uVwX0yZ5Qr" * 2
-        data = pickle.dumps([0] * 100_000 + [token[:-1], token, key], protocol=protocol)
-        findings = SecretsDetector().scan_bytes(data)
-        assert sorted((f["position"], f["redacted_value"]) for f in findings if "secret_type" in f) == [
-            (data.index(token.encode()), token),
-            (data.index(key.encode()), key),
-        ]
+        data = pickle.dumps([0] * 100_000 + [_HF_TOKEN[:-1], _HF_TOKEN, _PROJECT_KEY], protocol)
+        _assert_binary_credentials(data, _HF_TOKEN, _PROJECT_KEY)
 
-    @pytest.mark.parametrize("protocol", [2, 4, 5])
-    def test_plaintext_after_pickle_stop_preserves_credentials(self, protocol: int) -> None:
-        token = b"hf_" + b"aB3dE6gH9k" * 3 + b"Lm4N"
-        key = b"sk-proj-" + string.ascii_letters[:48].encode()
-        header = pickle.dumps(None, protocol=protocol)
-        for credential in (token, key):
-            data = header + b"Copyright".ljust(90) + credential + b"\n"
-            [finding] = SecretsDetector().scan_bytes(data)
-            assert finding["position"] == data.index(credential)
-            assert finding["redacted_value"] == credential.decode()
+    @pytest.mark.parametrize("header", [b"", *(pickle.dumps(None, p) for p in (2, 4, 5))])
+    def test_plaintext_preserves_credentials(self, header: bytes) -> None:
+        _assert_binary_credentials(header + b"0V" + _HF_TOKEN.encode() + b"\n.")
+        # Interpreting "Co" as SHORT_BINBYTES would put a boundary inside the credential.
+        for value in (_HF_TOKEN, "sk-proj-" + string.ascii_letters[:48]):
+            _assert_binary_credentials(header + b"Copyright".ljust(90) + value.encode() + b"\n", value)
 
-    @pytest.mark.parametrize("protocol", [0, 1, 2, 3, 4, 5])
-    def test_pickle_stop_followed_by_another_pickle(self, protocol: int) -> None:
-        token = "hf_" + "aB3dE6gH9k" * 3 + "Lm4N"
-        data = pickle.dumps(None, protocol=2) + pickle.dumps([token], protocol=protocol)
-        [finding] = SecretsDetector().scan_bytes(data)
-        assert finding["position"] == data.index(token.encode())
+    @pytest.mark.parametrize("protocol", [0, 1])
+    def test_incomplete_legacy_pickle_keeps_literal_boundaries(self, protocol: int) -> None:
+        data = pickle.dumps([_HF_TOKEN[:-1], _HF_TOKEN, _PROJECT_KEY, "x" * 4096], protocol)
+        _assert_binary_credentials(data[:300], _HF_TOKEN, _PROJECT_KEY)
+
+    @pytest.mark.parametrize("first", [0, 1, 2])
+    @pytest.mark.parametrize("second", range(6))
+    def test_pickle_stop_followed_by_another_pickle(self, first: int, second: int) -> None:
+        data = pickle.dumps([_PROJECT_KEY], first) + pickle.dumps([_HF_TOKEN], second)
+        _assert_binary_credentials(data, _PROJECT_KEY, _HF_TOKEN)
+
+    @pytest.mark.parametrize("token", [_HF_TOKEN, _PROJECT_KEY])
+    def test_binary_token_requires_contiguous_bytes(self, token: str) -> None:
+        raw = token.encode()
+        _assert_binary_credentials(raw[:10] + b"\xff" + raw[10:])
+        [finding] = SecretsDetector().scan_bytes(b"\xff" + raw + b"\xff", context=token)
+        assert finding["context"] == f"{token} pos:1"
         assert finding["redacted_value"] == token
 
-    def test_text_bytes_starting_with_pickle_opcode_preserve_tokens(self) -> None:
-        token = b"hf_" + b"aB3dE6gH9k" * 3 + b"Lm4N"
-        # Reading "Co" as SHORT_BINBYTES would put a boundary inside the token.
-        text = b"Copyright".ljust(90) + token + b"\n"
-        [finding] = SecretsDetector().scan_bytes(text)
-        assert finding["redacted_value"] == token.decode()
-
-    def test_binary_token_requires_contiguous_bytes(self) -> None:
-        token = b"hf_" + b"aB3dE6gH9k" * 3 + b"Lm4N"
-        detector = SecretsDetector()
-        assert not detector.scan_bytes(token[:10] + b"\xff" + token[10:])
-        assert not SecretsDetector(complete_input=False).scan_bytes(b"\xff" + token)
-        [finding] = detector.scan_bytes(b"\xff" + token + b"\xff", context=token.decode())
-        assert finding["context"] == f"{token.decode()} pos:1"
-
-    @pytest.mark.parametrize("protocol", [1, 2, 4, 5])
-    def test_pickle_project_key_excludes_opcodes(self, protocol: int) -> None:
-        key = "sk-proj-" + (string.ascii_letters + string.digits + "-_") * 2 + string.ascii_letters[:28]
-        data = pickle.dumps({"credential": key}, protocol=protocol)
-        findings = [f for f in SecretsDetector().scan_bytes(data) if f.get("secret_type") == "OpenAI Project Key"]
-        assert [(f["redacted_value"], f["position"]) for f in findings] == [(key, data.index(key.encode()))]
-
-    @pytest.mark.parametrize(
-        "text",
-        ['{{"project_key": "{key}"}}', "OPENAI_API_KEY={key}", 'client = OpenAI("{key}")'],
-        ids=["json", "env", "call"],
-    )
-    def test_detect_openai_project_keys(self, text: str) -> None:
-        # Project keys are longer than the legacy 48 characters and use the URL-safe alphabet.
-        key = "sk-proj-" + (string.ascii_letters + string.digits + "-_") * 2 + string.ascii_letters[:28]
-        [finding] = SecretsDetector().scan_text(text.format(key=key))
-        assert finding["secret_type"] == "OpenAI Project Key"
-        assert finding["length"] == len(key)
-        assert finding["confidence"] >= 0.8
-
     def test_openai_project_key_candidate_is_bounded(self) -> None:
-        """A long run of key characters after the prefix is matched up to a fixed length."""
-        detector = SecretsDetector()
-        text = "sk-proj-" + "A" * 32_000 + "1"
-
-        findings = [f for f in detector.scan_text(text, "config") if f["secret_type"] == "OpenAI Project Key"]
-
-        assert len(findings) == 1
-        assert findings[0]["length"] == len("sk-proj-") + 256
+        [finding] = SecretsDetector().scan_text("sk-proj-" + "A" * 32_000 + "1", "config")
+        assert finding["secret_type"] == "OpenAI Project Key"
+        assert finding["length"] == len("sk-proj-") + 256
 
     def test_detect_github_tokens(self):
         """Test detection of GitHub tokens."""
