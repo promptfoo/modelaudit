@@ -1,0 +1,63 @@
+version: 2
+updates:
+  - package-ecosystem: uv
+    directories:
+      - /
+      - /packages/modelaudit-picklescan
+      - /scripts/release-tools
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 10
+    commit-message:
+      prefix: chore(deps)
+    ignore:
+      # Dependabot can't select a single Python marker. Review minor upgrades
+      # against every supported runtime and the TensorFlow image together.
+      - dependency-name: numpy
+        update-types: [version-update:semver-major, version-update:semver-minor]
+      - dependency-name: xgboost
+        update-types: [version-update:semver-major, version-update:semver-minor]
+      - dependency-name: tensorflow
+        update-types: [version-update:semver-major, version-update:semver-minor]
+
+  - package-ecosystem: cargo
+    directory: /packages/modelaudit-picklescan
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore(deps)
+
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 10
+    commit-message:
+      prefix: chore(deps)
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore(deps)
+    ignore:
+      # Each image uses a different Python minor. Keep digest updates eligible.
+      - dependency-name: python
+        update-types: [version-update:semver-major, version-update:semver-minor]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 3
+      exclude: ["promptfoo/*"]
+    commit-message:
+      prefix: chore(deps)
+    groups:
+      github-actions:
+        patterns: ["*"]
+        update-types: [minor, patch]
