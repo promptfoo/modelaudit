@@ -1499,6 +1499,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 continue
             if not self._snapshot_definition_write(0):
                 return
+            if not owner and self._definition_scopes:
+                self._definition_scopes[-1].writes.add(name)
             if deleted:
                 self._remove_name_binding(name, scope_index=owner)
             else:
@@ -5211,6 +5213,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         decorators = []
         for decorator in node.decorator_list:
             self.visit(decorator)
+            self._capture_callable(decorator, decorator)
             decorators.append(
                 self._resolve_builtin_helper(decorator) if isinstance(decorator, (ast.Name, ast.Attribute)) else None
             )
@@ -6098,12 +6101,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return result
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+            self._capture_callable(decorator, decorator)
         for base in node.bases:
             self.visit(base)
         for keyword in node.keywords:
             self.visit(keyword.value)
-        for decorator in node.decorator_list:
-            self.visit(decorator)
         members: dict[tuple[str, ...], str | None] = {}
         containers: dict[tuple[str, ...], _ContainerAliases] = {}
         methods: dict[tuple[str, ...], _FunctionAliasSummary] = {}
@@ -6227,6 +6231,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.visit(node)
         finally:
             self._optional_mutation = prior
+
+    def visit_Assert(self, node: ast.Assert) -> None:
+        # Optimized Python skips the entire assertion.
+        self._visit_optional(node.test)
+        if node.msg is not None and self._constant_truth(node.test) is not True:
+            self._visit_optional(node.msg)
 
     def _visit_condition(self, test: ast.expr) -> bool | None:
         self.visit(test)
@@ -6695,6 +6705,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 variants.append(self._snapshot_alias_state())
             else:
                 body_terminal = orelse_terminal
+        # A returning handler publishes its writes to the caller, but must
+        # skip the rest of this function after running the finally block.
+        exits = []
+        returned = body_terminal if isinstance(body_terminal, ast.Return) else None
+        if self.active_function_calls and returned and node.handlers:
+            exits.append(self._snapshot_alias_state())
         for handler in node.handlers:
             for entry_state, exception_args in handler_entry_states:
                 self._restore_alias_state(entry_state)
@@ -6709,17 +6725,20 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                             container_aliases=exception_args[2],
                         )
                 handler_terminal = self._visit_statements(handler.body)
+                if handler.name is not None:
+                    self._unbind_target(ast.Name(id=handler.name, ctx=ast.Del()))
                 if handler_terminal is None:
-                    if handler.name is not None:
-                        self._unbind_target(ast.Name(id=handler.name, ctx=ast.Del()))
                     variants.append(self._snapshot_alias_state())
+                elif self.active_function_calls and isinstance(handler_terminal, ast.Return):
+                    returned = handler_terminal
+                    if self._reserve_index_work(self._alias_state().size()):
+                        exits.append(self._snapshot_alias_state())
+        if exits and (not variants or self._choose_sequence_branch(node)):
+            body_terminal, variants = returned, exits
+        elif variants:
+            body_terminal = None
         self._merge_alias_state_variants(original, variants or [body_state])
-        finally_terminal = self._visit_statements(node.finalbody)
-        if finally_terminal is not None:
-            return finally_terminal
-        if not variants:
-            return body_terminal
-        return None
+        return self._visit_statements(node.finalbody) or body_terminal
 
     def _comprehension_sequence(self, binding: _BuiltinAliasBinding, width: int | None) -> _BuiltinAliasBinding:
         if width is None:
@@ -7936,6 +7955,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if not self._reserve_index_work(1):
                 return
             method = self.function_nodes[fid]
+            # A simple forwarding callback reads its helper when invoked.
+            match method.body:
+                case [ast.Expr(value=ast.Call() as call)] | (ast.Call() as call):
+                    if isinstance(call.func, ast.Name) and not (call.args or call.keywords):
+                        target = self.function_summary_scopes[0].get(call.func.id)
+                        if target and len(target[2]) == 1:
+                            method = self.function_nodes.get(target[2][0][0], method)
             helper = self._fixed_writes.get(id(method))
             if helper and isinstance(method, ast.FunctionDef) and isinstance(method.body[0], ast.Nonlocal):
                 # The receiver's lexical cell need not match the module or caller.

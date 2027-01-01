@@ -10539,6 +10539,9 @@ class TestJITScriptDetector:
     @pytest.mark.parametrize(
         "use",
         [
+            "def change():global cb;cb=VALUE\ndef key(_):change()\nsorted([1],key=key)",
+            "def change():global cb;cb=VALUE\nsorted([1],key=lambda _:change())",
+            "def change():global cb;cb=len\ndef key(_):change()\ndef change():global cb;cb=VALUE\nsorted([1],key=key)",
             "sorted([1], key=lambda _:globals().__setitem__('cb',VALUE))",
             "restore=lambda _:globals().__setitem__('cb',VALUE)\nsorted([1], key=restore)",
             "def restore(x):global cb;cb=VALUE;return x\nsorted([1], key=restore)",
@@ -14431,6 +14434,12 @@ def test_optional_writer_cannot_publish_a_definite_reset(action: str) -> None:
     assert _analyze_aliases(setup + "flag=True\n" + action + "\nBox().child('1')") == (set(), set())
 
 
+@pytest.mark.parametrize("assertion", ["True, reset()", "flag, reset()", "reset()"])
+def test_assert_cannot_publish_a_definite_reset(assertion: str) -> None:
+    setup = _GLOBAL_GETTER + "cb=VALUE\ndef reset():global cb;cb=len;return True\n"
+    _assert_writer_callbacks(setup + f"assert {assertion}\nBox().child('0')")
+
+
 def test_short_circuit_comparison_writer() -> None:
     setup = _GLOBAL_GETTER + "def change():global cb;cb=len;return 3\n"
     for prior in ["1 > 2", "unknown < 2", "unknown < 1 < 2", "flag=False\nflag == 1 < 2"]:
@@ -14458,7 +14467,21 @@ def test_decorator_can_replace_a_writer_with_an_inert_callable() -> None:
         assert "eval" in _analyze_aliases(program.replace("TARGET", "unknown"))[0]
 
 
-@pytest.mark.parametrize("branch", ["if flag:cb=VALUE;return", "if not flag:pass\n else:cb=VALUE;return"])
+@pytest.mark.parametrize("definition", ["def f(x=(deco:=safe)):pass", "class C:\n global deco\n deco=safe"])
+def test_decorator_selected_before_definition_effects(definition: str) -> None:
+    setup = _GLOBAL_GETTER + "cb=len\ndef deco(f):global cb;cb=VALUE;return f\ndef safe(f):return f\n"
+    _assert_writer_callbacks(setup + f"@deco\n{definition}\nBox().child('0')")
+
+
+@pytest.mark.parametrize(
+    "branch",
+    [
+        "if flag:cb=VALUE;return",
+        "if not flag:pass\n else:cb=VALUE;return",
+        "try:raise ValueError\n except ValueError:cb=VALUE;return",
+        "try:unknown()\n except ValueError:cb=VALUE;return",
+    ],
+)
 def test_early_return_publishes_writes_without_changing_the_continuation(branch: str) -> None:
     setup = _GLOBAL_GETTER + f"cb=len\ndef change(flag):\n global cb\n {branch}\n"
     _assert_writer_callbacks(setup + " cb=len\nchange(True)\nBox().child('0')")
