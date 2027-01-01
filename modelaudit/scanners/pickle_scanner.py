@@ -4192,7 +4192,7 @@ class PickleScanner(BaseScanner):
             return
 
         try:
-            from modelaudit.detectors.cve_patterns import CVEAttribution, analyze_cve_patterns
+            from modelaudit.detectors.cve_patterns import CVEAttribution, _record_cve_attributions, analyze_cve_patterns
         except ImportError:
             return
 
@@ -4215,8 +4215,6 @@ class PickleScanner(BaseScanner):
                 matches.setdefault((attribution.cve_id, rule_code), attribution)
         attribution_context: dict[tuple[str, str], tuple[int, int, bool]] = {}
         setitem_key = ("CVE-2026-24747", "S209")
-        setitem_advisory = CVE_COMBINED_PATTERNS[setitem_key[0]]
-        setitem_cvss = cast(float, setitem_advisory["cvss"])
         dangerous_system_context: tuple[int, int, bool] | None = None
         for stream_index, stream in enumerate(streams):
             if len(streams) == 1 and stream.offset == position_offset and stream.payload == data:
@@ -4243,24 +4241,27 @@ class PickleScanner(BaseScanner):
             if setitem is None:
                 continue
             setitem_context = (stream_index, stream.offset, stream.parse_incomplete or setitem.parse_incomplete)
-            if setitem.rebuild:
-                attribution = CVEAttribution(
+            if setitem_key not in matches:
+                advisory = CVE_COMBINED_PATTERNS[setitem_key[0]]
+                # Retain tensor evidence even when the more specific os.system check wins.
+                target = "_rebuild_tensor" if any(e.rebuild for e in setitem_evidence.values()) else "os.system"
+                matches[setitem_key] = CVEAttribution(
                     cve_id=setitem_key[0],
                     description="PyTorch weights_only restricted unpickler SETITEM abuse pattern",
-                    severity=str(setitem_advisory["severity"]),
-                    cvss=setitem_cvss,
-                    cwe="CWE-502",
-                    affected_versions="PyTorch versions before the fixed release",
+                    severity=str(advisory["severity"]),
+                    cvss=cast(float, advisory["cvss"]),
+                    cwe=str(advisory["cwe"]),
+                    affected_versions=str(advisory["affected_versions"]),
                     remediation="Upgrade PyTorch and avoid loading untrusted pickle checkpoints",
-                    patterns_matched=["_rebuild_tensor", "SETITEM opcode"],
+                    patterns_matched=[target, "SETITEM opcode"],
                 )
-                matches.setdefault(setitem_key, attribution)
-                attribution_context.setdefault(setitem_key, setitem_context)
+            attribution_context.setdefault(setitem_key, setitem_context)
             if setitem.system and dangerous_system_context is None:
                 dangerous_system_context = setitem_context
 
         if dangerous_system_context is not None:
             stream_index, stream_offset, stream_parse_incomplete = dangerous_system_context
+            attribution = matches[setitem_key]
             result.add_check(
                 name="CVE-2026-24747 SETITEM Abuse Detection",
                 passed=False,
@@ -4268,12 +4269,9 @@ class PickleScanner(BaseScanner):
                 severity=IssueSeverity.CRITICAL,
                 location=source or self.current_file_path,
                 details={
-                    "cve_id": setitem_key[0],
-                    "cvss": setitem_cvss,
-                    "cwe": "CWE-502",
-                    "description": "PyTorch weights_only restricted unpickler SETITEM abuse pattern",
-                    "remediation": "Upgrade PyTorch and avoid loading untrusted pickle checkpoints",
-                    "cve_risk_score": setitem_cvss,
+                    **attribution.to_dict(),
+                    "cve_risk_score": attribution.cvss,
+                    "patterns_matched": ["os.system", "SETITEM opcode"],
                     "pattern_type": "setitem_near_dangerous_global",
                     "associated_global": "os.system",
                     "analysis": "bounded_raw_pickle_window",
@@ -4287,9 +4285,7 @@ class PickleScanner(BaseScanner):
         if not matches:
             return
 
-        result.metadata["cve_attributions"] = [match.to_dict() for match in matches.values()]
-        result.metadata["cve_count"] = len(matches)
-        result.metadata["primary_cve"] = max(matches.values(), key=lambda item: item.cvss).cve_id
+        _record_cve_attributions(result, list(matches.values()))
 
         for key, attribution in matches.items():
             if key == setitem_key and dangerous_system_context is not None:

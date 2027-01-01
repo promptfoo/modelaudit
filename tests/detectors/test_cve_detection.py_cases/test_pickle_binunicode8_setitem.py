@@ -76,6 +76,7 @@ def _require_rebuild(result: ScanResult, *, index: int = 0, offset: int = 0, inc
 def _require_system(result: ScanResult, *, index: int = 0, offset: int = 0, incomplete: bool = False) -> None:
     issue = _require_setitem(result, "SETITEM Abuse Detection", index, offset, incomplete)
     assert issue.details["associated_global"] == "os.system"
+    assert issue.details["patterns_matched"] == ["os.system", "SETITEM opcode"]
     assert issue.details["pattern_type"] == "setitem_near_dangerous_global"
     assert "os.system" in issue.message
 
