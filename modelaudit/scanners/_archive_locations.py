@@ -32,21 +32,16 @@ def rewrite_extracted_member_location(
     *,
     preserve_non_delimited_suffix: bool = True,
 ) -> str:
-    """Replace a temporary path, retaining suffixes unless the scanner requires a colon."""
-    if not location:
-        return archive_location
-
-    if location == extracted_path:
+    """Retain nested member identities and any scanner-specific location suffixes."""
+    if not location or location == extracted_path:
         return archive_location
 
     if location.startswith(extracted_path):
         suffix = location[len(extracted_path) :]
-        suffix_prefix = suffix[:1]
-        if suffix_prefix in {":", ".", " ", os.sep, os.altsep}:
-            if preserve_non_delimited_suffix or suffix.startswith(":"):
-                return f"{archive_location}{suffix}"
-            return archive_location
-
+        if suffix.startswith((":", " -> ")):
+            return archive_location + suffix
+        if suffix[0] in {".", " ", os.sep, os.altsep}:
+            return archive_location + suffix if preserve_non_delimited_suffix else archive_location
     return f"{archive_location} {location}"
 
 
@@ -59,14 +54,14 @@ def rewrite_extracted_member(
 ) -> None:
     """Replace a temporary path in the location and in the details that repeat it."""
     finding.location = rewrite_extracted_member_location(
-        finding.location,
-        extracted_path,
-        archive_location,
-        preserve_non_delimited_suffix=preserve_non_delimited_suffix,
+        finding.location, extracted_path, archive_location, preserve_non_delimited_suffix=preserve_non_delimited_suffix
     )
-    for key, value in list((finding.details or {}).items()):
-        if isinstance(value, str) and (value == extracted_path or value.startswith(f"{extracted_path}:")):
-            finding.details[key] = f"{archive_location}{value[len(extracted_path) :]}"
+    # Keep offsets and scanner annotations in details even when locations omit them.
+    for key, value in (finding.details or {}).items():
+        if isinstance(value, str) and value.startswith(extracted_path):
+            suffix = value[len(extracted_path) :]
+            if not suffix or suffix.startswith((":", " ")):
+                finding.details[key] = archive_location + suffix
 
 
 def rewrite_nested_member(

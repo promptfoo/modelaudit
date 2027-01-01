@@ -6132,6 +6132,7 @@ def scan_archive_member_for_known_risks(
     analyze_python_source: bool = True,
     analyze_executable_content: bool = True,
     sniff_python_source: bool = False,
+    analysis_name: str | None = None,
 ) -> None:
     """Inspect generic archive members that nested dispatch would otherwise ignore.
 
@@ -6141,7 +6142,7 @@ def scan_archive_member_for_known_risks(
     the member, (2) flags native/script executable-suffix members, and (3)
     leaves everything else to the caller's normal nested routing.
     """
-    normalized_lower = member_name.replace("\\", "/").lstrip("/").lower()
+    normalized_lower = (analysis_name or member_name).replace("\\", "/").lstrip("/").lower()
     checks = _MemberChecks(
         result=result,
         kind=archive_kind,

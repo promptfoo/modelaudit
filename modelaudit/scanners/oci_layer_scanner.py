@@ -20,7 +20,7 @@ from ..utils.file.detection import (
     detect_file_format,
 )
 from ..utils.model_extensions import get_model_extensions
-from ._archive_config import get_archive_depth
+from ._archive_config import archive_member_config, get_archive_depth
 from ._archive_locations import DEFAULT_CRITICAL_SYSTEM_PATHS, rewrite_extracted_member
 from .base import BaseScanner, IssueSeverity, ScanResult
 
@@ -992,17 +992,14 @@ class OciLayerScanner(BaseScanner):
 
             from .. import core
 
-            nested_config = dict(self.config)
-            nested_config["cache_enabled"] = False
-            nested_config["_archive_depth"] = get_archive_depth(nested_config) + 1
-
-            file_result = core.scan_file(tmp_path, nested_config)
+            depth = get_archive_depth(self.config)
+            file_result = core.scan_file(tmp_path, archive_member_config(self.config, tmp_path, name, depth))
             detected_suffix = self._get_detected_format_suffix(tmp_path)
             if file_result.scanner_name == "unknown" and detected_suffix and not tmp_path.endswith(detected_suffix):
                 retargeted_path = f"{tmp_path}{detected_suffix}"
                 os.replace(tmp_path, retargeted_path)
                 tmp_path = retargeted_path
-                file_result = core.scan_file(tmp_path, nested_config)
+                file_result = core.scan_file(tmp_path, archive_member_config(self.config, tmp_path, name, depth))
             member_location = f"{manifest_path}:{layer_ref}:{name}"
             # A provider may resolve issues while iterating its checks.
             for check in file_result.checks:

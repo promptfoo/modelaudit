@@ -66,6 +66,7 @@ from tests.helpers.assertions import _failed_checks
 from tests.helpers.file_creators import ExecPayload, ReadTrackingBuffer, SystemCommandPayload
 from tests.helpers.scanners import scan_nested_critical_finding as nested_scan
 from tests.helpers.scanners import scan_nested_unsuccessful, scan_with_whitelisted_finding, without_keras_zip_scanner
+from tests.helpers.tar import add_tar_bytes
 from tests.helpers.tensorflow import build_tf_savedmodel
 
 
@@ -218,78 +219,66 @@ def test_archive_symlink_policies_are_independent() -> None:
     assert len({id(policy) for policy in policies}) == len(policies)
 
 
-@pytest.mark.parametrize("container", ["zip", "nested_zip", "tar", "gzip"])
-def test_repeated_archive_scan_matches_its_baseline(tmp_path: Path, container: str) -> None:
-    """Members are extracted to random paths, which must not reach the report."""
+def test_repeated_archive_scan_matches_its_baseline(tmp_path: Path) -> None:
+    models = tmp_path / "models"
+    models.mkdir()
     payload = b"cos\nsystem\n(S'id'\ntR."
-    if container == "gzip":
-        archive = tmp_path / "weights.pkl.gz"
-        archive.write_bytes(gzip.compress(payload))
-    elif container == "tar":
-        archive = tmp_path / "bundle.tar"
-        with tarfile.open(archive, "w") as tar:
-            member = tarfile.TarInfo("weights.pkl")
-            member.size = len(payload)
-            tar.addfile(member, io.BytesIO(payload))
-    else:
-        archive = tmp_path / "bundle.zip"
-        inner = io.BytesIO()
-        with zipfile.ZipFile(inner, "w") as bundle:
-            bundle.writestr("weights.pkl", payload)
-        with zipfile.ZipFile(archive, "w") as bundle:
-            if container == "nested_zip":
-                bundle.writestr("inner.zip", inner.getvalue())
-            else:
-                bundle.writestr("weights.pkl", payload)
+    compressed = gzip.compress(payload, mtime=0)
+    script = gzip.compress(b"from os import system as launch\nlaunch('echo hello')\n", mtime=0)
+    (models / "weights.pkl.gz").write_bytes(compressed)
+    with tarfile.open(models / "bundle.tar", "w") as tar:
+        add_tar_bytes(tar, "weights.pkl", payload)
+        add_tar_bytes(tar, ".gz", script)
+    with zipfile.ZipFile(models / "inner.zip", "w") as inner:
+        inner.writestr("weights.pkl", payload)
+    with zipfile.ZipFile(models / "bundle.zip", "w") as bundle:
+        bundle.write(models / "inner.zip", "inner.zip")
+        bundle.writestr("weights.pkl.gz", gzip.compress(pickle.dumps(None), mtime=0) + compressed)
+        bundle.writestr("weights.pkl.gz.gz", gzip.compress(compressed, mtime=0))
+        # ZIP trims the trailing dot when staging this file. Keep the Python detector active.
+        bundle.writestr("script.py.gz.", script)
+        bundle.writestr("weights.joblib", zlib.compress(payload))
+        bundle.writestr("secret.pkl", pickle.dumps({"token": "sk-" + "A" * 48}))
 
     baseline = tmp_path / "prior.sarif"
-    first = core.scan_model_directory_or_file(str(archive), cache_enabled=False)
-    baseline.write_text(format_sarif_output(first, [str(archive)]), encoding="utf-8")
-    second = core.scan_model_directory_or_file(str(archive), cache_enabled=False)
-    report = format_sarif_output(second, [str(archive)], baseline=load_sarif_baseline(baseline))
+    first = core.scan_model_directory_or_file(str(models), cache_enabled=False)
+    baseline.write_text(format_sarif_output(first, [str(models)]), encoding="utf-8")
+    second = core.scan_model_directory_or_file(str(models), cache_enabled=False)
+    report = format_sarif_output(second, [str(models)], baseline=load_sarif_baseline(baseline))
 
     rows = json.loads(report)["runs"][0]["results"]
-    assert rows and {row["baselineState"] for row in rows} == {"unchanged"}
-    sources = {row["properties"]["pickle_source"] for row in rows if "pickle_source" in row["properties"]}
-    assert sources and all(source.startswith(str(archive)) for source in sources)
+    assert {row["baselineState"] for row in rows} == {"unchanged"}
+    assert {r["properties"]["pickle_source"] for r in rows if "pickle_source" in r["properties"]} == {
+        f"{models / 'inner.zip'}:weights.pkl",
+        f"{models / 'bundle.tar'}:weights.pkl",
+        f"{models / 'weights.pkl.gz'} -> weights.pkl",
+        f"{models / 'bundle.zip'}:inner.zip:weights.pkl",
+        f"{models / 'bundle.zip'}:weights.pkl.gz -> weights.pkl",
+        f"{models / 'bundle.zip'}:weights.pkl.gz -> weights.pkl#member-2",
+        f"{models / 'bundle.zip'}:weights.pkl.gz.gz -> weights.pkl.gz -> weights.pkl",
+        f"{models / 'bundle.zip'}:weights.joblib (decompressed)",
+    }
+    assert {r["properties"]["entry"] for r in rows if r["ruleId"] == "S101"} == {"script.py", ".gz"}
+    assert any(r["properties"].get("context", "").startswith(f"{models / 'bundle.zip'}:secret.pkl pos:") for r in rows)
 
 
-def test_rewrite_extracted_member_location_preserves_scanner_specific_suffix_policy() -> None:
+@pytest.mark.parametrize(
+    ("suffix", "preserve", "expected"),
+    [
+        (":nested.pkl", False, ":nested.pkl"),
+        (".extra", False, ""),
+        (".extra", True, ".extra"),
+        ("2", False, " /tmp/extracted.pkl2"),
+    ],
+)
+def test_rewrite_extracted_member_location_preserves_scanner_specific_suffix_policy(
+    suffix: str, preserve: bool, expected: str
+) -> None:
+    extracted = "/tmp/extracted.pkl"
+    member = "/archive.zip:model.pkl"
     assert (
-        rewrite_extracted_member_location(
-            "/tmp/extracted.pkl:nested.pkl",
-            "/tmp/extracted.pkl",
-            "/archive.zip:model.pkl",
-            preserve_non_delimited_suffix=False,
-        )
-        == "/archive.zip:model.pkl:nested.pkl"
-    )
-    assert (
-        rewrite_extracted_member_location(
-            "/tmp/extracted.pkl.extra",
-            "/tmp/extracted.pkl",
-            "/archive.zip:model.pkl",
-            preserve_non_delimited_suffix=False,
-        )
-        == "/archive.zip:model.pkl"
-    )
-    assert (
-        rewrite_extracted_member_location(
-            "/tmp/extracted.pkl.extra",
-            "/tmp/extracted.pkl",
-            "/archive.7z:model.pkl",
-            preserve_non_delimited_suffix=True,
-        )
-        == "/archive.7z:model.pkl.extra"
-    )
-    assert (
-        rewrite_extracted_member_location(
-            "/tmp/extracted.pkl2",
-            "/tmp/extracted.pkl",
-            "/archive.zip:model.pkl",
-            preserve_non_delimited_suffix=False,
-        )
-        == "/archive.zip:model.pkl /tmp/extracted.pkl2"
+        rewrite_extracted_member_location(extracted + suffix, extracted, member, preserve_non_delimited_suffix=preserve)
+        == member + expected
     )
 
 

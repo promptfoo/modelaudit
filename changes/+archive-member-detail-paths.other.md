@@ -1,1 +1,1 @@
-Findings in archive members and compressed files now name the member in their details instead of a deleted temporary file, so an unchanged file no longer shows `updated` results with `--sarif-baseline`.
+Archive and compressed file findings use member names in their details so temporary paths no longer cause false `updated` results with `--sarif-baseline`.
