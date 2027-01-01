@@ -27,10 +27,12 @@ _GPL_LGPL_REFERENCES = re.compile(
 
 def _gpl_pattern(major: int) -> str:
     # The official title has its own line. In prose, stop at this version or the next license title.
-    version = rf"\bversion\s+{major}(?:\.0)?\b(?!\.\d)"
+    alnum = r"[^\W_]"  # Exclude the underscore from word characters for Markdown emphasis.
+    end = rf"(?!{alnum}|\.\d)"
+    version = rf"(?<!{alnum})version\s+{major}(?:\.0)?{end}"
     grant = rf"(?>.*?(?={version}|(?:Public|Apache)\s+License))"
-    title = rf"GNU\s+General\s+Public\s+License\b(?:\s+|{grant})"
-    return rf"{title}{version}|\bGPL(?:v{major}(?:\.0)?|-{major}\.0)\b(?!\.\d)"
+    title = rf"GNU\s+General\s+Public\s+License(?!{alnum})(?:\s+|{grant})"
+    return rf"{title}{version}|(?<!{alnum})GPL(?:v{major}(?:\.0)?|-{major}\.0){end}"
 
 
 class _License(TypedDict):
