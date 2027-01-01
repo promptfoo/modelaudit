@@ -195,6 +195,15 @@ class TestSecretsDetector:
         for value in (_HF_TOKEN, "sk-proj-" + string.ascii_letters[:48]):
             _assert_binary_credentials(header + b"Copyright".ljust(90) + value.encode() + b"\n", value)
 
+    def test_legacy_pickle_framing_skips_metadata_classification(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def reject_ownership(*_: object) -> None:
+            pytest.fail("Literal framing must not classify memoized dictionary keys")
+
+        monkeypatch.setattr("modelaudit.detectors._metadata._add_items", reject_ownership)
+        data = pickle.dumps(({_HF_TOKEN: 1}, {_HF_TOKEN: 2}), protocol=1)
+        _assert_binary_credentials(data, _HF_TOKEN)
+        _assert_binary_credentials(b"(V" + _HF_TOKEN.encode() + b"\nd.")  # Missing dictionary value
+
     @pytest.mark.parametrize("protocol", [0, 1])
     def test_incomplete_legacy_pickle_keeps_literal_boundaries(self, protocol: int) -> None:
         data = pickle.dumps([_HF_TOKEN[:-1], _HF_TOKEN, _PROJECT_KEY, "x" * 4096], protocol)
