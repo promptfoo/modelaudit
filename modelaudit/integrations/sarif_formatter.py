@@ -22,6 +22,7 @@ from modelaudit.core_results import (
     results_have_operational_error,
 )
 from modelaudit.finding_identity import finding_identity, post_budget_global_key, readme_adjusted_occurrence
+from modelaudit.integrations._finding_source import is_location_in_file, reported_source
 from modelaudit.integrations._sarif_baseline import SarifBaseline, result_key
 from modelaudit.integrations._sarif_identity import (
     redact_source_identifier as _identity_location,
@@ -108,6 +109,7 @@ def _create_run(
         prefiltered=True,
         source_identifiers=source_identifiers,
         serialized_properties=serialized_properties[: len(issues)],
+        source_paths=frozenset(asset.path for asset in audit_result.assets),
     )
 
     if baseline:
@@ -270,15 +272,17 @@ def _create_results(
     prefiltered: bool = False,
     source_identifiers: dict[str, str] | None = None,
     serialized_properties: list[dict[str, Any]] | None = None,
+    source_paths: frozenset[str] = frozenset(),
 ) -> list[dict[str, Any]]:
     """Create SARIF results from issues."""
     if not prefiltered:
         issues = _primary_sarif_issues(issues)
     if source_identifiers is None or serialized_properties is None:
         source_identifiers, serialized_properties = _serialize_sarif_sources(
-            [issue.location for issue in issues if issue.location], issues
+            [*source_paths, *(issue.location for issue in issues if issue.location)], issues
         )
     results = []
+    path_lengths = sorted({len(path) for path in source_paths}, reverse=True)
     if rule_indices is None:
         rule_indices = {rule["id"]: idx for idx, rule in enumerate(_create_rules(issues, prefiltered=prefiltered))}
 
@@ -301,18 +305,32 @@ def _create_results(
         }
 
         if issue.location:
-            physical = {
-                "artifactLocation": {
-                    "uri": _normalize_path_to_uri(issue.location, source_identifiers),
-                    "uriBaseId": "%SRCROOT%",
-                }
-            }
+            source_path = reported_source(issue.location, issue.details, source_paths) or issue.location
+            if source_path not in source_paths:
+                for length in path_lengths:
+                    path = issue.location[:length]
+                    if path in source_paths and is_location_in_file(issue.location, path):
+                        source_path = path
+                        break
+            uri = _normalize_path_to_uri(source_path, source_identifiers)
+            physical = {"artifactLocation": {"uri": uri, "uriBaseId": "%SRCROOT%"}}
             if issue.details and "line" in issue.details:
-                physical["region"] = {
-                    "startLine": issue.details.get("line", 1),
-                    "startColumn": issue.details.get("column", 1),
-                }
-            result["locations"].append({"physicalLocation": physical})
+                line, column = issue.details.get("line", 1), issue.details.get("column", 1)
+                if issue.location.startswith(f"{source_path}:"):
+                    # Keep resolved member coordinates off the outer archive.
+                    properties["line"] = line
+                    if "column" in issue.details:
+                        properties["column"] = column
+                else:
+                    physical["region"] = {"startLine": line, "startColumn": column}
+            location: dict[str, Any] = {"physicalLocation": physical}
+            if source_path != issue.location:
+                # Normalize only the host path. Archive members may differ by a repeated separator.
+                name = source_identifiers[issue.location]
+                if name == issue.location:
+                    name = _relative_identifier(source_path, source_identifiers) + issue.location[len(source_path) :]
+                location["logicalLocations"] = [{"fullyQualifiedName": name}]
+            result["locations"].append(location)
 
         properties.pop("rule_code", None)
         properties.pop("issue_type", None)
@@ -362,9 +380,10 @@ def _fingerprint(issue: Issue, identity: Issue, severity: IssueSeverity) -> str:
 def _annotate_baseline(results: list[dict[str, Any]], issues: list[Issue], baseline: SarifBaseline) -> None:
     """Reserve identical occurrences before pairing remaining results as updates."""
     exact = Counter(baseline)
+    prior_locations = {identity[1] for _, identity in exact}
     pending = []
     for result, issue in zip(results, issues, strict=True):
-        key = result_key(_JSON_VALUE_ADAPTER.dump_python(result, mode="json"))
+        key = result_key(_JSON_VALUE_ADAPTER.dump_python(result, mode="json"), prior_locations)
         if exact[key]:
             result["baselineState"] = "unchanged"
             exact[key] -= 1
@@ -539,13 +558,18 @@ def _get_tags_for_issue(message_lower: str) -> list[str]:
     return tags
 
 
-def _normalize_path_to_uri(path: str, source_identifiers: dict[str, str] | None = None) -> str:
-    """Normalize a file path to a URI format."""
+def _relative_identifier(path: str, source_identifiers: dict[str, str] | None = None) -> str:
+    """Return the source identifier of a path, relative to the working directory if possible."""
     path = source_identifiers[path] if source_identifiers is not None else serialize_source_identifier(path)
     p = Path(path)
     with contextlib.suppress(ValueError):
         p = p.relative_to(Path.cwd())
-    return quote(p.as_posix(), safe="/", errors="backslashreplace")
+    return p.as_posix()
+
+
+def _normalize_path_to_uri(path: str, source_identifiers: dict[str, str] | None = None) -> str:
+    """Normalize a file path to a URI format."""
+    return quote(_relative_identifier(path, source_identifiers), safe="/", errors="backslashreplace")
 
 
 def _get_mime_type(file_type: str) -> str:

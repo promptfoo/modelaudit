@@ -5,11 +5,14 @@ import io
 import json
 import os
 import sys
+import tarfile
 import time
+import zipfile
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
+from urllib.parse import quote
 
 import pytest
 from click.testing import CliRunner
@@ -430,7 +433,8 @@ class TestCreateRun:
 class TestCreateResults:
     """Tests for _create_results function."""
 
-    def test_region_lookup_materializes_line_and_coverage(self) -> None:
+    @pytest.mark.parametrize("member", [False, True])
+    def test_region_lookup_materializes_line_and_coverage(self, member: bool) -> None:
         result = create_initial_audit_result()
         result.files_scanned = 1
         path = "weights.pkl"
@@ -442,7 +446,8 @@ class TestCreateResults:
                     result.file_metadata[path] = FileMetadataModel(scan_outcome="inconclusive")
                 return super().get(key, default)
 
-        issue = Issue(message="Location", severity=IssueSeverity.INFO, location=path)
+        result.assets = [AssetModel(path=path, type="zip")]
+        issue = Issue(message="Location", severity=IssueSeverity.INFO, location=f"{path}:member" if member else path)
         result.issues = [issue.model_copy(update={"details": LazyDetails(line=1, column=3)})]
 
         (run,) = json.loads(format_sarif_output(result, [path]))["runs"]
@@ -450,7 +455,12 @@ class TestCreateResults:
         assert invocation["executionSuccessful"] is False
         assert invocation["exitCode"] == 2
         (row,) = run["results"]
-        assert row["locations"][0]["physicalLocation"]["region"] == {"startLine": 84, "startColumn": 3}
+        physical = row["locations"][0]["physicalLocation"]
+        if member:
+            assert "region" not in physical
+            assert (row["properties"]["line"], row["properties"]["column"]) == (84, 3)
+        else:
+            assert physical["region"] == {"startLine": 84, "startColumn": 3}
 
     def test_result_properties_prefer_issue_identity_fields(self) -> None:
         """Canonical issue identity fields should override stale details."""
@@ -595,6 +605,109 @@ class TestCreateArtifacts:
         artifacts = _create_artifacts(result)
 
         assert "hashes" not in artifacts[0]
+
+
+def test_findings_inside_a_file_link_to_the_scanned_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    payload = b"cos\nsystem\n(S'id'\ntR."
+    (tmp_path / "bad model.pkl").write_bytes(payload)
+    with zipfile.ZipFile(tmp_path / "bundle.zip", "w") as bundle:
+        bundle.writestr("weights.pkl", payload)
+    with tarfile.open("outer.tar", "w") as archive:
+        archive.add("bundle.zip")
+
+    audit = scan_model_directory_or_file(str(tmp_path), cache_enabled=False)
+    # A real POSIX filename can also spell the location of a nested ZIP.
+    audit.assets.append(AssetModel(path=str(tmp_path / "outer.tar:bundle.zip"), type="zip"))
+    (run,) = json.loads(format_sarif_output(audit, [str(tmp_path)]))["runs"]
+    files = {"bad%20model.pkl", "bundle.zip", "outer.tar"}
+    assert {artifact["location"]["uri"] for artifact in run["artifacts"]} == files | {"outer.tar%3Abundle.zip"}
+    locations = [location for result in run["results"] for location in result["locations"]]
+    assert {location["physicalLocation"]["artifactLocation"]["uri"] for location in locations} == files
+    names = {name["fullyQualifiedName"] for location in locations for name in location.get("logicalLocations", [])}
+    assert any(name.startswith("bad model.pkl (pos ") for name in names)
+    assert {"bundle.zip:weights.pkl", "outer.tar:bundle.zip:weights.pkl"} <= names
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("severity,state", [(IssueSeverity.CRITICAL, "unchanged"), (IssueSeverity.WARNING, "updated")])
+def test_inner_location_baseline(tmp_path: Path, legacy: bool, severity: IssueSeverity, state: str) -> None:
+    audit = create_initial_audit_result()
+    assets = [AssetModel(path="a model.pkl", type="pickle"), AssetModel(path="bundle.zip", type="zip")]
+    pickle = Issue(message="Unsafe import", severity=IssueSeverity.CRITICAL, location="a model.pkl (pos 4)")
+    member = Issue(
+        message="Git clone",
+        severity=IssueSeverity.CRITICAL,
+        location="bundle.zip:dir//model_card.md",
+        details={"line": 1000, "column": 11},
+    )
+    # Without the asset list, the formatter emits the older combined URIs and member region.
+    audit.assets = [] if legacy else assets
+    audit.issues = [pickle, member]
+    prior = tmp_path / "prior.sarif"
+    prior.write_text(format_sarif_output(audit, []))
+
+    audit.assets = assets
+    pickle.severity = member.severity = severity
+    moved = member.model_copy(update={"details": {"line": 1001, "column": 11}})
+    audit.issues = [pickle, moved, member]
+    compared = format_sarif_output(audit, [], baseline=load_sarif_baseline(prior))
+    rows = json.loads(compared)["runs"][0]["results"]
+    assert [row["baselineState"] for row in rows] == [state, "new", state]
+    assert rows[2]["locations"][0]["physicalLocation"] == {
+        "artifactLocation": {"uri": "bundle.zip", "uriBaseId": "%SRCROOT%"}
+    }
+    assert rows[2]["locations"][0]["logicalLocations"] == [{"fullyQualifiedName": member.location}]
+    assert (rows[2]["properties"]["line"], rows[2]["properties"]["column"]) == (1000, 11)
+
+
+def test_same_member_name_in_a_different_archive_is_new(tmp_path: Path) -> None:
+    audit = create_initial_audit_result()
+    audit.issues = [Issue(message="Unsafe import", location="a.zip:b.zip:weights.pkl")]
+    audit.assets = [AssetModel(path="a.zip", type="zip")]
+    prior = tmp_path / "prior.sarif"
+    prior.write_text(format_sarif_output(audit, []))
+
+    audit.assets = [AssetModel(path="a.zip:b.zip", type="zip")]
+    report = format_sarif_output(audit, [], baseline=load_sarif_baseline(prior))
+    assert json.loads(report)["runs"][0]["results"][0]["baselineState"] == "new"
+
+
+@pytest.mark.parametrize(
+    ("location", "details", "source"),
+    [
+        ("models/a.pkl", {}, "models/a.pkl"),
+        ("models/a.pkl (pos 42)", {}, "models/a.pkl"),
+        ("a.zip:other.pkl (pos 3)", {}, "a.zip"),
+        ("a.zip:b.zip:data.pkl", {}, "a.zip"),
+        ("model (1).pkl (pos 1)", {}, "model (1).pkl"),
+        ("model.pkl.bak", {}, None),
+        ("other.pkl (pos 1)", {}, None),
+        ("a.zip:data.pkl", {"zip_entry": "data.pkl", "pickle_source": "a.zip:data.pkl"}, "a.zip"),
+        ("a.zip:data.pkl", {"entry": "data.pkl"}, "a.zip"),
+        ("m.pt:data.pkl (pos 1)", {"pickle_filename": "data.pkl", "pickle_source": "m.pt:data.pkl"}, "m.pt"),
+        ("a.tar:data.pkl", {"tar_entry": "data.pkl"}, "a.tar"),
+        ("m.mar:script.py", {"mar_entry": "script.py"}, "m.mar"),
+        ("m.mar:a.zip:data.pkl", {"archive_entry": "a.zip:data.pkl", "zip_entry": "data.pkl"}, "m.mar"),
+        ("a.zip:x.tar:y.zip:data.pkl", {"archive_entry": "x.tar:y.zip:data.pkl", "tar_entry": "y.zip"}, "a.zip"),
+        ("a.zip:data.pkl", {"archive_entry": "other", "entry": "data"}, "a.zip:data.pkl"),
+        ("model.pkl (pos 4)", {"pickle_source": "model.pkl"}, "model.pkl"),
+        ("model.pkl (pos 4)", {"pickle_source": "unrelated"}, "model.pkl (pos 4)"),
+    ],
+)
+def test_finding_location_names_the_scanned_file(location: str, details: dict[str, str], source: str | None) -> None:
+    audit = create_initial_audit_result()
+    paths = ["models/a.pkl", "a.zip", "a.tar", "m.mar", "m.pt", "model", "model.pkl", "model (1).pkl"]
+    paths.extend(["a.zip:x.tar", "m.mar:a.zip", "m.pt:data.pkl"])
+    if details:
+        paths.append(location)  # Simulate a sibling whose literal name collides with the finding.
+    audit.assets = [AssetModel(path=path, type="pickle") for path in paths]
+    audit.issues = [Issue(message="Unsafe import", location=location, details=details)]
+    (finding,) = json.loads(format_sarif_output(audit, []))["runs"][0]["results"]
+    (reported,) = finding["locations"]
+    assert reported["physicalLocation"]["artifactLocation"]["uri"] == quote(source or location)
+    expected = [{"fullyQualifiedName": location}] if source not in (None, location) else None
+    assert reported.get("logicalLocations") == expected
 
 
 class TestHelperFunctions:
@@ -1393,6 +1506,7 @@ def test_stream_identity_context_excludes_local_and_huggingface_downloads() -> N
     assert _create_run(result, [], False)["results"] == expected
     result.file_metadata.clear()
     result.issues[0].location = source + " (pos 2)"
+    result.assets = [AssetModel(path=source, type="pickle")]
     expected = _create_run(result, [], False)["results"]
     result.assets = [AssetModel(path=source, type="pickle", is_streamed=True)]
     assert _create_run(result, [], False)["results"] == expected
