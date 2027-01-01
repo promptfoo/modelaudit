@@ -100,6 +100,17 @@ class TestSecretsDetector:
         assert finding["position"] == data.index(_NANO_GENESIS.encode())
         assert finding["redacted_value"] == _NANO_GENESIS
 
+    def test_nano_legacy_framing_skips_metadata_ownership(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def reject_ownership(*_args: object) -> None:
+            raise AssertionError("Framing should not classify memoized values")
+
+        monkeypatch.setattr("modelaudit.detectors._metadata._add_items", reject_ownership)
+        data = pickle.dumps(({"docs": _NANO_GENESIS}, {"docs": _NANO_GENESIS}), protocol=1)
+        [finding] = SecretsDetector().scan_bytes(data)
+        assert finding["position"] == data.index(_NANO_GENESIS.encode())
+        # A dictionary with a dangling key cannot prove literal boundaries.
+        assert not SecretsDetector().scan_bytes(b"(UA" + _NANO_GENESIS.encode() + b"d.")
+
     def test_nano_payload_bytes_do_not_make_boundaries(self) -> None:
         # A and @ can be payload bytes even though they match the encoded address lengths.
         data = pickle.dumps(["A" + _NANO_GENESIS, "A" + _NANO_GENESIS + "Z", b"@" + _XRB_GENESIS.encode() + b"Z"])
