@@ -108,16 +108,28 @@ class TestLicenseDetection:
                 "This library is licensed under the GNU Lesser General Public License instead of proprietary terms.\n",
                 ["LGPL-2.1+"],
             ),
+            ("(This library uses the GNU Lesser General Public License instead.)", ["LGPL-2.1+"]),
+            ("Use the GNU Lesser General Public License instead of this license agreement.", ["LGPL-2.1+"]),
             ("Licensed under AGPLv3\n", ["AGPL-3.0"]),
             ("Licensed under LGPLv3\n", ["LGPL-2.1+"]),
             ("License: GPLv3\n", ["GPL-3.0"]),
             ("License: GPL-2.0\n", ["GPL-2.0"]),
+            ("GNU General Public License, version 2.0", ["GPL-2.0"]),
+            ("GNU GENERAL PUBLIC LICENSE\nVersion 2025", []),
+            ("GNU GENERAL PUBLIC LICENSE\nVersion 3.1", []),
+            ("SPDX-License-Identifier: AGPL-3.0-only OR GPL-2.0-or-later", ["GPL-2.0", "AGPL-3.0"]),
             (GPL_3_TEXT, ["GPL-3.0"]),
             (
                 GPL_3_TEXT + "If you want that, use the GNU Lesser General Public License instead of this License.\n",
                 ["GPL-3.0"],
             ),
+            (
+                GPL_3_TEXT
+                + "If this is what you want to do, use the GNU Lesser General\nPublic License instead of this License.",
+                ["GPL-3.0"],
+            ),
             (GPL_2_TEXT, ["GPL-2.0"]),
+            (GPL_2_TEXT + "The library uses the GNU Lesser General Public License.", ["GPL-2.0", "LGPL-2.1+"]),
         ],
     )
     def test_gnu_licenses_are_not_confused(self, tmp_path: Path, text: str, identifiers: list[str]) -> None:
