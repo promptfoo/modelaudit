@@ -10547,6 +10547,9 @@ class TestJITScriptDetector:
             "def restore(x):global cb;cb=VALUE;return x\nsorted([1], key=restore)",
             "def restore(x):global cb;cb=VALUE;return x\nkw={'key':restore}\nmin([1], **kw)",
             "class Base:\n def __init_subclass__(cls):global cb;cb=VALUE\nclass Child(Base):pass",
+            "class Base:\n def __init_subclass__(cls,**kw):global cb;cb=VALUE\n"
+            "class Safe:\n def __init_subclass__(cls,**kw):pass\nclass C(Base, ignored=(Base:=Safe)):pass",
+            "class C:\n @property\n def field(self):global cb;cb=VALUE;return 0\nc=C();unused=c.field",
             "class Meta(type):\n def __init__(cls,*args):global cb;cb=VALUE\nclass C(metaclass=Meta):pass",
             "class Meta(type):\n def __init__(cls,*args):global cb;cb=VALUE\nclass C(metaclass=Meta):global cb;cb=len",
         ],
@@ -13235,6 +13238,10 @@ class TestJITScriptDetector:
         assert continued_from_runpy_candidate[0] in selected_candidates
         assert runpy_candidate[0] in selected_candidates
 
+    def test_leading_alias_cannot_displace_the_last_embedded_call(self, detector: JITScriptDetector) -> None:
+        data = b"cb=len\n" + b"def g(): pass\n\x00" * 9 + b"q=[[eval]];q.__getitem__(0)[0]('0')"
+        assert any(f.builtin == "eval" for f in detector.scan_model(data, "pytorch", "archive/code/model.py"))
+
     def test_prioritized_snippet_budget_counts_unique_spans(self) -> None:
         duplicate = (b"import harmless\n", (0, 16), ((0, 16),))
         unique = (b"import later\n", (20, 32), ((20, 32),))
@@ -14477,6 +14484,10 @@ def test_decorator_selected_before_definition_effects(definition: str) -> None:
     "branch",
     [
         "if flag:cb=VALUE;return",
+        "while True:cb=VALUE;return",
+        "for _ in [1]:cb=VALUE;return",
+        "for _ in [1]:pass\n else:cb=VALUE;return",
+        "match flag:\n  case True:cb=VALUE;return",
         "if not flag:pass\n else:cb=VALUE;return",
         "try:raise ValueError\n except ValueError:cb=VALUE;return",
         "try:unknown()\n except ValueError:cb=VALUE;return",
@@ -14486,6 +14497,48 @@ def test_early_return_publishes_writes_without_changing_the_continuation(branch:
     setup = _GLOBAL_GETTER + f"cb=len\ndef change(flag):\n global cb\n {branch}\n"
     _assert_writer_callbacks(setup + " cb=len\nchange(True)\nBox().child('0')")
     assert _analyze_aliases(setup.replace("VALUE", "eval") + " cb('0')\nchange(False)") == (set(), set())
+
+
+@pytest.mark.parametrize(
+    "program",
+    [
+        "def change(flag):\n global cb\n match flag:\n  case 1:return\n cb=len\nchange(1)\n",
+        "def change(flag):\n global cb\n while True:\n  if flag:break\n  else:cb=len;return\nchange(True)\n",
+        *[
+            f"def reset(required):global cb;cb=len\ntry:reset({args})\nfinally:"
+            for args in ("", "1,2", "extra=1", "1,required=2", "*[*(1,2)]")
+        ],
+    ],
+)
+def test_skipped_reset_preserves_the_live_callback(program: str) -> None:
+    source = _GLOBAL_GETTER.replace("eval", "VALUE") + program + "Box().child('0')"
+    _assert_writer_callbacks(source)
+    for value in ("eval", "len"):
+        findings = JITScriptDetector().scan_model(
+            source.replace("VALUE", value).encode(), "pytorch", "archive/code/model.py"
+        )
+        assert {f.builtin for f in findings if f.builtin} == ({value} & {"eval"})
+        assert not any(f.type == "analysis_incomplete" for f in findings)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "if flag:pass\n else:return\n cb=VALUE",
+        "for _ in [1]:cb=VALUE;raise ValueError",
+        "if flag:cb=VALUE;raise ValueError\n else:return",
+    ],
+)
+def test_finally_sees_writes_on_the_selected_exit(body: str) -> None:
+    _assert_writer_callbacks(
+        _GLOBAL_GETTER + f"cb=len\ndef change(flag):\n global cb\n {body}\ntry:change(True)\nfinally:Box().child('0')"
+    )
+
+
+@pytest.mark.parametrize("args", ["1", "required=1", "*[1]", "**{'required':1}"])
+def test_valid_call_resets_the_callback_before_finally(args: str) -> None:
+    source = _GLOBAL_GETTER + f"def reset(required):global cb;cb=len\ntry:reset({args})\nfinally:Box().child('0')"
+    assert _analyze_aliases(source) == (set(), set())
 
 
 def test_writer_publishes_effects_when_both_branches_return() -> None:

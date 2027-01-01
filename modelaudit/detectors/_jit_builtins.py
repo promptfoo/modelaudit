@@ -51,6 +51,24 @@ class _CallBindings:
     return_identity: int | None = None
     returned_sequence: _BuiltinAliasBinding | None = None
     shallow_copy: bool = False
+    uncertain_unpack: bool = False
+
+    def may_bind(self, args: ast.arguments, offset: int, defaults: dict[str, _DefaultArgumentBinding | None]) -> bool:
+        if self.uncertain_unpack:
+            return True
+        if self.arguments is None:
+            return False
+        values, keywords = self.arguments
+        positional = args.posonlyargs + args.args
+        count = offset + len(values)
+        allowed = {arg.arg for arg in args.args + args.kwonlyargs}
+        supplied = keywords.keys() & allowed
+        return (
+            (args.vararg is not None or count <= len(positional))
+            and (args.kwarg is not None or keywords.keys() <= allowed)
+            and not any(arg.arg in supplied for arg in positional[:count])
+            and all(arg.arg in supplied or arg.arg in defaults for arg in positional[count:] + args.kwonlyargs)
+        )
 
 
 class _InferredReference(int):
@@ -5279,7 +5297,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._method_writes[function_id] = global_writes
             if self.scope_kinds[-2] == "class":
                 self._declared_writers.add(function_id)
-            if len(global_writes) == 1 and len(node.body) <= 3 and not node.decorator_list:
+            plain = not decorators or (decorators == ["property"] and function_id.startswith("property:"))
+            if len(global_writes) == 1 and len(node.body) <= 3 and plain:
                 body = node.body
                 match body[-1]:
                     case (
@@ -5492,11 +5511,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _expanded_positional_bindings(self, node: ast.Call) -> list[_BuiltinAliasBinding]:
         bindings: list[_BuiltinAliasBinding] = []
         # Synthetic decorator and callback calls reuse already visited expressions.
-        references = self._evaluated_calls[-1].setdefault(node, _CallBindings({})).references
+        call = self._evaluated_calls[-1].setdefault(node, _CallBindings({}))
+        references = call.references
         evaluate = hasattr(node, "lineno")
         remaining = iter(node.args)
         for argument in remaining:
             if isinstance(argument, ast.Starred) and isinstance(argument.value, (ast.List, ast.Tuple)):
+                call.uncertain_unpack |= _starred_sequence(argument.value)
                 for element in argument.value.elts:
                     if evaluate:
                         self.visit(element)
@@ -5514,6 +5535,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             aliases = self._resolve_builtin_container(argument.value)
             functions = self._resolve_function_container(argument.value)
             length = self._sequence_container_length(aliases) or self._sequence_container_length(functions)
+            call.uncertain_unpack |= length is None
             sequence = self._sequence_slots(
                 self._retain_derived_entries(aliases), self._retain_derived_entries(functions)
             )
@@ -5532,27 +5554,40 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _expanded_keyword_bindings(self, node: ast.Call) -> dict[str, _BuiltinAliasBinding]:
         bindings: dict[str, _BuiltinAliasBinding] = {}
-        references = self._evaluated_calls[-1].setdefault(node, _CallBindings({})).references
+        call = self._evaluated_calls[-1].setdefault(node, _CallBindings({}))
+        references = call.references
         evaluate = hasattr(node, "lineno")
         for keyword in node.keywords:
             if keyword.arg is None and isinstance(keyword.value, ast.Dict):
+                local_keys: set[str] = set()
                 for key_node, value_node in zip(keyword.value.keys, keyword.value.values, strict=True):
                     if evaluate and key_node is not None:
                         self._visit_argument_key(key_node)
                     key = self._constant_string(key_node) if key_node is not None else None
                     if evaluate:
                         self.visit(value_node)
+                    # Keys may repeat within one dict but not across arguments.
+                    call.uncertain_unpack |= key is None or (key in bindings and key not in local_keys)
                     if key is not None:
+                        local_keys.add(key)
                         bindings[key] = self._argument_binding(value_node, references, key)
                 continue
             if evaluate:
                 self.visit(keyword.value)
             if keyword.arg is not None:
+                call.uncertain_unpack |= keyword.arg in bindings
                 bindings[keyword.arg] = self._argument_binding(keyword.value, references, keyword.arg)
                 continue
+            identity = (
+                self._lookup_container_identity(keyword.value.id) if isinstance(keyword.value, ast.Name) else None
+            )
+            call.uncertain_unpack |= (
+                identity not in self.mutable_mapping_identities or identity in self._partial_mappings
+            )
             container = self._resolve_builtin_container(keyword.value)
             function_container = self._resolve_function_container(keyword.value)
             for path in container:
+                call.uncertain_unpack |= len(path) == 1 and (not isinstance(path[0], str) or path[0] in bindings)
                 if not path or not isinstance(path[0], str) or len(path) != 1:
                     continue
                 child = self._container_child_binding(container, function_container, path[0])
@@ -5640,15 +5675,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         _effects, result, functions = summary
         original = None
         variants: list[_BuiltinAliasState] = []
-        # A short-circuit or unknown decorator may skip the writer. Include
-        # that path in the same bounded join as alternative call targets.
-        optional = bool(self._optional_mutation or self._uncertain_decorated_writers) and any(
-            fid in self._uncertain_decorated_writers or (self._optional_mutation and fid in self._method_writes)
-            for fid, _ in functions
+        # Argument effects happen even if binding fails. Uncertain expansions,
+        # decorators and short circuits may skip the body entirely.
+        writer = any(fid in self._method_writes and fid in self.function_nodes for fid, _ in functions)
+        call_args = self._call_arguments(node) if writer else None
+        optional = bool(call_args and (call_args.uncertain_unpack or self._optional_mutation)) or any(
+            fid in self._uncertain_decorated_writers for fid, _ in functions
         )
         if optional or len(functions) > 1:
             # All possible callees start after the same argument effects.
-            arguments = self._call_arguments(node).arguments
+            arguments = (call_args or self._call_arguments(node)).arguments
             if not self.work.sequence_entries:
                 self._report_work_limit()
                 return
@@ -5688,6 +5724,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 )
                 else positional_offset
             )
+            if (
+                call_args
+                and hasattr(node, "lineno")
+                and not call_args.may_bind(function_node.args, effective_offset, default_bindings)
+            ):
+                continue
             self._push_function_scope(function_node, default_bindings, call=node, positional_offset=effective_offset)
             if capture := self._writer_owners.get(function_node):
                 parent, token = capture
@@ -6104,26 +6146,29 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         for decorator in node.decorator_list:
             self.visit(decorator)
             self._capture_callable(decorator, decorator)
-        for base in node.bases:
-            self.visit(base)
-        for keyword in node.keywords:
-            self.visit(keyword.value)
+        # Resolve each base before later bases and keywords can rebind it.
+        parents: dict[int | None, None] = {}
         members: dict[tuple[str, ...], str | None] = {}
         containers: dict[tuple[str, ...], _ContainerAliases] = {}
         methods: dict[tuple[str, ...], _FunctionAliasSummary] = {}
-        parents = dict.fromkeys(self._class_identity(base) for base in node.bases)
+        for base in node.bases:
+            self.visit(base)
+            parents[self._class_identity(base)] = None
+            for key, builtin in self._resolve_attribute_aliases(base).items():
+                members.setdefault(key, builtin)
+            for key, aliases in self._resolve_attribute_containers(base).items():
+                containers.setdefault(key, aliases)
+            for key, inherited in self._resolve_attribute_function_summaries(base).items():
+                methods.setdefault(key, inherited)
         metaclass = None
         if any(parent in self._custom_metaclasses for parent in parents):
             self._custom_metaclasses.add(id(node))
         for kw in node.keywords:
+            self.visit(kw.value)
             if kw.arg is None or (kw.arg == "metaclass" and not self._is_builtin_helper(kw.value, "type")):
                 self._custom_metaclasses.add(id(node))
                 if kw.arg == "metaclass":
                     metaclass = self._class_identity(kw.value)
-        for base in reversed(node.bases):
-            members.update(self._resolve_attribute_aliases(base))
-            containers.update(self._resolve_attribute_containers(base))
-            methods.update(self._resolve_attribute_function_summaries(base))
         uncertain_base = (
             _AMBIGUOUS_CLASS in parents or ("__init_subclass__",) in members or ("__init_subclass__",) in methods
         )
@@ -6387,29 +6432,36 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     left_id, right_id = body.identities[i].get(name), orelse.identities[i].get(name)
                     if other is not None and (entries is not other or left_id != right_id):
                         split |= self._needs_sequence_replay(entries, other, left_id, right_id)
-        writer = self.global_name_scopes[-1] or self._nonlocal_names.get(len(self.scope_kinds) - 1)
-        early_exit = isinstance(body_terminal, ast.Return) != isinstance(orelse_terminal, ast.Return)
-        if split or (writer and early_exit and self.active_function_calls):
-            # Replay the other path separately. Only one reaches the later statements.
-            use_body = self._choose_sequence_branch(node.test)
-            self._restore_alias_state(body if use_body else orelse)
-            return body_terminal if use_body else orelse_terminal
-
-        variants = [state for state, end in ((body, body_terminal), (orelse, orelse_terminal)) if end is None]
-        if variants:
-            self._merge_alias_state_variants(original, variants)
+        if split:
+            self._restore_alias_state(body if self._choose_sequence_branch(node.test) else orelse)
             return None
-        if (
-            isinstance(body_terminal, ast.Return)
-            and isinstance(orelse_terminal, ast.Return)
-            and writer
-            and self._reserve_index_work(body.size() + orelse.size())
-        ):
-            # Neither arm falls through, but their writes do reach the caller.
-            self._merge_alias_state_variants(original, [body, orelse])
-        else:
+        return self._join_paths(node, original, [(body, body_terminal), (orelse, orelse_terminal)])
+
+    def _join_paths(
+        self,
+        branch: ast.AST,
+        original: _BuiltinAliasState,
+        paths: list[tuple[_BuiltinAliasState, ast.stmt | None]],
+    ) -> ast.stmt | None:
+        # Only paths with the same destination can share subsequent writes.
+        # Keep exits separate from fallthrough using the bounded second pass.
+        if not paths:
             self._restore_alias_state(original)
-        return body_terminal or orelse_terminal
+            return None
+        destinations = {type(end): end for _, end in paths}
+        terminal = destinations.get(type(None), paths[0][1])
+        writer = self.global_name_scopes[-1] or self._nonlocal_names.get(len(self.scope_kinds) - 1)
+        if writer and self.active_function_calls and len(destinations) > 1:
+            if len(destinations) > 2:
+                self._report_work_limit()
+            if self._choose_sequence_branch(branch):
+                terminal = next(end for kind, end in destinations.items() if kind is not type(terminal))
+        states = [state for state, end in paths if type(end) is type(terminal)]
+        if len(states) == 1:
+            self._restore_alias_state(states[0])
+        elif terminal is None or self._reserve_index_work(sum(state.size() for state in states)):
+            self._merge_alias_state_variants(original, states)
+        return terminal
 
     def _bind_match_pattern_from_aliases(
         self,
@@ -6494,9 +6546,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def visit_Match(self, node: ast.Match) -> ast.stmt | None:
         self.visit(node.subject)
         original = self._snapshot_alias_state()
-        variants = []
-        has_irrefutable_case = False
-        terminal_cases = []
+        paths: list[tuple[_BuiltinAliasState, ast.stmt | None]] = []
         for case in node.cases:
             self._restore_alias_state(original)
             self.visit(case.pattern)
@@ -6508,18 +6558,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if guard_truth is False:
                     continue
             terminal = self._visit_statements(case.body)
-            if terminal is None:
-                variants.append(self._snapshot_alias_state())
-            else:
-                terminal_cases.append(terminal)
-            has_irrefutable_case = has_irrefutable_case or self._match_case_is_irrefutable(case, guard_truth)
-        if not has_irrefutable_case:
-            variants.append(original)
-        if variants:
-            self._merge_alias_state_variants(original, variants)
-            return None
-        self._restore_alias_state(original)
-        return terminal_cases[0] if terminal_cases else None
+            if terminal is not None and not self._reserve_index_work(self._alias_state().size()):
+                break
+            paths.append((self._snapshot_alias_state(), terminal))
+            if self._match_case_is_irrefutable(case, guard_truth):
+                break
+        else:
+            paths.append((original, None))
+        return self._join_paths(node, original, paths)
 
     @staticmethod
     def _loop_body_rebinds_target(body: list[ast.stmt], target: ast.AST) -> bool:
@@ -6575,67 +6621,38 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         elif not self._loop_body_may_break(node.body):
             self._bind_targets_from_value((node.target,), elements[-1])
 
-    def _visit_loop(self, node: ast.For | ast.AsyncFor) -> None:
-        self.visit(node.iter)
-        iterable_truth = self._constant_iterable_truth(node.iter)
-        if iterable_truth is False:
-            self._visit_statements(node.orelse)
-            return
-
-        original = self._snapshot_alias_state()
-        self._bind_loop_target_from_iterable(node.target, node.iter)
-        body_terminal = self._visit_statements(node.body)
-        self._refine_known_loop_exit_target(node, body_terminal)
-        body_state = self._snapshot_alias_state()
-        break_states = [body_state] if self._loop_body_may_break(node.body) else []
-        normal_states = []
-        if not isinstance(body_terminal, (ast.Return, ast.Raise, ast.Break)):
-            normal_states.append(body_state)
-        if iterable_truth is None:
-            normal_states.append(original)
-
-        variants = break_states
-        if normal_states:
-            self._merge_alias_state_variants(original, normal_states)
-            self._visit_statements(node.orelse)
-            variants.append(self._snapshot_alias_state())
-        if not variants:
-            variants.append(body_state)
-        self._merge_alias_state_variants(original, variants)
-
-    def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
-        self._visit_loop(node)
-
-    visit_AsyncFor = visit_For
-
-    def visit_While(self, node: ast.While) -> ast.stmt | None:
-        self.visit(node.test)
-        truth = self._constant_truth(node.test)
+    def _visit_loop(self, node: ast.For | ast.AsyncFor | ast.While) -> ast.stmt | None:
+        if isinstance(node, ast.While):
+            truth = self._visit_condition(node.test)
+        else:
+            self.visit(node.iter)
+            truth = self._constant_iterable_truth(node.iter)
         if truth is False:
             return self._visit_statements(node.orelse)
 
         original = self._snapshot_alias_state()
-        body_terminal = self._visit_statements(node.body)
-        body_state = self._snapshot_alias_state()
-        break_states = [body_state] if self._loop_body_may_break(node.body) else []
-        normal_states = []
-        if truth is not True and not isinstance(body_terminal, (ast.Return, ast.Raise, ast.Break)):
-            normal_states.append(body_state)
-        if truth is None:
-            normal_states.append(original)
+        if not isinstance(node, ast.While):
+            self._bind_loop_target_from_iterable(node.target, node.iter)
+        terminal = self._visit_statements(node.body)
+        if not isinstance(node, ast.While) and not isinstance(terminal, (ast.Return, ast.Raise)):
+            self._refine_known_loop_exit_target(node, terminal)
+        body = self._snapshot_alias_state()
+        paths: list[tuple[_BuiltinAliasState, ast.stmt | None]] = []
+        if isinstance(terminal, (ast.Return, ast.Raise)):
+            paths.append((body, terminal))
+        elif self._loop_body_may_break(node.body):
+            paths.append((body, None))
+        # A break bypasses else. A possibly empty loop can reach it directly.
+        normal = [original] if truth is None else []
+        if not isinstance(terminal, (ast.Return, ast.Raise, ast.Break)) and not (isinstance(node, ast.While) and truth):
+            normal.append(body)
+        if normal:
+            self._merge_alias_state_variants(original, normal)
+            end = self._visit_statements(node.orelse)
+            paths.append((self._snapshot_alias_state(), end))
+        return self._join_paths(node, original, paths)
 
-        variants = break_states
-        orelse_terminal = None
-        if normal_states:
-            self._merge_alias_state_variants(original, normal_states)
-            orelse_terminal = self._visit_statements(node.orelse)
-            if orelse_terminal is None:
-                variants.append(self._snapshot_alias_state())
-        if not variants:
-            self._restore_alias_state(original)
-            return body_terminal or orelse_terminal
-        self._merge_alias_state_variants(original, variants)
-        return None
+    visit_For = visit_AsyncFor = visit_While = _visit_loop
 
     def _visit_with(self, node: ast.With | ast.AsyncWith) -> ast.stmt | None:
         enter_method = "__aenter__" if isinstance(node, ast.AsyncWith) else "__enter__"
@@ -7502,11 +7519,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._written_attribute(node)
         if isinstance(node.ctx, ast.Load) and (getter := self._property_summary(node)):
             replay = [self._read_only_getter(fid) for fid, _ in getter[2]]
-            if None in replay:
-                possible_callback = node in self._invoked_properties or bool(getter[1] and getter[1][0])
-                self._unresolved_property(node, uncertain=possible_callback)
-                return
             if not all(replay):
+                # Reading a property runs its getter even if its value is discarded.
+                for fid, _ in getter[2]:
+                    self._guard_method_writes(fid)
+                if None in replay:
+                    possible_callback = node in self._invoked_properties or bool(getter[1] and getter[1][0])
+                    self._unresolved_property(node, uncertain=possible_callback)
+                    return
                 # Never replay speculative writes from a descriptor. Preserve
                 # any known return without erasing live callbacks.
                 uncertain = node in self._invoked_properties or any(

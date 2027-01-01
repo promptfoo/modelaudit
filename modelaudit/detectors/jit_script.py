@@ -548,10 +548,15 @@ def _candidate_embedded_python_snippets(
     for priority_offset in priority_offsets[: _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPETS + 1]:
         stop = bisect_right(all_start_offsets, priority_offset)
         priority_starts.update(all_start_offsets[max(0, stop - 2) : stop])
+    # A leading alias can supply the global read by a later property. Keep
+    # that context when doing so cannot displace another snippet.
+    prefix = None
+    if not include_full_source and 0 < len(all_start_offsets) <= _MAX_DEFAULT_EMBEDDED_PYTHON_SNIPPETS:
+        prefix = all_start_offsets[0]
     start_offsets: list[int] = []
     for start in all_start_offsets:
         if start not in priority_starts:
-            if _is_redundant_forwarding_source_start(bounded, start):
+            if start != prefix and _is_redundant_forwarding_source_start(bounded, start):
                 continue
             if priority_offsets and start > priority_offsets[0]:
                 line_end = bounded.find(b"\n", start)
