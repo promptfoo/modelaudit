@@ -1,6 +1,5 @@
 """Regression tests for security-sensitive dependency lock entries."""
 
-import json
 import re
 import tomllib
 from functools import cache
@@ -8,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
@@ -15,7 +15,7 @@ from packaging.version import Version
 ROOT_DIR = Path(__file__).resolve().parents[1]
 LOCKFILE = ROOT_DIR / "uv.lock"
 ROOT_PYPROJECT = ROOT_DIR / "pyproject.toml"
-RENOVATE_CONFIG = ROOT_DIR / "renovate.json"
+DEPENDABOT_CONFIG = ROOT_DIR / ".github" / "dependabot.yml"
 PICKLESCAN_PYPROJECT = ROOT_DIR / "packages" / "modelaudit-picklescan" / "pyproject.toml"
 PATCHED_GITPYTHON_FLOOR = (3, 2, 0)
 PATCHED_ANYIO_FLOOR = (4, 14, 2)
@@ -180,20 +180,19 @@ def test_numpy_requirements_follow_supported_python_versions() -> None:
 
 
 @pytest.mark.parametrize(
-    ("current", "allowed"),
-    [(">=2.4.3,<2.5", ["<2.5"]), (">=2.5,<2.6", ["<2.6"]), (">=2.6,<2.7", [])],
+    ("ecosystem", "dependency"),
+    [("uv", "numpy"), ("uv", "xgboost"), ("uv", "tensorflow"), ("docker", "python")],
 )
-def test_renovate_preserves_numpy_compatibility_bounds(current: str, allowed: list[str]) -> None:
-    config = json.loads(RENOVATE_CONFIG.read_text(encoding="utf-8"))
-    matching = [
-        rule["allowedVersions"]
-        for rule in config["packageRules"]
-        if "numpy" in rule.get("matchPackageNames", [])
-        and "pep621" in rule["matchManagers"]
-        and "pyproject.toml" in rule["matchFileNames"]
-        and re.search(rule["matchCurrentValue"].strip("/"), current)
+def test_dependabot_preserves_runtime_specific_minor_versions(ecosystem: str, dependency: str) -> None:
+    config = yaml.safe_load(DEPENDABOT_CONFIG.read_text(encoding="utf-8"))
+    (update,) = [
+        job
+        for job in config["updates"]
+        if job["package-ecosystem"] == ecosystem and "/" in job.get("directories", [job.get("directory")])
     ]
-    assert matching == allowed
+    (rule,) = [rule for rule in update["ignore"] if rule["dependency-name"] == dependency]
+    assert set(rule["update-types"]) == {"version-update:semver-major", "version-update:semver-minor"}
+    assert "versions" not in rule
 
 
 def test_native_xgboost_is_only_installed_for_ci_fixtures() -> None:
@@ -202,25 +201,6 @@ def test_native_xgboost_is_only_installed_for_ci_fixtures() -> None:
         names = {entry["name"] for entry in root["optional-dependencies"][extra]}
         assert "py-ubjson" in names
         assert ("xgboost" in names) == (extra == "all-ci")
-
-
-def test_renovate_keeps_legacy_xgboost_cohort_compatible() -> None:
-    renovate_config = json.loads(RENOVATE_CONFIG.read_text(encoding="utf-8"))
-    compatibility_rules = [
-        rule for rule in renovate_config["packageRules"] if "xgboost" in rule.get("matchPackageNames", [])
-    ]
-
-    assert len(compatibility_rules) == 1
-    rule = compatibility_rules[0]
-    assert rule["matchManagers"] == ["pep621"]
-    assert rule["matchFileNames"] == ["pyproject.toml"]
-    assert rule["matchPackageNames"] == ["xgboost"]
-    assert rule["matchCurrentValue"] == r"/<3\.3/"
-    assert rule["allowedVersions"] == "<3.3"
-
-    current_value_pattern = re.compile(rule["matchCurrentValue"].removeprefix("/").removesuffix("/"))
-    assert current_value_pattern.search(">=3.2,<3.3") is not None
-    assert current_value_pattern.search(">=3.5,<3.6") is None
 
 
 def test_optional_bundles_reuse_framework_constraints() -> None:
@@ -250,7 +230,7 @@ def test_h5py_requirements_preserve_older_python_floors(extra: str, python_versi
     assert requirement.specifier.contains("3.14.0") is (Version(python_version) < Version("3.14"))
 
 
-def test_renovate_python_updates_follow_runtime_support() -> None:
+def test_python_images_follow_runtime_support() -> None:
     project = _toml(ROOT_PYPROJECT)["project"]
     supported_versions = sorted(
         Version(match.group(1))
@@ -260,51 +240,30 @@ def test_renovate_python_updates_follow_runtime_support() -> None:
     assert supported_versions[0] == Version("3.11")
     last_supported = supported_versions[-1]
     next_minor = Version(f"{last_supported.major}.{last_supported.minor + 1}")
-    versions = [*supported_versions, next_minor]
     runtime_support = SpecifierSet(project["requires-python"])
     assert Version("3.10") not in runtime_support
+    assert all(version in runtime_support for version in supported_versions)
+    assert next_minor not in runtime_support
     tools = _toml(ROOT_DIR / "scripts/release-tools/pyproject.toml")
     assert SpecifierSet(tools["project"]["requires-python"]) == runtime_support
-    rules = json.loads(RENOVATE_CONFIG.read_text(encoding="utf-8"))["packageRules"]
-    python_rules = [(index, rule) for index, rule in enumerate(rules) if rule.get("matchPackageNames") == ["python"]]
-    global_rules = [(index, rule) for index, rule in python_rules if "matchFileNames" not in rule]
-    assert len(global_rules) == 1
-    global_index, global_rule = global_rules[0]
-    update_policy = SpecifierSet(global_rule["allowedVersions"])
 
-    for version in versions:
-        assert update_policy.contains(version) == runtime_support.contains(version)
+    # The full and TensorFlow images need compatible wheels before a runtime bump.
+    for filename, expected in (
+        ("Dockerfile", last_supported),
+        ("Dockerfile.full", Version("3.13")),
+        ("Dockerfile.tensorflow", Version("3.12")),
+    ):
+        image = (ROOT_DIR / filename).read_text(encoding="utf-8")
+        image_match = re.search(r"(?m)^ARG PYTHON_IMAGE=python:(\d+\.\d+)", image)
+        assert image_match is not None
+        assert Version(image_match.group(1)) == expected
+        assert expected in runtime_support
 
-    full_index, full_rule = next(
-        (index, rule) for index, rule in python_rules if rule.get("matchFileNames") == ["Dockerfile.full"]
-    )
-    assert full_index > global_index
-    full_policy = SpecifierSet(full_rule["allowedVersions"])
-    assert Version("3.13") in full_policy
-    assert Version("3.14") not in full_policy
-
-    tensorflow_rules = [
-        (index, rule) for index, rule in python_rules if rule.get("matchFileNames") == ["Dockerfile.tensorflow"]
-    ]
-    assert len(tensorflow_rules) == 1
-    tensorflow_index, tensorflow_rule = tensorflow_rules[0]
-    assert tensorflow_index > global_index
-    tensorflow_policy = SpecifierSet(tensorflow_rule["allowedVersions"])
-    tensorflow_requirements = [
+    (tensorflow,) = [
         requirement
         for entry in project["optional-dependencies"]["tensorflow"]
         if (requirement := Requirement(entry)).name == "tensorflow"
     ]
-    assert len(tensorflow_requirements) == 1
-    image = (ROOT_DIR / "Dockerfile.tensorflow").read_text(encoding="utf-8")
-    image_match = re.search(r"(?m)^ARG PYTHON_IMAGE=python:(\d+\.\d+)", image)
-    assert image_match is not None
-    image_version = Version(image_match.group(1))
-    for version in versions:
-        if version < image_version:
-            continue
-        expected = any(
-            requirement.marker is None or requirement.marker.evaluate({"python_version": str(version)})
-            for requirement in tensorflow_requirements
-        )
-        assert tensorflow_policy.contains(version) == expected
+    assert tensorflow.marker is not None
+    for version in supported_versions:
+        assert tensorflow.marker.evaluate({"python_version": str(version)}) == (version < Version("3.13"))

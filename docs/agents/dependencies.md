@@ -40,6 +40,12 @@ The `h5` extra requires h5py 3.15+ on Python 3.14 and later. On Python 3.15, the
 
 Dill 0.4.1 cannot serialize functions on Python 3.15 because `code.co_lnotab` was removed. Use existing Dill fixtures to test scanning. Python 3.14 bytecode can resemble a truncated embedded pickle and produce S213 incomplete-analysis findings alongside dynamic-code findings. Keep nested inspection enabled for executable bytecode.
 
+## Automated updates
+
+[Dependabot](../../.github/dependabot.yml) checks the three uv projects, Cargo, npm and Docker weekly and GitHub Actions monthly. Enable Dependabot alerts and security updates separately in the repository settings. Security updates bypass the cooldowns for routine updates.
+
+Review minor and major upgrades of NumPy, XGBoost, TensorFlow and the Docker Python images manually. Dependabot cannot set different limits for each Python marker or Dockerfile in the same directory. Check the markers in `pyproject.toml`, the `requirements-tensorflow.txt` pin, the image tags and the tests in `tests/test_dependency_lock.py` together. Refresh lockfiles manually when a full refresh is needed.
+
 ## TensorFlow SavedModel Scanning (No TensorFlow Required)
 
 TensorFlow SavedModel scanning works **without installing TensorFlow** (~2 GB). We use vendored
