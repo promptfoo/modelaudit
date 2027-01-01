@@ -208,25 +208,24 @@ def test_streaming_passes_absolute_deadline_to_child(tmp_path: Path) -> None:
     from modelaudit.core import scan_file, scan_model_streaming
     from modelaudit.scanner_results import SCAN_DEADLINE, ScanResult
 
-    path = tmp_path / "control.pkl"
-    path.write_bytes(b"N.")
-    start = time.monotonic()
-    observed: list[float] = []
+    first, second = tmp_path / "first.pkl", tmp_path / "second.pkl"
+    first.write_bytes(b"I1\n.")
+    second.write_bytes(b"I2\n.")
+    observed: list[tuple[float, int]] = []
 
     def child(path: str, config: dict[str, Any]) -> ScanResult:
-        observed.append(SCAN_DEADLINE.get())
+        observed.append((SCAN_DEADLINE.get(), config["timeout"]))
         return scan_file(path, config=config)
 
-    with patch("modelaudit.core.time", wraps=time) as clock, patch("modelaudit.core.scan_file", child):
-        clock.monotonic.return_value = start
+    def paths() -> Iterator[tuple[Path, bool]]:
+        yield first, False
+        clock.return_value += 1.75
+        yield second, False
 
-        def paths() -> Iterator[tuple[Path, bool]]:
-            clock.monotonic.return_value = start + 0.75
-            yield path, False
-
-        result = scan_model_streaming(paths(), timeout=60, delete_after_scan=False, cache_enabled=False)
+    with patch("time.monotonic", return_value=123.1) as clock, patch("modelaudit.core.scan_file", child):
+        result = scan_model_streaming(paths(), timeout=137, delete_after_scan=False, cache_enabled=False)
     assert result.success
-    assert observed == [start + 60]
+    assert observed == [(260.1, 137), (260.1, 136)]
     assert SCAN_DEADLINE.get() == float("inf")
 
 
