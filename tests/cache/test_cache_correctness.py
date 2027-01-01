@@ -4521,6 +4521,7 @@ def test_cache_by_key_rejects_previous_scanner_policy(
 ) -> None:
     path = str(_make_cacheable_file(tmp_path))
     cache = ScanResultsCache(str(tmp_path / "cache"))
+    scope_cache_ancestor_identity_to_tree(cache, tmp_path, monkeypatch)
     context = {"plugin": "custom"}
     expected = {"checks": [], "issues": [], "metadata": {}, "scanner": "test", "success": True}
     key = cache.generate_cache_key(path, version_context=context)
