@@ -8,12 +8,14 @@ Part of ModelAudit's critical security validation suite.
 
 import base64
 import binascii
+import contextlib
 import hashlib
 import logging
 import math
 import re
 from typing import Any
 
+from modelaudit.detectors._metadata import pickle_literal_spans
 from modelaudit.utils.helpers.evidence import format_evidence_string
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -39,10 +41,13 @@ BASIC_AUTH_PATTERN = (
     rf"([A-Za-z0-9+/]{{2,{BASIC_AUTH_TOKEN_MAX_LENGTH}}}={{0,2}}){BASIC_AUTH_TOKEN_TERMINATOR}"
 )
 BASIC_AUTH_HEADER_VALUE_CONTEXT_MAX_BYTES = BASIC_AUTH_TOKEN_MAX_LENGTH + 64
+# Only these ASCII formats require byte-exact string boundaries in binary inputs.
+_BINARY_LITERAL_PREFIXES: dict[str, tuple[bytes, ...]] = {}
 BITCOIN_ADDRESS_PATTERN = r"\b[13][a-km-zA-HJ-NP-Z1-9]{25,34}\b"
 BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-NANO_ADDRESS_PATTERN = r"\b(?:nano|xrb)_[13][13-9a-km-uw-z]{59}\b"
+NANO_ADDRESS_PATTERN = r"(?a-i:\b(?:nano|xrb)_[13][13-9a-km-uw-z]{59}\b)"
 NANO_ALPHABET = "13456789abcdefghijkmnopqrstuwxyz"
+_BINARY_LITERAL_PREFIXES[NANO_ADDRESS_PATTERN] = (b"nano_", b"xrb_")
 
 
 def _is_mainnet_bitcoin_address(address: str) -> bool:
@@ -65,7 +70,10 @@ def _is_mainnet_bitcoin_address(address: str) -> bool:
 def _is_valid_nano_address(address: str) -> bool:
     """Validate the Blake2b checksum of a candidate Nano (XNO) address."""
     value = 0
-    for char in address.split("_", 1)[1]:
+    prefix, _, payload = address.partition("_")
+    if prefix not in {"nano", "xrb"} or len(payload) != 60:
+        return False
+    for char in payload:
         digit = NANO_ALPHABET.find(char)
         if digit < 0:
             return False
@@ -399,7 +407,6 @@ BINARY_FALSE_POSITIVE_TYPES = frozenset(
         "Bitcoin Address",
         "Ethereum Address",
         "Litecoin Address",
-        "Nano Address",
         "Azure Client Secret",
         "AWS Access Key",  # AKIA + 16 uppercase alphanums matches random bytes
         "Basic Auth Credentials",  # "Basic " + base64 matches binary data
@@ -408,7 +415,6 @@ BINARY_FALSE_POSITIVE_TYPES = frozenset(
     }
 )
 FLOAT_LIKE_PATTERN = re.compile(r"[-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?")
-REDACTED_CONTEXT_SECRET = "<redacted-secret>"
 BASIC_AUTH_ARGUMENT_GAP = r"(?:\s|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/)*"
 BASIC_AUTH_HEADER_PREFIX_PATTERN = re.compile(
     r"(?:^|[^\w-])(?:"
@@ -580,6 +586,31 @@ def _canonical_basic_auth_header_object_name_value(value: object) -> str | None:
     if not isinstance(value, str | bytes):
         return None
     return _canonical_basic_auth_header_key(value)
+
+
+def _base64_neighbors(data: bytes, start: int, end: int) -> tuple[bytes, bytes]:
+    """Look one quantum either side of a decoded window without extending its evidence."""
+    before = after = b""
+    if start >= 4 and data[start - 1] != ord("="):
+        with contextlib.suppress(binascii.Error):
+            before = base64.b64decode(data[start - 4 : start], validate=True)[-1:]
+    if data[end - 1] != ord("="):
+        with contextlib.suppress(binascii.Error):
+            after = base64.b64decode(data[end : end + 4], validate=True)[:1]
+    return before, after
+
+
+def _binary_literal_text(data: bytes) -> str:
+    """Keep one character per byte and separate strings from adjacent opcodes."""
+    framed: bytearray | None = None
+    for start, end in pickle_literal_spans(data):
+        if framed is None:
+            framed = bytearray(data)
+        if start:
+            framed[start - 1] = ord(" ")
+        if end < len(framed):
+            framed[end] = ord(" ")
+    return (framed if framed is not None else data).decode("latin-1")
 
 
 class SecretsDetector:
@@ -778,13 +809,6 @@ class SecretsDetector:
             confidence -= 0.3
 
         return max(0.0, min(1.0, confidence))  # Clamp to [0, 1]
-
-    def _redact_context(self, context: str) -> str:
-        """Redact secret-shaped material before storing context strings."""
-        redacted = context
-        for pattern, _description in self._compiled_patterns:
-            redacted = pattern.sub(REDACTED_CONTEXT_SECRET, redacted)
-        return redacted
 
     @staticmethod
     def _uuid_bearer_header_prefix(text: str, start: int) -> re.Match[str] | None:
@@ -1492,7 +1516,6 @@ class SecretsDetector:
             List of detected secrets with details
         """
         findings: list[dict[str, Any]] = []
-        safe_context = self._redact_context(context)
 
         # First, try to detect secrets in decoded text
         try:
@@ -1501,9 +1524,9 @@ class SecretsDetector:
             except UnicodeDecodeError:
                 text = data.decode("utf-8", errors="ignore")
                 # Dropping bytes can manufacture a field name or credential.
-                text_findings = self.scan_text(text, context, is_binary_source=True, exact_text=False)
+                text_findings = self.scan_text(text, context, is_binary_source=True, exact_text=False, raw_data=data)
             else:
-                text_findings = self.scan_text(text, context, is_binary_source=True)
+                text_findings = self.scan_text(text, context, is_binary_source=True, raw_data=data)
             findings.extend(text_findings)
             if self._findings_truncated:
                 return findings
@@ -1545,7 +1568,7 @@ class SecretsDetector:
                                     "confidence": 0.4,  # Low confidence for entropy-only detection
                                     "message": f"High entropy region detected (entropy: {entropy:.2f}) - "
                                     "possible encoded secret",
-                                    "context": f"{safe_context} offset:{i}" if safe_context else f"offset:{i}",
+                                    "context": f"{context} offset:{i}" if context else f"offset:{i}",
                                     "recommendation": "Review this region for base64/hex encoded secrets",
                                 },
                             ):
@@ -1563,8 +1586,12 @@ class SecretsDetector:
                         decoded = base64.b64decode(window, validate=True)
                         decoded_text = decoded.decode("utf-8", errors="ignore")
                         if len(decoded_text) > 10:
-                            # Check decoded content for secrets
-                            decoded_findings = self.scan_text(decoded_text, f"{context} (base64 decoded)")
+                            decoded_findings = self.scan_text(
+                                decoded_text,
+                                f"{context} (base64 decoded)",
+                                raw_data=decoded,
+                                window_edges=_base64_neighbors(data, i, i + window_size),
+                            )
                             if decoded_findings:
                                 findings.extend(decoded_findings)
                     except Exception as e:
@@ -1619,19 +1646,29 @@ class SecretsDetector:
         return is_binary
 
     def scan_text(
-        self, text: str, context: str = "", is_binary_source: bool = False, *, exact_text: bool = True
+        self,
+        text: str,
+        context: str = "",
+        is_binary_source: bool = False,
+        *,
+        exact_text: bool = True,
+        raw_data: bytes | None = None,
+        window_edges: tuple[bytes, bytes] = (b"", b""),
     ) -> list[dict[str, Any]]:
         """Scan text content for embedded secrets using regex patterns.
 
         Args:
             text: Text content to scan
             context: Context string for better error reporting
+            is_binary_source: Whether the input came from a binary artifact
+            exact_text: Whether decoding preserved the original text
+            raw_data: Original bytes for patterns requiring literal boundaries
+            window_edges: Bytes immediately before and after a decoded scan window
 
         Returns:
             List of detected secrets with details
         """
         findings: list[dict[str, Any]] = []
-        safe_context = self._redact_context(context)
 
         # Limit text size to prevent DoS
         max_text_size = 100 * 1024 * 1024  # 100MB text analysis limit
@@ -1644,11 +1681,24 @@ class SecretsDetector:
         partial_bearer = UUID_BEARER_AT_BOUNDARY.search(text) if exact_text and not complete_input else None
         if partial_bearer and not self._uuid_bearer_header_prefix(text, partial_bearer.start()):
             partial_bearer = None
+        literal_text: str | None = None
         for pattern, description in self._compiled_patterns:
+            match_text = text
+            if raw_data is not None and (prefixes := _BINARY_LITERAL_PREFIXES.get(pattern.pattern)):
+                if not any(prefix in raw_data for prefix in prefixes):
+                    continue
+                if literal_text is None:
+                    literal_text = _binary_literal_text(raw_data[:max_text_size])
+                match_text = literal_text
             group = 1 if pattern.groups else 0
-            for match in pattern.finditer(text):
+            for match in pattern.finditer(match_text):
                 secret_text = match.group(group)
                 position = match.start(group)
+                if match_text is literal_text and (
+                    (position == 0 and window_edges[0].isalnum())
+                    or (match.end() == len(match_text) and window_edges[1].isalnum())
+                ):
+                    continue
 
                 if description == BASIC_AUTH_SECRET_TYPE and pattern.pattern == BASIC_AUTH_PATTERN and match.lastindex:
                     # Validated headers also count in binary weights. The token locates
@@ -1704,6 +1754,11 @@ class SecretsDetector:
                             confidence_context = "Authorization"
                     confidence = self._calculate_confidence(secret_text, description, confidence_context)
 
+                    # The checksum confirms the address even in an ordinary README
+                    # or for a low-entropy public key such as the burn address.
+                    if description == "Nano Address" and pattern.pattern == NANO_ADDRESS_PATTERN:
+                        confidence = max(confidence, 0.6)
+
                     if self.require_high_confidence and confidence < 0.6:
                         continue
 
@@ -1727,7 +1782,7 @@ class SecretsDetector:
                         "pattern": pattern.pattern[:50] + "..." if len(pattern.pattern) > 50 else pattern.pattern,
                         "redacted_value": format_evidence_string(evidence),
                         "message": f"{description} detected (confidence: {confidence:.0%})",
-                        "context": f"{safe_context} pos:{position}" if safe_context else f"pos:{position}",
+                        "context": f"{context} pos:{position}" if context else f"pos:{position}",
                         "recommendation": f"Remove {description} from model data immediately"
                         if confidence >= 0.8
                         else f"Review and remove {description} if not intentional",

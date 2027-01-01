@@ -2,6 +2,7 @@
 
 import pickletools
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from io import BytesIO
 
@@ -74,6 +75,36 @@ class _DatasetPickleStream(BytesIO):
         if len(line) > limit:
             raise ValueError("Pickle text operand exceeds dataset probe limit")
         return line
+
+
+def pickle_literal_spans(data: bytes) -> Iterator[tuple[int, int]]:
+    """Yield byte ranges of complete string and bytes operands without loading objects.
+
+    A raw scan window can end mid-stream or include concatenated pickles. These
+    ranges establish literal boundaries only, never passive metadata ownership.
+    """
+    # Ordinary text can begin with a valid opcode (e.g. the C in Copyright).
+    # Without a protocol header require a complete pickle before trusting spans.
+    if not data.startswith((b"\x80\x02", b"\x80\x03", b"\x80\x04", b"\x80\x05")):
+        yield from _pickle_metadata(data)[0]
+        return
+    headers = {**_STRING_HEADERS, "SHORT_BINBYTES": 2, "BINBYTES": 5, "BINBYTES8": 9, "BYTEARRAY8": 9}
+    stream = _DatasetPickleStream(data[:_MAX_PICKLE_BYTES])
+    remaining = _MAX_PICKLE_OPS
+    try:
+        while stream.tell() < min(len(data), _MAX_PICKLE_BYTES):
+            for opcode, _, position in pickletools.genops(stream):
+                if position is None or not remaining:
+                    return
+                remaining -= 1
+                if opcode.name in headers:
+                    yield position + headers[opcode.name], stream.tell()
+                elif opcode.name == "UNICODE":
+                    yield position + 1, stream.tell() - 1
+                elif opcode.name == "STRING":
+                    yield position + 2, stream.tell() - 2
+    except (ValueError, IndexError, KeyError, UnicodeError, OverflowError):
+        return
 
 
 def _pickle_structure(data: bytes, *, literal_only: bool = False) -> tuple[_PickleValue, list[_PickleValue]] | None:

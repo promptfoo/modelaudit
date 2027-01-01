@@ -303,6 +303,7 @@ _SECRET_SCAN_SEEDS: tuple[bytes, ...] = (
     b"hooks.slack.com",
     b"mailgun",
     b"mongodb+srv://",
+    b"nano_",
     b"npm_",
     b"openai_api_key:",
     b"openai_api_key=",
@@ -329,6 +330,7 @@ _SECRET_SCAN_SEEDS: tuple[bytes, ...] = (
     b"token=",
     b"twilio",
     b"xox",
+    b"xrb_",
 )
 _NETWORK_SCAN_SEEDS: tuple[bytes, ...] = (
     b"://",

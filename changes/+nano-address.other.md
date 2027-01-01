@@ -1,1 +1,1 @@
-Detect Nano (XNO) receiving addresses as embedded secrets, validating their Blake2b checksum before reporting, and treat them like other public receiving addresses in README advisories.
+Detect checksum-verified Nano (XNO) addresses with either the `nano_` or `xrb_` prefix, including in pickle strings. Public addresses in README files are informational. Embedded secret findings preserve the original local context.

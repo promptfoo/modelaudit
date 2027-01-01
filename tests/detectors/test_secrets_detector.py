@@ -63,21 +63,34 @@ class TestSecretsDetector:
 
         assert detector.scan_text("normal model metadata") == []
 
-    def test_detect_nano_address_requires_valid_checksum(self):
+    def test_detect_nano_address_requires_valid_checksum(self) -> None:
         """Nano (XNO) receiving addresses are reported only when their Blake2b checksum matches."""
         detector = SecretsDetector()
         genesis = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
         legacy = "xrb_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
-        wrong_checksum = genesis[:-1] + "4"
+        burn = "nano_1111111111111111111111111111111111111111111111111111hifc8npp"
 
-        for address in (genesis, legacy):
-            findings = detector.scan_text(f"Donations (XNO): {address}", context="token-model/README.md")
+        for address in (genesis, legacy, burn):
+            findings = detector.scan_text(f"Donations (XNO): {address}", context="README.md")
             assert [(f["secret_type"], f["position"]) for f in findings if f["secret_type"] == "Nano Address"] == [
                 ("Nano Address", len("Donations (XNO): "))
             ]
 
-        findings = detector.scan_text(f"Donations (XNO): {wrong_checksum}", context="token-model/README.md")
-        assert not [f for f in findings if f["secret_type"] == "Nano Address"]
+            assert detector.scan_text(address, context=address)[0]["context"] == f"{address} pos:0"
+
+        for invalid in (genesis[:-1] + "4", genesis.replace("_3", "_5"), genesis.upper(), "x" + genesis, genesis + "x"):
+            assert not detector.scan_text(invalid, context="token-model/README.md")
+
+        assert not SecretsDetector({"whitelist": [genesis]}).scan_text(genesis)
+        assert not SecretsDetector({"min_secret_length": 66}).scan_text(genesis)
+
+    @pytest.mark.parametrize("protocol", [3, 4, 5])
+    def test_nano_bytes_have_exact_boundaries(self, protocol: int) -> None:
+        address = b"nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
+        for data in (pickle.dumps({"donate": address}, protocol=protocol), b"\xff" + address + b"\xff"):
+            [finding] = SecretsDetector().scan_bytes(data)
+            assert finding["secret_type"] == "Nano Address"
+            assert finding["position"] == data.index(address)
 
     def test_detect_aws_keys(self):
         """Test detection of AWS access keys."""
@@ -1417,8 +1430,8 @@ class TestSecretsDetector:
         assert any("OpenAI" in f["secret_type"] for f in findings)
         assert any("MongoDB" in f["secret_type"] for f in findings)
 
-    def test_scan_dict_redacts_secret_keys_from_context(self) -> None:
-        """Keep normalized contexts stable for suppression and finding grouping."""
+    def test_scan_dict_preserves_secret_keys_in_context(self) -> None:
+        """Detector patterns must not rewrite raw local finding locations."""
         detector = SecretsDetector()
         raw_key = "sk-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ12"
         nested_password = "super_secret_password_123"
@@ -1430,8 +1443,7 @@ class TestSecretsDetector:
         serialized = json.dumps(findings, sort_keys=True)
         assert raw_key in serialized
         assert nested_password in serialized
-        assert all(raw_key not in finding["context"] for finding in findings)
-        assert "<redacted-secret>" in serialized
+        assert all(raw_key in finding["context"] for finding in findings)
 
     def test_scan_dict_preserves_secret_values_in_serialized_findings(self) -> None:
         """Detected secret values are retained in the legacy output field."""

@@ -1073,14 +1073,15 @@ def test_readme_bitcoin_addresses_require_a_valid_base58check_payload(tmp_path: 
 def test_public_receiving_addresses_in_readme(
     tmp_path: Path, filename: str, prefix: str, expected_severity: IssueSeverity, newline: str
 ) -> None:
-    # The ordinary detector emits all three address types in this model context.
+    # The ordinary detector emits all four address types in this model context.
     directory = tmp_path / "token-model"
     directory.mkdir()
     path = directory / filename
     btc = "31hb9kC72UasjkEZGKWfR4nKWsQmqGB7FA"
     eth = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
     ltc = "LKDyUEtTR1HXamkiEphisSiBJu6o3ZPE34"
-    content = f"{prefix}# Donations\nBitcoin: {btc}\nEthereum: {eth}\nLitecoin: {ltc}\nBitcoin: {btc}\n"
+    xno = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
+    content = f"{prefix}# Donations\nBitcoin: {btc}\nEthereum: {eth}\nLitecoin: {ltc}\nNano: {xno}\nBitcoin: {btc}\n"
     payload = content.replace("\n", newline).encode()
     path.write_bytes(payload)
 
@@ -1091,6 +1092,7 @@ def test_public_receiving_addresses_in_readme(
         ("Bitcoin Address", payload.rindex(btc.encode())),
         ("Ethereum Address", payload.index(eth.encode())),
         ("Litecoin Address", payload.index(ltc.encode())),
+        ("Nano Address", payload.index(xno.encode())),
     }
     for issue in aggregate.issues:
         assert issue.severity == expected_severity
@@ -1100,9 +1102,7 @@ def test_public_receiving_addresses_in_readme(
 
 
 def test_nano_receiving_address_in_readme_is_informational(tmp_path: Path) -> None:
-    directory = tmp_path / "token-model"
-    directory.mkdir()
-    path = directory / "README.md"
+    path = tmp_path / "README.md"
     xno = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
     payload = f"# Donations\nNano: {xno}\n".encode()
     path.write_bytes(payload)
