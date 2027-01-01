@@ -92,6 +92,13 @@ class TestSecretsDetector:
             assert finding["secret_type"] == "Nano Address"
             assert finding["position"] == data.index(address)
 
+    def test_nano_address_in_plaintext_after_pickle_stop(self) -> None:
+        address = b"nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
+        data = pickle.dumps(None, protocol=4) + b"Copyright".ljust(90) + address + b"\n"
+        [finding] = SecretsDetector().scan_bytes(data)
+        assert finding["position"] == data.index(address)
+        assert finding["redacted_value"] == address.decode()
+
     def test_nano_length_byte_inside_pickle_text_is_not_a_literal_header(self) -> None:
         address = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
         # "A" has ordinal 65, the same as the encoded address length.

@@ -85,11 +85,6 @@ def pickle_literal_spans(data: bytes) -> Iterator[tuple[int, int]]:
     A raw scan window can end mid-stream or include concatenated pickles. These
     ranges establish literal boundaries only, never passive metadata ownership.
     """
-    # Ordinary text can begin with a valid opcode (e.g. the C in Copyright).
-    # Without a protocol header require a complete pickle before trusting spans.
-    if not data.startswith((b"\x80\x02", b"\x80\x03", b"\x80\x04", b"\x80\x05")):
-        yield from _pickle_metadata(data)[0]
-        return
     headers = {**_STRING_HEADERS, "SHORT_BINBYTES": 2, "BINBYTES": 5, "BINBYTES8": 9, "BYTEARRAY8": 9}
     # Walk framing only. Unlike the metadata stack analysis, this needs no
     # decoded objects or per-opcode state. Every step consumes at least one
@@ -97,7 +92,16 @@ def pickle_literal_spans(data: bytes) -> Iterator[tuple[int, int]]:
     sample = data[:_MAX_PICKLE_BYTES]
     stream = BytesIO(sample)
     position = 0
+    at_stream_start = True
     while position < len(sample):
+        # After STOP the next bytes may be ordinary text (e.g. "Copyright"
+        # starts with SHORT_BINBYTES). Require a fresh protocol header or a
+        # complete protocol 0/1 pickle before framing another segment.
+        if at_stream_start and not sample.startswith((b"\x80\x02", b"\x80\x03", b"\x80\x04", b"\x80\x05"), position):
+            if len(data) <= _MAX_PICKLE_BYTES:
+                for start, stop in _pickle_metadata(data[position:])[0]:
+                    yield position + start, position + stop
+            return
         opcode = _PICKLE_OPCODE_BY_BYTE.get(sample[position])
         if opcode is None:
             return
@@ -112,6 +116,7 @@ def pickle_literal_spans(data: bytes) -> Iterator[tuple[int, int]]:
             yield position + 1, end - 1
         elif opcode.name == "STRING" and end >= position + 4:
             yield position + 2, end - 2
+        at_stream_start = opcode.name == "STOP"
         position = end
 
 
