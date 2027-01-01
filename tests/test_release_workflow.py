@@ -1262,7 +1262,7 @@ def test_release_workflow_recovers_root_provenance_without_republishing() -> Non
     assert "member_file.read(member.size + 1) != expected_content" in verify_run
 
     attest_step = _step_by_name(steps, "Generate recovery integrity attestation")
-    assert attest_step["uses"] == "actions/attest@59d89421af93a897026c735860bf21b6eb4f7b26"
+    assert attest_step["uses"] == "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"
     assert attest_step["with"]["subject-path"] == (
         "dist/modelaudit-${{ needs.release-please.outputs.version }}-py3-none-any.whl\n"
         "dist/modelaudit-${{ needs.release-please.outputs.version }}.tar.gz\n"
