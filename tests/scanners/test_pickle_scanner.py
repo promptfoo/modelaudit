@@ -517,6 +517,28 @@ def test_scan_safe_pickle_uses_rust_engine_and_preserves_integrity_metadata(tmp_
     assert not [issue for issue in result.issues if issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}]
 
 
+def test_numpy_model_pickle_preserves_dangerous_globals(tmp_path: Path) -> None:
+    np = pytest.importorskip("numpy")
+    model = {
+        "coef_": np.zeros((3, 4), dtype="float64"),
+        "intercept_": np.ones(3, dtype="float32"),
+        "classes_": np.array([0, 1, 2]),
+    }
+    path = tmp_path / "numpy_model.pkl"
+    path.write_bytes(pickle.dumps(model, protocol=4))
+    clean = scan_model_directory_or_file(str(path), cache_scan_results=False)
+    assert determine_exit_code(clean) == 0
+    assert not any(issue.rule_code == "NON_ALLOWLISTED_GLOBAL" for issue in clean.issues)
+
+    path.write_bytes(pickle.dumps({**model, "unsafe": eval}, protocol=4))
+    mixed = scan_model_directory_or_file(str(path), cache_scan_results=False)
+    assert determine_exit_code(mixed) == 1
+    assert any(
+        issue.severity == IssueSeverity.CRITICAL and issue.details.get("import_reference") == "builtins.eval"
+        for issue in mixed.issues
+    )
+
+
 def test_scan_directory_reports_operational_error_without_critical_issue(tmp_path: Path) -> None:
     result = PickleScanner().scan(str(tmp_path))
 

@@ -5869,8 +5869,13 @@ def _ordinary_checkpoint_positions(
         position = _optional_int(finding.details.get("position"))
         if reference not in supported or position is None or position < 0:
             continue
-        header = f"c{module}\n{name}\n".encode()
-        if not payload.startswith(header, position):
+        numpy_constructor = reference in _NUMPY_RECONSTRUCT_REFERENCES | _NUMPY_DTYPE_REFERENCES
+        # STACK_GLOBAL takes its names from the stack (possibly via the memo).
+        # Only the NumPy replay validates those operands and the reduction arguments.
+        if finding.details.get("opcode") == "STACK_GLOBAL":
+            if not (numpy_constructor and safe_numpy and payload.startswith(b"\x93", position)):
+                continue
+        elif not payload.startswith(f"c{module}\n{name}\n".encode(), position):
             continue
         invocations = calls.get(position, [])
         if not invocations or any((item.get("module"), item.get("name")) != reference for item in invocations):
@@ -5887,8 +5892,12 @@ def _ordinary_checkpoint_positions(
         if not trusted:
             continue
         shape = [(item.get("opcode"), item.get("positional_arg_count")) for item in invocations]
-        if reference in _NUMPY_RECONSTRUCT_REFERENCES | _NUMPY_DTYPE_REFERENCES:
-            ordinary = safe_numpy
+        if numpy_constructor:
+            ordinary = (
+                safe_numpy
+                and ("REDUCE", 3) in shape
+                and all(item in {("REDUCE", 3), ("BUILD", None)} for item in shape)
+            )
         elif reference == ("_codecs", "encode"):
             ordinary = all(item == ("REDUCE", 2) for item in shape)
         elif reference == ("torch._utils", "_rebuild_tensor_v2"):
@@ -6199,16 +6208,15 @@ def _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload: bytes | 
                 elif opcode_name in {"LIST", "DICT", "TUPLE"}:
                     items = pop_marked_items()
                     if items is None:
-                        stack.append(_ABSTRACT_UNKNOWN)
-                    elif opcode_name == "DICT":
+                        return False
+                    if opcode_name == "DICT":
                         stack.append(_abstract_dict_from_items(items, keys_budget))
                     else:
                         stack.append(tuple(items) if opcode_name == "TUPLE" else items)
                 elif opcode_name in {"TUPLE1", "TUPLE2", "TUPLE3"}:
                     tuple_size = int(opcode_name[-1])
                     if len(stack) < tuple_size:
-                        stack.append(_ABSTRACT_UNKNOWN)
-                        continue
+                        return False
                     items = stack[-tuple_size:]
                     del stack[-tuple_size:]
                     stack.append(tuple(items))
@@ -6217,7 +6225,7 @@ def _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload: bytes | 
                     if items is not None and stack and isinstance(stack[-1], list):
                         stack[-1].extend(items)
                     else:
-                        stack.append(_ABSTRACT_UNKNOWN)
+                        return False
                 elif opcode_name == "SETITEM":
                     value = pop_value()
                     key = pop_value()
@@ -6225,13 +6233,13 @@ def _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload: bytes | 
                         keys_budget.check(key, target=stack[-1])
                         stack[-1][key] = value
                     else:
-                        stack.append(_ABSTRACT_UNKNOWN)
+                        return False
                 elif opcode_name == "SETITEMS":
                     items = pop_marked_items()
                     if items is not None and stack and isinstance(stack[-1], dict):
                         _abstract_dict_from_items(items, keys_budget, target=stack[-1])
                     else:
-                        stack.append(_ABSTRACT_UNKNOWN)
+                        return False
                 elif opcode_name in {"BINPUT", "LONG_BINPUT", "PUT", "MEMOIZE"}:
                     key = len(memo) if opcode_name == "MEMOIZE" else _proof_memo_index(arg)
                     if not stack:
@@ -6278,7 +6286,8 @@ def _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload: bytes | 
                 elif opcode_name == "DUP":
                     stack.append(stack[-1] if stack else _ABSTRACT_UNKNOWN)
                 else:
-                    stack.append(_ABSTRACT_UNKNOWN)
+                    # Guessing the stack effect could hide a later NumPy call from REDUCE validation.
+                    return False
             else:
                 return False
     except Exception:
