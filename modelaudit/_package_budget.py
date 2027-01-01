@@ -19,12 +19,19 @@ class PeerRisk(Enum):
     CALLBACK = auto()
     LOOKUP = auto()
     CONTAINER = auto()
+    LAZY = auto()
+    KEY = auto()
     PROPERTY = auto()
 
 
+CALLBACK_BUILTINS = {
+    **dict.fromkeys(("map", "filter"), PeerRisk.LAZY),
+    **dict.fromkeys(("min", "max", "sorted"), PeerRisk.KEY),
+}
 PEER_HELPERS = {
     "getattr": PeerRisk.LOOKUP,
     "property": PeerRisk.PROPERTY,
+    **CALLBACK_BUILTINS,
     **dict.fromkeys(("list", "tuple", "set", "dict"), PeerRisk.CONTAINER),
 }
 
@@ -33,6 +40,8 @@ PEER_HELPERS = {
 class PeerUses:
     """Local evidence for matching imported helpers, collected before aliases change."""
 
+    replaced: ast.alias | None = None
+    keys: dict[ast.Call, set[str]] = field(default_factory=dict)
     getters: set[ast.Call] = field(default_factory=set)
     risks: set[tuple[ast.expr, PeerRisk]] = field(default_factory=set)
     exposed_method: bool = False
@@ -143,25 +152,24 @@ class PackageImports:
                     uses.risks.add((stmt.func, PeerRisk.PROPERTY))
                 elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     uses.risks.update((d, PeerRisk.PROPERTY) for d in stmt.decorator_list)
-            if isinstance(stmt, (ast.Attribute, ast.Call)):
-                match stmt:
-                    case ast.Attribute(value=obj, attr=attr, ctx=ast.Load()):
-                        pass
-                    case ast.Call(func=func, args=[obj, ast.Constant(value=str() as attr), *_]) if (
-                        stmt in uses.getters or (isinstance(func, ast.Name) and func.id == "getattr")
-                    ):
-                        pass
-                    case ast.Call(func=func, args=[obj, ast.Constant(value=str() as attr), *_]):
-                        # If both operands are imported, delay the attribute
-                        # read until the callee resolves to the real getattr.
-                        if (getter := reference(func)) and (owner := reference(obj)):
-                            attributes[stmt] = result = _Slot(read=True)
-                            getter.lookups.append((owner, _Slot(attributes={attr: result})))
-                        continue
-                    case _:
-                        continue
-                if owner := reference(obj):
-                    attributes[stmt] = owner.attributes.setdefault(attr, _Slot(read=True))
+            if isinstance(stmt, ast.Attribute) and isinstance(stmt.ctx, ast.Load):
+                if owner := reference(stmt.value):
+                    attributes[stmt] = owner.attributes.setdefault(stmt.attr, _Slot(read=True))
+            elif isinstance(stmt, ast.Call) and len(stmt.args) >= 2:
+                key = stmt.args[1]
+                keys = (
+                    {key.value} if isinstance(key, ast.Constant) and isinstance(key.value, str) else uses.keys.get(stmt)
+                )
+                if not keys or not (owner := reference(stmt.args[0])):
+                    continue
+                attributes[stmt] = result = _Slot(read=True)
+                projection = _Slot(attributes=dict.fromkeys(keys, result))
+                if stmt in uses.getters or (isinstance(stmt.func, ast.Name) and stmt.func.id == "getattr"):
+                    if not connect(owner, projection):
+                        return False
+                elif getter := reference(stmt.func):
+                    # Delay the read until the imported callee resolves to getattr.
+                    getter.lookups.append((owner, projection))
             elif isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
                 if stmt.value is None or (source := reference(stmt.value)) is None:
                     continue
@@ -201,7 +209,11 @@ class PackageImports:
                         source = _Slot(values={alias.name if alias.asname else name})
                     else:
                         source = symbol(module, alias.name)
-                    if not alias_to(source, name, exported):
+                    if alias is uses.replaced:
+                        # A cyclic importer can still see the initial export.
+                        if not connect(source, symbol(absolute, name)):
+                            return False
+                    elif not alias_to(source, name, exported):
                         return False
 
         for callee, risk in uses.risks:
