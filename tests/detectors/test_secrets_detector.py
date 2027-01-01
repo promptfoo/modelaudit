@@ -133,6 +133,15 @@ class TestSecretsDetector:
         for invalid in (_HF_TOKEN[:-1], _HF_TOKEN + "5"):
             _assert_binary_credentials(pickle.dumps({"credential": invalid}, protocol))
 
+    def test_protocol_zero_escaped_separators_preserve_hf_offsets(self) -> None:
+        _assert_binary_credentials(pickle.dumps("\n" + _HF_TOKEN, 0), _HF_TOKEN)
+        _assert_binary_credentials(pickle.dumps(["\U0001f996" + _HF_TOKEN], 0), _HF_TOKEN)
+        _assert_binary_credentials(pickle.dumps(r"\u000a" + _HF_TOKEN, 0))
+        _assert_binary_credentials(b"V\\u0041" + _HF_TOKEN.encode() + b"\n.")
+        _assert_binary_credentials(b"V\\u000a" + _HF_TOKEN.encode() + b"\\u0041\n.")
+        _assert_binary_credentials(b"V\\u005f" + _HF_TOKEN.encode() + b"\\u005f\n.", _HF_TOKEN)
+        _assert_binary_credentials(b"\x80\x04CV" + (rb"\u000a" + _HF_TOKEN.encode()).ljust(86) + b"\n")
+
     def test_base64_window_cannot_join_or_truncate_hf_tokens(self) -> None:
         token = _HF_TOKEN.encode()
         complete = b"field_name=" + token
