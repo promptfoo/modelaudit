@@ -32,6 +32,7 @@ import unicodedata
 from collections import Counter
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass, field, replace
+from math import isfinite
 from pathlib import Path, PureWindowsPath
 from typing import Any, TypedDict, TypeGuard, cast
 
@@ -4345,7 +4346,7 @@ def _json_metadata(value: Any) -> Any:
         return {key: _json_metadata(item) for key, item in value.items()}
     if isinstance(value, list | tuple):
         return [_json_metadata(item) for item in value]
-    return None if isinstance(value, float) and not math.isfinite(value) else value
+    return None if isinstance(value, float) and not isfinite(value) else value
 
 
 def _format_metadata_table(metadata: dict[str, Any], table_limit: int = 10) -> str:
