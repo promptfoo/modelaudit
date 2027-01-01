@@ -626,8 +626,8 @@ jobs:
     timeout-minutes: 20
     strategy:
       matrix:
-        # Exercise NumPy 2.4 on Python 3.11 and NumPy 2.5 on newer interpreters.
-        python-version: ${{ github.event_name == 'pull_request' && fromJSON('["3.11","3.12"]') || fromJSON('["3.11","3.12","3.13"]') }}
+        # Test one interpreter per NumPy minor on PRs and every supported interpreter on integration runs.
+        python-version: ${{ github.event_name == 'pull_request' && fromJSON('["3.11","3.12","3.14"]') || fromJSON('["3.11","3.12","3.13","3.14","3.15"]') }}
     steps:
       - *checkout-repo
 
@@ -638,11 +638,7 @@ jobs:
       - *install-rust-toolchain
 
       - name: Install dependencies
-        run: |
-          # Dependencies are automatically version-matched based on Python version
-          # Python 3.11: NumPy 2.4.x
-          # Python 3.12+: NumPy 2.5.x
-          uv sync --extra all-ci
+        run: uv sync --locked --extra all-ci
 
       - name: Check NumPy version
         run: |
@@ -653,11 +649,13 @@ jobs:
 
           version = tuple(int(part) for part in numpy.__version__.split(".")[:2])
           expected = {
-              (3, 11): (2, 4) <= version < (2, 5),
-              (3, 12): (2, 5) <= version < (2, 6),
-              (3, 13): (2, 5) <= version < (2, 6),
+              (3, 11): (2, 4),
+              (3, 12): (2, 5),
+              (3, 13): (2, 5),
+              (3, 14): (2, 6),
+              (3, 15): (2, 6),
           }[sys.version_info[:2]]
-          assert expected, f"unexpected NumPy {numpy.__version__} on Python {sys.version_info[:2]}"
+          assert version == expected, f"unexpected NumPy {numpy.__version__} on Python {sys.version_info[:2]}"
           print(f"NumPy version: {numpy.__version__}")
           PY
 

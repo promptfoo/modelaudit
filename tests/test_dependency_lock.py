@@ -28,7 +28,8 @@ MLFLOW_SQL_STORAGE_REQUIREMENTS = ("sqlalchemy>=2.0.49", "alembic>=1.18.4")
 PATCHED_SQLPARSE_REQUIREMENT = "sqlparse>=0.6.0"
 NUMPY_REQUIREMENTS = {
     "numpy>=2.4.3,<2.5; python_version == '3.11'",
-    "numpy>=2.5,<2.6; python_version >= '3.12'",
+    "numpy>=2.5,<2.6; python_version >= '3.12' and python_version < '3.14'",
+    "numpy>=2.6,<2.7; python_version >= '3.14'",
 }
 XGBOOST_REQUIREMENTS = {
     "xgboost>=3.2,<3.3; python_version < '3.12'",
@@ -176,6 +177,23 @@ def test_numpy_requirements_follow_supported_python_versions() -> None:
 
     root_requirements = {requirement for requirement in project["dependencies"] if requirement.startswith("numpy")}
     assert root_requirements == NUMPY_REQUIREMENTS
+
+
+@pytest.mark.parametrize(
+    ("current", "allowed"),
+    [(">=2.4.3,<2.5", ["<2.5"]), (">=2.5,<2.6", ["<2.6"]), (">=2.6,<2.7", [])],
+)
+def test_renovate_preserves_numpy_compatibility_bounds(current: str, allowed: list[str]) -> None:
+    config = json.loads(RENOVATE_CONFIG.read_text(encoding="utf-8"))
+    matching = [
+        rule["allowedVersions"]
+        for rule in config["packageRules"]
+        if "numpy" in rule.get("matchPackageNames", [])
+        and "pep621" in rule["matchManagers"]
+        and "pyproject.toml" in rule["matchFileNames"]
+        and re.search(rule["matchCurrentValue"].strip("/"), current)
+    ]
+    assert matching == allowed
 
 
 def test_native_xgboost_is_only_installed_for_ci_fixtures() -> None:
