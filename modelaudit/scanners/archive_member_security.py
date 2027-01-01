@@ -6123,6 +6123,7 @@ def scan_archive_member_for_known_risks(
     archive_kind: str,
     archive_path: str,
     member_name: str,
+    analysis_name: str | None = None,
     tmp_path: str | None,
     total_size: int,
     result: ScanResult,
@@ -6132,7 +6133,6 @@ def scan_archive_member_for_known_risks(
     analyze_python_source: bool = True,
     analyze_executable_content: bool = True,
     sniff_python_source: bool = False,
-    analysis_name: str | None = None,
 ) -> None:
     """Inspect generic archive members that nested dispatch would otherwise ignore.
 
