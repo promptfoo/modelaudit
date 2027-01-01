@@ -50,6 +50,9 @@ OPENAI_PROJECT_KEY_PATTERN = r"(?a:sk-proj-[a-zA-Z0-9_-]{48,256})"
 _BINARY_LITERAL_PREFIXES[HUGGING_FACE_TOKEN_PATTERN] = (b"hf_",)
 _BINARY_LITERAL_PREFIXES[OPENAI_PROJECT_KEY_PATTERN] = (b"sk-", b"Sk-", b"sK-", b"SK-")
 BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+NANO_ADDRESS_PATTERN = r"(?a-i:\b(?:nano|xrb)_[13][13-9a-km-uw-z]{59}\b)"
+_NANO_TO_BASE32 = str.maketrans("13456789abcdefghijkmnopqrstuwxyz", "0123456789abcdefghijklmnopqrstuv")
+_BINARY_LITERAL_PREFIXES[NANO_ADDRESS_PATTERN] = (b"nano_", b"xrb_")
 
 
 def _is_mainnet_bitcoin_address(address: str) -> bool:
@@ -67,6 +70,13 @@ def _is_mainnet_bitcoin_address(address: str) -> bool:
         return False
     checksum = hashlib.sha256(hashlib.sha256(decoded[:-4]).digest()).digest()[:4]
     return decoded[-4:] == checksum
+
+
+def _nano_checksum_matches(address: str) -> bool:
+    # The pattern restricts the first base32 digit to 0 or 1, leaving 37 bytes after padding.
+    payload = address.partition("_")[2].translate(_NANO_TO_BASE32)
+    decoded = int(payload, 32).to_bytes(37, "big")
+    return hashlib.blake2b(decoded[:32], digest_size=5).digest()[::-1] == decoded[32:]
 
 
 # High-priority secret patterns with descriptions
@@ -129,6 +139,7 @@ SECRET_PATTERNS: list[tuple[str, str]] = [
     (BITCOIN_ADDRESS_PATTERN, "Bitcoin Address"),
     (r"\b0x[a-fA-F0-9]{40}\b", "Ethereum Address"),
     (r"\b[LM][a-km-zA-HJ-NP-Z1-9]{26,33}\b", "Litecoin Address"),
+    (NANO_ADDRESS_PATTERN, "Nano Address"),
     (r"seed\s+phrase[:=]\s*['\"]([a-z\s]{20,})['\"]", "Crypto Seed Phrase"),
     # Other Services
     (r"twilio_[a-zA-Z_]+\s*=\s*['\"]?([a-zA-Z0-9]{32})['\"]?", "Twilio Key"),
@@ -1691,6 +1702,17 @@ class SecretsDetector:
                     )
                 else:
                     evidence = secret_text
+                    is_nano = description == "Nano Address" and pattern.pattern == NANO_ADDRESS_PATTERN
+                    if is_nano:
+                        end = match.end()
+                        if raw_data and raw_data.startswith(b"\\", end) and match_text.startswith(("\0", "\1"), end):
+                            continue
+                        if end == len(match_text) and (
+                            not complete_input or (raw_data is not None and len(raw_data) > max_text_size)
+                        ):
+                            continue
+                        if not _nano_checksum_matches(secret_text):
+                            continue
                     if (
                         description == "Bitcoin Address"
                         and pattern.pattern == BITCOIN_ADDRESS_PATTERN
@@ -1733,6 +1755,10 @@ class SecretsDetector:
                                 continue
                             confidence_context = "Authorization"
                     confidence = self._calculate_confidence(secret_text, description, confidence_context)
+
+                    # A valid checksum also confirms low-entropy keys like the Nano burn address.
+                    if is_nano:
+                        confidence = max(confidence, 0.6)
 
                     if self.require_high_confidence and confidence < 0.6:
                         continue

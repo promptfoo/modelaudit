@@ -768,6 +768,33 @@ def test_pickle_raw_network_detector_exception_marks_scan_inconclusive(
     )
 
 
+@pytest.mark.parametrize("protocol", [2, 4])
+@pytest.mark.parametrize("prefix", ["nano_", "xrb_"])
+def test_pickle_nano_address_requires_valid_checksum(tmp_path: Path, protocol: int, prefix: str) -> None:
+    address = prefix + "3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
+    path = tmp_path / "metadata.pkl"
+    for value in (address, address[:-1] + "4", " " + address, " " + address + "x"):
+        data = pickle.dumps({"donate": value}, protocol=protocol)
+        path.write_bytes(data)
+        # Cut both space-prefixed values after the address. Only a complete operand proves its boundary.
+        limit = data.index(address.encode()) + len(address) if value.startswith(" ") else len(data)
+        result = PickleScanner({"pickle_expensive_raw_scan_limit_bytes": limit}).scan(str(path))
+        matches = [i.details for i in result.issues if i.details.get("secret_type") == "Nano Address"]
+        assert [(f["redacted_value"], f["position"]) for f in matches] == (
+            [(address, data.index(address.encode()))] if value.strip() == address else []
+        )
+
+
+@pytest.mark.parametrize("size", [None, -1])
+@pytest.mark.parametrize("stream", [io.BytesIO, NonSeekableBytesIO])
+def test_pickle_unknown_size_nano_requires_eof(size: int | None, stream: type[io.BytesIO]) -> None:
+    data = b"N.\nnano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
+    for suffix in (b"", b"x"):
+        scanner = PickleScanner({"pickle_expensive_raw_scan_limit_bytes": len(data)})
+        result = scanner.scan_stream(stream(data + suffix), size, source="unknown.pkl")
+        assert any(i.details.get("secret_type") == "Nano Address" for i in result.issues) == (not suffix)
+
+
 def test_expensive_raw_prefilters_skip_plain_key_substrings(tmp_path: Path) -> None:
     path = tmp_path / "plain-key.pkl"
     path.write_bytes(pickle.dumps({"key": "value"}, protocol=4))

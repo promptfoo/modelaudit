@@ -1088,14 +1088,15 @@ def test_readme_bitcoin_addresses_require_a_valid_base58check_payload(tmp_path: 
 def test_public_receiving_addresses_in_readme(
     tmp_path: Path, filename: str, prefix: str, expected_severity: IssueSeverity, newline: str
 ) -> None:
-    # The ordinary detector emits all three address types in this model context.
+    # The token-model path gives the other addresses enough confidence to be reported.
     directory = tmp_path / "token-model"
     directory.mkdir()
     path = directory / filename
     btc = "31hb9kC72UasjkEZGKWfR4nKWsQmqGB7FA"
     eth = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
     ltc = "LKDyUEtTR1HXamkiEphisSiBJu6o3ZPE34"
-    content = f"{prefix}# Donations\nBitcoin: {btc}\nEthereum: {eth}\nLitecoin: {ltc}\nBitcoin: {btc}\n"
+    xno = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
+    content = f"{prefix}# Donations\nBitcoin: {btc}\nEthereum: {eth}\nLitecoin: {ltc}\nNano: {xno}\nBitcoin: {btc}\n"
     payload = content.replace("\n", newline).encode()
     path.write_bytes(payload)
 
@@ -1106,12 +1107,26 @@ def test_public_receiving_addresses_in_readme(
         ("Bitcoin Address", payload.rindex(btc.encode())),
         ("Ethereum Address", payload.index(eth.encode())),
         ("Litecoin Address", payload.index(ltc.encode())),
+        ("Nano Address", payload.index(xno.encode())),
     }
     for issue in aggregate.issues:
         assert issue.severity == expected_severity
         assert issue.details["severity"] == "WARNING"
         assert bool(issue.details.get("readme_severity_adjusted")) == (expected_severity == IssueSeverity.INFO)
     assert determine_exit_code(aggregate) == (0 if expected_severity == IssueSeverity.INFO else 1)
+
+
+def test_nano_receiving_address_in_readme_is_informational(tmp_path: Path) -> None:
+    path = tmp_path / "README.md"
+    xno = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
+    path.write_bytes(f"# Donations\nNano: {xno}\n".encode())
+    aggregate = scan_model_directory_or_file(str(path), cache_enabled=False)
+    [issue] = aggregate.issues
+    assert issue.details["secret_type"] == "Nano Address"
+    assert issue.details["position"] == len("# Donations\nNano: ")
+    assert issue.severity == IssueSeverity.INFO
+    assert issue.details["readme_severity_adjusted"] is True
+    assert determine_exit_code(aggregate) == 0
 
 
 def test_receiving_address_as_a_password_and_seed_phrase_stay_actionable(tmp_path: Path) -> None:

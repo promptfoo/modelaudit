@@ -15,6 +15,8 @@ from modelaudit.detectors.secrets import (
 )
 from modelaudit.scanners.pickle_scanner import PickleScanner
 
+_NANO_GENESIS = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
+_XRB_GENESIS = _NANO_GENESIS.replace("nano_", "xrb_")
 _UUID_V4 = "8bf64a2c-4ac8-43e1-8a4b-8cf49df0850a"
 _UUID_V1 = "550e8400-e29b-11d4-a716-446655440000"
 _HF_TOKEN = "hf_" + "aB3dE6gH9k" * 3 + "Lm4N"
@@ -72,6 +74,79 @@ class TestSecretsDetector:
         detector = SecretsDetector()
 
         assert detector.scan_text("normal model metadata") == []
+
+    def test_detect_nano_address_requires_valid_checksum(self) -> None:
+        detector = SecretsDetector()
+        genesis = _NANO_GENESIS
+        burn = "nano_" + "1" * 52 + "hifc8npp"
+        for address in (genesis, _XRB_GENESIS, burn):
+            [finding] = detector.scan_text(f"Donations (XNO): {address}", context=address)
+            assert finding["secret_type"] == "Nano Address"
+            assert finding["position"] == len("Donations (XNO): ")
+            assert finding["context"] == f"{address} pos:{finding['position']}"
+
+        for invalid in (genesis[:-1] + "4", genesis.replace("_3", "_5"), genesis.upper(), "x" + genesis, genesis + "x"):
+            assert not detector.scan_text(invalid, context="token-model/README.md")
+
+        assert not SecretsDetector({"whitelist": [genesis]}).scan_text(genesis)
+        assert not SecretsDetector({"min_secret_length": 66}).scan_text(genesis)
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            b"S'\\n" + _NANO_GENESIS.encode() + b"\\\\x41'\n.",
+            rb"V\\\u000a" + _NANO_GENESIS.encode() + b"\n.",
+            pickle.dumps("\n" + _NANO_GENESIS, 0),
+            pickle.dumps(["€" + _NANO_GENESIS], 0),
+            *(pickle.dumps({"donate": _NANO_GENESIS.encode()}, protocol=p) for p in (3, 4, 5)),
+            b"\xff" + _NANO_GENESIS.encode() + b"\xff",
+            pickle.dumps(None, protocol=4) + b"Copyright".ljust(90) + _NANO_GENESIS.encode() + b"\n",
+        ],
+        ids=["quoted", "odd", "newline", "unicode", "protocol3", "protocol4", "protocol5", "non-utf8", "post-stop"],
+    )
+    def test_nano_bytes_have_exact_boundaries(self, data: bytes) -> None:
+        [finding] = SecretsDetector().scan_bytes(data)
+        assert finding["secret_type"] == "Nano Address"
+        assert finding["position"] == data.index(_NANO_GENESIS.encode())
+        assert finding["redacted_value"] == _NANO_GENESIS
+
+    def test_nano_legacy_framing_skips_metadata_ownership(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def reject_ownership(*_args: object) -> None:
+            raise AssertionError("Framing should not classify memoized values")
+
+        monkeypatch.setattr("modelaudit.detectors._metadata._add_items", reject_ownership)
+        data = pickle.dumps(({"docs": _NANO_GENESIS}, {"docs": _NANO_GENESIS}), protocol=1)
+        [finding] = SecretsDetector().scan_bytes(data)
+        assert finding["position"] == data.index(_NANO_GENESIS.encode())
+        # A dictionary with a dangling key cannot prove literal boundaries.
+        assert not SecretsDetector().scan_bytes(b"(UA" + _NANO_GENESIS.encode() + b"d.")
+
+    def test_nano_payload_bytes_do_not_make_boundaries(self) -> None:
+        # A and @ can be payload bytes even though they match the encoded address lengths.
+        data = pickle.dumps(["A" + _NANO_GENESIS, "A" + _NANO_GENESIS + "Z", b"@" + _XRB_GENESIS.encode() + b"Z"])
+        assert not SecretsDetector().scan_bytes(data)
+        address = _NANO_GENESIS.encode()
+        # The ASCII V in this truncated stream is a byte length, not UNICODE.
+        assert not SecretsDetector().scan_bytes(b"\x80\x04CV" + (rb"\u000a" + address).ljust(86) + b"\n")
+        for prefix in (rb"\u000a", rb"V\u0041", rb"V\\u000a", rb"V\u000g", rb"V\U00110000"):
+            assert not SecretsDetector().scan_bytes(prefix + address + b"\n.")
+        for suffix in (rb"\u0041", rb"\u005f"):
+            assert not SecretsDetector().scan_bytes(rb"V\u000a" + address + suffix + b"\n.")
+        for suffix in (rb"\x41", rb"\101"):
+            assert not SecretsDetector().scan_bytes(b"S'" + address + suffix + b"'\n.")
+
+    @pytest.mark.parametrize("protocol", [0, 1, 4])
+    @pytest.mark.parametrize("padding", [0, 100_000])
+    def test_nano_concatenated_pickles_across_opcode_budget(self, protocol: int, padding: int) -> None:
+        address = _NANO_GENESIS
+        data = pickle.dumps([0] * padding + [address, address.encode(), address[:-1] + "4"], protocol=protocol)
+        data += pickle.dumps([_XRB_GENESIS], protocol=4)
+        findings = SecretsDetector().scan_bytes(data)
+        assert [(f["secret_type"], f["position"], f["redacted_value"]) for f in findings] == [
+            ("Nano Address", data.index(address.encode()), address),
+            ("Nano Address", data.rindex(address.encode()), address),
+            ("Nano Address", data.index(b"xrb_"), _XRB_GENESIS),
+        ]
 
     def test_detect_aws_keys(self):
         """Test detection of AWS access keys."""

@@ -817,6 +817,7 @@ class BaseScanner(ABC):
                 "Bitcoin Address",
                 "Ethereum Address",
                 "Litecoin Address",
+                "Nano Address",
             }:
                 from modelaudit.detectors.secrets import SECRET_PATTERNS
 
