@@ -174,6 +174,18 @@ class TestSecretsDetector:
             (data.index(key), key.decode()),
         ]
 
+    @pytest.mark.parametrize("protocol", [2, 3])
+    def test_credentials_after_large_pickle_prefix(self, protocol: int) -> None:
+        # These protocols can append an alphanumeric memo opcode to each literal.
+        token = "hf_" + "aB3dE6gH9k" * 3 + "Lm4N"
+        key = "sk-proj-" + "aB3dE6gH9k-Lm4N_mP1sT2uVwX0yZ5Qr" * 2
+        data = pickle.dumps([0] * 100_000 + [token[:-1], token, key], protocol=protocol)
+        findings = SecretsDetector().scan_bytes(data)
+        assert sorted((f["position"], f["redacted_value"]) for f in findings if "secret_type" in f) == [
+            (data.index(token.encode()), token),
+            (data.index(key.encode()), key),
+        ]
+
     def test_text_bytes_starting_with_pickle_opcode_preserve_tokens(self) -> None:
         token = b"hf_" + b"aB3dE6gH9k" * 3 + b"Lm4N"
         # Reading "Co" as SHORT_BINBYTES would put a boundary inside the token.

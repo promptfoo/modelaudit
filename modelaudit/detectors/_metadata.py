@@ -8,7 +8,9 @@ from io import BytesIO
 
 from modelaudit.utils.file.detection import (
     _ONNX_MODEL_FIELD_WIRE_TYPES,
+    _PICKLE_OPCODE_BY_BYTE,
     _looks_like_onnx_graph_proto_stream,
+    _pickle_opcode_argument_end,
     _read_proto_varint,
     _skip_proto_value,
 )
@@ -89,22 +91,28 @@ def pickle_literal_spans(data: bytes) -> Iterator[tuple[int, int]]:
         yield from _pickle_metadata(data)[0]
         return
     headers = {**_STRING_HEADERS, "SHORT_BINBYTES": 2, "BINBYTES": 5, "BINBYTES8": 9, "BYTEARRAY8": 9}
-    stream = _DatasetPickleStream(data[:_MAX_PICKLE_BYTES])
-    remaining = _MAX_PICKLE_OPS
-    try:
-        while stream.tell() < min(len(data), _MAX_PICKLE_BYTES):
-            for opcode, _, position in pickletools.genops(stream):
-                if position is None or not remaining:
-                    return
-                remaining -= 1
-                if opcode.name in headers:
-                    yield position + headers[opcode.name], stream.tell()
-                elif opcode.name == "UNICODE":
-                    yield position + 1, stream.tell() - 1
-                elif opcode.name == "STRING":
-                    yield position + 2, stream.tell() - 2
-    except (ValueError, IndexError, KeyError, UnicodeError, OverflowError):
-        return
+    # Walk framing only. Unlike the metadata stack analysis, this needs no
+    # decoded objects or per-opcode state. Every step consumes at least one
+    # byte of the bounded window, even for long runs of scalar opcodes.
+    sample = data[:_MAX_PICKLE_BYTES]
+    stream = BytesIO(sample)
+    position = 0
+    while position < len(sample):
+        opcode = _PICKLE_OPCODE_BY_BYTE.get(sample[position])
+        if opcode is None:
+            return
+        end, _, _ = _pickle_opcode_argument_end(
+            stream, sample, opcode, position + 1, len(sample), remaining_line_probe_bytes=len(sample) - position - 1
+        )
+        if end is None:
+            return
+        if opcode.name in headers:
+            yield position + headers[opcode.name], end
+        elif opcode.name == "UNICODE":
+            yield position + 1, end - 1
+        elif opcode.name == "STRING" and end >= position + 4:
+            yield position + 2, end - 2
+        position = end
 
 
 def _pickle_structure(data: bytes, *, literal_only: bool = False) -> tuple[_PickleValue, list[_PickleValue]] | None:
