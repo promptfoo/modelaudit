@@ -47,6 +47,7 @@ from modelaudit.scanner_results import (
     Issue,
     IssueSeverity,
     ScanResult,
+    remaining_scan_timeout,
     within_scan_deadline,
 )
 from modelaudit.scanner_selection import (
@@ -4468,7 +4469,7 @@ class _ScanRun:
                         merge_directory_owner_result(directory_owner_result, dispatched=False)
                     else:
                         owner_config = dict(config)
-                        owner_config["timeout"] = max(1, math.ceil(deadline - time.monotonic()))
+                        owner_config["timeout"] = max(1, remaining_scan_timeout(deadline - time.monotonic(), timeout))
                         owner_scan_started = False
                         owner_scan_returned = False
                         try:
@@ -4837,7 +4838,7 @@ class _ScanRun:
             target_max_total_size = max_total_size
             target_config = config
             if is_dvc_pointer:
-                target_timeout = math.ceil(deadline - time.monotonic())
+                target_timeout = remaining_scan_timeout(deadline - time.monotonic(), timeout)
                 if target_timeout <= 0:
                     self.aggregate_hash_complete = False
                     self.record_dvc_budget_error(path, "timeout", timeout)
@@ -6479,7 +6480,6 @@ def scan_model_streaming(
     scanner_selection_extensions = selected_scanner_extensions(scanner_selection) if scanner_selection.active else None
     if scanner_selection.active:
         results.scanner_selection = scanner_selection.to_metadata()
-    repository_inventory_context: RepositoryFileInventory | None = None
     metadata_scanner_available: bool = scanner_selection.allows("metadata") and _registry.has_scanner_class(
         "MetadataScanner"
     )
@@ -6491,21 +6491,6 @@ def scan_model_streaming(
     consumed_openvino_companions: set[Path] = set()
     streamed_item_count = 0
     received_pretransferred_bytes = False
-
-    def streaming_repository_inventory_context() -> RepositoryFileInventory:
-        nonlocal repository_inventory_context
-
-        configured_inventory = scan_kwargs.get(REPOSITORY_FILE_INVENTORY_CONFIG_KEY)
-        if isinstance(configured_inventory, RepositoryFileInventory):
-            repository_inventory_context = configured_inventory
-            return configured_inventory
-
-        if repository_inventory_context is None or not repository_inventory_context.files:
-            repository_inventory_context = repository_file_inventory_context_from_config(scan_kwargs)
-            if repository_inventory_context.files:
-                scan_kwargs[REPOSITORY_FILE_INVENTORY_CONFIG_KEY] = repository_inventory_context
-
-        return repository_inventory_context
 
     def delete_streamed_source(source_path: Path, context: str) -> None:
         if not delete_after_scan or not (source_path.exists() or source_path.is_symlink()):
@@ -7024,15 +7009,11 @@ def scan_model_streaming(
                     else:
                         consumed_onnx_external_data_aliases.pop(source_key, None)
 
-                # Build config before skip filtering so bin-first OpenVINO
-                # sidecars can wait for their selected XML owner.
-                scan_config = {
-                    "timeout": math.ceil(deadline - time.monotonic()),
-                    **scan_kwargs,
-                }
-                scan_repository_inventory_context = streaming_repository_inventory_context()
-                if scan_repository_inventory_context.files:
-                    scan_config[REPOSITORY_FILE_INVENTORY_CONFIG_KEY] = scan_repository_inventory_context
+                # The generator can populate an initially empty inventory between yields.
+                if REPOSITORY_FILE_INVENTORY_CONFIG_KEY in scan_kwargs:
+                    inventory = repository_file_inventory_context_from_config(scan_kwargs)
+                    if inventory.files:
+                        scan_kwargs[REPOSITORY_FILE_INVENTORY_CONFIG_KEY] = inventory
 
                 openvino_sidecar = _openvino_weights_companion_owner(
                     scan_path
@@ -7093,16 +7074,9 @@ def scan_model_streaming(
                             )
                             aggregate_hash_complete = False
 
-                # Build config dict for scan_file
-                scan_config = {
-                    "timeout": math.ceil(deadline - time.monotonic()),
-                    **scan_kwargs,
-                }
+                scan_config = {**scan_kwargs, "timeout": remaining_scan_timeout(deadline - time.monotonic(), timeout)}
                 if compressed_source_alias is not None:
                     scan_config[COMPRESSED_WRAPPER_NAME_CONFIG_KEY] = compressed_source_alias
-                scan_repository_inventory_context = streaming_repository_inventory_context()
-                if scan_repository_inventory_context.files:
-                    scan_config[REPOSITORY_FILE_INVENTORY_CONFIG_KEY] = scan_repository_inventory_context
                 if base_dir is not None:
                     scan_config.setdefault(REPOSITORY_SCAN_ROOT_CONFIG_KEY, str(base_dir))
                     repository_member_base_dir = base_dir

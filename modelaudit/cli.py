@@ -19,7 +19,6 @@ import contextlib
 import errno
 import json
 import logging
-import math
 import os
 import platform
 import re
@@ -80,6 +79,7 @@ from .scanner_results import (
     SCAN_OUTCOME_REASONS_METADATA_KEY,
     Issue,
     IssueSeverity,
+    remaining_scan_timeout,
     within_scan_deadline,
 )
 from .scanner_selection import (
@@ -3691,7 +3691,7 @@ def scan_command(
                         )
                     )
                     break
-                runtime = replace(runtime, timeout=math.ceil(remaining))
+                runtime = replace(runtime, timeout=remaining_scan_timeout(remaining, runtime.timeout))
             source_result = _SourceDispatchResult(actual_path=path)
             should_break = False
 
