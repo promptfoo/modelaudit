@@ -7551,26 +7551,26 @@ def _read_jax_json_checkpoint_prefix(file_path: Path) -> tuple[int, bytes] | Lit
             opened_stat = os.fstat(descriptor)
             if not _same_regular_file_identity(opened_stat, expected_stat):
                 return None
-            prefix_limit = min(expected_stat.st_size, JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES + 1)
+            file_size = expected_stat.st_size
+            prefix_limit = min(file_size, JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES + 1)
             read_limit = prefix_limit
-            if (
-                file_path.name.lower() == "model.safetensors.index.json"
-                and JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES < expected_stat.st_size <= INDEX_PROBE_BYTES
-            ):
-                read_limit = expected_stat.st_size
+            if file_path.name.lower() == "model.safetensors.index.json" and file_size <= INDEX_PROBE_BYTES:
+                read_limit = file_size
             chunks: list[bytes] = []
-            remaining = read_limit
-            while remaining > 0:
+            offset = 0
+            while offset < read_limit:
+                # Finish the normal prefix before attempting the optional index read.
+                end = prefix_limit if offset < prefix_limit else read_limit
                 try:
-                    chunk = os.read(descriptor, remaining)
+                    chunk = os.read(descriptor, end - offset)
                 except OSError:
-                    if read_limit - remaining >= prefix_limit:
-                        break
-                    return _jax_json_checkpoint_prefix_failure_result(file_path, expected_stat)
+                    if offset < prefix_limit:
+                        raise
+                    break
                 if not chunk:
                     break
                 chunks.append(chunk)
-                remaining -= len(chunk)
+                offset += len(chunk)
             if not _same_regular_file_identity(os.fstat(descriptor), expected_stat):
                 return None
         finally:
@@ -7589,13 +7589,11 @@ def _probe_jax_json_checkpoint_file_state(file_path: Path) -> _JaxJsonCheckpoint
         return None
     file_size, prefix = snapshot
 
-    if (
-        file_path.name.lower() == "model.safetensors.index.json"
-        and JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES < file_size == len(prefix)
-        and is_plain_safetensors_index(prefix)
-    ):
-        return False
-    prefix = prefix[: JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES + 1]
+    prefix_limit = JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES + 1
+    if len(prefix) > prefix_limit:
+        if len(prefix) == file_size and is_plain_safetensors_index(prefix):
+            return False
+        prefix = prefix[:prefix_limit]
 
     if not _could_start_json_object(prefix):
         normalized_prefix = prefix.lstrip()

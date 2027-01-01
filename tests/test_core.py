@@ -10645,9 +10645,8 @@ def test_scan_file_routes_misnamed_mxnet_symbol_and_detects_custom_library(tmp_p
 def test_scan_file_large_safetensors_index_keeps_manifest_checks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exclude_scanners: list[str]
 ) -> None:
-    routing_prefix_bytes = 128
-    monkeypatch.setattr(file_detection, "JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES", routing_prefix_bytes)
-    monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", routing_prefix_bytes)
+    monkeypatch.setattr(file_detection, "JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES", 128)
+    monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", 128)
     index_path = tmp_path / "model.safetensors.index.json"
     weight_map = {f"layers.{i}.weight": "model-00001-of-00001.safetensors" for i in range(16)}
     index = {"metadata": {"total_size": 1024, "total_parameters": 512}, "weight_map": weight_map}
@@ -10658,7 +10657,6 @@ def test_scan_file_large_safetensors_index_keeps_manifest_checks(
         "jinja_template_collection_max_items": 8,
     }
 
-    assert index_path.stat().st_size > routing_prefix_bytes
     assert not file_detection.is_jax_json_checkpoint_file(index_path)
     result = scan_file(str(index_path), config=config)
 
@@ -10670,17 +10668,13 @@ def test_scan_file_large_safetensors_index_keeps_manifest_checks(
     )
 
     # A late executable field must still reach embedded-template analysis.
-    index_path.write_text(
-        json.dumps({**index, "chat_template": "{{ cycler.__init__.__globals__.os.system('id') }}"}),
-        encoding="utf-8",
-    )
-    assert index_path.read_bytes().index(b'"chat_template"') > routing_prefix_bytes + 1
+    malicious = json.dumps({**index, "chat_template": "{{ cycler.__init__.__globals__.os.system('id') }}"})
+    assert malicious.index('"chat_template"') > file_detection.JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES + 1
+    index_path.write_text(malicious, encoding="utf-8")
     assert file_detection.is_jax_json_checkpoint_file(index_path)
     overlap = scan_file(str(index_path), config=config)
 
-    failed_checks = _failed_check_names(overlap)
-    assert "MXNet Symbol Routing" in failed_checks
-    assert "Jinja2 Template Injection Detection" in failed_checks
+    assert {"MXNet Symbol Routing", "Jinja2 Template Injection Detection"}.issubset(_failed_check_names(overlap))
     assert any(
         issue.type == "jinja2_template_check"
         and issue.severity == IssueSeverity.CRITICAL
@@ -10694,20 +10688,23 @@ def test_scan_file_large_safetensors_index_keeps_manifest_checks(
     [
         ',"nodes":[{"op":"Custom","name":"load"}],"arg_nodes":[0],"heads":[[0,0,0]]}',
         ',"weight_map":{"layer.weight":"safe.safetensors"}}',
+        ',"metadata":{"other_metadata":1}}',
         "} {}",
         "",
     ],
 )
-def test_unproven_safetensors_index_preserves_mxnet_routing(
+def test_unproven_safetensors_index_preserves_mxnet_and_jax_routing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
 ) -> None:
     monkeypatch.setattr(file_detection, "MXNET_SYMBOL_SIGNATURE_READ_BYTES", 64)
+    monkeypatch.setattr(file_detection, "JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES", 64)
     index_path = tmp_path / "model.safetensors.index.json"
     index_path.write_text(
         '{"weight_map":{' + ",".join(f'"layer.{i}":"one.safetensors"' for i in range(8)) + "}" + suffix,
         encoding="utf-8",
     )
 
+    assert file_detection.is_jax_json_checkpoint_file(index_path)
     assert (
         file_detection.detect_mxnet_symbol_content_route(index_path)
         == file_detection.MXNET_SYMBOL_ROUTING_INCONCLUSIVE_FORMAT
