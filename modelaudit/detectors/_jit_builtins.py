@@ -430,6 +430,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._evaluated_callables: list[dict[ast.AST, _EvaluatedCallable]] = [{}]
         self._definition_scopes: list[_DefinitionScope] = []
         self._optional_mutation = False
+        self._raising_call: _CallBindings | None = None
         self._immediate_test: tuple[ast.expr, bool] | None = None
         self._sequence_conditions: set[ast.AST] = set()
         self._sequence_branch = True
@@ -455,9 +456,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.scope_kinds = ["module"]
         self._declared_methods: list[dict[ast.AST, _MethodMap | None]] = [{}]
         self._method_scopes: list[tuple[int, int, _MethodMap | None]] = [(0, 0, None)]
+        self._bound_receivers: dict[int, tuple[_FunctionAliasSummary, _MethodMap]] = {}
         self._method_writes: dict[str, set[str]] = {}
         self._declared_writers: set[str] = set()
-        self._setter_writes: set[str] = set()
+        self._property_accessors: dict[str, dict[str, _FunctionAliasSummary]] = {}
         self._uncertain_decorated_writers: set[str] = set()
         self._plain_writer_def: ast.FunctionDef | None = None
         self._writer_owners: dict[ast.AST, tuple[int, object]] = {}
@@ -504,7 +506,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.return_binding_stack: list[list[_BuiltinAliasBinding]] = []
         self.yield_binding_stack: list[list[_BuiltinAliasBinding]] = []
         self.active_function_calls: set[str] = set()
-        self._lazy_aliases: dict[str, ast.expr] = {}
+        self._lazy_aliases: dict[str, tuple[ast.expr, int, object]] = {}
         self.deferred_annotations = False
         self.function_nodes: dict[str, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda] = {}
         self.lambda_summaries: dict[int, _FunctionAliasSummary] = {}
@@ -1191,6 +1193,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         summary = self._function_summary_for_node(node)
         if summary is None:
             return None
+        if len(summary[2]) == 1 and (accessors := self._property_accessors.get(summary[2][0][0])):
+            summary = accessors["getter"]
         unknown_write = (
             "*" in self._uncertain_descriptors
             or self._rebound_receiver(node.value)
@@ -3545,6 +3549,28 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._uncertain_descriptors.add("__get__")
         return self._attribute_alias_key(target)
 
+    def _write_property(self, target: ast.Attribute, binding: _BuiltinAliasBinding | None = None) -> bool:
+        if not self._property_accessors or self._is_class_name(target.value):
+            return False
+        summary = self._function_summary_for_node(target, implicit_lookup=True)
+        delete = isinstance(target.ctx, ast.Del)
+        kind = "deleter" if delete else "setter"
+        if (
+            not summary
+            or len(summary[2]) != 1
+            or not (method := self._property_accessors.get(summary[2][0][0], {}).get(kind))
+        ):
+            return False
+        hook = ast.Attribute(value=target.value, attr="__delattr__" if delete else "__setattr__", ctx=ast.Load())
+        if not (delete or binding) or self._function_summary_for_node(hook, implicit_lookup=True):
+            self._guard_method_writes(method[2][0][0])
+        else:
+            # The receiver and (for a store) the RHS were already evaluated.
+            call = ast.Call(func=target, args=[], keywords=[], lineno=0)
+            self._evaluated_calls[-1][call] = _CallBindings({}, ([binding] if binding else [], {}))
+            self._analyze_function_call(call, summary=method)
+        return True
+
     def _unbind_target(self, target: ast.AST) -> None:
         if isinstance(target, ast.Name):
             if target.id in self.global_name_scopes[-1]:
@@ -3560,6 +3586,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._bind_name(target.id, None, defined=False)
         elif isinstance(target, ast.Attribute):
             self.visit(target.value)
+            if self._write_property(target):
+                return
             attribute_key = self._written_attribute(target)
             if attribute_key is not None:
                 self._invalidate_instance_slots(target.value)
@@ -3632,20 +3660,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         elif isinstance(target, ast.Attribute):
             if not receiver_visited:
                 self.visit(target.value)
-            if self._setter_writes and not self._is_class_name(target.value):
-                summary = self._function_summary_for_node(target, implicit_lookup=True)
-                if summary and any(fid in self._setter_writes for fid, _ in summary[2]):
-                    # A property store invokes the setter with the already evaluated RHS.
-                    hook = ast.Attribute(value=target.value, attr="__setattr__", ctx=ast.Load())
-                    intercepted = self._function_summary_for_node(hook, implicit_lookup=True)
-                    if binding and len(summary[2]) == 1 and not intercepted:
-                        call = ast.Call(func=target, args=[], keywords=[], lineno=0)
-                        self._evaluated_calls[-1][call] = _CallBindings({}, ([binding], {}))
-                        self._analyze_function_call(call, summary=summary)
-                    else:
-                        for fid, _ in summary[2]:
-                            self._guard_method_writes(fid)
-                    return
+            if self._write_property(target, binding):
+                return
             attribute_key = self._written_attribute(target, builtin_helper if not builtin else None)
             if attribute_key is not None:
                 if target.attr in {"list", "tuple"} and (
@@ -3982,7 +3998,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         target: ast.AST,
         candidates: list[_BuiltinAliasBinding],
     ) -> None:
-        self._apply_binding_to_target(target, self._merge_bindings(candidates))
+        merged = self._merge_bindings(candidates)
+        # Keep every writer. A non-function alternative can also reach the call
+        # before a reset, so the initial state remains a possible outcome.
+        if merged and merged[8] and any(not candidate[8] for candidate in candidates):
+            merged = (*merged[:8], (*merged[8], ("<unknown-callee>", 0)))
+        if merged and merged[6] and any(c[6] != merged[6] for c in candidates):
+            merged = (*merged[:6], None, *merged[7:])
+        self._apply_binding_to_target(target, merged)
 
     def _assignment_items(self, target: ast.AST, value: ast.AST) -> Iterator[tuple[ast.AST, ast.AST]]:
         if (
@@ -4044,6 +4067,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         ):
             self._plain_instances.add(identity)
         function = self._function_summary_for_node(value)
+        # A copied bound method keeps the original receiver, even on a different instance.
+        if (
+            function
+            and isinstance(value, ast.Attribute)
+            and any(offset for _, offset in function[2])
+            and id(function) not in self._bound_receivers
+            and self._reserve_index_work(sum(map(len, self.attribute_function_names)))
+        ):
+            self._bound_receivers[id(function)] = function, self._resolve_attribute_function_summaries(value.value)
         match value:
             case ast.Attribute(value=ast.Attribute() as prop, attr="fget") if self._is_class_name(prop.value):
                 function = self._function_summary_for_node(prop)
@@ -4248,10 +4280,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 else:
                     self._bind_target(element, None)
             return
-        # A loop can visit a non-writer before a reset. A merged helper or
-        # method is not proof that every iteration invokes that writer.
-        merged = self._merge_bindings([self._binding_from_expression(value) for value in values])
-        self._bind_target(target, (*merged[:3], {}, merged[4], {}, None, None, ()) if merged else None)
+        self._bind_target_from_container_candidates(target, [self._binding_from_expression(value) for value in values])
 
     def _bind_loop_target_from_iterable(self, target: ast.AST, iterable: ast.AST) -> None:
         if (
@@ -4781,6 +4810,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 # Other class statements, including imports, can install descriptors
                 # without passing through individual assignment checks.
                 self.builtins_module_aliases[-1].add(self._OPAQUE_CLASS_MARKER)
+            if (
+                self._raising_call
+                and not isinstance(statement, (ast.Raise, ast.Try, ast.TryStar))
+                and self._statement_may_raise_before_completion(statement)
+            ):
+                self._raising_call = None
             self._evaluated_calls[-1].clear()
             visit_result = self.visit(statement)
             if isinstance(statement, (ast.Break, ast.Continue, ast.Raise, ast.Return)):
@@ -4789,15 +4824,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 return visit_result
         return None
 
+    def _simple_value(self, value: ast.expr) -> bool:
+        return isinstance(value, ast.Constant) or (
+            isinstance(value, ast.Name) and self._is_guaranteed_resolvable_name(value.id)
+        )
+
     def _statement_may_raise_before_completion(self, statement: ast.stmt) -> bool:
         match statement:
-            case ast.Pass() | ast.Expr(value=ast.Constant()):
+            case ast.Pass() | ast.Nonlocal() | ast.Global() | ast.Expr(value=ast.Constant()):
                 return False
             case ast.Assign(targets=targets, value=value) if all(isinstance(t, ast.Name) for t in targets):
-                return not (
-                    isinstance(value, ast.Constant)
-                    or (isinstance(value, ast.Name) and self._is_guaranteed_resolvable_name(value.id))
-                )
+                return not self._simple_value(value)
         return True
 
     def visit_Import(self, node: ast.Import) -> None:
@@ -4864,10 +4901,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     if sys.version_info >= (3, 12):
 
         def visit_TypeAlias(self, node: ast.TypeAlias) -> None:
-            # A declaration defers its RHS until the alias is evaluated.
-            key = f"type:{id(node)}"
-            self._lazy_aliases[key] = node.value
-            self._bind_name(node.name.id, None, builtin_helper=key)
+            # Each execution creates a fresh alias. Module references remain
+            # live even if the factory's frame has already closed.
+            key = f"type:{len(self._lazy_aliases)}"
+            frame = 0
+            for part in ast.walk(node.value):
+                if not self._reserve_index_work(1):
+                    return
+                if isinstance(part, ast.Name):
+                    frame = max(frame, next(self._visible_scope_indexes(part.id), 0))
+            self._lazy_aliases[key] = node.value, frame, self._cell_frames.setdefault(frame, object())
+            self._bind_name(node.name.id, None)
+            self.function_summary_scopes[-1][node.name.id] = ([], None, ((key, 0),))
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         if node.value is not None:
@@ -4935,7 +4980,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
         if isinstance(node.target, ast.Attribute):
             self.visit(node.target.value)
-            if self._setter_writes:
+            if getter := self._property_summary(node.target):
+                self._analyze_function_call(ast.Call(func=node.target, args=[], keywords=[]), summary=getter)
+            if self._property_accessors:
                 self._capture_callable(node.target, node.target)
         if isinstance(node.op, ast.BitOr):
             destination = node.target
@@ -5173,10 +5220,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             parent = next(i for i in reversed(range(len(self.scope_kinds))) if self.scope_kinds[i] != "class")
             self._declared_methods[parent][node] = self._method_scopes[-1][2]
             match node.decorator_list:
-                case [ast.Attribute(value=owner, attr="setter")]:
+                case [ast.Attribute(value=owner, attr=("setter" | "deleter") as kind)]:
                     prop = self._function_summary_for_node(owner)
-                    if prop and all(fid.startswith("property:") for fid, _ in prop[2]):
-                        self._setter_writes.add(function_id)
+                    if prop and len(prop[2]) == 1:
+                        fid = prop[2][0][0]
+                        accessors = self._property_accessors.get(fid)
+                        if fid.startswith("property:"):
+                            accessors = {"getter": (prop[0], prop[1], ((fid, 1),))}
+                        if accessors:
+                            self._property_accessors[function_id] = {**accessors, kind: ([], None, ((function_id, 1),))}
         self._bind_name(node.name, None)
         nonlocal_names = self._push_function_scope(node, default_bindings)
         # Capture both names of a simple free-container store. Broader
@@ -5211,7 +5263,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         global_writes = self._definition_scopes[-1].writes
         global_writes.update(self.global_name_scopes[-1] & self.alias_scopes[-1].keys())
         global_writes.update(effects)
-        if free_item_write or (global_writes and self.scope_kinds[-2] != "class"):
+        factory = return_binding and any(fid in self._lazy_aliases for fid, _ in return_binding[8])
+        if free_item_write or ((factory or global_writes) and self.scope_kinds[-2] != "class"):
             frame = len(self.scope_kinds) - 2
             self._writer_owners[node] = frame, self._cell_frames.setdefault(frame, object())
         if global_writes:
@@ -5575,14 +5628,28 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return
         instance = None
         methods: _MethodMap = {}
-        if isinstance(node.func, ast.Attribute):
+        _effects, result, functions = summary
+        unbound = bool(node.args or node.keywords) and any(
+            not offset
+            and isinstance(declared := self.function_nodes.get(fid), _Method)
+            and any(scope.get(declared) for scope in self._declared_methods)
+            and not self._has_named_decorator(declared, "staticmethod")
+            for fid, offset in functions
+        )
+        if captured := self._bound_receivers.get(id(summary)):
+            methods = captured[1]
+        elif unbound and self._reserve_index_work(sum(map(len, self.attribute_function_names))):
+            if node.args:
+                methods = self._resolve_attribute_function_summaries(node.args[0])
+            elif len(node.keywords) == 1 and node.keywords[0].arg is not None:
+                methods = self._resolve_attribute_function_summaries(node.keywords[0].value)
+        elif isinstance(node.func, ast.Attribute):
             if isinstance(node.func.value, ast.Name):
                 instance = self._lookup_container_identity(node.func.value.id)
             if (
                 instance in self._instance_identities or self._fresh_instance(node.func.value)
             ) and self._reserve_index_work(sum(map(len, self.attribute_function_names))):
                 methods = self._resolve_attribute_function_summaries(node.func.value)
-        _effects, result, functions = summary
         original = None
         variants: list[_BuiltinAliasState] = []
         # Argument effects happen even if binding fails. Uncertain expansions,
@@ -5591,6 +5658,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         call_args = self._call_arguments(node) if writer else None
         optional = bool(call_args and (call_args.uncertain_unpack or self._optional_mutation)) or any(
             fid in self._uncertain_decorated_writers for fid, _ in functions
+        )
+        # An explicit receiver can introduce a sibling into super()'s lookup.
+        optional |= unbound and (not methods or any(("<unknown-base>", 0) in m[2] for m in methods.values()))
+        simple = call_args and all(
+            self._simple_value(arg) for arg in chain(node.args, (kw.value for kw in node.keywords))
         )
         if optional or len(functions) > 1:
             # All possible callees start after the same argument effects.
@@ -5641,7 +5713,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     self._pop_scope()
                     continue
             params = function_node.args.posonlyargs or function_node.args.args
-            if methods and params and positional_offset:
+            if methods and params and (positional_offset or unbound):
                 for path, method in methods.items():
                     self._bind_attribute_key((params[0].arg, *path), None, function_summary=method)
             if params and getter_slots:
@@ -5655,6 +5727,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if deferred:
                 self._start_definition()
             self.active_function_calls.add(function_id)
+            # A propagated raise proves a reset only when nothing can fail
+            # before it, including argument evaluation and handler selection.
+            prior = self._raising_call
+            self._raising_call = call_args if simple and not deferred and original is None else None
             try:
                 if isinstance(function_node, ast.Lambda):
                     returned: ast.expr | None = function_node.body
@@ -5662,13 +5738,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 else:
                     terminal = self._visit_statements(function_node.body)
                     returned = terminal.value if isinstance(terminal, ast.Return) else None
-                    if call_args and not deferred and original is None and isinstance(terminal, ast.Raise):
-                        call_args.raised = terminal
+                    if self._raising_call and isinstance(terminal, ast.Raise):
+                        self._raising_call.raised = terminal
                 if not deferred:
                     self._publish_writes()
                 elif summary[0] and self.limits is not None:
                     self.limits.add(_UNRESOLVED_PROPERTY_REASON)
-                if function_id not in self._setter_writes and (
+                if function_id not in self._property_accessors and (
                     function_id in self._declared_writers
                     or (isinstance(node.func, ast.Attribute) and not self._explicit_function(node.func))
                 ):
@@ -5733,7 +5809,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     ):
                         identity = self._container_expression_identity(returned)
                     if function_id not in self._ambiguous_returns:
-                        self._capture_sequence_return(call, returned, identity)
+                        if result and len(result[8]) == 1 and result[8][0][0] in self._lazy_aliases:
+                            # A factory's static return summary predates this invocation.
+                            call.returned_sequence = self._binding_from_expression(returned)
+                            live_alias = self._function_summary_for_node(returned)
+                            self._evaluated_callables[-2][node] = _EvaluatedCallable(None, live_alias)
+                        else:
+                            self._capture_sequence_return(call, returned, identity)
                         if getter_slots is not None and call.returned_sequence is None:
                             live = self._resolve_builtin(returned)
                             if (
@@ -5750,6 +5832,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         # Other return sites may refer to a different list.
                         self._report_work_limit()
             finally:
+                self._raising_call = prior
                 if deferred:
                     # Keep evidence from the body but roll back speculative
                     # mutations. The consumer may execute it later or never.
@@ -6561,20 +6644,22 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         kind = vars(builtins).get(expr.id)
         return kind if isinstance(kind, type) and issubclass(kind, BaseException) else None
 
-    def _exception_types(self, stmt: ast.stmt) -> set[type[BaseException]] | None:
+    def _exception_types(self, stmt: ast.stmt, group: bool) -> set[type[BaseException]] | None:
         # A plain raise may name a class. ExceptionGroup requires instances.
         if not isinstance(stmt, ast.Raise) or stmt.cause or not stmt.exc:
             return None
         match stmt.exc:
             case ast.Call(func=fn, args=[ast.Constant(value=str()), ast.List(elts=items)], keywords=[]):
-                if self._exception_type(fn) is not ExceptionGroup:
+                if not group or self._exception_type(fn) is not ExceptionGroup:
                     return None
             case _:
                 items = [stmt.exc]
         result: set[type[BaseException]] = set()
         for item in items:
             if isinstance(item, ast.Call):
-                if item.keywords or not all(isinstance(arg, ast.Constant) for arg in item.args):
+                # Constructor arguments can select a subclass (OSError)
+                # or raise a different exception (SyntaxError).
+                if item.keywords or item.args:
                     return None
                 item = item.func
             elif item is not stmt.exc:
@@ -6614,7 +6699,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             terminal = terminal or self._visit_statements(node.orelse)
             paths.append((self._snapshot_alias_state(), terminal))
         group = isinstance(node, ast.TryStar)
-        remaining = self._exception_types(statement) if group and len(entries) == 1 else None
+        remaining = self._exception_types(statement, group) if len(entries) == 1 else None
+        if self._raising_call and node.handlers:
+            caught = self._exception_type(node.handlers[0].type)
+            if (
+                len(node.handlers) != 1
+                or not remaining
+                or not caught
+                or not all(issubclass(t, caught) for t in remaining)
+            ):
+                self._raising_call = None
+        if not group:
+            remaining = None
         pending = None
         for entry, args in entries:
             for handler in node.handlers:
@@ -7180,9 +7276,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         ):
             self._written_attribute(ast.Attribute(value=args[0], attr=member, ctx=ast.Load()))
         if (helper == "vars" and len(args) == 1) or (helper == "delattr" and len(args) == 2):
-            self._invalidate_instance_slots(args[0])
             if helper == "delattr" and (member := self._constant_string(args[1])):
-                self._written_attribute(ast.Attribute(value=args[0], attr=member, ctx=ast.Del()))
+                removed = ast.Attribute(value=args[0], attr=member, ctx=ast.Del())
+                if self._write_property(removed):
+                    return
+                self._written_attribute(removed)
+            self._invalidate_instance_slots(args[0])
         elif isinstance(func, ast.Attribute) and args:
             if func.attr == "__getattribute__":
                 owner = args[0] if len(args) == 2 else func.value
@@ -7372,20 +7471,26 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _escaped_container_method(self, owner: ast.expr, methods: set[str]) -> None:
         if "__value__" in methods and self._lazy_aliases:
-            key = self._resolve_builtin_helper(owner)
-            if (
-                key
-                and key in self._lazy_aliases
-                and key not in self.defined_names[0]
-                and self._snapshot_definition_write(0)
-            ):
-                # Only the first read evaluates the RHS. Store the marker with
-                # the branch's other bindings so an unused function cannot force it.
-                if len(methods) == 1:
-                    self.defined_names[0].add(key)
-                    self.visit(self._lazy_aliases[key])
-                else:
-                    self._visit_optional(self._lazy_aliases[key])
+            # Alias objects are truthy. Reuse callable summaries to track their
+            # deferred evaluations through local bindings and container reads.
+            source = owner.values[0] if isinstance(owner, ast.BoolOp) and isinstance(owner.op, ast.Or) else owner
+            summary = self._function_summary_for_node(source)
+            if not summary or len(summary[2]) != 1:
+                self._mark_incomplete(_UNRESOLVED_PROPERTY_REASON)
+            elif (key := summary[2][0][0]) in self._lazy_aliases and key not in self.defined_names[0]:
+                value, frame, token = self._lazy_aliases[key]
+                if self._cell_frames.get(frame) is not token:
+                    self._mark_incomplete(_UNRESOLVED_PROPERTY_REASON)
+                elif self._snapshot_definition_write(0) and self._reserve_call_expansion():
+                    # Evaluate once in the declaration's lexical scope.
+                    self._push_scope("function")
+                    self._method_scopes[-1] = frame, len(self.scope_kinds) - 1, None
+                    if len(methods) == 1:
+                        self.defined_names[0].add(key)
+                        self.visit(value)
+                    else:
+                        self._visit_optional(value)
+                    self._pop_scope()
         # Reflective dictionaries can escape through arbitrary names, helpers
         # or containers. Later unbound sequence descriptors are no longer proven.
         if methods & self._NAMESPACE_ESCAPES or (
@@ -8044,6 +8149,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _mutate_namespace(self, node: ast.Call, func: ast.Attribute) -> bool:
         owner, args = func.value, node.args
         if func.attr in {"__setitem__", "__setattr__"} and len(args) == 2:
+            if (
+                func.attr == "__setitem__"
+                and self.active_function_calls
+                and not self._definition_scopes
+                and self._is_runtime_namespace(owner)
+                and self._constant_string(args[0]) not in self._NAMESPACE_DESCRIPTORS
+            ):
+                self._bind_target(
+                    ast.Subscript(value=owner, slice=args[0], ctx=ast.Store()), self._binding_from_expression(args[1])
+                )
+                return True
             return self._namespace_write(owner, self._constant_string(args[0]), args[1])
         if func.attr in {"pop", "__delitem__"} and args:
             name = self._constant_string(args[0])
@@ -8092,6 +8208,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         visit_first = (
             isinstance(node.func, ast.Lambda)
             or self._property_summary(receiver) is not None
+            or (isinstance(receiver, ast.Attribute) and receiver.attr == "__value__" and bool(self._lazy_aliases))
             or (
                 isinstance(receiver, ast.Attribute)
                 and receiver.attr == "__call__"
@@ -8236,6 +8353,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         else:
                             for fid, _ in summary[2]:
                                 self._guard_method_writes(fid, implicit=True)
+        elif (
+            selected_helper == "hasattr"
+            and self._lazy_aliases
+            and len(node.args) == 2
+            and "__value__" in (names := self._constant_strings(node.args[1]))
+        ):
+            self._escaped_container_method(node.args[0], names)
         self._capture_namespace_accessor(node, invoker)
         if constructor is not None:
             self._guard_implicit_writers(constructor)
