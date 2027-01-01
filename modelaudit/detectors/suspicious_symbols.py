@@ -409,7 +409,7 @@ CVE_COMBINED_PATTERNS: dict[str, dict[str, Any]] = {
         "description": "joblib NumpyArrayWrapper deserialization vulnerability",
         "severity": "HIGH",
         "cwe": "CWE-502",  # Deserialization of Untrusted Data
-        "cvss": 8.1,  # High severity
+        "cvss": 7.5,  # CISA-ADP, CVSS 3.1
         "affected_versions": "joblib v1.4.2",
         "remediation": "Update joblib, validate cache integrity, avoid untrusted NumpyArrayWrapper data",
     },
@@ -418,7 +418,7 @@ CVE_COMBINED_PATTERNS: dict[str, dict[str, Any]] = {
         "description": "PyTorch checkpoint deserialization bypass via weights_only restricted unpickler",
         "severity": "HIGH",
         "cwe": "CWE-502",  # Deserialization of Untrusted Data
-        "cvss": 8.8,  # High severity
+        "cvss": 8.8,  # GitHub CNA, CVSS 3.1
         "affected_versions": "PyTorch < 2.10.0",
         "remediation": (
             "Update to PyTorch 2.10.0+, use SafeTensors format, "

@@ -166,19 +166,26 @@ def test_joblib_reports_cves_and_embedded_pickle_rules(tmp_path: Path) -> None:
     assert result.metadata.get("cve_count") == 2
     assert result.metadata["primary_cve"] == _SKLEARN_CVE
     assert result.metadata["cve_risk_score"] == pytest.approx(0.98)
-    assert [a["cve_id"] for a in result.metadata["cve_attributions"]] == [_SKLEARN_CVE, _WRAPPER_CVE]
+    attributions = result.metadata["cve_attributions"]
+    assert [(a["cve_id"], a["cvss"]) for a in attributions] == [(_SKLEARN_CVE, 9.8), (_WRAPPER_CVE, 7.5)]
     detected = {c.details["cve_id"]: c.severity for c in result.checks if c.name.startswith("CVE Detection:")}
     assert detected == {_SKLEARN_CVE: IssueSeverity.CRITICAL, _WRAPPER_CVE: IssueSeverity.WARNING}
     assert {
         i.details.get("cve_id") for i in result.issues if i.rule_code == "S101" and i.severity == IssueSeverity.CRITICAL
     } >= {_SKLEARN_CVE, _WRAPPER_CVE}
 
+    # The embedded pickle scan only sees the lower-risk wrapper in the prefix.
+    path.write_bytes(zlib.compress(pickle.dumps("read_array pickle.load" + " " * 64 + "sklearn os.system")))
+    bounded = JoblibScanner(config={"pickle_root_raw_scan_limit_bytes": 64}).scan(str(path))
+    assert any(c.rule_code == "S115" and c.details["cve_id"] == _WRAPPER_CVE for c in bounded.checks)
+    assert bounded.metadata["cve_risk_score"] == pytest.approx(0.98)
+
 
 @pytest.mark.parametrize(
     ("content", "cve_id", "severity", "cvss", "description", "evidence"),
     [
         ("joblib.load sklearn __reduce__ os.system", _SKLEARN_CVE, "CRITICAL", 9.8, "scikit-learn", "os.system"),
-        ("NumpyArrayWrapper read_array pickle.load", _WRAPPER_CVE, "HIGH", 8.1, "joblib", "read_array"),
+        ("NumpyArrayWrapper read_array pickle.load", _WRAPPER_CVE, "HIGH", 7.5, "joblib", "read_array"),
     ],
 )
 def test_cve_pattern_evidence(
@@ -419,18 +426,36 @@ def test_setitem_on_rebuilt_tensor(tmp_path: Path, payload: bytes) -> None:
     [issue] = [issue for issue in result.issues if issue.rule_code == "S209"]
     assert issue.severity == IssueSeverity.CRITICAL
     assert issue.details["cve_id"] == "CVE-2026-24747"
+    assert issue.details["severity"] == "HIGH"
+    assert issue.details["cvss"] == issue.details["cve_risk_score"] == 8.8
+    [attribution] = result.metadata["cve_attributions"]
+    assert (attribution["severity"], attribution["cvss"]) == ("HIGH", 8.8)
     assert "SETITEM opcode" in issue.details["patterns_matched"]
 
 
-def test_setitem_on_dangerous_global(tmp_path: Path) -> None:
-    path = tmp_path / "setitem.pkl"
-    path.write_bytes(b"\x80\x04\x8c\x02os\x8c\x06system" + _GLOBAL_UPDATE)
-    result = PickleScanner().scan(str(path))
-    [check] = [c for c in result.checks if c.name == "CVE-2026-24747 SETITEM Abuse Detection"]
-    assert check.status == CheckStatus.FAILED and check.rule_code == "S209"
+@pytest.mark.parametrize("compressed", [False, True], ids=["pickle", "joblib"])
+@pytest.mark.parametrize("mixed", [False, True], ids=["alone", "wrapper"])
+def test_setitem_on_dangerous_global(tmp_path: Path, compressed: bool, mixed: bool) -> None:
+    path = tmp_path / ("setitem.joblib" if compressed else "setitem.pkl")
+    payload = b"\x80\x04\x8c\x02os\x8c\x06system" + _GLOBAL_UPDATE
+    if mixed:
+        payload += pickle.dumps("NumpyArrayWrapper read_array pickle.load")
+    path.write_bytes(zlib.compress(payload) if compressed else payload)
+    result = (JoblibScanner() if compressed else PickleScanner()).scan(str(path))
+    [check] = [c for c in result.checks if c.rule_code == "S209"]
+    assert check.name == "CVE-2026-24747 SETITEM Abuse Detection"
+    assert check.status == CheckStatus.FAILED and check.severity == IssueSeverity.CRITICAL
     assert "os.system" in check.message
     assert check.details["pattern_type"] == "setitem_near_dangerous_global"
-    assert check.details["cve_id"] == "CVE-2026-24747"
+    *other, match = result.metadata["cve_attributions"]
+    assert [a["cve_id"] for a in other] == ([_WRAPPER_CVE] if mixed else [])
+    assert match["cve_id"] == check.details["cve_id"] == "CVE-2026-24747"
+    assert match["cvss"] == check.details["cvss"] == check.details["cve_risk_score"] == 8.8
+    assert match["severity"] == check.details["severity"] == "HIGH"
+    assert match["patterns_matched"] == ["os.system", "SETITEM opcode"]
+    assert result.metadata["cve_count"] == len(other) + 1
+    assert result.metadata["primary_cve"] == match["cve_id"]
+    assert result.metadata["cve_risk_score"] == pytest.approx(0.88)
 
 
 @pytest.mark.parametrize(

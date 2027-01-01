@@ -834,11 +834,24 @@ def get_cve_2026_126974_explanation() -> str:
     )
 
 
+CVE_2026_1669_DETAILS = {
+    "cve_id": "CVE-2026-1669",
+    "cvss": 7.1,  # Google CNA, CVSS 4.0
+    "cwe": "CWE-200, CWE-73",
+    "description": (
+        "HDF5 external storage, virtual datasets, or ExternalLink entries can cause Keras weight loading "
+        "to read arbitrary host files into model tensors."
+    ),
+    "remediation": "Upgrade to Keras >= 3.12.1 or >= 3.13.2 and reject weights using HDF5 external references.",
+    "affected_versions": "Keras >= 3.0.0, < 3.12.1 and >= 3.13.0, < 3.13.2",
+}
+
+
 def get_cve_2026_1669_explanation(vulnerability_type: str) -> str:
     """Get specific explanation for CVE-2026-1669 (Keras HDF5 external reference disclosure)."""
     explanations = {
         "hdf5_external_reference": (
-            "CVE-2026-1669 (CVSS 8.1): Keras weight loading can follow HDF5 "
+            f"CVE-2026-1669 (CVSS {CVE_2026_1669_DETAILS['cvss']}): Keras weight loading can follow HDF5 "
             "ExternalLink entries or external storage segments embedded in an "
             "HDF5 weight file, causing bytes from attacker-chosen host paths "
             "to be read into model tensors during deserialization. A crafted "

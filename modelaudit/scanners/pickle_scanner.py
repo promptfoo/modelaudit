@@ -27,7 +27,7 @@ from modelaudit.detectors.network_comm import (
     _is_doc_only_network_reference,
     _trim_source_literal_url,
 )
-from modelaudit.detectors.suspicious_symbols import SUSPICIOUS_GLOBALS
+from modelaudit.detectors.suspicious_symbols import CVE_COMBINED_PATTERNS, SUSPICIOUS_GLOBALS
 from modelaudit.utils.helpers.code_validation import validate_python_syntax
 from modelaudit.utils.helpers.model_text import ParserUnavailable, bounded_parsing
 from modelaudit.utils.helpers.model_text import parse_model_text as _parse_model_text
@@ -4241,24 +4241,27 @@ class PickleScanner(BaseScanner):
             if setitem is None:
                 continue
             setitem_context = (stream_index, stream.offset, stream.parse_incomplete or setitem.parse_incomplete)
-            if setitem.rebuild:
-                attribution = CVEAttribution(
-                    cve_id="CVE-2026-24747",
+            if setitem_key not in matches:
+                advisory = CVE_COMBINED_PATTERNS[setitem_key[0]]
+                # Retain tensor evidence even when the more specific os.system check wins.
+                target = "_rebuild_tensor" if any(e.rebuild for e in setitem_evidence.values()) else "os.system"
+                matches[setitem_key] = CVEAttribution(
+                    cve_id=setitem_key[0],
                     description="PyTorch weights_only restricted unpickler SETITEM abuse pattern",
-                    severity="CRITICAL",
-                    cvss=9.8,
-                    cwe="CWE-502",
-                    affected_versions="PyTorch versions before the fixed release",
+                    severity=str(advisory["severity"]),
+                    cvss=cast(float, advisory["cvss"]),
+                    cwe=str(advisory["cwe"]),
+                    affected_versions=str(advisory["affected_versions"]),
                     remediation="Upgrade PyTorch and avoid loading untrusted pickle checkpoints",
-                    patterns_matched=["_rebuild_tensor", "SETITEM opcode"],
+                    patterns_matched=[target, "SETITEM opcode"],
                 )
-                matches.setdefault(setitem_key, attribution)
-                attribution_context.setdefault(setitem_key, setitem_context)
+            attribution_context.setdefault(setitem_key, setitem_context)
             if setitem.system and dangerous_system_context is None:
                 dangerous_system_context = setitem_context
 
         if dangerous_system_context is not None:
             stream_index, stream_offset, stream_parse_incomplete = dangerous_system_context
+            attribution = matches[setitem_key]
             result.add_check(
                 name="CVE-2026-24747 SETITEM Abuse Detection",
                 passed=False,
@@ -4266,12 +4269,9 @@ class PickleScanner(BaseScanner):
                 severity=IssueSeverity.CRITICAL,
                 location=source or self.current_file_path,
                 details={
-                    "cve_id": "CVE-2026-24747",
-                    "cvss": 9.8,
-                    "cwe": "CWE-502",
-                    "description": "PyTorch weights_only restricted unpickler SETITEM abuse pattern",
-                    "remediation": "Upgrade PyTorch and avoid loading untrusted pickle checkpoints",
-                    "cve_risk_score": 9.8,
+                    **attribution.to_dict(),
+                    "cve_risk_score": attribution.cvss,
+                    "patterns_matched": ["os.system", "SETITEM opcode"],
                     "pattern_type": "setitem_near_dangerous_global",
                     "associated_global": "os.system",
                     "analysis": "bounded_raw_pickle_window",
