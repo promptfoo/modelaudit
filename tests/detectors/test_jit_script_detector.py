@@ -10539,6 +10539,8 @@ class TestJITScriptDetector:
     @pytest.mark.parametrize(
         "use",
         [
+            "sorted([1], key=lambda _:globals().__setitem__('cb',VALUE))",
+            "restore=lambda _:globals().__setitem__('cb',VALUE)\nsorted([1], key=restore)",
             "def restore(x):global cb;cb=VALUE;return x\nsorted([1], key=restore)",
             "def restore(x):global cb;cb=VALUE;return x\nkw={'key':restore}\nmin([1], **kw)",
             "class Base:\n def __init_subclass__(cls):global cb;cb=VALUE\nclass Child(Base):pass",
@@ -10549,6 +10551,14 @@ class TestJITScriptDetector:
     def test_escaped_writers_cannot_erase_getter_evidence(self, use: str) -> None:
         source = _GLOBAL_GETTER + "cb=len\n" + use + "\nBox().child('1')"
         _assert_writer_callbacks(source, unresolved=True)
+
+    @pytest.mark.parametrize("call", ["C((C:=Safe))", "C(key=(C:=Safe))", "C.__call__((C:=Safe))"])
+    def test_constructor_selected_before_argument_rebinds_name(self, call: str) -> None:
+        _assert_writer_callbacks(
+            _GLOBAL_GETTER + "cb=len\nclass C:\n def __init__(self,*a,**kw):global cb;cb=VALUE\n"
+            f"class Safe:\n def __init__(self,*a,**kw):pass\n{call}\nBox().child('0')",
+            unresolved=True,
+        )
 
     def test_nonlocal_write_is_visible_only_to_the_getter_sharing_its_cell(self) -> None:
         setup = "def outer():\n cb=eval\n class Box:\n  @property\n  def child(self):return cb\n cb=len\n"
@@ -10724,6 +10734,14 @@ class TestJITScriptDetector:
         assert _analyze_aliases("from __future__ import annotations\n" + source) == (set(), set())
         assert _analyze_aliases(source.replace(marker, "def f(): marker: change()\nf()")) == (set(), set())
 
+    @pytest.mark.parametrize("signature", ["() -> reset()", "(item: reset())"])
+    def test_deferred_function_annotations_cannot_reset_getter(self, signature: str) -> None:
+        _assert_writer_callbacks(
+            "from __future__ import annotations\n"
+            + _GLOBAL_GETTER
+            + f"cb=VALUE\ndef reset():global cb;cb=len\ndef unused{signature}:pass\nBox().child('0')"
+        )
+
     @pytest.mark.parametrize("operand", ["change()", "ValueError from change()"])
     def test_raise_operands_can_write_a_handler_getter_global(self, operand: str) -> None:
         source = (
@@ -10803,6 +10821,17 @@ class TestJITScriptDetector:
             "globals().update(**{'Other':Box,'Box':Other})\nBox().child('0')"
         )
         assert _analyze_aliases(swap) == (set(), {"jit_unresolved_property"})
+
+    @pytest.mark.parametrize("owner", ["h=Holder();h.cb=len", "class Sub(Holder):cb=len\nh=Sub"])
+    @pytest.mark.parametrize("delete", ["del h.cb", "delattr(h,'cb')"])
+    def test_deleting_a_field_can_reveal_a_callback(self, owner: str, delete: str) -> None:
+        setup = (
+            f"class Holder:\n cb=eval\n def __init__(self):pass\n{owner}\n"
+            "class Box:\n @property\n def child(self):return h.cb\n"
+        )
+        read = "\nBox().child('0')"
+        assert _analyze_aliases(setup + delete + read) == (set(), {"jit_unresolved_property"})
+        assert _analyze_aliases(setup + "def unused(): " + delete + read) == (set(), set())
 
     def test_getter_observes_callback_written_through_an_instance_alias(self) -> None:
         source = (
@@ -14427,6 +14456,13 @@ def test_decorator_can_replace_a_writer_with_an_inert_callable() -> None:
         assert _analyze_aliases(program.replace("TARGET", "lambda:None")) == ({initial} & {"eval"}, set())
         assert _analyze_aliases(program.replace("TARGET", "f")) == ({value} & {"eval"}, set())
         assert "eval" in _analyze_aliases(program.replace("TARGET", "unknown"))[0]
+
+
+@pytest.mark.parametrize("branch", ["if flag:cb=VALUE;return", "if not flag:pass\n else:cb=VALUE;return"])
+def test_early_return_publishes_writes_without_changing_the_continuation(branch: str) -> None:
+    setup = _GLOBAL_GETTER + f"cb=len\ndef change(flag):\n global cb\n {branch}\n"
+    _assert_writer_callbacks(setup + " cb=len\nchange(True)\nBox().child('0')")
+    assert _analyze_aliases(setup.replace("VALUE", "eval") + " cb('0')\nchange(False)") == (set(), set())
 
 
 def test_writer_publishes_effects_when_both_branches_return() -> None:
