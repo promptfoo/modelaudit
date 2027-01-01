@@ -83,6 +83,8 @@ SECRET_PATTERNS: list[tuple[str, str]] = [
     (r"AZ[a-zA-Z0-9]{34}", "Azure Client Secret"),
     (r"gcp_api_key\s*=\s*['\"]?([a-zA-Z0-9\-_]{39})['\"]?", "GCP API Key"),
     (r"-----BEGIN RSA PRIVATE KEY-----", "RSA Private Key"),
+    # PKCS#8, the default output of OpenSSL 3 and the format in Google service account files.
+    (r"-----BEGIN (?:ENCRYPTED )?PRIVATE KEY-----", "PKCS#8 Private Key"),
     (r"-----BEGIN OPENSSH PRIVATE KEY-----", "SSH Private Key"),
     (r"-----BEGIN EC PRIVATE KEY-----", "EC Private Key"),
     (r"-----BEGIN DSA PRIVATE KEY-----", "DSA Private Key"),
