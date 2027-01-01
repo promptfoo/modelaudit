@@ -689,32 +689,11 @@ def get_cve_2025_32434_explanation(vulnerability_type: str) -> str:
 
 
 def get_cve_2024_5480_explanation(vulnerability_type: str) -> str:
-    """Get specific explanation for CVE-2024-5480 vulnerability types."""
-
-    explanations = {
-        "rpc_function_injection": (
-            "CVE-2024-5480 exploits the torch.distributed.rpc framework's lack of function "
-            "call validation. The RPC framework accepts arbitrary callable references, including "
-            "builtins.eval and builtins.exec, allowing a remote attacker to execute arbitrary "
-            "code on any node in the distributed training cluster."
-        ),
-        "python_udf_exploit": (
-            "The PythonUDF mechanism in torch.distributed.rpc allows sending arbitrary Python "
-            "functions to remote workers. Without validation, an attacker can send eval() or "
-            "exec() calls as PythonUDF payloads, achieving remote code execution on the target "
-            "node. This is especially dangerous in distributed training setups."
-        ),
-        "pytorch_version": (
-            "CVE-2024-5480 (CVSS 10.0) affects all PyTorch versions before 2.2.3. The fix adds "
-            "validation to restrict which functions can be called via RPC. Upgrade to "
-            "PyTorch 2.2.3+ immediately and restrict RPC access to trusted nodes only."
-        ),
-    }
-
-    return explanations.get(
-        vulnerability_type,
-        "This issue is related to CVE-2024-5480, a maximum-severity PyTorch vulnerability "
-        "in the RPC framework. Update to PyTorch 2.2.3+ and restrict RPC access.",
+    """Explain RPC risk independently of the rejected CVE record."""
+    return (
+        "CVE-2024-5480 was rejected and establishes no affected or fixed PyTorch versions. "
+        "Untrusted callers can send Python functions to remote workers via torch.distributed.rpc. "
+        "Restrict RPC access to trusted nodes."
     )
 
 
