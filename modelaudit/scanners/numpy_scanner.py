@@ -743,32 +743,25 @@ class NumPyScanner(BaseScanner):
                     )
                 handle.seek(data_offset)
 
-                if array_size > 0:
-                    if array_nbytes < 10 * 1024 * 1024 and np.issubdtype(dtype, np.number):
-                        payload = handle.read(array_nbytes)
-                        if len(payload) != array_nbytes:
-                            raise ValueError(
-                                f"NumPy array data is truncated: expected {array_nbytes} bytes, found {len(payload)}",
-                            )
-                        try:
-                            array = np.frombuffer(payload, dtype=dtype, count=array_size).reshape(
-                                shape,
-                                order="F" if fortran_order else "C",
-                            )
-                            # Sums of float16 and float32 values can overflow their own type.
-                            sum_dtype = np.float64 if dtype.kind == "f" and dtype.itemsize < 8 else None
-                            metadata.update(
-                                {
-                                    "min_value": float(np.min(array)),
-                                    "max_value": float(np.max(array)),
-                                    "mean_value": float(np.mean(array, dtype=sum_dtype)),
-                                    "std_value": float(np.std(array, dtype=sum_dtype)),
-                                }
-                            )
-                        except Exception:
-                            pass  # Skip optional statistics if the numeric operation is unsupported
-                    elif array_nbytes >= 10 * 1024 * 1024:
-                        metadata["large_array_stats"] = "Skipped statistics for large array"
+                if array_nbytes >= 10 * 1024 * 1024:
+                    metadata["large_array_stats"] = "Skipped statistics for large array"
+                elif array_size and np.issubdtype(dtype, np.number):
+                    payload = handle.read(array_nbytes)
+                    if len(payload) != array_nbytes:
+                        raise ValueError(
+                            f"NumPy array data is truncated: expected {array_nbytes} bytes, found {len(payload)}",
+                        )
+                    try:
+                        array = np.frombuffer(payload, dtype=dtype).reshape(shape, order="F" if fortran_order else "C")
+                        sum_dtype = np.float64 if dtype.type in (np.float16, np.float32) else None
+                        metadata.update(
+                            min_value=float(array.min()),
+                            max_value=float(array.max()),
+                            mean_value=float(array.mean(dtype=sum_dtype)),
+                            std_value=float(array.std(dtype=sum_dtype)),
+                        )
+                    except Exception:
+                        pass  # Skip optional statistics if the numeric operation is unsupported
 
         except Exception as e:
             metadata["extraction_error"] = str(e)

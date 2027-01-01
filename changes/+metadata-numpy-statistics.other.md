@@ -1,1 +1,1 @@
-`modelaudit metadata --format json` now writes `null` instead of `NaN` or `Infinity`, which are not valid JSON. The standard deviation of float16 NumPy arrays no longer overflows.
+`modelaudit metadata` now reports non-finite numbers as `null` in JSON and avoids overflow when computing the mean and standard deviation of float16 and float32 NumPy arrays.

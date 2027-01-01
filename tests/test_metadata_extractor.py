@@ -133,20 +133,20 @@ def test_cli_metadata_numpy_statistics(tmp_path: Path) -> None:
     from modelaudit.cli import cli
 
     np = pytest.importorskip("numpy")
-    np.save(tmp_path / "gaps.npy", np.array([1.0, np.nan, np.inf]))
-    # The sum of squares does not fit in float16.
+    np.save(tmp_path / "NaN.npy", [1.0, np.nan, np.inf])
+    np.save(tmp_path / "Infinity.npy", [-np.inf, np.inf])
+    large = 2.0**127
+    np.save(tmp_path / "single.npy", np.full(2, large, dtype=np.float32))
     np.save(tmp_path / "half.npy", np.tile(np.array([-1, 1], dtype=np.float16), 50_000))
 
     result = CliRunner().invoke(cli, ["metadata", str(tmp_path), "--format", "json"])
-
-    def reject(constant: str) -> None:
-        raise AssertionError(f"{constant} is not valid JSON")
-
     assert result.exit_code == 0, result.output
-    files = {entry["file"]: entry for entry in json.loads(result.stdout, parse_constant=reject)["files"]}
+    files = json.loads(result.stdout, parse_constant=pytest.fail)["files"]
     fields = ("min_value", "max_value", "mean_value", "std_value")
-    assert [files["gaps.npy"][field] for field in fields] == [None] * 4
-    assert [files["half.npy"][field] for field in fields] == [-1.0, 1.0, 0.0, 1.0]
+    stats = {entry["file"]: [entry[key] for key in fields] for entry in files}
+    assert stats["NaN.npy"] == stats["Infinity.npy"] == [None] * 4
+    assert stats["single.npy"] == [large, large, large, 0.0]
+    assert stats["half.npy"] == [-1.0, 1.0, 0.0, 1.0]
 
 
 @pytest.mark.parametrize("output_file", [False, True])
