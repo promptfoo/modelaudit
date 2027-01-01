@@ -14,6 +14,8 @@ from modelaudit.detectors.secrets import (
 )
 from modelaudit.scanners.pickle_scanner import PickleScanner
 
+_NANO_GENESIS = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
+_XRB_GENESIS = _NANO_GENESIS.replace("nano_", "xrb_")
 _UUID_V4 = "8bf64a2c-4ac8-43e1-8a4b-8cf49df0850a"
 _UUID_V1 = "550e8400-e29b-11d4-a716-446655440000"
 
@@ -64,19 +66,14 @@ class TestSecretsDetector:
         assert detector.scan_text("normal model metadata") == []
 
     def test_detect_nano_address_requires_valid_checksum(self) -> None:
-        """Nano (XNO) receiving addresses are reported only when their Blake2b checksum matches."""
         detector = SecretsDetector()
-        genesis = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
-        legacy = "xrb_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
-        burn = "nano_1111111111111111111111111111111111111111111111111111hifc8npp"
-
-        for address in (genesis, legacy, burn):
-            findings = detector.scan_text(f"Donations (XNO): {address}", context="README.md")
-            assert [(f["secret_type"], f["position"]) for f in findings if f["secret_type"] == "Nano Address"] == [
-                ("Nano Address", len("Donations (XNO): "))
-            ]
-
-            assert detector.scan_text(address, context=address)[0]["context"] == f"{address} pos:0"
+        genesis = _NANO_GENESIS
+        burn = "nano_" + "1" * 52 + "hifc8npp"
+        for address in (genesis, _XRB_GENESIS, burn):
+            [finding] = detector.scan_text(f"Donations (XNO): {address}", context=address)
+            assert finding["secret_type"] == "Nano Address"
+            assert finding["position"] == len("Donations (XNO): ")
+            assert finding["context"] == f"{address} pos:{finding['position']}"
 
         for invalid in (genesis[:-1] + "4", genesis.replace("_3", "_5"), genesis.upper(), "x" + genesis, genesis + "x"):
             assert not detector.scan_text(invalid, context="token-model/README.md")
@@ -84,37 +81,43 @@ class TestSecretsDetector:
         assert not SecretsDetector({"whitelist": [genesis]}).scan_text(genesis)
         assert not SecretsDetector({"min_secret_length": 66}).scan_text(genesis)
 
-    @pytest.mark.parametrize("protocol", [3, 4, 5])
-    def test_nano_bytes_have_exact_boundaries(self, protocol: int) -> None:
-        address = b"nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
-        for data in (pickle.dumps({"donate": address}, protocol=protocol), b"\xff" + address + b"\xff"):
-            [finding] = SecretsDetector().scan_bytes(data)
-            assert finding["secret_type"] == "Nano Address"
-            assert finding["position"] == data.index(address)
-
-    def test_nano_address_in_plaintext_after_pickle_stop(self) -> None:
-        address = b"nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
-        data = pickle.dumps(None, protocol=4) + b"Copyright".ljust(90) + address + b"\n"
+    @pytest.mark.parametrize(
+        "data",
+        [
+            *(pickle.dumps({"donate": _NANO_GENESIS.encode()}, protocol=p) for p in (3, 4, 5)),
+            b"\xff" + _NANO_GENESIS.encode() + b"\xff",
+            pickle.dumps(None, protocol=4) + b"Copyright".ljust(90) + _NANO_GENESIS.encode() + b"\n",
+        ],
+        ids=["protocol3", "protocol4", "protocol5", "non-utf8", "plaintext-after-stop"],
+    )
+    def test_nano_bytes_have_exact_boundaries(self, data: bytes) -> None:
         [finding] = SecretsDetector().scan_bytes(data)
-        assert finding["position"] == data.index(address)
-        assert finding["redacted_value"] == address.decode()
+        assert finding["secret_type"] == "Nano Address"
+        assert finding["position"] == data.index(_NANO_GENESIS.encode())
+        assert finding["redacted_value"] == _NANO_GENESIS
+
+    @pytest.mark.parametrize("protocol", [0, 1, 4])
+    def test_nano_concatenated_pickles(self, protocol: int) -> None:
+        first = pickle.dumps([_NANO_GENESIS], protocol=protocol)
+        second = pickle.dumps([_XRB_GENESIS], protocol=4)
+        findings = SecretsDetector().scan_bytes(first + second)
+        assert [f["redacted_value"] for f in findings] == [_NANO_GENESIS, _XRB_GENESIS]
+        assert [f["position"] for f in findings] == [first.index(b"nano_"), len(first) + second.index(b"xrb_")]
 
     def test_nano_length_byte_inside_pickle_text_is_not_a_literal_header(self) -> None:
-        address = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
-        # "A" has ordinal 65, the same as the encoded address length.
-        data = pickle.dumps(["A" + address + "Z", b"@" + address.replace("nano", "xrb").encode() + b"Z"])
-        assert not [f for f in SecretsDetector().scan_bytes(data) if f.get("secret_type") == "Nano Address"]
+        # A and @ can be payload bytes even though they match the encoded address lengths.
+        data = pickle.dumps(["A" + _NANO_GENESIS, "A" + _NANO_GENESIS + "Z", b"@" + _XRB_GENESIS.encode() + b"Z"])
+        assert not SecretsDetector().scan_bytes(data)
 
-    def test_nano_literal_after_pickle_opcode_budget(self) -> None:
-        """A Nano literal past the framing opcode budget keeps exact boundaries."""
-        address = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
-        for value in (address, address.encode()):
-            data = pickle.dumps([0] * 100_000 + [value], protocol=4)
-            [finding] = SecretsDetector().scan_bytes(data)
-            assert finding["secret_type"] == "Nano Address"
-            assert finding["position"] == data.index(address.encode())
-        data = pickle.dumps([0] * 100_000 + [address[:-1] + "4"], protocol=4)
-        assert not [f for f in SecretsDetector().scan_bytes(data) if f["secret_type"] == "Nano Address"]
+    @pytest.mark.parametrize("protocol", [0, 1, 4])
+    def test_nano_literal_after_pickle_opcode_budget(self, protocol: int) -> None:
+        address = _NANO_GENESIS
+        data = pickle.dumps([0] * 100_000 + [address, address.encode(), address[:-1] + "4"], protocol=protocol)
+        findings = SecretsDetector().scan_bytes(data)
+        assert [(f["secret_type"], f["position"]) for f in findings] == [
+            ("Nano Address", data.index(address.encode())),
+            ("Nano Address", data.rindex(address.encode())),
+        ]
 
     def test_detect_aws_keys(self):
         """Test detection of AWS access keys."""

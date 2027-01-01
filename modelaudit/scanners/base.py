@@ -733,6 +733,8 @@ class BaseScanner(ABC):
         result: ScanResult,
         context: str = "",
         enable_check: bool = True,
+        *,
+        complete_input: bool = True,
     ) -> int:
         """Check for embedded secrets, API keys, and credentials in data.
 
@@ -741,6 +743,7 @@ class BaseScanner(ABC):
             result: ScanResult to add findings to
             context: Context string for reporting
             enable_check: Whether to perform the check (allows disabling)
+            complete_input: Whether the scan window reaches the end of the input
 
         Returns:
             Number of secrets detected
@@ -754,6 +757,7 @@ class BaseScanner(ABC):
                 context,
                 enable_check=enable_check,
                 raise_on_error=True,
+                complete_input=complete_input,
             )
         except Exception as error:
             failure = _log_raw_detector_failure("embedded_secrets", context, error)

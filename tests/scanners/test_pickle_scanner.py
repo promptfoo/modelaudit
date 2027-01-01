@@ -746,13 +746,15 @@ def test_pickle_raw_network_detector_exception_marks_scan_inconclusive(
 def test_pickle_nano_address_requires_valid_checksum(tmp_path: Path, protocol: int, prefix: str) -> None:
     address = prefix + "3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
     path = tmp_path / "metadata.pkl"
-    for value in (address, address[:-1] + "4"):
+    for value in (address, address[:-1] + "4", " " + address, " " + address + "x"):
         data = pickle.dumps({"donate": value}, protocol=protocol)
         path.write_bytes(data)
-        result = PickleScanner().scan(str(path))
+        # Cut both space-prefixed values after the address. Only a complete operand proves its boundary.
+        limit = data.index(address.encode()) + len(address) if value.startswith(" ") else len(data)
+        result = PickleScanner({"pickle_expensive_raw_scan_limit_bytes": limit}).scan(str(path))
         matches = [i.details for i in result.issues if i.details.get("secret_type") == "Nano Address"]
         assert [(f["redacted_value"], f["position"]) for f in matches] == (
-            [(address, data.index(address.encode()))] if value == address else []
+            [(address, data.index(address.encode()))] if value.strip() == address else []
         )
 
 

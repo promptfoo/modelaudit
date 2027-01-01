@@ -1073,7 +1073,7 @@ def test_readme_bitcoin_addresses_require_a_valid_base58check_payload(tmp_path: 
 def test_public_receiving_addresses_in_readme(
     tmp_path: Path, filename: str, prefix: str, expected_severity: IssueSeverity, newline: str
 ) -> None:
-    # The ordinary detector emits all four address types in this model context.
+    # The token-model path gives the other addresses enough confidence to be reported.
     directory = tmp_path / "token-model"
     directory.mkdir()
     path = directory / filename
@@ -1104,17 +1104,13 @@ def test_public_receiving_addresses_in_readme(
 def test_nano_receiving_address_in_readme_is_informational(tmp_path: Path) -> None:
     path = tmp_path / "README.md"
     xno = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
-    payload = f"# Donations\nNano: {xno}\n".encode()
-    path.write_bytes(payload)
-
+    path.write_bytes(f"# Donations\nNano: {xno}\n".encode())
     aggregate = scan_model_directory_or_file(str(path), cache_enabled=False)
-
-    assert {(issue.details["secret_type"], issue.details["position"]) for issue in aggregate.issues} == {
-        ("Nano Address", payload.index(xno.encode())),
-    }
-    for issue in aggregate.issues:
-        assert issue.severity == IssueSeverity.INFO
-        assert issue.details.get("readme_severity_adjusted")
+    [issue] = aggregate.issues
+    assert issue.details["secret_type"] == "Nano Address"
+    assert issue.details["position"] == len("# Donations\nNano: ")
+    assert issue.severity == IssueSeverity.INFO
+    assert issue.details["readme_severity_adjusted"] is True
     assert determine_exit_code(aggregate) == 0
 
 
