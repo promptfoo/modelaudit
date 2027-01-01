@@ -543,7 +543,7 @@ jobs:
       - *sync-parallel-dependencies
 
       - name: Cache Codecov CLI
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/modelaudit-codecov
           key: codecov-cli-linux-x64-v11.3.1
@@ -739,7 +739,7 @@ jobs:
       - *checkout-repo
 
       - name: Cache protoc archive
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/protoc-33.5-linux-x86_64.zip
           key: protoc-linux-x64-33.5
@@ -932,7 +932,7 @@ jobs:
 
       - &cache-cargo
         name: Cache Cargo dependencies
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
