@@ -48,7 +48,7 @@ The catalog currently contains 118 rules.
 | `S108` | CRITICAL         | runpy module usage                  | Running Python modules as scripts                           |
 | `S109` | CRITICAL         | webbrowser module usage             | Opening web browsers programmatically                       |
 | `S110` | HIGH             | ctypes module usage                 | Foreign function interface via ctypes                       |
-| `S111` | CRITICAL         | pty process spawn usage             | Pseudo-terminal process spawning via pty.spawn              |
+| `S111` | CRITICAL         | pty and tty module usage            | Terminal access via pty or tty, including pty.spawn         |
 | `S112` | CRITICAL         | interactive code execution usage    | Interactive code execution via the code module              |
 | `S113` | HIGH             | dynamic function construction usage | Runtime construction of code or function objects via types  |
 | `S114` | MEDIUM           | AST code parsing usage              | Runtime parsing of executable Python syntax via ast         |

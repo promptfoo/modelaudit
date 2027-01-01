@@ -38,6 +38,10 @@ class TestRuleRegistry:
             "import osx",
             "from osx import path",
             "import osx; import sysx",
+            "empty.spawn()",
+            "barcode.InteractiveConsole()",
+            "dtypes.FunctionType()",
+            "fast.parse(source)",
         ],
     )
     def test_find_matching_rule_edge_case_non_matches(self, message: str | None) -> None:
@@ -449,6 +453,26 @@ class TestScanResultIntegration:
         # Should be upgraded to CRITICAL
         assert result.issues[0].severity == IssueSeverity.CRITICAL
 
+    @pytest.mark.parametrize(
+        ("code", "expression"),
+        [
+            ("S111", "pty.spawn(cmd)"),
+            ("S112", "code.InteractiveInterpreter()"),
+            ("S113", "types.CodeType()"),
+            ("S114", "ast.parse(source)"),
+        ],
+    )
+    def test_import_suppression_does_not_hide_unrelated_findings(self, code: str, expression: str) -> None:
+        """A model name can contain Python syntax without being an import finding."""
+        set_config(ModelAuditConfig.from_cli_args(suppress=[code]))
+        result = ScanResult("test_scanner")
+        result.add_issue(expression, severity=IssueSeverity.CRITICAL)
+        assert not result.issues
+
+        message = f"Model name blocked by policy: quarantined-{expression}"
+        result.add_issue(message, severity=IssueSeverity.CRITICAL)
+        assert [(issue.message, issue.severity) for issue in result.issues] == [(message, IssueSeverity.CRITICAL)]
+
     def test_add_check_with_rule_detection(self):
         """Test that checks also detect rules."""
         result = ScanResult("test_scanner")
@@ -529,7 +553,7 @@ class TestScanResultIntegration:
 class TestRulePatterns:
     """Test that rule patterns match expected messages."""
 
-    def test_code_execution_patterns(self):
+    def test_code_execution_patterns(self) -> None:
         """Test S100-S199 patterns."""
         test_cases = [
             ("import os", "S101"),
