@@ -7,6 +7,7 @@ import stat
 import tempfile
 import zipfile
 import zlib
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import pairwise
@@ -1914,9 +1915,15 @@ class ZipScanner(BaseArchiveScanner):
                 and (f"{root}/.data/version" in z.NameToInfo or f"{root}/version" in z.NameToInfo)
             }
 
-            package_has_peers = bool(package_roots) and sum(info.filename.endswith(".py") for info in entries) > 1
-
-            package_imports = PackageImports() if package_has_peers else None
+            package_modules = {
+                name: root
+                for name in z.NameToInfo
+                if name.endswith(".py")
+                and (root := name.partition("/")[0]) in package_roots
+                and not name.startswith(f"{root}/.data/")
+            }
+            module_counts = Counter(package_modules.values())
+            peers = {root: PackageImports() for root, count in module_counts.items() if count > 1}
 
             # Scan each file in the archive
             extracted_uncompressed_size = 0
@@ -2034,18 +2041,12 @@ class ZipScanner(BaseArchiveScanner):
                                 result.merge_member_result(mar_python_result, name)
                                 if not mar_python_result.success:
                                     scan_complete = False
-                        root, _, module_name = name.partition("/")
-                        is_package_module = (
-                            root in package_roots
-                            and module_name.endswith(".py")
-                            and not module_name.startswith(".data/")
-                        )
-                        if not is_mar_python_fallback or is_package_module:
+                        package_root = package_modules.get(name, "")
+                        if not is_mar_python_fallback or package_root:
                             scan_archive_member_for_known_risks(
                                 archive_kind="ZIP",
-                                torch_package_module=is_package_module,
-                                package_has_peers=package_has_peers,
-                                package_imports=package_imports,
+                                torch_package_module=bool(package_root),
+                                package_imports=peers.get(package_root),
                                 archive_path=path,
                                 member_name=name,
                                 tmp_path=tmp_path,

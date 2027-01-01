@@ -49,7 +49,12 @@ def test_alternative_callees_share_argument_evaluation_but_not_mutations(
     ("prefix", "after", "risk"),
     [
         ("eval = len", "", False),
+        ("cb = len; eval = len", "", False),
+        ("exec = len; eval = len", "", False),
         ("saved = eval; eval = len", "", False),
+        ("saved = eval; eval = len", "saved('1+1')", True),
+        ("eval = len; saved = eval", "saved('1+1')", False),
+        ("saved = eval; eval = len; saved = eval", "saved('1+1')", False),
         ("saved = eval\neval = len", "", False),
         ("len = eval; eval = len", "", True),
         ("eval = eval", "", True),
@@ -58,8 +63,9 @@ def test_alternative_callees_share_argument_evaluation_but_not_mutations(
         ("eval=len", "del globals()['eval']", True),
     ],
 )
-def test_class_snippets_keep_module_bindings(prefix: str, after: str, risk: bool) -> None:
-    source = f"{prefix}\nclass Box:\n    def run(self): return eval('1+1')\n{after}\nanswer=Box().run()\n"
+@pytest.mark.parametrize("call", ["", "answer=Box().run()"])
+def test_class_snippets_keep_module_bindings(prefix: str, after: str, risk: bool, call: str) -> None:
+    source = f"{prefix}\nclass Box:\n    def run(self): return eval('1+1')\n{after}\n{call}\n"
     findings = JITScriptDetector().scan_model(source.encode(), "pytorch", "model.pt")
     assert any(f.severity == "CRITICAL" for f in findings) is risk
 

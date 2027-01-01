@@ -2597,11 +2597,11 @@ def _indexed_property(node: ast.stmt) -> ast.Subscript | None:
     return None
 
 
-def _replaced_property_defaults(tree: ast.AST) -> dict[ast.expr, ast.expr]:
+def _replaced_property_defaults(tree: ast.Module) -> dict[ast.expr, ast.expr]:
     """Use an installed default only if the original cannot escape or be read."""
     from ..detectors._jit_builtins import _SCALAR_SHADOWS, _fresh_instance_method, _getter_default_write
 
-    if not isinstance(tree, ast.Module) or len(tree.body) < 3:
+    if len(tree.body) < 3:
         return {}
     match _getter_default_write(tree.body[-2]):
         case target, "__defaults__", ast.Tuple(elts=[ast.List(elts=items) as installed]):
@@ -2722,8 +2722,8 @@ def _final_callback_binding(tree: ast.Module) -> ast.Assign | None:
 
 
 class _HighRiskPythonCallVisitor(ast.NodeVisitor):
-    def __init__(self, *, isolate_methods: bool = False) -> None:
-        self._isolate_methods = isolate_methods
+    def __init__(self) -> None:
+        self._isolate_methods = False
         self._installed_defaults: dict[ast.expr, ast.expr] = {}
         self._callback_binding: ast.Assign | None = None
         self._deferred_builtins: frozenset[str] = frozenset()
@@ -6242,24 +6242,22 @@ def high_risk_python_calls_in_tree(
     peer: tuple[str, PackageImports] | None = None,
 ) -> set[HighRiskPythonCall]:
     """Return high-risk calls resolvable from an already parsed Python tree."""
+    visitor = _HighRiskPythonCallVisitor()
     names: set[str] = set()
-    isolate = False
     if builtin_limits is not None:
-        from ..detectors.jit_script import JITScriptDetector
+        from ..detectors.jit_script import DANGEROUS_BUILTINS, JITScriptDetector
 
+        package_has_peers = package_has_peers or peer is not None
         names = JITScriptDetector._package_builtin_calls_in_tree(
             tree, builtin_limits, package_has_peers=package_has_peers, peer=peer
         )
-        isolate = not package_has_peers and not builtin_limits and _methods_stay_dormant(tree)
-    visitor = _HighRiskPythonCallVisitor(isolate_methods=isolate)
-    if builtin_limits is not None and not package_has_peers:
-        from ..detectors.jit_script import DANGEROUS_BUILTINS
-
-        visitor._deferred_builtins = frozenset(DANGEROUS_BUILTINS)
-        if not (builtin_limits or isolate):
-            visitor._installed_defaults = _replaced_property_defaults(tree)
-            if isinstance(tree, ast.Module):
-                visitor._callback_binding = _final_callback_binding(tree)
+        if not package_has_peers:
+            visitor._deferred_builtins = frozenset(DANGEROUS_BUILTINS)
+            if not builtin_limits:
+                visitor._isolate_methods = _methods_stay_dormant(tree)
+                if not visitor._isolate_methods and isinstance(tree, ast.Module):
+                    visitor._installed_defaults = _replaced_property_defaults(tree)
+                    visitor._callback_binding = _final_callback_binding(tree)
     visitor.visit(tree)
     visitor.risky_calls.update(names & _HIGH_RISK_PYTHON_CALLS)
     if builtin_limits is not None and visitor.returned_builtins - visitor.risky_calls:
@@ -6388,7 +6386,6 @@ def scan_archive_member_for_known_risks(
     analyze_executable_content: bool = True,
     sniff_python_source: bool = False,
     torch_package_module: bool = False,
-    package_has_peers: bool = False,
     package_imports: PackageImports | None = None,
 ) -> None:
     """Inspect generic archive members that nested dispatch would otherwise ignore.
@@ -6433,8 +6430,7 @@ def scan_archive_member_for_known_risks(
             calls = high_risk_python_calls_in_source(
                 source_bytes,
                 builtin_limits=builtin_limits,
-                package_has_peers=package_has_peers,
-                peer=(member_name, package_imports) if package_imports else None,
+                peer=(member_name, package_imports) if torch_package_module and package_imports else None,
             )
             if builtin_limits:
                 checks.incomplete_python("has unresolved PyTorch aliases", reasons=sorted(builtin_limits))

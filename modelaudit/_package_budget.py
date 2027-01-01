@@ -15,31 +15,42 @@ if TYPE_CHECKING:
     from modelaudit.detectors._jit_builtins import _BuiltinWork
 
 
-class _Resolver(Enum):
-    GETATTR = auto()
+class PeerRisk(Enum):
+    CALLBACK = auto()
+    LOOKUP = auto()
+    CONTAINER = auto()
+    PROPERTY = auto()
+
+
+PEER_HELPERS = {
+    "getattr": PeerRisk.LOOKUP,
+    "property": PeerRisk.PROPERTY,
+    **dict.fromkeys(("list", "tuple", "set", "dict"), PeerRisk.CONTAINER),
+}
 
 
 @dataclass
-class PeerLookups:
-    """Locally resolved halves of a cross-module attribute lookup."""
+class PeerUses:
+    """Local evidence for matching imported helpers, collected before aliases change."""
 
-    calls: set[ast.Call] = field(default_factory=set)
-    risky: set[ast.expr] = field(default_factory=set)
-    exports: set[str] = field(default_factory=set)
+    getters: set[ast.Call] = field(default_factory=set)
+    risks: set[tuple[ast.expr, PeerRisk]] = field(default_factory=set)
+    exposed_method: bool = False
+    callback_reads: int = 0
 
 
-_Value = str | frozenset[str] | _Resolver | None
+_Value = str | frozenset[str] | PeerRisk
 
 
 @dataclass(eq=False, slots=True)
 class _Slot:
-    # None marks a dangerous builtin, strings name peers, and a frozen set
-    # describes dangerous members of the reexported builtin module.
+    # Strings name peer modules. Frozen sets describe the builtin namespace.
     values: set[_Value] = field(default_factory=set)
     copies: set[_Slot] = field(default_factory=set)
     attributes: dict[str, _Slot] = field(default_factory=dict)
     read: bool = False
-    risky_lookup: bool = False
+    risks: set[PeerRisk] = field(default_factory=set)
+    lookups: list[tuple[_Slot, _Slot]] = field(default_factory=list)
 
 
 @dataclass
@@ -53,8 +64,8 @@ class PackageImports:
         member: str,
         nodes: list[tuple[ast.AST, bool]],
         reads: set[str],
-        getters: PeerLookups,
-        exports: list[tuple[str, frozenset[str] | None]],
+        uses: PeerUses,
+        exports: Iterator[tuple[str, frozenset[str] | PeerRisk]],
         reserve: Callable[[int], bool],
     ) -> bool:
         """Return whether new import evidence reaches a read. Never load peer code."""
@@ -95,8 +106,6 @@ class PackageImports:
             child = parent
         pending.extend((symbol(absolute, name), value) for name, value in exports)
 
-        pending.extend((symbol(absolute, name), _Resolver.GETATTR) for name in getters.exports)
-
         # Private local slots distinguish imports read in this module from
         # its own builtin aliases, which the ordinary visitor already tracks.
         local: dict[str, _Slot] = {}
@@ -129,14 +138,26 @@ class PackageImports:
                             unread.add(alias)
         # Children precede parents here. Each attribute path is built once.
         for stmt, exported in reversed(nodes):
+            if uses.exposed_method:
+                if isinstance(stmt, ast.Call):
+                    uses.risks.add((stmt.func, PeerRisk.PROPERTY))
+                elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    uses.risks.update((d, PeerRisk.PROPERTY) for d in stmt.decorator_list)
             if isinstance(stmt, (ast.Attribute, ast.Call)):
                 match stmt:
                     case ast.Attribute(value=obj, attr=attr, ctx=ast.Load()):
                         pass
                     case ast.Call(func=func, args=[obj, ast.Constant(value=str() as attr), *_]) if (
-                        stmt in getters.calls or (isinstance(func, ast.Name) and func.id == "getattr")
+                        stmt in uses.getters or (isinstance(func, ast.Name) and func.id == "getattr")
                     ):
                         pass
+                    case ast.Call(func=func, args=[obj, ast.Constant(value=str() as attr), *_]):
+                        # If both operands are imported, delay the attribute
+                        # read until the callee resolves to the real getattr.
+                        if (getter := reference(func)) and (owner := reference(obj)):
+                            attributes[stmt] = result = _Slot(read=True)
+                            getter.lookups.append((owner, _Slot(attributes={attr: result})))
+                        continue
                     case _:
                         continue
                 if owner := reference(obj):
@@ -183,9 +204,9 @@ class PackageImports:
                     if not alias_to(source, name, exported):
                         return False
 
-        for callee in getters.risky:
+        for callee, risk in uses.risks:
             if slot := reference(callee):
-                slot.risky_lookup = True
+                slot.risks.add(risk)
 
         matched = False
         # Each slot/value pair is published once. New edges also receive
@@ -198,14 +219,18 @@ class PackageImports:
                 return matched
             slot.values.add(value)
             pending.extend((target, value) for target in slot.copies)
-            if value is None:
-                matched |= slot.read
-            elif value is _Resolver.GETATTR:
-                matched |= slot.risky_lookup
+            if isinstance(value, PeerRisk):
+                matched |= slot.read if value is PeerRisk.CALLBACK else value in slot.risks
+                if value is PeerRisk.LOOKUP:
+                    for owner, projection in slot.lookups:
+                        if not connect(owner, projection):
+                            return matched
             elif isinstance(value, frozenset):
-                if getter := slot.attributes.get("getattr"):
-                    pending.append((getter, _Resolver.GETATTR))
-                pending.extend((projected, None) for name, projected in slot.attributes.items() if name in value)
+                for name, projected in slot.attributes.items():
+                    if name in value:
+                        pending.append((projected, PeerRisk.CALLBACK))
+                    elif name in PEER_HELPERS:
+                        pending.append((projected, PEER_HELPERS[name]))
             else:
                 for name, projected in slot.attributes.items():
                     if not connect(symbol(value, name), projected):
