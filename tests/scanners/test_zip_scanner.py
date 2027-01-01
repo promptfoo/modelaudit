@@ -4847,6 +4847,7 @@ def test_torch_package_immediate_peer_replacement(
             "from . import entry0; lookup=getattr; lookup=lambda *args: len; answer=lookup(entry0, 'cb')('1+1')",
         ),
         ("filter(eval, ['0'])", "from . import entry0"),
+        ("cb=eval", "from . import entry0; getattr=lambda *a:len; getattr(entry0,'cb')('1')"),
         ("cb=eval; cb=len; from . import entry1", "from .entry0 import cb; cb('1')"),
         ("cb=eval", "from .entry0 import cb\ndef globals():return {'cb':len}\nglobals()['cb']('1')"),
         ("def vars(x):return {'eval':len}", "import builtins; from .entry0 import vars; vars(builtins)['eval']('1')"),
@@ -4854,7 +4855,13 @@ def test_torch_package_immediate_peer_replacement(
             "from builtins import getattr",
             "import builtins; from .entry0 import getattr; a,b=getattr,lambda *a:len; b(builtins,'eval')('1')",
         ),
+        ("cb=eval; other=len\ndef carrier():pass", "from .entry0 import carrier; carrier.__globals__['other']('1')"),
+        (
+            "cb=eval\nclass carrier:__globals__={'cb':len}",
+            "from .entry0 import carrier; carrier.__globals__['cb']('1')",
+        ),
         ("from builtins import list", "from .entry0 import list; list([eval])"),
+        ("from builtins import iter", "from .entry0 import iter; iter([eval])"),
         (
             "from builtins import map, sorted",
             "from .entry0 import map, sorted; list(map(str,[eval])); sorted([eval],key=id)",
@@ -4869,6 +4876,8 @@ def test_torch_package_peer_callbacks_not_invoked(check_peers: _CheckPeers, sour
     ("source", "alias", "member", "uncertain"),
     [
         ("from builtins import getattr", "getattr", "eval", True),
+        ("getattr=[getattr][0]", "lookup", "eval", True),
+        ("getattr=[getattr][0]", "lookup", "len", False),
         ("import builtins as b; getattr=b.getattr", "lookup", "exec", True),
         ("from builtins import getattr", "getattr", "len", False),
         ("def getattr(*args):return len", "getattr", "eval", False),
@@ -4937,6 +4946,22 @@ def _peer_lookup(helper: str, lookup: str, binding: str = "pass") -> str:
         ("from builtins import CB as run, eval as unused", "from .src import *; run('1+1')"),
         ("from builtins import CB as run, eval as unused; __all__=['run']", "from .src import *; run('1+1')"),
         ("cb=[CB]", "from .src import cb; cb[0]('0')"),
+        ("cb=CB\ndef carrier():pass", "from .src import carrier; carrier.__globals__['cb']('1')"),
+        ("cb=CB\ndef carrier():pass", "from . import src; src.carrier.__globals__.get('cb')('1')"),
+        ("import builtins", "from .src import builtins; builtins.__getattribute__('CB')('1')"),
+        ("from builtins import iter", _peer_lookup("iter", "iter([CB]).__next__()")),
+        ("from builtins import next", _peer_lookup("next", "next(iter([CB]))")),
+        ("from builtins import reversed", _peer_lookup("reversed", "next(reversed([CB]))")),
+        *[
+            ("cb=CB", f"from . import src\n{binding}\ngetattr(src,'cb')('1')")
+            for binding in (
+                "getattr=[getattr][0]",
+                "getattr=getattr.__call__",
+                "import builtins; getattr=getattr(builtins,'getattr')",
+                "if len([]): getattr=len",
+            )
+        ],
+        ("cb=CB", "from . import src\ndef f(getattr):return getattr(src,'cb')('1')\nnext(iter([f]))(getattr)"),
         ("cb=CB", "from .src import cb; globals()['cb']('1')"),
         ("cb=CB", "from .src import cb; globals().copy()['cb']('1')"),
         ("import builtins as b", "from .src import b; globals().get('b').CB('1')"),

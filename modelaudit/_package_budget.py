@@ -35,12 +35,8 @@ PEER_HELPERS = {
     "vars": PeerRisk.NAMESPACE,
     "property": PeerRisk.PROPERTY,
     **CALLBACK_BUILTINS,
-    **dict.fromkeys(("list", "tuple", "set", "dict"), PeerRisk.CONTAINER),
+    **dict.fromkeys(("list", "tuple", "set", "dict", "iter", "next", "reversed"), PeerRisk.CONTAINER),
 }
-
-
-_Export = frozenset[str] | PeerRisk
-_Value = str | _Export | tuple["_Slot", str, _Export]
 
 
 @dataclass(eq=False, slots=True)
@@ -55,6 +51,11 @@ class _Slot:
     when: dict[PeerRisk | str, list[tuple[_Slot, _Slot]]] = field(default_factory=lambda: defaultdict(list))
 
 
+# A function carries the slot of its defining namespace through reexports.
+PeerExport = frozenset[str] | PeerRisk | _Slot
+_Value = str | PeerExport | tuple[_Slot, str, PeerExport]
+
+
 @dataclass
 class PeerUses:
     """Build local edges while the visitor still knows the aliases at each use."""
@@ -63,9 +64,11 @@ class PeerUses:
     replaced: ast.alias | None = None
     exposed_method: bool = False
     callback_reads: int = 0
+    function_globals: _Slot = field(default_factory=_Slot)
+    helpers: set[tuple[_Slot, PeerRisk]] = field(default_factory=set)
     namespaces: set[_Slot] = field(default_factory=set)
     slots: dict[ast.AST | str, _Slot] = field(default_factory=lambda: defaultdict(_Slot))
-    partial: dict[ast.stmt, set[tuple[str, _Export]]] = field(default_factory=lambda: defaultdict(set))
+    partial: dict[ast.stmt, set[tuple[str, PeerExport]]] = field(default_factory=lambda: defaultdict(set))
     aliases: set[tuple[ast.AST, str, bool]] = field(default_factory=set)
 
     def slot(self, node: ast.AST | str) -> _Slot:
@@ -107,7 +110,7 @@ class PackageImports:
         member: str,
         nodes: list[tuple[ast.AST, bool]],
         uses: PeerUses,
-        exports: set[tuple[str, _Export]],
+        exports: set[tuple[str, PeerExport]],
         reserve: Callable[[int], bool],
     ) -> bool:
         """Return whether new import evidence reaches a read. Never load peer code."""
@@ -140,7 +143,10 @@ class PackageImports:
             parent, _, name = child.rpartition(".")
             pending.append((symbol(parent, name), child))
             child = parent
-        pending.extend((symbol(absolute, name), value) for name, value in exports)
+        for name, export in exports:
+            pending.append((symbol(absolute, name), export))
+            if export is uses.function_globals:
+                pending.append((uses.slot(name), export))
         for name in uses.reads:
             uses.slot(name).risks.add(PeerRisk.CALLBACK)
         for expr, name, exported in uses.aliases:
@@ -225,6 +231,7 @@ class PackageImports:
         for local in uses.slots.values():
             local.reader = importer
         pending.extend((ns, absolute) for ns in uses.namespaces)
+        pending.extend(uses.helpers)
         matched = False
         # Each slot/value pair is published once. New edges also receive
         # earlier values via connect(), so reexports can precede their source.
@@ -250,19 +257,21 @@ class PackageImports:
                     connect(source, destination)
             if isinstance(value, PeerRisk):
                 matched |= value in slot.risks
-            elif isinstance(value, frozenset):
+            elif not isinstance(value, tuple):
                 for name, projected in slot.attributes.items():
-                    if name in value:
+                    # Keep a saved reader's receiver and any ordinary module
+                    # export with the same name.
+                    if name == "__getattribute__" or (name == "__dict__" and not isinstance(value, _Slot)):
+                        pending.append((projected, value))
+                    if isinstance(value, _Slot):
+                        if name == "__globals__":
+                            connect(value, projected)
+                    elif isinstance(value, str):
+                        connect(symbol(value, name), projected)
+                    elif name in value:
                         pending.append((projected, PeerRisk.CALLBACK))
                     elif name in PEER_HELPERS:
                         pending.append((projected, PEER_HELPERS[name]))
-            elif isinstance(value, str):
-                for name, projected in slot.attributes.items():
-                    # Keep both a saved reader's receiver and any ordinary
-                    # module export with the same name.
-                    if name in {"__getattribute__", "__dict__"}:
-                        pending.append((projected, value))
-                    connect(symbol(value, name), projected)
         return matched
 
 

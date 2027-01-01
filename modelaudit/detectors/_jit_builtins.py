@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from itertools import chain, islice
 from typing import NamedTuple, TypeGuard, TypeVar, cast
 
-from modelaudit._package_budget import CALLBACK_BUILTINS, PEER_HELPERS, PeerRisk, PeerUses
+from modelaudit._package_budget import CALLBACK_BUILTINS, PEER_HELPERS, PeerExport, PeerRisk, PeerUses
 
 _ContainerAliases = dict[tuple[object, ...], str | None]
 _ContainerFunctions = dict[tuple[object, ...], tuple[tuple[str, int], ...]]
@@ -3279,6 +3279,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     self.visit(element)
                     self._snapshot_literal_entry(element)
                     slots[node] = _EvaluatedCallable(builtin, self._function_summary_for_node(element))
+                if self.peer_uses and isinstance(element, ast.Name):
+                    helper = self._resolve_builtin_helper(element)
+                    if helper and helper in PEER_HELPERS:
+                        self.peer_uses.helpers.add((self.peer_uses.slot(node), PEER_HELPERS[helper]))
                 if self._resolve_operator_helper(element) == "globals()":
                     if not isinstance(element, ast.Name) or f"<namespace:{element.id}>" in self.defined_names[0]:
                         self._selected_namespace = True
@@ -3470,13 +3474,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _has_callback(self, slots: _ContainerAliases) -> bool:
         return self._reserve_index_work(len(slots)) and not self.dangerous_builtins.isdisjoint(slots.values())
 
-    def peer_exports(self) -> Iterator[tuple[str, frozenset[str] | PeerRisk]]:
+    def peer_exports(self) -> Iterator[tuple[str, PeerExport]]:
         """Export only live bindings. A container can carry the same callback as a scalar."""
         dangerous = frozenset(self.dangerous_builtins)
         markers = self.builtins_module_aliases[0]
         for name, value in self.alias_scopes[0].items():
             if value in dangerous or self._has_callback(self.container_alias_scopes[0].get(name, {})):
                 yield name, PeerRisk.CALLBACK
+            if self.peer_uses and self.function_summary_scopes[0].get(name):
+                self.peer_uses.namespaces.add(self.peer_uses.function_globals)
+                yield name, self.peer_uses.function_globals
             if name in markers:
                 yield name, dangerous
             prefix = self._builtin_helper_marker_prefix(name)
@@ -8834,18 +8841,25 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         keys = None if key is None else self._constant_strings(key)
         if keys is not None and (not keys or not self._reserve_index_work(len(keys))):
             return
+        builtins = None
         if callee is not None:
             helper = "vars" if key is None else "getattr"
-            # A branch join can retain more than one possible helper.
+            selected = self._resolve_builtin_helper(callee)
             if isinstance(callee, ast.Name):
+                # A branch join can retain more than one possible helper.
                 marker = self._builtin_helper_marker_prefix(callee.id) + helper
                 if any(marker in self.builtins_module_aliases[i] for i in self._visible_scope_indexes(callee.id)):
-                    callee = None
-            if callee is not None and self._is_builtin_helper(callee, helper):
+                    selected = helper
+            if selected == helper:
                 callee = None
-        builtins = (
-            frozenset(self.dangerous_builtins) if callee is not None and self._is_builtins_module(owner) else None
-        )
+            elif self._is_builtins_module(owner):
+                builtins = frozenset(self.dangerous_builtins)
+            elif isinstance(callee, ast.Name) and callee.id == helper == "getattr":
+                # An opaque assignment or conditional shadow may preserve getattr.
+                # Keep the peer read unless a different callable is known.
+                known = selected or self._function_summary_for_node(callee)
+                if not known or not self._is_guaranteed_resolvable_name(helper):
+                    callee = None
         uses.project(result, owner, keys, callee, builtins)
 
     def visit_Call(self, node: ast.Call, *, consumed: bool = False) -> None:
