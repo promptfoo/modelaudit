@@ -312,12 +312,8 @@ def _create_results(
                     if path in source_paths and is_location_in_file(issue.location, path):
                         source_path = path
                         break
-            physical = {
-                "artifactLocation": {
-                    "uri": _normalize_path_to_uri(source_path, source_identifiers),
-                    "uriBaseId": "%SRCROOT%",
-                }
-            }
+            uri = _normalize_path_to_uri(source_path, source_identifiers)
+            physical = {"artifactLocation": {"uri": uri, "uriBaseId": "%SRCROOT%"}}
             if issue.details and "line" in issue.details:
                 line, column = issue.details.get("line", 1), issue.details.get("column", 1)
                 if issue.location.startswith(f"{source_path}:"):

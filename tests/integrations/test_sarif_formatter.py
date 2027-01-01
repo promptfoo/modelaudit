@@ -5,6 +5,7 @@ import io
 import json
 import os
 import sys
+import tarfile
 import time
 import zipfile
 from pathlib import Path
@@ -612,22 +613,24 @@ def test_findings_inside_a_file_link_to_the_scanned_file(tmp_path: Path, monkeyp
     (tmp_path / "bad model.pkl").write_bytes(payload)
     with zipfile.ZipFile(tmp_path / "bundle.zip", "w") as bundle:
         bundle.writestr("weights.pkl", payload)
+    with tarfile.open("outer.tar", "w") as archive:
+        archive.add("bundle.zip")
 
-    (run,) = json.loads(format_sarif_output(scan_model_directory_or_file(str(tmp_path)), [str(tmp_path)]))["runs"]
-
-    files = {artifact["location"]["uri"] for artifact in run["artifacts"]}
-    assert files == {"bad%20model.pkl", "bundle.zip"}
+    audit = scan_model_directory_or_file(str(tmp_path), cache_enabled=False)
+    # A real POSIX filename can also spell the location of a nested ZIP.
+    audit.assets.append(AssetModel(path=str(tmp_path / "outer.tar:bundle.zip"), type="zip"))
+    (run,) = json.loads(format_sarif_output(audit, [str(tmp_path)]))["runs"]
+    files = {"bad%20model.pkl", "bundle.zip", "outer.tar"}
+    assert {artifact["location"]["uri"] for artifact in run["artifacts"]} == files | {"outer.tar%3Abundle.zip"}
     locations = [location for result in run["results"] for location in result["locations"]]
     assert {location["physicalLocation"]["artifactLocation"]["uri"] for location in locations} == files
     names = {name["fullyQualifiedName"] for location in locations for name in location.get("logicalLocations", [])}
     assert any(name.startswith("bad model.pkl (pos ") for name in names)
-    assert any(name.startswith("bundle.zip:weights.pkl") for name in names)
+    assert {"bundle.zip:weights.pkl", "outer.tar:bundle.zip:weights.pkl"} <= names
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-@pytest.mark.parametrize(
-    ("severity", "state"), [(IssueSeverity.CRITICAL, "unchanged"), (IssueSeverity.WARNING, "updated")]
-)
+@pytest.mark.parametrize("severity,state", [(IssueSeverity.CRITICAL, "unchanged"), (IssueSeverity.WARNING, "updated")])
 def test_inner_location_baseline(tmp_path: Path, legacy: bool, severity: IssueSeverity, state: str) -> None:
     audit = create_initial_audit_result()
     assets = [AssetModel(path="a model.pkl", type="pickle"), AssetModel(path="bundle.zip", type="zip")]
