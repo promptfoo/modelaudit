@@ -5,7 +5,7 @@ from typing import Any
 
 _FIELDS = frozenset({"message", "location", "type", "rule_code", "name"})
 DETAIL_FIELDS = frozenset(
-    {"evidence_fingerprint", "zip_entry_id", "zip_entry", "check_consolidation_key", "archive_source", "pickle_source"}
+    {"evidence_fingerprint", "zip_entry_id", "zip_entry", "check_consolidation_key", "pickle_source"}
 )
 
 

@@ -602,8 +602,6 @@ class CompressedScanner(BaseScanner):
 
             if finding.details:
                 finding.details["compressed_wrapper"] = provenance
-                if finding.details.get("archive_source") == temp_path:
-                    finding.details["archive_source"] = provenance
             else:
                 finding.details = {"compressed_wrapper": provenance}
 

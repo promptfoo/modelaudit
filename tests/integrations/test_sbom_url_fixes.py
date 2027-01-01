@@ -4,7 +4,6 @@ This module tests the fix for FileNotFoundError when generating SBOMs for conten
 downloaded from URLs (HuggingFace, cloud storage, etc.).
 """
 
-import gzip
 import hashlib
 import io
 import json
@@ -1138,19 +1137,19 @@ def test_sbom_scores_findings_located_inside_the_file(tmp_path: Path, legacy: bo
     with zipfile.ZipFile(bundle, "w") as z:
         z.write(malicious, "weights.pkl")
         z.writestr("entry.py", "eval('1+1')")
+    outer = tmp_path / "outer.mar"
+    with zipfile.ZipFile(outer, "w") as z:
+        z.writestr("MAR-INF/MANIFEST.json", '{"model":{"handler":"handler.py","serializedFile":"bundle.zip"}}')
+        z.writestr("handler.py", "def handle(data, context): return data")
+        z.write(bundle, bundle.name)
     checkpoint = create_mock_pytorch_zip(tmp_path / "m.pt", malicious=True)
     Path(finding.location).write_bytes(b"benign")
     scanned = scan_model_directory_or_file(str(tmp_path), cache_enabled=False)
-    # Include literal ZIP member locations without creating filenames containing colons on Windows.
-    members = {f"{bundle}:weights.pkl": "0", f"{bundle}:entry.py": "0", f"{checkpoint}:data.pkl": "0"}
-    scores = {str(malicious): "5", finding.location: "0", str(bundle): "7", str(checkpoint): "5", **members}
+    # Supply literal member names without creating filenames containing colons on Windows.
+    members = [f"{bundle}:weights.pkl", f"{bundle}:entry.py", f"{checkpoint}:data.pkl", f"{outer}:bundle.zip"]
+    scores = {str(malicious): "5", finding.location: "0", str(bundle): "7", str(checkpoint): "5", str(outer): "10"}
+    scores.update(dict.fromkeys(members, "0"))
     assert _sbom_property_values([str(tmp_path), *members], scanned, legacy, "risk_score") == scores
-
-    wrapped = tmp_path / "bundle.zip.gz"
-    wrapped.write_bytes(gzip.compress(bundle.read_bytes()))
-    scanned = scan_model_directory_or_file(str(wrapped), cache_enabled=False)
-    sources = {i.details["archive_source"] for i in scanned.issues if "archive_source" in i.details}
-    assert sources == {f"{wrapped} -> bundle.zip"}
 
     # The names of other files can start with the name of this one.
     archive, bare, other = "s3://example/a.zip", "s3://example/model", "s3://example/model (1).pkl"
@@ -1179,12 +1178,12 @@ def test_sbom_scores_only_the_most_specific_source(legacy: bool, suffix: str) ->
             (other, IssueSeverity.CRITICAL, {}),
             (other + " (pos 3)", IssueSeverity.WARNING, {}),
             (source + " (pos 7)", IssueSeverity.INFO, {}),
-            (other, IssueSeverity.CRITICAL, {"archive_source": unrelated, "pickle_source": source}),
-            (other, IssueSeverity.INFO, {"archive_source": source, "pickle_source": other}),
+            (other, IssueSeverity.CRITICAL, {"archive_entry": "stale", "pickle_source": source}),
+            (other + ":entry.py", IssueSeverity.INFO, {"archive_entry": "entry.py", "pickle_source": source}),
             (other, IssueSeverity.INFO, {"pickle_source": unrelated}),
         ]
     ]
-    scores = {source: "7", other: "8", unrelated: "0"}
+    scores = {source: "6", other: "9", unrelated: "0"}
     assert _sbom_property_values(list(scores), _scan_result(issues=issues), legacy, "risk_score") == scores
 
 

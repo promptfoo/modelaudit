@@ -21,10 +21,7 @@ def reported_source(location: str, details: Any, sources: Collection[str]) -> st
     """Trust only inventory sources consistent with the finding's displayed location."""
     if not isinstance(details, Mapping):
         return None
-    archive = details.get("archive_source")
-    if type(archive) is str and archive in sources and is_location_in_file(location, archive):
-        return archive
-    for key in ("zip_entry", "tar_entry", "entry", "pickle_filename"):
+    for key in ("archive_entry", "zip_entry", "tar_entry", "mar_entry", "entry", "pickle_filename"):
         member = details.get(key)
         if type(member) is str:
             path, separator, suffix = location.rpartition(f":{member}")
