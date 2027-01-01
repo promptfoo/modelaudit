@@ -79,8 +79,8 @@ class _DatasetPickleStream(BytesIO):
         return line
 
 
-def pickle_literal_spans(data: bytes, prefixes: tuple[bytes, ...]) -> Iterator[tuple[int, int]]:
-    """Locate literal boundaries in bounded, possibly concatenated pickle streams."""
+def pickle_literal_spans(data: bytes, prefixes: tuple[bytes, ...]) -> Iterator[tuple[int, int, bool]]:
+    """Yield literal bounds and whether the operand uses protocol 0 UNICODE escapes."""
     headers = {**_STRING_HEADERS, "SHORT_BINBYTES": 2, "BINBYTES": 5, "BINBYTES8": 9, "BYTEARRAY8": 9}
     sample = data[:_MAX_PICKLE_BYTES]
     stream = BytesIO(sample)
@@ -107,15 +107,16 @@ def pickle_literal_spans(data: bytes, prefixes: tuple[bytes, ...]) -> Iterator[t
             # trust a complete protocol 0/1 pickle, one segment at a time.
             if not framed and any(sample.find(prefix, segment, end) >= 0 for prefix in prefixes):
                 for start, stop in _pickle_metadata(sample[segment:end])[0]:
-                    yield segment + start, segment + stop
+                    # Only UNICODE ends directly at a newline in a validated pickle.
+                    yield segment + start, segment + stop, sample[segment + stop] == ord("\n")
             segment = end
         elif framed:
             if opcode.name in headers:
-                yield position + headers[opcode.name], end
+                yield position + headers[opcode.name], end, False
             elif opcode.name == "UNICODE":
-                yield position + 1, end - 1
+                yield position + 1, end - 1, True
             elif opcode.name == "STRING" and end >= position + 4:
-                yield position + 2, end - 2
+                yield position + 2, end - 2, False
         position = end
 
 

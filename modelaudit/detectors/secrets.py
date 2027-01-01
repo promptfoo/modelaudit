@@ -574,15 +574,30 @@ def _canonical_basic_auth_header_object_name_value(value: object) -> str | None:
     return _canonical_basic_auth_header_key(value)
 
 
+_PICKLE_UNICODE_ESCAPE = re.compile(rb"(?<!\\)\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})")
+
+
 def _binary_literal_text(data: bytes) -> str:
     """Keep one character per byte and separate strings from adjacent opcodes."""
     framed: bytearray | None = None
     prefixes = tuple(p for values in _BINARY_LITERAL_PREFIXES.values() for p in values)
-    for start, end in pickle_literal_spans(data, prefixes):
+    for start, end, escaped in pickle_literal_spans(data, prefixes):
         if framed is None:
             framed = bytearray(data)
         if start:
             framed[start - 1] = ord(" ")
+        # Protocol 0 escapes line breaks and other separators inside UNICODE.
+        if escaped:
+            for escape in _PICKLE_UNICODE_ESCAPE.finditer(data, start, end):
+                code = int(escape[0][2:], 16)
+                # Mark escaped word continuations without adding them to credential evidence.
+                if code < 128 and chr(code).isalnum():
+                    framed[escape.start()] = 0
+                elif code == ord("_"):
+                    framed[escape.start()] = 1
+                    framed[escape.end() - 1] = code
+                elif code <= 0x10FFFF:
+                    framed[escape.end() - 1] = ord(" ")
         # Append a boundary when a complete literal ends exactly at the scan limit.
         framed[end : end + 1] = b" "
     return (framed if framed is not None else data).decode("latin-1")
@@ -1681,7 +1696,10 @@ class SecretsDetector:
                     evidence = secret_text
                     is_nano = description == "Nano Address" and pattern.pattern == NANO_ADDRESS_PATTERN
                     if is_nano:
-                        if match.end() == len(match_text) and (
+                        end = match.end()
+                        if raw_data and raw_data.startswith(b"\\", end) and match_text.startswith(("\0", "\1"), end):
+                            continue
+                        if end == len(match_text) and (
                             not complete_input or (raw_data is not None and len(raw_data) > max_text_size)
                         ):
                             continue
