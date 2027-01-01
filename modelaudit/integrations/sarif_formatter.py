@@ -8,7 +8,7 @@ import contextlib
 import hashlib
 import json
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -22,6 +22,7 @@ from modelaudit.core_results import (
     results_have_operational_error,
 )
 from modelaudit.finding_identity import finding_identity, post_budget_global_key, readme_adjusted_occurrence
+from modelaudit.integrations._finding_source import is_location_in_file, reported_source
 from modelaudit.integrations._sarif_baseline import SarifBaseline, result_key
 from modelaudit.integrations._sarif_identity import (
     redact_source_identifier as _identity_location,
@@ -29,7 +30,6 @@ from modelaudit.integrations._sarif_identity import (
 from modelaudit.integrations._sarif_identity import (
     redact_source_text as _identity_text,
 )
-from modelaudit.integrations.sbom_generator import _is_location_in_file
 from modelaudit.integrations.source_serialization import (
     serialize_source_identifier,
     serialize_source_text,
@@ -109,7 +109,7 @@ def _create_run(
         prefiltered=True,
         source_identifiers=source_identifiers,
         serialized_properties=serialized_properties[: len(issues)],
-        source_paths={asset.path for asset in audit_result.assets},
+        source_paths=frozenset(asset.path for asset in audit_result.assets),
     )
 
     if baseline:
@@ -272,14 +272,14 @@ def _create_results(
     prefiltered: bool = False,
     source_identifiers: dict[str, str] | None = None,
     serialized_properties: list[dict[str, Any]] | None = None,
-    source_paths: Collection[str] = (),
+    source_paths: frozenset[str] = frozenset(),
 ) -> list[dict[str, Any]]:
     """Create SARIF results from issues."""
     if not prefiltered:
         issues = _primary_sarif_issues(issues)
     if source_identifiers is None or serialized_properties is None:
         source_identifiers, serialized_properties = _serialize_sarif_sources(
-            [issue.location for issue in issues if issue.location], issues
+            [*source_paths, *(issue.location for issue in issues if issue.location)], issues
         )
     results = []
     path_lengths = sorted({len(path) for path in source_paths}, reverse=True)
@@ -305,23 +305,34 @@ def _create_results(
         }
 
         if issue.location:
-            source_path = _containing_source(issue.location, source_paths, path_lengths)
+            source_path = reported_source(issue.location, issue.details, source_paths) or issue.location
+            if source_path not in source_paths:
+                for length in path_lengths:
+                    path = issue.location[:length]
+                    if path in source_paths and is_location_in_file(issue.location, path):
+                        source_path = path
+                        break
             physical = {
                 "artifactLocation": {
                     "uri": _normalize_path_to_uri(source_path, source_identifiers),
                     "uriBaseId": "%SRCROOT%",
                 }
             }
-            # The line of an archive member is not a line of the archive.
-            in_member = issue.location.startswith(f"{source_path}:")
-            if issue.details and "line" in issue.details and not in_member:
-                physical["region"] = {
-                    "startLine": issue.details.get("line", 1),
-                    "startColumn": issue.details.get("column", 1),
-                }
+            if issue.details and "line" in issue.details:
+                line, column = issue.details.get("line", 1), issue.details.get("column", 1)
+                if issue.location.startswith(f"{source_path}:"):
+                    # Keep resolved member coordinates off the outer archive.
+                    properties["line"] = line
+                    if "column" in issue.details:
+                        properties["column"] = column
+                else:
+                    physical["region"] = {"startLine": line, "startColumn": column}
             location: dict[str, Any] = {"physicalLocation": physical}
             if source_path != issue.location:
-                name = _relative_identifier(issue.location, source_identifiers)
+                # Normalize only the host path. Archive members may differ by a repeated separator.
+                name = source_identifiers[issue.location]
+                if name == issue.location:
+                    name = _relative_identifier(source_path, source_identifiers) + issue.location[len(source_path) :]
                 location["logicalLocations"] = [{"fullyQualifiedName": name}]
             result["locations"].append(location)
 
@@ -341,17 +352,6 @@ def _create_results(
         results.append(result)
 
     return results
-
-
-def _containing_source(location: str, source_paths: Collection[str], path_lengths: list[int]) -> str:
-    """Return the scanned file of a location such as "model.pkl (pos 42)" or "archive.zip:member"."""
-    if location in source_paths:
-        return location
-    for length in path_lengths:
-        path = location[:length]
-        if path in source_paths and _is_location_in_file(location, path):
-            return path
-    return location
 
 
 def _symbol_label(value: str) -> str:
@@ -380,56 +380,35 @@ def _fingerprint(issue: Issue, identity: Issue, severity: IssueSeverity) -> str:
     return hashlib.sha256(material.encode()).hexdigest()[:16]
 
 
-def _with_combined_locations(result: dict[str, Any]) -> dict[str, Any]:
-    """Restore the locations of older reports, which had the place inside the file in the artifact URI."""
-    locations = []
-    for location in result["locations"]:
-        if "logicalLocations" in location:
-            (name,) = location["logicalLocations"]
-            physical = dict(location["physicalLocation"])
-            uri = _quote_identifier(name["fullyQualifiedName"])
-            physical["artifactLocation"] = {**physical["artifactLocation"], "uri": uri}
-            properties = result.get("properties", {})
-            if "line" in properties:
-                physical["region"] = {"startLine": properties["line"], "startColumn": properties.get("column", 1)}
-            location = {"physicalLocation": physical}
-        locations.append(location)
-    return {**result, "locations": locations}
-
-
 def _annotate_baseline(results: list[dict[str, Any]], issues: list[Issue], baseline: SarifBaseline) -> None:
     """Reserve identical occurrences before pairing remaining results as updates."""
     exact = Counter(baseline)
+    prior_locations = {identity[1] for _, identity in exact}
     pending = []
     for result, issue in zip(results, issues, strict=True):
-        content = _JSON_VALUE_ADAPTER.dump_python(result, mode="json")
-        keys = [result_key(content), result_key(_with_combined_locations(content))]
-        for key in keys:
-            if exact[key]:
-                result["baselineState"] = "unchanged"
-                exact[key] -= 1
-                break
+        key = result_key(_JSON_VALUE_ADAPTER.dump_python(result, mode="json"), prior_locations)
+        if exact[key]:
+            result["baselineState"] = "unchanged"
+            exact[key] -= 1
         else:
-            pending.append((result, issue, [identity for _, identity in keys]))
+            pending.append((result, issue, key[1]))
 
     remaining = Counter(identity for _, identity in exact.elements())
     prior_levels = {key[:3] for key in remaining}
-    for result, issue, identities in pending:
-        for identity in identities:
-            rule, locations, level, _ = identity
-            if not remaining[identity]:
-                # Existing reports hash severity into the fingerprint. Check the prior
-                # level using only the current issue's producer-derived identity.
-                for severity in IssueSeverity:
-                    prior, _ = _sarif_severity(severity)
-                    if prior != level and (rule, locations, prior) in prior_levels:
-                        identity = (rule, locations, prior, _fingerprint(issue, finding_identity(issue), severity))
-                        if remaining[identity]:
-                            break
-            if remaining[identity]:
-                result["baselineState"] = "updated"
-                remaining[identity] -= 1
-                break
+    for result, issue, identity in pending:
+        rule, locations, level, _ = identity
+        if not remaining[identity]:
+            # Existing reports hash severity into the fingerprint. Check the prior
+            # level using only the current issue's producer-derived identity.
+            for severity in IssueSeverity:
+                prior, _ = _sarif_severity(severity)
+                if prior != level and (rule, locations, prior) in prior_levels:
+                    identity = (rule, locations, prior, _fingerprint(issue, finding_identity(issue), severity))
+                    if remaining[identity]:
+                        break
+        if remaining[identity]:
+            result["baselineState"] = "updated"
+            remaining[identity] -= 1
 
 
 def _create_artifacts(
@@ -591,13 +570,9 @@ def _relative_identifier(path: str, source_identifiers: dict[str, str] | None = 
     return p.as_posix()
 
 
-def _quote_identifier(identifier: str) -> str:
-    return quote(identifier, safe="/", errors="backslashreplace")
-
-
 def _normalize_path_to_uri(path: str, source_identifiers: dict[str, str] | None = None) -> str:
     """Normalize a file path to a URI format."""
-    return _quote_identifier(_relative_identifier(path, source_identifiers))
+    return quote(_relative_identifier(path, source_identifiers), safe="/", errors="backslashreplace")
 
 
 def _get_mime_type(file_type: str) -> str:
