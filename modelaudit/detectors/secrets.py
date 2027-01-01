@@ -8,6 +8,7 @@ Part of ModelAudit's critical security validation suite.
 
 import base64
 import binascii
+import codecs
 import hashlib
 import logging
 import math
@@ -574,6 +575,7 @@ def _canonical_basic_auth_header_object_name_value(value: object) -> str | None:
     return _canonical_basic_auth_header_key(value)
 
 
+_PICKLE_STRING_ESCAPE = re.compile(rb"\\(?:x[0-9a-fA-F]{2}|[0-7]{1,3}|[abfnrtv\\])")
 _PICKLE_UNICODE_ESCAPE = re.compile(rb"(?<!\\)\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})")
 
 
@@ -586,10 +588,11 @@ def _binary_literal_text(data: bytes) -> str:
             framed = bytearray(data)
         if start:
             framed[start - 1] = ord(" ")
-        # Protocol 0 escapes line breaks and other separators inside UNICODE.
         if escaped:
-            for escape in _PICKLE_UNICODE_ESCAPE.finditer(data, start, end):
-                code = int(escape[0][2:], 16)
+            unicode_escape = data[end] == ord("\n")
+            pattern = _PICKLE_UNICODE_ESCAPE if unicode_escape else _PICKLE_STRING_ESCAPE
+            for escape in pattern.finditer(data, start, end):
+                code = int(escape[0][2:], 16) if unicode_escape else codecs.escape_decode(escape[0])[0][0]
                 # Mark escaped word continuations without adding them to credential evidence.
                 if code < 128 and chr(code).isalnum():
                     framed[escape.start()] = 0

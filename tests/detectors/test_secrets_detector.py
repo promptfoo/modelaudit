@@ -84,13 +84,14 @@ class TestSecretsDetector:
     @pytest.mark.parametrize(
         "data",
         [
+            b"S'\\n" + _NANO_GENESIS.encode() + b"\\\\x41'\n.",
             pickle.dumps("\n" + _NANO_GENESIS, 0),
             pickle.dumps(["€" + _NANO_GENESIS], 0),
             *(pickle.dumps({"donate": _NANO_GENESIS.encode()}, protocol=p) for p in (3, 4, 5)),
             b"\xff" + _NANO_GENESIS.encode() + b"\xff",
             pickle.dumps(None, protocol=4) + b"Copyright".ljust(90) + _NANO_GENESIS.encode() + b"\n",
         ],
-        ids=["newline", "unicode", "protocol3", "protocol4", "protocol5", "non-utf8", "plaintext-after-stop"],
+        ids=["quoted", "newline", "unicode", "protocol3", "protocol4", "protocol5", "non-utf8", "plaintext-after-stop"],
     )
     def test_nano_bytes_have_exact_boundaries(self, data: bytes) -> None:
         [finding] = SecretsDetector().scan_bytes(data)
@@ -109,6 +110,8 @@ class TestSecretsDetector:
             assert not SecretsDetector().scan_bytes(prefix + address + b"\n.")
         for suffix in (rb"\u0041", rb"\u005f"):
             assert not SecretsDetector().scan_bytes(rb"V\u000a" + address + suffix + b"\n.")
+        for suffix in (rb"\x41", rb"\101"):
+            assert not SecretsDetector().scan_bytes(b"S'" + address + suffix + b"'\n.")
 
     @pytest.mark.parametrize("protocol", [0, 1, 4])
     @pytest.mark.parametrize("padding", [0, 100_000])
