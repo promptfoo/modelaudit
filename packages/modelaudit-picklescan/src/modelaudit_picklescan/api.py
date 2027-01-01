@@ -27,7 +27,7 @@ from enum import Enum, auto
 from importlib import import_module
 from importlib import metadata as importlib_metadata
 from pathlib import Path
-from typing import Any, BinaryIO, Literal, cast
+from typing import Any, BinaryIO, Literal, TypeGuard, cast
 
 from . import _source_parser
 from ._storage_literals import _STANDARD_BASE64, StorageLiteralMatcher, base64_token_segments
@@ -281,9 +281,8 @@ _NUMPY_RECONSTRUCT_REFERENCES = frozenset(
 )
 _NUMPY_NDARRAY_REFERENCES = frozenset({("numpy", "ndarray")})
 _NUMPY_DTYPE_REFERENCES = frozenset({("numpy", "dtype")})
-_NUMPY_SAFE_OBJECT_RECONSTRUCTION_REFERENCES = (
-    _NUMPY_RECONSTRUCT_REFERENCES | _NUMPY_NDARRAY_REFERENCES | _NUMPY_DTYPE_REFERENCES
-)
+_NUMPY_CONSTRUCTOR_REFERENCES = _NUMPY_RECONSTRUCT_REFERENCES | _NUMPY_DTYPE_REFERENCES
+_NUMPY_SAFE_OBJECT_RECONSTRUCTION_REFERENCES = _NUMPY_CONSTRUCTOR_REFERENCES | _NUMPY_NDARRAY_REFERENCES
 _CODECS_ENCODE_REFERENCES = frozenset({("_codecs", "encode")})
 _TRUSTED_STATIC_GETATTR_RECONSTRUCTIONS = frozenset(
     {
@@ -377,16 +376,9 @@ class _AbstractGlobal:
 
 
 class _AbstractValue(Enum):
-    BYTES = auto()
     NUMPY_DTYPE = auto()
     NUMPY_ARRAY_SEED = auto()
     NUMPY_ARRAY = auto()
-
-
-@dataclass(frozen=True)
-class _AbstractCallResult:
-    function: object
-    args: object
 
 
 @dataclass(frozen=True)
@@ -5869,7 +5861,13 @@ def _ordinary_checkpoint_positions(
         position = _optional_int(finding.details.get("position"))
         if reference not in supported or position is None or position < 0:
             continue
+        numpy_constructor = reference in _NUMPY_CONSTRUCTOR_REFERENCES
+        # Only the NumPy replay verifies names from the stack and memo.
         header = f"c{module}\n{name}\n".encode()
+        if finding.details.get("opcode") == "STACK_GLOBAL":
+            if not (numpy_constructor and safe_numpy):
+                continue
+            header = b"\x93"
         if not payload.startswith(header, position):
             continue
         invocations = calls.get(position, [])
@@ -5887,8 +5885,12 @@ def _ordinary_checkpoint_positions(
         if not trusted:
             continue
         shape = [(item.get("opcode"), item.get("positional_arg_count")) for item in invocations]
-        if reference in _NUMPY_RECONSTRUCT_REFERENCES | _NUMPY_DTYPE_REFERENCES:
-            ordinary = safe_numpy
+        if numpy_constructor:
+            ordinary = (
+                safe_numpy
+                and ("REDUCE", 3) in shape
+                and all(item in {("REDUCE", 3), ("BUILD", None)} for item in shape)
+            )
         elif reference == ("_codecs", "encode"):
             ordinary = all(item == ("REDUCE", 2) for item in shape)
         elif reference == ("torch._utils", "_rebuild_tensor_v2"):
@@ -6111,28 +6113,22 @@ def _call_graph_finding_is_safe_numpy_reconstruction_noise(
 
 
 def _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload: bytes | None) -> bool:
-    if not payload:
-        return False
-    if len(payload) > _SAFE_NUMPY_RECONSTRUCT_MAX_PAYLOAD_BYTES:
+    if not payload or len(payload) > _SAFE_NUMPY_RECONSTRUCT_MAX_PAYLOAD_BYTES:
         return False
 
     remaining = [_SAFE_NUMPY_RECONSTRUCT_MAX_OPCODES]
     keys_budget = _ProofKeys(_source_parser._DEADLINE.get())
+    encoded_bytes = 0
     saw_numpy_reconstruct = False
     stack: list[object] = []
     memo: dict[int, object] = {}
 
-    def pop_value() -> object:
-        return stack.pop() if stack else _ABSTRACT_UNKNOWN
-
-    def pop_marked_items() -> list[object] | None:
-        items: list[object] = []
-        while stack:
-            item = stack.pop()
-            if item is _ABSTRACT_MARK:
-                return list(reversed(items))
+    def pop_marked_items() -> list[object]:
+        items = []
+        while (item := stack.pop()) is not _ABSTRACT_MARK:
             items.append(item)
-        return None
+        items.reverse()
+        return items
 
     try:
         # A bytes subclass can preserve its own slicing behavior through scan_bytes.
@@ -6150,8 +6146,6 @@ def _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload: bytes | 
                 deadline=keys_budget.deadline,
             ):
                 opcode_name = opcode.name
-                if opcode_name in {"EXT1", "EXT2", "EXT4", "NEXT_BUFFER", "READONLY_BUFFER"}:
-                    return False
                 if opcode_name == "PROTO":
                     protocol = int(arg) if isinstance(arg, int) else 3
                     continue
@@ -6166,28 +6160,19 @@ def _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload: bytes | 
                 if opcode_name == "MARK":
                     stack.append(_ABSTRACT_MARK)
                 elif opcode_name == "GLOBAL":
-                    module, name = _pickle_global_arg_parts(arg)
-                    stack.append(
-                        _AbstractGlobal(*_proof_global(module, name, protocol))
-                        if module and name
-                        else _ABSTRACT_UNKNOWN
-                    )
+                    module, name = arg.split(" ")
+                    stack.append(_AbstractGlobal(*_proof_global(module, name, protocol)))
                 elif opcode_name == "STACK_GLOBAL":
-                    stack_name = pop_value()
-                    stack_module = pop_value()
-                    stack.append(
-                        _AbstractGlobal(stack_module, stack_name)
-                        if isinstance(stack_module, str) and isinstance(stack_name, str)
-                        else _ABSTRACT_UNKNOWN
-                    )
-                elif opcode_name in _PROTO0_1_LITERAL_OPCODES:
-                    stack.append(str(arg))
-                elif opcode_name in _PICKLE_BINARY_BYTE_LITERAL_OPCODES:
-                    stack.append(_AbstractValue.BYTES)
-                elif opcode_name in _PICKLE_NUMBER_OPCODES:
+                    stack_name, stack_module = stack.pop(), stack.pop()
+                    if not isinstance(stack_module, str) or not isinstance(stack_name, str):
+                        return False
+                    stack.append(_AbstractGlobal(stack_module, stack_name))
+                elif (
+                    opcode_name in _PICKLE_LITERAL_OPCODES
+                    or opcode_name in _PICKLE_NUMBER_OPCODES
+                    or opcode_name == "NONE"
+                ):
                     stack.append(arg)
-                elif opcode_name == "NONE":
-                    stack.append(None)
                 elif opcode_name in {"NEWTRUE", "NEWFALSE"}:
                     stack.append(opcode_name == "NEWTRUE")
                 elif opcode_name == "EMPTY_TUPLE":
@@ -6198,57 +6183,56 @@ def _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload: bytes | 
                     stack.append(_ProofDictionary())
                 elif opcode_name in {"LIST", "DICT", "TUPLE"}:
                     items = pop_marked_items()
-                    if items is None:
-                        stack.append(_ABSTRACT_UNKNOWN)
-                    elif opcode_name == "DICT":
+                    if opcode_name == "DICT":
                         stack.append(_abstract_dict_from_items(items, keys_budget))
                     else:
                         stack.append(tuple(items) if opcode_name == "TUPLE" else items)
                 elif opcode_name in {"TUPLE1", "TUPLE2", "TUPLE3"}:
                     tuple_size = int(opcode_name[-1])
                     if len(stack) < tuple_size:
-                        stack.append(_ABSTRACT_UNKNOWN)
-                        continue
+                        return False
                     items = stack[-tuple_size:]
                     del stack[-tuple_size:]
                     stack.append(tuple(items))
                 elif opcode_name in {"APPEND", "APPENDS"}:
-                    items = [pop_value()] if opcode_name == "APPEND" else pop_marked_items()
-                    if items is not None and stack and isinstance(stack[-1], list):
-                        stack[-1].extend(items)
+                    items = [stack.pop()] if opcode_name == "APPEND" else pop_marked_items()
+                    if not isinstance(stack[-1], list):
+                        return False
+                    stack[-1].extend(items)
+                elif opcode_name in {"SETITEM", "SETITEMS"}:
+                    if opcode_name == "SETITEM":
+                        value = stack.pop()
+                        items = [stack.pop(), value]
                     else:
-                        stack.append(_ABSTRACT_UNKNOWN)
-                elif opcode_name == "SETITEM":
-                    value = pop_value()
-                    key = pop_value()
-                    if stack and isinstance(stack[-1], dict):
-                        keys_budget.check(key, target=stack[-1])
-                        stack[-1][key] = value
-                    else:
-                        stack.append(_ABSTRACT_UNKNOWN)
-                elif opcode_name == "SETITEMS":
-                    items = pop_marked_items()
-                    if items is not None and stack and isinstance(stack[-1], dict):
-                        _abstract_dict_from_items(items, keys_budget, target=stack[-1])
-                    else:
-                        stack.append(_ABSTRACT_UNKNOWN)
+                        items = pop_marked_items()
+                    if not isinstance(stack[-1], dict):
+                        return False
+                    _abstract_dict_from_items(items, keys_budget, target=stack[-1])
                 elif opcode_name in {"BINPUT", "LONG_BINPUT", "PUT", "MEMOIZE"}:
                     key = len(memo) if opcode_name == "MEMOIZE" else _proof_memo_index(arg)
-                    if not stack:
-                        return False
                     memo[key] = stack[-1]
                 elif opcode_name in {"BINGET", "LONG_BINGET", "GET"}:
-                    key = _proof_memo_index(arg)
-                    if key not in memo:
-                        return False
-                    stack.append(memo[key])
-                elif opcode_name == "REDUCE":
-                    args = pop_value()
-                    function = pop_value()
-                    if _abstract_global_is(function, _CODECS_ENCODE_REFERENCES):
+                    stack.append(memo[_proof_memo_index(arg)])
+                elif opcode_name in {"REDUCE", "NEWOBJ"}:
+                    args, function = stack.pop(), stack.pop()
+                    if opcode_name == "NEWOBJ":
+                        if _abstract_global_is(function, _NUMPY_SAFE_OBJECT_RECONSTRUCTION_REFERENCES):
+                            return False
+                        stack.append(_ABSTRACT_UNKNOWN)
+                    elif (
+                        args == ()
+                        and function == _AbstractGlobal("collections", "OrderedDict")
+                        and _collections_ordered_dict_binding_is_canonical()
+                    ):
+                        stack.append(_ProofDictionary())
+                    elif _abstract_global_is(function, _CODECS_ENCODE_REFERENCES):
                         if not _codecs_encode_args_are_safe(args):
                             return False
-                        stack.append(_AbstractValue.BYTES)
+                        # Keep distinct byte keys distinct, even with memoized codec calls.
+                        encoded_bytes += len(args[0])
+                        if encoded_bytes > _SAFE_NUMPY_RECONSTRUCT_MAX_PAYLOAD_BYTES:
+                            return False
+                        stack.append(args[0].encode("latin1"))
                     elif _abstract_global_is(function, _NUMPY_DTYPE_REFERENCES):
                         if not _numpy_dtype_reduce_args_are_safe(args):
                             return False
@@ -6259,40 +6243,34 @@ def _pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload: bytes | 
                         saw_numpy_reconstruct = True
                         stack.append(_AbstractValue.NUMPY_ARRAY_SEED)
                     else:
-                        stack.append(_AbstractCallResult(function, args))
+                        stack.append(_ABSTRACT_UNKNOWN)
                 elif opcode_name == "BUILD":
-                    state = pop_value()
-                    obj = pop_value()
-                    if obj is _AbstractValue.NUMPY_ARRAY_SEED:
+                    state = stack.pop()
+                    obj = stack[-1]
+                    # BUILD acts on the constructed object, never the constructor itself.
+                    if isinstance(obj, _AbstractGlobal):
+                        return False
+                    if obj is _AbstractValue.NUMPY_ARRAY_SEED or obj is _AbstractValue.NUMPY_ARRAY:
                         if not _numpy_ndarray_build_state_is_safe(state, remaining):
                             return False
-                        obj = _AbstractValue.NUMPY_ARRAY
+                        stack[-1] = _AbstractValue.NUMPY_ARRAY
                     elif obj is _AbstractValue.NUMPY_DTYPE and not _abstract_value_is_inert(state, remaining):
                         return False
-                    stack.append(obj)
                 elif opcode_name == "POP":
-                    if stack:
-                        stack.pop()
+                    stack.pop()
                 elif opcode_name == "POP_MARK":
                     pop_marked_items()
                 elif opcode_name == "DUP":
-                    stack.append(stack[-1] if stack else _ABSTRACT_UNKNOWN)
+                    stack.append(stack[-1])
                 else:
-                    stack.append(_ABSTRACT_UNKNOWN)
+                    # Guessing the stack effect could hide a later NumPy call from REDUCE validation.
+                    return False
             else:
                 return False
     except Exception:
         return False
 
     return saw_numpy_reconstruct
-
-
-def _pickle_global_arg_parts(arg: object) -> tuple[str, str]:
-    if isinstance(arg, str):
-        parts = arg.replace("\n", " ").split()
-        if len(parts) == 2:
-            return parts[0], parts[1]
-    return "", ""
 
 
 def _abstract_global_is(value: object, references: frozenset[tuple[str, str]]) -> bool:
@@ -6336,7 +6314,6 @@ def _validate_proof_key(key: object, *, text_only: bool = False) -> None:
             and key.module == "builtins"
             and key.name in _SYMBOLIC_BUILTIN_KEYS
         )
-        or key is _AbstractValue.BYTES
         or type(key) in (bool, float)
         or (type(key) is int and key.bit_length() <= 256)
         or (type(key) is bytes and len(key) <= _PROOF_MAX_KEY_LENGTH)
@@ -6393,14 +6370,16 @@ def _abstract_dict_from_items(
 ) -> dict[object, object]:
     keys_budget = keys_budget or _ProofKeys()
     result = target if target is not None else _ProofDictionary()
-    for index in range(0, len(items) - 1, 2):
+    if len(items) % 2:
+        raise ValueError("Missing dictionary value")
+    for index in range(0, len(items), 2):
         key = items[index]
         keys_budget.check(key, target=result)
         result[key] = items[index + 1]
     return result
 
 
-def _codecs_encode_args_are_safe(args: object) -> bool:
+def _codecs_encode_args_are_safe(args: object) -> TypeGuard[tuple[str, str]]:
     return (
         isinstance(args, tuple)
         and len(args) == 2
@@ -6426,7 +6405,7 @@ def _numpy_reconstruct_args_are_safe(args: object, remaining: list[int]) -> bool
         and len(args) == 3
         and _abstract_global_is(args[0], _NUMPY_NDARRAY_REFERENCES)
         and _abstract_int_tuple_is_safe(args[1], remaining)
-        and (isinstance(args[2], (str, bytes, bytearray)) or args[2] is _AbstractValue.BYTES)
+        and isinstance(args[2], (str, bytes, bytearray))
     )
 
 
@@ -6488,7 +6467,7 @@ def _abstract_value_is_inert(value: object, remaining: list[int]) -> bool:
         if remaining[0] < 0:
             return False
         if isinstance(node, _AbstractValue):
-            return node in (_AbstractValue.BYTES, _AbstractValue.NUMPY_DTYPE, _AbstractValue.NUMPY_ARRAY)
+            return node in (_AbstractValue.NUMPY_DTYPE, _AbstractValue.NUMPY_ARRAY)
         if node is None or isinstance(node, (str, bytes, bytearray, int, float, bool)):
             return True
         identity = id(node)

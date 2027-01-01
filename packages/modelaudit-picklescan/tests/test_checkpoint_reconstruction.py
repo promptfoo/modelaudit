@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from modelaudit_picklescan import SafetyVerdict, call_graph, scan_bytes
+from modelaudit_picklescan import SafetyVerdict, api, call_graph, scan_bytes
 
 
 def _record_files(package: Path) -> None:
@@ -42,6 +42,47 @@ def transformers_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Ite
 
 def _text(value: bytes) -> bytes:
     return b"X" + len(value).to_bytes(4, "little") + value
+
+
+# dtype reuses the memoized "numpy" module name.
+_NUMPY_ARRAY_SEED = (
+    b"\x80\x04\x8c\x16numpy._core.multiarray\x8c\x0c_reconstruct\x93"
+    b"\x8c\x05numpy\x94\x8c\x07ndarray\x93K\x00\x85C\x01b\x87R"
+)
+_NUMPY_DTYPE = b"h\x00\x8c\x05dtype\x93"
+
+
+def _global_warnings(data: bytes) -> set[str]:
+    report = scan_bytes(data)
+    return {str(f.details["import_reference"]) for f in report.findings if f.rule_code == "NON_ALLOWLISTED_GLOBAL"}
+
+
+def test_numpy_stack_global_requires_trusted_reconstruction(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = _NUMPY_ARRAY_SEED + b"(K\x01K\x01\x85" + _NUMPY_DTYPE + b"\x8c\x02i4\x89\x88\x87R\x89C\x04\0\0\0\0tb."
+    expected = {"numpy._core.multiarray._reconstruct", "numpy.dtype"}
+
+    # Standalone PickleScan does not require NumPy.
+    monkeypatch.setattr(api, "import_only_reference_is_proven_trusted_for_pickle_invocation", lambda *_: True)
+    monkeypatch.setattr(api, "_distribution_owns_module", lambda _: False)
+    assert expected <= _global_warnings(payload)
+    monkeypatch.setattr(api, "_distribution_owns_module", lambda _: True)
+    assert expected.isdisjoint(_global_warnings(payload))
+    # SETITEM must consume the key and array without disturbing the enclosing mapping.
+    ordered = b"\x80\x04ccollections\nOrderedDict\n)RVw\n" + payload[2:-1] + b"s."
+    assert expected.isdisjoint(_global_warnings(ordered))
+    assert expected <= _global_warnings(payload.replace(b"\x89\x88", b"NN"))
+    # BUILD on dtype itself followed by a valid REDUCE has the same call counts as a normal dtype.
+    assert expected <= _global_warnings(payload.replace(_NUMPY_DTYPE, _NUMPY_DTYPE + b"Nb"))
+    assert expected <= _global_warnings(payload.replace(b"\x8c\x07ndarray\x93", b"0cnumpy\nndarray \n"))
+    assert "numpy.dtype" in _global_warnings(payload + b"\x80\x04\x8c\x05numpy\x8c\x05dtype\x93)\x81.")
+
+
+@pytest.mark.parametrize("discarded", [b"(K\x01\x910", b"ccollections\nOrderedDict\n)RK\x01Ns0"])
+def test_numpy_stack_global_rejects_unverified_stack_effects(discarded: bytes) -> None:
+    # Popping the frozenset or populated OrderedDict exposes dtype to the invalid REDUCE.
+    payload = _NUMPY_ARRAY_SEED + b"0" + _NUMPY_DTYPE + discarded + b"NNN\x87R."
+    assert not api._pickle_payload_has_only_safe_numpy_ndarray_reconstruction(payload)
+    assert "numpy.dtype" in _global_warnings(payload)
 
 
 def test_trusted_checkpoint_reconstruction_is_clean(transformers_install: Path) -> None:
