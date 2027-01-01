@@ -852,6 +852,35 @@ def test_unknown_size_stream_credentials_require_eof(stream: type[io.BytesIO], s
             assert any(i.rule_code == rule for i in result.issues) == (not suffix)
 
 
+@pytest.mark.parametrize("stream_type", [io.BytesIO, NonSeekableBytesIO])
+def test_interrupted_stream_read_does_not_prove_eof(
+    stream_type: type[io.BytesIO], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = b"N.\nhf_" + b"aB3dE6gH9k" * 3 + b"Lm4N"
+    stream = stream_type(data + b"x")
+    scanner = PickleScanner()
+    if stream.seekable():
+        # The next byte is temporarily unavailable, even on the integrity pass.
+        read = stream.read
+        monkeypatch.setattr(stream, "read", lambda n: read(min(n, len(data))) if stream.tell() == 0 else None)
+    else:
+        monkeypatch.setattr(pickle_scanner, "_RAW_READ_CHUNK_BYTES", len(data))
+        monkeypatch.setattr(scanner, "_check_timeout", lambda allow_partial=False: stream.tell() == len(data))
+
+    result = scanner.scan_stream(stream, None)
+    assert not any(i.rule_code == "S708" for i in result.issues)
+    assert result.metadata["file_hashes_complete"] is False
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+
+
+def test_unknown_size_stream_keeps_observed_eof_when_hash_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    data = b"N.\nAuthorization: Bearer 8bf64a2c-4ac8-43e1-8a4b-8cf49df0850a"
+    scanner = PickleScanner()
+    monkeypatch.setattr(scanner, "_add_seekable_stream_integrity_check", lambda *_: None)
+    result = scanner.scan_stream(io.BytesIO(data), None)
+    assert [i.details["position"] for i in result.issues if i.rule_code == "S707"] == [18]
+
+
 @pytest.mark.parametrize("budget", ["pickle_expensive_raw_scan_limit_bytes", "pickle_root_raw_scan_limit_bytes"])
 @pytest.mark.parametrize("protocol", [1, 2, 4])
 def test_hf_token_requires_a_known_end_in_pickle_windows(tmp_path: Path, protocol: int, budget: str) -> None:

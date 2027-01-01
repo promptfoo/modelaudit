@@ -137,6 +137,8 @@ class TestSecretsDetector:
         _assert_binary_credentials(pickle.dumps("\n" + _HF_TOKEN, 0), _HF_TOKEN)
         _assert_binary_credentials(pickle.dumps(["\U0001f996" + _HF_TOKEN], 0), _HF_TOKEN)
         _assert_binary_credentials(pickle.dumps(r"\u000a" + _HF_TOKEN, 0))
+        _assert_binary_credentials(rb"V\\\u000a" + _HF_TOKEN.encode() + b"\n.", _HF_TOKEN)
+        _assert_binary_credentials(rb"V\\u000a" + _HF_TOKEN.encode() + b"\n.")
         _assert_binary_credentials(b"V\\u0041" + _HF_TOKEN.encode() + b"\n.")
         _assert_binary_credentials(b"V\\u000a" + _HF_TOKEN.encode() + b"\\u0041\n.")
         _assert_binary_credentials(b"V\\u005f" + _HF_TOKEN.encode() + b"\\u005f\n.", _HF_TOKEN)
@@ -160,9 +162,16 @@ class TestSecretsDetector:
             matches = [f["redacted_value"] for f in findings if f.get("secret_type") == "Hugging Face Token"]
             assert matches == ([_HF_TOKEN] if valid else [])
 
-    def test_base64_window_checks_the_next_quantum(self) -> None:
+    def test_base64_window_checks_adjacent_lines(self) -> None:
+        window = base64.b64encode(_HF_TOKEN.encode() + b"; end note!")
+        # The last four letters of the heading also form a valid Base64 quantum.
+        [finding] = SecretsDetector().scan_bytes(b" ## Current project credentials\n" + window)
+        assert finding["redacted_value"] == _HF_TOKEN
+        for prefix in (b"YWJj\n", b"YWJj\r\n  "):
+            assert not SecretsDetector().scan_bytes(prefix.rjust(32, b"\n") + window)
+
         window = base64.b64encode(b"field_name=" + _HF_TOKEN.encode())
-        for suffix in (b"WA", b"WA\n", b"\r\nWA==", b"\r\nWA\r\n"):
+        for suffix in (b"WA", b"WA\n", b"\r\nWA==", b"\r\nWA\r\n", b"\n WA==", b"\r\n\tWA==  "):
             assert not SecretsDetector().scan_bytes(window + suffix)  # X extends the token
         assert SecretsDetector().scan_bytes(window + b"\nNext steps")[0]["redacted_value"] == _HF_TOKEN
         [finding] = SecretsDetector(complete_input=False).scan_bytes(window + b"Cg==")

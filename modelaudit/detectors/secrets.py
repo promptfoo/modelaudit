@@ -575,7 +575,7 @@ def _canonical_basic_auth_header_object_name_value(value: object) -> str | None:
 
 
 _PICKLE_STRING_ESCAPE = re.compile(rb"\\(?:x[0-9a-fA-F]{2}|[0-7]{1,3}|[abfnrtv\\])")
-_PICKLE_UNICODE_ESCAPE = re.compile(rb"(?<!\\)\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})")
+_PICKLE_UNICODE_ESCAPE = re.compile(rb"\\(?:\\|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})")
 
 
 def _binary_literal_text(data: bytes) -> str:
@@ -591,6 +591,8 @@ def _binary_literal_text(data: bytes) -> str:
             unicode_escape = data[end] == ord("\n")
             pattern = _PICKLE_UNICODE_ESCAPE if unicode_escape else _PICKLE_STRING_ESCAPE
             for escape in pattern.finditer(data, start, end):
+                if escape[0] == b"\\\\":  # Consume pairs so only odd backslash runs introduce escapes.
+                    continue
                 code = int(escape[0][2:], 16) if unicode_escape else codecs.escape_decode(escape[0])[0][0]
                 # Mark escaped word continuations without adding them to credential evidence.
                 if code < 128 and chr(code).isalnum():
@@ -1869,19 +1871,24 @@ def _base64_literal_bytes(data: bytes, start: int, end: int, decoded: bytes) -> 
     # Check adjacent quanta without adding them to the evidence.
     if b"hf_" not in decoded or not (token := re.search(HUGGING_FACE_TOKEN_PATTERN, _binary_literal_text(decoded))):
         return decoded
+    # Across whitespace, validate the neighboring line (up to one window)
+    # so that four Base64 letters in a heading do not extend the token.
     with suppress(binascii.Error):
         if token.start() == 0 and start >= 4:
-            before = data[max(0, start - 6) : start].rstrip(b"\r\n")[-4:]
-            if not before.endswith(b"=") and base64.b64decode(before, validate=True)[-1:].isalnum():
-                return b""
+            before = data[:start].rstrip()
+            if before and not before.endswith(b"="):
+                size = end - start if len(before) < start else 4
+                line = before[-size:].splitlines()[-1].lstrip()
+                if base64.b64decode(line, validate=True)[-1:].isalnum():
+                    return b""
         elif token.end() == len(token.string):
             if data[end - 1] == ord("="):
                 return decoded + b" "
-            # Validate a wrapped line up to one window to distinguish prose.
-            size = end - start if data.startswith((b"\r", b"\n"), end) else 4
-            after = data[end : end + size + 2].lstrip(b"\r\n")[:size].partition(b"\n")[0].rstrip(b"\r")
-            if after:
-                neighbor = base64.b64decode(after + b"=" * (-len(after) % 4), validate=True)[:1]
+            if following := re.compile(rb"\S").search(data, end):
+                offset = following.start()
+                size = end - start if offset > end else 4
+                line = data[offset : offset + size].splitlines()[0].rstrip()
+                neighbor = base64.b64decode(line + b"=" * (-len(line) % 4), validate=True)[:1]
                 return b"" if neighbor.isalnum() else decoded + b" "
     return decoded
 
