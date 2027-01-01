@@ -102,6 +102,7 @@ class TestLicenseDetection:
             ("License: GPLv3", ["GPL-3.0"]),
             ("License: _GPL-3.0-only_", ["GPL-3.0"]),
             ("License: __GPLv2__", ["GPL-2.0"]),
+            ("本项目采用GPL-3.0许可证。", ["GPL-3.0"]),
             ("GNU General Public License __version 3__", ["GPL-3.0"]),
             ("License: GPL-2.0", ["GPL-2.0"]),
             ("GNU General Public License, version 2.0", ["GPL-2.0"]),
@@ -127,7 +128,7 @@ class TestLicenseDetection:
     )
     def test_gnu_licenses_are_not_confused(self, tmp_path: Path, text: str, identifiers: list[str]) -> None:
         path = tmp_path / "LICENSE"
-        path.write_text(text)
+        path.write_text(text, encoding="utf-8")
         assert [lic.spdx_id for lic in scan_for_license_headers(str(path))] == identifiers
 
     @pytest.mark.parametrize("notice", ["RAIL License", "Responsible AI License", "OpenRAIL-M"])

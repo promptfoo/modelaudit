@@ -27,7 +27,7 @@ _GPL_LGPL_REFERENCES = re.compile(
 
 def _gpl_pattern(major: int) -> str:
     # The official title has its own line. In prose, stop at this version or the next license title.
-    alnum = r"[^\W_]"  # Exclude the underscore from word characters for Markdown emphasis.
+    alnum = r"[a-z\d]"  # Allow Markdown underscores and adjacent CJK prose.
     end = rf"(?!{alnum}|\.\d)"
     version = rf"(?<!{alnum})version\s+{major}(?:\.0)?{end}"
     grant = rf"(?>.*?(?={version}|(?:Public|Apache)\s+License))"
