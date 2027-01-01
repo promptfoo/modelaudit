@@ -101,7 +101,11 @@ def test_generic_rule_maps_unknown_opcodes_to_internal_fallback_rule() -> None:
 @pytest.mark.parametrize(
     ("module", "function", "expected"),
     [
+        ("pty", None, "S111"),
+        ("tty", None, "S111"),
         ("__PTY__", None, "S111"),
+        ("code", None, "S112"),
+        ("ast", None, "S114"),
         ("__types__", None, None),
         ("types", None, "S113"),
         ("os.path", None, None),

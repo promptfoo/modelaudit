@@ -198,6 +198,7 @@ def pytest_runtest_setup(item):
             "test_pmml_dependency_handling.py",  # PMML safe-parser fail-closed regressions
             "test_safetensors_scanner.py",  # SafeTensors scanner dtype and metadata tests
             "test_weight_distribution_scanner.py",  # Weight-distribution false-positive and coverage tests
+            "test_rules.py",  # Rule catalog, suppression, and severity overrides
             "test_rule_mapper.py",  # Rule mapper validity and network mapping tests
             "test_rule_code_registry_consistency.py",  # Scanner literal rule-code registry consistency
             "test_network_comm_detector.py",  # Network URL/path redaction tests
