@@ -117,7 +117,7 @@ jobs:
             fi
           } >> "$GITHUB_OUTPUT"
 
-      - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         if: steps.manual.outputs.manual_release != 'true' && github.event_name != 'repository_dispatch'
         id: release
         with:
