@@ -3485,9 +3485,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         for name, value in self.alias_scopes[0].items():
             if value in dangerous or self._has_callback(self.container_alias_scopes[0].get(name, {})):
                 yield name, PeerRisk.CALLBACK
-            if self.peer_uses and self.function_summary_scopes[0].get(name):
+            if self.peer_uses and (summary := self.function_summary_scopes[0].get(name)):
                 self.peer_uses.namespaces.add(self.peer_uses.function_globals)
                 yield name, self.peer_uses.function_globals
+                returned = summary[1][0] if summary[1] else None
+                if len(summary[2]) == 1 and (source := self._getter_globals.get(summary[2][0][0])):
+                    returned = self.alias_scopes[0].get(source.id, source.id)
+                if returned in dangerous:
+                    yield name, PeerRisk.FACTORY
             if name in markers:
                 yield name, dangerous
             prefix = self._builtin_helper_marker_prefix(name)
@@ -3618,11 +3623,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 markers.add(prefix + value)
         # Namespace aliases merged from just one branch cannot prove a replacement.
         self.defined_names[scope_index].discard(f"<instance:{name}>")
-        namespace = f"<namespace:{name}>"
-        if builtins_module or operator_helper == "globals()":
-            self.defined_names[scope_index].add(namespace)
-        else:
-            self.defined_names[scope_index].discard(namespace)
+        for token, active in (
+            (f"<namespace:{name}>", builtins_module or operator_helper == "globals()"),
+            (f"<scalar:{name}>", self.peer_uses and builtin_helper in _SCALAR_SHADOWS),
+        ):
+            if active:
+                self.defined_names[scope_index].add(token)
+            else:
+                self.defined_names[scope_index].discard(token)
         attribute_aliases = self.attribute_alias_scopes[scope_index]
         for key in tuple(attribute_aliases):
             if key[0] == name:
@@ -5607,6 +5615,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                             self._property_accessors[function_id] = {**accessors, kind: ([], None, ((function_id, 1),))}
         self._bind_name(node.name, None)
         nonlocal_names = self._push_function_scope(node, default_bindings)
+        if self.peer_uses and self.scope_kinds[-2] == "module" and not decorators:
+            # Like a property, a plain getter reads the global at call time.
+            match node.body:
+                case [ast.Return(value=ast.Name() as source)] if source.id not in self.alias_scopes[-1]:
+                    self._getter_globals[function_id] = source
         # Capture both names of a simple free-container store. Broader
         # capture could hide live fields a caller wrote through an alias.
         free_item_write = False
@@ -8981,6 +8994,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call, *, consumed: bool = False) -> None:
         if self.peer_uses:
             func, args = node.func, node.args
+            # Only a definite replacement on every path can suppress a returned callback.
+            if not isinstance(func, ast.Name) or not any(
+                f"<scalar:{func.id}>" in self.defined_names[i] for i in self._visible_scope_indexes(func.id)
+            ):
+                self.peer_uses.slot(func).risks.add(PeerRisk.RETURNED)
             if isinstance(func, ast.Attribute):
                 if func.attr == "__getattribute__" and len(args) == 2 and self._is_builtin_helper(func.value, "object"):
                     self._peer_lookup(node, args[0], args[1])

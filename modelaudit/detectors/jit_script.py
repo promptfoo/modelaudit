@@ -14020,9 +14020,9 @@ class JITScriptDetector:
         reads: set[str] = set()
         peer_nodes: list[tuple[ast.AST, bool]] = []
         exports = package_has_peers
-        stack = [(iter((tree,)), 0)]
+        stack = [(iter((tree,)), 0, peer is not None)]
         while stack:
-            siblings, depth = stack[-1]
+            siblings, depth, link_peer = stack[-1]
             node = next(siblings, None)
             if node is None:
                 stack.pop()
@@ -14047,11 +14047,17 @@ class JITScriptDetector:
                     exports |= name in {"__all__", "__builtins__", "__import__", "globals", "locals", "vars", "getattr"}
                 case ast.Import() | ast.ImportFrom() | ast.Attribute():
                     exports = True
-            if peer and isinstance(
+            if link_peer and isinstance(
                 node, (ast.Import, ast.ImportFrom, ast.Attribute, ast.Call, ast.FunctionDef, ast.AsyncFunctionDef)
             ):
                 peer_nodes.append((node, depth == int(isinstance(node, ast.FunctionDef))))
-            stack.append((ast.iter_child_nodes(node), depth))
+            if link_peer and isinstance(node, ast.If) and isinstance(node.test, ast.Constant):
+                # Charge both branches, but never link peer imports on a dead path.
+                stack.append((iter(node.orelse), depth, not node.test.value))
+                stack.append((iter(node.body), depth, bool(node.test.value)))
+                stack.append((iter((node.test,)), depth, link_peer))
+            else:
+                stack.append((ast.iter_child_nodes(node), depth, link_peer))
         # Only infer an unused module binding if no other packaged source
         # or explicit namespace access could consume it.
         if not exports:

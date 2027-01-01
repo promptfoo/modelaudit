@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 
 class PeerRisk(Enum):
     CALLBACK = auto()
+    FACTORY = auto()
+    RETURNED = auto()
     LOOKUP = auto()
     NAMESPACE = auto()
     CONTAINER = auto()
@@ -35,7 +37,7 @@ PEER_HELPERS = {
     "vars": PeerRisk.NAMESPACE,
     "property": PeerRisk.PROPERTY,
     **CALLBACK_BUILTINS,
-    **dict.fromkeys(("list", "tuple", "set", "dict", "iter", "next", "reversed"), PeerRisk.CONTAINER),
+    **dict.fromkeys(("list", "tuple", "set", "dict", "iter", "next", "reversed", "staticmethod"), PeerRisk.CONTAINER),
 }
 
 
@@ -168,13 +170,17 @@ class PackageImports:
                             case ast.Import(names=[alias]) | ast.ImportFrom(names=[alias]):
                                 unread.add(alias)
         importer = self._loads[root, absolute]
+        callback = _Slot(values={PeerRisk.RETURNED})
         for stmt, exported in nodes:
-            if uses.exposed_method:
-                if isinstance(stmt, ast.Call):
-                    uses.slot(stmt.func).risks.add(PeerRisk.PROPERTY)
-                elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    for decorator in stmt.decorator_list:
-                        uses.slot(decorator).risks.add(PeerRisk.PROPERTY)
+            if isinstance(stmt, ast.Call):
+                callee = uses.slot(stmt.func)
+                # Only the result of calling a factory is a dangerous callback.
+                callee.when[PeerRisk.FACTORY].append((callback, uses.slot(stmt)))
+                if uses.exposed_method:
+                    callee.risks.add(PeerRisk.PROPERTY)
+            elif uses.exposed_method and isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for decorator in stmt.decorator_list:
+                    uses.slot(decorator).risks.add(PeerRisk.PROPERTY)
             if isinstance(stmt, ast.Attribute) and isinstance(stmt.ctx, ast.Load):
                 uses.project(stmt, stmt.value, {stmt.attr})
             elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
