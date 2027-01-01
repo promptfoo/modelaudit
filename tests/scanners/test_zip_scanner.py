@@ -3842,15 +3842,11 @@ def test_scan_zip_honors_max_mar_python_analysis_bytes_config(tmp_path: Path, mo
 def test_torch_package_method_writes_require_invocation(
     tmp_path: Path, decorator: str, access: str, unsafe: bool
 ) -> None:
-    path = tmp_path / "model.pt"
-    _write_torch_package(
-        path,
+    source = (
         f"callbacks=[len]\n{decorator}\nclass Box:\n    @property\n    def child(self): callbacks[0]=eval\n"
-        f"b=Box()\n{access}\nanswer=callbacks[0]('1+1')",
+        f"b=Box()\n{access}\nanswer=callbacks[0]('1+1')"
     )
-    result = core.scan_model_directory_or_file(str(path), cache_enabled=False)
-    assert core.determine_exit_code(result) == int(unsafe)
-    assert any(issue.rule_code == "S104" for issue in result.issues) == unsafe
+    _assert_package_findings(tmp_path, source, {"S104"} if unsafe else set())
 
 
 def _write_torch_package(path: Path, *modules: str, marker_root: str = "bundle") -> None:
@@ -3922,6 +3918,10 @@ def _write_torch_package(path: Path, *modules: str, marker_root: str = "bundle")
     ],
 )
 def test_torch_package_python_aliases(tmp_path: Path, source: str, expected: set[str]) -> None:
+    _assert_package_findings(tmp_path, source, expected)
+
+
+def _assert_package_findings(tmp_path: Path, source: str, expected: set[str]) -> None:
     path = tmp_path / "renamed.pt"
     _write_torch_package(path, source)
     result = core.scan_model_directory_or_file(str(path), cache_enabled=False)
@@ -3984,12 +3984,7 @@ def test_torch_package_saved_method_rebinds_global_at_invocation(select: str) ->
 def test_torch_package_cross_method_call_in_module_context(
     tmp_path: Path, before: str, after: str, dangerous: bool
 ) -> None:
-    source = f"{before}\n{_torch_box('eval')}{after}"
-    path = tmp_path / "bundle.pt"
-    _write_torch_package(path, source)
-    result = core.scan_model_directory_or_file(str(path), cache_enabled=False)
-    assert any(issue.rule_code == "S104" for issue in result.issues) is dangerous
-    assert core.determine_exit_code(result) == (1 if dangerous else 0)
+    _assert_package_findings(tmp_path, f"{before}\n{_torch_box('eval')}{after}", {"S104"} if dangerous else set())
 
 
 @pytest.mark.parametrize(
@@ -4055,34 +4050,27 @@ def test_torch_package_factory_globals_remain_live(declaration: str, after: str)
     _assert_package_calls(nested + "\nbox = outer()" + tail, expected)
 
 
-@pytest.mark.parametrize(("before", "after"), [("", ""), ("eval=len", "del eval"), ("eval=len", "")])
-def test_torch_package_method_global_skips_factory_local(before: str, after: str) -> None:
+@pytest.mark.parametrize(
+    "before,method,after,unsafe",
+    [
+        ("", "def run(self):global eval;return eval('1+1')", "", True),
+        ("eval=len", "def run(self):global eval;return eval('1+1')", "del eval", True),
+        ("eval=len", "def run(self):global eval;return eval('1+1')", "", False),
+        (
+            "eval=len",
+            "def run(self):\n   def inner():global eval;return eval('1+1')\n   return inner()",
+            "del eval",
+            True,
+        ),
+        ("eval=len", "def run(self):\n   def inner():pass;return eval('1+1')\n   return inner()", "del eval", False),
+        ("eval=len", "def read(self):global eval;return eval\n  def run(self):return eval('1+1')", "del eval", False),
+    ],
+)
+def test_torch_package_factory_method_scope(before: str, method: str, after: str, unsafe: bool) -> None:
     source = (
-        f"{before}\ndef build():\n eval=len\n class C:\n"
-        "  def run(self): global eval; return eval('1+1')\n return C()\n"
-        f"c=build()\n{after}\nanswer=c.run()"
+        f"{before}\ndef build():\n eval=len\n class C:\n  {method}\n return C()\nc=build()\n{after}\nanswer=c.run()"
     )
-    _assert_package_calls(source, {"eval"} if not before or after else set())
-
-
-@pytest.mark.parametrize("declaration", ["global eval", "pass"])
-def test_torch_package_nested_helper_can_bypass_factory_cell(declaration: str) -> None:
-    source = (
-        "eval=len\ndef build():\n eval=len\n class C:\n  def run(self):\n"
-        f"   def inner(): {declaration}; return eval('1+1')\n   return inner()\n"
-        " return C()\nc=build()\ndel eval\nanswer=c.run()"
-    )
-    _assert_package_calls(source, {"eval"} if declaration == "global eval" else set())
-
-
-def test_torch_package_sibling_methods_can_read_same_name_from_different_scopes() -> None:
-    source = (
-        "eval=len\ndef build():\n eval=len\n class C:\n"
-        "  def read(self): global eval; return eval\n"
-        "  def run(self): return eval('1+1')\n return C()\n"
-        "c=build()\ndel eval\nanswer=c.run()"
-    )
-    _assert_package_calls(source, set())
+    _assert_package_calls(source, {"eval"} if unsafe else set())
 
 
 @pytest.mark.parametrize(
@@ -4145,12 +4133,15 @@ def test_torch_package_implicit_method_reads_temporary_global(method: str, opera
     _assert_package_calls(source.replace("del eval", "eval=len"), set())
 
 
+_RESOLVER_READER = (
+    "import builtins\ngetattr=lambda obj,key:len\nclass C:\n def run(self):return getattr(builtins,'eval')('1+1')\n"
+)
+
+
 @pytest.mark.parametrize("expose", ["from builtins import getattr", "del getattr"])
 def test_torch_package_temporary_resolver_can_expose_a_builtin(expose: str) -> None:
     source = (
-        "import builtins\ngetattr=lambda obj,key:len\nclass C:\n"
-        " def run(self):return getattr(builtins,'eval')('1+1')\n"
-        f"{expose}\nvars(C)['run'](C())\nfrom builtins import getattr\ngetattr=lambda obj,key:len"
+        _RESOLVER_READER + f"{expose}\nvars(C)['run'](C())\nfrom builtins import getattr\ngetattr=lambda obj,key:len"
     )
     _assert_unresolved_method(source)
     _assert_package_calls(source.replace("vars(C)['run'](C())", "vars(C)['run']"), set())
@@ -4159,9 +4150,8 @@ def test_torch_package_temporary_resolver_can_expose_a_builtin(expose: str) -> N
 
 def test_torch_package_conditional_resolver_survives_branch_merge() -> None:
     source = (
-        "import builtins\ngetattr=lambda obj,key:len\nclass C:\n"
-        " def run(self):return getattr(builtins,'eval')('1+1')\n"
-        "if globals().get('flag', True): from builtins import getattr\nelse: getattr=lambda obj,key:len\n"
+        _RESOLVER_READER
+        + "if globals().get('flag', True): from builtins import getattr\nelse: getattr=lambda obj,key:len\n"
         "vars(C)['run'](C())\ngetattr=lambda obj,key:len"
     )
     _assert_unresolved_method(source)
@@ -4194,45 +4184,28 @@ def test_torch_package_method_callback_keeps_its_own_closure(inner: str) -> None
     _assert_package_calls(source, {"eval"})
 
 
-@pytest.mark.parametrize("constructor", ["list", "tuple"])
-def test_torch_package_constructor_can_restore_a_callback(constructor: str) -> None:
-    source = (
-        f"def make():\n {constructor}=lambda x: [len]\n class C:\n"
-        f"  def enable(self):\n   nonlocal {constructor}\n   from builtins import {constructor}\n"
-        f"  def run(self):return {constructor}([eval])[0]('1+1')\n return C()\n"
-        "obj=make()\nobj.enable()\nanswer=obj.run()"
-    )
-    _assert_unresolved_method(source)
-    _assert_package_calls(source.replace(f"from builtins import {constructor}", "pass"), set())
-
-
-def test_torch_package_method_can_replace_a_captured_cell_after_factory_exit() -> None:
-    source = (
-        "def make():\n eval=len\n class C:\n"
-        "  def enable(self):\n   nonlocal eval\n   from builtins import eval\n"
-        "  def run(self):return eval('1+1')\n return C()\n"
-        "obj=make()\nobj.enable()\nanswer=obj.run()"
-    )
-    _assert_unresolved_method(source)
-    _assert_package_calls(source.replace("from builtins import eval", "eval=len"), set())
+_GETTER = "getattr=lambda x,y:len"
 
 
 @pytest.mark.parametrize(
-    ("mutation", "lookup"),
+    "binding,writer,change,control,lookup",
     [
-        ("from builtins import getattr", "getattr(builtins,'eval')"),
-        ("from operator import getitem as getattr", "getattr([eval],0)"),
+        ("eval=len", "nonlocal eval;WRITE", "from builtins import eval", "eval=len", "eval"),
+        ("cb=[len]", "nonlocal cb;cb=[WRITE]", "eval", "len", "cb[0]"),
+        ("__builtins__={'eval':len};alias=__builtins__", "alias['eval']=WRITE", "eval", "len", "__builtins__['eval']"),
+        ("list=lambda x:[len]", "nonlocal list;WRITE", "from builtins import list", "pass", "list([eval])[0]"),
+        ("tuple=lambda x:[len]", "nonlocal tuple;WRITE", "from builtins import tuple", "pass", "tuple([eval])[0]"),
+        (_GETTER, "nonlocal getattr;WRITE", "from builtins import getattr", _GETTER, "getattr(builtins,'eval')"),
+        (_GETTER, "nonlocal getattr;WRITE", "from operator import getitem as getattr", _GETTER, "getattr([eval],0)"),
     ],
 )
-def test_torch_package_method_can_replace_captured_resolver(mutation: str, lookup: str) -> None:
+def test_torch_package_mutated_closure(binding: str, writer: str, change: str, control: str, lookup: str) -> None:
     source = (
-        "import builtins\ndef build():\n getattr=lambda obj,key:len\n class C:\n"
-        f"  def enable(self):\n   nonlocal getattr\n   {mutation}\n"
-        f"  def run(self):return {lookup}('1+1')\n return C()\n"
-        "obj=build()\nobj.enable()\nanswer=obj.run()"
+        f"import builtins\ndef make():\n {binding}\n class C:\n  def enable(self):{writer}\n"
+        f"  def run(self):return {lookup}('1+1')\n return C()\nobj=make()\nobj.enable()\nanswer=obj.run()"
     )
-    _assert_unresolved_method(source)
-    _assert_package_calls(source.replace(mutation, "getattr=lambda obj,key:len"), set())
+    _assert_unresolved_method(source.replace("WRITE", change))
+    _assert_package_calls(source.replace("WRITE", control), set())
 
 
 @pytest.mark.parametrize("callback", ["len", "eval"])
@@ -4268,28 +4241,6 @@ def test_torch_package_property_uses_default_installed_before_first_read(write: 
     _assert_package_calls(setup + call + replace + call, {"eval"})
     _assert_package_calls(setup + "saved=Box().child\n" + replace + "saved('1+1')\n" + call, {"eval"})
     _assert_package_calls(setup + replace + call, {"eval"}, peers=True)
-
-
-def test_torch_package_method_updates_captured_mapping_in_place() -> None:
-    source = (
-        "def make():\n __builtins__={'eval':len}\n alias=__builtins__\n class C:\n"
-        "  def enable(self):alias['eval']=eval\n"
-        "  def run(self):return __builtins__['eval']('1+1')\n return C()\n"
-        "obj=make()\nobj.enable()\nanswer=obj.run()"
-    )
-    _assert_unresolved_method(source)
-    _assert_package_calls(source.replace("alias['eval']=eval", "alias['eval']=len"), set())
-
-
-def test_torch_package_method_replaces_captured_container() -> None:
-    source = (
-        "def make():\n cb=[len]\n class C:\n"
-        "  def enable(self):\n   nonlocal cb;cb=[eval]\n"
-        "  def run(self):return cb[0]('1+1')\n return C()\n"
-        "obj=make()\nobj.enable()\nanswer=obj.run()"
-    )
-    _assert_unresolved_method(source)
-    _assert_package_calls(source.replace("cb=[eval]", "cb=[len]"), set())
 
 
 @pytest.mark.parametrize("mutation", ["from builtins import eval", "from builtins import eval; obj.run(); eval=len"])
@@ -4345,32 +4296,22 @@ def test_torch_package_reflection_rechecks_live_arguments_and_nested_classes(def
     _assert_package_calls(setup + "del eval\n" + call, {"eval"})
 
 
+@pytest.mark.parametrize("invoke", ["getattr(C(),'run')(CB)", "getattr(C(),'run')(cb=CB)", "getattr(C,'run')(C(),CB)"])
+def test_torch_package_reflected_coroutine_keeps_explicit_callback(invoke: str) -> None:
+    prefix = "eval=len\nclass C:\n async def run(self,cb=[eval][0]):return cb('1+1')\ndel eval\n"
+    source = prefix + "async def main():return await " + invoke
+    _assert_package_calls(source.replace("CB", "eval"), {"eval"})
+    _assert_package_calls(source.replace("CB", "len"), set())
+    _assert_package_calls(prefix + invoke.replace("CB", "eval"), set())
+    _assert_package_calls(prefix + invoke.replace("CB", "eval('1')"), {"eval"})
+
+
 def test_torch_package_reflected_write_cannot_discard_a_risky_argument() -> None:
     source = "q=[len]\nclass C:\n def change(self,cb=len):q[0]=cb\ngetattr(C(),'change')({})\nq[0]('1+1')"
     _assert_package_calls(source.format("len"), set())
     limits: set[str] = set()
     calls = high_risk_python_calls_in_source(source.format("eval").encode(), builtin_limits=limits)
     assert any(call.name == "eval" for call in calls) or "jit_unresolved_property" in limits
-
-
-@pytest.mark.parametrize("terminal", ["break", "continue", "raise"])
-def test_torch_package_finally_sees_exception_cleanup_on_early_exit(terminal: str) -> None:
-    source = (
-        "eval=len\nclass C:\n def run(self):return eval('1+1')\nfor _ in [0]:\n try:1/0\n"
-        f" except Exception as {{}}: {terminal}\n finally:C().run()\neval=len"
-    )
-    _assert_package_calls(source.format("exc"), set())
-    _assert_package_calls(source.format("eval"), {"eval"})
-
-
-@pytest.mark.parametrize("handler", ["except", "except*"])
-def test_torch_package_exception_target_removes_global_shadow(handler: str) -> None:
-    source = (
-        "eval=len\nclass C:\n def run(self): return eval('1+1')\n"
-        f"try: 1/0\n{handler} Exception as {{}}: pass\nC().run()\neval=len"
-    )
-    _assert_package_calls(source.format("exc"), set())
-    _assert_package_calls(source.format("eval"), {"eval"})
 
 
 @pytest.mark.parametrize("ending", ["", "; raise"])
@@ -4386,19 +4327,18 @@ def test_torch_package_exception_group_handlers_share_effects(ending: str) -> No
     _assert_package_calls(source.format("eval", " as exc: pass"), set())
 
 
+def _during_callback_swap(method: str, *, name: str = "callback", prefix: str = "") -> str:
+    return (
+        f"{name}=len\n{prefix}class C:\n {method}\n"
+        f"from builtins import eval as {name}\nanswer=[C()][0].run()\n{name}=len"
+    )
+
+
 @pytest.mark.parametrize(
-    "binding",
-    [
-        "def run(self): callback=len; ",
-        "def run(self,callback=len): ",
-        "def run(self): from builtins import len as callback; ",
-    ],
+    "binding", ["(self):callback=len;", "(self,callback=len):", "(self):from builtins import len as callback;"]
 )
 def test_torch_package_local_callback_ignores_temporary_global(binding: str) -> None:
-    source = (
-        f"callback=len\nclass C:\n {binding}return callback('1+1')\n"
-        "from builtins import eval as callback\nanswer=[C()][0].run()\ncallback=len"
-    )
+    source = _during_callback_swap(f"def run{binding}return callback('1+1')")
     _assert_package_calls(source, set())
     unsafe = source.replace(binding, binding.replace("len", "eval"))
     calls = high_risk_python_calls_in_source(unsafe.encode(), builtin_limits=set())
@@ -4410,17 +4350,13 @@ def test_torch_package_local_callback_ignores_temporary_global(binding: str) -> 
     [
         "def nested():callback=len;return callback('1+1')",
         "def nested(callback=len):return callback('1+1')",
-        "nested=lambda callback=len: callback('1+1')",
+        "nested=lambda callback=len:callback('1+1')",
     ],
 )
 def test_torch_package_nested_helper_local_does_not_read_module_callback(helper: str) -> None:
-    source = (
-        f"callback=len\nclass C:\n def run(self):\n  {helper}\n  return nested()\n"
-        "from builtins import eval as callback\nanswer=[C()][0].run()\ncallback=len"
-    )
+    source = _during_callback_swap(f"def run(self):\n  {helper}\n  return nested()")
     _assert_package_calls(source, set())
-    exposed = source.replace(helper, "def nested(callback=callback):return callback('1+1')")
-    _assert_package_eval_risk(exposed)
+    _assert_package_eval_risk(source.replace(helper, "def nested(callback=callback):return callback('1+1')"))
 
 
 @pytest.mark.parametrize(
@@ -4434,12 +4370,13 @@ def test_torch_package_nested_helper_local_does_not_read_module_callback(helper:
     ],
 )
 def test_torch_package_nested_reflection_bypasses_shadowing(lookup: str) -> None:
-    source = (
-        "callback=len\ng=globals()\nclass C:\n def run(self):\n  def nested():\n   callback=len\n"
-        f"   return callback('') or {lookup}('1+1')\n  return nested()\n"
-        "from builtins import eval as callback\nanswer=[C()][0].run()\ncallback=len"
+    _assert_package_eval_risk(
+        _during_callback_swap(
+            "def run(self):\n  def nested():\n   callback=len\n"
+            f"   return callback('') or {lookup}('1+1')\n  return nested()",
+            prefix="g=globals()\n",
+        )
     )
-    _assert_package_eval_risk(source)
 
 
 @pytest.mark.parametrize(
@@ -4452,19 +4389,14 @@ def test_torch_package_nested_reflection_bypasses_shadowing(lookup: str) -> None
     ],
 )
 def test_torch_package_comprehension_keeps_the_outer_iterable(result: str) -> None:
-    source = (
-        f"cb=len\nclass C:\n def run(self):return {result}\n"
-        "from builtins import eval as cb\nanswer=[C()][0].run()\ncb=len"
-    )
+    source = _during_callback_swap(f"def run(self):return {result}", name="cb")
     _assert_package_calls(source.replace("INPUT", "[len]"), set())
     _assert_package_eval_risk(source.replace("INPUT", "[cb]"))
 
 
 def test_torch_package_nested_global_bypasses_method_local() -> None:
-    source = (
-        "callback=len\nclass C:\n def run(self):\n  callback=len\n"
-        "  def nested(): global callback; return callback('1+1')\n  return nested()\n"
-        "from builtins import eval as callback\nanswer=[C()][0].run()\ncallback=len"
+    source = _during_callback_swap(
+        "def run(self):\n  callback=len\n  def nested(): global callback; return callback('1+1')\n  return nested()"
     )
     _assert_package_eval_risk(source)
     _assert_package_calls(source.replace("global callback; ", ""), set())
@@ -4796,12 +4728,20 @@ def _assert_peer_scan(path: Path, uncertain: bool, *modules: str) -> None:
     assert not any(issue.rule_code == "S104" for issue in result.issues)
 
 
-def _check_peer_modules(path: Path, modules: list[tuple[str, str]], reverse: bool, uncertain: bool) -> None:
-    _write_torch_package(path)
-    with zipfile.ZipFile(path, "a") as archive:
-        for name, source in reversed(modules) if reverse else modules:
-            archive.writestr(f"bundle/lib/{name}.py", source)
-    _assert_peer_scan(path, uncertain)
+_CheckPeers = Callable[[bool, dict[str, str]], None]
+
+
+@pytest.fixture(params=[False, True], ids=["forward", "reverse"])
+def check_peers(tmp_path: Path, request: pytest.FixtureRequest) -> _CheckPeers:
+    def check(uncertain: bool, modules: dict[str, str]) -> None:
+        path = tmp_path / "bundle.pt"
+        _write_torch_package(path)
+        with zipfile.ZipFile(path, "a") as archive:
+            for name in reversed(modules) if request.param else modules:
+                archive.writestr(f"bundle/lib/{name}.py", modules[name])
+        _assert_peer_scan(path, uncertain)
+
+    return check
 
 
 @pytest.mark.parametrize(
@@ -4817,49 +4757,39 @@ def _check_peer_modules(path: Path, modules: list[tuple[str, str]], reverse: boo
         ("alias=entry0; alias.eval = eval", True),
     ],
 )
-def test_torch_package_importer_can_change_peer_shadows(tmp_path: Path, write: str, uncertain: bool) -> None:
-    _assert_peer_scan(
-        tmp_path / "bundle.pt",
-        uncertain,
-        "eval=len\nclass Box:\n def run(self):return eval('1+1')",
-        f"from . import entry0\n{write}\nanswer=entry0.Box().run()",
-    )
+def test_torch_package_importer_can_change_peer_shadows(check_peers: _CheckPeers, write: str, uncertain: bool) -> None:
+    source = "eval=len\nclass Box:\n def run(self):return eval('1+1')"
+    entry = f"from . import entry0\n{write}\nanswer=entry0.Box().run()"
+    check_peers(uncertain, {"entry0": source, "entry": entry})
 
 
-@pytest.mark.parametrize("exporter", [0, 1])
 @pytest.mark.parametrize("callback", ["eval", "len"])
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("prefix", [".", "lib."])
 def test_torch_package_imported_callback_matches_exact_peer(
-    tmp_path: Path, exporter: int, callback: str, nested: bool, prefix: str
+    check_peers: _CheckPeers, callback: str, nested: bool, prefix: str
 ) -> None:
-    modules = ["", "", "from builtins import eval as reader"]
-    modules[exporter] = f"from builtins import {callback} as reader"
-    statement = f"from {prefix}entry{exporter} import reader as eval"
-    modules[1 - exporter] = (
+    statement = f"from {prefix}src import reader as eval"
+    entry = (
         f"def run():\n {statement}\n return eval('1+1')\nanswer=run()"
         if nested
         else f"{statement}\nclass C:\n def run(self):return eval('1+1')\nanswer=C().run()"
     )
-    _assert_peer_scan(tmp_path / "bundle.pt", callback == "eval", *modules)
+    other = "from builtins import eval as reader"
+    check_peers(
+        callback == "eval", {"src": f"from builtins import {callback} as reader", "entry": entry, "other": other}
+    )
 
 
 @pytest.mark.parametrize("callback", ["eval", "len"])
-@pytest.mark.parametrize("reverse", [False, True])
-def test_torch_package_parent_import(tmp_path: Path, callback: str, reverse: bool) -> None:
-    modules = [
-        ("callbacks", f"from builtins import {callback} as reader"),
-        ("sub/entry", "from ..callbacks import reader as eval\nanswer=eval('1+1')"),
-    ]
-    _check_peer_modules(tmp_path / "bundle.pt", modules, reverse, callback == "eval")
-
-
-@pytest.mark.parametrize("callback", ["eval", "len"])
-@pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize(
     "access",
     [
         "from . import relay as peer; peer.cb",
+        "from . import relay as peer; peer.__getattribute__('cb')",
+        "from . import relay as peer; object.__getattribute__(peer,'cb')",
+        "from . import relay as peer; getattr(peer,'__getattribute__')('cb')",
+        "from . import relay as peer; fetch=peer.__getattribute__; fetch('c'+'b')",
         "from . import relay as peer; getattr(peer, 'cb')",
         "from . import relay as peer; lookup=getattr; saved=lookup; saved(peer, 'cb')",
         "from . import relay as peer; lookup=len\nif peer: lookup=getattr\nlookup(peer, 'cb')",
@@ -4873,20 +4803,18 @@ def test_torch_package_parent_import(tmp_path: Path, callback: str, reverse: boo
         "from .relay import source; source.reader",
     ],
 )
-def test_torch_package_peer_reexports(tmp_path: Path, callback: str, reverse: bool, access: str) -> None:
-    modules = [
-        ("source", f"from builtins import {callback} as reader, eval as unused"),
-        (
-            "relay",
-            "from .source import reader as cb; from . import source; from .cycle import again as cb",
-        ),
-        ("cycle", "from .relay import cb as again"),
-        ("entry", access + "('1+1')"),
-    ]
-    _check_peer_modules(tmp_path / "bundle.pt", modules, reverse, callback == "eval")
+def test_torch_package_peer_reexports(check_peers: _CheckPeers, callback: str, access: str) -> None:
+    check_peers(
+        callback == "eval",
+        {
+            "source": f"from builtins import {callback} as reader, eval as unused",
+            "relay": "from .source import reader as cb; from . import source; from .cycle import again as cb",
+            "cycle": "from .relay import cb as again",
+            "entry": access + "('1+1')",
+        },
+    )
 
 
-@pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize(
     ("statement", "call", "uncertain"),
     [
@@ -4900,13 +4828,11 @@ def test_torch_package_peer_reexports(tmp_path: Path, callback: str, reverse: bo
     ],
 )
 def test_torch_package_immediate_peer_replacement(
-    tmp_path: Path, statement: str, call: str, uncertain: bool, reverse: bool
+    check_peers: _CheckPeers, statement: str, call: str, uncertain: bool
 ) -> None:
-    modules = [
-        ("src", "import builtins as b; g=b.getattr; cb=b.eval; flag=False"),
-        ("entry", f"from .src import {statement}\nclass C:\n def run(self):return {call}('1')\nC().run()"),
-    ]
-    _check_peer_modules(tmp_path / "bundle.pt", modules, reverse, uncertain)
+    source = "import builtins as b; g=b.getattr; cb=b.eval; flag=False"
+    entry = f"from .src import {statement}\nclass C:\n def run(self):return {call}('1')\nC().run()"
+    check_peers(uncertain, {"src": source, "entry": entry})
 
 
 @pytest.mark.parametrize(
@@ -4921,6 +4847,13 @@ def test_torch_package_immediate_peer_replacement(
             "from . import entry0; lookup=getattr; lookup=lambda *args: len; answer=lookup(entry0, 'cb')('1+1')",
         ),
         ("filter(eval, ['0'])", "from . import entry0"),
+        ("cb=eval; cb=len; from . import entry1", "from .entry0 import cb; cb('1')"),
+        ("cb=eval", "from .entry0 import cb\ndef globals():return {'cb':len}\nglobals()['cb']('1')"),
+        ("def vars(x):return {'eval':len}", "import builtins; from .entry0 import vars; vars(builtins)['eval']('1')"),
+        (
+            "from builtins import getattr",
+            "import builtins; from .entry0 import getattr; a,b=getattr,lambda *a:len; b(builtins,'eval')('1')",
+        ),
         ("from builtins import list", "from .entry0 import list; list([eval])"),
         (
             "from builtins import map, sorted",
@@ -4928,12 +4861,10 @@ def test_torch_package_immediate_peer_replacement(
         ),
     ],
 )
-@pytest.mark.parametrize("reverse", [False, True])
-def test_torch_package_peer_callbacks_not_invoked(tmp_path: Path, source: str, consumer: str, reverse: bool) -> None:
-    _check_peer_modules(tmp_path / "bundle.pt", [("entry0", source), ("entry1", consumer)], reverse, False)
+def test_torch_package_peer_callbacks_not_invoked(check_peers: _CheckPeers, source: str, consumer: str) -> None:
+    check_peers(False, {"entry0": source, "entry1": consumer})
 
 
-@pytest.mark.parametrize("exporter", [0, 1])
 @pytest.mark.parametrize(
     ("source", "alias", "member", "uncertain"),
     [
@@ -4945,19 +4876,16 @@ def test_torch_package_peer_callbacks_not_invoked(tmp_path: Path, source: str, c
 )
 @pytest.mark.parametrize("fold", [False, True])
 def test_torch_package_reexported_getattr(
-    tmp_path: Path, exporter: int, source: str, alias: str, member: str, uncertain: bool, fold: bool
+    check_peers: _CheckPeers, source: str, alias: str, member: str, uncertain: bool, fold: bool
 ) -> None:
     key = f"'{member[:1]}'+'{member[1:]}'" if fold else repr(member)
-    modules = ["", ""]
-    modules[exporter] = source
-    modules[1 - exporter] = (
-        f"from .entry{exporter} import getattr as {alias}\nimport builtins\n"
+    entry = (
+        f"from .src import getattr as {alias}\nimport builtins\n"
         f"class C:\n def run(self):return {alias}(builtins,{key})('1+1')\nanswer=C().run()"
     )
-    _assert_peer_scan(tmp_path / "bundle.pt", uncertain, *modules)
+    check_peers(uncertain, {"src": source, "entry": entry})
 
 
-@pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize(
     ("source", "member", "uncertain"),
     [
@@ -4968,43 +4896,67 @@ def test_torch_package_reexported_getattr(
     ],
 )
 def test_torch_package_reexported_builtin_module(
-    tmp_path: Path, reverse: bool, source: str, member: str, uncertain: bool
+    check_peers: _CheckPeers, source: str, member: str, uncertain: bool
 ) -> None:
-    modules = [
-        ("callbacks", source),
-        ("relay", "from .callbacks import builtins"),
-        ("entry", f"from .relay import builtins\nclass C:\n def run(self):return builtins.{member}('1+1')\nC().run()"),
-    ]
-    _check_peer_modules(tmp_path / "bundle.pt", modules, reverse, uncertain)
+    entry = f"from .relay import builtins\nclass C:\n def run(self):return builtins.{member}('1+1')\nC().run()"
+    check_peers(uncertain, {"callbacks": source, "relay": "from .callbacks import builtins", "entry": entry})
 
 
-@pytest.mark.parametrize("exporter", [0, 1])
 @pytest.mark.parametrize("callback", ["eval", "len"])
-@pytest.mark.parametrize("exports", ["", "\n__all__=['run']"])
-def test_torch_package_wildcard_import_matches_only_reads(
-    tmp_path: Path, exporter: int, callback: str, exports: str
-) -> None:
-    modules = ["", ""]
-    modules[exporter] = f"from builtins import {callback} as run, eval as unused{exports}"
-    modules[1 - exporter] = f"from .entry{exporter} import *\nanswer=run('1+1')"
-    _assert_peer_scan(tmp_path / "bundle.pt", callback == "eval", *modules)
+@pytest.mark.parametrize(
+    "modules",
+    [
+        {"src": "from builtins import CB as reader", "sub/entry": "from ..src import reader as eval; eval('1+1')"},
+        {
+            "src": "from .relay import *; from builtins import CB as run, eval as unused",
+            "relay": "from .src import *",
+            "entry": "from .relay import run; run('1+1')",
+        },
+        {
+            "src": "cb=CB; from . import relay; cb=len",
+            "relay": "from . import entry",
+            "entry": "from .src import cb; cb('1')",
+        },
+    ],
+)
+def test_torch_package_peer_paths(check_peers: _CheckPeers, callback: str, modules: dict[str, str]) -> None:
+    check_peers(callback == "eval", {name: source.replace("CB", callback) for name, source in modules.items()})
 
 
-@pytest.mark.parametrize("exporter", [0, 2])
-@pytest.mark.parametrize("callback", ["eval", "len"])
-def test_torch_package_cyclic_wildcard_reexports(tmp_path: Path, exporter: int, callback: str) -> None:
-    modules = ["", f"from .entry{exporter} import *", ""]
-    modules[exporter] = f"from .entry1 import *\nfrom builtins import {callback} as run, eval as unused"
-    modules[2 - exporter] = "from .entry1 import run\nanswer=run('1+1')"
-    _assert_peer_scan(tmp_path / "bundle.pt", callback == "eval", *modules)
+def _peer_lookup(helper: str, lookup: str, binding: str = "pass") -> str:
+    return (
+        f"import builtins; from .src import {helper}\nclass C:\n def run(self):\n"
+        f"  {binding}\n  return {lookup}('1')\nC().run()"
+    )
 
 
-@pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("callback", ["eval", "len"])
 @pytest.mark.parametrize(
     ("source", "consumer"),
     [
+        ("from builtins import CB as run, eval as unused", "from .src import *; run('1+1')"),
+        ("from builtins import CB as run, eval as unused; __all__=['run']", "from .src import *; run('1+1')"),
         ("cb=[CB]", "from .src import cb; cb[0]('0')"),
+        ("cb=CB", "from .src import cb; globals()['cb']('1')"),
+        ("cb=CB", "from .src import cb; globals().copy()['cb']('1')"),
+        ("import builtins as b", "from .src import b; globals().get('b').CB('1')"),
+        ("__getattribute__=CB", "from . import src; src.__getattribute__('1')"),
+        ("cb=CB", "from .src import cb as callback; ns=globals(); ns.get('call'+'back')('1')"),
+        ("from builtins import vars as v", "import builtins; from .src import v; ns=v(builtins); ns['CB']('1')"),
+        ("from builtins import CB as eval; from . import entry; eval=len", "from .src import eval; eval('1+1')"),
+        ("from builtins import vars", _peer_lookup("vars", "vars(builtins)['CB']")),
+        ("import builtins as b; v=b.vars", "from .src import b,v; v(b).get('CB')('1')"),
+        ("from builtins import vars", _peer_lookup("vars", "vars(builtins).copy()['CB']")),
+        ("from builtins import vars", _peer_lookup("vars", "vars(builtins).pop('CB')")),
+        *[
+            ("from builtins import getattr", _peer_lookup("getattr", "lookup(builtins,'CB')", binding))
+            for binding in (
+                "lookup,=(getattr,)",
+                "x,[lookup]=0,(getattr,)",
+                "x=(getattr,);lookup,=x",
+                "lookup=[getattr][0]",
+            )
+        ],
         ("import builtins as b; g=b.getattr", "from .src import b,g; g(b,'CB')('0')"),
         ("import builtins as b; g=b.getattr", "from .src import b,g; key='CB'; g(b,key)('0')"),
         ("from builtins import list", "from .src import list; callbacks=list([CB])"),
@@ -5031,10 +4983,15 @@ def test_torch_package_cyclic_wildcard_reexports(tmp_path: Path, exporter: int, 
         ),
     ],
 )
-def test_torch_package_peer_callbacks(tmp_path: Path, reverse: bool, callback: str, source: str, consumer: str) -> None:
+def test_torch_package_peer_callbacks(check_peers: _CheckPeers, callback: str, source: str, consumer: str) -> None:
     consumer = consumer.replace("EXPOSE", "del eval" if callback == "eval" else "eval=len")
-    modules = [("src", source.replace("CB", callback)), ("entry", consumer.replace("CB", callback))]
-    _check_peer_modules(tmp_path / "bundle.pt", modules, reverse, callback == "eval")
+    check_peers(callback == "eval", {"src": source.replace("CB", callback), "entry": consumer.replace("CB", callback)})
+
+
+@pytest.mark.parametrize("relay", ["pass", "from . import src", "def load():from . import src"])
+def test_torch_package_reader_outside_cycle(check_peers: _CheckPeers, relay: str) -> None:
+    source = "cb=eval; from . import relay; cb=len"
+    check_peers(False, {"src": source, "relay": relay, "entry": "from .src import cb; cb('1')"})
 
 
 @pytest.mark.parametrize("extra", ["bundle/.data/unused.py", "other/lib/unused.py"])
@@ -5113,6 +5070,14 @@ def test_torch_package_imported_iterator_can_be_consumed(tmp_path: Path) -> None
     )
 
 
+def _scan_limited_package(path: Path, source: str, reason: str) -> ScanResult:
+    _write_torch_package(path, source)
+    result = ZipScanner().scan(str(path))
+    assert not result.success
+    assert any(reason in check.details.get("reasons", []) for check in result.checks)
+    return result
+
+
 def test_torch_package_bounds_scalar_aliases_without_losing_generic_findings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -5122,13 +5087,17 @@ def test_torch_package_bounds_scalar_aliases_without_losing_generic_findings(
         pytest.fail("oversized module reached the alias visitor")
 
     monkeypatch.setattr(_DangerousBuiltinCallVisitor, "visit_Module", unexpected)
-    path = tmp_path / "bundle.pt"
     source = "x=eval\n" + "".join(f"x{i}=x\n" for i in range(1000)) + "eval('0')"
-    _write_torch_package(path, source)
-    result = ZipScanner().scan(str(path))
-    assert not result.success
+    result = _scan_limited_package(tmp_path / "bundle.pt", source, "torch_package_ast_limit")
     assert any(issue.rule_code == "S104" for issue in result.issues)
-    assert any("torch_package_ast_limit" in check.details.get("reasons", []) for check in result.checks)
+
+
+def _budget_pair(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    monkeypatch.setattr("modelaudit.detectors.jit_script._MAX_PACKAGE_NODES", 5)
+    a, b = tmp_path / "a.zip", tmp_path / "b.zip"
+    _write_torch_package(a, "x=1")
+    _write_torch_package(b, "y=2")
+    return a, b
 
 
 @pytest.mark.parametrize("outer_type", ["zip", "tar.gz", "manifest", "mar", "pt", "keras"])
@@ -5137,10 +5106,7 @@ def test_nested_torch_packages_share_outer_archive_budget(
 ) -> None:
     import tarfile
 
-    monkeypatch.setattr("modelaudit.detectors.jit_script._MAX_PACKAGE_NODES", 5)
-    a, b = tmp_path / "a.zip", tmp_path / "b.zip"
-    _write_torch_package(a, "x=1")
-    _write_torch_package(b, "y=2")
+    a, b = _budget_pair(tmp_path, monkeypatch)
     outer = tmp_path / f"outer.{outer_type}"
     if outer_type in {"zip", "mar", "pt", "keras"}:
         with zipfile.ZipFile(outer, "w") as archive:
@@ -5185,23 +5151,15 @@ def test_nested_torch_packages_share_outer_archive_budget(
 
 @pytest.mark.parametrize("join", ["a + a", "f'{a}{a}'"])
 def test_torch_package_limits_string_products_before_expansion(tmp_path: Path, join: str) -> None:
-    path = tmp_path / "bundle.pt"
     choices = " if flag else ".join(repr(str(i)) for i in range(8))
     source = f"a = {choices}\nx = {join}\neval('0')"
-    _write_torch_package(path, source)
-    result = ZipScanner().scan(str(path))
-    assert not result.success
-    assert any("torch_package_string_limit" in check.details.get("reasons", []) for check in result.checks)
+    result = _scan_limited_package(tmp_path / "bundle.pt", source, "torch_package_string_limit")
     assert any(issue.rule_code == "S104" for issue in result.issues)
 
 
 def test_torch_package_limits_copied_string_characters(tmp_path: Path) -> None:
-    path = tmp_path / "bundle.pt"
     source = "a = " + repr("z" * 100_000) + "\ndef sink(*args): return args\nsink(" + "a," * 150 + ")"
-    _write_torch_package(path, source)
-    result = ZipScanner().scan(str(path))
-    assert not result.success
-    assert any("torch_package_string_limit" in check.details.get("reasons", []) for check in result.checks)
+    _scan_limited_package(tmp_path / "bundle.pt", source, "torch_package_string_limit")
 
 
 def test_torch_package_budget_covers_a_scan_and_resets_for_the_next(
@@ -5211,10 +5169,7 @@ def test_torch_package_budget_covers_a_scan_and_resets_for_the_next(
 
     from modelaudit.cli import cli
 
-    monkeypatch.setattr("modelaudit.detectors.jit_script._MAX_PACKAGE_NODES", 5)
-    a, b = tmp_path / "a.zip", tmp_path / "b.zip"
-    _write_torch_package(a, "x=1")
-    _write_torch_package(b, "y=2")
+    a, b = _budget_pair(tmp_path, monkeypatch)
 
     directory = core.scan_model_directory_or_file(str(tmp_path), cache_enabled=False)
     assert core.determine_exit_code(directory) == 2

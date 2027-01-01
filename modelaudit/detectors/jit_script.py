@@ -541,7 +541,7 @@ def _stable_builtin_shadow(data: bytes) -> bool:
     saved = set()
     shadows = {}
     slot = None
-    mapping = None
+    inert: set[ast.AST] = set()
     for stmt in tree.body:
         match stmt:
             case ast.Assign(targets=[ast.Name(id=dest)], value=ast.Name(id=source)):
@@ -564,7 +564,7 @@ def _stable_builtin_shadow(data: bytes) -> bool:
                 value=ast.Dict(keys=[ast.Constant(value=str() as entry)], values=[ast.Name(id=helper)]),
             ) if not shadows and not saved and entry in DANGEROUS_BUILTINS and helper in _SCALAR_SHADOWS:
                 slot = entry
-                mapping = stmt
+                inert.update((stmt, stmt.value))
                 break
             case _:
                 break
@@ -572,10 +572,7 @@ def _stable_builtin_shadow(data: bytes) -> bool:
         return False
     # An immediate restoration never exposes the builtin. A function-local
     # copy cannot affect a method's global binding if the caller never reads it.
-    inert: set[ast.AST] = set()
-    if mapping:
-        inert.update((mapping, mapping.value))
-    else:
+    if shadows:
         for i, stmt in enumerate(tree.body):
             match stmt:
                 case ast.Delete(targets=[ast.Name(id=deleted)]) if deleted in shadows and i + 1 < len(tree.body):
@@ -593,7 +590,6 @@ def _stable_builtin_shadow(data: bytes) -> bool:
     defined = {*shadows, "property", "sorted", "next", "iter", "Exception", *_SCALAR_SHADOWS, *aliases}
     if slot:
         defined.add("__builtins__")
-    class_reads = set()
     used = set()
     for node in ast.walk(tree):
         if node in inert:
@@ -604,16 +600,16 @@ def _stable_builtin_shadow(data: bytes) -> bool:
                 args=[ast.Call(func=ast.Name(), args=[], keywords=[]), ast.Constant(value=str() as key)],
                 keywords=[],
             ) if not key.startswith("__"):
-                class_reads.add(access)
+                inert.add(access)
                 used.add(key)
             case ast.Subscript(
                 value=ast.Call(func=ast.Name(id="vars") as access, args=[ast.Name()], keywords=[]),
                 slice=ast.Constant(value=str() as key),
                 ctx=ast.Load(),
             ) if not key.startswith("__"):
-                class_reads.add(access)
+                inert.add(access)
                 used.add(key)
-            case ast.Name() if node in class_reads or isinstance(node.ctx, ast.Store):
+            case ast.Name(ctx=ast.Store()) | ast.alias() | ast.Del():
                 continue
             case ast.Assign(
                 targets=[ast.Subscript(value=ast.Name(id="__builtins__"), slice=ast.Constant(value=key))],
@@ -631,8 +627,6 @@ def _stable_builtin_shadow(data: bytes) -> bool:
                     continue
                 if target is None or shadows.get(target) != key:
                     return False
-            case ast.alias() | ast.Del():
-                continue
             case ast.Assign(targets=[ast.Name(id=key)], value=value) if key in shadows:
                 if not isinstance(value, ast.Name) or value.id != shadows[key]:
                     return False
@@ -655,13 +649,15 @@ def _stable_builtin_shadow(data: bytes) -> bool:
                 defined.add(key)
             case ast.Subscript(slice=ast.Constant(value=int()), ctx=ast.Load()):
                 continue
-            case ast.Try() | ast.TryStar() | ast.ExceptHandler(name=None) | ast.Pass() | ast.Break() | ast.Continue():
+            case ast.Try() | ast.TryStar() | ast.ExceptHandler(name=None) | ast.Raise(exc=None):
                 continue
             case ast.BinOp(left=ast.Constant(value=int()), right=ast.Constant(value=int())) | ast.operator():
                 continue
             case ast.Return() | ast.Expr() | ast.Global() | ast.Call() | ast.List() | ast.Constant() | ast.Yield():
                 continue
             case ast.Module() | ast.arguments() | ast.Load() | ast.Store() | ast.keyword():
+                continue
+            case ast.Pass() | ast.Break() | ast.Continue():
                 continue
             case _:
                 return False
@@ -14035,25 +14031,21 @@ class JITScriptDetector:
                 return set()
             remaining -= cost
             work.package_nodes += cost
-            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
-                unused.add(node.value)
-            elif (
-                not depth
-                and isinstance(node, ast.Assign)
-                and isinstance(node.value, ast.Call)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
-            ):
-                assigned[node.value] = node.targets[0].id
-            elif isinstance(node, ast.Name):
-                if isinstance(node.ctx, ast.Load):
-                    reads.add(node.id)
-                if node.id in {"__all__", "__builtins__", "__import__", "globals", "locals", "vars", "getattr"}:
+            match node:
+                case ast.Expr(value=ast.Call() as call):
+                    unused.add(call)
+                case ast.Assign(targets=[ast.Name(id=name)], value=ast.Call() as call) if not depth:
+                    assigned[call] = name
+                case ast.Name(id=name):
+                    if isinstance(node.ctx, ast.Load):
+                        reads.add(name)
+                    exports |= name in {"__all__", "__builtins__", "__import__", "globals", "locals", "vars", "getattr"}
+                case ast.Import() | ast.ImportFrom() | ast.Attribute():
                     exports = True
-            elif isinstance(node, (ast.Import, ast.ImportFrom, ast.Attribute)):
-                exports = True
-            if peer and isinstance(node, (ast.stmt, ast.expr)):
-                peer_nodes.append((node, depth == (1 if isinstance(node, ast.FunctionDef) else 0)))
+            if peer and isinstance(
+                node, (ast.Import, ast.ImportFrom, ast.Attribute, ast.Call, ast.FunctionDef, ast.AsyncFunctionDef)
+            ):
+                peer_nodes.append((node, depth == int(isinstance(node, ast.FunctionDef))))
             stack.append((ast.iter_child_nodes(node), depth))
         # Only infer an unused module binding if no other packaged source
         # or explicit namespace access could consume it.
@@ -14062,7 +14054,7 @@ class JITScriptDetector:
         isolated = not (limits or package_has_peers)
         visitor = _DangerousBuiltinCallVisitor(set(DANGEROUS_BUILTINS), limits=limits, work=work)
         if package_has_peers:
-            visitor.peer_uses = PeerUses()
+            visitor.peer_uses = PeerUses(reads)
         visitor.discarded_calls = unused
         try:
             visitor.visit(tree)
@@ -14075,7 +14067,7 @@ class JITScriptDetector:
         if peer and visitor.peer_uses and isinstance(tree, ast.Module):
             member, links = peer
             if links.record(
-                member, peer_nodes, reads, visitor.peer_uses, visitor.peer_exports(), visitor._reserve_index_work
+                member, peer_nodes, visitor.peer_uses, set(visitor.peer_exports()), visitor._reserve_index_work
             ):
                 limits.add(_UNRESOLVED_METHOD_REASON)
         return visitor.findings

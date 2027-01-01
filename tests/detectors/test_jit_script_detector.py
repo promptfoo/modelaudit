@@ -128,15 +128,21 @@ def test_class_snippets_keep_closed_module_bindings(calls: str) -> None:
 
 
 @pytest.mark.parametrize("target", ["exc", "eval"])
-@pytest.mark.parametrize("handler", ["except", "except*", "break"])
+@pytest.mark.parametrize("handler", ["except", "except*", "break", "continue", "raise"])
 def test_exception_cleanup_can_remove_a_builtin_shadow(target: str, handler: str) -> None:
     body = (
-        f"for _ in [0]:\n try:1/0\n except Exception as {target}:break\n finally:Box().run()"
-        if handler == "break"
+        f"for _ in [0]:\n try:1/0\n except Exception as {target}:{handler}\n finally:Box().run()"
+        if handler in {"break", "continue", "raise"}
         else f"try:1/0\n{handler} Exception as {target}:pass\nBox().run()"
     )
     source = f"eval=len\nclass Box:\n def run(self):return eval('1+1')\n{body}\neval=len"
+    from modelaudit.scanners.archive_member_security import high_risk_python_calls_in_source
+
     _assert_script_risk(source, target == "eval")
+    limits: set[str] = set()
+    calls = high_risk_python_calls_in_source(source.encode(), builtin_limits=limits)
+    assert {(c.name, c.rule_code) for c in calls} == ({("eval", "S104")} if target == "eval" else set())
+    assert not limits
 
 
 @pytest.mark.parametrize("change", ["", "del eval", "globals().pop('eval')"])

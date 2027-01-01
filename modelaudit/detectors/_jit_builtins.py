@@ -537,6 +537,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._plain_fields = False
         self._inferred_children: dict[int, dict[object, int]] = {}
         self._literal_children: dict[int, dict[object, int]] = {}
+        self._peer_literals: dict[int, ast.List | ast.Tuple] = {}
         self._referenced_children: set[int] = set()
         self._nested_writes: set[int] = set()
         self.mutable_mapping_identities: set[int] = set()
@@ -813,20 +814,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             and node.attr in {"attrgetter", "call", "methodcaller", "reduce"}
             and isinstance(node.value, ast.Name)
         ):
-            if node.attr == "call" and self._has_binding_marker(
-                node.value.id,
-                self._OPERATOR_MODULE_MARKER,
-            ):
-                return "operator.call"
-            if node.attr == "reduce" and self._has_binding_marker(
-                node.value.id,
-                self._FUNCTOOLS_MODULE_MARKER,
-            ):
-                return "functools.reduce"
-            if node.attr in {"attrgetter", "methodcaller"} and self._has_binding_marker(
-                node.value.id,
-                self._OPERATOR_MODULE_MARKER,
-            ):
+            if node.attr == "reduce":
+                if self._has_binding_marker(node.value.id, self._FUNCTOOLS_MODULE_MARKER):
+                    return "functools.reduce"
+            elif self._has_binding_marker(node.value.id, self._OPERATOR_MODULE_MARKER):
                 return f"operator.{node.attr}"
         if isinstance(node, (ast.Name, ast.Attribute)):
             helper = self._resolve_builtin_helper(node)
@@ -1766,6 +1757,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _literal_identity(self, node: ast.List | ast.Tuple) -> int:
         identity = self._new_container_identity(mutable_sequence=isinstance(node, ast.List))
+        if self.peer_uses:
+            self._peer_literals[identity] = node
         children: dict[object, int] = {}
         if not self._reserve_index_work(len(node.elts)):
             return identity
@@ -3229,6 +3222,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if isinstance(node.value, (ast.List, ast.Tuple)) and not _starred_sequence(node.value):
             _, key = self._constant_container_key(node.slice)
             if isinstance(key, int) and -len(node.value.elts) <= key < len(node.value.elts):
+                if self.peer_uses:
+                    self.peer_uses.slot(node.value.elts[key]).copies.add(self.peer_uses.slot(node))
                 self._literal_slot(node, node.value.elts, key)
                 return
         self.generic_visit(node)
@@ -3236,6 +3231,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             return
         if self._is_module_namespace(node.value):
             self._guard_namespace_lookup(node.slice)
+        if self.peer_uses:
+            self._peer_lookup(node, node.value, node.slice)
         if isinstance(node.slice, ast.Slice):
             self._snapshot_container_copy(node)
         elif isinstance(node.value, ast.Name):
@@ -4363,6 +4360,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 aliases, functions = self._current_argument_contents(resolved.identity)
                 binding = resolved.binding
                 resolved = resolved._replace(binding=(*binding[:2], aliases, functions, *binding[4:]))
+            if self.peer_uses:
+                sequence = self._peer_literals.get(resolved.identity) if resolved.identity is not None else None
+                for dest, source in self._assignment_items(item, sequence or expr):
+                    if isinstance(dest, ast.Name):
+                        self.peer_uses.aliases.add((source, dest.id, self.scope_kinds[scope_index] == "module"))
+
             self._assign_value(item, resolved, scope_index, expr)
             if self.scope_kinds[scope_index] == "class":
                 # Check individual bindings, including unpacked targets and
@@ -5212,10 +5215,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             )
         return True
 
+    def _snapshot_exports(self, node: ast.Import | ast.ImportFrom) -> None:
+        # A sibling can import us before initialization has finished.
+        if self.peer_uses and not self._definition_scopes and self._reserve_index_work(len(self.alias_scopes[0])):
+            self.peer_uses.partial[node].update(self.peer_exports())
+
     def visit_Import(self, node: ast.Import) -> None:
+        self._snapshot_exports(node)
+        markers = {"functools": self._FUNCTOOLS_MODULE_MARKER, "operator": self._OPERATOR_MODULE_MARKER}
         for alias in node.names:
             local_name = alias.asname or alias.name.split(".", maxsplit=1)[0]
-            markers = {"functools": self._FUNCTOOLS_MODULE_MARKER, "operator": self._OPERATOR_MODULE_MARKER}
             self._bind_name(
                 local_name,
                 None,
@@ -5224,6 +5233,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             )
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        self._snapshot_exports(node)
         if node.level and self.work.package_nodes:
             # Package-relative modules cannot establish a standard-library helper.
             for alias in node.names:
@@ -6035,6 +6045,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._guard_method_writes(function_id)
                 continue
 
+            if isinstance(function_node, ast.AsyncFunctionDef) and node in self.discarded_calls:
+                continue
             if not self._reserve_call_expansion():
                 break
             if original is not None and variants:
@@ -6461,11 +6473,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._report_work_limit()
         return result
 
-    def _method_receiver(self, method: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
+    def _method_receiver(self, method: _Method) -> str | None:
         params = method.args.posonlyargs or method.args.args
         return params[0].arg if params and not self._has_named_decorator(method, "staticmethod") else None
 
-    def _initialized_attribute(self, cls: ast.ClassDef, init: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
+    def _initialized_attribute(self, cls: ast.ClassDef, init: _Method) -> str | None:
         # Pickle can skip __init__. Only narrow a plain class followed by an
         # immediate call on a fresh instance, with no other entry points.
         if self.peer_uses or not self._module or len(self._module.body) != 2:
@@ -7652,23 +7664,20 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             callbacks.append(node.args[0])
         if callback_invoker in {"max", "min", "sorted"}:
             callbacks.extend(keyword.value for keyword in node.keywords if keyword.arg == "key")
-        if (
-            isinstance(node.func, ast.Call)
-            and node.args
-            and self._resolve_operator_helper(node.func.func) == "methodcaller"
-            and node.func.args
-            and "__call__" in self._constant_strings(node.func.args[0])
-        ):
-            callbacks.append(node.args[0])
-        if (
-            isinstance(node.func, ast.Call)
-            and isinstance(node.func.func, ast.Call)
-            and node.func.args
-            and self._resolve_operator_helper(node.func.func.func) == "attrgetter"
-            and node.func.func.args
-            and "__call__" in self._constant_strings(node.func.func.args[0])
-        ):
-            callbacks.append(node.func.args[0])
+        # methodcaller("__call__")(cb) and attrgetter("__call__")(cb)(...)
+        # select the same callback. Match either saved or direct operator helpers.
+        for call, kind in ((node, "methodcaller"), (node.func, "attrgetter")):
+            if isinstance(call, ast.Call) and call.args and isinstance(call.func, ast.Call):
+                builder = call.func
+                if (
+                    builder.args
+                    and (
+                        self._resolve_operator_helper(builder.func) == kind
+                        or self._resolve_callback_invoker(builder.func) == f"operator.{kind}"
+                    )
+                    and "__call__" in self._constant_strings(builder.args[0])
+                ):
+                    callbacks.append(call.args[0])
         return callbacks
 
     def _callback_arguments(self, node: ast.Call, invoker: str) -> list[list[ast.expr]]:
@@ -7880,27 +7889,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if exposed:
             self._method_writes[self._NAMESPACE_ACCESSOR] = {"*"}
             self._evaluated_callables[-1][node] = _EvaluatedCallable(None, ([], None, ((self._NAMESPACE_ACCESSOR, 0),)))
-
-    def _operator_wrapper_builtin(self, node: ast.Call) -> str | None:
-        if not isinstance(node.func, ast.Call):
-            return None
-        builder = node.func
-        invoker = self._resolve_callback_invoker(builder.func)
-        if invoker == "operator.methodcaller":
-            if builder.args and "__call__" in self._constant_strings(builder.args[0]) and node.args:
-                return self._resolve_builtin(node.args[0])
-            return None
-        if not isinstance(builder.func, ast.Call):
-            return None
-        accessor = builder.func
-        if (
-            self._resolve_callback_invoker(accessor.func) == "operator.attrgetter"
-            and accessor.args
-            and "__call__" in self._constant_strings(accessor.args[0])
-            and builder.args
-        ):
-            return self._resolve_builtin(builder.args[0])
-        return None
 
     def _reflective_members(self, owner: ast.expr, key: ast.expr) -> set[str]:
         names = self._constant_strings(key)
@@ -8890,7 +8878,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         targets = []
         for fid, offset in method[2]:
             target = self.function_nodes.get(fid)
-            if not isinstance(target, ast.FunctionDef) or f"method:{fid}" in self._replaced_properties:
+            if not isinstance(target, _Method) or f"method:{fid}" in self._replaced_properties:
                 return None
             helper = None
             for decorator in target.decorator_list:
@@ -8914,28 +8902,46 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._awaited.add(node.value.func)
         self.visit(node.value)
 
+    def _peer_lookup(
+        self, result: ast.expr, owner: ast.expr, key: ast.expr | None, callee: ast.expr | None = None
+    ) -> None:
+        uses = self.peer_uses
+        if not uses:
+            return
+        keys = None if key is None else self._constant_strings(key)
+        if keys is not None and (not keys or not self._reserve_index_work(len(keys))):
+            return
+        if callee is not None:
+            helper = "vars" if key is None else "getattr"
+            # A branch join can retain more than one possible helper.
+            if isinstance(callee, ast.Name):
+                marker = self._builtin_helper_marker_prefix(callee.id) + helper
+                if any(marker in self.builtins_module_aliases[i] for i in self._visible_scope_indexes(callee.id)):
+                    callee = None
+            if callee is not None and self._is_builtin_helper(callee, helper):
+                callee = None
+        builtins = (
+            frozenset(self.dangerous_builtins) if callee is not None and self._is_builtins_module(owner) else None
+        )
+        uses.project(result, owner, keys, callee, builtins)
+
     def visit_Call(self, node: ast.Call, *, consumed: bool = False) -> None:
-        # Record calls before later arguments or statements can replace the callee.
-        if (
-            self.peer_uses
-            and len(node.args) >= 2
-            and isinstance(node.args[0], (ast.Name, ast.Attribute, ast.NamedExpr, ast.Call, ast.Subscript))
-        ):
-            owner, key = node.args[:2]
-            keys = self._constant_strings(key)
-            if keys and self._reserve_index_work(len(keys)):
-                if not isinstance(key, ast.Constant):
-                    self.peer_uses.keys.setdefault(node, set()).update(keys)
-                if not self.dangerous_builtins.isdisjoint(keys) and self._is_builtins_module(owner):
-                    self.peer_uses.risks.add((node.func, PeerRisk.LOOKUP))
-                if isinstance(node.func, ast.Name):
-                    # A branch merge may retain several possible helpers.
-                    name = node.func.id
-                    marker = self._builtin_helper_marker_prefix(name) + "getattr"
-                    if any(marker in self.builtins_module_aliases[i] for i in self._visible_scope_indexes(name)):
-                        self.peer_uses.getters.add(node)
-                elif isinstance(node.func, ast.Attribute) and self._is_builtin_helper(node.func, "getattr"):
-                    self.peer_uses.getters.add(node)
+        if self.peer_uses:
+            func, args = node.func, node.args
+            if isinstance(func, ast.Attribute):
+                if func.attr == "__getattribute__" and len(args) == 2 and self._is_builtin_helper(func.value, "object"):
+                    self._peer_lookup(node, args[0], args[1])
+                if args and (func.attr in self._MAPPING_READS or func.attr == "pop"):
+                    self._peer_lookup(node, func.value, args[0])
+                if not args and func.attr == "copy":
+                    self.peer_uses.slot(func.value).copies.add(self.peer_uses.slot(node))
+            if not args and self._is_module_namespace(node):
+                self.peer_uses.namespaces.add(self.peer_uses.slot(node))
+            elif len(args) == 1:
+                self._peer_lookup(node, func, args[0])
+                self._peer_lookup(node, args[0], None, func)
+            elif len(args) >= 2:
+                self._peer_lookup(node, args[0], args[1], func)
         # A locals() or vars() alias can retain methods without reading their names.
         if (
             self.scope_kinds[-1] == "class"
@@ -8980,8 +8986,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.findings.add(builtin)
         if descriptor_builtin := self._function_type_descriptor_builtin(node):
             self.findings.add(descriptor_builtin)
-        if wrapper_builtin := self._operator_wrapper_builtin(node):
-            self.findings.add(wrapper_builtin)
         invoker = None if node is self._inert_invoker else self._resolve_callback_invoker(node.func)
         if invoker in {"map", "filter"} and node in self.discarded_calls:
             # Creating a lazy iterator evaluates arguments but never calls its callback.
@@ -9135,7 +9139,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     and self.peer_uses.callback_reads != reads
                     and not self._callback_input_too_short(node, "map")
                 ):
-                    self.peer_uses.risks.add((node.func, PeerRisk.LAZY))
+                    self.peer_uses.slot(node.func).risks.add(PeerRisk.LAZY)
                 if argument is owner_argument:
                     call_target = self._named_list(argument, capture=True)
             mapping = mapping_write or (bool(node.keywords) and self._is_builtin_helper(node.func, "dict"))
@@ -9153,9 +9157,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     and self.peer_uses.callback_reads != before
                     and not self._callback_input_too_short(node, "sorted")
                 ):
-                    self.peer_uses.risks.add((node.func, PeerRisk.KEY))
+                    self.peer_uses.slot(node.func).risks.add(PeerRisk.KEY)
         if self.peer_uses and node not in self.discarded_calls and self.peer_uses.callback_reads != reads:
-            self.peer_uses.risks.add((node.func, PeerRisk.CONTAINER))
+            self.peer_uses.slot(node.func).risks.add(PeerRisk.CONTAINER)
         if unknown:
             self._unknown_calls += 1
         if self._is_builtin_helper(node.func, "property"):

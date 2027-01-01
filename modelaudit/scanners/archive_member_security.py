@@ -2529,26 +2529,21 @@ class _InitializerContext:
     loader_indices: tuple[int, ...]
 
 
-def _methods_stay_dormant(tree: ast.AST) -> bool:
-    """Recognize plain classes whose methods cannot run before a final call.
+def _plain_signature(fn: ast.FunctionDef, *allowed: type[ast.AST]) -> bool:
+    nodes: tuple[type[ast.AST], ...] = (ast.arguments, ast.arg, *allowed)
+    return (
+        not fn.returns and not getattr(fn, "type_params", ()) and all(isinstance(n, nodes) for n in ast.walk(fn.args))
+    )
 
-    Definition-time expressions, saved attributes and any intermediate call
-    other than plain construction could invoke a writer. Keep those effects.
-    """
-    if not isinstance(tree, ast.Module):
-        return False
+
+def _methods_stay_dormant(tree: ast.Module) -> bool:
+    """Allow only plain construction and identity decorators before the final call."""
     identities: set[str] = set()
     classes: set[str] = set()
 
     def plain(fn: ast.FunctionDef) -> bool:
-        # Exclude calls between methods, including implicit calls inside nested definitions.
         simple = (ast.Assign, ast.Subscript, ast.Name, ast.Constant, ast.Load, ast.Store, ast.Return, ast.Pass)
-        return (
-            not fn.returns
-            and not getattr(fn, "type_params", ())
-            and all(isinstance(n, (ast.arguments, ast.arg)) for n in ast.walk(fn.args))
-            and all(isinstance(n, simple) for stmt in fn.body for n in ast.walk(stmt))
-        )
+        return _plain_signature(fn) and all(isinstance(n, simple) for stmt in fn.body for n in ast.walk(stmt))
 
     for stmt in tree.body:
         match stmt:
@@ -2623,9 +2618,7 @@ def _replaced_property_defaults(tree: ast.Module) -> dict[ast.expr, ast.expr]:
             ):
                 if name not in lists or helper not in _SCALAR_SHADOWS:
                     return {}
-            case ast.ClassDef(
-                body=[ast.FunctionDef(returns=None, args=ast.arguments(defaults=[ast.Name(id=source) as arg])) as fn]
-            ):
+            case ast.ClassDef(body=[ast.FunctionDef(args=ast.arguments(defaults=[ast.Name(id=source) as arg])) as fn]):
                 if (
                     not _indexed_property(fn)
                     or default is not None
@@ -2635,8 +2628,7 @@ def _replaced_property_defaults(tree: ast.Module) -> dict[ast.expr, ast.expr]:
                     or fn.name.startswith("__")
                     or _fresh_instance_method(stmt, tree.body[-1], literal_args=True) != fn.name
                     or _resolve_call_name(target) != f"{stmt.name}.{fn.name}.fget"
-                    or bool(getattr(fn, "type_params", ()))
-                    or any(not isinstance(a, (ast.arguments, ast.arg, ast.Name, ast.Load)) for a in ast.walk(fn.args))
+                    or not _plain_signature(fn, ast.Name, ast.Load)
                 ):
                     return {}
                 default = arg
@@ -2646,15 +2638,22 @@ def _replaced_property_defaults(tree: ast.Module) -> dict[ast.expr, ast.expr]:
 
 
 def _final_callback_binding(tree: ast.Module) -> ast.Assign | None:
-    """Resolve a final callback immediately following a plain method's global store.
-
-    Only follow simple aliases. Any intervening opaque code could replace the
-    method, change a binding, or install a custom attribute lookup.
-    """
+    """Allow a saved method's plain global write just before a final literal call."""
+    match tree.body:
+        case [
+            *prefix,
+            ast.Expr(value=ast.Call(func=ast.Name(id=alias), args=[], keywords=[])),
+            ast.Assign(value=call) | ast.Expr(value=call),
+        ]:
+            if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.keywords:
+                return None
+            if not all(isinstance(a, ast.Constant) for a in call.args):
+                return None
+        case _:
+            return None
     instances: set[str] = set()
     saved: set[str] = set()
-    cls: str | None = None
-    method = None
+    cls = method = None
     store = None
 
     def instance(value: ast.expr) -> bool:
@@ -2663,40 +2662,31 @@ def _final_callback_binding(tree: ast.Module) -> ast.Assign | None:
                 return name == cls
         return isinstance(value, ast.Name) and value.id in instances
 
-    if len(tree.body) < 4 or not isinstance(last := tree.body[-1], (ast.Assign, ast.Expr)):
-        return None
-    call = last.value
-    if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
-        return None
-    if call.keywords or not all(isinstance(arg, ast.Constant) for arg in call.args):
-        return None
-
-    for stmt in tree.body:
+    for stmt in prefix:
         match stmt:
-            case ast.ClassDef(bases=[], keywords=[], decorator_list=[], body=[ast.FunctionDef() as fn]):
-                if cls or stmt.name == "getattr" or fn.decorator_list or fn.returns:
-                    break
-                if getattr(stmt, "type_params", ()) or getattr(fn, "type_params", ()):
-                    break
-                args = fn.args
-                params = args.posonlyargs + args.args
-                if len(params) != 1 or params[0].annotation or list(ast.iter_child_nodes(args)) != params:
-                    break
+            case ast.ClassDef(
+                bases=[], keywords=[], decorator_list=[], body=[ast.FunctionDef(decorator_list=[]) as fn]
+            ):
+                if cls or stmt.name == "getattr" or bool(getattr(stmt, "type_params", ())) or not _plain_signature(fn):
+                    return None
+                params = fn.args.posonlyargs + fn.args.args
+                if len(params) != 1 or list(ast.iter_child_nodes(fn.args)) != params:
+                    return None
                 match fn.body:
                     case [
                         ast.Global(names=[key]),
                         ast.Assign(targets=[ast.Name(id=dest)], value=ast.Name(id=src)) as write,
                     ]:
                         if key != dest or key != call.func.id or src == params[0].arg:
-                            break
+                            return None
                         if any(n.startswith("__") for n in (stmt.name, fn.name, src, key)):
-                            break
+                            return None
                         cls, method, store = stmt.name, fn.name, write
                     case _:
-                        break
+                        return None
             case ast.Assign(targets=[ast.Name(id=name)], value=value):
                 if name in {cls, "getattr"} or name.startswith("__") or name in saved or name in instances:
-                    break
+                    return None
                 if instance(value):
                     instances.add(name)
                 elif isinstance(value, ast.Name) and value.id in saved:
@@ -2710,15 +2700,13 @@ def _final_callback_binding(tree: ast.Module) -> ast.Assign | None:
                             )
                         ):
                             if member != method or not instance(owner):
-                                break
+                                return None
                             saved.add(name)
                         case _:
-                            break
-            case ast.Expr(value=ast.Call(func=ast.Name(id=alias), args=[], keywords=[])):
-                return store if alias in saved and stmt is tree.body[-2] else None
+                            return None
             case _:
-                break
-    return None
+                return None
+    return store if alias in saved else None
 
 
 class _HighRiskPythonCallVisitor(ast.NodeVisitor):
@@ -4415,34 +4403,8 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                     self._invalidate_unpacking_target_value(target, key)
 
     def _bind_arguments(self, arguments: ast.arguments) -> None:
-        positional_args = [*arguments.posonlyargs, *arguments.args]
-        positional_default_start = len(positional_args) - len(arguments.defaults)
-        resolved_bindings: list[tuple[str, _AliasValue]] = []
-        for index, arg in enumerate(positional_args):
-            default = (
-                arguments.defaults[index - positional_default_start] if index >= positional_default_start else None
-            )
-            if default is not None:
-                default = self._installed_defaults.get(default, default)
-            resolved_bindings.append(
-                (
-                    arg.arg,
-                    self._resolve_binding_value_names(default) if default is not None else None,
-                )
-            )
-        for arg, default in zip(arguments.kwonlyargs, arguments.kw_defaults, strict=True):
-            resolved_bindings.append(
-                (
-                    arg.arg,
-                    self._resolve_binding_value_names(default) if default is not None else None,
-                )
-            )
-        for name, resolved_names in resolved_bindings:
-            self._bind_name(name, resolved_names)
-        if arguments.vararg is not None:
-            self._bind_name(arguments.vararg.arg, None)
-        if arguments.kwarg is not None:
-            self._bind_name(arguments.kwarg.arg, None)
+        for name, values in self._argument_alias_scope(arguments).items():
+            self._bind_name(name, values)
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
@@ -4716,19 +4678,18 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                 yield node
             pending.extend(reversed(list(ast.iter_child_nodes(node))))
 
-    def _argument_alias_scope(self, arguments: ast.arguments) -> _AliasScope:
-        positional_args = [*arguments.posonlyargs, *arguments.args]
-        positional_default_start = len(positional_args) - len(arguments.defaults)
+    def _argument_alias_scope(self, arguments: ast.arguments, *, initializer: bool = False) -> _AliasScope:
+        # Resolve all defaults in the defining scope, before binding any parameters.
+        positional = arguments.posonlyargs + arguments.args
+        defaults: list[ast.expr | None] = [None] * (len(positional) - len(arguments.defaults))
+        defaults.extend(arguments.defaults)
         scope: _AliasScope = {}
-        for index, argument in enumerate(positional_args):
-            default = (
-                arguments.defaults[index - positional_default_start] if index >= positional_default_start else None
-            )
+        for argument, default in zip(positional + arguments.kwonlyargs, defaults + arguments.kw_defaults, strict=True):
+            if default is not None and not initializer:
+                default = self._installed_defaults.get(default, default)
             scope[argument.arg] = self._resolve_binding_value_names(default) if default is not None else None
-        if positional_args:
-            scope[positional_args[0].arg] = frozenset({positional_args[0].arg})
-        for argument, default in zip(arguments.kwonlyargs, arguments.kw_defaults, strict=True):
-            scope[argument.arg] = self._resolve_binding_value_names(default) if default is not None else None
+        if initializer and positional:
+            scope[positional[0].arg] = frozenset({positional[0].arg})
         if arguments.vararg is not None:
             scope[arguments.vararg.arg] = None
         if arguments.kwarg is not None:
@@ -5478,7 +5439,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                 return self._is_ctypes_loader_init_alias(class_scope["__init__"])
             return self._loader_init_reachable(ctx)
         return self._initializer_statements_preserve_ctypes_loader_init(
-            method.body, ctx, self._argument_alias_scope(method.args)
+            method.body, ctx, self._argument_alias_scope(method.args, initializer=True)
         )
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
@@ -6253,9 +6214,9 @@ def high_risk_python_calls_in_tree(
         )
         if not package_has_peers:
             visitor._deferred_builtins = frozenset(DANGEROUS_BUILTINS)
-            if not builtin_limits:
+            if not builtin_limits and isinstance(tree, ast.Module):
                 visitor._isolate_methods = _methods_stay_dormant(tree)
-                if not visitor._isolate_methods and isinstance(tree, ast.Module):
+                if not visitor._isolate_methods:
                     visitor._installed_defaults = _replaced_property_defaults(tree)
                     visitor._callback_binding = _final_callback_binding(tree)
     visitor.visit(tree)

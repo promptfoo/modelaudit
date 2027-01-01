@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
 class PeerRisk(Enum):
     CALLBACK = auto()
     LOOKUP = auto()
+    NAMESPACE = auto()
     CONTAINER = auto()
     LAZY = auto()
     KEY = auto()
@@ -30,51 +32,82 @@ CALLBACK_BUILTINS = {
 }
 PEER_HELPERS = {
     "getattr": PeerRisk.LOOKUP,
+    "vars": PeerRisk.NAMESPACE,
     "property": PeerRisk.PROPERTY,
     **CALLBACK_BUILTINS,
     **dict.fromkeys(("list", "tuple", "set", "dict"), PeerRisk.CONTAINER),
 }
 
 
-@dataclass
-class PeerUses:
-    """Local evidence for matching imported helpers, collected before aliases change."""
-
-    replaced: ast.alias | None = None
-    keys: dict[ast.Call, set[str]] = field(default_factory=dict)
-    getters: set[ast.Call] = field(default_factory=set)
-    risks: set[tuple[ast.expr, PeerRisk]] = field(default_factory=set)
-    exposed_method: bool = False
-    callback_reads: int = 0
-
-
-_Value = str | frozenset[str] | PeerRisk
+_Export = frozenset[str] | PeerRisk
+_Value = str | _Export | tuple["_Slot", str, _Export]
 
 
 @dataclass(eq=False, slots=True)
 class _Slot:
     # Strings name peer modules. Frozen sets describe the builtin namespace.
+    reader: _Slot | None = None
     values: set[_Value] = field(default_factory=set)
     copies: set[_Slot] = field(default_factory=set)
     attributes: dict[str, _Slot] = field(default_factory=dict)
-    read: bool = False
     risks: set[PeerRisk] = field(default_factory=set)
-    lookups: list[tuple[_Slot, _Slot]] = field(default_factory=list)
+    # Some links are enabled only by a particular helper or a circular import.
+    when: dict[PeerRisk | str, list[tuple[_Slot, _Slot]]] = field(default_factory=lambda: defaultdict(list))
+
+
+@dataclass
+class PeerUses:
+    """Build local edges while the visitor still knows the aliases at each use."""
+
+    reads: set[str]
+    replaced: ast.alias | None = None
+    exposed_method: bool = False
+    callback_reads: int = 0
+    namespaces: set[_Slot] = field(default_factory=set)
+    slots: dict[ast.AST | str, _Slot] = field(default_factory=lambda: defaultdict(_Slot))
+    partial: dict[ast.stmt, set[tuple[str, _Export]]] = field(default_factory=lambda: defaultdict(set))
+    aliases: set[tuple[ast.AST, str, bool]] = field(default_factory=set)
+
+    def slot(self, node: ast.AST | str) -> _Slot:
+        if isinstance(node, ast.NamedExpr):
+            node = node.target
+        return self.slots[node.id if isinstance(node, ast.Name) else node]
+
+    def project(
+        self,
+        result: ast.expr,
+        owner: ast.expr,
+        keys: set[str] | None,
+        callee: ast.expr | None = None,
+        builtins: frozenset[str] | None = None,
+    ) -> None:
+        # vars returns the namespace itself. Attribute and item reads select a
+        # member from that same namespace, even after saving it in a local.
+        target = self.slot(result)
+        if keys is not None:
+            target.risks.add(PeerRisk.CALLBACK)
+            target = _Slot(attributes=dict.fromkeys(keys, target))
+        if callee is None:
+            self.slot(owner).copies.add(target)
+        else:
+            source = _Slot(values={builtins}) if builtins else self.slot(owner)
+            guard = PeerRisk.LOOKUP if keys is not None else PeerRisk.NAMESPACE
+            self.slot(callee).when[guard].append((source, target))
 
 
 @dataclass
 class PackageImports:
     """Connect exact imports, reexports and attribute reads within one archive root."""
 
-    _modules: dict[tuple[str, str], _Slot] = field(default_factory=dict)
+    _modules: dict[tuple[str, str], _Slot] = field(default_factory=lambda: defaultdict(_Slot))
+    _loads: dict[tuple[str, str], _Slot] = field(default_factory=lambda: defaultdict(_Slot))
 
     def record(
         self,
         member: str,
         nodes: list[tuple[ast.AST, bool]],
-        reads: set[str],
         uses: PeerUses,
-        exports: Iterator[tuple[str, frozenset[str] | PeerRisk]],
+        exports: set[tuple[str, _Export]],
         reserve: Callable[[int], bool],
     ) -> bool:
         """Return whether new import evidence reaches a read. Never load peer code."""
@@ -83,26 +116,20 @@ class PackageImports:
         absolute = path.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
         pending: list[tuple[_Slot, _Value]] = []
 
-        def namespace(module: str) -> _Slot:
-            return self._modules.setdefault((root, module), _Slot())
-
         def symbol(module: str, name: str) -> _Slot:
-            owner = namespace(module)
+            owner = self._modules[root, module]
             if name not in owner.attributes:
-                owner.attributes[name] = slot = _Slot()
+                owner.attributes[name] = slot = _Slot(reader=self._loads[root, module])
                 # Replay earlier wildcard sources for this new name only.
                 if owner.values and reserve(len(owner.values)):
                     projection = _Slot(attributes={name: slot})
                     pending.extend((projection, value) for value in owner.values)
             return owner.attributes[name]
 
-        def connect(source: _Slot, target: _Slot) -> bool:
-            if target not in source.copies:
-                if not reserve(1 + len(source.values)):
-                    return False
+        def connect(source: _Slot, target: _Slot) -> None:
+            if target not in source.copies and reserve(1 + len(source.values)):
                 source.copies.add(target)
                 pending.extend((target, value) for value in source.values)
-            return True
 
         # Importing a child exposes it on its parent, including namespace
         # packages without __init__.py. Charge each materialized path prefix.
@@ -114,71 +141,36 @@ class PackageImports:
             pending.append((symbol(parent, name), child))
             child = parent
         pending.extend((symbol(absolute, name), value) for name, value in exports)
+        for name in uses.reads:
+            uses.slot(name).risks.add(PeerRisk.CALLBACK)
+        for expr, name, exported in uses.aliases:
+            source = uses.slot(expr)
+            connect(source, uses.slot(name))
+            if exported:
+                connect(source, symbol(absolute, name))
 
-        # Private local slots distinguish imports read in this module from
-        # its own builtin aliases, which the ordinary visitor already tracks.
-        local: dict[str, _Slot] = {}
-        attributes: dict[ast.AST, _Slot] = {}
-
-        def binding(name: str) -> _Slot:
-            return local.setdefault(name, _Slot(read=name in reads))
-
-        def reference(node: ast.expr) -> _Slot | None:
-            return binding(node.id) if isinstance(node, ast.Name) else attributes.get(node)
-
-        def alias_to(source: _Slot, name: str, exported: bool) -> bool:
-            return connect(source, binding(name)) and (not exported or connect(source, symbol(absolute, name)))
-
-        if not any(isinstance(stmt, (ast.Import, ast.ImportFrom)) for stmt, _ in nodes):
-            nodes = []
         unread: set[ast.alias] = set()
         # A private, unused import cannot feed a sibling method's local.
         # Keep partial imports, captured frames and all implicit reads.
         if not any(isinstance(stmt, ast.Attribute) and stmt.attr == "f_locals" for stmt, _ in nodes):
             for stmt, top_level in nodes:
-                if (
-                    top_level
-                    and isinstance(stmt, ast.FunctionDef)
-                    and not stmt.decorator_list
-                    and stmt.name not in reads
-                ):
-                    match stmt.body:
-                        case [ast.Import(names=[alias])] | [ast.ImportFrom(names=[alias])]:
-                            unread.add(alias)
-        # Children precede parents here. Each attribute path is built once.
-        for stmt, exported in reversed(nodes):
+                match stmt:
+                    case ast.FunctionDef(name=name, decorator_list=[], body=[statement]) if (
+                        top_level and name not in uses.reads
+                    ):
+                        match statement:
+                            case ast.Import(names=[alias]) | ast.ImportFrom(names=[alias]):
+                                unread.add(alias)
+        importer = self._loads[root, absolute]
+        for stmt, exported in nodes:
             if uses.exposed_method:
                 if isinstance(stmt, ast.Call):
-                    uses.risks.add((stmt.func, PeerRisk.PROPERTY))
+                    uses.slot(stmt.func).risks.add(PeerRisk.PROPERTY)
                 elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    uses.risks.update((d, PeerRisk.PROPERTY) for d in stmt.decorator_list)
+                    for decorator in stmt.decorator_list:
+                        uses.slot(decorator).risks.add(PeerRisk.PROPERTY)
             if isinstance(stmt, ast.Attribute) and isinstance(stmt.ctx, ast.Load):
-                if owner := reference(stmt.value):
-                    attributes[stmt] = owner.attributes.setdefault(stmt.attr, _Slot(read=True))
-            elif isinstance(stmt, ast.Call) and len(stmt.args) >= 2:
-                key = stmt.args[1]
-                keys = (
-                    {key.value} if isinstance(key, ast.Constant) and isinstance(key.value, str) else uses.keys.get(stmt)
-                )
-                if not keys or not (owner := reference(stmt.args[0])):
-                    continue
-                attributes[stmt] = result = _Slot(read=True)
-                projection = _Slot(attributes=dict.fromkeys(keys, result))
-                if stmt in uses.getters or (isinstance(stmt.func, ast.Name) and stmt.func.id == "getattr"):
-                    if not connect(owner, projection):
-                        return False
-                elif getter := reference(stmt.func):
-                    # Delay the read until the imported callee resolves to getattr.
-                    getter.lookups.append((owner, projection))
-            elif isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
-                if stmt.value is None or (source := reference(stmt.value)) is None:
-                    continue
-                if isinstance(stmt, ast.NamedExpr):
-                    attributes[stmt] = source
-                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
-                for target in targets:
-                    if isinstance(target, ast.Name) and not alias_to(source, target.id, exported):
-                        return False
+                uses.project(stmt, stmt.value, {stmt.attr})
             elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
                 module = ""
                 if isinstance(stmt, ast.ImportFrom):
@@ -190,6 +182,23 @@ class PackageImports:
                             module = resolve_name("." * stmt.level + module, package)
                         except ImportError:
                             continue
+                # Only publish an intermediate binding if a dependency can
+                # import this module back. Use the same queue as helper lookups.
+                targets = {module} if module else set()
+                if not reserve((1 + len(module)) * len(stmt.names)):
+                    return False
+                targets.update(f"{module}.{a.name}" if module else a.name for a in stmt.names)
+                partial = uses.partial[stmt] - exports
+                if not reserve(len(targets) * len(partial)):
+                    return False
+                for imported in targets:
+                    dependency = self._loads[root, imported]
+                    connect(importer, dependency)
+                    if partial:
+                        pending.append((dependency, imported))
+                        for name, risk in partial:
+                            export = symbol(absolute, name)
+                            pending.append((export, (export, imported, risk)))
                 for alias in stmt.names:
                     if alias in unread:
                         continue
@@ -197,29 +206,25 @@ class PackageImports:
                         # __all__ can expose even private names. Project local
                         # reads and any names requested by downstream peers.
                         if exported:
-                            pending.append((namespace(absolute), module))
-                        if not reserve(len(reads)):
+                            pending.append((self._modules[root, absolute], module))
+                        if not reserve(len(uses.reads)):
                             return False
-                        for name in reads:
-                            if not connect(symbol(module, name), binding(name)):
-                                return False
+                        for name in uses.reads:
+                            connect(symbol(module, name), uses.slot(name))
                         continue
                     name = alias.asname or alias.name.partition(".")[0]
                     if isinstance(stmt, ast.Import):
                         source = _Slot(values={alias.name if alias.asname else name})
                     else:
                         source = symbol(module, alias.name)
-                    if alias is uses.replaced:
-                        # A cyclic importer can still see the initial export.
-                        if not connect(source, symbol(absolute, name)):
-                            return False
-                    elif not alias_to(source, name, exported):
-                        return False
+                    if alias is not uses.replaced:
+                        connect(source, uses.slot(name))
+                        if exported:
+                            connect(source, symbol(absolute, name))
 
-        for callee, risk in uses.risks:
-            if slot := reference(callee):
-                slot.risks.add(risk)
-
+        for local in uses.slots.values():
+            local.reader = importer
+        pending.extend((ns, absolute) for ns in uses.namespaces)
         matched = False
         # Each slot/value pair is published once. New edges also receive
         # earlier values via connect(), so reexports can precede their source.
@@ -230,23 +235,34 @@ class PackageImports:
             if not reserve(1 + len(slot.copies) + len(slot.attributes)):
                 return matched
             slot.values.add(value)
+            # Resolve a transient export only on the loading path that can
+            # observe it. A later, unrelated reader sees the final value.
+            if isinstance(value, tuple) and slot is not value[0]:
+                _, required, risk = value
+                if slot.reader is None or required in slot.reader.values:
+                    pending.append((slot, risk))
+                else:
+                    slot.reader.when[required].append((_Slot(values={risk}), slot))
+                continue
             pending.extend((target, value) for target in slot.copies)
+            if isinstance(value, (PeerRisk, str)):
+                for source, destination in slot.when.pop(value, ()):
+                    connect(source, destination)
             if isinstance(value, PeerRisk):
-                matched |= slot.read if value is PeerRisk.CALLBACK else value in slot.risks
-                if value is PeerRisk.LOOKUP:
-                    for owner, projection in slot.lookups:
-                        if not connect(owner, projection):
-                            return matched
+                matched |= value in slot.risks
             elif isinstance(value, frozenset):
                 for name, projected in slot.attributes.items():
                     if name in value:
                         pending.append((projected, PeerRisk.CALLBACK))
                     elif name in PEER_HELPERS:
                         pending.append((projected, PEER_HELPERS[name]))
-            else:
+            elif isinstance(value, str):
                 for name, projected in slot.attributes.items():
-                    if not connect(symbol(value, name), projected):
-                        return matched
+                    # Keep both a saved reader's receiver and any ordinary
+                    # module export with the same name.
+                    if name in {"__getattribute__", "__dict__"}:
+                        pending.append((projected, value))
+                    connect(symbol(value, name), projected)
         return matched
 
 
