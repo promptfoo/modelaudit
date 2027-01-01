@@ -85,13 +85,14 @@ class TestSecretsDetector:
         "data",
         [
             b"S'\\n" + _NANO_GENESIS.encode() + b"\\\\x41'\n.",
+            rb"V\\\u000a" + _NANO_GENESIS.encode() + b"\n.",
             pickle.dumps("\n" + _NANO_GENESIS, 0),
             pickle.dumps(["€" + _NANO_GENESIS], 0),
             *(pickle.dumps({"donate": _NANO_GENESIS.encode()}, protocol=p) for p in (3, 4, 5)),
             b"\xff" + _NANO_GENESIS.encode() + b"\xff",
             pickle.dumps(None, protocol=4) + b"Copyright".ljust(90) + _NANO_GENESIS.encode() + b"\n",
         ],
-        ids=["quoted", "newline", "unicode", "protocol3", "protocol4", "protocol5", "non-utf8", "plaintext-after-stop"],
+        ids=["quoted", "odd", "newline", "unicode", "protocol3", "protocol4", "protocol5", "non-utf8", "post-stop"],
     )
     def test_nano_bytes_have_exact_boundaries(self, data: bytes) -> None:
         [finding] = SecretsDetector().scan_bytes(data)

@@ -576,7 +576,7 @@ def _canonical_basic_auth_header_object_name_value(value: object) -> str | None:
 
 
 _PICKLE_STRING_ESCAPE = re.compile(rb"\\(?:x[0-9a-fA-F]{2}|[0-7]{1,3}|[abfnrtv\\])")
-_PICKLE_UNICODE_ESCAPE = re.compile(rb"(?<!\\)\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})")
+_PICKLE_UNICODE_ESCAPE = re.compile(rb"\\(?:\\|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})")
 
 
 def _binary_literal_text(data: bytes) -> str:
@@ -592,6 +592,8 @@ def _binary_literal_text(data: bytes) -> str:
             unicode_escape = data[end] == ord("\n")
             pattern = _PICKLE_UNICODE_ESCAPE if unicode_escape else _PICKLE_STRING_ESCAPE
             for escape in pattern.finditer(data, start, end):
+                if escape[0] == b"\\\\":  # Consume pairs so only odd backslash runs introduce escapes.
+                    continue
                 code = int(escape[0][2:], 16) if unicode_escape else codecs.escape_decode(escape[0])[0][0]
                 # Mark escaped word continuations without adding them to credential evidence.
                 if code < 128 and chr(code).isalnum():
