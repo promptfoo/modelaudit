@@ -7120,7 +7120,8 @@ class TestZipScanner:
     def test_sfx_local_header_near_match_with_invalid_crc_remains_clean(self, tmp_path: Path) -> None:
         archive_bytes = io.BytesIO()
         with zipfile.ZipFile(archive_bytes, "w") as archive:
-            archive.writestr("safe.txt", "safe")
+            # A clock-derived timestamp can terminate the prefix's pickle PERSID operand.
+            archive.writestr(zipfile.ZipInfo("safe.txt"), "safe")
 
         filename = b"launcher.bin"
         payload = b"ordinary self-extracting launcher bytes"
@@ -7140,7 +7141,21 @@ class TestZipScanner:
         result = ZipScanner().scan(str(archive_path))
 
         assert result.success is True
+        assert not result.issues
         assert not _failed_checks(result, "ZIP Central Directory Preflight")
+
+    def test_sfx_pickle_persistent_id_terminated_by_zip_timestamp(self, tmp_path: Path) -> None:
+        path = tmp_path / "launcher.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            # The low byte of the DOS time is LF, terminating the launcher's PERSID.
+            archive.writestr(zipfile.ZipInfo("safe.txt", (2026, 12, 25, 4, 8, 20)), "safe")
+        path.write_bytes(b"PK\x03\x04launcher" + path.read_bytes())
+
+        result = ZipScanner().scan(str(path))
+        assert not _failed_checks(result, "ZIP Central Directory Preflight")
+        assert any(issue.rule_code == "S212" and "PERSID" in issue.message for issue in result.issues)
+        assert result.success is False
+        assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
 
     def test_large_archive_extra_data_record_before_directory_still_scans(self, tmp_path: Path) -> None:
         archive_path = tmp_path / "archive_extra_data.zip"

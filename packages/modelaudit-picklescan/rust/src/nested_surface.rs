@@ -3,7 +3,7 @@ pub(crate) struct NestedSurfaceOutcome {
     pub(crate) has_critical_finding: bool,
     pub(crate) has_unclassified_execution: bool,
     pub(crate) incomplete: bool,
-    pub(crate) depth_limited: bool,
+    pub(crate) parsed_prefix_len: Option<usize>,
 }
 
 impl NestedSurfaceOutcome {
