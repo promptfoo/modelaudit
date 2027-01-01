@@ -59,7 +59,7 @@ Before approving any new dependency:
 - Pin a minimum version: `>=X.Y.Z` based on the first release with the API you need.
 - Add an upper bound only when a breaking change is known or anticipated (e.g., `<3.0`).
 - Use environment markers for Python-version-specific or platform-specific requirements.
-- Verify NumPy changes on 2.4 (Python 3.11) and 2.5 (Python 3.12+). See `AGENTS.md` for the full version strategy.
+- Verify NumPy changes on 2.4 (Python 3.11), 2.5 (Python 3.12–3.13), and 2.6 (Python 3.14+). See `AGENTS.md` for the full version strategy.
 
 ```toml
 # Example: platform-agnostic extra with minimum pin
@@ -67,7 +67,8 @@ Before approving any new dependency:
 
 # Example: environment marker for Python-version split
 "numpy>=2.4.3,<2.5; python_version == '3.11'",
-"numpy>=2.5,<2.6; python_version >= '3.12'",
+"numpy>=2.5,<2.6; python_version >= '3.12' and python_version < '3.14'",
+"numpy>=2.6,<2.7; python_version >= '3.14'",
 ```
 
 ## PR Requirements

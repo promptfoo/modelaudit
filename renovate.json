@@ -11,6 +11,14 @@
       "allowedVersions": "<2.5"
     },
     {
+      "description": "Keep NumPy 2.5.x on Python 3.12 and 3.13 until TensorFlow supports NumPy 2.6.",
+      "matchFileNames": ["pyproject.toml"],
+      "matchManagers": ["pep621"],
+      "matchPackageNames": ["numpy"],
+      "matchCurrentValue": "/<2\\.6/",
+      "allowedVersions": "<2.6"
+    },
+    {
       "description": "Keep XGBoost 3.2.x constraints on Python 3.11 markers in pyproject.toml.",
       "matchFileNames": ["pyproject.toml"],
       "matchManagers": ["pep621"],

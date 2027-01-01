@@ -30,7 +30,9 @@ ModelAudit uses optional dependencies to keep the base installation lightweight:
 
 `pyyaml`, `msgpack`, and cloud storage dependencies (`fsspec`, `s3fs`, `gcsfs`) are core dependencies in the base install.
 
-Python 3.11 uses NumPy 2.4. Later versions use NumPy 2.5. The `all-ci` extra installs native XGBoost 3.2 on Python 3.11 and 3.5 on later versions. The `numpy1` extra keeps its historical name for compatibility and uses the same NumPy version as the base install.
+Python 3.11 uses NumPy 2.4. Python 3.12 and 3.13 stay on NumPy 2.5 because TensorFlow 2.22 cannot import with NumPy 2.6 in the TensorFlow and full images. Python 3.14 and later use NumPy 2.6.
+
+The `all-ci` extra installs native XGBoost 3.2 on Python 3.11 and 3.5 on later versions. The `numpy1` extra keeps its historical name for compatibility and uses the same NumPy version as the base install.
 
 Standard CPython 3.11, 3.14 and 3.15 use the broad root test profile. Python 3.12 and 3.13 use the reduced profiles. See the [workflow matrix](../../.github/workflows/README.md) for native smoke tests.
 

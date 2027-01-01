@@ -30,11 +30,11 @@ classifiers = [
 requires-python = ">=3.11,<3.16"
 dependencies = [
     "click>=8.3.3",
-    # NumPy version depends on Python version for compatibility
-    # Python 3.11: NumPy 2.4.x (NumPy 2.5 requires Python >=3.12)
-    # Python 3.12+: NumPy 2.5.x
+    # NumPy 2.5 requires Python 3.12+. TensorFlow 2.22 in the Python 3.12
+    # and 3.13 images fails to import with NumPy 2.6 (np.issubdtype).
     "numpy>=2.4.3,<2.5; python_version == '3.11'",
-    "numpy>=2.6,<2.7; python_version >= '3.12'",
+    "numpy>=2.5,<2.6; python_version >= '3.12' and python_version < '3.14'",
+    "numpy>=2.6,<2.7; python_version >= '3.14'",
     "scipy>=1.7.0",
     "cyclonedx-python-lib>=11.0.0",
     "defusedxml>=0.7.1",
