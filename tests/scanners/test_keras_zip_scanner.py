@@ -400,6 +400,8 @@ class TestKerasZipScanner:
         cve_issues = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2026-1669"]
         assert len(cve_issues) == 1
         assert cve_issues[0].severity == IssueSeverity.WARNING
+        assert cve_issues[0].details["cvss"] == 7.1
+        assert "CVE-2026-1669 (CVSS 7.1)" in (cve_issues[0].why or "")
         assert cve_issues[0].details["keras_version"] == "3.12.0"
         assert cve_issues[0].details["external_references"] == [
             {

@@ -16,6 +16,7 @@ from modelaudit.utils.helpers.code_validation import is_code_potentially_dangero
 from modelaudit.utils.helpers.model_text import ParserUnavailable, bounded_parsing, parse_model_text
 
 from ..config.explanations import (
+    CVE_2026_1669_CVSS,
     get_cve_2025_9905_explanation,
     get_cve_2026_1669_explanation,
     get_pattern_explanation,
@@ -1242,7 +1243,7 @@ class KerasH5Scanner(BaseKerasScanner):
         location = f"{source_path} (weights)"
         details = {
             "cve_id": "CVE-2026-1669",
-            "cvss": 7.1,
+            "cvss": CVE_2026_1669_CVSS,
             "cwe": "CWE-200, CWE-73",
             "description": (
                 "HDF5 external storage, ExternalLink, or Virtual Dataset entries can cause Keras weight loading to "

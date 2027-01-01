@@ -19,6 +19,7 @@ from modelaudit_picklescan.zip_reader import open_member
 from modelaudit.detectors.network_comm import redact_url_for_finding
 
 from ..config.explanations import (
+    CVE_2026_1669_CVSS,
     get_cve_2025_8747_explanation,
     get_cve_2025_9906_explanation,
     get_cve_2025_12058_explanation,
@@ -2445,7 +2446,7 @@ class KerasZipScanner(BaseKerasScanner):
         location = f"{self.current_file_path}:{self._redact_archive_member_name(weights_info.filename)}"
         details = {
             "cve_id": "CVE-2026-1669",
-            "cvss": 7.1,
+            "cvss": CVE_2026_1669_CVSS,
             "cwe": "CWE-200, CWE-73",
             "description": (
                 "HDF5 external storage, virtual datasets, or ExternalLink entries can cause Keras weight loading "

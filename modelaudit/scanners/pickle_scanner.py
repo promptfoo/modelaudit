@@ -27,7 +27,7 @@ from modelaudit.detectors.network_comm import (
     _is_doc_only_network_reference,
     _trim_source_literal_url,
 )
-from modelaudit.detectors.suspicious_symbols import SUSPICIOUS_GLOBALS
+from modelaudit.detectors.suspicious_symbols import CVE_COMBINED_PATTERNS, SUSPICIOUS_GLOBALS
 from modelaudit.utils.helpers.code_validation import validate_python_syntax
 from modelaudit.utils.helpers.model_text import ParserUnavailable, bounded_parsing
 from modelaudit.utils.helpers.model_text import parse_model_text as _parse_model_text
@@ -4215,6 +4215,8 @@ class PickleScanner(BaseScanner):
                 matches.setdefault((attribution.cve_id, rule_code), attribution)
         attribution_context: dict[tuple[str, str], tuple[int, int, bool]] = {}
         setitem_key = ("CVE-2026-24747", "S209")
+        setitem_advisory = CVE_COMBINED_PATTERNS[setitem_key[0]]
+        setitem_cvss = cast(float, setitem_advisory["cvss"])
         dangerous_system_context: tuple[int, int, bool] | None = None
         for stream_index, stream in enumerate(streams):
             if len(streams) == 1 and stream.offset == position_offset and stream.payload == data:
@@ -4243,10 +4245,10 @@ class PickleScanner(BaseScanner):
             setitem_context = (stream_index, stream.offset, stream.parse_incomplete or setitem.parse_incomplete)
             if setitem.rebuild:
                 attribution = CVEAttribution(
-                    cve_id="CVE-2026-24747",
+                    cve_id=setitem_key[0],
                     description="PyTorch weights_only restricted unpickler SETITEM abuse pattern",
-                    severity="CRITICAL",
-                    cvss=8.8,
+                    severity=str(setitem_advisory["severity"]),
+                    cvss=setitem_cvss,
                     cwe="CWE-502",
                     affected_versions="PyTorch versions before the fixed release",
                     remediation="Upgrade PyTorch and avoid loading untrusted pickle checkpoints",
@@ -4266,12 +4268,12 @@ class PickleScanner(BaseScanner):
                 severity=IssueSeverity.CRITICAL,
                 location=source or self.current_file_path,
                 details={
-                    "cve_id": "CVE-2026-24747",
-                    "cvss": 8.8,
+                    "cve_id": setitem_key[0],
+                    "cvss": setitem_cvss,
                     "cwe": "CWE-502",
                     "description": "PyTorch weights_only restricted unpickler SETITEM abuse pattern",
                     "remediation": "Upgrade PyTorch and avoid loading untrusted pickle checkpoints",
-                    "cve_risk_score": 8.8,
+                    "cve_risk_score": setitem_cvss,
                     "pattern_type": "setitem_near_dangerous_global",
                     "associated_global": "os.system",
                     "analysis": "bounded_raw_pickle_window",

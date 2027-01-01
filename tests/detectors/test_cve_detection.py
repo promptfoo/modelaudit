@@ -180,7 +180,10 @@ def test_joblib_reports_cves_and_embedded_pickle_rules(tmp_path: Path) -> None:
     assert result.metadata.get("cve_count") == 2
     assert result.metadata["primary_cve"] == _SKLEARN_CVE
     assert result.metadata["cve_risk_score"] == pytest.approx(0.98)
-    assert [a["cve_id"] for a in result.metadata["cve_attributions"]] == [_SKLEARN_CVE, _WRAPPER_CVE]
+    assert [(a["cve_id"], a["cvss"]) for a in result.metadata["cve_attributions"]] == [
+        (_SKLEARN_CVE, 9.8),
+        (_WRAPPER_CVE, 7.5),
+    ]
     detected = {c.details["cve_id"]: c.severity for c in result.checks if c.name.startswith("CVE Detection:")}
     assert detected == {_SKLEARN_CVE: IssueSeverity.CRITICAL, _WRAPPER_CVE: IssueSeverity.WARNING}
     assert {
@@ -355,7 +358,10 @@ def test_setitem_on_rebuilt_tensor(tmp_path: Path, payload: bytes) -> None:
     [issue] = [issue for issue in result.issues if issue.rule_code == "S209"]
     assert issue.severity == IssueSeverity.CRITICAL
     assert issue.details["cve_id"] == "CVE-2026-24747"
-    assert issue.details["cvss"] == 8.8
+    assert issue.details["severity"] == "HIGH"
+    assert issue.details["cvss"] == issue.details["cve_risk_score"] == 8.8
+    [attribution] = result.metadata["cve_attributions"]
+    assert (attribution["severity"], attribution["cvss"]) == ("HIGH", 8.8)
     assert "SETITEM opcode" in issue.details["patterns_matched"]
 
 
@@ -365,10 +371,11 @@ def test_setitem_on_dangerous_global(tmp_path: Path) -> None:
     result = PickleScanner().scan(str(path))
     [check] = [c for c in result.checks if c.name == "CVE-2026-24747 SETITEM Abuse Detection"]
     assert check.status == CheckStatus.FAILED and check.rule_code == "S209"
+    assert check.severity == IssueSeverity.CRITICAL
     assert "os.system" in check.message
     assert check.details["pattern_type"] == "setitem_near_dangerous_global"
     assert check.details["cve_id"] == "CVE-2026-24747"
-    assert check.details["cvss"] == 8.8
+    assert check.details["cvss"] == check.details["cve_risk_score"] == 8.8
 
 
 @pytest.mark.parametrize(
