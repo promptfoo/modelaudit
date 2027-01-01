@@ -14535,9 +14535,18 @@ def test_writer_observes_execution_order(body: str) -> None:
 
 @pytest.mark.skipif(not hasattr(ast, "TypeAlias"), reason="PEP 695")
 def test_type_alias_writes_only_when_forced() -> None:
-    setup = _GLOBAL_GETTER + "def write(value):global cb;cb=value\n"
+    setup = _GLOBAL_GETTER + "def write(value):global cb;cb=value;return lambda:None\n"
     _assert_writer_callbacks(setup + "cb=VALUE\ntype Fn=write(OTHER)\nBox().child('0')")
-    for force in ("Fn.__value__", "getattr(Fn, '__value__')"):
+    for force in (
+        "Fn.__value__",
+        "Fn.__value__()",
+        "getattr(Fn, '__value__')",
+        "hasattr(Fn, '__value__')",
+        "q=[Fn];q[0].__value__",
+        "{'x':Fn}['x'].__value__",
+        "(Fn or None).__value__",
+        "def force(write):Fn.__value__\nforce(lambda:None)",
+    ):
         _assert_writer_callbacks(setup + f"cb=OTHER\ntype Fn=write(VALUE)\n{force};Box().child('0')")
 
 
@@ -14580,3 +14589,72 @@ def test_implicit_operator_may_restore_a_callback_slot() -> None:
 
 def test_loop_preserves_callback_before_later_writer() -> None:
     _assert_writer_callbacks("cb=VALUE\ndef reset():global cb;cb=len\nfor f in (print,reset):f();cb('0')")
+
+
+@pytest.mark.parametrize(
+    "argument, first", [("1/0", "pass"), ("0", "1/0"), ("0", "try:raise TypeError\n except KeyError:pass")]
+)
+def test_handler_can_run_before_the_writer_reset(argument: str, first: str) -> None:
+    _assert_writer_callbacks(
+        f"cb=VALUE\ndef change(x):\n global cb\n {first}\n cb=len\n raise ValueError\n"
+        f"try:change({argument})\nexcept Exception:pass\ncb('0')"
+    )
+
+
+@pytest.mark.parametrize(
+    "error, handler", [("OSError(2,'x')", "FileNotFoundError"), ("SyntaxError('x',1)", "TypeError")]
+)
+def test_exception_constructor_can_change_the_handler(error: str, handler: str) -> None:
+    _assert_writer_callbacks(f"cb=len\ntry:raise {error}\nexcept* {handler}:cb=VALUE\ncb('0')")
+
+
+def test_method_receiver_survives_assignment_to_another_instance() -> None:
+    _assert_writer_callbacks(
+        "cb=OTHER\nclass A:\n def clear(self):global cb;cb=VALUE\n def run(self):self.clear()\n"
+        "class B:\n def clear(self):global cb;cb=OTHER\nb=B();b.run=A().run;b.run();cb('0')"
+    )
+
+
+def test_super_can_visit_a_sibling_of_an_explicit_receiver() -> None:
+    setup = (
+        "cb=VALUE\nclass A:\n def clear(self):global cb;cb=len\nclass B(A):\n def run(self):super().clear()\n"
+        "class C(A):\n def clear(self):pass\nclass D(B,C):pass\n"
+    )
+    for call in ("D().run()", "B.run(D())", "d=D();B.run(d)", "run=B.run;run(D())"):
+        _assert_writer_callbacks(setup + call + ";cb('0')")
+    assert _analyze_aliases(setup.replace("VALUE", "eval") + "B.run(B());cb('0')") == (set(), set())
+
+
+@pytest.mark.parametrize("write", ["global cb;cb=VALUE", "globals().__setitem__('cb',VALUE)"])
+def test_property_deletion_and_augmented_read_publish_writes(write: str) -> None:
+    owner = _GLOBAL_GETTER + "class C:\n @property\n def field(self):"
+    for delete in ("del c.field", "delattr(c,'field')"):
+        source = (
+            owner + f"return 0\n @field.deleter\n def field(self):{write}\nc=C();cb=OTHER;{delete};Box().child('0')"
+        )
+        for program, calls in _callback_variants(source):
+            # A namespace write can expose the earlier eval before the reset.
+            limits = {"jit_unresolved_method"} if not calls and write.startswith("globals()") else set()
+            assert _analyze_aliases(program) == (calls, limits)
+            assert _analyze_aliases(program.replace("eval", "len")) == (set(), set())
+    _assert_writer_callbacks(
+        owner + f"{write};return 0\nc=C();cb=len\ntry:c.field+=1\nexcept AttributeError:pass\nBox().child('0')",
+        unresolved=True,
+    )
+
+
+@pytest.mark.skipif(not hasattr(ast, "TypeAlias"), reason="PEP 695")
+def test_each_alias_instance_caches_its_own_value() -> None:
+    setup = _GLOBAL_GETTER + (
+        "def write():global cb;cb=VALUE;return int\ndef make():\n type T=write()\n return T\na=make();a.__value__;"
+    )
+    _assert_writer_callbacks(setup + "cb=OTHER;b=make();b.__value__;Box().child('0')")
+    _assert_writer_callbacks(setup.replace("VALUE", "OTHER") + "cb=VALUE;a.__value__;Box().child('0')")
+
+
+@pytest.mark.parametrize("values", ["(safe,change)", "[change,safe]"])
+def test_loop_keeps_all_possible_writers(values: str) -> None:
+    _assert_writer_callbacks(
+        _GLOBAL_GETTER
+        + f"def safe():pass\ndef change():global cb;cb=VALUE\ncb=len\nfor f in {values}:f()\nBox().child('0')"
+    )
