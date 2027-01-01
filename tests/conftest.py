@@ -137,6 +137,7 @@ def pytest_runtest_setup(item):
             "test_xgboost_scanner.py",
             "test_pickle_scanner.py",
             "test_scan_deadline.py",
+            "test_timeout_configuration.py",
             "test_pickle_companions.py",
             "test_pickle_binunicode8_setitem.py",
             "test_picklescan_adapter.py",
