@@ -4669,6 +4669,8 @@ class PickleScanner(BaseScanner):
         base_success = result.success
         # Keep detector calls at the same depth for recursion-limited embedded Python analysis.
         end = None if standalone_size is None else raw_position_offset + standalone_size
+        if end is None and result.metadata.get(FILE_HASHES_COMPLETE_METADATA_KEY):
+            end = raw_position_offset + result.metadata[FILE_HASHES_BYTES_HASHED_METADATA_KEY]
         self._run_root_raw_detectors(raw_data, result, source, position_offset=raw_position_offset, end_offset=end)
         if suffix_raw_data and storage_end is not None:
             self._run_root_raw_detectors(
