@@ -6156,8 +6156,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             parents[self._class_identity(base)] = None
             for key, builtin in self._resolve_attribute_aliases(base).items():
                 members.setdefault(key, builtin)
-            for key, aliases in self._resolve_attribute_containers(base).items():
-                containers.setdefault(key, aliases)
+            for key, container_aliases in self._resolve_attribute_containers(base).items():
+                containers.setdefault(key, container_aliases)
             for key, inherited in self._resolve_attribute_function_summaries(base).items():
                 methods.setdefault(key, inherited)
         metaclass = None
