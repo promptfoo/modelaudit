@@ -686,7 +686,7 @@ def test_python_ci_requires_a_real_primary_upload_or_fatal_legacy_fallback() -> 
     }
     assert fallback["if"] == "steps.codecov-upload.outcome == 'failure'"
     assert fallback.get("continue-on-error") is None
-    assert fallback["uses"] == "actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd"
+    assert fallback["uses"] == "actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3"
     assert fallback["env"] == {
         "CODECOV_UPLOAD_NAME": "python-coverage-${{ matrix.shard }}",
         "CODECOV_CLI": "${{ runner.temp }}/modelaudit-codecov",

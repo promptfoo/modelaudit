@@ -1,19 +1,4 @@
-"""
-Comprehensive test suite for CVE-specific detection in ModelAudit.
-
-This module tests detection of:
-- CVE-2020-13092: scikit-learn joblib.load deserialization vulnerability
-- CVE-2024-34997: joblib NumpyArrayWrapper deserialization vulnerability
-- CVE-2022-45907: PyTorch torch.jit.annotations.parse_type_line eval injection
-- CVE-2024-5480: PyTorch torch.distributed.rpc arbitrary function execution
-- CVE-2024-48063: PyTorch RemoteModule deserialization RCE
-
-Test categories:
-1. Positive detection tests (should detect vulnerabilities)
-2. False positive prevention (should not flag legitimate models)
-3. Integration tests (end-to-end CVE detection)
-4. Pattern validation tests
-"""
+"""CVE evidence, risk summaries, and scanner findings for hostile and benign payloads."""
 
 import pickle
 import re
@@ -36,6 +21,7 @@ from modelaudit.scanners.pickle_scanner import PickleScanner
 
 _SKLEARN_CVE = "CVE-2020-13092"
 _WRAPPER_CVE = "CVE-2024-34997"
+_REJECTED_RPC_CVE = "CVE-2024-5480"
 
 
 def _indicators(*lines: str) -> bytes:
@@ -180,19 +166,26 @@ def test_joblib_reports_cves_and_embedded_pickle_rules(tmp_path: Path) -> None:
     assert result.metadata.get("cve_count") == 2
     assert result.metadata["primary_cve"] == _SKLEARN_CVE
     assert result.metadata["cve_risk_score"] == pytest.approx(0.98)
-    assert [a["cve_id"] for a in result.metadata["cve_attributions"]] == [_SKLEARN_CVE, _WRAPPER_CVE]
+    attributions = result.metadata["cve_attributions"]
+    assert [(a["cve_id"], a["cvss"]) for a in attributions] == [(_SKLEARN_CVE, 9.8), (_WRAPPER_CVE, 7.5)]
     detected = {c.details["cve_id"]: c.severity for c in result.checks if c.name.startswith("CVE Detection:")}
     assert detected == {_SKLEARN_CVE: IssueSeverity.CRITICAL, _WRAPPER_CVE: IssueSeverity.WARNING}
     assert {
         i.details.get("cve_id") for i in result.issues if i.rule_code == "S101" and i.severity == IssueSeverity.CRITICAL
     } >= {_SKLEARN_CVE, _WRAPPER_CVE}
 
+    # The embedded pickle scan only sees the lower-risk wrapper in the prefix.
+    path.write_bytes(zlib.compress(pickle.dumps("read_array pickle.load" + " " * 64 + "sklearn os.system")))
+    bounded = JoblibScanner(config={"pickle_root_raw_scan_limit_bytes": 64}).scan(str(path))
+    assert any(c.rule_code == "S115" and c.details["cve_id"] == _WRAPPER_CVE for c in bounded.checks)
+    assert bounded.metadata["cve_risk_score"] == pytest.approx(0.98)
+
 
 @pytest.mark.parametrize(
     ("content", "cve_id", "severity", "cvss", "description", "evidence"),
     [
         ("joblib.load sklearn __reduce__ os.system", _SKLEARN_CVE, "CRITICAL", 9.8, "scikit-learn", "os.system"),
-        ("NumpyArrayWrapper read_array pickle.load", _WRAPPER_CVE, "HIGH", 8.1, "joblib", "read_array"),
+        ("NumpyArrayWrapper read_array pickle.load", _WRAPPER_CVE, "HIGH", 7.5, "joblib", "read_array"),
     ],
 )
 def test_cve_pattern_evidence(
@@ -213,10 +206,15 @@ def test_no_cve_patterns_in_benign_content() -> None:
 def test_cve_registry() -> None:
     for cve_id, info in CVE_COMBINED_PATTERNS.items():
         assert cve_id.startswith("CVE-")
-        assert all(info[field] for field in ("description", "cwe", "affected_versions", "remediation"))
+        assert all(info[field] for field in ("description", "cwe", "remediation"))
         assert info["severity"] in ("LOW", "MEDIUM", "HIGH", "CRITICAL")
-        score = info["cvss"]
-        assert isinstance(score, int | float) and 0 < score <= 10
+        if cve_id == _REJECTED_RPC_CVE:
+            assert info["cve_status"] == "REJECTED"
+            assert info["cvss"] is None and info["affected_versions"] is None
+        else:
+            assert info["affected_versions"]
+            score = info["cvss"]
+            assert isinstance(score, int | float) and 0 < score <= 10
         patterns = info["patterns"]
         assert isinstance(patterns, list) and patterns
         for pattern in patterns:
@@ -261,8 +259,8 @@ def test_normal_dict_setitem_is_not_attributed_to_pytorch(tmp_path: Path) -> Non
         ),
         (
             "torch.distributed.rpc rpc_sync eval payload",
-            ("CVE-2024-5480", "CRITICAL", 10.0, "CWE-94"),
-            ["torch.distributed.rpc context with eval/exec operations", "torch.distributed.rpc", "rpc_sync"],
+            (_REJECTED_RPC_CVE, "CRITICAL", None, "CWE-94"),
+            ["torch.distributed.rpc context with eval operations", "torch.distributed.rpc", "rpc_sync"],
         ),
         (
             "RemoteModule __reduce__ pickle deserialization",
@@ -275,7 +273,7 @@ def test_normal_dict_setitem_is_not_attributed_to_pytorch(tmp_path: Path) -> Non
         ),
     ],
 )
-def test_pytorch_attribution(text: str, expected: tuple[str, str, float, str], evidence: list[str]) -> None:
+def test_pytorch_attribution(text: str, expected: tuple[str, str, float | None, str], evidence: list[str]) -> None:
     [attr] = analyze_cve_patterns(text, text.encode())
     assert (attr.cve_id, attr.severity, attr.cvss, attr.cwe) == expected
     assert attr.patterns_matched == evidence
@@ -326,10 +324,73 @@ def test_pattern_list_report_includes_binary_evidence_once() -> None:
     assert get_cve_attribution(["torch.jit.annotations", "RemoteModule"]) == []
     attrs = get_cve_attribution(["rpc_async", "__import__"], [b"rpc_async", b"rpc_async"])
     [attr] = attrs
-    assert attr.patterns_matched == ["torch.distributed.rpc context with eval/exec operations", "rpc_async"]
+    assert attr.patterns_matched == ["torch.distributed.rpc context with __import__ operations", "rpc_async"]
     report = format_cve_report(attrs)
-    assert "CVE-2024-5480" in report
+    assert "CVE-2024-5480 (REJECTED)" in report
+    assert "CVSS" not in report and "Affected Versions" not in report and "2.2.3" not in report
     assert "Confidence: 0.90" in report and "Patterns Matched: 2" in report
+
+
+@pytest.mark.parametrize("suffix", [".pkl", ".joblib"])
+def test_rpc_finding_keeps_evidence_without_rejected_cve_claims(tmp_path: Path, suffix: str) -> None:
+    path = tmp_path / f"rpc_strings{suffix}"
+    payload = pickle.dumps(
+        {"cmd": "torch.distributed.rpc.rpc_sync('node', fn)", "payload": "eval(payload)"}, protocol=4
+    )
+    path.write_bytes(zlib.compress(payload) if suffix == ".joblib" else payload)
+    scanner = JoblibScanner() if suffix == ".joblib" else PickleScanner()
+    result = scanner.scan(str(path))
+    checks = [check for check in result.checks if check.details.get("cve_id") == _REJECTED_RPC_CVE]
+    assert checks
+    if suffix == ".joblib":
+        assert any(check.name.startswith("Joblib Pattern Detection:") for check in checks)
+    for check in checks:
+        assert check.rule_code == "S104"
+        assert check.status == CheckStatus.FAILED and check.severity == IssueSeverity.CRITICAL
+        assert "CVE-2024-5480 (REJECTED)" in check.message
+        assert check.details["cve_status"] == "REJECTED"
+        assert "rpc_sync" in check.details["patterns_matched"]
+        assert not {"cvss", "affected_versions", "fixed_in", "cve_risk_score"} & check.details.keys()
+        assert "trusted nodes" in check.details["remediation"]
+    assert "2.2.3" not in result.to_json()
+    assert result.metadata["cve_count"] == 0
+    assert "primary_cve" not in result.metadata and "cve_risk_score" not in result.metadata
+    [reference] = result.metadata["cve_attributions"]
+    assert reference["cve_status"] == "REJECTED"
+    assert "cvss" not in reference and "affected_versions" not in reference
+
+
+@pytest.mark.parametrize("operation,rule", [("__import__", "S106"), ("subprocess", "S103"), ("os.system", "S101")])
+def test_joblib_rpc_rule_without_embedded_pickle(tmp_path: Path, operation: str, rule: str) -> None:
+    path = tmp_path / "rpc.joblib"
+    path.write_bytes(zlib.compress(pickle.dumps(f"rpc_async {operation}")))
+    result = JoblibScanner({"exclude_scanners": ["pickle"]}).scan(str(path))
+    [check] = [c for c in result.checks if c.details.get("cve_id") == _REJECTED_RPC_CVE]
+    assert check.rule_code == rule
+
+
+def test_bounded_joblib_pickle_preserves_full_payload_cves(tmp_path: Path) -> None:
+    path = tmp_path / "mixed.joblib"
+    payload = ["read_array pickle.load", "x" * 128, "rpc_async eval(payload) sklearn os.system"]
+    path.write_bytes(zlib.compress(pickle.dumps(payload)))
+    result = JoblibScanner({"pickle_root_raw_scan_limit_bytes": 64}).scan(str(path))
+    records = result.metadata["cve_attributions"]
+    assert [a["cve_id"] for a in records] == [_SKLEARN_CVE, _WRAPPER_CVE, _REJECTED_RPC_CVE]
+    assert records[1]["confidence"] == 1.0
+    assert result.metadata["cve_count"] == 2
+    assert result.metadata["primary_cve"] == _SKLEARN_CVE
+    assert result.metadata["cve_risk_score"] == pytest.approx(0.98)
+
+
+def test_rejected_rpc_reference_does_not_outrank_published_cve() -> None:
+    result = ScanResult(scanner_name="test")
+    enhance_scan_result_with_cve(result, ["sklearn eval(payload)"])
+    for batch in (["rpc_async eval(payload)"], ["rpc_async eval(payload)", "sklearn"]):
+        enhance_scan_result_with_cve(result, batch)
+        assert result.metadata["cve_count"] == 1
+        assert result.metadata["primary_cve"] == _SKLEARN_CVE
+        assert result.metadata["cve_risk_score"] == pytest.approx(0.98 * 0.8)
+        assert [a["cve_id"] for a in result.metadata["cve_attributions"]] == [_SKLEARN_CVE, _REJECTED_RPC_CVE]
 
 
 # NONE + POP pushes the target beyond the former lookback window without changing the stack.
@@ -338,6 +399,16 @@ _REBUILD = b"\x80\x02ctorch._utils\n_rebuild_tensor_v2\n"
 _SETITEM = b"X\x03\x00\x00\x00keyX\x05\x00\x00\x00values."
 # Protocol 4 STACK_GLOBAL, EMPTY_TUPLE, REDUCE, then a padded SETITEM.
 _GLOBAL_UPDATE = b"\x93)R" + _PADDING + b"\x8c\x03key\x8c\x05values."
+
+
+def test_cve_count_preserves_distinct_rules_for_one_active_id(tmp_path: Path) -> None:
+    path = tmp_path / "mixed.pkl"
+    path.write_bytes(_REBUILD + b")\x81S'key'\nS'rpc_async eval(payload) storage_offset nbytes'\ns.")
+    result = PickleScanner().scan(str(path))
+    assert {c.rule_code for c in result.checks if c.details.get("cve_id") == "CVE-2026-24747"} == {"S207", "S209"}
+    assert result.metadata["cve_count"] == 1
+    [active] = [a for a in result.metadata["cve_attributions"] if a["cve_id"] == "CVE-2026-24747"]
+    assert result.metadata["cve_risk_score"] == pytest.approx(active["cvss"] / 10)
 
 
 @pytest.mark.parametrize(
@@ -355,18 +426,36 @@ def test_setitem_on_rebuilt_tensor(tmp_path: Path, payload: bytes) -> None:
     [issue] = [issue for issue in result.issues if issue.rule_code == "S209"]
     assert issue.severity == IssueSeverity.CRITICAL
     assert issue.details["cve_id"] == "CVE-2026-24747"
+    assert issue.details["severity"] == "HIGH"
+    assert issue.details["cvss"] == issue.details["cve_risk_score"] == 8.8
+    [attribution] = result.metadata["cve_attributions"]
+    assert (attribution["severity"], attribution["cvss"]) == ("HIGH", 8.8)
     assert "SETITEM opcode" in issue.details["patterns_matched"]
 
 
-def test_setitem_on_dangerous_global(tmp_path: Path) -> None:
-    path = tmp_path / "setitem.pkl"
-    path.write_bytes(b"\x80\x04\x8c\x02os\x8c\x06system" + _GLOBAL_UPDATE)
-    result = PickleScanner().scan(str(path))
-    [check] = [c for c in result.checks if c.name == "CVE-2026-24747 SETITEM Abuse Detection"]
-    assert check.status == CheckStatus.FAILED and check.rule_code == "S209"
+@pytest.mark.parametrize("compressed", [False, True], ids=["pickle", "joblib"])
+@pytest.mark.parametrize("mixed", [False, True], ids=["alone", "wrapper"])
+def test_setitem_on_dangerous_global(tmp_path: Path, compressed: bool, mixed: bool) -> None:
+    path = tmp_path / ("setitem.joblib" if compressed else "setitem.pkl")
+    payload = b"\x80\x04\x8c\x02os\x8c\x06system" + _GLOBAL_UPDATE
+    if mixed:
+        payload += pickle.dumps("NumpyArrayWrapper read_array pickle.load")
+    path.write_bytes(zlib.compress(payload) if compressed else payload)
+    result = (JoblibScanner() if compressed else PickleScanner()).scan(str(path))
+    [check] = [c for c in result.checks if c.rule_code == "S209"]
+    assert check.name == "CVE-2026-24747 SETITEM Abuse Detection"
+    assert check.status == CheckStatus.FAILED and check.severity == IssueSeverity.CRITICAL
     assert "os.system" in check.message
     assert check.details["pattern_type"] == "setitem_near_dangerous_global"
-    assert check.details["cve_id"] == "CVE-2026-24747"
+    *other, match = result.metadata["cve_attributions"]
+    assert [a["cve_id"] for a in other] == ([_WRAPPER_CVE] if mixed else [])
+    assert match["cve_id"] == check.details["cve_id"] == "CVE-2026-24747"
+    assert match["cvss"] == check.details["cvss"] == check.details["cve_risk_score"] == 8.8
+    assert match["severity"] == check.details["severity"] == "HIGH"
+    assert match["patterns_matched"] == ["os.system", "SETITEM opcode"]
+    assert result.metadata["cve_count"] == len(other) + 1
+    assert result.metadata["primary_cve"] == match["cve_id"]
+    assert result.metadata["cve_risk_score"] == pytest.approx(0.88)
 
 
 @pytest.mark.parametrize(

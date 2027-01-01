@@ -17,8 +17,8 @@ else:
 from ..utils import sanitize_archive_path
 from ..utils.file.detection import _looks_like_proto0_or_1_pickle, detect_format_from_magic_bytes
 from ..utils.tokenizer_audit import tokenizer_audit_scope
-from ._archive_config import get_archive_depth
-from ._archive_locations import rewrite_extracted_member_location
+from ._archive_config import archive_member_config, get_archive_depth
+from ._archive_locations import rewrite_extracted_member
 from ._archive_outcomes import mark_archive_scan_incomplete, member_scan_incomplete
 from .archive_dispatch import NESTED_SCAN_CALLBACK_CONFIG_KEY
 from .archive_member_security import (
@@ -1352,19 +1352,16 @@ class SevenZipScanner(BaseScanner):
                     budget=budget,
                 )
             else:
-                nested_config = dict(self.config)
-                nested_config["_archive_depth"] = depth + 1
-                # Extracted members are deleted below, so their temporary paths cannot be reused as cache keys.
-                nested_config["cache_enabled"] = False
+                nested_config = archive_member_config(self.config, scan_path, original_name, depth)
                 file_result = self._scan_nested_archive_entry(scan_path, nested_config)
 
             member_location = f"{archive_path}:{original_name}"
             for issue in file_result.issues:
-                issue.location = rewrite_extracted_member_location(issue.location, scan_path, member_location)
+                rewrite_extracted_member(issue, scan_path, member_location)
                 issue.details["archive_path"] = archive_path
                 issue.details["extracted_from"] = original_name
             for check in file_result.checks:
-                check.location = rewrite_extracted_member_location(check.location, scan_path, member_location)
+                rewrite_extracted_member(check, scan_path, member_location)
             result.merge_member_result(file_result, original_name)
             return not member_scan_incomplete(file_result)
 

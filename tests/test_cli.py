@@ -14,6 +14,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import types
 import zipfile
 from collections.abc import Iterator
@@ -57,6 +58,7 @@ from tests.helpers.file_creators import SystemCommandPayload
 from tests.helpers.file_creators import (
     write_ordered_hf_tokenizer_json as _write_ordered_hf_tokenizer_json,
 )
+from tests.helpers.tar import add_tar_bytes
 
 
 def test_cli_preserves_pickle_import_trust_at_startup(tmp_path: Path) -> None:
@@ -559,8 +561,6 @@ def test_scan_invalid_rule_option(tmp_path: Path, option: str, argument: str, me
 
 
 def _tar_with_local_suppression(tmp_path: Path) -> Path:
-    import tarfile
-
     model_file = tmp_path / "evil.tar"
     with tarfile.open(model_file, "w") as tar:
         payload_file = tmp_path / "payload.txt"
@@ -877,8 +877,6 @@ def _run_cli_subprocess(
 
 def test_scan_json_subprocess_separates_logs_from_stdout_for_findings(tmp_path: Path) -> None:
     """Real process execution keeps JSON parseable without leaking finding payloads to logs."""
-    import tarfile
-
     model_file = tmp_path / "evil.tar"
     with tarfile.open(model_file, "w") as tar:
         payload_file = tmp_path / "payload.txt"
@@ -1082,6 +1080,18 @@ def test_readme_network_examples_are_notes_in_json_and_sarif(tmp_path: Path) -> 
     signal = [item for item in run["results"] if item["ruleId"] == "S302"]
     assert signal and all(item["level"] == "note" for item in signal)
     assert run["invocations"][0]["exitCode"] == 0
+
+
+def test_sarif_reports_findings_in_members_with_undecodable_names(tmp_path: Path) -> None:
+    archive = tmp_path / "models.tar"
+    names = ("mod\udce8le.pkl", "mod\udce9le.pkl")
+    with tarfile.open(archive, "w") as tar:
+        for name in names:
+            add_tar_bytes(tar, name, b"cos\nsystem\n(S'id'\ntR.")
+
+    rows = _scan_report("sarif", 1, archive)["runs"][0]["results"]
+    assert {row["properties"]["tar_entry"] for row in rows if row["ruleId"] == "S201"} == set(names)
+    assert len({row["partialFingerprints"]["primaryLocationLineHash"] for row in rows}) == len(rows)
 
 
 def test_scan_sarif_preserves_modelaudit_rule_codes() -> None:

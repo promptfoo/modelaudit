@@ -3,6 +3,7 @@
 import base64
 import json
 import pickle
+import string
 
 import pytest
 
@@ -14,8 +15,19 @@ from modelaudit.detectors.secrets import (
 )
 from modelaudit.scanners.pickle_scanner import PickleScanner
 
+_NANO_GENESIS = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
+_XRB_GENESIS = _NANO_GENESIS.replace("nano_", "xrb_")
 _UUID_V4 = "8bf64a2c-4ac8-43e1-8a4b-8cf49df0850a"
 _UUID_V1 = "550e8400-e29b-11d4-a716-446655440000"
+_HF_TOKEN = "hf_" + "aB3dE6gH9k" * 3 + "Lm4N"
+_PROJECT_KEY = "sk-proj-" + (string.ascii_letters + string.digits + "-_") * 2 + string.ascii_letters[:28]
+
+
+def _assert_binary_credentials(data: bytes, *expected: str) -> None:
+    findings = SecretsDetector().scan_bytes(data)
+    assert sorted((f["position"], f["redacted_value"]) for f in findings if "secret_type" in f) == sorted(
+        (data.index(value.encode()), value) for value in expected
+    )
 
 
 def _basic_auth_token(credentials: bytes) -> str:
@@ -63,6 +75,79 @@ class TestSecretsDetector:
 
         assert detector.scan_text("normal model metadata") == []
 
+    def test_detect_nano_address_requires_valid_checksum(self) -> None:
+        detector = SecretsDetector()
+        genesis = _NANO_GENESIS
+        burn = "nano_" + "1" * 52 + "hifc8npp"
+        for address in (genesis, _XRB_GENESIS, burn):
+            [finding] = detector.scan_text(f"Donations (XNO): {address}", context=address)
+            assert finding["secret_type"] == "Nano Address"
+            assert finding["position"] == len("Donations (XNO): ")
+            assert finding["context"] == f"{address} pos:{finding['position']}"
+
+        for invalid in (genesis[:-1] + "4", genesis.replace("_3", "_5"), genesis.upper(), "x" + genesis, genesis + "x"):
+            assert not detector.scan_text(invalid, context="token-model/README.md")
+
+        assert not SecretsDetector({"whitelist": [genesis]}).scan_text(genesis)
+        assert not SecretsDetector({"min_secret_length": 66}).scan_text(genesis)
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            b"S'\\n" + _NANO_GENESIS.encode() + b"\\\\x41'\n.",
+            rb"V\\\u000a" + _NANO_GENESIS.encode() + b"\n.",
+            pickle.dumps("\n" + _NANO_GENESIS, 0),
+            pickle.dumps(["€" + _NANO_GENESIS], 0),
+            *(pickle.dumps({"donate": _NANO_GENESIS.encode()}, protocol=p) for p in (3, 4, 5)),
+            b"\xff" + _NANO_GENESIS.encode() + b"\xff",
+            pickle.dumps(None, protocol=4) + b"Copyright".ljust(90) + _NANO_GENESIS.encode() + b"\n",
+        ],
+        ids=["quoted", "odd", "newline", "unicode", "protocol3", "protocol4", "protocol5", "non-utf8", "post-stop"],
+    )
+    def test_nano_bytes_have_exact_boundaries(self, data: bytes) -> None:
+        [finding] = SecretsDetector().scan_bytes(data)
+        assert finding["secret_type"] == "Nano Address"
+        assert finding["position"] == data.index(_NANO_GENESIS.encode())
+        assert finding["redacted_value"] == _NANO_GENESIS
+
+    def test_nano_legacy_framing_skips_metadata_ownership(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def reject_ownership(*_args: object) -> None:
+            raise AssertionError("Framing should not classify memoized values")
+
+        monkeypatch.setattr("modelaudit.detectors._metadata._add_items", reject_ownership)
+        data = pickle.dumps(({"docs": _NANO_GENESIS}, {"docs": _NANO_GENESIS}), protocol=1)
+        [finding] = SecretsDetector().scan_bytes(data)
+        assert finding["position"] == data.index(_NANO_GENESIS.encode())
+        # A dictionary with a dangling key cannot prove literal boundaries.
+        assert not SecretsDetector().scan_bytes(b"(UA" + _NANO_GENESIS.encode() + b"d.")
+
+    def test_nano_payload_bytes_do_not_make_boundaries(self) -> None:
+        # A and @ can be payload bytes even though they match the encoded address lengths.
+        data = pickle.dumps(["A" + _NANO_GENESIS, "A" + _NANO_GENESIS + "Z", b"@" + _XRB_GENESIS.encode() + b"Z"])
+        assert not SecretsDetector().scan_bytes(data)
+        address = _NANO_GENESIS.encode()
+        # The ASCII V in this truncated stream is a byte length, not UNICODE.
+        assert not SecretsDetector().scan_bytes(b"\x80\x04CV" + (rb"\u000a" + address).ljust(86) + b"\n")
+        for prefix in (rb"\u000a", rb"V\u0041", rb"V\\u000a", rb"V\u000g", rb"V\U00110000"):
+            assert not SecretsDetector().scan_bytes(prefix + address + b"\n.")
+        for suffix in (rb"\u0041", rb"\u005f"):
+            assert not SecretsDetector().scan_bytes(rb"V\u000a" + address + suffix + b"\n.")
+        for suffix in (rb"\x41", rb"\101"):
+            assert not SecretsDetector().scan_bytes(b"S'" + address + suffix + b"'\n.")
+
+    @pytest.mark.parametrize("protocol", [0, 1, 4])
+    @pytest.mark.parametrize("padding", [0, 100_000])
+    def test_nano_concatenated_pickles_across_opcode_budget(self, protocol: int, padding: int) -> None:
+        address = _NANO_GENESIS
+        data = pickle.dumps([0] * padding + [address, address.encode(), address[:-1] + "4"], protocol=protocol)
+        data += pickle.dumps([_XRB_GENESIS], protocol=4)
+        findings = SecretsDetector().scan_bytes(data)
+        assert [(f["secret_type"], f["position"], f["redacted_value"]) for f in findings] == [
+            ("Nano Address", data.index(address.encode()), address),
+            ("Nano Address", data.rindex(address.encode()), address),
+            ("Nano Address", data.index(b"xrb_"), _XRB_GENESIS),
+        ]
+
     def test_detect_aws_keys(self):
         """Test detection of AWS access keys."""
         detector = SecretsDetector()
@@ -84,6 +169,139 @@ class TestSecretsDetector:
         _assert_secret_type_detection(
             ("OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ12"), ("OpenAI")
         )
+
+    @pytest.mark.parametrize(
+        ("template", "token", "kind"),
+        [
+            ('{{"hf_token": "{}"}}', _HF_TOKEN, "Hugging Face Token"),
+            ("HF_TOKEN={}", _HF_TOKEN, "Hugging Face Token"),
+            ("login(token='{}')", _HF_TOKEN, "Hugging Face Token"),
+            ("see {} for access", _HF_TOKEN, "Hugging Face Token"),
+            ('{{"project_key": "{}"}}', _PROJECT_KEY, "OpenAI Project Key"),
+            ("OPENAI_API_KEY={}", _PROJECT_KEY, "OpenAI Project Key"),
+            ('client = OpenAI("{}")', _PROJECT_KEY, "OpenAI Project Key"),
+        ],
+    )
+    def test_provider_credentials(self, template: str, token: str, kind: str) -> None:
+        [finding] = SecretsDetector().scan_text(template.format(token))
+        assert finding["secret_type"] == kind
+        assert finding["length"] == len(token)
+        assert finding["confidence"] >= 0.8
+
+    @pytest.mark.parametrize(
+        "text", [_HF_TOKEN[:-1], _HF_TOKEN + "5", "x" + _HF_TOKEN, "hf_hub_download_and_cache_the_model_files_locally"]
+    )
+    def test_hugging_face_token_shape_is_exact(self, text: str) -> None:
+        assert not SecretsDetector().scan_text(text)
+
+    def test_hugging_face_token_requires_a_known_end(self) -> None:
+        text = "HF_TOKEN=" + _HF_TOKEN
+        assert not SecretsDetector(complete_input=False).scan_text(text)
+        assert not SecretsDetector(complete_input=False).scan_bytes(b"\xff" + _HF_TOKEN.encode())
+        assert SecretsDetector().scan_text(text)[0]["secret_type"] == "Hugging Face Token"
+
+    @pytest.mark.parametrize("protocol", range(6))
+    def test_pickle_opcodes_cannot_extend_credentials(self, protocol: int) -> None:
+        for token in (_HF_TOKEN, _PROJECT_KEY):
+            _assert_binary_credentials(pickle.dumps({"credential": token}, protocol), token)
+        _assert_binary_credentials(pickle.dumps({"hf_token": _HF_TOKEN, "format": "v1"}, protocol), _HF_TOKEN)
+        for invalid in (_HF_TOKEN[:-1], _HF_TOKEN + "5"):
+            _assert_binary_credentials(pickle.dumps({"credential": invalid}, protocol))
+
+    def test_protocol_zero_escaped_separators_preserve_hf_offsets(self) -> None:
+        _assert_binary_credentials(pickle.dumps("\n" + _HF_TOKEN, 0), _HF_TOKEN)
+        _assert_binary_credentials(pickle.dumps(["\U0001f996" + _HF_TOKEN], 0), _HF_TOKEN)
+        _assert_binary_credentials(pickle.dumps(r"\u000a" + _HF_TOKEN, 0))
+        _assert_binary_credentials(rb"V\\\u000a" + _HF_TOKEN.encode() + b"\n.", _HF_TOKEN)
+        _assert_binary_credentials(rb"V\\u000a" + _HF_TOKEN.encode() + b"\n.")
+        _assert_binary_credentials(b"V\\u0041" + _HF_TOKEN.encode() + b"\n.")
+        _assert_binary_credentials(b"V\\u000a" + _HF_TOKEN.encode() + b"\\u0041\n.")
+        _assert_binary_credentials(b"V\\u005f" + _HF_TOKEN.encode() + b"\\u005f\n.", _HF_TOKEN)
+        _assert_binary_credentials(b"S'\\n" + _HF_TOKEN.encode() + b"\\\\x41'\n.", _HF_TOKEN)
+        _assert_binary_credentials(b"S'" + _HF_TOKEN.encode() + b"\\x41'\n.")
+        _assert_binary_credentials(b'(lp0\nS"' + _HF_TOKEN.encode() + b'\\101"\na.')
+        _assert_binary_credentials(b"\x80\x04CV" + (rb"\u000a" + _HF_TOKEN.encode()).ljust(86) + b"\n")
+
+    def test_base64_window_cannot_join_or_truncate_hf_tokens(self) -> None:
+        token = _HF_TOKEN.encode()
+        complete = b"field_name=" + token
+        for value, valid in (
+            (complete, True),
+            (pickle.dumps([" " + _HF_TOKEN], 2), True),
+            (complete + b"\nnext", True),
+            (complete + b"777", False),
+            (b"bin=" + token[:20] + b"\xff" + token[20:] + b"; end!", False),
+            (b"x" * 24 + token + b";recipient context", False),
+        ):
+            findings = SecretsDetector().scan_bytes(base64.b64encode(value))
+            matches = [f["redacted_value"] for f in findings if f.get("secret_type") == "Hugging Face Token"]
+            assert matches == ([_HF_TOKEN] if valid else [])
+
+    def test_base64_window_checks_adjacent_lines(self) -> None:
+        window = base64.b64encode(_HF_TOKEN.encode() + b"; end note!")
+        # The last four letters of the heading also form a valid Base64 quantum.
+        [finding] = SecretsDetector().scan_bytes(b" ## Current project credentials\n" + window)
+        assert finding["redacted_value"] == _HF_TOKEN
+        for prefix in (b"YWJj\n", b"YWJj\r\n  "):
+            assert not SecretsDetector().scan_bytes(prefix.rjust(32, b"\n") + window)
+
+        window = base64.b64encode(b"field_name=" + _HF_TOKEN.encode())
+        for suffix in (b"WA", b"WA\n", b"\r\nWA==", b"\r\nWA\r\n", b"\n WA==", b"\r\n\tWA==  "):
+            assert not SecretsDetector().scan_bytes(window + suffix)  # X extends the token
+        assert SecretsDetector().scan_bytes(window + b"\nNext steps")[0]["redacted_value"] == _HF_TOKEN
+        [finding] = SecretsDetector(complete_input=False).scan_bytes(window + b"Cg==")
+        assert finding["redacted_value"] == _HF_TOKEN
+
+    @pytest.mark.parametrize("protocol", [3, 4, 5])
+    def test_binary_credentials_in_concatenated_pickles(self, protocol: int) -> None:
+        token, key = _HF_TOKEN.encode(), _PROJECT_KEY.encode()
+        data = pickle.dumps({"short": token[:-1]}, protocol) + pickle.dumps([token, key], protocol)
+        _assert_binary_credentials(data, _HF_TOKEN, _PROJECT_KEY)
+
+    @pytest.mark.parametrize("protocol", range(4))
+    def test_credentials_after_large_pickle_prefix(self, protocol: int) -> None:
+        data = pickle.dumps([0] * 100_000 + [_HF_TOKEN[:-1], _HF_TOKEN, _PROJECT_KEY], protocol)
+        _assert_binary_credentials(data, _HF_TOKEN, _PROJECT_KEY)
+
+    @pytest.mark.parametrize("header", [b"", *(pickle.dumps(None, p) for p in (2, 4, 5))])
+    def test_plaintext_preserves_credentials(self, header: bytes) -> None:
+        _assert_binary_credentials(header + b"0V" + _HF_TOKEN.encode() + b"\n.")
+        # Interpreting "Co" as SHORT_BINBYTES would put a boundary inside the credential.
+        for value in (_HF_TOKEN, "sk-proj-" + string.ascii_letters[:48]):
+            _assert_binary_credentials(header + b"Copyright".ljust(90) + value.encode() + b"\n", value)
+
+    def test_legacy_pickle_framing_skips_metadata_classification(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def reject_ownership(*_: object) -> None:
+            pytest.fail("Literal framing must not classify memoized dictionary keys")
+
+        monkeypatch.setattr("modelaudit.detectors._metadata._add_items", reject_ownership)
+        data = pickle.dumps(({_HF_TOKEN: 1}, {_HF_TOKEN: 2}), protocol=1)
+        _assert_binary_credentials(data, _HF_TOKEN)
+        _assert_binary_credentials(b"(V" + _HF_TOKEN.encode() + b"\nd.")  # Missing dictionary value
+
+    @pytest.mark.parametrize("protocol", [0, 1])
+    def test_incomplete_legacy_pickle_keeps_literal_boundaries(self, protocol: int) -> None:
+        data = pickle.dumps([_HF_TOKEN[:-1], _HF_TOKEN, _PROJECT_KEY, "x" * 4096], protocol)
+        _assert_binary_credentials(data[:300], _HF_TOKEN, _PROJECT_KEY)
+
+    @pytest.mark.parametrize("first", [0, 1, 2])
+    @pytest.mark.parametrize("second", range(6))
+    def test_pickle_stop_followed_by_another_pickle(self, first: int, second: int) -> None:
+        data = pickle.dumps([_PROJECT_KEY], first) + pickle.dumps([_HF_TOKEN], second)
+        _assert_binary_credentials(data, _PROJECT_KEY, _HF_TOKEN)
+
+    @pytest.mark.parametrize("token", [_HF_TOKEN, _PROJECT_KEY])
+    def test_binary_token_requires_contiguous_bytes(self, token: str) -> None:
+        raw = token.encode()
+        _assert_binary_credentials(raw[:10] + b"\xff" + raw[10:])
+        [finding] = SecretsDetector().scan_bytes(b"\xff" + raw + b"\xff", context=token)
+        assert finding["context"] == f"{token} pos:1"
+        assert finding["redacted_value"] == token
+
+    def test_openai_project_key_candidate_is_bounded(self) -> None:
+        [finding] = SecretsDetector().scan_text("sk-proj-" + "A" * 32_000 + "1", "config")
+        assert finding["secret_type"] == "OpenAI Project Key"
+        assert finding["length"] == len("sk-proj-") + 256
 
     def test_detect_github_tokens(self):
         """Test detection of GitHub tokens."""
@@ -1246,6 +1464,16 @@ class TestSecretsDetector:
         # Test RSA private key header
         _assert_secret_type_detection(("-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA..."), ("Private Key"))
 
+    @pytest.mark.parametrize("label", ["PRIVATE KEY", "ENCRYPTED PRIVATE KEY"])
+    def test_detect_pkcs8_private_keys(self, label: str) -> None:
+        (finding,) = SecretsDetector().scan_text(f"-----BEGIN {label}-----")
+        assert finding["secret_type"] == "PKCS#8 Private Key"
+        assert (finding["severity"], finding["position"]) == ("CRITICAL", 0)
+
+    @pytest.mark.parametrize("label", ["PUBLIC KEY", "CERTIFICATE"])
+    def test_public_pem_blocks_are_not_private_keys(self, label: str) -> None:
+        assert SecretsDetector().scan_text(f"-----BEGIN {label}-----\nMCowBQYDK2VwAyEA\n-----END {label}-----\n") == []
+
     @pytest.mark.parametrize(("size", "positions"), [(1_048_575, [0]), (1_048_576, [])])
     def test_entropy_scan_size_limit_does_not_hide_explicit_credentials(self, size: int, positions: list[int]) -> None:
         encoded = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -1401,8 +1629,8 @@ class TestSecretsDetector:
         assert any("OpenAI" in f["secret_type"] for f in findings)
         assert any("MongoDB" in f["secret_type"] for f in findings)
 
-    def test_scan_dict_redacts_secret_keys_from_context(self) -> None:
-        """Keep normalized contexts stable for suppression and finding grouping."""
+    def test_scan_dict_preserves_secret_keys_in_context(self) -> None:
+        """Detector patterns must not rewrite raw local finding locations."""
         detector = SecretsDetector()
         raw_key = "sk-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ12"
         nested_password = "super_secret_password_123"
@@ -1414,8 +1642,7 @@ class TestSecretsDetector:
         serialized = json.dumps(findings, sort_keys=True)
         assert raw_key in serialized
         assert nested_password in serialized
-        assert all(raw_key not in finding["context"] for finding in findings)
-        assert "<redacted-secret>" in serialized
+        assert all(raw_key in finding["context"] for finding in findings)
 
     def test_scan_dict_preserves_secret_values_in_serialized_findings(self) -> None:
         """Detected secret values are retained in the legacy output field."""

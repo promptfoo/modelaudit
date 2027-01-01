@@ -19,6 +19,7 @@ from modelaudit_picklescan.zip_reader import open_member
 from modelaudit.detectors.network_comm import redact_url_for_finding
 
 from ..config.explanations import (
+    CVE_2026_1669_DETAILS,
     get_cve_2025_8747_explanation,
     get_cve_2025_9906_explanation,
     get_cve_2025_12058_explanation,
@@ -2443,18 +2444,7 @@ class KerasZipScanner(BaseKerasScanner):
         keras_version = result.metadata.get("keras_version")
         classification_keras_version = self._current_keras_version
         location = f"{self.current_file_path}:{self._redact_archive_member_name(weights_info.filename)}"
-        details = {
-            "cve_id": "CVE-2026-1669",
-            "cvss": 8.1,
-            "cwe": "CWE-200, CWE-73",
-            "description": (
-                "HDF5 external storage, virtual datasets, or ExternalLink entries can cause Keras weight loading "
-                "to read arbitrary host files into model tensors."
-            ),
-            "remediation": "Upgrade to Keras >= 3.12.1 or >= 3.13.2 and reject weights using HDF5 external references.",
-            "external_references": findings,
-            "affected_versions": "Keras >= 3.0.0, < 3.12.1 and >= 3.13.0, < 3.13.2",
-        }
+        details = {**CVE_2026_1669_DETAILS, "external_references": findings}
         truncation_flags = (
             "external_references_truncated",
             "external_storage_segments_truncated",

@@ -16,6 +16,24 @@ from .dataset_license import is_model_repository_metadata, is_pickled_training_d
 
 _CC_VERSION_4 = r"[\s,]+(?:(?:International|License|Version)[\s,]+)*4\.0"
 
+# The GPL-2 preamble and the GPL-3 closing instructions mention the LGPL in passing.
+_GPL_LGPL_REFERENCES = re.compile(
+    r"(?:Some\s+other\s+Free\s+Software\s+Foundation\s+software\s+is\s+covered\s+by|"
+    r"If\s+(?:this\s+is\s+what\s+you\s+want\s+to\s+do|you\s+want\s+that),\s+use)"
+    r"\s+the\s+GNU\s+Lesser\s+General\s+Public\s+License\s+instead(?:\.\)|\s+of\s+this\s+License\.)",
+    re.IGNORECASE,
+)
+
+
+def _gpl_pattern(major: int) -> str:
+    # The official title has its own line. In prose, stop at this version or the next license title.
+    alnum = r"[a-z\d]"  # Allow Markdown underscores and adjacent CJK prose.
+    end = rf"(?!{alnum}|\.\d)"
+    version = rf"(?<!{alnum})version\s+{major}(?:\.0)?{end}"
+    grant = rf"(?>.*?(?={version}|(?:Public|Apache)\s+License))"
+    title = rf"GNU\s+General\s+Public\s+License(?!{alnum})(?:\s+|{grant})"
+    return rf"{title}{version}|(?<!{alnum})GPL(?:v{major}(?:\.0)?|-{major}\.0){end}"
+
 
 class _License(TypedDict):
     spdx_id: str
@@ -41,16 +59,12 @@ LICENSE_PATTERNS = {
         "BSD-2-Clause", "BSD 2-Clause License"
     ),
     # Copyleft licenses (require careful consideration)
-    r"GNU\s+General\s+Public\s+License.*version\s+3|GPL-3\.0|GPLv3|SPDX-License-Identifier:\s*GPL-3\.0": _license(
-        "GPL-3.0", "GNU General Public License v3.0"
-    ),
-    r"GNU\s+General\s+Public\s+License.*version\s+2|GPL-2\.0|GPLv2|SPDX-License-Identifier:\s*GPL-2\.0": _license(
-        "GPL-2.0", "GNU General Public License v2.0"
-    ),
-    r"GNU\s+Affero\s+General\s+Public\s+License|AGPL-3\.0|AGPLv3|SPDX-License-Identifier:\s*AGPL-3\.0": _license(
+    _gpl_pattern(3): _license("GPL-3.0", "GNU General Public License v3.0"),
+    _gpl_pattern(2): _license("GPL-2.0", "GNU General Public License v2.0"),
+    r"GNU\s+Affero\s+General\s+Public\s+License|AGPL-3\.0|AGPLv3": _license(
         "AGPL-3.0", "GNU Affero General Public License v3.0"
     ),
-    r"GNU\s+Lesser\s+General\s+Public\s+License|LGPL-2\.1|LGPL-3\.0|LGPLv[23]|"
+    r"GNU\s+Lesser\s+General\s+Public\s+License|LGPL-2\.[01]|LGPL-3\.0|LGPLv[23]|"
     r"SPDX-License-Identifier:\s*LGPL-[23]\.": _license("LGPL-2.1+", "GNU Lesser General Public License"),
     # Creative Commons licenses
     rf"Creative\s+Commons[\s:,-]+Attribution{_CC_VERSION_4}|CC(?:\s+|-)BY(?:\s+|-)4\.0": _license(
@@ -111,8 +125,6 @@ _LICENSE_PREFILTER_TERMS = (
     "bsd",
     "gnu",
     "gpl",
-    "agpl",
-    "lgpl",
     "creative commons",
     "cc by",
     "cc-by",
@@ -223,6 +235,8 @@ MODEL_EXTENSIONS = COMMON_MODEL_EXTENSIONS
 def _licenses(content: str, lowered: str) -> list[LicenseInfo]:
     if not any(term in lowered for term in _LICENSE_PREFILTER_TERMS):
         return []
+    if "instead" in lowered:
+        content = _GPL_LGPL_REFERENCES.sub(" ", content)
     return [
         LicenseInfo(**info, source="file_header", confidence=0.8, url=None, text=None)
         for pattern, info in _COMPILED_LICENSE_PATTERNS

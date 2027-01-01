@@ -1,7 +1,6 @@
 import hashlib
 import json
 import os
-import re
 import stat
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -17,12 +16,11 @@ from cyclonedx.output import OutputFormat, SchemaVersion, make_outputter
 from ..finding_identity import finding_identity
 from ..models import FileMetadataModel, ModelAuditResultModel
 from ..scanner_results import Issue, IssueSeverity
+from . import _finding_source
 from .source_serialization import serialize_source_identifier, serialize_source_value
 
 SCANNER_VERSION = f"v{_pkg_version('modelaudit')}"
 _MAX_SYMLINK_HOPS = 40
-# Scanners locate evidence inside a file as "model.pkl (pos 42)", "archive.zip:member" or both.
-_LOCATION_IN_FILE = re.compile(r"(?::.*)?(?: \([^()]*\))*", re.DOTALL)
 _DESCRIPTOR_WALK_SUPPORTED = (
     hasattr(os, "O_DIRECTORY")
     and hasattr(os, "O_NOFOLLOW")
@@ -508,17 +506,13 @@ def _trusted_metadata_fallback_paths(assets: Iterable[Any] | None) -> set[str]:
     return streamed
 
 
-def _is_location_in_file(location: Any, path: str) -> bool:
-    return (
-        type(location) is str
-        and isinstance(path, str)
-        and location.startswith(path)
-        and _LOCATION_IN_FILE.fullmatch(location, len(path)) is not None
-    )
-
-
 def _calculate_risk_score(
-    path: str, issues: Iterable[Issue | Mapping[str, Any]], *, typed: bool, owners: dict[str, int] | None = None
+    path: str,
+    issues: Iterable[Issue | Mapping[str, Any]],
+    *,
+    typed: bool,
+    owners: dict[str, int] | None = None,
+    sources: frozenset[str] = frozenset(),
 ) -> int:
     """Score producer locations using the original severity representation."""
     critical, warning, info = (
@@ -531,15 +525,20 @@ def _calculate_risk_score(
         issue = finding_identity(record)
         if typed:
             location = issue.location
-            matches = location == path or _is_location_in_file(location, path)
+            matches = location == path or _finding_source.is_location_in_file(location, path)
             if not matches:
                 continue
         else:
             location = issue.get("location")
-            if location != path and not _is_location_in_file(location, path):
+            if location != path and not _finding_source.is_location_in_file(location, path):
                 continue
-        if owners is not None and type(location) is str and owners.setdefault(location, len(path)) > len(path):
-            continue
+        if owners is not None and type(location) is str:
+            details = issue.details if typed else issue.get("details")
+            source = _finding_source.reported_source(location, details, sources)
+            owner_length = len(source) if source is not None else owners.setdefault(location, len(path))
+            if owner_length != len(path):
+                continue
+
         severity = issue.severity if typed else issue.get("severity")
         if severity == critical:
             score += 5
@@ -715,11 +714,11 @@ def _generate_sbom(
                 path, metadata, sha256, props, identity_path, refs, reported_path=reported_path, typed=typed
             )
             components.append((identity_path, component))
-    # Finish resolving directory entries and producer identities first. The longest
-    # matching source owns each location, including all aliases of that source.
+    # Resolve all producer paths first. Unreported locations belong to the longest matching prefix.
+    sources = frozenset(str.__str__(identity) for identity, _ in components if isinstance(identity, str))
     owners: dict[str, int] = {}
     for identity, component in sorted(components, key=lambda pair: len(pair[0]), reverse=True):
-        score = _calculate_risk_score(identity, issues, typed=typed, owners=owners)
+        score = _calculate_risk_score(identity, issues, typed=typed, owners=owners, sources=sources)
         component.properties.add(Property(name="risk_score", value=str(score)))
         bom.components.add(component)
     outputter = make_outputter(bom, OutputFormat.JSON, SchemaVersion.V1_6)

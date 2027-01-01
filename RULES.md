@@ -32,7 +32,7 @@ modelaudit scan --suppress S101 --severity S301=HIGH model.pkl
 
 ## Rule Catalog
 
-The catalog currently contains 114 rules.
+The catalog currently contains 118 rules.
 
 ### Module And Import Security
 
@@ -48,6 +48,10 @@ The catalog currently contains 114 rules.
 | `S108` | CRITICAL         | runpy module usage             | Running Python modules as scripts                           |
 | `S109` | CRITICAL         | webbrowser module usage        | Opening web browsers programmatically                       |
 | `S110` | HIGH             | ctypes module usage            | Foreign function interface via ctypes                       |
+| `S111` | CRITICAL         | pty or tty module import       | Terminal access via pty or tty, including pty.spawn         |
+| `S112` | CRITICAL         | code module import             | Interactive execution via code.InteractiveConsole           |
+| `S113` | HIGH             | types module import            | Runtime construction of code or function objects via types  |
+| `S114` | MEDIUM           | ast module import              | Python syntax tree access, including ast.parse              |
 | `S115` | HIGH             | Builtins code-execution access | Access to dangerous builtins that can enable code execution |
 
 ### Pickle Execution And Structure

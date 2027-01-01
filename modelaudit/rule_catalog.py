@@ -85,6 +85,35 @@ RULE_CATALOG: tuple[RuleCatalogEntry, ...] = (
         description="Foreign function interface via ctypes",
         patterns=(r"import\s+ctypes", r"from\s+ctypes\s+import", r"ctypes\."),
     ),
+    # Only the import mapper can identify these references. Filenames can look like Python expressions.
+    RuleCatalogEntry(
+        code="S111",
+        name="pty or tty module import",
+        severity="CRITICAL",
+        description="Terminal access via pty or tty, including pty.spawn",
+        patterns=(),
+    ),
+    RuleCatalogEntry(
+        code="S112",
+        name="code module import",
+        severity="CRITICAL",
+        description="Interactive execution via code.InteractiveConsole",
+        patterns=(),
+    ),
+    RuleCatalogEntry(
+        code="S113",
+        name="types module import",
+        severity="HIGH",
+        description="Runtime construction of code or function objects via types",
+        patterns=(),
+    ),
+    RuleCatalogEntry(
+        code="S114",
+        name="ast module import",
+        severity="MEDIUM",
+        description="Python syntax tree access, including ast.parse",
+        patterns=(),
+    ),
     RuleCatalogEntry(
         code="S115",
         name="Builtins code-execution access",

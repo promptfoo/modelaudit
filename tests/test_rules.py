@@ -44,6 +44,18 @@ class TestRuleRegistry:
         """Empty, missing, and partial messages should not match rule patterns."""
         assert RuleRegistry.find_matching_rule(message) is None
 
+    def test_import_rule_severities(self) -> None:
+        rules = RuleRegistry.get_rules_by_range(111, 114)
+        assert {code: rule.default_severity for code, rule in rules.items()} == {
+            "S111": Severity.CRITICAL,
+            "S112": Severity.CRITICAL,
+            "S113": Severity.HIGH,
+            "S114": Severity.MEDIUM,
+        }
+
+        config = ModelAuditConfig.from_cli_args(severity=dict.fromkeys(rules, "LOW"))
+        assert config.severity == dict.fromkeys(rules, Severity.LOW)
+
     def test_get_rules_by_range(self) -> None:
         assert set(RuleRegistry.get_rules_by_range(101, 102)) == {"S101", "S102"}
         assert set(RuleRegistry.get_rules_by_range(201, 201)) == {"S201"}
@@ -426,6 +438,27 @@ class TestScanResultIntegration:
         assert len(result.issues) == 1
         # Should be upgraded to CRITICAL
         assert result.issues[0].severity == IssueSeverity.CRITICAL
+
+    @pytest.mark.parametrize(
+        ("code", "message", "expected"),
+        [
+            ("S111", "pty.spawn().pkl: dangerous REDUCE opcode", "S201"),
+            ("S112", "code.InteractiveConsole.pkl: dangerous REDUCE opcode", "S201"),
+            ("S113", "types.FunctionType.pkl: dangerous REDUCE opcode", "S201"),
+            ("S114", "ast.parse().pkl: dangerous REDUCE opcode", "S201"),
+            ("S113", "Executable file found in NeMo archive: types.FunctionType.py", None),
+            ("S114", "Blacklisted pattern 'blocked' found in file ast.parse().txt", "S1001"),
+            ("S114", "Model name blocked by policy: unsafe-ast.parse().json", None),
+        ],
+    )
+    def test_import_suppression_keeps_unrelated_findings(self, code: str, message: str, expected: str | None) -> None:
+        set_config(ModelAuditConfig.from_cli_args(suppress=[code]))
+        result = ScanResult("test_scanner")
+        result.add_issue("Import finding", severity=IssueSeverity.CRITICAL, rule_code=code)
+        assert not result.issues
+
+        result.add_issue(message, severity=IssueSeverity.CRITICAL)
+        assert [(i.rule_code, i.severity) for i in result.issues] == [(expected, IssueSeverity.CRITICAL)]
 
     def test_add_check_with_rule_detection(self):
         """Test that checks also detect rules."""

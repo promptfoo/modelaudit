@@ -689,32 +689,11 @@ def get_cve_2025_32434_explanation(vulnerability_type: str) -> str:
 
 
 def get_cve_2024_5480_explanation(vulnerability_type: str) -> str:
-    """Get specific explanation for CVE-2024-5480 vulnerability types."""
-
-    explanations = {
-        "rpc_function_injection": (
-            "CVE-2024-5480 exploits the torch.distributed.rpc framework's lack of function "
-            "call validation. The RPC framework accepts arbitrary callable references, including "
-            "builtins.eval and builtins.exec, allowing a remote attacker to execute arbitrary "
-            "code on any node in the distributed training cluster."
-        ),
-        "python_udf_exploit": (
-            "The PythonUDF mechanism in torch.distributed.rpc allows sending arbitrary Python "
-            "functions to remote workers. Without validation, an attacker can send eval() or "
-            "exec() calls as PythonUDF payloads, achieving remote code execution on the target "
-            "node. This is especially dangerous in distributed training setups."
-        ),
-        "pytorch_version": (
-            "CVE-2024-5480 (CVSS 10.0) affects all PyTorch versions before 2.2.3. The fix adds "
-            "validation to restrict which functions can be called via RPC. Upgrade to "
-            "PyTorch 2.2.3+ immediately and restrict RPC access to trusted nodes only."
-        ),
-    }
-
-    return explanations.get(
-        vulnerability_type,
-        "This issue is related to CVE-2024-5480, a maximum-severity PyTorch vulnerability "
-        "in the RPC framework. Update to PyTorch 2.2.3+ and restrict RPC access.",
+    """Explain RPC risk independently of the rejected CVE record."""
+    return (
+        "CVE-2024-5480 was rejected and establishes no affected or fixed PyTorch versions. "
+        "Untrusted callers can send Python functions to remote workers via torch.distributed.rpc. "
+        "Restrict RPC access to trusted nodes."
     )
 
 
@@ -855,11 +834,24 @@ def get_cve_2026_126974_explanation() -> str:
     )
 
 
+CVE_2026_1669_DETAILS = {
+    "cve_id": "CVE-2026-1669",
+    "cvss": 7.1,  # Google CNA, CVSS 4.0
+    "cwe": "CWE-200, CWE-73",
+    "description": (
+        "HDF5 external storage, virtual datasets, or ExternalLink entries can cause Keras weight loading "
+        "to read arbitrary host files into model tensors."
+    ),
+    "remediation": "Upgrade to Keras >= 3.12.1 or >= 3.13.2 and reject weights using HDF5 external references.",
+    "affected_versions": "Keras >= 3.0.0, < 3.12.1 and >= 3.13.0, < 3.13.2",
+}
+
+
 def get_cve_2026_1669_explanation(vulnerability_type: str) -> str:
     """Get specific explanation for CVE-2026-1669 (Keras HDF5 external reference disclosure)."""
     explanations = {
         "hdf5_external_reference": (
-            "CVE-2026-1669 (CVSS 8.1): Keras weight loading can follow HDF5 "
+            f"CVE-2026-1669 (CVSS {CVE_2026_1669_DETAILS['cvss']}): Keras weight loading can follow HDF5 "
             "ExternalLink entries or external storage segments embedded in an "
             "HDF5 weight file, causing bytes from attacker-chosen host paths "
             "to be read into model tensors during deserialization. A crafted "

@@ -23,6 +23,8 @@ from modelaudit import core
 from modelaudit.cache import get_cache_manager, reset_cache_manager
 from modelaudit.cache.optimized_config import build_cache_version_context
 from modelaudit.config import ModelAuditConfig, reset_config, set_config
+from modelaudit.integrations._sarif_baseline import load_sarif_baseline
+from modelaudit.integrations.sarif_formatter import format_sarif_output
 from modelaudit.rules import Severity
 from modelaudit.scanner_selection import normalize_scanner_selection_config
 from modelaudit.scanners import _registry, archive_dispatch, archive_member_security
@@ -64,6 +66,7 @@ from tests.helpers.assertions import _failed_checks
 from tests.helpers.file_creators import ExecPayload, ReadTrackingBuffer, SystemCommandPayload
 from tests.helpers.scanners import scan_nested_critical_finding as nested_scan
 from tests.helpers.scanners import scan_nested_unsuccessful, scan_with_whitelisted_finding, without_keras_zip_scanner
+from tests.helpers.tar import add_tar_bytes
 from tests.helpers.tensorflow import build_tf_savedmodel
 
 
@@ -216,42 +219,66 @@ def test_archive_symlink_policies_are_independent() -> None:
     assert len({id(policy) for policy in policies}) == len(policies)
 
 
-def test_rewrite_extracted_member_location_preserves_scanner_specific_suffix_policy() -> None:
+def test_repeated_archive_scan_matches_its_baseline(tmp_path: Path) -> None:
+    models = tmp_path / "models"
+    models.mkdir()
+    payload = b"cos\nsystem\n(S'id'\ntR."
+    compressed = gzip.compress(payload, mtime=0)
+    script = gzip.compress(b"from os import system as launch\nlaunch('echo hello')\n", mtime=0)
+    (models / "weights.pkl.gz").write_bytes(compressed)
+    with tarfile.open(models / "bundle.tar", "w") as tar:
+        add_tar_bytes(tar, "weights.pkl", payload)
+        add_tar_bytes(tar, ".gz", script)
+    with zipfile.ZipFile(models / "inner.zip", "w") as inner:
+        inner.writestr("weights.pkl", payload)
+    with zipfile.ZipFile(models / "bundle.zip", "w") as bundle:
+        bundle.write(models / "inner.zip", "inner.zip")
+        bundle.writestr("weights.pkl.gz", gzip.compress(pickle.dumps(None), mtime=0) + compressed)
+        bundle.writestr("weights.pkl.gz.gz", gzip.compress(compressed, mtime=0))
+        # ZIP trims the trailing dot when staging this file. Keep the Python detector active.
+        bundle.writestr("script.py.gz.", script)
+        bundle.writestr("weights.joblib", zlib.compress(payload))
+        bundle.writestr("secret.pkl", pickle.dumps({"token": "sk-" + "A" * 48}))
+
+    baseline = tmp_path / "prior.sarif"
+    first = core.scan_model_directory_or_file(str(models), cache_enabled=False)
+    baseline.write_text(format_sarif_output(first, [str(models)]), encoding="utf-8")
+    second = core.scan_model_directory_or_file(str(models), cache_enabled=False)
+    report = format_sarif_output(second, [str(models)], baseline=load_sarif_baseline(baseline))
+
+    rows = json.loads(report)["runs"][0]["results"]
+    assert {row["baselineState"] for row in rows} == {"unchanged"}
+    assert {r["properties"]["pickle_source"] for r in rows if "pickle_source" in r["properties"]} == {
+        f"{models / 'inner.zip'}:weights.pkl",
+        f"{models / 'bundle.tar'}:weights.pkl",
+        f"{models / 'weights.pkl.gz'} -> weights.pkl",
+        f"{models / 'bundle.zip'}:inner.zip:weights.pkl",
+        f"{models / 'bundle.zip'}:weights.pkl.gz -> weights.pkl",
+        f"{models / 'bundle.zip'}:weights.pkl.gz -> weights.pkl#member-2",
+        f"{models / 'bundle.zip'}:weights.pkl.gz.gz -> weights.pkl.gz -> weights.pkl",
+        f"{models / 'bundle.zip'}:weights.joblib (decompressed)",
+    }
+    assert {r["properties"]["entry"] for r in rows if r["ruleId"] == "S101"} == {"script.py", ".gz"}
+    assert any(r["properties"].get("context", "").startswith(f"{models / 'bundle.zip'}:secret.pkl pos:") for r in rows)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "preserve", "expected"),
+    [
+        (":nested.pkl", False, ":nested.pkl"),
+        (".extra", False, ""),
+        (".extra", True, ".extra"),
+        ("2", False, " /tmp/extracted.pkl2"),
+    ],
+)
+def test_rewrite_extracted_member_location_preserves_scanner_specific_suffix_policy(
+    suffix: str, preserve: bool, expected: str
+) -> None:
+    extracted = "/tmp/extracted.pkl"
+    member = "/archive.zip:model.pkl"
     assert (
-        rewrite_extracted_member_location(
-            "/tmp/extracted.pkl:nested.pkl",
-            "/tmp/extracted.pkl",
-            "/archive.zip:model.pkl",
-            preserve_non_delimited_suffix=False,
-        )
-        == "/archive.zip:model.pkl:nested.pkl"
-    )
-    assert (
-        rewrite_extracted_member_location(
-            "/tmp/extracted.pkl.extra",
-            "/tmp/extracted.pkl",
-            "/archive.zip:model.pkl",
-            preserve_non_delimited_suffix=False,
-        )
-        == "/archive.zip:model.pkl"
-    )
-    assert (
-        rewrite_extracted_member_location(
-            "/tmp/extracted.pkl.extra",
-            "/tmp/extracted.pkl",
-            "/archive.7z:model.pkl",
-            preserve_non_delimited_suffix=True,
-        )
-        == "/archive.7z:model.pkl.extra"
-    )
-    assert (
-        rewrite_extracted_member_location(
-            "/tmp/extracted.pkl2",
-            "/tmp/extracted.pkl",
-            "/archive.zip:model.pkl",
-            preserve_non_delimited_suffix=False,
-        )
-        == "/archive.zip:model.pkl /tmp/extracted.pkl2"
+        rewrite_extracted_member_location(extracted + suffix, extracted, member, preserve_non_delimited_suffix=preserve)
+        == member + expected
     )
 
 
@@ -7120,7 +7147,8 @@ class TestZipScanner:
     def test_sfx_local_header_near_match_with_invalid_crc_remains_clean(self, tmp_path: Path) -> None:
         archive_bytes = io.BytesIO()
         with zipfile.ZipFile(archive_bytes, "w") as archive:
-            archive.writestr("safe.txt", "safe")
+            # A clock-derived timestamp can terminate the prefix's pickle PERSID operand.
+            archive.writestr(zipfile.ZipInfo("safe.txt"), "safe")
 
         filename = b"launcher.bin"
         payload = b"ordinary self-extracting launcher bytes"
@@ -7140,7 +7168,21 @@ class TestZipScanner:
         result = ZipScanner().scan(str(archive_path))
 
         assert result.success is True
+        assert not result.issues
         assert not _failed_checks(result, "ZIP Central Directory Preflight")
+
+    def test_sfx_pickle_persistent_id_terminated_by_zip_timestamp(self, tmp_path: Path) -> None:
+        path = tmp_path / "launcher.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            # The low byte of the DOS time is LF, terminating the launcher's PERSID.
+            archive.writestr(zipfile.ZipInfo("safe.txt", (2026, 12, 25, 4, 8, 20)), "safe")
+        path.write_bytes(b"PK\x03\x04launcher" + path.read_bytes())
+
+        result = ZipScanner().scan(str(path))
+        assert not _failed_checks(result, "ZIP Central Directory Preflight")
+        assert any(issue.rule_code == "S212" and "PERSID" in issue.message for issue in result.issues)
+        assert result.success is False
+        assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
 
     def test_large_archive_extra_data_record_before_directory_still_scans(self, tmp_path: Path) -> None:
         archive_path = tmp_path / "archive_extra_data.zip"

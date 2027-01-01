@@ -390,18 +390,18 @@ class TestKerasZipScanner:
 
     def test_detects_cve_2026_1669_in_embedded_weights(self, tmp_path: Path) -> None:
         """Vulnerable .keras archives should warn on embedded HDF5 ExternalLink weights."""
-        scanner = KerasZipScanner()
         keras_path = _keras_zip_with_embedded_weights(
             tmp_path, keras_version="3.12.0", weights_path=create_external_link_weights_h5(tmp_path)
         )
 
-        result = scanner.scan(str(keras_path))
+        result = KerasZipScanner().scan(str(keras_path))
 
-        cve_issues = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2026-1669"]
-        assert len(cve_issues) == 1
-        assert cve_issues[0].severity == IssueSeverity.WARNING
-        assert cve_issues[0].details["keras_version"] == "3.12.0"
-        assert cve_issues[0].details["external_references"] == [
+        [issue] = [i for i in result.issues if i.details.get("cve_id") == "CVE-2026-1669"]
+        assert issue.severity == IssueSeverity.WARNING
+        assert issue.details["cvss"] == 7.1
+        assert "CVE-2026-1669 (CVSS 7.1)" in (issue.why or "")
+        assert issue.details["keras_version"] == "3.12.0"
+        assert issue.details["external_references"] == [
             {
                 "kind": "ExternalLink",
                 "hdf5_path": "/linked_kernel",

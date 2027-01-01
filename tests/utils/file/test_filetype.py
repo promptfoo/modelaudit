@@ -290,6 +290,25 @@ def test_detect_oversized_renamed_jax_json_checkpoint_with_bounded_identity(tmp_
     _assert_magic_skip_and_full_format(near_match_path, "unknown")
 
 
+def test_safetensors_index_preserves_jax_routing_when_full_read_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(file_detection, "JAX_JSON_CHECKPOINT_ROUTING_READ_BYTES", 32)
+    path = tmp_path / "model.safetensors.index.json"
+    path.write_bytes(b'{"weight_map":{"encoder.weight":"model-00001-of-00001.safetensors"}}')
+    assert not file_detection.is_jax_json_checkpoint_file(path)
+    read = os.read
+
+    def read_prefix(fd: int, size: int) -> bytes:
+        if os.lseek(fd, 0, os.SEEK_CUR) + size > 33:
+            raise OSError("cannot read beyond the routing prefix")
+        return read(fd, size)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", read_prefix)
+        assert file_detection.is_jax_json_checkpoint_file(path)
+
+
 def test_detect_jax_json_checkpoint_with_object_after_routing_budget_fails_closed(tmp_path: Path) -> None:
     checkpoint_path = tmp_path / "late-object.jpg"
     checkpoint_path.write_text(

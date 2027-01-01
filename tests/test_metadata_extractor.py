@@ -127,6 +127,28 @@ def test_cli_metadata_table_limit_preserves_structured_output(tmp_path: Path, ou
     assert metadata["summary"]["total_files"] == 3
 
 
+def test_cli_metadata_numpy_statistics(tmp_path: Path) -> None:
+    from click.testing import CliRunner
+
+    from modelaudit.cli import cli
+
+    np = pytest.importorskip("numpy")
+    np.save(tmp_path / "NaN.npy", [1.0, np.nan, np.inf])
+    np.save(tmp_path / "Infinity.npy", [-np.inf, np.inf])
+    large = 2.0**127
+    np.save(tmp_path / "single.npy", np.full(2, large, dtype=np.float32))
+    np.save(tmp_path / "half.npy", np.tile(np.array([-1, 1], dtype=np.float16), 50_000))
+
+    result = CliRunner().invoke(cli, ["metadata", str(tmp_path), "--format", "json"])
+    assert result.exit_code == 0, result.output
+    files = json.loads(result.stdout, parse_constant=pytest.fail)["files"]
+    fields = ("min_value", "max_value", "mean_value", "std_value")
+    stats = {entry["file"]: [entry[key] for key in fields] for entry in files}
+    assert stats["NaN.npy"] == stats["Infinity.npy"] == [None] * 4
+    assert stats["single.npy"] == [large, large, large, 0.0]
+    assert stats["half.npy"] == [-1.0, 1.0, 0.0, 1.0]
+
+
 @pytest.mark.parametrize("output_file", [False, True])
 def test_cli_metadata_yaml_fallback_keeps_json_output_parseable(
     tmp_path: Path,
