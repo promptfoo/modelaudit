@@ -1,1 +1,1 @@
-License detection no longer reports GPL-3.0 or GPL-2.0 for files that declare only AGPL or LGPL, so an SBOM for an `AGPL-3.0-only` file says `AGPL-3.0` instead of `GPL-3.0 OR AGPL-3.0`. The official GPL-3.0 license text is now recognized, and the official GPL-2.0 text is reported as GPL-2.0 instead of LGPL.
+ModelAudit recognizes the official GPL-2.0 and GPL-3.0 license texts and no longer adds GPL to SBOM entries for AGPL or LGPL declarations.

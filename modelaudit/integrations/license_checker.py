@@ -26,12 +26,11 @@ _GPL_LGPL_REFERENCES = re.compile(
 
 
 def _gpl_pattern(major: int) -> str:
-    # Keep same-line notices and allow whitespace before a separate "Version" line.
-    # The short forms also cover SPDX declarations, without matching inside AGPL or LGPL.
-    return (
-        rf"(?:GNU\s+General\s+Public\s+License(?:.*|\s+)version\s+{major}(?:\.0)?|"
-        rf"(?<![A-Za-z])GPL(?:-{major}\.0|v{major}(?:\.0)?))(?!\d|\.\d)"
-    )
+    # The official title has its own line. In prose, stop at this version or the next license title.
+    version = rf"\bversion\s+{major}(?:\.0)?\b(?!\.\d)"
+    grant = rf"(?>.*?(?={version}|(?:Public|Apache)\s+License))"
+    title = rf"GNU\s+General\s+Public\s+License\b(?:\s+|{grant})"
+    return rf"{title}{version}|\bGPL(?:v{major}(?:\.0)?|-{major}\.0)\b(?!\.\d)"
 
 
 class _License(TypedDict):
@@ -60,7 +59,7 @@ LICENSE_PATTERNS = {
     # Copyleft licenses (require careful consideration)
     _gpl_pattern(3): _license("GPL-3.0", "GNU General Public License v3.0"),
     _gpl_pattern(2): _license("GPL-2.0", "GNU General Public License v2.0"),
-    r"GNU\s+Affero\s+General\s+Public\s+License|AGPL-3\.0|AGPLv3|SPDX-License-Identifier:\s*AGPL-3\.0": _license(
+    r"GNU\s+Affero\s+General\s+Public\s+License|AGPL-3\.0|AGPLv3": _license(
         "AGPL-3.0", "GNU Affero General Public License v3.0"
     ),
     r"GNU\s+Lesser\s+General\s+Public\s+License|LGPL-2\.[01]|LGPL-3\.0|LGPLv[23]|"
@@ -124,8 +123,6 @@ _LICENSE_PREFILTER_TERMS = (
     "bsd",
     "gnu",
     "gpl",
-    "agpl",
-    "lgpl",
     "creative commons",
     "cc by",
     "cc-by",

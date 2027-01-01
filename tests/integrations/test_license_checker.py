@@ -41,18 +41,14 @@ AGPL_HEADER = """# Licensed under the GNU Affero General Public License
 # SPDX-License-Identifier: AGPL-3.0
 """
 
-# The first lines of the official license texts. The version is on the line after the title.
-GPL_3_TEXT = """                    GNU GENERAL PUBLIC LICENSE
-                       Version 3, 29 June 2007
-"""
-
-# The GPL-2.0 preamble mentions the LGPL without declaring it.
-GPL_2_TEXT = """                    GNU GENERAL PUBLIC LICENSE
+GPL_3_HEADER = "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n"
+GPL_2_HEADER = """GNU GENERAL PUBLIC LICENSE
                        Version 2, June 1991
 
 (Some other Free Software Foundation software is covered by
 the GNU Lesser General Public License instead.)
 """
+LGPL_NAME = "GNU Lesser General Public License"
 
 CC_BY_NC_HEADER = """Creative Commons Attribution NonCommercial License
 This work is licensed under CC BY-NC 4.0
@@ -73,6 +69,7 @@ class TestLicenseDetection:
         ("header", "identifier", "commercial"),
         [
             (MIT_HEADER, "MIT", True),
+            (AGPL_HEADER, "AGPL-3.0", True),
             (APACHE_HEADER, "Apache-2.0", True),
             (CC_BY_NC_HEADER, "CC-BY-NC-4.0", False),
         ],
@@ -90,46 +87,39 @@ class TestLicenseDetection:
             assert license_info.name == "MIT License"
             assert scan_for_license_headers(str(path), max_lines=0) == []
 
-    def test_agpl_license_detection(self, tmp_path: Path) -> None:
-        path = tmp_path / "component.py"
-        path.write_text(AGPL_HEADER)
-        [agpl] = [lic for lic in scan_for_license_headers(str(path)) if lic.spdx_id == "AGPL-3.0"]
-        assert agpl.commercial_allowed is True
-
     @pytest.mark.parametrize(
         ("text", "identifiers"),
         [
-            (AGPL_HEADER, ["AGPL-3.0"]),
-            ("SPDX-License-Identifier: AGPL-3.0-only\n", ["AGPL-3.0"]),
-            ("SPDX-License-Identifier: LGPL-3.0-only\n", ["LGPL-2.1+"]),
-            ("SPDX-License-Identifier: LGPL-2.0-only\n", ["LGPL-2.1+"]),
-            ("# License: LGPL-2.0-only\n", ["LGPL-2.1+"]),
-            (
-                "This library is licensed under the GNU Lesser General Public License instead of proprietary terms.\n",
-                ["LGPL-2.1+"],
-            ),
-            ("(This library uses the GNU Lesser General Public License instead.)", ["LGPL-2.1+"]),
-            ("Use the GNU Lesser General Public License instead of this license agreement.", ["LGPL-2.1+"]),
-            ("Licensed under AGPLv3\n", ["AGPL-3.0"]),
-            ("Licensed under LGPLv3\n", ["LGPL-2.1+"]),
-            ("License: GPLv3\n", ["GPL-3.0"]),
-            ("License: GPL-2.0\n", ["GPL-2.0"]),
+            ("SPDX-License-Identifier: AGPL-3.0-only", ["AGPL-3.0"]),
+            ("SPDX-License-Identifier: LGPL-3.0-only", ["LGPL-2.1+"]),
+            ("SPDX-License-Identifier: LGPL-2.0-only", ["LGPL-2.1+"]),
+            ("# License: LGPL-2.0-only", ["LGPL-2.1+"]),
+            (f"This library is licensed under the {LGPL_NAME} instead of proprietary terms.", ["LGPL-2.1+"]),
+            (f"(This library uses the {LGPL_NAME} instead.)", ["LGPL-2.1+"]),
+            (f"Use the {LGPL_NAME} instead of this license agreement.", ["LGPL-2.1+"]),
+            ("Licensed under AGPLv3", ["AGPL-3.0"]),
+            ("Licensed under LGPLv3", ["LGPL-2.1+"]),
+            ("License: GPLv3", ["GPL-3.0"]),
+            ("License: GPL-2.0", ["GPL-2.0"]),
             ("GNU General Public License, version 2.0", ["GPL-2.0"]),
+            ("GNU General Public License as published by the Free Software Foundation; either version 2", ["GPL-2.0"]),
             ("GNU GENERAL PUBLIC LICENSE\nVersion 2025", []),
             ("GNU GENERAL PUBLIC LICENSE\nVersion 3.1", []),
+            ("GNU GENERAL PUBLIC LICENSE\nVersion 3D", []),
+            ("GPLv2.1 or GPL-3.0.1", []),
             ("SPDX-License-Identifier: AGPL-3.0-only OR GPL-2.0-or-later", ["GPL-2.0", "AGPL-3.0"]),
-            (GPL_3_TEXT, ["GPL-3.0"]),
+            ('GNU General Public License (the "License"), version 3', ["GPL-3.0"]),
+            ("GNU General Public License version 3 or Apache License, version 2.0", ["Apache-2.0", "GPL-3.0"]),
+            (f"GNU General Public License version 2 or {LGPL_NAME} version 3", ["GPL-2.0", "LGPL-2.1+"]),
+            (GPL_3_HEADER, ["GPL-3.0"]),
+            (GPL_3_HEADER + f"If you want that, use the {LGPL_NAME} instead of this License.", ["GPL-3.0"]),
             (
-                GPL_3_TEXT + "If you want that, use the GNU Lesser General Public License instead of this License.\n",
-                ["GPL-3.0"],
-            ),
-            (
-                GPL_3_TEXT
+                GPL_3_HEADER
                 + "If this is what you want to do, use the GNU Lesser General\nPublic License instead of this License.",
                 ["GPL-3.0"],
             ),
-            (GPL_2_TEXT, ["GPL-2.0"]),
-            (GPL_2_TEXT + "The library uses the GNU Lesser General Public License.", ["GPL-2.0", "LGPL-2.1+"]),
+            (GPL_2_HEADER, ["GPL-2.0"]),
+            (GPL_2_HEADER + f"The library uses the {LGPL_NAME}.", ["GPL-2.0", "LGPL-2.1+"]),
         ],
     )
     def test_gnu_licenses_are_not_confused(self, tmp_path: Path, text: str, identifiers: list[str]) -> None:
