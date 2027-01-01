@@ -1,0 +1,1 @@
+Report PKCS#8 private keys (`BEGIN PRIVATE KEY` and `BEGIN ENCRYPTED PRIVATE KEY`). OpenSSL 3 writes this format by default and Google service account files use it. Previously only keys with an algorithm in the header, such as `BEGIN RSA PRIVATE KEY`, were found.
