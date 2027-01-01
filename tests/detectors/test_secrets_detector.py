@@ -1430,6 +1430,17 @@ class TestSecretsDetector:
         assert any("OpenAI" in f["secret_type"] for f in findings)
         assert any("MongoDB" in f["secret_type"] for f in findings)
 
+    def test_nano_literal_after_pickle_opcode_budget(self) -> None:
+        """A Nano literal past the framing opcode budget keeps exact boundaries."""
+        address = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
+        for value in (address, address.encode()):
+            data = pickle.dumps([0] * 100_000 + [value], protocol=4)
+            [finding] = SecretsDetector().scan_bytes(data)
+            assert finding["secret_type"] == "Nano Address"
+            assert finding["position"] == data.index(address.encode())
+        data = pickle.dumps([0] * 100_000 + [address[:-1] + "4"], protocol=4)
+        assert not [f for f in SecretsDetector().scan_bytes(data) if f["secret_type"] == "Nano Address"]
+
     def test_scan_dict_preserves_secret_keys_in_context(self) -> None:
         """Detector patterns must not rewrite raw local finding locations."""
         detector = SecretsDetector()
