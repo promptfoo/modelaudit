@@ -140,6 +140,9 @@ class TestSecretsDetector:
         _assert_binary_credentials(b"V\\u0041" + _HF_TOKEN.encode() + b"\n.")
         _assert_binary_credentials(b"V\\u000a" + _HF_TOKEN.encode() + b"\\u0041\n.")
         _assert_binary_credentials(b"V\\u005f" + _HF_TOKEN.encode() + b"\\u005f\n.", _HF_TOKEN)
+        _assert_binary_credentials(b"S'\\n" + _HF_TOKEN.encode() + b"\\\\x41'\n.", _HF_TOKEN)
+        _assert_binary_credentials(b"S'" + _HF_TOKEN.encode() + b"\\x41'\n.")
+        _assert_binary_credentials(b'(lp0\nS"' + _HF_TOKEN.encode() + b'\\101"\na.')
         _assert_binary_credentials(b"\x80\x04CV" + (rb"\u000a" + _HF_TOKEN.encode()).ljust(86) + b"\n")
 
     def test_base64_window_cannot_join_or_truncate_hf_tokens(self) -> None:
