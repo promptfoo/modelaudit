@@ -1464,6 +1464,16 @@ class TestSecretsDetector:
         # Test RSA private key header
         _assert_secret_type_detection(("-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA..."), ("Private Key"))
 
+    @pytest.mark.parametrize("label", ["PRIVATE KEY", "ENCRYPTED PRIVATE KEY"])
+    def test_detect_pkcs8_private_keys(self, label: str) -> None:
+        (finding,) = SecretsDetector().scan_text(f"-----BEGIN {label}-----")
+        assert finding["secret_type"] == "PKCS#8 Private Key"
+        assert (finding["severity"], finding["position"]) == ("CRITICAL", 0)
+
+    @pytest.mark.parametrize("label", ["PUBLIC KEY", "CERTIFICATE"])
+    def test_public_pem_blocks_are_not_private_keys(self, label: str) -> None:
+        assert SecretsDetector().scan_text(f"-----BEGIN {label}-----\nMCowBQYDK2VwAyEA\n-----END {label}-----\n") == []
+
     @pytest.mark.parametrize(("size", "positions"), [(1_048_575, [0]), (1_048_576, [])])
     def test_entropy_scan_size_limit_does_not_hide_explicit_credentials(self, size: int, positions: list[int]) -> None:
         encoded = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
