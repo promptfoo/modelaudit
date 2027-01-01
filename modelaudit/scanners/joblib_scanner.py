@@ -1062,25 +1062,38 @@ class JoblibScanner(BaseScanner):
         _record_cve_attributions(result, cve_attributions)
         for attr in cve_attributions:
             severity = IssueSeverity.CRITICAL if attr.severity == "CRITICAL" else IssueSeverity.WARNING
+            details: dict[str, Any] = {
+                "cve_id": attr.cve_id,
+                "cwe": attr.cwe,
+                "confidence": attr.confidence,
+                "patterns_matched": attr.patterns_matched.copy(),
+                "remediation": attr.remediation,
+            }
+            if attr.cve_status == "REJECTED":
+                details["cve_status"] = attr.cve_status
+                details["description"] = attr.description
+                name = f"Joblib Pattern Detection: {attr.label}"
+                message = f"{attr.label}: {attr.description}"
+                why = f"{attr.label} is a historical reference. {attr.remediation}"
+            else:
+                details["cvss"] = attr.cvss
+                details["affected_versions"] = attr.affected_versions
+                name = f"CVE Detection: {attr.label}"
+                message = f"Detected {attr.label}: {attr.description}"
+                why = (
+                    f"This file contains patterns associated with {attr.cve_id}, "
+                    f"a {attr.severity.lower()} vulnerability affecting {attr.affected_versions}. "
+                    f"Remediation: {attr.remediation}"
+                )
 
             result.add_check(
-                name=f"CVE Detection: {attr.cve_id}",
+                name=name,
                 passed=False,
-                message=f"Detected {attr.cve_id}: {attr.description}",
+                message=message,
                 severity=severity,
                 location=context,
-                details={
-                    "cve_id": attr.cve_id,
-                    "cvss": attr.cvss,
-                    "cwe": attr.cwe,
-                    "affected_versions": attr.affected_versions,
-                    "confidence": attr.confidence,
-                    "patterns_matched": attr.patterns_matched.copy(),
-                    "remediation": attr.remediation,
-                },
-                why=f"This file contains patterns associated with {attr.cve_id}, "
-                f"a {attr.severity.lower()} vulnerability affecting {attr.affected_versions}. "
-                f"Remediation: {attr.remediation}",
+                details=details,
+                why=why,
             )
 
     def _scan_for_joblib_specific_threats(self, data: bytes, result: ScanResult, context: str) -> None:

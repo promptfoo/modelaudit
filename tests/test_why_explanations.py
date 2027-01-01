@@ -167,5 +167,8 @@ def test_cve_explanations_preserve_specific_and_default_lookups() -> None:
     assert "legacy PyTorch TAR" in pytorch_fallback_explanation
     assert "2.6.0" in pytorch_fallback_explanation
 
-    rpc_explanation = get_cve_2024_5480_explanation("rpc_function_injection")
-    assert "torch.distributed.rpc" in rpc_explanation
+    for kind in ("rpc_function_injection", "python_udf_exploit", "pytorch_version", "unknown"):
+        rpc_explanation = get_cve_2024_5480_explanation(kind)
+        assert "torch.distributed.rpc" in rpc_explanation
+        assert "rejected" in rpc_explanation.lower()
+        assert "CVSS" not in rpc_explanation and "2.2.3" not in rpc_explanation

@@ -400,7 +400,6 @@ _TASK_23_RUNTIME_CVE_IDS = frozenset(
     {
         "CVE-2025-32434",
         "CVE-2026-24747",
-        "CVE-2024-5480",
         "CVE-2024-48063",
     }
 )
@@ -13050,7 +13049,6 @@ def test_pytorch_zip_generic_version_metadata_does_not_trigger_cve_version_check
                 "CVE-2025-32434",
                 "CVE-2026-24747",
                 "CVE-2022-45907",
-                "CVE-2024-5480",
                 "CVE-2024-48063",
             ]
         )
@@ -13296,23 +13294,22 @@ def test_pytorch_zip_cve_2022_45907_fixed_version(
     _assert_fixed_cve_metadata(tmp_path, monkeypatch, "1.13.1", "CVE-2022-45907")
 
 
-# --- CVE-2024-5480 version check tests ---
-
-
-def test_pytorch_zip_cve_2024_5480_version_check(
+def test_pytorch_zip_rejected_rpc_cve_requires_artifact_evidence(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A vulnerable local runtime should trigger CVE-2024-5480."""
-    _assert_runtime_cve_version(tmp_path, monkeypatch, "2.2.2", "CVE-2024-5480")
+    scanner = PyTorchZipScanner()
+    monkeypatch.setattr(scanner, "_get_installed_pytorch_version", lambda: "2.2.2")
+    path = create_mock_pytorch_zip(tmp_path / "model.pt", prefix="archive")
+    result = scanner.scan(str(path))
+    assert all(check.details.get("cve_id") != "CVE-2024-5480" for check in result.checks)
 
-
-def test_pytorch_zip_cve_2024_5480_fixed_version(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Fixed producer metadata should not trigger CVE-2024-5480."""
-    _assert_fixed_cve_metadata(tmp_path, monkeypatch, "2.2.3", "CVE-2024-5480")
+    path = create_mock_pytorch_zip(tmp_path / "rpc.pt", data={"payload": "rpc_async eval(payload)"}, prefix="archive")
+    result = scanner.scan(str(path))
+    [check] = [c for c in result.checks if c.details.get("cve_id") == "CVE-2024-5480"]
+    assert check.status == CheckStatus.FAILED and check.rule_code == "S104"
+    assert check.details["cve_status"] == "REJECTED"
+    assert "fixed_in" not in check.details and "cvss" not in check.details
 
 
 # --- CVE-2024-48063 version check tests ---

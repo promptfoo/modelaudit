@@ -4192,7 +4192,7 @@ class PickleScanner(BaseScanner):
             return
 
         try:
-            from modelaudit.detectors.cve_patterns import CVEAttribution, analyze_cve_patterns
+            from modelaudit.detectors.cve_patterns import CVEAttribution, _record_cve_attributions, analyze_cve_patterns
         except ImportError:
             return
 
@@ -4285,9 +4285,7 @@ class PickleScanner(BaseScanner):
         if not matches:
             return
 
-        result.metadata["cve_attributions"] = [match.to_dict() for match in matches.values()]
-        result.metadata["cve_count"] = len(matches)
-        result.metadata["primary_cve"] = max(matches.values(), key=lambda item: item.cvss).cve_id
+        _record_cve_attributions(result, list(matches.values()), include_risk_score=False)
 
         for key, attribution in matches.items():
             if key == setitem_key and dangerous_system_context is not None:
@@ -4297,7 +4295,9 @@ class PickleScanner(BaseScanner):
                 if attribution.severity.upper() in {"CRITICAL", "HIGH"}
                 else IssueSeverity.WARNING
             )
-            details = {**attribution.to_dict(), "cve_risk_score": attribution.cvss}
+            details = attribution.to_dict()
+            if attribution.cvss is not None:
+                details["cve_risk_score"] = attribution.cvss
             stream_context = attribution_context.get(key)
             if stream_context is not None:
                 stream_index, stream_offset, stream_parse_incomplete = stream_context
@@ -4309,9 +4309,9 @@ class PickleScanner(BaseScanner):
                     }
                 )
             result.add_check(
-                name=f"{attribution.cve_id} Pattern Detection",
+                name=f"{attribution.label} Pattern Detection",
                 passed=False,
-                message=f"{attribution.cve_id}: {attribution.description}",
+                message=f"{attribution.label}: {attribution.description}",
                 severity=severity,
                 location=source or self.current_file_path,
                 details=details,

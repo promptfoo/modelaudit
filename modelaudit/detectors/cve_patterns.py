@@ -16,14 +16,16 @@ class CVEAttribution:
         cve_id: str,
         description: str,
         severity: str,
-        cvss: float,
+        cvss: float | None,
         cwe: str,
-        affected_versions: str,
+        affected_versions: str | None,
         remediation: str,
         confidence: float = 1.0,
         patterns_matched: list[str] | None = None,
+        cve_status: str | None = None,
     ):
         self.cve_id = cve_id
+        self.cve_status = cve_status
         self.description = description
         self.severity = severity
         self.cvss = cvss
@@ -33,10 +35,15 @@ class CVEAttribution:
         self.confidence = confidence
         self.patterns_matched = patterns_matched or []
 
+    @property
+    def label(self) -> str:
+        return f"{self.cve_id} ({self.cve_status})" if self.cve_status else self.cve_id
+
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization."""
-        return {
+        details = {
             "cve_id": self.cve_id,
+            "cve_status": self.cve_status,
             "description": self.description,
             "severity": self.severity,
             "cvss": self.cvss,
@@ -46,6 +53,7 @@ class CVEAttribution:
             "confidence": self.confidence,
             "patterns_matched": self.patterns_matched,
         }
+        return {key: value for key, value in details.items() if value is not None}
 
 
 def analyze_cve_patterns(content: str, binary_content: bytes = b"") -> list[CVEAttribution]:
@@ -206,11 +214,12 @@ def _create_cve_attribution(cve_id: str, matches: list[str]) -> CVEAttribution:
 
     return CVEAttribution(
         cve_id=cve_id,
+        cve_status=cve_info.get("cve_status"),
         description=str(cve_info["description"]),
         severity=str(cve_info["severity"]),
-        cvss=float(cve_info.get("cvss", 0.0)),  # type: ignore[arg-type]
+        cvss=cve_info["cvss"],
         cwe=str(cve_info["cwe"]),
-        affected_versions=str(cve_info["affected_versions"]),
+        affected_versions=cve_info["affected_versions"],
         remediation=str(cve_info["remediation"]),
         confidence=confidence,
         patterns_matched=matches,
@@ -226,7 +235,8 @@ def calculate_cve_risk_score(attributions: list[CVEAttribution]) -> float:
     """Highest confidence-weighted CVSS score, normalized to [0, 1]."""
     risk = 0.0
     for attr in attributions:
-        risk = max(risk, attr.cvss / 10.0 * attr.confidence)
+        if attr.cvss is not None:
+            risk = max(risk, attr.cvss / 10.0 * attr.confidence)
     return min(1.0, risk)
 
 
@@ -257,13 +267,22 @@ def enhance_scan_result_with_cve(scan_result: Any, detected_patterns: list[str],
     _record_cve_attributions(scan_result, analyze_cve_patterns(" ".join(detected_patterns), binary_content))
 
 
-def _record_cve_attributions(scan_result: Any, attributions: list[CVEAttribution]) -> None:
+def _record_cve_attributions(
+    scan_result: Any, attributions: list[CVEAttribution], *, include_risk_score: bool = True
+) -> None:
     if not attributions:
         return
     scan_result.metadata["cve_attributions"] = [attr.to_dict() for attr in attributions]
-    scan_result.metadata["cve_risk_score"] = calculate_cve_risk_score(attributions)
-    scan_result.metadata["cve_count"] = len(attributions)
-    scan_result.metadata["primary_cve"] = max(attributions, key=lambda attr: attr.cvss).cve_id
+    # Keep historical references in the evidence, but count and rank only active CVEs.
+    active = [attr for attr in attributions if attr.cve_status != "REJECTED"]
+    scan_result.metadata["cve_count"] = len(active)
+    if not active:
+        scan_result.metadata.pop("primary_cve", None)
+        scan_result.metadata.pop("cve_risk_score", None)
+        return
+    scan_result.metadata["primary_cve"] = max(active, key=lambda attr: attr.cvss or 0.0).cve_id
+    if include_risk_score:
+        scan_result.metadata["cve_risk_score"] = calculate_cve_risk_score(active)
 
 
 def format_cve_report(attributions: list[CVEAttribution]) -> str:
@@ -275,11 +294,13 @@ def format_cve_report(attributions: list[CVEAttribution]) -> str:
     report += "=" * 50 + "\n\n"
 
     for i, attr in enumerate(attributions, 1):
-        report += f"{i}. {attr.cve_id}\n"
+        report += f"{i}. {attr.label}\n"
         report += f"   Description: {attr.description}\n"
-        report += f"   Severity: {attr.severity} (CVSS: {attr.cvss})\n"
+        score = f" (CVSS: {attr.cvss})" if attr.cvss is not None else ""
+        report += f"   Severity: {attr.severity}{score}\n"
         report += f"   CWE: {attr.cwe}\n"
-        report += f"   Affected Versions: {attr.affected_versions}\n"
+        if attr.affected_versions is not None:
+            report += f"   Affected Versions: {attr.affected_versions}\n"
         report += f"   Confidence: {attr.confidence:.2f}\n"
         report += f"   Patterns Matched: {len(attr.patterns_matched)}\n"
         report += f"   Remediation: {attr.remediation}\n\n"

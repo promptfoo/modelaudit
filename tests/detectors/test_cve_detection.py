@@ -5,7 +5,7 @@ This module tests detection of:
 - CVE-2020-13092: scikit-learn joblib.load deserialization vulnerability
 - CVE-2024-34997: joblib NumpyArrayWrapper deserialization vulnerability
 - CVE-2022-45907: PyTorch torch.jit.annotations.parse_type_line eval injection
-- CVE-2024-5480: PyTorch torch.distributed.rpc arbitrary function execution
+- CVE-2024-5480 (rejected): PyTorch torch.distributed.rpc execution indicators
 - CVE-2024-48063: PyTorch RemoteModule deserialization RCE
 
 Test categories:
@@ -36,6 +36,7 @@ from modelaudit.scanners.pickle_scanner import PickleScanner
 
 _SKLEARN_CVE = "CVE-2020-13092"
 _WRAPPER_CVE = "CVE-2024-34997"
+_REJECTED_RPC_CVE = "CVE-2024-5480"
 
 
 def _indicators(*lines: str) -> bytes:
@@ -213,10 +214,15 @@ def test_no_cve_patterns_in_benign_content() -> None:
 def test_cve_registry() -> None:
     for cve_id, info in CVE_COMBINED_PATTERNS.items():
         assert cve_id.startswith("CVE-")
-        assert all(info[field] for field in ("description", "cwe", "affected_versions", "remediation"))
+        assert all(info[field] for field in ("description", "cwe", "remediation"))
         assert info["severity"] in ("LOW", "MEDIUM", "HIGH", "CRITICAL")
-        score = info["cvss"]
-        assert isinstance(score, int | float) and 0 < score <= 10
+        if cve_id == _REJECTED_RPC_CVE:
+            assert info["cve_status"] == "REJECTED"
+            assert info["cvss"] is None and info["affected_versions"] is None
+        else:
+            assert info["affected_versions"]
+            score = info["cvss"]
+            assert isinstance(score, int | float) and 0 < score <= 10
         patterns = info["patterns"]
         assert isinstance(patterns, list) and patterns
         for pattern in patterns:
@@ -261,7 +267,7 @@ def test_normal_dict_setitem_is_not_attributed_to_pytorch(tmp_path: Path) -> Non
         ),
         (
             "torch.distributed.rpc rpc_sync eval payload",
-            ("CVE-2024-5480", "CRITICAL", 10.0, "CWE-94"),
+            (_REJECTED_RPC_CVE, "CRITICAL", None, "CWE-94"),
             ["torch.distributed.rpc context with eval/exec operations", "torch.distributed.rpc", "rpc_sync"],
         ),
         (
@@ -275,7 +281,7 @@ def test_normal_dict_setitem_is_not_attributed_to_pytorch(tmp_path: Path) -> Non
         ),
     ],
 )
-def test_pytorch_attribution(text: str, expected: tuple[str, str, float, str], evidence: list[str]) -> None:
+def test_pytorch_attribution(text: str, expected: tuple[str, str, float | None, str], evidence: list[str]) -> None:
     [attr] = analyze_cve_patterns(text, text.encode())
     assert (attr.cve_id, attr.severity, attr.cvss, attr.cwe) == expected
     assert attr.patterns_matched == evidence
@@ -328,8 +334,49 @@ def test_pattern_list_report_includes_binary_evidence_once() -> None:
     [attr] = attrs
     assert attr.patterns_matched == ["torch.distributed.rpc context with eval/exec operations", "rpc_async"]
     report = format_cve_report(attrs)
-    assert "CVE-2024-5480" in report
+    assert "CVE-2024-5480 (REJECTED)" in report
+    assert "CVSS" not in report and "Affected Versions" not in report and "2.2.3" not in report
     assert "Confidence: 0.90" in report and "Patterns Matched: 2" in report
+
+
+@pytest.mark.parametrize("suffix", [".pkl", ".joblib"])
+def test_rpc_finding_keeps_evidence_without_rejected_cve_claims(tmp_path: Path, suffix: str) -> None:
+    path = tmp_path / f"rpc_strings{suffix}"
+    payload = pickle.dumps(
+        {"cmd": "torch.distributed.rpc.rpc_sync('node', fn)", "payload": "eval(payload)"}, protocol=4
+    )
+    if suffix == ".joblib":
+        path.write_bytes(zlib.compress(payload))
+        result = JoblibScanner().scan(str(path))
+    else:
+        path.write_bytes(payload)
+        result = PickleScanner().scan(str(path))
+
+    checks = [check for check in result.checks if check.details.get("cve_id") == _REJECTED_RPC_CVE]
+    assert any(check.rule_code == "S104" for check in checks)
+    if suffix == ".joblib":
+        assert any(check.name.startswith("Joblib Pattern Detection:") for check in checks)
+    for check in checks:
+        assert check.status == CheckStatus.FAILED and check.severity == IssueSeverity.CRITICAL
+        assert "CVE-2024-5480 (REJECTED)" in check.message
+        assert check.details["cve_status"] == "REJECTED"
+        assert "rpc_sync" in check.details["patterns_matched"]
+        assert not {"cvss", "affected_versions", "fixed_in", "cve_risk_score"} & check.details.keys()
+        assert "trusted nodes" in check.details["remediation"]
+    assert "2.2.3" not in result.to_json()
+    assert result.metadata["cve_count"] == 0
+    assert "primary_cve" not in result.metadata and "cve_risk_score" not in result.metadata
+    [reference] = result.metadata["cve_attributions"]
+    assert reference["cve_status"] == "REJECTED"
+    assert "cvss" not in reference and "affected_versions" not in reference
+
+
+def test_rejected_rpc_reference_does_not_outrank_published_cve() -> None:
+    result = ScanResult(scanner_name="test")
+    enhance_scan_result_with_cve(result, ["rpc_async eval(payload)", "sklearn"])
+    assert result.metadata["cve_count"] == 1
+    assert result.metadata["primary_cve"] == _SKLEARN_CVE
+    assert result.metadata["cve_risk_score"] == pytest.approx(0.98 * 0.8)
 
 
 # NONE + POP pushes the target beyond the former lookback window without changing the stack.
