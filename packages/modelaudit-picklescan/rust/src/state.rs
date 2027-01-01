@@ -207,16 +207,6 @@ enum NestedProbe {
     RawExecutionPrefix(usize),
 }
 
-enum NestedFailure {
-    DepthLimit,
-    Partial {
-        probe: NestedProbe,
-        status: ScanStatus,
-        errors: Vec<ScanError>,
-        notices: Vec<Notice>,
-    },
-}
-
 enum LimitError {
     DictWork,
     OpcodeBudgetExceeded,
@@ -722,10 +712,11 @@ impl<'a> ScanState<'a> {
 
     pub(crate) fn run(&mut self) {
         let _scope = LiteralDeadline::enter(self.deadline);
-        self.run_with_encoded_probe(false);
+        self.run_with_probe("raw", false);
     }
 
-    fn run_with_encoded_probe(&mut self, encoded_probe: bool) {
+    // Return the end of the parsed prefix, excluding speculative post-budget scans.
+    fn run_with_probe(&mut self, encoding: &str, parent_recovers: bool) -> usize {
         let scan_limit = self.scan_limit();
         if self.bytes_total == Some(0) || scan_limit == 0 {
             if self.bytes_total.is_some() && self.bytes_total != Some(0) {
@@ -734,7 +725,7 @@ impl<'a> ScanState<'a> {
                 self.record_empty_input_error();
             }
             self.finish_analysis();
-            return;
+            return 0;
         }
 
         let mut index = 0usize;
@@ -743,7 +734,7 @@ impl<'a> ScanState<'a> {
         let mut inherited_memo = false;
         let mut offset_memo = false;
         let mut ambiguous_read = false;
-        while index < scan_limit {
+        'streams: while index < scan_limit {
             self.stream_start_offset = self.position_offset + index;
             self.active_frame = None;
             self.stream_proto_version = None;
@@ -754,23 +745,23 @@ impl<'a> ScanState<'a> {
                         ParseError::new("pickle exhausted before seeing STOP").at(index),
                         index,
                     );
-                    self.finish_analysis();
-                    return;
+                    break 'streams;
                 }
                 let parsed = match parse_opcode(self.payload, index, scan_limit) {
                     Ok(opcode) => opcode,
                     Err(error) => {
                         self.handle_parse_error(error, index);
-                        self.scan_follow_on_pickle_streams(index);
-                        self.finish_analysis();
-                        return;
+                        if !parent_recovers {
+                            self.scan_follow_on_pickle_streams(index);
+                        }
+                        break 'streams;
                     }
                 };
 
                 if parsed.has_invalid_persistent_id() {
                     // A speculative decoded frame followed only by constants and an invalid ID
                     // does not establish a pickle boundary. Keep the parse failure and recovery.
-                    if encoded_probe
+                    if encoding != "raw"
                         && self.active_frame.is_some_and(|frame| frame.position == 0)
                         && self.opcode_counts.keys().all(|name| {
                             matches!(
@@ -798,16 +789,17 @@ impl<'a> ScanState<'a> {
                         index,
                     );
                     // Recovery excludes the starting byte. The newline ends the invalid operand.
-                    self.scan_follow_on_pickle_streams(parsed.next - 1);
-                    self.finish_analysis();
-                    return;
+                    if !parent_recovers {
+                        self.scan_follow_on_pickle_streams(parsed.next - 1);
+                    }
+                    index = parsed.next;
+                    break 'streams;
                 }
 
                 if let Err(limit_error) = self.check_limits() {
                     self.record_limit(limit_error);
                     self.scan_post_budget_tail(parsed.pos);
-                    self.finish_analysis();
-                    return;
+                    break 'streams;
                 }
 
                 let position = self.position_offset + parsed.pos;
@@ -882,6 +874,7 @@ impl<'a> ScanState<'a> {
         }
 
         self.finish_analysis();
+        index
     }
 
     fn scan_limit(&self) -> usize {
@@ -9301,7 +9294,8 @@ impl<'a> ScanState<'a> {
         allow_ambiguous_malformed_prefix: bool,
     ) {
         let mut skip_offsets_before = 0usize;
-        let mut complete_only = false;
+        let mut parsed = 0..0;
+        let mut recovery_start = None;
         let max_bytes = self.options.max_nested_pickle_bytes;
         let offsets = nested_pickle_probe_offsets(value).filter(|&offset| {
             allow_ambiguous_malformed_prefix || is_unicode_nested_probe(&value[offset..], max_bytes)
@@ -9315,32 +9309,48 @@ impl<'a> ScanState<'a> {
             if offset < skip_offsets_before {
                 continue;
             }
-            let remaining_len = value.len().saturating_sub(offset);
-            let end = value.len().min(offset.saturating_add(max_bytes));
-            let probe = &value[offset..end];
+            let remaining = &value[offset..];
+            let probe = &remaining[..remaining.len().min(max_bytes)];
+            let pos = position + offset;
+            // Advance once through opcodes the child already read. Starts *inside*
+            // operands (notably PERSID) still need independent analysis.
+            while parsed.start < offset && offset < parsed.end {
+                let Ok(op) = parse_opcode(value, parsed.start, parsed.end) else {
+                    break;
+                };
+                if LiteralDeadline::expired()
+                    || !LiteralDeadline::charge_nested(op.next - parsed.start)
+                {
+                    return;
+                }
+                parsed.start = op.next;
+            }
+            let already_parsed = |len| parsed.start == offset && offset + len <= parsed.end;
+            let mut scan =
+                |len, kind| self.surface_nested_pickle_findings(&probe[..len], "raw", pos, kind);
             match pickle_payload_extent_result(probe, max_bytes) {
-                Ok(Some(payload_len)) => {
-                    let candidate = &probe[..payload_len];
-                    let surface_outcome = self.surface_nested_pickle_findings(
-                        candidate,
-                        "raw",
-                        position + offset,
-                        NestedProbe::Complete,
-                    );
-                    if surface_outcome.should_stop_raw_probe_scan() {
+                // A byte limit just before STOP still covers all executable opcodes.
+                Ok(Some(len)) if already_parsed(len - 1) => continue,
+                Ok(Some(len)) => {
+                    let outcome = scan(len, NestedProbe::Complete);
+                    if recovery_start.is_none() && outcome.should_stop_raw_probe_scan() {
                         return;
                     }
-                    skip_offsets_before = offset.saturating_add(payload_len);
+                    skip_offsets_before = offset + len;
                     continue;
                 }
-                _ if complete_only => continue,
+                Err(error) if recovery_start.is_some_and(|start| offset >= start) => {
+                    // A malformed ID can follow executable opcodes. Count that prefix
+                    // once, but keep checking for complete streams inside the ID.
+                    if let Some(end) = error.invalid_id_end.filter(|&end| !already_parsed(end)) {
+                        recovery_start = Some(offset + end);
+                        scan(end, NestedProbe::Partial);
+                    }
+                    continue;
+                }
+                _ if recovery_start.is_some() => continue,
                 Err(error) if error.scan_incomplete_prefix => {
-                    self.surface_nested_pickle_findings(
-                        probe,
-                        "raw",
-                        position + offset,
-                        NestedProbe::Partial,
-                    );
+                    scan(probe.len(), NestedProbe::Partial);
                     return;
                 }
                 Ok(None) | Err(_) => {}
@@ -9351,27 +9361,18 @@ impl<'a> ScanState<'a> {
                     || has_binary_pickle_prefix(probe)
                     || protocol0_global_or_inst_prefix_has_import_reference_lines(probe))
             {
-                let outcome = self.surface_nested_pickle_findings(
-                    probe,
-                    "raw",
-                    position + offset,
-                    NestedProbe::RawExecutionPrefix(remaining_len),
-                );
-                if probe[0] != b'P' || outcome.depth_limited || outcome.has_critical_finding {
+                let kind = NestedProbe::RawExecutionPrefix(remaining.len());
+                let outcome = scan(probe.len(), kind);
+                // Keep recovery under the same probe budget as the original prefix.
+                let Some(len) = outcome.parsed_prefix_len else {
                     return;
-                }
-                // A PERSID line starting in binary data (e.g. a ZIP end record)
-                // can swallow the start of a separate pickle. Keep the callback
-                // evidence and probe complete streams under the same budget.
-                // Never run another malformed-prefix scan over this suffix.
-                complete_only = true;
-                continue;
-            }
-            let candidate_truncated = remaining_len > max_bytes;
-            if candidate_truncated
-                && bounded_truncated_pickle_prefix_requires_fail_closed(&value[offset..], max_bytes)
+                };
+                parsed = offset..offset + len;
+                recovery_start = Some(offset);
+            } else if remaining.len() > max_bytes
+                && bounded_truncated_pickle_prefix_requires_fail_closed(remaining, max_bytes)
             {
-                self.record_oversized_nested_payload("raw", remaining_len, position + offset);
+                self.record_oversized_nested_payload("raw", remaining.len(), pos);
                 return;
             }
         }
@@ -9751,22 +9752,20 @@ impl<'a> ScanState<'a> {
     ) {
         let message = if probe.len() < remaining_len {
             RAW_NESTED_LIMIT_MESSAGE
-        } else if probe.starts_with(b"PK\x03\x04")
-            || probe.starts_with(b"PK\x01\x02")
-            || probe.starts_with(b"PK\x05\x06")
-        {
+        } else if matches!(
+            probe.get(..4),
+            Some(b"PK\x03\x04" | b"PK\x01\x02" | b"PK\x05\x06")
+        ) {
             "ZIP signature also starts a persistent ID in an incomplete nested pickle"
         } else {
             "Incomplete nested pickle contains an execution opcode"
         };
         let mut details = self.nested_payload_details("raw", remaining_len, true);
         details.push(("nested_has_execution_opcode", DetailValue::Bool(true)));
-        if !status.is_complete() {
-            details.push(text_field("nested_encoding", Some("raw")));
-            details.push(text_field("nested_status", Some(status.as_str())));
-        }
+        details.push(text_field("nested_encoding", Some("raw")));
+        details.push(text_field("nested_status", Some(status.as_str())));
         let mut finding = self.nested_payload_finding("raw", position, message, details);
-        finding.why = Some(if probe.first() == Some(&b'P') {
+        finding.why = Some(if probe.starts_with(b"P") {
             "If unpickled, these bytes can invoke a loader's persistent_load callback before parsing fails."
         } else {
             "A pickle loader can execute opcodes even if it cannot finish loading the stream."
@@ -10896,10 +10895,9 @@ impl<'a> ScanState<'a> {
             self.source, encoding, position
         );
         if self.nested_depth >= self.options.max_nested_depth {
-            self.record_incomplete_nested_scan(encoding, nested_source, NestedFailure::DepthLimit);
+            self.record_incomplete_nested_scan(encoding, nested_source, None, probe);
             return NestedSurfaceOutcome {
                 incomplete: true,
-                depth_limited: true,
                 ..NestedSurfaceOutcome::default()
             };
         }
@@ -10914,7 +10912,12 @@ impl<'a> ScanState<'a> {
             self.nested_depth + 1,
             Some(self.deadline),
         );
-        nested_scan.run_with_encoded_probe(matches!(encoding, "base64" | "hex" | "escaped_hex"));
+        let raw_prefix = matches!(probe, NestedProbe::RawExecutionPrefix(_));
+        let parent_recovers = raw_prefix && payload.starts_with(b"P");
+        let parsed = nested_scan.run_with_probe(encoding, parent_recovers);
+        if raw_prefix {
+            nested_scan.status.mark_inconclusive_if_complete();
+        }
         // Nested imports join the parent even when nested invocation rows do not.
         // Preserve their complete execution proof before moving any child fields.
         self.template_execution_may_be_unmodeled |= !nested_scan.template_execution_is_complete();
@@ -10922,6 +10925,7 @@ impl<'a> ScanState<'a> {
         let incomplete = !nested_scan.status.is_complete();
         let mut outcome = NestedSurfaceOutcome {
             incomplete,
+            parsed_prefix_len: parent_recovers.then_some(parsed),
             has_unclassified_execution: !incomplete
                 && nested_scan.findings.is_empty()
                 && !nested_scan_has_only_allowlisted_constructor_refs(&nested_scan),
@@ -10932,11 +10936,11 @@ impl<'a> ScanState<'a> {
             nested_scan.take_opcode_counts(),
         );
         self.merge_follow_on_import_references(
-            nested_scan.import_references,
+            std::mem::take(&mut nested_scan.import_references),
             nested_scan.import_references_truncated,
         );
 
-        for nested_finding in nested_scan.findings {
+        for nested_finding in std::mem::take(&mut nested_scan.findings) {
             if nested_finding.severity == "critical" {
                 outcome.has_critical_finding = true;
             }
@@ -10961,20 +10965,11 @@ impl<'a> ScanState<'a> {
             });
         }
 
-        if let NestedProbe::RawExecutionPrefix(size) = probe {
-            self.record_raw_execution_prefix(payload, position, size, nested_scan.status);
-        }
         if incomplete {
-            self.record_incomplete_nested_scan(
-                encoding,
-                nested_source,
-                NestedFailure::Partial {
-                    status: nested_scan.status,
-                    errors: nested_scan.errors,
-                    notices: nested_scan.notices,
-                    probe,
-                },
-            );
+            if let NestedProbe::RawExecutionPrefix(size) = probe {
+                self.record_raw_execution_prefix(payload, position, size, nested_scan.status);
+            }
+            self.record_incomplete_nested_scan(encoding, nested_source, Some(nested_scan), probe);
         }
         if complete_payload {
             self.record_complete_nested_payload(
@@ -10992,21 +10987,14 @@ impl<'a> ScanState<'a> {
         &mut self,
         encoding: &'static str,
         source: String,
-        failure: NestedFailure,
+        child: Option<Box<ScanState<'_>>>,
+        probe: NestedProbe,
     ) {
         self.status.mark_inconclusive_if_complete();
-        let depth_limited = matches!(failure, NestedFailure::DepthLimit);
-        let (status, errors, notices, finding_reason) = match failure {
-            NestedFailure::DepthLimit => (
-                ScanStatus::Inconclusive, Vec::new(), Vec::new(),
-                Some("Incomplete nested pickle analysis is treated as unsafe because depth-limited nested payloads can hide deserialization gadgets."),
-            ),
-            NestedFailure::Partial { status, errors, notices, probe } => (status, errors, notices,
-                // Raw execution prefixes already report a critical finding with the failure status.
-                (!matches!(probe, NestedProbe::RawExecutionPrefix(_))).then_some(
-                    "Incomplete nested pickle analysis is treated as unsafe because truncated or budget-limited nested payloads can hide deserialization gadgets.",
-                ),
-            ),
+        let depth_limited = child.is_none();
+        let (status, errors, notices) = match child {
+            Some(scan) => (scan.status, scan.errors, scan.notices),
+            None => (ScanStatus::Inconclusive, Vec::new(), Vec::new()),
         };
         let mut details = vec![
             text_field("nested_encoding", Some(encoding)),
@@ -11024,7 +11012,12 @@ impl<'a> ScanState<'a> {
         }
         details.push(("analysis_incomplete", DetailValue::Bool(true)));
         let message = "Nested pickle analysis did not complete";
-        if let Some(why) = finding_reason {
+        if depth_limited || !matches!(probe, NestedProbe::RawExecutionPrefix(_)) {
+            let why = if depth_limited {
+                "Incomplete nested pickle analysis is treated as unsafe because depth-limited nested payloads can hide deserialization gadgets."
+            } else {
+                "Incomplete nested pickle analysis is treated as unsafe because truncated or budget-limited nested payloads can hide deserialization gadgets."
+            };
             self.add_finding(Finding {
                 message: message.to_owned(),
                 severity: "critical",

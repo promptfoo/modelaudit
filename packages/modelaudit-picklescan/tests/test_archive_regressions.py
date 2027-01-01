@@ -562,13 +562,10 @@ def _timestamped_zip(second: int) -> bytes:
 @pytest.mark.parametrize("truncated", [False, True])
 def test_nested_zip_timestamp_can_terminate_persistent_id(truncated: bool) -> None:
     data = _timestamped_zip(20)
-    # LF in the DOS timestamp terminates a valid PERSID, even when the
-    # remaining ZIP bytes cannot be parsed as a complete pickle.
-    assert data[10] == 10
-    limit = len(data) - int(truncated)
+    assert data[10] == 10  # LF in the DOS timestamp terminates a valid PERSID.
     report = scan_bytes(
         pickle.dumps(b"x" * 65536 + data, protocol=4),
-        options=ScanOptions(max_nested_pickle_bytes=limit),
+        options=ScanOptions(max_nested_pickle_bytes=len(data) - int(truncated)),
         enrich_call_graph=False,
     )
     assert report.status is ScanStatus.INCONCLUSIVE
@@ -589,12 +586,9 @@ def test_nested_zip_timestamp_can_terminate_persistent_id(truncated: bool) -> No
 
 def test_nested_zip_end_record_cannot_hide_appended_pickle() -> None:
     data = b"x" * 65536 + _timestamped_zip(22)
-    safe = scan_bytes(pickle.dumps(data, protocol=4), enrich_call_graph=False)
-    assert safe.status is ScanStatus.COMPLETE
-    assert safe.verdict is SafetyVerdict.CLEAN
+    assert scan_bytes(pickle.dumps(data, protocol=4), enrich_call_graph=False).is_clean
 
     # The P in the end record consumes "cbuiltins" as part of its ID.
-    # The complete stream starting at that c must still be inspected.
     report = scan_bytes(pickle.dumps(data + _DANGEROUS, protocol=4), enrich_call_graph=False)
     assert report.status is ScanStatus.INCONCLUSIVE
     assert report.verdict is SafetyVerdict.MALICIOUS
@@ -604,6 +598,17 @@ def test_nested_zip_end_record_cannot_hide_appended_pickle() -> None:
         for f in report.findings
     )
     assert not any("byte limit" in f.message for f in report.findings)
+
+
+@pytest.mark.parametrize("prefix, calls", [(b"Pa\n!", 1), (b"Pa\n0.", 1), (b"Pa\n0.P", 1), (b"P" + _DANGEROUS, 2)])
+@pytest.mark.parametrize("tail", [_DANGEROUS, b"\x80\x04" + _DANGEROUS[:-1] + b"P\xff\n."])
+@pytest.mark.parametrize("trim", [0, 1])
+def test_nested_persistent_id_counts_each_call_once(prefix: bytes, calls: int, tail: bytes, trim: int) -> None:
+    data = prefix + tail
+    options = ScanOptions(max_nested_pickle_bytes=len(data) - trim)
+    report = scan_bytes(pickle.dumps(data, protocol=4), options=options, enrich_call_graph=False)
+    assert sum(f.rule_code == "DANGEROUS_CALL" for f in report.findings) == calls
+    assert report.metadata["nested_opcode_counts"]["REDUCE"] == calls
 
 
 def test_nested_zip_persistent_id_recovery_shares_probe_limit() -> None:
