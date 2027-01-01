@@ -519,11 +519,7 @@ def test_scan_safe_pickle_uses_rust_engine_and_preserves_integrity_metadata(tmp_
 
 def test_numpy_model_pickle_preserves_dangerous_globals(tmp_path: Path) -> None:
     np = pytest.importorskip("numpy")
-    model = {
-        "coef_": np.zeros((3, 4), dtype="float64"),
-        "intercept_": np.ones(3, dtype="float32"),
-        "classes_": np.array([0, 1, 2]),
-    }
+    model = {"coef_": np.zeros((3, 4)), "intercept_": np.ones(3, dtype="float32"), "classes_": np.arange(3)}
     path = tmp_path / "numpy_model.pkl"
     path.write_bytes(pickle.dumps(model, protocol=4))
     clean = scan_model_directory_or_file(str(path), cache_scan_results=False)
@@ -537,6 +533,15 @@ def test_numpy_model_pickle_preserves_dangerous_globals(tmp_path: Path) -> None:
         issue.severity == IssueSeverity.CRITICAL and issue.details.get("import_reference") == "builtins.eval"
         for issue in mixed.issues
     )
+
+
+@pytest.mark.parametrize("protocol", [2, 4])
+def test_numpy_object_array_does_not_merge_distinct_byte_keys(protocol: int) -> None:
+    np = pytest.importorskip("numpy")
+    # Dropping the first value would make the entire array look inert.
+    array = np.array([{b"a": list, b"b": None}], dtype=object)
+    report = picklescan_api.scan_bytes(pickle.dumps(array, protocol=protocol))
+    assert any(f.details.get("name") == "_reconstruct" for f in report.findings)
 
 
 def test_scan_directory_reports_operational_error_without_critical_issue(tmp_path: Path) -> None:
