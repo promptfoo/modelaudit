@@ -22,7 +22,7 @@ from pydantic import AnyUrl, BaseModel
 from modelaudit_picklescan import shared_source_sensitive_caches
 
 import modelaudit.core_results as core_results
-from modelaudit.finding_identity import preserve_finding_identity
+from modelaudit.finding_identity import DETAIL_FIELDS, preserve_finding_identity
 from modelaudit.integrations._sarif_identity_urls import (
     redact_cloud_error_for_display,
     redact_stream_error_for_display,
@@ -988,8 +988,8 @@ def _preserve_scan_result_identity(scan_result: ScanResult, producer: str, sourc
         }
         details = {
             name: normalized(value)
-            for name in ("evidence_fingerprint", "zip_entry_id", "zip_entry", "check_consolidation_key")
-            if isinstance(value := record.details.get(name), str)
+            for name, value in record.details.items()
+            if name in DETAIL_FIELDS and isinstance(value, str)
         }
         if details:
             fields["details"] = details

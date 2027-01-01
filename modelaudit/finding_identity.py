@@ -4,7 +4,9 @@ from collections.abc import Mapping
 from typing import Any
 
 _FIELDS = frozenset({"message", "location", "type", "rule_code", "name"})
-_DETAIL_FIELDS = frozenset({"evidence_fingerprint", "zip_entry_id", "zip_entry", "check_consolidation_key"})
+DETAIL_FIELDS = frozenset(
+    {"evidence_fingerprint", "zip_entry_id", "zip_entry", "check_consolidation_key", "archive_source", "pickle_source"}
+)
 
 
 def post_budget_global_key(details: dict[str, Any]) -> tuple[str, str, bool, int] | None:
@@ -61,7 +63,7 @@ def finding_identity(record: Any) -> Any:
         original = record.get("details", {}) if mapping else record.details
         updates["details"] = {
             **(original if isinstance(original, dict) else {}),
-            **{name: value for name, value in details.items() if name in _DETAIL_FIELDS and isinstance(value, str)},
+            **{name: value for name, value in details.items() if name in DETAIL_FIELDS and isinstance(value, str)},
         }
     return {**record, **updates} if mapping else record.model_copy(update=updates)
 

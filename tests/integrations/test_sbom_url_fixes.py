@@ -4,6 +4,7 @@ This module tests the fix for FileNotFoundError when generating SBOMs for conten
 downloaded from URLs (HuggingFace, cloud storage, etc.).
 """
 
+import gzip
 import hashlib
 import io
 import json
@@ -33,7 +34,7 @@ from modelaudit.models import (
     create_initial_audit_result,
 )
 from modelaudit.scanners.base import Issue, IssueSeverity
-from tests.helpers.file_creators import create_malicious_pickle
+from tests.helpers.file_creators import create_malicious_pickle, create_mock_pytorch_zip
 from tests.helpers.file_creators import (
     write_hf_cachedir_tag as _write_hf_cachedir_tag,
 )
@@ -1128,21 +1129,28 @@ def test_sbom_scores_findings_located_inside_the_file(tmp_path: Path, legacy: bo
     assert finding.location == f"{malicious} (pos 28)"
     assert _sbom_property_values([str(malicious)], scanned, legacy, "risk_score") == {str(malicious): "5"}
 
-    sibling = tmp_path / "malicious.pkl (pos 28)"
-    sibling.write_bytes(b"benign")
-    assert _sbom_property_values([str(tmp_path)], scanned, legacy, "risk_score") == {
-        str(malicious): "5",
-        str(sibling): "0",
-    }
+    signed = "https://bucket.s3.amazonaws.com/model.pkl?token=synthetic"
+    scanned = _scan_sbom_stream(malicious.read_bytes(), signed)
+    scores = {signed: "5", "https://bucket.s3.amazonaws.com/model.pkl (pos 28)": "0"}
+    assert _sbom_property_values(list(scores), scanned, legacy, "risk_score") == scores
 
     bundle = tmp_path / "bundle.zip"
     with zipfile.ZipFile(bundle, "w") as z:
         z.write(malicious, "weights.pkl")
         z.writestr("entry.py", "eval('1+1')")
-    scanned = scan_model_directory_or_file(str(bundle), cache_enabled=False)
-    # An inventory may contain a literal filename matching the ZIP member location.
-    scores = {str(bundle): "7", f"{bundle}:weights.pkl": "0", f"{bundle}:entry.py": "0"}
-    assert _sbom_property_values(list(scores), scanned, legacy, "risk_score") == scores
+    checkpoint = create_mock_pytorch_zip(tmp_path / "m.pt", malicious=True)
+    Path(finding.location).write_bytes(b"benign")
+    scanned = scan_model_directory_or_file(str(tmp_path), cache_enabled=False)
+    # Include literal ZIP member locations without creating filenames containing colons on Windows.
+    members = {f"{bundle}:weights.pkl": "0", f"{bundle}:entry.py": "0", f"{checkpoint}:data.pkl": "0"}
+    scores = {str(malicious): "5", finding.location: "0", str(bundle): "7", str(checkpoint): "5", **members}
+    assert _sbom_property_values([str(tmp_path), *members], scanned, legacy, "risk_score") == scores
+
+    wrapped = tmp_path / "bundle.zip.gz"
+    wrapped.write_bytes(gzip.compress(bundle.read_bytes()))
+    scanned = scan_model_directory_or_file(str(wrapped), cache_enabled=False)
+    sources = {i.details["archive_source"] for i in scanned.issues if "archive_source" in i.details}
+    assert sources == {f"{wrapped} -> bundle.zip"}
 
     # The names of other files can start with the name of this one.
     archive, bare, other = "s3://example/a.zip", "s3://example/model", "s3://example/model (1).pkl"
@@ -1159,46 +1167,25 @@ def test_sbom_scores_findings_located_inside_the_file(tmp_path: Path, legacy: bo
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_sbom_disambiguates_identical_display_locations_per_finding(legacy: bool) -> None:
-    source, unrelated = "s3://example/model.pkl", "s3://example/other.pkl"
-    sibling = f"{source} (pos 28)"
-    result = _scan_result(
-        issues=[
-            Issue(
-                message="position",
-                location=sibling,
-                severity=IssueSeverity.CRITICAL,
-                details={"pickle_source": source, "archive_source": unrelated},
-            ),
-            Issue(message="literal", location=sibling, severity=IssueSeverity.WARNING),
-            Issue(
-                message="stale source",
-                location=sibling,
-                severity=IssueSeverity.INFO,
-                details={"pickle_source": unrelated},
-            ),
-        ],
-    )
-    assert _sbom_property_values([source, sibling, unrelated], result, legacy, "risk_score") == {
-        source: "5",
-        sibling: "3",
-        unrelated: "0",
-    }
-
-
-@pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("suffix", [" (copy)", ":member.pkl"])
 def test_sbom_scores_only_the_most_specific_source(legacy: bool, suffix: str) -> None:
     source = "s3://example/model.pkl"
     other = source + suffix
-    result = _scan_result(
-        issues=[
-            Issue(message="exact", location=other, severity=IssueSeverity.CRITICAL),
-            Issue(message="position", location=other + " (pos 3)", severity=IssueSeverity.WARNING),
-            Issue(message="original", location=source + " (pos 7)", severity=IssueSeverity.INFO),
+    unrelated = "s3://example/other.pkl"
+    # Each finding has its own source even if the displayed locations are identical.
+    issues = [
+        Issue(message="test", location=location, severity=severity, details=details)
+        for location, severity, details in [
+            (other, IssueSeverity.CRITICAL, {}),
+            (other + " (pos 3)", IssueSeverity.WARNING, {}),
+            (source + " (pos 7)", IssueSeverity.INFO, {}),
+            (other, IssueSeverity.CRITICAL, {"archive_source": unrelated, "pickle_source": source}),
+            (other, IssueSeverity.INFO, {"archive_source": source, "pickle_source": other}),
+            (other, IssueSeverity.INFO, {"pickle_source": unrelated}),
         ]
-    )
-    assert _sbom_property_values([source, other], result, legacy, "risk_score") == {source: "1", other: "7"}
+    ]
+    scores = {source: "7", other: "8", unrelated: "0"}
+    assert _sbom_property_values(list(scores), _scan_result(issues=issues), legacy, "risk_score") == scores
 
 
 @pytest.mark.parametrize("legacy", [False, True])
