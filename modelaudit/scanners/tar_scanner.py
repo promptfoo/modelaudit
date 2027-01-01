@@ -30,7 +30,7 @@ from ..utils.file.detection import (
 )
 from ..utils.helpers.assets import asset_from_scan_result
 from ..utils.tokenizer_audit import tokenizer_audit_scope
-from ._archive_config import EXECUTABLE_ARCHIVE_MEMBER_PATH_CONFIG_KEY, get_archive_depth
+from ._archive_config import EXECUTABLE_ARCHIVE_MEMBER_PATH_CONFIG_KEY, archive_member_config, get_archive_depth
 from ._archive_locations import DEFAULT_CRITICAL_SYSTEM_PATHS, rewrite_nested_member
 from ._archive_outcomes import mark_archive_scan_incomplete, member_scan_incomplete
 from ._archive_scanner import ARCHIVE_MEMBER_COPY_CHUNK_BYTES, BaseArchiveScanner
@@ -2044,14 +2044,12 @@ class TarScanner(BaseArchiveScanner):
                                     ):
                                         scan_complete = False
 
-                            nested_config = dict(self.config)
+                            nested_config = archive_member_config(self.config, tmp_path, name, depth)
                             nested_config.pop(TAR_SECURITY_ONLY_NESTED_MEMBER_ENTRIES_CONFIG_KEY, None)
                             nested_config.pop(TAR_SKIP_REACHABLE_NEMO_CONFIG_SCAN_KEY, None)
                             nested_config.pop(TAR_SOURCE_SIZE_LIMIT_CONFIG_KEY, None)
                             if not nested_tar and member.mode & 0o111:
                                 nested_config[EXECUTABLE_ARCHIVE_MEMBER_PATH_CONFIG_KEY] = tmp_path
-                            nested_config["cache_enabled"] = False
-                            nested_config["_archive_depth"] = depth + 1
                             file_result = self._scan_nested_archive_entry(tmp_path, nested_config)
                             rewrite_nested_member(file_result, tmp_path, path, name, entry_key="tar_entry")
                             if member_scan_incomplete(file_result):

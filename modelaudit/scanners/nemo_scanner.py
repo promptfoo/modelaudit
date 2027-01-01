@@ -25,8 +25,8 @@ from ..core_results import (
 )
 from ..utils import is_absolute_archive_path, sanitize_archive_path
 from ..utils.file.detection import is_nemo_archive
-from ._archive_config import get_archive_depth
-from ._archive_locations import rewrite_extracted_member_location
+from ._archive_config import archive_member_config, get_archive_depth
+from ._archive_locations import rewrite_extracted_member
 from ._archive_outcomes import mark_archive_scan_incomplete
 from ._evidence_redaction import redact_evidence_string
 from .archive_member_security import (
@@ -2574,10 +2574,10 @@ class NemoScanner(BaseScanner):
             return
 
         try:
-            nested_config = dict(self.config)
+            nested_config = archive_member_config(
+                self.config, extracted_path, entry_name, get_archive_depth(self.config)
+            )
             nested_config.pop(TAR_SOURCE_SIZE_LIMIT_CONFIG_KEY, None)
-            nested_config["_archive_depth"] = get_archive_depth(self.config) + 1
-            nested_config["cache_enabled"] = False
             # References can point to arbitrary artifacts and require content-based dispatch.
             if reference is not None:
                 from .archive_dispatch import scan_nested_file
@@ -2689,22 +2689,12 @@ class NemoScanner(BaseScanner):
                 check.severity not in actionable_severities and not is_operational_diagnostic
             ):
                 continue
-            check.location = rewrite_extracted_member_location(
-                check.location,
-                extracted_path,
-                archive_location,
-                preserve_non_delimited_suffix=False,
-            )
+            rewrite_extracted_member(check, extracted_path, archive_location, preserve_non_delimited_suffix=False)
             result.checks.append(check)
         for issue in nested_result.issues:
             if issue.severity not in actionable_severities:
                 continue
-            issue.location = rewrite_extracted_member_location(
-                issue.location,
-                extracted_path,
-                archive_location,
-                preserve_non_delimited_suffix=False,
-            )
+            rewrite_extracted_member(issue, extracted_path, archive_location, preserve_non_delimited_suffix=False)
             result.issues.append(issue)
 
     @classmethod
