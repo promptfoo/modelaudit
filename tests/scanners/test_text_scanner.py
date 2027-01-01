@@ -1017,6 +1017,21 @@ def test_text_scanner_tokenizer_readme_basic_links_not_basic_auth_secret(tmp_pat
     )
 
 
+def test_provider_credentials_in_readme_keep_their_rule_codes(tmp_path: Path) -> None:
+    token = "hf_" + "aB3dE6gH9k" * 3 + "Lm4N"
+    key = "sk-proj-" + "aB3dE6gH9k-Lm4N_mP1sT2uVwX0yZ5Qr" * 2
+    path = tmp_path / "README.md"
+    path.write_text(f"Access: {token}\nProject: {key}\n", encoding="utf-8")
+
+    result = TextScanner().scan(str(path))
+
+    checks = _failed_checks(result, "Embedded Secrets Detection")
+    assert {(c.details["redacted_value"], c.rule_code, c.severity) for c in checks} == {
+        (token, "S708", IssueSeverity.CRITICAL),
+        (key, "S701", IssueSeverity.CRITICAL),
+    }
+
+
 def test_text_scanner_detects_valid_authorization_basic_credentials(tmp_path: Path) -> None:
     text_path = tmp_path / "headers.txt"
     text_path.write_text("Authorization: Basic dXNlcjpwYXNz\n", encoding="utf-8")

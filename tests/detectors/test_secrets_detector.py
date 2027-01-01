@@ -129,16 +129,72 @@ class TestSecretsDetector:
             "Hugging Face Token"
         ]
 
-    @pytest.mark.parametrize("protocol", [2, 4])
+    @pytest.mark.parametrize("protocol", [0, 1, 2, 4, 5])
     @pytest.mark.parametrize("payload", [{"credential": "{token}"}, {"hf_token": "{token}", "format": "v1"}])
     def test_detect_hugging_face_tokens_in_pickle_bytes(self, payload: dict[str, str], protocol: int) -> None:
-        # A pickle opcode letter follows the string once the non-UTF-8 framing bytes are dropped.
+        # Pickle framing may put an alphanumeric opcode on either side of the literal.
         token = "hf_" + "aB3dE6gH9k" * 3 + "Lm4N"
         data = pickle.dumps({key: value.format(token=token) for key, value in payload.items()}, protocol=protocol)
 
         findings = [f for f in SecretsDetector().scan_bytes(data) if f["secret_type"] == "Hugging Face Token"]
 
-        assert [finding["redacted_value"] for finding in findings] == [token]
+        assert [(f["redacted_value"], f["position"]) for f in findings] == [(token, data.index(token.encode()))]
+
+    @pytest.mark.parametrize("protocol", [1, 2, 4, 5])
+    @pytest.mark.parametrize("length", [33, 35])
+    def test_pickle_framing_cannot_complete_or_shorten_hf_token(self, protocol: int, length: int) -> None:
+        token = "hf_" + ("aB3dE6gH9k" * 4)[:length]
+        data = pickle.dumps({"credential": token}, protocol=protocol)
+        assert not [f for f in SecretsDetector().scan_bytes(data) if f.get("secret_type") == "Hugging Face Token"]
+
+    def test_base64_window_cannot_join_or_truncate_hf_tokens(self) -> None:
+        token = b"hf_" + b"aB3dE6gH9k" * 3 + b"Lm4N"
+        complete = b"field_name=" + token
+        split = b"bin=" + token[:20] + b"\xff" + token[20:] + b"; end!"
+        inside_word = b"x" * 24 + token + b";recipient context"
+        for value, valid in (
+            (complete, True),
+            (complete + b"\nnext", True),
+            (complete + b"777", False),
+            (split, False),
+            (inside_word, False),
+        ):
+            findings = SecretsDetector().scan_bytes(base64.b64encode(value))
+            matches = [f["redacted_value"] for f in findings if f.get("secret_type") == "Hugging Face Token"]
+            assert matches == ([token.decode()] if valid else [])
+
+    @pytest.mark.parametrize("protocol", [3, 4, 5])
+    def test_binary_credentials_in_concatenated_pickles(self, protocol: int) -> None:
+        token = b"hf_" + b"aB3dE6gH9k" * 3 + b"Lm4N"
+        key = b"sk-proj-" + b"aB3dE6gH9k-Lm4N_mP1sT2uVwX0yZ5Qr" * 2
+        data = pickle.dumps({"short": token[:-1]}, protocol=protocol) + pickle.dumps([token, key], protocol=protocol)
+        findings = SecretsDetector().scan_bytes(data)
+        assert sorted((f["position"], f["redacted_value"]) for f in findings) == [
+            (data.index(token), token.decode()),
+            (data.index(key), key.decode()),
+        ]
+
+    def test_text_bytes_starting_with_pickle_opcode_preserve_tokens(self) -> None:
+        token = b"hf_" + b"aB3dE6gH9k" * 3 + b"Lm4N"
+        # Reading "Co" as SHORT_BINBYTES would put a boundary inside the token.
+        text = b"Copyright".ljust(90) + token + b"\n"
+        [finding] = SecretsDetector().scan_bytes(text)
+        assert finding["redacted_value"] == token.decode()
+
+    def test_binary_token_requires_contiguous_bytes(self) -> None:
+        token = b"hf_" + b"aB3dE6gH9k" * 3 + b"Lm4N"
+        detector = SecretsDetector()
+        assert not detector.scan_bytes(token[:10] + b"\xff" + token[10:])
+        assert not SecretsDetector(complete_input=False).scan_bytes(b"\xff" + token)
+        [finding] = detector.scan_bytes(b"\xff" + token + b"\xff", context=token.decode())
+        assert finding["context"] == f"{token.decode()} pos:1"
+
+    @pytest.mark.parametrize("protocol", [1, 2, 4, 5])
+    def test_pickle_project_key_excludes_opcodes(self, protocol: int) -> None:
+        key = "sk-proj-" + (string.ascii_letters + string.digits + "-_") * 2 + string.ascii_letters[:28]
+        data = pickle.dumps({"credential": key}, protocol=protocol)
+        findings = [f for f in SecretsDetector().scan_bytes(data) if f.get("secret_type") == "OpenAI Project Key"]
+        assert [(f["redacted_value"], f["position"]) for f in findings] == [(key, data.index(key.encode()))]
 
     @pytest.mark.parametrize(
         "text",
@@ -1479,8 +1535,8 @@ class TestSecretsDetector:
         assert any("OpenAI" in f["secret_type"] for f in findings)
         assert any("MongoDB" in f["secret_type"] for f in findings)
 
-    def test_scan_dict_redacts_secret_keys_from_context(self) -> None:
-        """Keep normalized contexts stable for suppression and finding grouping."""
+    def test_scan_dict_preserves_secret_keys_in_context(self) -> None:
+        """Detector patterns must not rewrite raw local finding locations."""
         detector = SecretsDetector()
         raw_key = "sk-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ12"
         nested_password = "super_secret_password_123"
@@ -1492,8 +1548,7 @@ class TestSecretsDetector:
         serialized = json.dumps(findings, sort_keys=True)
         assert raw_key in serialized
         assert nested_password in serialized
-        assert all(raw_key not in finding["context"] for finding in findings)
-        assert "<redacted-secret>" in serialized
+        assert all(raw_key in finding["context"] for finding in findings)
 
     def test_scan_dict_preserves_secret_values_in_serialized_findings(self) -> None:
         """Detected secret values are retained in the legacy output field."""
