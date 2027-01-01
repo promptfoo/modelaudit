@@ -188,7 +188,7 @@ def get_secret_rule_code(secret_type: str) -> str | None:
     """Get rule code for secrets/credentials."""
     secret_lower = secret_type.lower()
 
-    if "api" in secret_lower and "key" in secret_lower:
+    if secret_lower == "openai project key" or ("api" in secret_lower and "key" in secret_lower):
         return _rule("S701")
     elif "password" in secret_lower or "passwd" in secret_lower or "basic auth" in secret_lower:
         return _rule("S702")
@@ -204,7 +204,7 @@ def get_secret_rule_code(secret_type: str) -> str | None:
         return _rule("S706")
     elif "jwt" in secret_lower or "bearer" in secret_lower:
         return _rule("S707")
-    elif "oauth" in secret_lower or "access_token" in secret_lower:
+    elif secret_lower == "hugging face token" or "oauth" in secret_lower or "access_token" in secret_lower:
         return _rule("S708")
     elif "webhook" in secret_lower:
         return _rule("S709")

@@ -2,12 +2,16 @@
 
 import pickletools
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from io import BytesIO
+from typing import Literal
 
 from modelaudit.utils.file.detection import (
     _ONNX_MODEL_FIELD_WIRE_TYPES,
+    _PICKLE_OPCODE_BY_BYTE,
     _looks_like_onnx_graph_proto_stream,
+    _pickle_opcode_argument_end,
     _read_proto_varint,
     _skip_proto_value,
 )
@@ -50,8 +54,6 @@ def _add_items(target: _PickleValue, values: list[_PickleValue]) -> None:
         for value in values:
             _escape(value)
     elif target.kind == "dict":
-        if len(values) % 2:
-            raise ValueError("Incomplete dictionary entry")
         for key, value in zip(values[::2], values[1::2], strict=True):
             _escape(key)
             key_name = key.text.lower() if key.text is not None and key.text.isascii() else None
@@ -76,10 +78,58 @@ class _DatasetPickleStream(BytesIO):
         return line
 
 
-def _pickle_structure(data: bytes, *, literal_only: bool = False) -> tuple[_PickleValue, list[_PickleValue]] | None:
+def pickle_literal_spans(data: bytes, prefixes: tuple[bytes, ...]) -> Iterator[tuple[int, int, bool]]:
+    """Yield literal bounds and whether the operand uses protocol 0 escapes."""
+    headers = {**_STRING_HEADERS, "SHORT_BINBYTES": 2, "BINBYTES": 5, "BINBYTES8": 9, "BYTEARRAY8": 9}
+    sample = data[:_MAX_PICKLE_BYTES]
+    stream = BytesIO(sample)
+    segment = position = 0
+    framed = False
+    while position < len(sample):
+        if position == segment:
+            # Standard protocol 0/1 lists and dicts also have a distinctive
+            # opening memo write. Their last visible literal may precede STOP.
+            framed = sample.startswith(
+                (b"\x80\x02", b"\x80\x03", b"\x80\x04", b"\x80\x05", b"(lp0\n", b"(dp0\n", b"]q\x00", b"}q\x00"),
+                position,
+            )
+        opcode = _PICKLE_OPCODE_BY_BYTE.get(sample[position])
+        if opcode is None:
+            return
+        end, _, _ = _pickle_opcode_argument_end(
+            stream, sample, opcode, position + 1, len(sample), remaining_line_probe_bytes=len(sample) - position - 1
+        )
+        if end is None:
+            return
+        if opcode.name == "STOP":
+            # Headerless text (e.g. "Copyright") can look like opcodes. Only
+            # trust a complete protocol 0/1 pickle, one segment at a time.
+            if not framed and any(sample.find(prefix, segment, end) >= 0 for prefix in prefixes):
+                structure = _pickle_structure(sample[segment:end], mode="framing")
+                for value in structure[1] if structure else ():
+                    if value.span is None:
+                        continue
+                    start, stop = value.span
+                    # Only STRING and UNICODE end at quotes or newlines in a valid pickle.
+                    yield segment + start, segment + stop, sample[segment + stop] in b"\n'\""
+            segment = end
+        elif framed:
+            if opcode.name in headers:
+                yield position + headers[opcode.name], end, False
+            elif opcode.name == "UNICODE":
+                yield position + 1, end - 1, True
+            elif opcode.name == "STRING" and end >= position + 4:
+                yield position + 2, end - 2, True
+        position = end
+
+
+def _pickle_structure(
+    data: bytes, *, mode: Literal["metadata", "dataset", "framing"] = "metadata"
+) -> tuple[_PickleValue, list[_PickleValue]] | None:
     """Inspect stack and memo references without importing or constructing serialized objects."""
     if len(data) > _MAX_PICKLE_BYTES:
         return None
+    literal_only = mode == "dataset"
     max_ops = _MAX_DATASET_PICKLE_OPS if literal_only else _MAX_PICKLE_OPS
     stack: list[_PickleValue] = []
     memo: dict[int, _PickleValue] = {}
@@ -91,9 +141,12 @@ def _pickle_structure(data: bytes, *, literal_only: bool = False) -> tuple[_Pick
     frame_end: int | None = None
 
     def add_items(target: _PickleValue, values: list[_PickleValue]) -> None:
+        if target.kind == "dict" and len(values) % 2:
+            raise ValueError("Incomplete dictionary entry")
+        # Framing needs stack validity, not repeated classification of memoized strings.
         if literal_only:
             target.children.extend(values)
-        else:
+        elif mode == "metadata":
             _add_items(target, values)
 
     def take(count: int) -> list[_PickleValue]:
@@ -188,8 +241,9 @@ def _pickle_structure(data: bytes, *, literal_only: bool = False) -> tuple[_Pick
                 else:
                     consumed = take(len(opcode.stack_before))
                 # Calls, BUILD, persistent IDs and discarded objects provide no passive ownership proof.
-                for value in consumed:
-                    _escape(value)
+                if mode == "metadata":
+                    for value in consumed:
+                        _escape(value)
                 stack.extend(_PickleValue() for _ in opcode.stack_after)
     except (ValueError, IndexError, KeyError, UnicodeError, OverflowError):
         # Incomplete or invalid serialization cannot prove passive ownership.
@@ -212,7 +266,7 @@ def has_pickled_training_rows(data: bytes) -> bool:
     """Recognize a complete primitive record sequence with training-example columns."""
     if not data.startswith((b"\x80", b"]", b"(")):
         return False
-    structure = _pickle_structure(data, literal_only=True)
+    structure = _pickle_structure(data, mode="dataset")
     if structure is None:
         return False
     root, _ = structure

@@ -300,6 +300,7 @@ _SECRET_SCAN_SEEDS: tuple[bytes, ...] = (
     b"ghp_",
     b"ghs_",
     b"glpat-",
+    b"hf_",
     b"hooks.slack.com",
     b"mailgun",
     b"mongodb+srv://",
@@ -3235,23 +3236,11 @@ class PickleScanner(BaseScanner):
             _EXPENSIVE_RAW_SCAN_SEEDS,
         )
 
-    def _read_root_raw_scan_window_from_stream(self, file_obj: BinaryIO, file_size: int | None) -> bytes:
-        parsed_limit = self._root_raw_scan_limit()
-        if parsed_limit <= 0:
-            return b""
-
-        read_size = parsed_limit if file_size is None else min(max(file_size, 0), parsed_limit)
-        if read_size <= 0:
-            return b""
-
-        if not _stream_is_seekable(file_obj):
-            return b""
-        start_position = file_obj.tell()
-        data = self._read_stream_bytes(file_obj, read_size)
-        file_obj.seek(start_position)
-        return data
-
     def _read_stream_bytes(self, file_obj: BinaryIO, read_size: int) -> bytes:
+        return self._read_stream_window(file_obj, read_size)[0]
+
+    def _read_stream_window(self, file_obj: BinaryIO, read_size: int) -> tuple[bytes, bool]:
+        """Return bounded bytes and whether a read actually reached EOF."""
         remaining = max(read_size, 0)
         chunks: list[bytes] = []
         while remaining > 0:
@@ -3260,10 +3249,11 @@ class PickleScanner(BaseScanner):
                 break
             chunk = file_obj.read(min(_RAW_READ_CHUNK_BYTES, remaining))
             if not chunk:
-                break
+                # A nonblocking read can return None without reaching EOF.
+                return b"".join(chunks), chunk == b""
             chunks.append(chunk)
             remaining -= len(chunk)
-        return b"".join(chunks)
+        return b"".join(chunks), False
 
     def _read_stream_payload_for_root(
         self,
@@ -3285,9 +3275,8 @@ class PickleScanner(BaseScanner):
 
         read_limit = max(limit, 0)
         target = read_limit if file_size is None else max(0, min(file_size, read_limit))
-        payload = initial_payload
-        if target > len(payload):
-            payload += self._read_stream_bytes(file_obj, target - len(payload))
+        chunk, reached_eof = self._read_stream_window(file_obj, target - len(initial_payload))
+        payload = initial_payload + chunk
         # A zero target is a disabled read. Otherwise the full budget does
         # not establish EOF when the caller supplied no length.
         return _RootStreamPayloadRead(
@@ -3295,7 +3284,7 @@ class PickleScanner(BaseScanner):
             truncated=0 < target <= len(payload) and (file_size is None or file_size > target),
             read_limit=read_limit,
             requested_bytes=target,
-            short_read=file_size is not None and len(payload) < target,
+            short_read=len(payload) < target and (file_size is not None or not reached_eof),
         )
 
     @staticmethod
@@ -3366,7 +3355,7 @@ class PickleScanner(BaseScanner):
                 read_size = _RAW_READ_CHUNK_BYTES if remaining is None else min(_RAW_READ_CHUNK_BYTES, remaining)
                 chunk = file_obj.read(read_size)
                 if not chunk:
-                    hash_complete = True
+                    hash_complete = chunk == b""
                     break
                 hasher.update(chunk)
                 bytes_hashed += len(chunk)
@@ -3440,7 +3429,7 @@ class PickleScanner(BaseScanner):
         result.add_check(
             name="Pickle Stream Read",
             passed=False,
-            message="Known-size non-seekable pickle stream ended before declared bytes were available",
+            message="Non-seekable pickle stream read stopped before the declared length or EOF",
             severity=IssueSeverity.WARNING,
             location=source,
             details={
@@ -3463,6 +3452,7 @@ class PickleScanner(BaseScanner):
         source: str,
         *,
         position_offset: int = 0,
+        end_offset: int | None = None,
     ) -> None:
         """Run non-pickle-specific ModelAudit detectors over a bounded raw window."""
         skip_expensive_detectors = self._should_skip_expensive_raw_detectors(result, data)
@@ -3541,7 +3531,9 @@ class PickleScanner(BaseScanner):
             _SECRET_SCAN_SEEDS,
             expensive_present_bytes,
         ) or _has_alnum_secret_shape(expensive_data, expensive_lower, expensive_present_bytes):
-            self.check_for_embedded_secrets(expensive_data, result, source)
+            self.check_for_embedded_secrets(
+                expensive_data, result, source, complete_input=position_offset + len(expensive_data) == end_offset
+            )
         else:
             result.metadata["pickle_secrets_raw_detector_skipped"] = True
 
@@ -4407,6 +4399,7 @@ class PickleScanner(BaseScanner):
                 return self._io_failure(self._create_result(), source, error, "stream_position_failed")
 
             control_probe_size = self._legacy_pytorch_control_probe_size(standalone_size)
+            complete_payload = None
             if deferred_size_check is None:
                 result = self._scan_standalone_stream(
                     file_obj,
@@ -4425,7 +4418,12 @@ class PickleScanner(BaseScanner):
                 except (AttributeError, OSError, ValueError) as error:
                     return self._io_failure(result, source, error, "stream_rewind_failed")
                 try:
-                    raw_data = self._read_root_raw_scan_window_from_stream(file_obj, standalone_size)
+                    raw_limit = self._root_raw_scan_limit()
+                    if standalone_size is not None:
+                        raw_limit = min(raw_limit, standalone_size)
+                    raw_data, reached_eof = self._read_stream_window(file_obj, raw_limit)
+                    if standalone_size is None and reached_eof:
+                        complete_payload = raw_data
                 except (AttributeError, OSError, ValueError) as error:
                     return self._io_failure(result, source, error, "stream_raw_read_failed")
             else:
@@ -4443,7 +4441,7 @@ class PickleScanner(BaseScanner):
                     return deferred_size_check
                 raw_data = b""
 
-            if deferred_size_check is None and len(raw_data) >= control_probe_size:
+            if complete_payload is not None or (deferred_size_check is None and len(raw_data) >= control_probe_size):
                 control_probe = raw_data[:control_probe_size]
             else:
                 try:
@@ -4529,7 +4527,9 @@ class PickleScanner(BaseScanner):
                     control_probe,
                     position_offset=start_position,
                 )
-            if deferred_size_check is not None and legacy_layout is not None:
+            if complete_payload is not None:
+                self._add_payload_integrity_check(complete_payload, result, source, hash_complete=True)
+            elif deferred_size_check is not None and legacy_layout is not None:
                 self._add_payload_integrity_check(raw_data, result, source, hash_complete=False)
             else:
                 self._add_seekable_stream_integrity_check(file_obj, result, source, start_position, standalone_size)
@@ -4663,10 +4663,13 @@ class PickleScanner(BaseScanner):
             raw_position_offset = 0
         base_success = result.success
         # Keep detector calls at the same depth for recursion-limited embedded Python analysis.
-        self._run_root_raw_detectors(raw_data, result, source, position_offset=raw_position_offset)
+        end = None if standalone_size is None else raw_position_offset + standalone_size
+        if end is None and result.metadata.get(FILE_HASHES_COMPLETE_METADATA_KEY):
+            end = raw_position_offset + result.metadata[FILE_HASHES_BYTES_HASHED_METADATA_KEY]
+        self._run_root_raw_detectors(raw_data, result, source, position_offset=raw_position_offset, end_offset=end)
         if suffix_raw_data and storage_end is not None:
             self._run_root_raw_detectors(
-                suffix_raw_data, result, source, position_offset=raw_position_offset + storage_end
+                suffix_raw_data, result, source, position_offset=raw_position_offset + storage_end, end_offset=end
             )
         if allow_binary_tail_scan and stream_is_seekable and start_position is not None:
             self._scan_seekable_stream_binary_tail_if_needed(file_obj, start_position, standalone_size, result, source)
@@ -4797,9 +4800,11 @@ class PickleScanner(BaseScanner):
                     legacy_control_incomplete = True
                 detector_data = raw_data
             result.merge(scan_result)
-            self._run_root_raw_detectors(detector_data, result, path)
+            self._run_root_raw_detectors(detector_data, result, path, end_offset=file_size)
             if suffix_raw_data and storage_end is not None:
-                self._run_root_raw_detectors(suffix_raw_data, result, path, position_offset=storage_end)
+                self._run_root_raw_detectors(
+                    suffix_raw_data, result, path, position_offset=storage_end, end_offset=file_size
+                )
             if (legacy_layout is None and not legacy_control_incomplete) or storage_end is not None:
                 self._scan_file_binary_tail_if_needed(path, file_size, result)
         except OSError as error:
