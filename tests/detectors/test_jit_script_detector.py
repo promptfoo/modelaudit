@@ -13,16 +13,32 @@ from modelaudit.detectors import jit_script as jit_script_module
 from modelaudit.detectors.jit_script import JITScriptDetector, detect_jit_script_risks
 
 _PRIORITY_USAGE_STRESS_LINES = 10
-_GLOBAL_GETTER = "cb=eval\nclass Box:\n @property\n def child(self):return cb\n"
-_LIST_DESCRIPTOR = (
-    "class Descriptor:\n    def __init__(self, fn): pass\n    def __get__(self, obj, cls): return [len]\n"
+_UNRESOLVED_PROPERTY = {"jit_unresolved_property"}
+_CALLBACK_PAIRS = (("eval", "len"), ("len", "eval"))
+_SCALAR_DESCRIPTOR = (
+    "class Descriptor:\n    def __init__(self, fn): pass\n    def __get__(self, obj, cls): return len\n"
 )
-_SLOT_GETTER = (
-    "class Box:\n"
-    "    def __init__(self, slots): self.slots = slots\n"
-    "    @property\n"
-    "    def child(self): return self.slots[0]\n"
-)
+_LIST_DESCRIPTOR = _SCALAR_DESCRIPTOR.replace("return len", "return [len]")
+
+
+def _box_getter(result: str, decorator: str = "property", *, name: str = "Box") -> str:
+    return f"class {name}:\n @{decorator}\n def child(self):return {result}\n"
+
+
+_GLOBAL_GETTER = "cb=eval\n" + _box_getter("cb")
+_HOLDER_GETTER = "class Holder: cb=eval\nh=Holder()\n" + _box_getter("h.cb")
+_NAMESPACE_WRITER = _GLOBAL_GETTER + "def change(_,ns):ns['cb']=VALUE\ncb=len;ns=globals()\n"
+_SLOT_INIT = "class Box:\n    def __init__(self, slots): self.slots = slots\n"
+_SLOT_GETTER = _SLOT_INIT + "    @property\n    def child(self): return self.slots[0]\n"
+_MUTABLE_BOX = _SLOT_INIT + "    def replace(self, value): self.slots = value\n"
+_SLOT_PROPERTY = "    @property\n    def child(self): return self.slots\n"
+
+
+def _slot_dispatch(before_write: str = "") -> str:
+    return (
+        " def __init__(self, slots): self.slots = slots\n @property\n def child(self): return self.slots\n"
+        f"q = [eval]; box = Box(q); {before_write}box.child[0] = len; q[0]('0')"
+    )
 
 
 def _analyze_aliases(source: str) -> tuple[set[str], set[str]]:
@@ -31,10 +47,22 @@ def _analyze_aliases(source: str) -> tuple[set[str], set[str]]:
     return calls, limits
 
 
-def _assert_writer_callbacks(source: str, *, unresolved: bool = False) -> None:
-    limits = {"jit_unresolved_property"} if unresolved else set()
-    assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, limits)
-    assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
+def _callback_variants(source: str) -> Iterator[tuple[str, set[str]]]:
+    """VALUE is the selected callback. OTHER is the opposite control."""
+    for value, other in _CALLBACK_PAIRS:
+        yield source.replace("VALUE", value).replace("OTHER", other), {value} & {"eval"}
+
+
+def _assert_writer_callbacks(source: str, *, unresolved: bool = False, limits: set[str] | None = None) -> None:
+    """Limits apply to both controls. An unresolved writer adds a warning only for eval."""
+    for program, calls in _callback_variants(source):
+        expected = _UNRESOLVED_PROPERTY if unresolved and calls else limits or set()
+        assert _analyze_aliases(program) == (calls, expected)
+
+
+def _assert_unknown_callback(source: str) -> None:
+    for program, _ in _callback_variants(source):
+        assert _analyze_aliases(program) == (set(), _UNRESOLVED_PROPERTY)
 
 
 @pytest.mark.parametrize(
@@ -9450,15 +9478,14 @@ class TestJITScriptDetector:
         ],
     )
     def test_sequence_getitem_retains_live_child(self, parent: str, access: str) -> None:
-        for cb, other in (("eval", "len"), ("len", "eval")):
-            setup = f"cb = {cb}; other = {other}; p = [cb]; q = {parent}"
-            for call in (
-                f"child = {access}; child[0]('0')",
-                f"{access}[0]('0')",
-                f"p[0] = str; child = {access}; child[0] = cb; q[0][0]('0')",
-                f"p[0] = str; {access}[0] = cb; q[0][0]('0')",
-            ):
-                assert _analyze_aliases(f"{setup}; {call}") == ({cb} & {"eval"}, set())
+        setup = f"cb = VALUE; other = OTHER; p = [cb]; q = {parent}"
+        for call in (
+            f"child = {access}; child[0]('0')",
+            f"{access}[0]('0')",
+            f"p[0] = str; child = {access}; child[0] = cb; q[0][0]('0')",
+            f"p[0] = str; {access}[0] = cb; q[0][0]('0')",
+        ):
+            _assert_writer_callbacks(f"{setup}; {call}")
 
     @pytest.mark.parametrize(
         "source",
@@ -9554,9 +9581,7 @@ class TestJITScriptDetector:
         setup = _SLOT_GETTER + "q = [[eval]]; other = Box([[len]]); box = Box(q); alias = box\n"
         _assert_eval_builtin_detected((setup + f"{access}[0]('0')").encode())
         _assert_no_critical_builtin_findings((setup + "other.child[0]('0')").encode())
-        for cb in ("eval", "len"):
-            source = setup + f"q[0] = [str]; child = {access}; child[0] = {cb}; q[0][0]('0')"
-            assert _analyze_aliases(source) == ({cb} & {"eval"}, set())
+        _assert_writer_callbacks(setup + f"q[0] = [str]; child = {access}; child[0] = VALUE; q[0][0]('0')")
 
     @pytest.mark.parametrize(
         "write",
@@ -9570,18 +9595,13 @@ class TestJITScriptDetector:
         ],
     )
     def test_property_replacement_follows_instance_not_shared_container(self, write: str) -> None:
-        setup = _SLOT_GETTER
-        for before, after in (("eval", "len"), ("len", "eval")):
+        for before, after in _CALLBACK_PAIRS:
             source = (
-                setup + f"q = [[{before}]]; replacement = [[{after}]]\n"
+                _SLOT_GETTER + f"q = [[{before}]]; replacement = [[{after}]]\n"
                 f"other = Box(q); box = Box(q); alias = box; original = box.child; {write}\n"
             )
-            for receiver, callback in (
-                ("box.child", after),
-                ("alias.child", after),
-                ("other.child", before),
-                ("original", before),
-            ):
+            for receiver in ("box.child", "alias.child", "other.child", "original"):
+                callback = after if receiver in ("box.child", "alias.child") else before
                 assert _analyze_aliases(source + f"{receiver}[0]('0')") == ({callback} & {"eval"}, set())
 
     @pytest.mark.parametrize(
@@ -9608,24 +9628,12 @@ class TestJITScriptDetector:
     )
     @pytest.mark.parametrize("access", ["child", "slots"])
     def test_property_cannot_reuse_a_deleted_or_escaped_instance_slot(self, remove: str, access: str) -> None:
-        source = (
-            "class Box:\n"
-            "    slots = [len]\n"
-            "    def __init__(self, slots): self.slots = slots\n"
-            "    @property\n"
-            "    def child(self): return self.slots\n"
-            "q = [eval]; box = Box(q); alias = box; other = Box(q)\n"
-            f"{remove}\n"
-        )
-        for name in ("box", "other"):
-            if name == "other":
-                # The independent instance must still propagate constructive writes.
-                source = source.replace("q = [eval]", "q = [len]")
-            value = "len" if name == "box" else "eval"
-            assert _analyze_aliases(source + f"{name}.{access}[0] = {value}; q[0]('0')") == (
-                {"eval"},
-                {"jit_unresolved_property"} if name == "box" else set(),
-            )
+        setup = "class Box:\n    slots = [len]\n    def __init__(self, slots): self.slots = slots\n" + _SLOT_PROPERTY
+        setup += f"q = [eval]; box = Box(q); alias = box; other = Box(q)\n{remove}\n"
+        assert _analyze_aliases(setup + f"box.{access}[0] = len; q[0]('0')") == ({"eval"}, _UNRESOLVED_PROPERTY)
+        # The independent instance must still propagate constructive writes.
+        other = setup.replace("q = [eval]", "q = [len]")
+        assert _analyze_aliases(other + f"other.{access}[0] = eval; q[0]('0')") == ({"eval"}, set())
 
     @pytest.mark.parametrize(
         "change",
@@ -9642,24 +9650,16 @@ class TestJITScriptDetector:
         setup = (
             "def clear(obj): vars(obj).clear()\ndef reset(obj): obj.slots = [len]\n"
             "class Box:\n    slots = [len]\n    def reset(self): self.slots = [len]\n"
-            f"    def __init__(self, slots): self.slots = slots; {change}\n"
-            "    @property\n    def child(self): return self.slots\n"
+            f"    def __init__(self, slots): self.slots = slots; {change}\n" + _SLOT_PROPERTY
         )
-        for before, after in (("len", "eval"), ("eval", "len")):
-            source = setup + f"q = [{before}]; {receiver}.child[0] = {after}; q[0]('1+1')"
-            assert _analyze_aliases(source) == (
-                {before} & {"eval"},
-                set() if change == "reset(self)" else {"jit_unresolved_property"},
-            )
+        limits = set() if change == "reset(self)" else _UNRESOLVED_PROPERTY
+        _assert_writer_callbacks(setup + f"q = [VALUE]; {receiver}.child[0] = OTHER; q[0]('1+1')", limits=limits)
 
     @pytest.mark.parametrize(
         "write", ["ns['q'] = [len]", "ns.update(q=[len])", "ns.__setitem__('q', [len])", "vars()['q'] = [len]"]
     )
     def test_namespace_rebound_property_returns_only_the_current_list(self, write: str) -> None:
-        source = (
-            "class Box:\n    @property\n    def child(self): return q\n"
-            f"q = [len]; original = q; ns = globals(); {write}; Box().child[0] = eval\n"
-        )
+        source = _box_getter("q") + f"q = [len]; original = q; ns = globals(); {write}; Box().child[0] = eval\n"
         assert _analyze_aliases(source + "original[0]('1+1')") == (set(), set())
         assert _analyze_aliases(source + "q[0]('1+1')") == ({"eval"}, set())
 
@@ -9672,18 +9672,18 @@ class TestJITScriptDetector:
         ],
     )
     def test_unknown_namespace_write_invalidates_property_replay(self, write: str) -> None:
-        prefix = "class Box:\n    @property\n    def child(self): return q\nns = globals(); "
+        prefix = _box_getter("q") + "ns = globals(); "
         sequence = prefix + f"q = [len]; original = q\n{write}\nBox().child[0] = eval; original[0]('1+1')"
-        assert _analyze_aliases(sequence) == (set(), {"jit_unresolved_property"})
+        assert _analyze_aliases(sequence) == (set(), _UNRESOLVED_PROPERTY)
         scalar = prefix + f"q = len\n{write.replace('[len]', 'eval')}\nBox().child('1+1')"
-        assert _analyze_aliases(scalar)[1] == {"jit_unresolved_property"}
+        assert _analyze_aliases(scalar)[1] == _UNRESOLVED_PROPERTY
 
     @pytest.mark.parametrize(
         "ret, read",
         [("table['fn']", "Box().child"), ("table.get('fn')", "Box().child"), ("table", "Box().child['fn']")],
     )
     def test_property_default_keeps_live_mapping_after_rebinding(self, ret: str, read: str) -> None:
-        for before, after in (("eval", "len"), ("len", "eval")):
+        for before, after in _CALLBACK_PAIRS:
             setup = (
                 f"q = {{'fn': {before}}}\nclass Box:\n    @property\n"
                 f"    def child(self, table=q): return {ret}\n"
@@ -9699,11 +9699,8 @@ class TestJITScriptDetector:
     )
     def test_namespace_class_replacement_preserves_actual_getter_and_old_instances(self, write: str) -> None:
         for callback in ("eval", "len"):
-            setup = (
-                "cb = eval\nclass Box:\n    @property\n    def child(self): return cb\n"
-                f"class Other:\n    @property\n    def child(self): return {callback}\n"
-                f"saved = Box(); ns = globals(); {write}; cb = len\n"
-            )
+            setup = _GLOBAL_GETTER + _box_getter(callback, name="Other")
+            setup += f"saved = Box(); ns = globals(); {write}; cb = len\n"
             assert _analyze_aliases(setup + "Box().child('1+1')") == ({callback} & {"eval"}, set())
             assert _analyze_aliases(setup + "saved.child('1+1')") == (set(), set())
 
@@ -9712,81 +9709,64 @@ class TestJITScriptDetector:
     )
     def test_namespace_instance_replacement_changes_only_later_aliases(self, write: str) -> None:
         for callback in ("eval", "len"):
-            setup = (
-                "cb = eval\nclass Box:\n    @property\n    def child(self): return cb\n"
-                f"class Other:\n    @property\n    def child(self): return {callback}\n"
-                f"box = Box(); saved = box; ns = globals(); {write}; alias = box; cb = len\n"
-            )
-            for name in ("box", "alias", "saved"):
-                expected = {"eval"} if callback == "eval" and name != "saved" else set()
-                assert _analyze_aliases(setup + f"{name}.child('1+1')") == (expected, set())
+            setup = _GLOBAL_GETTER + _box_getter(callback, name="Other")
+            setup += f"box = Box(); saved = box; ns = globals(); {write}; alias = box; cb = len\n"
+            for name in ("box", "alias"):
+                assert _analyze_aliases(setup + f"{name}.child('1+1')") == ({callback} & {"eval"}, set())
+            assert _analyze_aliases(setup + "saved.child('1+1')") == (set(), set())
 
     def test_unknown_instance_replacement_cannot_prove_an_old_getter(self) -> None:
-        setup = "class Box:\n @property\n def child(self):return len\nbox=Box(); saved=box; ns=globals()\n"
+        setup = _box_getter("len") + "box=Box(); saved=box; ns=globals()\n"
         for write in ("ns['box']=factory()", "ns.update(box=factory())"):
             source = setup + write + "; alias=box; "
-            assert _analyze_aliases(source + "alias.child('1')") == (set(), {"jit_unresolved_property"})
+            assert _analyze_aliases(source + "alias.child('1')") == (set(), _UNRESOLVED_PROPERTY)
             assert _analyze_aliases(source + "saved.child('1')") == (set(), set())
-        assert _analyze_aliases(setup + "updates={'box':factory()};ns.update(updates);box.child('1')")[1] == {
-            "jit_unresolved_property"
-        }
+        update = "updates={'box':factory()};ns.update(updates);box.child('1')"
+        assert _analyze_aliases(setup + update)[1] == _UNRESOLVED_PROPERTY
 
     @pytest.mark.parametrize("write", ["ns[key] = Other", "updates = {'Box': Other}; globals().update(updates)"])
     def test_unknown_class_namespace_write_cannot_prove_scalar_getter(self, write: str) -> None:
-        source = (
-            "class Box:\n    @property\n    def child(self): return len\n"
-            "class Other:\n    @property\n    def child(self): return eval\n"
-            f"ns = globals(); {write}; Box().child('1+1')"
-        )
-        assert _analyze_aliases(source)[1] == {"jit_unresolved_property"}
+        setup = _box_getter("len") + _box_getter("eval", name="Other")
+        assert _analyze_aliases(setup + f"ns = globals(); {write}; Box().child('1+1')")[1] == _UNRESOLVED_PROPERTY
 
     def test_returned_class_can_receive_a_new_property(self) -> None:
-        setup = "cb = eval\nclass Box:\n    @property\n    def child(self): return cb\ndef expose(): return Box\n"
+        setup = _GLOBAL_GETTER + "def expose(): return Box\n"
         read = "cb = len; Box().child('1+1')"
         write = "expose().child = property(lambda self: eval); "
-        assert _analyze_aliases(setup + write + read) == (set(), {"jit_unresolved_property"})
+        assert _analyze_aliases(setup + write + read) == (set(), _UNRESOLVED_PROPERTY)
         assert _analyze_aliases(setup + read) == (set(), set())
 
     @pytest.mark.parametrize("owner", ["warnings.sys.modules[__name__]", "mod"])
     @pytest.mark.parametrize("access", ["{}.cb", "{}.__dict__['cb']", "vars({})['cb']"])
     def test_uncertain_module_member_write_invalidates_getter_global(self, owner: str, access: str) -> None:
-        setup = (
-            "import warnings\nmod = warnings.sys.modules[__name__]\n"
-            "cb = eval\nclass Box:\n    @property\n    def child(self): return cb\ncb = len\n"
-        )
+        setup = "import warnings\nmod = warnings.sys.modules[__name__]\n" + _GLOBAL_GETTER + "cb = len\n"
         write = f"{access.format(owner)} = eval; "
         read = "Box().child('1+1')"
-        assert _analyze_aliases(setup + write + read) == ({"eval"}, {"jit_unresolved_property"})
+        assert _analyze_aliases(setup + write + read) == ({"eval"}, _UNRESOLVED_PROPERTY)
         replaced = "box = Box(); Box.child = property(lambda self: cb); "
-        assert _analyze_aliases(setup + replaced + write + "box.child('1+1')") == (
-            {"eval"},
-            {"jit_unresolved_property"},
-        )
-        assert _analyze_aliases(setup.replace("cb = eval", "cb = len") + write + read)[1] == {"jit_unresolved_property"}
+        assert _analyze_aliases(setup + replaced + write + "box.child('1+1')") == ({"eval"}, _UNRESOLVED_PROPERTY)
+        assert _analyze_aliases(setup.replace("cb=eval", "cb=len") + write + read)[1] == _UNRESOLVED_PROPERTY
         unchanged = f"{access.format(owner)} = len; "
         assert _analyze_aliases(setup + unchanged + read) == (set(), set())
         for earlier in (write, f"{owner}.len = eval; ", "len = eval; "):
-            assert _analyze_aliases(setup + earlier + unchanged + read) == ({"eval"}, {"jit_unresolved_property"})
+            assert _analyze_aliases(setup + earlier + unchanged + read) == ({"eval"}, _UNRESOLVED_PROPERTY)
         assert _analyze_aliases(setup + write + "cb = len; " + read) == (set(), set())
         assert _analyze_aliases(setup + f"{owner}.other = eval; " + read) == (set(), set())
 
     @pytest.mark.parametrize("params", ["h=Holder", "*, h=Holder()"])
     def test_uncaptured_property_default_does_not_resolve_a_replacement_name(self, params: str) -> None:
-        for before, after in (("eval", "len"), ("len", "eval")):
-            source = (
-                f"class Holder: cb = {before}\nclass Other: cb = {after}\n"
-                f"class Box:\n    @property\n    def child(self, {params}): return h.cb\n"
-                "Holder = Other\nBox().child('1+1')"
-            )
-            assert _analyze_aliases(source) == ({before} & {"eval"}, {"jit_unresolved_property"})
+        _assert_writer_callbacks(
+            "class Holder: cb = VALUE\nclass Other: cb = OTHER\n"
+            f"class Box:\n    @property\n    def child(self, {params}): return h.cb\n"
+            "Holder = Other\nBox().child('1+1')",
+            limits=_UNRESOLVED_PROPERTY,
+        )
 
     def test_unused_uncaptured_default_does_not_hide_current_callback(self) -> None:
-        for before, after in (("eval", "len"), ("len", "eval")):
-            source = (
-                f"cb = {before}; n = 2\nclass Box:\n    @property\n"
-                f"    def child(self, unused=n): return cb\ncb = {after}; Box().child('1+1')"
-            )
-            assert _analyze_aliases(source) == ({after} & {"eval"}, set())
+        _assert_writer_callbacks(
+            "cb = OTHER; n = 2\nclass Box:\n    @property\n"
+            "    def child(self, unused=n): return cb\ncb = VALUE; Box().child('1+1')"
+        )
 
     def test_empty_class_default_can_gain_a_callback_after_definition(self) -> None:
         source = (
@@ -9794,16 +9774,14 @@ class TestJITScriptDetector:
             "Holder.cb = eval; Box().child('1+1')"
         )
         for read in ("h.cb", "getattr(h, 'cb')"):
-            assert _analyze_aliases(source.replace("h.cb", read))[1] == {"jit_unresolved_property"}
+            assert _analyze_aliases(source.replace("h.cb", read))[1] == _UNRESOLVED_PROPERTY
 
     @pytest.mark.parametrize("parameters", ["self, cb=callback", "self, *, cb=callback"])
     def test_property_default_keeps_definition_time_callback(self, parameters: str) -> None:
-        for before, after in (("eval", "len"), ("len", "eval")):
-            source = (
-                f"callback = {before}\nclass Box:\n    @property\n    def child({parameters}): return cb\n"
-                f"callback = {after}\nBox().child('1+1')"
-            )
-            assert _analyze_aliases(source) == ({before} & {"eval"}, set())
+        _assert_writer_callbacks(
+            f"callback = VALUE\nclass Box:\n    @property\n    def child({parameters}): return cb\n"
+            "callback = OTHER\nBox().child('1+1')"
+        )
 
     @pytest.mark.parametrize(
         "returned, access",
@@ -9817,12 +9795,12 @@ class TestJITScriptDetector:
         assert _analyze_aliases(factory.replace("fn=cb", "fn=eval")) == (set(), set())
         for first, second in (("len", "eval"), ("eval", "len"), ("len", "str")):
             calls = f"instance = factory({first}); other = factory({second}); {access}.child('1+1')"
-            limits = {"jit_unresolved_property"} if "eval" in (first, second) else set()
+            limits = _UNRESOLVED_PROPERTY if "eval" in (first, second) else set()
             assert _analyze_aliases(factory + calls) == (set(), limits)
 
     def test_generator_consumption_controls_property_callback_rebinding(self) -> None:
-        for before, after in (("eval", "len"), ("len", "eval")):
-            setup = f"cb = {before}\nclass Box:\n    @property\n    def child(self): return cb\n"
+        for before, after in _CALLBACK_PAIRS:
+            setup = f"cb = {before}\n" + _box_getter("cb")
             body = f"(cb := {after} for _ in (0,))"
             read = "; Box().child('1+1')"
             for consumer in ("", "list", "set", "next"):
@@ -9836,11 +9814,8 @@ class TestJITScriptDetector:
     @pytest.mark.parametrize("access", ["Box().child", "box.child", "[box.child][0]", "box.child.__call__"])
     @pytest.mark.parametrize("target", ["cb", "ns = globals(); ns['cb']"])
     def test_scalar_property_uses_current_global_binding(self, access: str, target: str) -> None:
-        for before, after in (("eval", "len"), ("len", "eval")):
-            source = (
-                f"cb = {before}\nclass Box:\n    @property\n    def child(self): return cb\n"
-                f"box = Box(); {target} = {after}; {access}('0')"
-            )
+        for before, after in _CALLBACK_PAIRS:
+            source = f"cb = {before}\n" + _box_getter("cb") + f"box = Box(); {target} = {after}; {access}('0')"
             assert JITScriptDetector._dangerous_builtin_calls_in_tree(ast.parse(source)) == ({after} & {"eval"})
 
     @pytest.mark.parametrize(
@@ -9861,7 +9836,7 @@ class TestJITScriptDetector:
     def test_property_decorator_resolves_when_defined(
         self, setup: str, decorator: str, rebind: str, invoked: bool
     ) -> None:
-        for before, after in (("eval", "len"), ("len", "eval")):
+        for before, after in _CALLBACK_PAIRS:
             if invoked and after == "len":
                 before = "str"
             body = "return q" if invoked else f"q[0] = {after}"
@@ -9887,7 +9862,7 @@ class TestJITScriptDetector:
             f"q = [eval]\nclass Box:\n{prefix}    @property\n"
             f"    def child(self): q[0] = len\nbox = Box(); {read}; q[0]('0')"
         )
-        assert _analyze_aliases(source) == ({"eval"}, {"jit_unresolved_property"} if uncertain else set())
+        assert _analyze_aliases(source) == ({"eval"}, _UNRESOLVED_PROPERTY if uncertain else set())
 
     @pytest.mark.parametrize(
         "change",
@@ -9900,21 +9875,15 @@ class TestJITScriptDetector:
         ],
     )
     def test_changed_property_dispatch_cannot_erase_a_callback(self, change: str) -> None:
-        source = (
-            "q = [eval]\nclass Box:\n    @property\n    def child(self): return q\n"
-            "class Other:\n    child = [len]\nbox = Box()\n"
-            f"{change}\nbox.child[0] = len; q[0]('0')"
-        )
-        assert _analyze_aliases(source) == ({"eval"}, {"jit_unresolved_property"})
+        setup = "q = [eval]\n" + _box_getter("q") + "class Other:\n    child = [len]\nbox = Box()\n"
+        source = setup + f"{change}\nbox.child[0] = len; q[0]('0')"
+        assert _analyze_aliases(source) == ({"eval"}, _UNRESOLVED_PROPERTY)
 
     def test_property_shadowing_in_multiple_inheritance_cannot_erase_callbacks(self) -> None:
         for bases in ("Shadow, Getter", "Getter, Shadow"):
-            source = (
-                "q = [eval]\nclass Shadow:\n    child = [len]\n"
-                "class Getter:\n    @property\n    def child(self): return q\n"
-                f"class Box({bases}): pass\nbox = Box(); box.child[0] = len; q[0]('0')"
-            )
-            assert _analyze_aliases(source) == ({"eval"}, {"jit_unresolved_property"})
+            setup = "q = [eval]\nclass Shadow:\n    child = [len]\n" + _box_getter("q", name="Getter")
+            source = setup + f"class Box({bases}): pass\nbox = Box(); box.child[0] = len; q[0]('0')"
+            assert _analyze_aliases(source) == ({"eval"}, _UNRESOLVED_PROPERTY)
 
     @pytest.mark.parametrize(
         "replacement",
@@ -9924,13 +9893,9 @@ class TestJITScriptDetector:
         ],
     )
     def test_base_lookup_replacement_invalidates_only_descendant_getters(self, replacement: str) -> None:
-        setup = (
-            "cb = eval\nclass Base: pass\nclass Mid(Base): pass\nclass Box(Mid):\n"
-            "    @property\n    def child(self): return cb\n"
-            "class Safe:\n    @property\n    def child(self): return cb\n"
-            f"saved = Box(); {replacement}; cb = len\n"
-        )
-        assert _analyze_aliases(setup + "saved.child('1+1')") == (set(), {"jit_unresolved_property"})
+        setup = "cb = eval\nclass Base: pass\nclass Mid(Base): pass\n" + _box_getter("cb", name="Box(Mid)")
+        setup += _box_getter("cb", name="Safe") + f"saved = Box(); {replacement}; cb = len\n"
+        assert _analyze_aliases(setup + "saved.child('1+1')") == (set(), _UNRESOLVED_PROPERTY)
         assert _analyze_aliases(setup + "Safe().child('1+1')") == (set(), set())
 
     @pytest.mark.parametrize(
@@ -9952,7 +9917,7 @@ class TestJITScriptDetector:
             f"class Box:\n    {field}\n    @property\n    def child(self): return cb\n"
             "cb = len; Box().child('1+1')"
         )
-        assert _analyze_aliases(source) == (set(), {"jit_unresolved_property"})
+        assert _analyze_aliases(source) == (set(), _UNRESOLVED_PROPERTY)
 
     def test_imported_class_field_can_install_a_descriptor(self) -> None:
         source = (
@@ -9961,31 +9926,26 @@ class TestJITScriptDetector:
             "types.trigger = Replacer()\nclass Box:\n    from types import trigger\n"
             "    @property\n    def child(self): return cb\ncb = len; Box().child('1+1')"
         )
-        assert _analyze_aliases(source) == (set(), {"jit_unresolved_property"})
+        assert _analyze_aliases(source) == (set(), _UNRESOLVED_PROPERTY)
 
     def test_plain_class_fields_do_not_hide_current_property_callback(self) -> None:
         source = (
             "class Box:\n    version = -1; slots = [len]\n    if True: data = {}\n"
             "    @property\n    def child(self): return cb\n"
         )
-        for before, after in (("len", "eval"), ("eval", "len")):
-            assert _analyze_aliases(f"cb = {before}\n{source}cb = {after}; Box().child('1+1')") == (
-                {after} & {"eval"},
-                set(),
-            )
+        _assert_writer_callbacks(f"cb = OTHER\n{source}cb = VALUE; Box().child('1+1')")
 
     @pytest.mark.parametrize("owner", ["Base", "Alias", "[Base][0]"])
     def test_base_data_descriptor_overrides_a_captured_instance_field(self, owner: str) -> None:
         setup = (
-            "class Base: pass\nAlias = Base\nclass Box(Base):\n"
-            "    def __init__(self, q): self.slots = q\n    @property\n    def child(self): return self.slots\n"
+            "class Base: pass\nAlias = Base\nclass Box(Base):\n    def __init__(self, q): self.slots = q\n"
+            + _SLOT_PROPERTY
         )
-        for before, after in (("len", "eval"), ("eval", "len")):
-            source = (
-                setup + f"q = [{before}]; box = Box(q); {owner}.slots = property(lambda self: [len])\n"
-                f"box.child[0] = {after}; q[0]('1+1')"
-            )
-            assert _analyze_aliases(source) == ({before} & {"eval"}, {"jit_unresolved_property"})
+        _assert_writer_callbacks(
+            setup + f"q = [VALUE]; box = Box(q); {owner}.slots = property(lambda self: [len])\n"
+            "box.child[0] = OTHER; q[0]('1+1')",
+            limits=_UNRESOLVED_PROPERTY,
+        )
         control = setup.replace("return self.slots", "return q")
         control += f"q = [len]; box = Box(q); {owner}.version = 1; box.child[0] = eval; q[0]('1+1')"
         assert _analyze_aliases(control) == ({"eval"}, set())
@@ -9995,19 +9955,18 @@ class TestJITScriptDetector:
             "cb = eval\nclass Base:\n    def __init_subclass__(cls): cls.child = property(lambda self: eval)\n"
             "class Box(Base):\n    @property\n    def child(self): return cb\ncb = len; Box().child('1+1')"
         )
-        assert _analyze_aliases(source) == (set(), {"jit_unresolved_property"})
+        assert _analyze_aliases(source) == (set(), _UNRESOLVED_PROPERTY)
         assert _analyze_aliases(source.replace("class Box(Base)", "class Box")) == (set(), set())
 
     def test_single_inheritance_shadowing_leaves_base_property_intact(self) -> None:
         setup = (
-            "q = [len]\nclass Base:\n    @property\n    def child(self): return q\n"
-            "class Shadow(Base): child = [len]\nclass Inherits(Base): pass\n"
+            "q = [len]\n"
+            + _box_getter("q", name="Base")
+            + "class Shadow(Base): child = [len]\nclass Inherits(Base): pass\n"
         )
         for owner in ("Shadow", "Inherits", "Base"):
-            assert _analyze_aliases(setup + f"box = {owner}(); box.child[0] = eval; q[0]('0')") == (
-                set() if owner == "Shadow" else {"eval"},
-                set(),
-            )
+            source = setup + f"box = {owner}(); box.child[0] = eval; q[0]('0')"
+            assert _analyze_aliases(source) == (set() if owner == "Shadow" else {"eval"}, set())
 
     @pytest.mark.parametrize(
         "change",
@@ -10019,11 +9978,9 @@ class TestJITScriptDetector:
         ],
     )
     def test_changed_class_property_cannot_reuse_an_inherited_getter(self, change: str) -> None:
-        source = (
-            "q = [eval]\nclass Base:\n    @property\n    def child(self): return q\n"
-            f"class Other: child = [len]\n{change}\nbox.child[0] = len; q[0]('0')"
-        )
-        assert _analyze_aliases(source) == ({"eval"}, {"jit_unresolved_property"})
+        setup = "q = [eval]\n" + _box_getter("q", name="Base")
+        source = setup + f"class Other: child = [len]\n{change}\nbox.child[0] = len; q[0]('0')"
+        assert _analyze_aliases(source) == ({"eval"}, _UNRESOLVED_PROPERTY)
 
     def test_property_with_custom_lookup_preserves_possible_scalar_callback(self) -> None:
         source = (
@@ -10032,19 +9989,17 @@ class TestJITScriptDetector:
             "    @property\n    def child(self): return {}\nBox().child('0')"
         )
         _assert_eval_builtin_detected(source.format("eval").encode())
-        assert _analyze_aliases(source.format("len")) == (set(), set())
-        assert _analyze_aliases(source.format("len").replace("Box().child", "Alias = Box; Alias().child")) == (
-            set(),
-            set(),
-        )
+        safe = source.format("len")
+        assert _analyze_aliases(safe) == (set(), set())
+        assert _analyze_aliases(safe.replace("Box().child", "Alias = Box; Alias().child")) == (set(), set())
         current = "later = len\n" + source.format("later").replace("Box().child", "later = eval; Box().child")
         assert _analyze_aliases(current) == ({"eval"}, set())
         escaped = current.replace("class Box:", "class Box:\n    def __init__(self): self.__dict__.clear()")
-        assert _analyze_aliases(escaped)[1] == {"jit_unresolved_property"}
+        assert _analyze_aliases(escaped)[1] == _UNRESOLVED_PROPERTY
         override = source.format("len").replace("object.__getattribute__(self, key)", "eval")
-        assert _analyze_aliases(override) == ({"eval"}, {"jit_unresolved_property"})
+        assert _analyze_aliases(override) == ({"eval"}, _UNRESOLVED_PROPERTY)
         dynamic = override.replace("return eval", "return later").replace("Box().child", "later = eval; Box().child")
-        assert _analyze_aliases(dynamic)[1] == {"jit_unresolved_property"}
+        assert _analyze_aliases(dynamic)[1] == _UNRESOLVED_PROPERTY
 
     def test_mutated_builtin_namespace_cannot_establish_property_provenance(self) -> None:
         source = (
@@ -10052,7 +10007,7 @@ class TestJITScriptDetector:
             "q = [eval]\nclass Box:\n    @property\n    def child(self): return q\n"
             "box = Box(); box.child; q[0]('0')"
         )
-        assert _analyze_aliases(source) == ({"eval"}, {"jit_unresolved_property"})
+        assert _analyze_aliases(source) == ({"eval"}, _UNRESOLVED_PROPERTY)
 
     @pytest.mark.parametrize("method", ["async def child(self): q[0] = len", "def child(self): q[0] = len; yield 1"])
     def test_deferred_getter_cannot_erase_callbacks(self, method: str) -> None:
@@ -10069,14 +10024,13 @@ class TestJITScriptDetector:
     @pytest.mark.parametrize("access", ["Box().child", "box.child"])
     @pytest.mark.parametrize("lookup", ["q[0]", "q.__getitem__(0)"])
     def test_property_returns_live_child_at_read_time(self, access: str, lookup: str) -> None:
-        getter = f"class Box:\n    @property\n    def child(self): return {lookup}\nbox = Box()\n"
-        for cb in ("eval", "len"):
-            for source in (
-                f"q = [[{cb}]]; {access}[0]('0')",
-                f"q = [[str, eval]]; r = {access}; r[0] = {cb}; q[0][0]('0')",
-                f"q = [[str, eval]]; {access}[0] = {cb}; q[0][0]('0')",
-            ):
-                assert _analyze_aliases(getter + source) == ({cb} & {"eval"}, set())
+        getter = _box_getter(lookup) + "box = Box()\n"
+        for source in (
+            f"q = [[VALUE]]; {access}[0]('0')",
+            f"q = [[str, eval]]; r = {access}; r[0] = VALUE; q[0][0]('0')",
+            f"q = [[str, eval]]; {access}[0] = VALUE; q[0][0]('0')",
+        ):
+            _assert_writer_callbacks(getter + source)
 
     @pytest.mark.parametrize(
         "source",
@@ -10094,30 +10048,12 @@ class TestJITScriptDetector:
                 "class Other: child = [len]\nclass Box:\n def __new__(cls): return Other()\n"
                 " @property\n def child(self): return q\nq = [eval]; Box().child[0] = len; q[0]('0')"
             ),
-            (
-                "class Box:\n slots = [len]\n def __setattr__(self, key, value): pass\n"
-                " def __init__(self, slots): self.slots = slots\n @property\n def child(self): return self.slots\n"
-                "q = [eval]; box = Box(q); box.child[0] = len; q[0]('0')"
-            ),
-            (
-                "class Box:\n def __init__(self, slots): self.slots = slots\n @property\n"
-                " def child(self): return self.slots\n"
-                "q = [eval]; box = Box(q); Box.slots = property(lambda self: [len]); "
-                "box.child[0] = len; q[0]('0')"
-            ),
-            (
-                "class Box:\n @property\n def slots(self): return [len]\n"
-                " @slots.setter\n def slots(self, value): pass\n"
-                " def __init__(self, slots): self.slots = slots\n"
-                " @property\n def child(self): return self.slots\n"
-                "q = [eval]; box = Box(q); box.child[0] = len; q[0]('0')"
-            ),
-            (
-                "class Base:\n def __setattr__(self, key, value): pass\n"
-                "class Box(Base):\n slots = [len]\n def __init__(self, slots): self.slots = slots\n"
-                " @property\n def child(self): return self.slots\n"
-                "q = [eval]; box = Box(q); box.child[0] = len; q[0]('0')"
-            ),
+            "class Box:\n slots = [len]\n def __setattr__(self, key, value): pass\n" + _slot_dispatch(),
+            "class Box:\n" + _slot_dispatch("Box.slots = property(lambda self: [len]); "),
+            "class Box:\n @property\n def slots(self): return [len]\n"
+            " @slots.setter\n def slots(self, value): pass\n" + _slot_dispatch(),
+            "class Base:\n def __setattr__(self, key, value): pass\nclass Box(Base):\n slots = [len]\n"
+            + _slot_dispatch(),
             (
                 "class Other: child = [len]\nclass Base:\n def __new__(cls): return Other()\n"
                 "class Box(Base):\n @property\n def child(self): return q\nq = [eval]; Box().child[0] = len; q[0]('0')"
@@ -10139,13 +10075,9 @@ class TestJITScriptDetector:
     @pytest.mark.parametrize("read", ["list.__getitem__(q, 0)", "Box().child"])
     @pytest.mark.parametrize("write", ["q[0][0] = cb", "p[:] = [cb]", "old.__setitem__(0, cb)"])
     def test_inferred_read_does_not_change_direct_writes(self, read: str, write: str) -> None:
-        for before, after in (("eval", "len"), ("len", "eval")):
-            source = (
-                "class Box:\n    @property\n    def child(self): return q[0]\n"
-                f"p = [{before}]; q = [p]; old = p; inferred = {read}; cb = {after}; {write}\n"
-            )
-            for receiver in ("q[0]", "inferred"):
-                assert _analyze_aliases(source + f"{receiver}[0]('0')") == ({after} & {"eval"}, set())
+        setup = _box_getter("q[0]") + f"p = [OTHER]; q = [p]; old = p; inferred = {read}; cb = VALUE; {write}\n"
+        for receiver in ("q[0]", "inferred"):
+            _assert_writer_callbacks(setup + f"{receiver}[0]('0')")
 
     @pytest.mark.parametrize(
         "select",
@@ -10186,15 +10118,12 @@ class TestJITScriptDetector:
     def test_inferred_write_preserves_function_accepting_a_later_callback(self, rebind: str, reason: str) -> None:
         source = (
             "def invoke(cb, arg): return cb(arg)\n"
-            "class Descriptor:\n"
-            "    def __init__(self, fn): pass\n"
-            "    def __get__(self, obj, cls): return [len]\n"
-            f"{rebind}\n"
-            "q = [invoke]\nclass Box:\n    @property\n    def child(self): return q\n"
-            "box = Box(); box.child[0] = len; q[0]({}, '0')"
+            + _LIST_DESCRIPTOR
+            + f"{rebind}\nq = [invoke]\n"
+            + _box_getter("q")
+            + "box = Box(); box.child[0] = len; q[0](VALUE, '0')"
         )
-        for cb in ("eval", "len"):
-            assert _analyze_aliases(source.format(cb)) == ({cb} & {"eval"}, {reason})
+        _assert_writer_callbacks(source, limits={reason})
 
     @pytest.mark.parametrize(
         "expose",
@@ -10216,70 +10145,42 @@ class TestJITScriptDetector:
             f"leaf = [len]; q = [[leaf]]\n{expose}\n"
             "r = list.__getitem__(q, 0); r[0] = [len]\n"
         )
-        for callback in ("eval", "len"):
-            assert _analyze_aliases(setup + f"leaf[0] = {callback}; q[0][0][0]('0')") == (
-                {callback} & {"eval"},
-                {"jit_indirect_getitem"} if expose else {"jit_inferred_alias_write"},
-            )
+        reason = "jit_indirect_getitem" if expose else "jit_inferred_alias_write"
+        _assert_writer_callbacks(setup + "leaf[0] = VALUE; q[0][0][0]('0')", limits={reason})
 
     @pytest.mark.parametrize("namespace", ["globals()", "vars()"])
     @pytest.mark.parametrize("receiver", ["q", "alias"])
     def test_namespace_rebinding_cannot_erase_callback_via_bound_getitem(self, namespace: str, receiver: str) -> None:
-        for before, after in (("eval", "len"), ("len", "eval")):
-            source = (
-                "class Fake:\n    def __getitem__(self, index): return [len]\n"
-                f"q = [[{before}]]; original = q; ns = {namespace}; ns['q'] = Fake()\n"
-                f"alias = q; child = {receiver}.__getitem__(0); child[0] = {after}; original[0][0]('0')"
-            )
-            assert _analyze_aliases(source) == ({before} & {"eval"}, {"jit_indirect_getitem"})
+        _assert_writer_callbacks(
+            "class Fake:\n    def __getitem__(self, index): return [len]\n"
+            f"q = [[VALUE]]; original = q; ns = {namespace}; ns['q'] = Fake()\n"
+            f"alias = q; child = {receiver}.__getitem__(0); child[0] = OTHER; original[0][0]('0')",
+            limits={"jit_indirect_getitem"},
+        )
 
     @pytest.mark.parametrize("override", ["", "box.replace = lambda value: None"])
     def test_instance_method_write_invalidates_only_its_own_property_slots(self, override: str) -> None:
-        setup = (
-            "class Box:\n"
-            "    def __init__(self, slots): self.slots = slots\n"
-            "    def replace(self, value): self.slots = value\n"
-            "    @property\n"
-            "    def child(self): return self.slots\n"
-        )
-        for before, after in (("eval", "len"), ("len", "eval")):
-            source = (
-                setup + f"q = [{before}]; box = Box(q); other = Box(q); alias = box\n"
-                f"{override}\nalias.replace([{after}])\n"
-            )
-            expected = {before} & {"eval"}
-            assert _analyze_aliases(source + "other.child[0]('0')") == (expected, set())
-            assert _analyze_aliases(source + f"box.child[0] = {after}; q[0]('0')") == (
-                expected,
-                {"jit_unresolved_property"},
-            )
+        setup = _MUTABLE_BOX + _SLOT_PROPERTY
+        setup += f"q = [VALUE]; box = Box(q); other = Box(q); alias = box\n{override}\nalias.replace([OTHER])\n"
+        _assert_writer_callbacks(setup + "other.child[0]('0')")
+        _assert_writer_callbacks(setup + "box.child[0] = OTHER; q[0]('0')", limits=_UNRESOLVED_PROPERTY)
 
     @pytest.mark.parametrize("lookup", ["alias.{method}", "getattr(alias, '{method}')"])
     def test_escaped_instance_method_can_replace_property_slots(self, lookup: str) -> None:
-        setup = (
-            "class Box:\n"
-            "    def __init__(self, slots): self.slots = slots\n"
-            "    def replace(self, value): self.slots = value\n"
-            "    def read(self, value): return self.slots\n"
-            "    @property\n"
-            "    def child(self): return self.slots\n"
-            "box = Box([len]); alias = box\n"
-        )
+        setup = _MUTABLE_BOX + "    def read(self, value): return self.slots\n" + _SLOT_PROPERTY
+        setup += "box = Box([len]); alias = box\n"
         for method in ("replace", "read"):
             source = setup + f"change = {lookup.format(method=method)}; change([eval]); box.child[0]('0')"
-            assert _analyze_aliases(source) == (set(), {"jit_unresolved_property"} if method == "replace" else set())
+            assert _analyze_aliases(source) == (set(), _UNRESOLVED_PROPERTY if method == "replace" else set())
 
     def test_bound_getitem_protects_callbacks_after_indirect_receiver_rebinding(self) -> None:
-        for callback in ("eval", "len"):
-            source = (
-                "import warnings\nclass Fake:\n    def __getitem__(self, index): return [len]\n"
-                f"q = [[{callback}]]; original = q; warnings.sys.modules[__name__].q = Fake()\n"
-                "child = q.__getitem__(0); child[0] = len; original[0][0]('0')"
-            )
-            assert _analyze_aliases(source) == (
-                {callback} & {"eval"},
-                {"jit_inferred_alias_write"} if callback == "eval" else set(),
-            )
+        source = (
+            "import warnings\nclass Fake:\n    def __getitem__(self, index): return [len]\n"
+            "q = [[VALUE]]; original = q; warnings.sys.modules[__name__].q = Fake()\n"
+            "child = q.__getitem__(0); child[0] = len; original[0][0]('0')"
+        )
+        for program, calls in _callback_variants(source):
+            assert _analyze_aliases(program) == (calls, {"jit_inferred_alias_write"} if calls else set())
 
     @pytest.mark.parametrize(
         ("write", "decorator"),
@@ -10293,12 +10194,8 @@ class TestJITScriptDetector:
         ],
     )
     def test_property_namespace_write_prevents_speculative_slot_mutation(self, write: str, decorator: str) -> None:
-        setup = _LIST_DESCRIPTOR + f"{write}\nclass Box:\n    @{decorator}\n    def child(self): return q\n"
-        for before, after in (("len", "eval"), ("eval", "len")):
-            assert _analyze_aliases(setup + f"q = [{before}]; box = Box(); box.child[0] = {after}; q[0]('1+1')") == (
-                {before} & {"eval"},
-                set(),
-            )
+        setup = _LIST_DESCRIPTOR + f"{write}\n" + _box_getter("q", decorator)
+        _assert_writer_callbacks(setup + "q = [VALUE]; box = Box(); box.child[0] = OTHER; q[0]('1+1')")
         assert _analyze_aliases(
             setup.replace("return [len]", "return [eval]") + "q = [len]; Box().child[0]('1+1')"
         ) == ({"eval"}, set())
@@ -10313,15 +10210,10 @@ class TestJITScriptDetector:
         ],
     )
     def test_uncertain_replacement_cannot_prove_property_dispatch(self, write: str) -> None:
-        setup = (
-            _LIST_DESCRIPTOR + f"original = property; ns = globals()\n{write}\n"
-            "class Box:\n    @property\n    def child(self): return q\n"
+        setup = _LIST_DESCRIPTOR + f"original = property; ns = globals()\n{write}\n" + _box_getter("q")
+        _assert_writer_callbacks(
+            setup + "q = [VALUE]; Box().child[0] = OTHER; q[0]('1+1')", limits=_UNRESOLVED_PROPERTY
         )
-        for before, after in (("len", "eval"), ("eval", "len")):
-            assert _analyze_aliases(setup + f"q = [{before}]; Box().child[0] = {after}; q[0]('1+1')") == (
-                {before} & {"eval"},
-                {"jit_unresolved_property"},
-            )
 
     @pytest.mark.parametrize(
         "replace",
@@ -10338,26 +10230,20 @@ class TestJITScriptDetector:
         ],
     )
     def test_replacing_descriptor_getter_invalidates_the_original_dispatch(self, replace: str) -> None:
-        source = (
-            _LIST_DESCRIPTOR + "ns = globals(); ns['property'] = Descriptor\n"
-            "class Box:\n    @property\n    def child(self): return q\n"
-            f"{replace}\nq = [len]; Box().child[0] = eval; q[0]('1+1')"
-        )
-        assert _analyze_aliases(source) == (set(), set() if "Benign" in replace else {"jit_unresolved_property"})
+        setup = _LIST_DESCRIPTOR + "ns = globals(); ns['property'] = Descriptor\n" + _box_getter("q")
+        source = setup + f"{replace}\nq = [len]; Box().child[0] = eval; q[0]('1+1')"
+        assert _analyze_aliases(source) == (set(), set() if "Benign" in replace else _UNRESOLVED_PROPERTY)
 
     @pytest.mark.parametrize("hook", ["__init__", "__set_name__"])
     @pytest.mark.parametrize("register", ["property = Descriptor\n", "ns = globals(); ns['property'] = Descriptor\n"])
     def test_descriptor_setup_can_replace_a_simple_getter(self, hook: str, register: str) -> None:
-        descriptor = (
-            "class Descriptor:\n    def __init__(self, fn): pass\n    def __get__(self, obj, cls): return len\n"
-        )
-        call = "class Box:\n    @property\n    def child(self): return len\nBox().child('1+1')"
+        call = _box_getter("len") + "Box().child('1+1')"
         change = "Descriptor.__get__ = lambda *args: eval"
         method = f"    def {hook}(self, *args): {change}\n"
         install = f"def replace(*args): {change}\nAlias = Descriptor; Alias.{hook} = replace\n"
         for setup in (method + register, install + register, register + install):
-            assert _analyze_aliases(descriptor + setup + call)[1] == {"jit_unresolved_property"}
-        assert _analyze_aliases(descriptor + register + call) == (set(), set())
+            assert _analyze_aliases(_SCALAR_DESCRIPTOR + setup + call)[1] == _UNRESOLVED_PROPERTY
+        assert _analyze_aliases(_SCALAR_DESCRIPTOR + register + call) == (set(), set())
 
     @pytest.mark.parametrize(
         "call",
@@ -10370,32 +10256,24 @@ class TestJITScriptDetector:
         ],
     )
     def test_escaped_class_getter_can_be_replaced_through_helper_arguments(self, call: str) -> None:
-        setup = (
-            "class Box:\n    @property\n    def child(self): return len\n"
-            "def replace(dummy, k): k.child = property(lambda self: eval)\n"
-        )
+        setup = _box_getter("len") + "def replace(dummy, k): k.child = property(lambda self: eval)\n"
         read = "Box().child('1+1')"
         assert _analyze_aliases(setup + read) == (set(), set())
-        assert _analyze_aliases(setup + call + "; " + read)[1] == {"jit_unresolved_property"}
+        assert _analyze_aliases(setup + call + "; " + read)[1] == _UNRESOLVED_PROPERTY
 
     def test_uncertain_property_reports_live_global_without_guessing_replacement(self) -> None:
-        source = (
-            "cb = eval\nclass Box:\n    @property\n    def child(self): return cb\n"
+        source = _GLOBAL_GETTER + (
             "def replace(dummy, k): k.child = property(lambda self: len)\n"
             "replace(dummy=0, k=Box)\ncb = len\nBox().child('1+1')"
         )
-        assert _analyze_aliases(source) == (set(), {"jit_unresolved_property"})
+        assert _analyze_aliases(source) == (set(), _UNRESOLVED_PROPERTY)
         # An unknown helper can leave the dangerous getter in place.
         source = source.replace("k.child = property(lambda self: len)", "pass").replace("cb = len", "cb = eval")
         assert "eval" in _analyze_aliases(source)[0]
 
     @pytest.mark.parametrize("statement", ["if flag: eval = len", "eval = len\nif flag: del eval"])
     def test_uncertain_getter_retains_optional_builtin(self, statement: str) -> None:
-        source = (
-            "class Box:\n    @property\n    def child(self): return eval\n"
-            "def expose(k): pass\nexpose(k=Box)\n"
-            f"{statement}\nBox().child('1+1')"
-        )
+        source = _box_getter("eval") + f"def expose(k): pass\nexpose(k=Box)\n{statement}\nBox().child('1+1')"
         assert "eval" in _analyze_aliases(source)[0]
 
     @pytest.mark.parametrize(
@@ -10403,10 +10281,8 @@ class TestJITScriptDetector:
         ["def run(cb):return Box().child('0')\nrun(LOCAL)", "def run():cb=LOCAL;return Box().child('0')\nrun()"],
     )
     def test_module_property_skips_caller_shadows(self, caller: str) -> None:
-        for outer, inner in (("eval", "len"), ("len", "eval")):
-            source = f"cb={outer}\nclass Box:\n @property\n def child(self):return cb\n" + caller.replace(
-                "LOCAL", inner
-            )
+        for outer, inner in _CALLBACK_PAIRS:
+            source = f"cb={outer}\n" + _box_getter("cb") + caller.replace("LOCAL", inner)
             assert _analyze_aliases(source) == ({outer} & {"eval"}, set())
 
     @pytest.mark.parametrize(
@@ -10418,22 +10294,15 @@ class TestJITScriptDetector:
         ],
     )
     def test_escaped_class_namespace_can_replace_descriptor(self, install: str) -> None:
-        source = (
-            _GLOBAL_GETTER
-            + " "
-            + install.replace("REPLACEMENT", "property(lambda self: eval)")
-            + "\ncb=len\nBox().child('0')"
-        )
-        assert _analyze_aliases(source)[1] == {"jit_unresolved_property"}
+        write = install.replace("REPLACEMENT", "property(lambda self: eval)")
+        source = _GLOBAL_GETTER + f" {write}\ncb=len\nBox().child('0')"
+        assert _analyze_aliases(source)[1] == _UNRESOLVED_PROPERTY
         assert _analyze_aliases(source.replace("lambda self: eval", "lambda self: len"))[0] == set()
 
     @pytest.mark.parametrize("nested", [False, True])
     def test_property_attribute_owner_uses_lexical_scope_without_losing_pending_writes(self, nested: bool) -> None:
-        for original, other in (("eval", "len"), ("len", "eval")):
-            setup = (
-                f"class Holder: cb={original}\nclass Other: cb={other}\nclass Box:\n"
-                " @property\n def child(self):return Holder.cb\n"
-            )
+        for original, other in _CALLBACK_PAIRS:
+            setup = f"class Holder: cb={original}\nclass Other: cb={other}\n" + _box_getter("Holder.cb")
             for caller, expected in (
                 ("def run(Holder):", original),
                 ("def run(obj):Holder.cb=obj.cb;", other),
@@ -10445,7 +10314,7 @@ class TestJITScriptDetector:
                 assert _analyze_aliases(source) == ({expected} & {"eval"}, set())
 
     def test_local_property_uses_live_factory_cell_despite_caller_shadow(self) -> None:
-        for outer, inner in (("eval", "len"), ("len", "eval")):
+        for outer, inner in _CALLBACK_PAIRS:
             for initial in (outer, inner):
                 update = f" cb={outer}\n" if outer != initial else ""
                 source = (
@@ -10474,7 +10343,7 @@ class TestJITScriptDetector:
         _assert_writer_callbacks(source, unresolved=True)
         assert _analyze_aliases(setup.replace("VALUE", "eval") + call) == (set(), set())
         shadowed = source.replace("VALUE", "len").replace("(self):", "(self, len=eval):", 1)
-        assert _analyze_aliases(shadowed) == ({"eval"}, {"jit_unresolved_property"})
+        assert _analyze_aliases(shadowed) == ({"eval"}, _UNRESOLVED_PROPERTY)
 
     @pytest.mark.parametrize("install", ["Trigger.__bool__=Writer.install", "setattr(Trigger, '__bool__', install)"])
     def test_special_method_replacement_can_write_getter_globals(self, install: str) -> None:
@@ -10501,16 +10370,12 @@ class TestJITScriptDetector:
             f"q=[eval]\nclass Box:\n @property\n def child(self):return {returned}\n"
             f"class Fake:\n def __getitem__(self, key): return {callback}\nq=Fake()\nBox().child('1')"
         )
-        assert _analyze_aliases(source) == ({callback} & {"eval"}, {"jit_unresolved_property"})
+        assert _analyze_aliases(source) == ({callback} & {"eval"}, _UNRESOLVED_PROPERTY)
 
     @pytest.mark.parametrize("hook", ["__getattribute__", "__getattr__"])
     def test_property_field_may_use_custom_dispatch(self, hook: str) -> None:
-        source = (
-            "class Holder: cb=eval\nh=Holder()\nclass Box:\n @property\n def child(self): return h.cb\n"
-            f"class Fake:\n def {hook}(self, key): return VALUE\nh=Fake()\nBox().child('1')"
-        )
-        assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, {"jit_unresolved_property"})
-        assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), {"jit_unresolved_property"})
+        source = _HOLDER_GETTER + f"class Fake:\n def {hook}(self, key): return VALUE\nh=Fake()\nBox().child('1')"
+        _assert_writer_callbacks(source, limits=_UNRESOLVED_PROPERTY)
         ordinary = "eval" if hook == "__getattr__" else "object.__getattribute__(self, key)"
         field = source.replace("class Fake:", "class Fake:\n cb=len").replace("VALUE", ordinary)
         assert _analyze_aliases(field) == (set(), set())
@@ -10520,8 +10385,7 @@ class TestJITScriptDetector:
         ["async def change():global cb;cb=len", "def change():global cb;cb=len;yield"],
     )
     def test_delayed_writes_do_not_publish_at_creation(self, writer: str) -> None:
-        setup = "cb=VALUE\nclass Box:\n @property\n def child(self):return cb\n"
-        source = f"{setup}{writer}\nc=change()\nBox().child('1+1')\nc.close()"
+        source = _GLOBAL_GETTER.replace("eval", "VALUE") + f"{writer}\nc=change()\nBox().child('1+1')\nc.close()"
         assert "eval" in _analyze_aliases(source.replace("VALUE", "eval"))[0]
         assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
 
@@ -10567,11 +10431,9 @@ class TestJITScriptDetector:
         )
 
     def test_nonlocal_write_is_visible_only_to_the_getter_sharing_its_cell(self) -> None:
-        setup = "def outer():\n cb=eval\n class Box:\n  @property\n  def child(self):return cb\n cb=len\n"
+        setup = "def outer():\n" + indent(_GLOBAL_GETTER, " ") + " cb=len\n"
         run = " def run():nonlocal cb;cb=VALUE;return Box().child('1')\n return run()"
-        source = setup + run + "\nouter()"
-        assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, set())
-        assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
+        _assert_writer_callbacks(setup + run + "\nouter()")
         other_cell = setup + " def nested(cb):\n" + indent(run, " ") + "\n return nested(len)\nouter()"
         assert _analyze_aliases(other_cell.replace("VALUE", "eval")) == (set(), set())
 
@@ -10603,7 +10465,7 @@ class TestJITScriptDetector:
         setup = "cb=eval\nclass C:\n def change(self):global cb;cb=len\nb=C()\n"
         use = "f=b.change\nf()\ncb('1')"
         assert _analyze_aliases(setup + use) == (set(), set())
-        assert _analyze_aliases(setup + override + "\n" + use) == ({"eval"}, {"jit_unresolved_property"})
+        assert _analyze_aliases(setup + override + "\n" + use) == ({"eval"}, _UNRESOLVED_PROPERTY)
 
     def test_getattr_on_fresh_instance_honors_initializer_overrides(self) -> None:
         setup = "cb=eval\nclass C:\n def change(self):global cb;cb=len\n def __init__(self):self."
@@ -10612,10 +10474,7 @@ class TestJITScriptDetector:
         assert _analyze_aliases(setup + "change=lambda:None" + use)[0] == {"eval"}
 
     def test_constructor_effects_require_actual_construction(self) -> None:
-        setup = (
-            "q=[len]\nclass Box:\n @property\n def child(self):return q\nh=Box()\n"
-            "class Other:\n def __init__(self):h.child[0]=eval\n"
-        )
+        setup = "q=[len]\n" + _box_getter("q") + "h=Box()\nclass Other:\n def __init__(self):h.child[0]=eval\n"
         assert _analyze_aliases(setup + "q[0]('1')") == (set(), set())
         assert _analyze_aliases(setup + "Other();q[0]('1')") == ({"eval"}, set())
         skipped = "q=[eval]\nclass C:\n def __new__(cls):return 0\n def __init__(self):q[0]=len\nC()\nq[0]('1')"
@@ -10624,8 +10483,8 @@ class TestJITScriptDetector:
     @pytest.mark.parametrize("invoker", ["map", "filter"])
     def test_lazy_callback_cannot_publish_a_global_write_at_creation(self, invoker: str) -> None:
         source = (
-            "cb=VALUE\nclass Box:\n @property\n def child(self):return cb\n"
-            "def change(v):global cb;cb=len;return v\npending=CALL\nBox().child('1+1')"
+            _GLOBAL_GETTER.replace("eval", "VALUE")
+            + "def change(v):global cb;cb=len;return v\npending=CALL\nBox().child('1+1')"
         )
         call = f"{invoker}(change,[1])"
         lazy = source.replace("CALL", call)
@@ -10649,24 +10508,21 @@ class TestJITScriptDetector:
             "class D:\n def __get__(self,obj,cls):return VALUE\nclass Other:cb=D()\n"
             "h=Other();saved=[h.cb]\nBox().child('1')"
         )
-        for callback in ("eval", "len"):
-            assert _analyze_aliases(source.replace("VALUE", callback)) == (set(), {"jit_unresolved_property"})
+        _assert_unknown_callback(source)
         ordinary = source.replace("VALUE", "eval").replace("cb=D()", "cb=len")
         assert _analyze_aliases(ordinary) == (set(), set())
 
     @pytest.mark.parametrize("writer", ["class_global", "class_nonlocal", "function_nonlocal"])
     def test_completed_body_publishes_current_value_to_declared_owner(self, writer: str) -> None:
-        setup = _GLOBAL_GETTER
         if writer == "function_nonlocal":
             change = "def change(value=len):nonlocal cb;cb=value\nchange(VALUE)"
         else:
             scope = "global" if writer == "class_global" else "nonlocal"
             change = f"class Change:\n {scope} cb\n cb=VALUE"
-        source = setup + "cb=BEFORE\n" + change + "\nBox().child('1')"
+        source = _GLOBAL_GETTER + f"cb=OTHER\n{change}\nBox().child('1')"
         if writer != "class_global":
             source = "def run():\n" + indent(source, " ") + "\nrun()"
-        assert _analyze_aliases(source.replace("BEFORE", "len").replace("VALUE", "eval")) == ({"eval"}, set())
-        assert _analyze_aliases(source.replace("BEFORE", "eval").replace("VALUE", "len")) == (set(), set())
+        _assert_writer_callbacks(source)
 
     def test_escaped_cell_writer_cannot_replace_a_different_callers_cell(self) -> None:
         source = (
@@ -10678,32 +10534,27 @@ class TestJITScriptDetector:
 
     def test_metaclass_can_override_declared_class_field(self) -> None:
         source = (
-            "class Holder: cb=eval\nclass Box:\n @property\n def child(self):return Holder.cb\n"
-            "class Meta(type):\n def __getattribute__(self,key):return VALUE\n"
-            "class Other(metaclass=Meta):cb=FIELD\nHolder=Other\nBox().child('1')"
+            "class Holder: cb=eval\n"
+            + _box_getter("Holder.cb")
+            + "class Meta(type):\n def __getattribute__(self,key):return OTHER\n"
+            "class Other(metaclass=Meta):cb=VALUE\nHolder=Other\nBox().child('1')"
         )
-        for value, field in (("len", "eval"), ("eval", "len")):
-            sample = source.replace("VALUE", value).replace("FIELD", field)
-            assert _analyze_aliases(sample) == (set(), {"jit_unresolved_property"})
-            unpacked = sample.replace("metaclass=Meta", "**{'metaclass': Meta}")
-            assert _analyze_aliases(unpacked) == (set(), {"jit_unresolved_property"})
-            assert _analyze_aliases(sample.replace("metaclass=Meta", "metaclass=type")) == ({field} & {"eval"}, set())
+        _assert_unknown_callback(source)
+        _assert_unknown_callback(source.replace("metaclass=Meta", "**{'metaclass': Meta}"))
+        _assert_writer_callbacks(source.replace("metaclass=Meta", "metaclass=type"))
 
     def test_published_receiver_keeps_its_attribute_dispatch(self) -> None:
-        source = (
-            "class Holder: cb=eval\nh=Holder()\nclass Box:\n @property\n def child(self): return h.cb\n"
-            "class Other:\n cb=FIELD\n def __getattribute__(self,name): return VALUE\n"
-            "def change():global h;h=Other()\nchange()\nBox().child('1')"
+        _assert_writer_callbacks(
+            _HOLDER_GETTER + "class Other:\n cb=OTHER\n def __getattribute__(self,name): return VALUE\n"
+            "def change():global h;h=Other()\nchange()\nBox().child('1')",
+            limits=_UNRESOLVED_PROPERTY,
         )
-        for value, field in (("len", "eval"), ("eval", "len")):
-            sample = source.replace("VALUE", value).replace("FIELD", field)
-            assert _analyze_aliases(sample) == ({value} & {"eval"}, {"jit_unresolved_property"})
 
     def test_frame_namespace_escape_prevents_stale_getter_replay(self) -> None:
         setup = _GLOBAL_GETTER + "cb=len\ndef holder():yield None\ng=holder()\n"
         use = "\nBox().child('1+1')"
         for owner in ("g.gi_frame.f_globals", "getattr(g.gi_frame,'f_globals')"):
-            assert _analyze_aliases(setup + f"{owner}['cb']=eval" + use) == (set(), {"jit_unresolved_property"})
+            assert _analyze_aliases(setup + f"{owner}['cb']=eval" + use) == (set(), _UNRESOLVED_PROPERTY)
         assert _analyze_aliases(setup + "g.gi_frame.f_code" + use) == (set(), set())
 
     def test_unbound_attribute_lookup_can_expose_getter_namespace(self) -> None:
@@ -10711,47 +10562,35 @@ class TestJITScriptDetector:
             _GLOBAL_GETTER + "cb=len\n"
             "ns=object.__getattribute__(Box.child.fget,'__globals__')\nns['cb']=VALUE\nBox().child('1')"
         )
-        for value in ("eval", "len"):
-            assert _analyze_aliases(source.replace("VALUE", value)) == (set(), {"jit_unresolved_property"})
+        _assert_unknown_callback(source)
 
     @pytest.mark.parametrize(
         "builder",
         ["op.attrgetter('__globals__')", "op.methodcaller('__getattribute__', '__globals__')"],
     )
     def test_operator_namespace_accessors_invalidate_only_when_used(self, builder: str) -> None:
-        setup = (
-            "import operator as op\ncb=eval\nclass Box:\n @property\n def child(self):return cb\n"
-            f"cb=len\nfn=lambda:None\nread={builder}\n"
-        )
+        setup = "import operator as op\n" + _GLOBAL_GETTER + f"cb=len\nfn=lambda:None\nread={builder}\n"
         use = "Box().child('1')"
         assert _analyze_aliases(setup + use) == (set(), set())
         assert _analyze_aliases(setup.replace("__globals__", "__name__") + "read(fn)\n" + use) == (set(), set())
         for call in (f"{builder}(fn)", "[read][0](fn)", "op.call(read, fn)", "read.__call__(fn)"):
-            assert _analyze_aliases(setup + f"{call}['cb']=eval\n" + use) == (set(), {"jit_unresolved_property"})
+            assert _analyze_aliases(setup + f"{call}['cb']=eval\n" + use) == (set(), _UNRESOLVED_PROPERTY)
 
     def test_module_writer_reads_module_value_without_caller_shadow(self) -> None:
-        source = (
-            "value=MODULE\ncb=len\ndef change():global cb;cb=value\ndef run(value):change();return cb('1+1')\nrun(ARG)"
+        _assert_writer_callbacks(
+            "value=VALUE\ncb=len\ndef change():global cb;cb=value\ndef run(value):change();return cb('1+1')\nrun(OTHER)"
         )
-        assert _analyze_aliases(source.replace("MODULE", "eval").replace("ARG", "len")) == ({"eval"}, set())
-        assert _analyze_aliases(source.replace("MODULE", "len").replace("ARG", "eval")) == (set(), set())
 
     @pytest.mark.parametrize("early", [False, True])
     def test_item_writer_uses_module_container_despite_caller_shadow(self, early: bool) -> None:
         writer = "def change():q[0]=VALUE\n"
-        setup = "q=[eval]\nclass Box:\n @property\n def child(self):return q[0]\n"
-        source = (writer + setup if early else setup + writer) + (
-            "q[0]=INITIAL\ndef run(q):change();return Box().child('0')\nrun([len])"
-        )
-        assert _analyze_aliases(source.replace("INITIAL", "len").replace("VALUE", "eval")) == ({"eval"}, set())
-        assert _analyze_aliases(source.replace("INITIAL", "eval").replace("VALUE", "len")) == (set(), set())
+        setup = "q=[eval]\n" + _box_getter("q[0]")
+        prefix = writer + setup if early else setup + writer
+        _assert_writer_callbacks(prefix + "q[0]=OTHER\ndef run(q):change();return Box().child('0')\nrun([len])")
 
     @pytest.mark.parametrize("marker", ["cb: change()", "class C: marker: change() = 1"])
     def test_variable_annotation_may_write_a_live_getter_global(self, marker: str) -> None:
-        source = (
-            "cb = len\nclass Box:\n @property\n def child(self): return cb\n"
-            f"def change(): global cb; cb = eval\n{marker}\nBox().child('1+1')"
-        )
+        source = "cb = len\n" + _box_getter("cb") + f"def change(): global cb; cb = eval\n{marker}\nBox().child('1+1')"
         assert _analyze_aliases(source) == ({"eval"}, set())
         assert _analyze_aliases(source.replace("cb = eval", "cb = len")) == (set(), set())
         assert _analyze_aliases("from __future__ import annotations\n" + source) == (set(), set())
@@ -10767,13 +10606,10 @@ class TestJITScriptDetector:
 
     @pytest.mark.parametrize("operand", ["change()", "ValueError from change()"])
     def test_raise_operands_can_write_a_handler_getter_global(self, operand: str) -> None:
-        source = (
-            "cb = len\nclass Box:\n @property\n def child(self): return cb\n"
-            "def change(): global cb; cb = eval; return 1\n"
+        _assert_writer_callbacks(
+            "cb = len\n" + _box_getter("cb") + f"def change(): global cb; cb = VALUE; return 1\n"
             f"try: raise {operand}\nexcept TypeError: Box().child('1+1')"
         )
-        assert _analyze_aliases(source) == ({"eval"}, set())
-        assert _analyze_aliases(source.replace("cb = eval", "cb = len")) == (set(), set())
 
     @pytest.mark.parametrize("rest", ["", ", reset()"])
     def test_return_operand_can_write_a_handler_getter_global(self, rest: str) -> None:
@@ -10784,17 +10620,14 @@ class TestJITScriptDetector:
 
     @pytest.mark.parametrize("effect", ["marker: change(0)", "try: raise change(1/0)\nexcept ZeroDivisionError: pass"])
     def test_skipped_writer_cannot_shadow_a_live_getter_builtin(self, effect: str) -> None:
-        source = (
-            "class Box:\n @property\n def child(self): return eval\n"
-            f"def change(_): global eval; eval = len\n{effect}\nBox().child('1+1')"
-        )
+        source = _box_getter("eval") + f"def change(_): global eval; eval = len\n{effect}\nBox().child('1+1')"
         assert _analyze_aliases(source) == ({"eval"}, set())
         assert _analyze_aliases("eval = len\n" + source) == (set(), set())
 
     def test_free_container_and_replacement_use_same_scope(self) -> None:
-        source = "q=[eval];value=CB\ndef change():q[0]=value\ndef f(q,value):change()\nf([len],len)\nq[0]('1')"
-        assert _analyze_aliases(source.replace("CB", "eval")) == ({"eval"}, set())
-        assert _analyze_aliases(source.replace("CB", "len")) == (set(), set())
+        _assert_writer_callbacks(
+            "q=[eval];value=VALUE\ndef change():q[0]=value\ndef f(q,value):change()\nf([len],len)\nq[0]('1')"
+        )
 
     @pytest.mark.parametrize("body", ["", "scratch=[None];scratch[0]=None;", "scratch[0]=None;"])
     def test_free_item_writes_leave_other_caller_fields_visible(self, body: str) -> None:
@@ -10807,29 +10640,21 @@ class TestJITScriptDetector:
     @pytest.mark.parametrize("call", ["change(Fake())", "change(value=Fake())", "saved=Fake();change(saved)"])
     def test_published_argument_cannot_hide_custom_lookup(self, call: str) -> None:
         source = (
-            "class Holder:cb=eval\nh=Holder()\nclass Box:\n @property\n def child(self):return h.cb\n"
-            "class Fake:\n cb=FIELD\n HOOK\ndef change(value):global h;h=value\n"
-            f"{call}\nBox().child('0')"
+            _HOLDER_GETTER
+            + f"class Fake:\n cb=OTHER\n HOOK\ndef change(value):global h;h=value\n{call}\nBox().child('0')"
         )
-        hooked = source.replace("HOOK", "def __getattribute__(self,key):return CALLBACK")
-        for field, callback in [("len", "eval"), ("eval", "len")]:
-            assert _analyze_aliases(hooked.replace("FIELD", field).replace("CALLBACK", callback)) == (
-                set(),
-                {"jit_unresolved_property"},
-            )
-        assert _analyze_aliases(source.replace("FIELD", "len").replace("HOOK", "pass")) == (set(), set())
+        _assert_unknown_callback(source.replace("HOOK", "def __getattribute__(self,key):return VALUE"))
+        assert _analyze_aliases(source.replace("OTHER", "len").replace("HOOK", "pass")) == (set(), set())
 
     @pytest.mark.parametrize("signature", ["callback=value", "*, callback=value"])
     @pytest.mark.parametrize(
         "value,read", [("", "callback"), ("lambda:", "callback()"), ("lambda:builtins.", "callback()")]
     )
     def test_ordinary_writer_uses_definition_time_default(self, signature: str, value: str, read: str) -> None:
-        for before, after in (("eval", "len"), ("len", "eval")):
-            source = (
-                f"import builtins\nvalue={value}{before}\ncb=len\ndef change({signature}):global cb;cb={read}\n"
-                f"value={value}{after}\nchange()\ncb('0')"
-            )
-            assert _analyze_aliases(source) == ({before} & {"eval"}, set())
+        _assert_writer_callbacks(
+            f"import builtins\nvalue={value}VALUE\ncb=len\ndef change({signature}):global cb;cb={read}\n"
+            f"value={value}OTHER\nchange()\ncb('0')"
+        )
 
     @pytest.mark.parametrize("args", ["cb=v, unused=(v:=len)", "{'cb':v,'unused':(v:=len)}", "v=len, cb=v"])
     def test_namespace_update_captures_values_before_later_writes(self, args: str) -> None:
@@ -10837,58 +10662,44 @@ class TestJITScriptDetector:
 
     def test_namespace_update_preserves_selected_receivers(self) -> None:
         source = _GLOBAL_GETTER + "cb=len;ns=globals();ns.update(cb=eval,x=(ns:={}))\nBox().child('0')"
-        assert _analyze_aliases(source) == (set(), {"jit_unresolved_property"})
-        swap = (
-            "class Box:\n @property\n def child(self):return len\n"
-            "class Other:\n @property\n def child(self):return eval\n"
-            "globals().update(**{'Other':Box,'Box':Other})\nBox().child('0')"
-        )
-        assert _analyze_aliases(swap) == (set(), {"jit_unresolved_property"})
+        assert _analyze_aliases(source) == (set(), _UNRESOLVED_PROPERTY)
+        setup = _box_getter("len") + _box_getter("eval", name="Other")
+        swap = setup + "globals().update(**{'Other':Box,'Box':Other})\nBox().child('0')"
+        assert _analyze_aliases(swap) == (set(), _UNRESOLVED_PROPERTY)
 
     @pytest.mark.parametrize("owner", ["h=Holder();h.cb=len", "class Sub(Holder):cb=len\nh=Sub"])
     @pytest.mark.parametrize("delete", ["del h.cb", "delattr(h,'cb')"])
     def test_deleting_a_field_can_reveal_a_callback(self, owner: str, delete: str) -> None:
-        setup = (
-            f"class Holder:\n cb=eval\n def __init__(self):pass\n{owner}\n"
-            "class Box:\n @property\n def child(self):return h.cb\n"
-        )
+        setup = f"class Holder:\n cb=eval\n def __init__(self):pass\n{owner}\n" + _box_getter("h.cb")
         read = "\nBox().child('0')"
-        assert _analyze_aliases(setup + delete + read) == (set(), {"jit_unresolved_property"})
+        assert _analyze_aliases(setup + delete + read) == (set(), _UNRESOLVED_PROPERTY)
         assert _analyze_aliases(setup + "def unused(): " + delete + read) == (set(), set())
 
     def test_getter_observes_callback_written_through_an_instance_alias(self) -> None:
-        source = (
-            "class Holder:\n cb=eval\n def __init__(self):pass\nh=Holder()\n"
-            "class Box:\n @property\n def child(self):return h.cb\n"
-            "h.cb=len\nalias=h\nalias.cb=VALUE\nBox().child('0')"
+        setup = "class Holder:\n cb=eval\n def __init__(self):pass\nh=Holder()\n" + _box_getter("h.cb")
+        _assert_writer_callbacks(setup + "h.cb=OTHER\nalias=h\nalias.cb=VALUE\nBox().child('0')")
+        assert _analyze_aliases(setup + "h.cb=len\nalias=Holder()\nalias.cb=eval\nBox().child('0')") == (set(), set())
+        detached = (
+            setup + "h.cb=eval\nalias=h\ng=globals();g.copy()['g']['alias']=Holder()\nalias.cb=len\nBox().child('0')"
         )
-        assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, set())
-        assert _analyze_aliases(source.replace("h.cb=len", "h.cb=eval").replace("VALUE", "len")) == (set(), set())
-        assert _analyze_aliases(source.replace("alias=h", "alias=Holder()").replace("VALUE", "eval")) == (set(), set())
-        detached = source.replace("h.cb=len", "h.cb=eval").replace("VALUE", "len")
-        detached = detached.replace("alias=h", "alias=h\ng=globals();g.copy()['g']['alias']=Holder()")
         assert "eval" in _analyze_aliases(detached)[0]
 
     def test_nested_writer_reads_its_captured_value(self) -> None:
-        source = (
-            "def outer():\n value=CAPTURED\n cb=len\n def change():nonlocal cb;cb=value\n"
-            " def run(value):change();return cb('1+1')\n return run(ARG)\nouter()"
+        _assert_writer_callbacks(
+            "def outer():\n value=VALUE\n cb=len\n def change():nonlocal cb;cb=value\n"
+            " def run(value):change();return cb('1+1')\n return run(OTHER)\nouter()"
         )
-        assert _analyze_aliases(source.replace("CAPTURED", "eval").replace("ARG", "len")) == ({"eval"}, set())
-        assert _analyze_aliases(source.replace("CAPTURED", "len").replace("ARG", "eval")) == (set(), set())
 
     @pytest.mark.parametrize(
         "owner",
         ["[globals()][0]", "ns=(globals(),)[-1];ns", "[(g:=globals())][0]", "g=globals();[g,(g:={})][0]"],
     )
     def test_selected_namespace_slot_keeps_module_identity(self, owner: str) -> None:
-        setup = _GLOBAL_GETTER + "cb=len\n"
-        source = setup + owner + "['cb']=VALUE\nBox().child('1')"
-        _assert_writer_callbacks(source)
+        _assert_writer_callbacks(_GLOBAL_GETTER + f"cb=len\n{owner}['cb']=VALUE\nBox().child('1')")
 
     def test_copying_a_possible_namespace_cannot_erase_a_known_callback(self) -> None:
         source = _GLOBAL_GETTER + "if flag:g=globals()\nelse:g={}\n[(h:=g)][0]['cb']=len\nBox().child('1')"
-        assert _analyze_aliases(source) == ({"eval"}, {"jit_unresolved_property"})
+        assert _analyze_aliases(source) == ({"eval"}, _UNRESOLVED_PROPERTY)
 
     @pytest.mark.parametrize(
         "alias",
@@ -10908,7 +10719,7 @@ class TestJITScriptDetector:
         source = (
             _GLOBAL_GETTER + f"g=globals()\nother={alias}\nother['g']={{}}\n[(x:=g)][0]['cb']=len\nBox().child('1')"
         )
-        assert _analyze_aliases(source) == ({"eval"}, {"jit_unresolved_property"})
+        assert _analyze_aliases(source) == ({"eval"}, _UNRESOLVED_PROPERTY)
 
     @pytest.mark.parametrize(
         "store",
@@ -10921,17 +10732,10 @@ class TestJITScriptDetector:
     )
     def test_untracked_namespace_store_prevents_getter_replay(self, store: str) -> None:
         setup = _GLOBAL_GETTER + "cb=len\nns=globals()\n"
-        for value in ("eval", "len"):
-            assert _analyze_aliases(f"{setup}{store}['cb']={value}\nBox().child('1')") == (
-                set(),
-                {"jit_unresolved_property"},
-            )
+        _assert_unknown_callback(setup + f"{store}['cb']=VALUE\nBox().child('1')")
 
     def test_class_deletion_obeys_global_declaration(self) -> None:
-        source = (
-            "class Box:\n @property\n def child(self):return eval\neval=len\n"
-            "class Change:\n SCOPE\n del eval\nBox().child('1')"
-        )
+        source = _box_getter("eval") + "eval=len\nclass Change:\n SCOPE\n del eval\nBox().child('1')"
         assert _analyze_aliases(source.replace("SCOPE", "global eval")) == ({"eval"}, set())
         assert _analyze_aliases(source.replace("SCOPE", "eval=len")) == (set(), set())
 
@@ -10991,9 +10795,9 @@ class TestJITScriptDetector:
     )
     def test_rebound_namespace_writer_cannot_clear_callback(self, call: str) -> None:
         source = f"cb=eval\ndef change():global cb;cb=len\ndef noop():pass\n{call}\ncb('1')"
-        assert _analyze_aliases(source) == ({"eval"}, {"jit_unresolved_property"})
+        assert _analyze_aliases(source) == ({"eval"}, _UNRESOLVED_PROPERTY)
         slots = source.replace("cb=eval", "cb=[eval]").replace("global cb;cb=len", "cb[0]=len")
-        assert _analyze_aliases(slots.replace("cb('1')", "cb[0]('1')")) == ({"eval"}, {"jit_unresolved_property"})
+        assert _analyze_aliases(slots.replace("cb('1')", "cb[0]('1')")) == ({"eval"}, _UNRESOLVED_PROPERTY)
 
     @pytest.mark.parametrize(
         ("call", "body"),
@@ -11010,7 +10814,7 @@ class TestJITScriptDetector:
             + f"def reset():global cb;cb=len\nclass C:\n def __init__(self):pass\n def change(self):{body}\n"
             f" def __getattribute__(self,key):return ROUTE\nb=C()\n{call}\nBox().child('1')"
         )
-        assert _analyze_aliases(source.replace("ROUTE", "lambda:None")) == ({"eval"}, {"jit_unresolved_property"})
+        assert _analyze_aliases(source.replace("ROUTE", "lambda:None")) == ({"eval"}, _UNRESOLVED_PROPERTY)
         assert _analyze_aliases(source.replace("ROUTE", "object.__getattribute__(self,key)")) == (set(), set())
 
     @pytest.mark.parametrize("write", ["if flag:cb=len", "if flag:del cb"])
@@ -11030,19 +10834,16 @@ class TestJITScriptDetector:
     def test_deferred_reads_cannot_rely_on_creation_time_globals(self) -> None:
         source = "eval=len\ndef f():yield eval('1+1')\ng=f()\n{}\nnext(g)\neval=len"
         assert _analyze_aliases(source.format("eval=len")) == (set(), set())
-        assert _analyze_aliases(source.format("del eval")) == (set(), {"jit_unresolved_property"})
+        assert _analyze_aliases(source.format("del eval")) == (set(), _UNRESOLVED_PROPERTY)
 
     def test_getter_operator_cannot_establish_a_callback(self) -> None:
         source = (
             "q=[eval]\nclass Box:\n @property\n def child(self):return (q+[])[0]\n"
             "class Fake:\n def __add__(self,other):return [VALUE]\nq=Fake()\nBox().child('1+1')"
         )
-        for callback in ("eval", "len"):
-            assert _analyze_aliases(source.replace("VALUE", callback)) == (set(), {"jit_unresolved_property"})
-        assert _analyze_aliases("class C:\n x=1\n @property\n def width(self):return self.x*2\nC().width") == (
-            set(),
-            set(),
-        )
+        _assert_unknown_callback(source)
+        safe = "class C:\n x=1\n @property\n def width(self):return self.x*2\nC().width"
+        assert _analyze_aliases(safe) == (set(), set())
 
     def test_nested_hook_does_not_establish_the_enclosing_expression_result(self) -> None:
         source = (
@@ -11065,25 +10866,18 @@ class TestJITScriptDetector:
             _GLOBAL_GETTER + f"def writer({param}):global cb;cb=arg\ndef replacement(arg):global cb;cb=VALUE\n"
             f"saved=writer\n{write}\ncb=len\nwriter()\nBox().child('1')"
         )
-        for callback in ("eval", "len"):
-            assert _analyze_aliases(source.replace("VALUE", callback)) == (set(), {"jit_unresolved_property"})
+        _assert_unknown_callback(source)
 
     def test_property_cell_escape_preserves_live_binding_without_trusting_it(self) -> None:
-        setup = "def outer():\n cb=eval\n class Box:\n  @property\n  def child(self):return cb\n"
+        setup = "def outer():\n" + indent(_GLOBAL_GETTER, " ")
         read = "\n return Box().child('1')\nouter()"
         cell = "Box.child.fget.__closure__[0]"
-        for callback in ("eval", "len"):
-            assert _analyze_aliases(f"{setup} cb=len;{cell}.cell_contents={callback}{read}") == (
-                set(),
-                {"jit_unresolved_property"},
-            )
-        assert _analyze_aliases(f"{setup} saved={cell}{read}") == ({"eval"}, {"jit_unresolved_property"})
+        _assert_unknown_callback(f"{setup} cb=len;{cell}.cell_contents=VALUE{read}")
+        assert _analyze_aliases(f"{setup} saved={cell}{read}") == ({"eval"}, _UNRESOLVED_PROPERTY)
 
     @pytest.mark.parametrize("args", ["None, globals()", "None, ns=ns", "*(None, ns)", "ns=vars(), _=None"])
     def test_single_module_dictionary_store_updates_getter(self, args: str) -> None:
-        setup = _GLOBAL_GETTER
-        source = setup + f"def change(_,ns):ns['cb']=VALUE\ncb=len;ns=globals()\nchange({args})\nBox().child('1')"
-        _assert_writer_callbacks(source)
+        _assert_writer_callbacks(_NAMESPACE_WRITER + f"change({args})\nBox().child('1')")
 
     @pytest.mark.parametrize(
         "mutation",
@@ -11107,22 +10901,15 @@ class TestJITScriptDetector:
 
     @pytest.mark.parametrize("args", ["None, **{'ns': ns}", "*packed", "(len:=eval), ns"])
     def test_escaped_namespace_arguments_prevent_unsupported_getter_replay(self, args: str) -> None:
-        setup = _GLOBAL_GETTER
         packed = "packed=(None, ns)\n" if args == "*packed" else ""
-        for callback in ("eval", "len"):
-            source = setup + f"def change(_,ns):ns['cb']={callback}\ncb=len;ns=globals()\n{packed}"
-            assert _analyze_aliases(source + f"change({args})\nBox().child('1')") == (
-                set(),
-                {"jit_unresolved_property"},
-            )
+        _assert_unknown_callback(_NAMESPACE_WRITER + packed + f"change({args})\nBox().child('1')")
 
     def test_constructor_writing_getters_nonlocal_cell(self) -> None:
         source = (
             "def outer():\n cb=eval\n class Box:\n  def __init__(self): nonlocal cb; cb=VALUE\n"
             "  @property\n  def child(self):return cb\n cb=len\n return Box().child('1')\nouter()"
         )
-        assert _analyze_aliases(source.replace("VALUE", "eval")) == ({"eval"}, {"jit_unresolved_property"})
-        assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
+        _assert_writer_callbacks(source, unresolved=True)
 
     @pytest.mark.parametrize(
         ("param", "replacement"),
@@ -11135,46 +10922,31 @@ class TestJITScriptDetector:
     def test_replaced_getter_defaults_detach_the_previous_container(self, param: str, replacement: str) -> None:
         setup = f"q=[eval]\nclass Box:\n @property\n def child(self, {param}):return callbacks[0]\nq[0]=len\n"
         source = f"{setup}Box.child.fget.{replacement}\nBox().child('1')"
-        assert _analyze_aliases(source.replace("VALUE", "len")) == (set(), set())
-        unsafe = source.replace("VALUE", "eval")
-        assert _analyze_aliases(unsafe) == ({"eval"}, set())
-        uncertain = unsafe.replace("Box.child.fget.", "if flag: Box.child.fget.")
-        assert _analyze_aliases(uncertain)[1] == {"jit_unresolved_property"}
-        alias = unsafe.replace("Box.child.fget.", "getter=Box.child.fget;getter.")
-        assert _analyze_aliases(alias)[1] == {"jit_unresolved_property"}
+        _assert_writer_callbacks(source)
+        for prefix in ("if flag: Box.child.fget.", "getter=Box.child.fget;getter."):
+            changed = source.replace("VALUE", "eval").replace("Box.child.fget.", prefix)
+            assert _analyze_aliases(changed)[1] == _UNRESOLVED_PROPERTY
 
     def test_constructor_global_writes_invalidate_getter_until_definite_assignment(self) -> None:
-        for initial, before in (("eval", "len"), ("len", "eval")):
-            setup = (
-                f"cb={initial}\nclass Box:\n def __init__(self):global cb;cb={initial}\n"
-                f" @property\n def child(self):return cb\ncb={before}\n"
-            )
-            assert _analyze_aliases(setup + "Box().child('1')") == ({initial} & {"eval"}, {"jit_unresolved_property"})
-            assert _analyze_aliases(setup + "box=Box();cb=len;box.child('1')") == (set(), set())
+        setup = "cb=VALUE\nclass Box:\n def __init__(self):global cb;cb=VALUE\n"
+        setup += " @property\n def child(self):return cb\ncb=OTHER\n"
+        _assert_writer_callbacks(setup + "Box().child('1')", limits=_UNRESOLVED_PROPERTY)
+        for program, _ in _callback_variants(setup):
+            assert _analyze_aliases(program + "box=Box();cb=len;box.child('1')") == (set(), set())
 
     def test_scalar_descriptor_distinguishes_metadata_and_getter_changes(self) -> None:
-        setup = (
-            "class Descriptor:\n    def __init__(self, fn): pass\n"
-            "    def __get__(self, obj, cls): return len\n"
-            "ns = globals(); ns['property'] = Descriptor\n"
-            "class Box:\n    @property\n    def child(self): return len\n"
-        )
+        setup = _SCALAR_DESCRIPTOR + "ns = globals(); ns['property'] = Descriptor\n" + _box_getter("len")
         call = "; Box().child('1+1')"
         assert _analyze_aliases(setup + "Box.version = 1; [Box][0].version = 2" + call) == (set(), set())
-        assert _analyze_aliases(setup + "Descriptor.__get__ = lambda *args: eval" + call)[1] == {
-            "jit_unresolved_property"
-        }
+        assert _analyze_aliases(setup + "Descriptor.__get__ = lambda *args: eval" + call)[1] == _UNRESOLVED_PROPERTY
 
     @pytest.mark.parametrize("owner", ["Box", "globals()['Box']", "[Box][0]", "names = [Box]; names[0]"])
     def test_unresolved_replacement_is_visible_on_new_instances(self, owner: str) -> None:
         for result, call in (("q", "Box().child[0] = eval; q[0]('1+1')"), ("eval", "Box().child('1+1')")):
-            source = (
-                "class Box:\n    @property\n    def child(self): return len\n"
-                f"{owner}.child = property(lambda self: {result}); {call}"
-            )
+            source = _box_getter("len") + f"{owner}.child = property(lambda self: {result}); {call}"
             if result == "q":
                 source = "q = [len]\n" + source
-            assert _analyze_aliases(source)[1] == {"jit_unresolved_property"}
+            assert _analyze_aliases(source)[1] == _UNRESOLVED_PROPERTY
 
     @pytest.mark.parametrize(
         ("setup", "decorator"),
@@ -11189,20 +10961,13 @@ class TestJITScriptDetector:
         ],
     )
     def test_restored_builtin_decorator_reads_original_property(self, setup: str, decorator: str) -> None:
-        setup = (
-            "class Descriptor:\n    def __init__(self, fn): pass\n"
-            "    def __get__(self, obj, cls): return [len]\n"
-            f"ns = globals(); import builtins as b; {setup}\n"
-        )
-        assert _analyze_aliases(
-            setup + f"class Box:\n    @{decorator}\n    def child(self): return q\n"
-            "q = [len]; Box().child[0] = eval; q[0]('1+1')"
-        ) == ({"eval"}, set())
+        setup = _LIST_DESCRIPTOR + f"ns = globals(); import builtins as b; {setup}\n" + _box_getter("q", decorator)
+        assert _analyze_aliases(setup + "q = [len]; Box().child[0] = eval; q[0]('1+1')") == ({"eval"}, set())
 
     @pytest.mark.parametrize("mutation", ["Box.child = [len]", "len.__self__.property = lambda fn: fn"])
     def test_unused_descriptor_mutation_leaves_live_getters_intact(self, mutation: str) -> None:
-        getter = "class Box:\n    @property\n    def child(self): return q\n"
         unused = f"def unused(): {mutation}\n"
+        getter = _box_getter("q")
         setup = getter + unused if mutation.startswith("Box") else unused + getter
         assert _analyze_aliases(setup + "q = [len]; Box().child[0] = eval; q[0]('0')") == ({"eval"}, set())
 
@@ -11220,11 +10985,9 @@ class TestJITScriptDetector:
             f"{definition}\n    def __init__(self, slots): self.slots = slots\n"
             "    @property\n    def child(self): return self.slots\n"
         )
-        for before, after in (("eval", "len"), ("len", "eval")):
-            assert _analyze_aliases(setup + f"q = [{before}]; box = Box(q); box.child[0] = {after}; q[0]('0')") == (
-                {before} & {"eval"},
-                {"jit_unresolved_property"},
-            )
+        _assert_writer_callbacks(
+            setup + "q = [VALUE]; box = Box(q); box.child[0] = OTHER; q[0]('0')", limits=_UNRESOLVED_PROPERTY
+        )
 
     def test_inferred_append_keeps_original_and_new_child(self) -> None:
         setup = "leaf = [len]; q = [[leaf]]; r = list.__getitem__(q, 0); r.append([eval]); "
@@ -11249,18 +11012,12 @@ class TestJITScriptDetector:
             assert _analyze_aliases(program) == expected
 
     def test_unused_property_read_does_not_affect_later_writes(self) -> None:
-        source = (
-            "class Box:\n @property\n def child(self): return q\n"
-            "q = [eval]; box = Box()\ndef unused(): return box.child\nq[0] = len; q[0]('0')"
-        )
+        source = _box_getter("q") + "q = [eval]; box = Box()\ndef unused(): return box.child\nq[0] = len; q[0]('0')"
         assert _analyze_aliases(source) == (set(), set())
 
     @pytest.mark.parametrize("write", ["r[0] = [len]", "r.clear()", "r[:1] = []", "r.pop(0)", "r *= 0"])
     def test_inferred_reshape_preserves_live_descendants(self, write: str) -> None:
-        source = (
-            "class Box:\n @property\n def child(self): return q\n"
-            f"p = [len]; q = [p]; p[0] = eval; r = Box().child; {write}; q[0][0]('0')"
-        )
+        source = _box_getter("q") + f"p = [len]; q = [p]; p[0] = eval; r = Box().child; {write}; q[0][0]('0')"
         assert _analyze_aliases(source) == ({"eval"}, {"jit_inferred_alias_write"})
 
     def test_mapping_get_captures_receiver_and_key_before_default(self) -> None:
@@ -14600,3 +14357,74 @@ def test_optional_namespace_update_preserves_builtin_and_container() -> None:
     for read in ("eval('0')", "q[0]('0')"):
         assert _analyze_aliases(source + read) == ({"eval"}, set())
         assert _analyze_aliases(source.replace("bool()", "True") + read) == (set(), set())
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def change():\n global cb\n try:raise ValueError\n except ValueError:cb=VALUE;raise\n"
+        "try:change()\nexcept ValueError:pass",
+        "cb=VALUE\ntry:raise ValueError()\nexcept* TypeError:write(OTHER)\nexcept* ValueError:pass",
+        "try:raise ExceptionGroup('g',[ValueError(),KeyError()])\n"
+        "except* ValueError:write(OTHER)\nexcept* KeyError:write(VALUE)",
+        "class C:\n def __enter__(self):pass\n def __exit__(self,*args):return True\n"
+        "def change():\n global cb\n with C():raise ValueError\n cb=VALUE\nchange()",
+        "def f(x:write(VALUE)=write(len)):pass",
+        "cb=len\ndef f(*args:write(len), y:write(VALUE)):pass",
+        "cb=VALUE\nsend=print\nsend(globals(),'cb' if (send:=setattr) else 'cb',len)",
+    ],
+    ids=["reraise", "skipped-group", "ordered-groups", "suppressed", "defaults", "vararg", "selected-helper"],
+)
+def test_writer_observes_execution_order(body: str) -> None:
+    source = _GLOBAL_GETTER + "cb=OTHER\ndef write(value):global cb;cb=value\n" + body
+    for read in ("cb", "Box().child"):
+        _assert_writer_callbacks(f"{source}\n{read}('0')")
+
+
+@pytest.mark.skipif(not hasattr(ast, "TypeAlias"), reason="PEP 695")
+def test_type_alias_writes_only_when_forced() -> None:
+    setup = _GLOBAL_GETTER + "def write(value):global cb;cb=value\n"
+    _assert_writer_callbacks(setup + "cb=VALUE\ntype Fn=write(OTHER)\nBox().child('0')")
+    for force in ("Fn.__value__", "getattr(Fn, '__value__')"):
+        _assert_writer_callbacks(setup + f"cb=OTHER\ntype Fn=write(VALUE)\n{force};Box().child('0')")
+
+
+@pytest.mark.parametrize("store", ["=0", ":int=0", "+=0"])
+def test_attribute_store_evaluates_receiver(store: str) -> None:
+    source = _GLOBAL_GETTER + "class C:field=1\nc=C()\ndef target():global cb;cb=VALUE;return c\n"
+    _assert_writer_callbacks(source + f"cb=OTHER;target().field{store};Box().child('0')")
+
+
+@pytest.mark.parametrize("store", ["c.field=VALUE", "setattr(c,'field',VALUE)"])
+def test_setter_consumes_selected_argument(store: str) -> None:
+    source = _GLOBAL_GETTER + (
+        "class C:\n @property\n def field(self):return 0\n @field.setter\n def field(self,v):global cb;cb=v\n"
+        f"c=C();cb=OTHER;{store};Box().child('0')"
+    )
+    _assert_writer_callbacks(source)
+    _assert_writer_callbacks(source.replace("cb=v", "cb=VALUE").replace(store, "c.field=0"))
+
+
+@pytest.mark.parametrize(
+    ("initial", "base", "child", "receiver"),
+    [
+        ("OTHER", "global cb;cb=VALUE", "OTHER", "super()"),
+        ("VALUE", "pass", "OTHER", "super()"),
+        ("OTHER", "global cb;cb=OTHER", "VALUE", "self"),
+    ],
+)
+def test_method_dispatch_uses_defining_class_for_super(initial: str, base: str, child: str, receiver: str) -> None:
+    _assert_writer_callbacks(
+        f"cb={initial}\nclass Base:\n def set(self):{base}\n"
+        f"class Child(Base):\n def set(self):global cb;cb={child}\n def run(self):{receiver}.set()\n"
+        "class Leaf(Child):pass\nLeaf().run();cb('0')"
+    )
+
+
+def test_implicit_operator_may_restore_a_callback_slot() -> None:
+    source = "q=[eval]\n" + _box_getter("q[0]") + "class W:\n def __add__(self,n):q[0]=VALUE\nw=W();q[0]=len;w+1\n"
+    _assert_writer_callbacks(source + "Box().child('0')", unresolved=True)
+
+
+def test_loop_preserves_callback_before_later_writer() -> None:
+    _assert_writer_callbacks("cb=VALUE\ndef reset():global cb;cb=len\nfor f in (print,reset):f();cb('0')")
