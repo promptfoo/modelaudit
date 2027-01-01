@@ -690,14 +690,10 @@ def get_cve_2025_32434_explanation(vulnerability_type: str) -> str:
 
 def get_cve_2024_5480_explanation(vulnerability_type: str) -> str:
     """Explain RPC risk independently of the rejected CVE record."""
-    if vulnerability_type == "pytorch_version":
-        return (
-            "CVE-2024-5480 was rejected. The record establishes no affected or fixed PyTorch versions. "
-            "Restrict torch.distributed.rpc access to trusted nodes."
-        )
     return (
-        "CVE-2024-5480 was rejected. Untrusted callers of torch.distributed.rpc can still send "
-        "PythonUDF calls such as eval or exec to remote workers. Restrict RPC access to trusted nodes."
+        "CVE-2024-5480 was rejected and establishes no affected or fixed PyTorch versions. "
+        "Untrusted callers can send Python functions to remote workers via torch.distributed.rpc. "
+        "Restrict RPC access to trusted nodes."
     )
 
 

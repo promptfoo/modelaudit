@@ -4285,7 +4285,7 @@ class PickleScanner(BaseScanner):
         if not matches:
             return
 
-        _record_cve_attributions(result, list(matches.values()), include_risk_score=False)
+        _record_cve_attributions(result, list(matches.values()))
 
         for key, attribution in matches.items():
             if key == setitem_key and dangerous_system_context is not None:

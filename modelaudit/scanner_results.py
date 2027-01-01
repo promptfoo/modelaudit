@@ -839,6 +839,13 @@ class ScanResult:
             "skipped_scanner_ids",
         }
         for key, value in other.metadata.items():
+            if key == "cve_attributions":
+                from .detectors.cve_patterns import merge_cve_evidence
+
+                merge_cve_evidence(self.metadata, value)
+                continue
+            if key in ("cve_count", "primary_cve") and "cve_attributions" in other.metadata:
+                continue
             if key == CALL_GRAPH_SOURCE_FINGERPRINTS_METADATA_KEY and isinstance(value, Mapping):
                 # Snapshot legacy records before a later field can mutate shared data.
                 self._merge_private_field(key, value)
@@ -876,6 +883,8 @@ class ScanResult:
                 continue
             if key == MEMBER_FILE_HASHES_TOTAL_METADATA_KEY and isinstance(value, int) and not isinstance(value, bool):
                 continue
+            if key == "cve_risk_score" and isinstance(self.metadata.get(key), float) and isinstance(value, float):
+                value = max(self.metadata[key], value)
             if key in self.metadata and isinstance(self.metadata[key], dict) and isinstance(value, dict):
                 self.metadata[key].update(value)
             else:

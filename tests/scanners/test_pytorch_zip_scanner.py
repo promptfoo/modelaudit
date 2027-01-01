@@ -13038,25 +13038,7 @@ def test_pytorch_zip_generic_version_metadata_does_not_trigger_cve_version_check
     scanner = PyTorchZipScanner()
     result = scanner.scan(str(model_path))
 
-    cve_version_checks = [
-        c
-        for c in result.checks
-        if c.status == CheckStatus.FAILED
-        and "PyTorch Version Check" in c.name
-        and any(
-            cve in c.name
-            for cve in [
-                "CVE-2025-32434",
-                "CVE-2026-24747",
-                "CVE-2022-45907",
-                "CVE-2024-48063",
-            ]
-        )
-    ]
-    assert len(cve_version_checks) == 0, (
-        "Generic metadata version should not trigger framework CVE checks. "
-        f"Found: {[(c.name, c.message) for c in cve_version_checks]}"
-    )
+    _assert_no_runtime_pytorch_cve_failures(result)
 
 
 def test_pytorch_zip_tensor_metadata_validation(tmp_path: Path) -> None:
@@ -13304,8 +13286,14 @@ def test_pytorch_zip_rejected_rpc_cve_requires_artifact_evidence(
     result = scanner.scan(str(path))
     assert all(check.details.get("cve_id") != "CVE-2024-5480" for check in result.checks)
 
-    path = create_mock_pytorch_zip(tmp_path / "rpc.pt", data={"payload": "rpc_async eval(payload)"}, prefix="archive")
+    path = create_mock_pytorch_zip(tmp_path / "rpc.pt", data={"payload": "sklearn eval(payload)"}, prefix="archive")
+    with zipfile.ZipFile(path, "a") as archive:
+        archive.writestr("archive/extra.pkl", pickle.dumps("rpc_async eval(payload)"))
     result = scanner.scan(str(path))
+    assert result.metadata["cve_count"] == 1
+    assert result.metadata["primary_cve"] == "CVE-2020-13092"
+    assert result.metadata["cve_risk_score"] == pytest.approx(0.784)
+    assert [a["cve_id"] for a in result.metadata["cve_attributions"]] == ["CVE-2020-13092", "CVE-2024-5480"]
     [check] = [c for c in result.checks if c.details.get("cve_id") == "CVE-2024-5480"]
     assert check.status == CheckStatus.FAILED and check.rule_code == "S104"
     assert check.details["cve_status"] == "REJECTED"

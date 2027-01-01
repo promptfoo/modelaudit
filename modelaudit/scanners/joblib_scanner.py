@@ -1062,30 +1062,23 @@ class JoblibScanner(BaseScanner):
         _record_cve_attributions(result, cve_attributions)
         for attr in cve_attributions:
             severity = IssueSeverity.CRITICAL if attr.severity == "CRITICAL" else IssueSeverity.WARNING
-            details: dict[str, Any] = {
-                "cve_id": attr.cve_id,
-                "cwe": attr.cwe,
-                "confidence": attr.confidence,
-                "patterns_matched": attr.patterns_matched.copy(),
-                "remediation": attr.remediation,
-            }
+            details = attr.to_dict()
+            del details["severity"]  # Joblib maps HIGH to a warning.
             if attr.cve_status == "REJECTED":
-                details["cve_status"] = attr.cve_status
-                details["description"] = attr.description
                 name = f"Joblib Pattern Detection: {attr.label}"
                 message = f"{attr.label}: {attr.description}"
+                rule_code = PickleScanner._rule_code_for_cve_attribution(attr.patterns_matched)
                 why = f"{attr.label} is a historical reference. {attr.remediation}"
             else:
-                details["cvss"] = attr.cvss
-                details["affected_versions"] = attr.affected_versions
+                del details["description"]
                 name = f"CVE Detection: {attr.label}"
                 message = f"Detected {attr.label}: {attr.description}"
+                rule_code = None
                 why = (
                     f"This file contains patterns associated with {attr.cve_id}, "
                     f"a {attr.severity.lower()} vulnerability affecting {attr.affected_versions}. "
                     f"Remediation: {attr.remediation}"
                 )
-
             result.add_check(
                 name=name,
                 passed=False,
@@ -1093,6 +1086,7 @@ class JoblibScanner(BaseScanner):
                 severity=severity,
                 location=context,
                 details=details,
+                rule_code=rule_code,
                 why=why,
             )
 

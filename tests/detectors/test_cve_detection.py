@@ -1,19 +1,4 @@
-"""
-Comprehensive test suite for CVE-specific detection in ModelAudit.
-
-This module tests detection of:
-- CVE-2020-13092: scikit-learn joblib.load deserialization vulnerability
-- CVE-2024-34997: joblib NumpyArrayWrapper deserialization vulnerability
-- CVE-2022-45907: PyTorch torch.jit.annotations.parse_type_line eval injection
-- CVE-2024-5480 (rejected): PyTorch torch.distributed.rpc execution indicators
-- CVE-2024-48063: PyTorch RemoteModule deserialization RCE
-
-Test categories:
-1. Positive detection tests (should detect vulnerabilities)
-2. False positive prevention (should not flag legitimate models)
-3. Integration tests (end-to-end CVE detection)
-4. Pattern validation tests
-"""
+"""CVE evidence, risk summaries, and scanner findings for hostile and benign payloads."""
 
 import pickle
 import re
@@ -268,7 +253,7 @@ def test_normal_dict_setitem_is_not_attributed_to_pytorch(tmp_path: Path) -> Non
         (
             "torch.distributed.rpc rpc_sync eval payload",
             (_REJECTED_RPC_CVE, "CRITICAL", None, "CWE-94"),
-            ["torch.distributed.rpc context with eval/exec operations", "torch.distributed.rpc", "rpc_sync"],
+            ["torch.distributed.rpc context with eval operations", "torch.distributed.rpc", "rpc_sync"],
         ),
         (
             "RemoteModule __reduce__ pickle deserialization",
@@ -332,7 +317,7 @@ def test_pattern_list_report_includes_binary_evidence_once() -> None:
     assert get_cve_attribution(["torch.jit.annotations", "RemoteModule"]) == []
     attrs = get_cve_attribution(["rpc_async", "__import__"], [b"rpc_async", b"rpc_async"])
     [attr] = attrs
-    assert attr.patterns_matched == ["torch.distributed.rpc context with eval/exec operations", "rpc_async"]
+    assert attr.patterns_matched == ["torch.distributed.rpc context with __import__ operations", "rpc_async"]
     report = format_cve_report(attrs)
     assert "CVE-2024-5480 (REJECTED)" in report
     assert "CVSS" not in report and "Affected Versions" not in report and "2.2.3" not in report
@@ -345,18 +330,15 @@ def test_rpc_finding_keeps_evidence_without_rejected_cve_claims(tmp_path: Path, 
     payload = pickle.dumps(
         {"cmd": "torch.distributed.rpc.rpc_sync('node', fn)", "payload": "eval(payload)"}, protocol=4
     )
-    if suffix == ".joblib":
-        path.write_bytes(zlib.compress(payload))
-        result = JoblibScanner().scan(str(path))
-    else:
-        path.write_bytes(payload)
-        result = PickleScanner().scan(str(path))
-
+    path.write_bytes(zlib.compress(payload) if suffix == ".joblib" else payload)
+    scanner = JoblibScanner() if suffix == ".joblib" else PickleScanner()
+    result = scanner.scan(str(path))
     checks = [check for check in result.checks if check.details.get("cve_id") == _REJECTED_RPC_CVE]
-    assert any(check.rule_code == "S104" for check in checks)
+    assert checks
     if suffix == ".joblib":
         assert any(check.name.startswith("Joblib Pattern Detection:") for check in checks)
     for check in checks:
+        assert check.rule_code == "S104"
         assert check.status == CheckStatus.FAILED and check.severity == IssueSeverity.CRITICAL
         assert "CVE-2024-5480 (REJECTED)" in check.message
         assert check.details["cve_status"] == "REJECTED"
@@ -371,12 +353,37 @@ def test_rpc_finding_keeps_evidence_without_rejected_cve_claims(tmp_path: Path, 
     assert "cvss" not in reference and "affected_versions" not in reference
 
 
+@pytest.mark.parametrize("operation,rule", [("__import__", "S106"), ("subprocess", "S103"), ("os.system", "S101")])
+def test_joblib_rpc_rule_without_embedded_pickle(tmp_path: Path, operation: str, rule: str) -> None:
+    path = tmp_path / "rpc.joblib"
+    path.write_bytes(zlib.compress(pickle.dumps(f"rpc_async {operation}")))
+    result = JoblibScanner({"exclude_scanners": ["pickle"]}).scan(str(path))
+    [check] = [c for c in result.checks if c.details.get("cve_id") == _REJECTED_RPC_CVE]
+    assert check.rule_code == rule
+
+
+def test_bounded_joblib_pickle_preserves_full_payload_cves(tmp_path: Path) -> None:
+    path = tmp_path / "mixed.joblib"
+    payload = ["read_array pickle.load", "x" * 128, "rpc_async eval(payload) sklearn os.system"]
+    path.write_bytes(zlib.compress(pickle.dumps(payload)))
+    result = JoblibScanner({"pickle_root_raw_scan_limit_bytes": 64}).scan(str(path))
+    records = result.metadata["cve_attributions"]
+    assert [a["cve_id"] for a in records] == [_SKLEARN_CVE, _WRAPPER_CVE, _REJECTED_RPC_CVE]
+    assert records[1]["confidence"] == 1.0
+    assert result.metadata["cve_count"] == 2
+    assert result.metadata["primary_cve"] == _SKLEARN_CVE
+    assert result.metadata["cve_risk_score"] == pytest.approx(0.98)
+
+
 def test_rejected_rpc_reference_does_not_outrank_published_cve() -> None:
     result = ScanResult(scanner_name="test")
-    enhance_scan_result_with_cve(result, ["rpc_async eval(payload)", "sklearn"])
-    assert result.metadata["cve_count"] == 1
-    assert result.metadata["primary_cve"] == _SKLEARN_CVE
-    assert result.metadata["cve_risk_score"] == pytest.approx(0.98 * 0.8)
+    enhance_scan_result_with_cve(result, ["sklearn eval(payload)"])
+    for batch in (["rpc_async eval(payload)"], ["rpc_async eval(payload)", "sklearn"]):
+        enhance_scan_result_with_cve(result, batch)
+        assert result.metadata["cve_count"] == 1
+        assert result.metadata["primary_cve"] == _SKLEARN_CVE
+        assert result.metadata["cve_risk_score"] == pytest.approx(0.98 * 0.8)
+        assert [a["cve_id"] for a in result.metadata["cve_attributions"]] == [_SKLEARN_CVE, _REJECTED_RPC_CVE]
 
 
 # NONE + POP pushes the target beyond the former lookback window without changing the stack.
@@ -385,6 +392,16 @@ _REBUILD = b"\x80\x02ctorch._utils\n_rebuild_tensor_v2\n"
 _SETITEM = b"X\x03\x00\x00\x00keyX\x05\x00\x00\x00values."
 # Protocol 4 STACK_GLOBAL, EMPTY_TUPLE, REDUCE, then a padded SETITEM.
 _GLOBAL_UPDATE = b"\x93)R" + _PADDING + b"\x8c\x03key\x8c\x05values."
+
+
+def test_cve_count_preserves_distinct_rules_for_one_active_id(tmp_path: Path) -> None:
+    path = tmp_path / "mixed.pkl"
+    path.write_bytes(_REBUILD + b")\x81S'key'\nS'rpc_async eval(payload) storage_offset nbytes'\ns.")
+    result = PickleScanner().scan(str(path))
+    assert {c.rule_code for c in result.checks if c.details.get("cve_id") == "CVE-2026-24747"} == {"S207", "S209"}
+    assert result.metadata["cve_count"] == 1
+    [active] = [a for a in result.metadata["cve_attributions"] if a["cve_id"] == "CVE-2026-24747"]
+    assert result.metadata["cve_risk_score"] == pytest.approx(active["cvss"] / 10)
 
 
 @pytest.mark.parametrize(
