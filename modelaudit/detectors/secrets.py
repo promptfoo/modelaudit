@@ -10,11 +10,9 @@ import base64
 import binascii
 import contextlib
 import hashlib
-import itertools
 import logging
 import math
 import re
-from collections.abc import Iterator
 from typing import Any
 
 from modelaudit.detectors._metadata import pickle_literal_spans
@@ -602,37 +600,10 @@ def _base64_neighbors(data: bytes, start: int, end: int) -> tuple[bytes, bytes]:
     return before, after
 
 
-# Length of a Nano address literal for each prefix (prefix plus 60 base32 characters).
-_NANO_LITERAL_LENGTHS = {b"nano_": 65, b"xrb_": 64}
-
-
-def _length_prefixed_nano_spans(data: bytes) -> Iterator[tuple[int, int]]:
-    """Yield Nano literals whose pickle length prefix matches, wherever they sit.
-
-    ``pickle_literal_spans`` stops after its opcode budget, so a string operand
-    later in a large pickle would keep its length byte (``A`` for 65) and the
-    following opcode glued to it. A preceding 1-byte or 4-byte little-endian
-    length equal to the literal's size marks the same boundary without parsing.
-    """
-    for prefix, length in _NANO_LITERAL_LENGTHS.items():
-        start = data.find(prefix)
-        while start >= 0:
-            end = start + length
-            if end <= len(data) and (
-                (start >= 1 and data[start - 1] == length)
-                or (start >= 4 and data[start - 4 : start] == length.to_bytes(4, "little"))
-            ):
-                yield start, end
-            start = data.find(prefix, start + 1)
-
-
 def _binary_literal_text(data: bytes) -> str:
     """Keep one character per byte and separate strings from adjacent opcodes."""
     framed: bytearray | None = None
-    spans = pickle_literal_spans(data)
-    if data.startswith((b"\x80\x02", b"\x80\x03", b"\x80\x04", b"\x80\x05")):
-        spans = itertools.chain(spans, _length_prefixed_nano_spans(data))
-    for start, end in spans:
+    for start, end in pickle_literal_spans(data):
         if framed is None:
             framed = bytearray(data)
         if start:
