@@ -27,23 +27,6 @@ def test_rule_mapper_returns_registered_codes() -> None:
         assert RuleRegistry.get_rule(code) is not None
 
 
-@pytest.mark.parametrize(
-    ("module", "expected_rule_code"),
-    [
-        ("pty", "S111"),
-        ("tty", "S111"),
-        ("code", "S112"),
-        ("types", "S113"),
-        ("ast", "S114"),
-    ],
-)
-def test_import_rule_mapper_returns_registered_code_execution_codes(module: str, expected_rule_code: str) -> None:
-    code = get_import_rule_code(module)
-
-    assert code == expected_rule_code
-    assert RuleRegistry.get_rule(code) is not None
-
-
 def test_generic_rule_prefers_network_codes_for_urls() -> None:
     """URL-like network messages should map to network rules, not encoding rules."""
     assert get_generic_rule_code("Network communication pattern: https://evil.example") == "S309"
@@ -118,7 +101,11 @@ def test_generic_rule_maps_unknown_opcodes_to_internal_fallback_rule() -> None:
 @pytest.mark.parametrize(
     ("module", "function", "expected"),
     [
+        ("pty", None, "S111"),
+        ("tty", None, "S111"),
         ("__PTY__", None, "S111"),
+        ("code", None, "S112"),
+        ("ast", None, "S114"),
         ("__types__", None, None),
         ("types", None, "S113"),
         ("os.path", None, None),

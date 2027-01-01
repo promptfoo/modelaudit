@@ -1,1 +1,1 @@
-The rule catalog now describes S111–S114 for `pty`, `tty`, `code`, `types` and `ast` references. You can inspect these codes with `modelaudit rules` and configure them with `--suppress` and `--severity`. Scanner findings keep their original severity unless you configure an override.
+You can now look up import rules S111–S114 with `modelaudit rules` and configure them with `--suppress` and `--severity`.

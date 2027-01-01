@@ -85,35 +85,34 @@ RULE_CATALOG: tuple[RuleCatalogEntry, ...] = (
         description="Foreign function interface via ctypes",
         patterns=(r"import\s+ctypes", r"from\s+ctypes\s+import", r"ctypes\."),
     ),
-    # Match direct expressions only. Artifact names embedded in other checks
-    # must not let an import suppression hide those findings.
+    # Only the import mapper can identify these references. Filenames can look like Python expressions.
     RuleCatalogEntry(
         code="S111",
-        name="pty and tty module usage",
+        name="pty or tty module import",
         severity="CRITICAL",
         description="Terminal access via pty or tty, including pty.spawn",
-        patterns=(r"^\s*pty\.spawn\s*\(",),
+        patterns=(),
     ),
     RuleCatalogEntry(
         code="S112",
-        name="interactive code execution usage",
+        name="code module import",
         severity="CRITICAL",
-        description="Interactive code execution via the code module",
-        patterns=(r"^\s*code\.(?:InteractiveConsole|InteractiveInterpreter)\b",),
+        description="Interactive execution via code.InteractiveConsole",
+        patterns=(),
     ),
     RuleCatalogEntry(
         code="S113",
-        name="dynamic function construction usage",
+        name="types module import",
         severity="HIGH",
         description="Runtime construction of code or function objects via types",
-        patterns=(r"^\s*types\.(?:CodeType|FunctionType)\b",),
+        patterns=(),
     ),
     RuleCatalogEntry(
         code="S114",
-        name="AST code parsing usage",
+        name="ast module import",
         severity="MEDIUM",
-        description="Runtime parsing of executable Python syntax via ast",
-        patterns=(r"^\s*ast\.parse\s*\(",),
+        description="Python syntax tree access, including ast.parse",
+        patterns=(),
     ),
     RuleCatalogEntry(
         code="S115",

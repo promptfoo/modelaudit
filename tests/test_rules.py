@@ -38,30 +38,23 @@ class TestRuleRegistry:
             "import osx",
             "from osx import path",
             "import osx; import sysx",
-            "empty.spawn()",
-            "barcode.InteractiveConsole()",
-            "dtypes.FunctionType()",
-            "fast.parse(source)",
         ],
     )
     def test_find_matching_rule_edge_case_non_matches(self, message: str | None) -> None:
         """Empty, missing, and partial messages should not match rule patterns."""
         assert RuleRegistry.find_matching_rule(message) is None
 
-    @pytest.mark.parametrize(
-        ("rule_code", "expected_severity"),
-        [
-            ("S111", Severity.CRITICAL),
-            ("S112", Severity.CRITICAL),
-            ("S113", Severity.HIGH),
-            ("S114", Severity.MEDIUM),
-        ],
-    )
-    def test_get_import_mapper_rules(self, rule_code: str, expected_severity: Severity) -> None:
-        rule = RuleRegistry.get_rule(rule_code)
+    def test_import_rule_severities(self) -> None:
+        rules = RuleRegistry.get_rules_by_range(111, 114)
+        assert {code: rule.default_severity for code, rule in rules.items()} == {
+            "S111": Severity.CRITICAL,
+            "S112": Severity.CRITICAL,
+            "S113": Severity.HIGH,
+            "S114": Severity.MEDIUM,
+        }
 
-        assert rule is not None
-        assert rule.default_severity == expected_severity
+        config = ModelAuditConfig.from_cli_args(severity=dict.fromkeys(rules, "LOW"))
+        assert config.severity == dict.fromkeys(rules, Severity.LOW)
 
     def test_get_rules_by_range(self) -> None:
         assert set(RuleRegistry.get_rules_by_range(101, 102)) == {"S101", "S102"}
@@ -183,13 +176,6 @@ S301 = "HIGH"
         assert "S801" in config.suppress
         assert config.severity["S301"] == Severity.HIGH
         assert config.severity["S701"] == Severity.CRITICAL
-
-    def test_from_cli_args_accepts_import_mapper_rule_codes(self) -> None:
-        config = ModelAuditConfig.from_cli_args(suppress=["S111", "S112"], severity={"S113": "HIGH", "S114": "MEDIUM"})
-
-        assert {"S111", "S112"} <= config.suppress
-        assert config.severity["S113"] == Severity.HIGH
-        assert config.severity["S114"] == Severity.MEDIUM
 
     def test_from_cli_args_rejects_unknown_rule_codes(self):
         """Unknown CLI rule codes should fail fast."""
@@ -454,24 +440,25 @@ class TestScanResultIntegration:
         assert result.issues[0].severity == IssueSeverity.CRITICAL
 
     @pytest.mark.parametrize(
-        ("code", "expression"),
+        ("code", "message", "expected"),
         [
-            ("S111", "pty.spawn(cmd)"),
-            ("S112", "code.InteractiveInterpreter()"),
-            ("S113", "types.CodeType()"),
-            ("S114", "ast.parse(source)"),
+            ("S111", "pty.spawn().pkl: dangerous REDUCE opcode", "S201"),
+            ("S112", "code.InteractiveConsole.pkl: dangerous REDUCE opcode", "S201"),
+            ("S113", "types.FunctionType.pkl: dangerous REDUCE opcode", "S201"),
+            ("S114", "ast.parse().pkl: dangerous REDUCE opcode", "S201"),
+            ("S113", "Executable file found in NeMo archive: types.FunctionType.py", None),
+            ("S114", "Blacklisted pattern 'blocked' found in file ast.parse().txt", "S1001"),
+            ("S114", "Model name blocked by policy: unsafe-ast.parse().json", None),
         ],
     )
-    def test_import_suppression_does_not_hide_unrelated_findings(self, code: str, expression: str) -> None:
-        """A model name can contain Python syntax without being an import finding."""
+    def test_import_suppression_keeps_unrelated_findings(self, code: str, message: str, expected: str | None) -> None:
         set_config(ModelAuditConfig.from_cli_args(suppress=[code]))
         result = ScanResult("test_scanner")
-        result.add_issue(expression, severity=IssueSeverity.CRITICAL)
+        result.add_issue("Import finding", severity=IssueSeverity.CRITICAL, rule_code=code)
         assert not result.issues
 
-        message = f"Model name blocked by policy: quarantined-{expression}"
         result.add_issue(message, severity=IssueSeverity.CRITICAL)
-        assert [(issue.message, issue.severity) for issue in result.issues] == [(message, IssueSeverity.CRITICAL)]
+        assert [(i.rule_code, i.severity) for i in result.issues] == [(expected, IssueSeverity.CRITICAL)]
 
     def test_add_check_with_rule_detection(self):
         """Test that checks also detect rules."""
@@ -553,7 +540,7 @@ class TestScanResultIntegration:
 class TestRulePatterns:
     """Test that rule patterns match expected messages."""
 
-    def test_code_execution_patterns(self) -> None:
+    def test_code_execution_patterns(self):
         """Test S100-S199 patterns."""
         test_cases = [
             ("import os", "S101"),
@@ -568,10 +555,6 @@ class TestRulePatterns:
             ("import runpy", "S108"),
             ("import webbrowser", "S109"),
             ("import ctypes", "S110"),
-            ("pty.spawn('/bin/sh')", "S111"),
-            ("code.InteractiveConsole()", "S112"),
-            ("types.FunctionType(code, globals())", "S113"),
-            ("ast.parse(source)", "S114"),
         ]
 
         for message, expected_code in test_cases:
