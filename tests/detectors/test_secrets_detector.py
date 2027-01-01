@@ -186,6 +186,25 @@ class TestSecretsDetector:
             (data.index(key.encode()), key),
         ]
 
+    @pytest.mark.parametrize("protocol", [2, 4, 5])
+    def test_plaintext_after_pickle_stop_preserves_credentials(self, protocol: int) -> None:
+        token = b"hf_" + b"aB3dE6gH9k" * 3 + b"Lm4N"
+        key = b"sk-proj-" + string.ascii_letters[:48].encode()
+        header = pickle.dumps(None, protocol=protocol)
+        for credential in (token, key):
+            data = header + b"Copyright".ljust(90) + credential + b"\n"
+            [finding] = SecretsDetector().scan_bytes(data)
+            assert finding["position"] == data.index(credential)
+            assert finding["redacted_value"] == credential.decode()
+
+    @pytest.mark.parametrize("protocol", [0, 1, 2, 3, 4, 5])
+    def test_pickle_stop_followed_by_another_pickle(self, protocol: int) -> None:
+        token = "hf_" + "aB3dE6gH9k" * 3 + "Lm4N"
+        data = pickle.dumps(None, protocol=2) + pickle.dumps([token], protocol=protocol)
+        [finding] = SecretsDetector().scan_bytes(data)
+        assert finding["position"] == data.index(token.encode())
+        assert finding["redacted_value"] == token
+
     def test_text_bytes_starting_with_pickle_opcode_preserve_tokens(self) -> None:
         token = b"hf_" + b"aB3dE6gH9k" * 3 + b"Lm4N"
         # Reading "Co" as SHORT_BINBYTES would put a boundary inside the token.
