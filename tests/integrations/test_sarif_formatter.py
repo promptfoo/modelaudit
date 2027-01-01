@@ -687,15 +687,18 @@ def test_same_member_name_in_a_different_archive_is_new(tmp_path: Path) -> None:
         ("a.zip:data.pkl", {"entry": "data.pkl"}, "a.zip"),
         ("m.pt:data.pkl (pos 1)", {"pickle_filename": "data.pkl", "pickle_source": "m.pt:data.pkl"}, "m.pt"),
         ("a.tar:data.pkl", {"tar_entry": "data.pkl"}, "a.tar"),
-        ("a.zip:data.pkl", {"archive_source": "a.zip"}, "a.zip"),
-        ("a.zip:data.pkl", {"archive_source": "a.tar", "entry": "data"}, "a.zip:data.pkl"),
+        ("m.mar:script.py", {"mar_entry": "script.py"}, "m.mar"),
+        ("m.mar:a.zip:data.pkl", {"archive_entry": "a.zip:data.pkl", "zip_entry": "data.pkl"}, "m.mar"),
+        ("a.zip:x.tar:y.zip:data.pkl", {"archive_entry": "x.tar:y.zip:data.pkl", "tar_entry": "y.zip"}, "a.zip"),
+        ("a.zip:data.pkl", {"archive_entry": "other", "entry": "data"}, "a.zip:data.pkl"),
         ("model.pkl (pos 4)", {"pickle_source": "model.pkl"}, "model.pkl"),
         ("model.pkl (pos 4)", {"pickle_source": "unrelated"}, "model.pkl (pos 4)"),
     ],
 )
 def test_finding_location_names_the_scanned_file(location: str, details: dict[str, str], source: str | None) -> None:
     audit = create_initial_audit_result()
-    paths = ["models/a.pkl", "a.zip", "a.tar", "m.pt", "m.pt:data.pkl", "model", "model.pkl", "model (1).pkl"]
+    paths = ["models/a.pkl", "a.zip", "a.tar", "m.mar", "m.pt", "model", "model.pkl", "model (1).pkl"]
+    paths.extend(["a.zip:x.tar", "m.mar:a.zip", "m.pt:data.pkl"])
     if details:
         paths.append(location)  # Simulate a sibling whose literal name collides with the finding.
     audit.assets = [AssetModel(path=path, type="pickle") for path in paths]
