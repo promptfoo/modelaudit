@@ -101,8 +101,8 @@ PROMPTFOO_DISABLE_TELEMETRY=1 uv run pytest -n auto -m "not slow and not integra
 
 ## Dependency Management
 
-- ModelAudit supports NumPy 2.4 on Python 3.11 and NumPy 2.5 on Python 3.12 and later via environment markers in `pyproject.toml`. See `docs/agents/dependencies.md` for the full strategy, vendored proto guide, and rules for adding dependencies.
-- When adding dependencies, check compatibility with both NumPy versions and add environment markers if needed.
+- ModelAudit supports NumPy 2.4 on Python 3.11, 2.5 on Python 3.12–3.13, and 2.6 on Python 3.14 and later via environment markers in `pyproject.toml`. See `docs/agents/dependencies.md` for the full strategy, vendored proto guide, and rules for adding dependencies.
+- When adding dependencies, check compatibility with all supported NumPy versions and add environment markers if needed.
 
 ## Coding & Style Guardrails
 

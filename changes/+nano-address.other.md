@@ -1,0 +1,1 @@
+Detect checksum-verified Nano (XNO) addresses with either the `nano_` or `xrb_` prefix, including in pickle strings. Public addresses in README files are informational. Embedded secret findings preserve the original local context.

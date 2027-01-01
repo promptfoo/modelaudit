@@ -6337,6 +6337,7 @@ def scan_archive_member_for_known_risks(
     archive_kind: str,
     archive_path: str,
     member_name: str,
+    analysis_name: str | None = None,
     tmp_path: str | None,
     total_size: int,
     result: ScanResult,
@@ -6357,7 +6358,7 @@ def scan_archive_member_for_known_risks(
     the member, (2) flags native/script executable-suffix members, and (3)
     leaves everything else to the caller's normal nested routing.
     """
-    normalized_lower = member_name.replace("\\", "/").lstrip("/").lower()
+    normalized_lower = (analysis_name or member_name).replace("\\", "/").lstrip("/").lower()
     checks = _MemberChecks(
         result=result,
         kind=archive_kind,

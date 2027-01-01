@@ -30,13 +30,21 @@ ModelAudit uses optional dependencies to keep the base installation lightweight:
 
 `pyyaml`, `msgpack`, and cloud storage dependencies (`fsspec`, `s3fs`, `gcsfs`) are core dependencies in the base install.
 
-Python 3.11 uses NumPy 2.4. Later versions use NumPy 2.5. The `all-ci` extra installs native XGBoost 3.2 on Python 3.11 and 3.5 on later versions. The `numpy1` extra keeps its historical name for compatibility and uses the same NumPy version as the base install.
+Python 3.11 uses NumPy 2.4. Python 3.12 and 3.13 stay on NumPy 2.5 because TensorFlow 2.22 cannot import with NumPy 2.6 in the TensorFlow and full images. Python 3.14 and later use NumPy 2.6.
+
+The `all-ci` extra installs native XGBoost 3.2 on Python 3.11 and 3.5 on later versions. The `numpy1` extra keeps its historical name for compatibility and uses the same NumPy version as the base install.
 
 Standard CPython 3.11, 3.14 and 3.15 use the broad root test profile. Python 3.12 and 3.13 use the reduced profiles. See the [workflow matrix](../../.github/workflows/README.md) for native smoke tests.
 
 The `h5` extra requires h5py 3.15+ on Python 3.14 and later. On Python 3.15, the locked h5py release has no wheels. The `all`, `all-ci` and `numpy1` bundles omit h5py there. Add `--extra h5` to `uv sync` with HDF5 development libraries and a C compiler installed. Some 7z and UBJSON dependencies also build from source.
 
 Dill 0.4.1 cannot serialize functions on Python 3.15 because `code.co_lnotab` was removed. Use existing Dill fixtures to test scanning. Python 3.14 bytecode can resemble a truncated embedded pickle and produce S213 incomplete-analysis findings alongside dynamic-code findings. Keep nested inspection enabled for executable bytecode.
+
+## Automated updates
+
+[Dependabot](../../.github/dependabot.yml) checks the three uv projects, Cargo, npm and Docker weekly and GitHub Actions monthly. Enable Dependabot alerts and security updates separately in the repository settings. Security updates bypass the cooldowns for routine updates.
+
+Review minor and major upgrades of NumPy, XGBoost, TensorFlow and the Docker Python images manually. Dependabot cannot set different limits for each Python marker or Dockerfile in the same directory. Check the markers in `pyproject.toml`, the `requirements-tensorflow.txt` pin, the image tags and the tests in `tests/test_dependency_lock.py` together. Refresh lockfiles manually when a full refresh is needed.
 
 ## TensorFlow SavedModel Scanning (No TensorFlow Required)
 

@@ -21,6 +21,8 @@ def test_cli_timeout_reaches_scanner_and_fails_as_incomplete(tmp_path: Path, mon
     def start_timer(scanner: ManifestScanner) -> None:
         scanner.scan_start_time = time.time() - 138
 
+    # Consecutive ticks can be equal, and (123.1 + 137) - 123.1 rounds above 137.
+    monkeypatch.setattr(time, "monotonic", lambda: 123.1)
     monkeypatch.setattr(ManifestScanner, "_start_scan_timer", start_timer)
     result = CliRunner().invoke(cli, ["scan", "--timeout", "137", "--no-cache", "--format", "json", str(path)])
 

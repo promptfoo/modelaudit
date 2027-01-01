@@ -370,8 +370,7 @@ CVE_2022_45907_PATTERNS = [
     r"parse_type_line.*compile",  # parse_type_line with compile (alternate exploit)
 ]
 
-# CVE-2024-5480: torch.distributed.rpc framework doesn't validate function calls
-# Attacker sends eval/exec as PythonUDF via RPC. Fixed in PyTorch 2.2.3.
+# CVE-2024-5480 was rejected. Keep the RPC indicators as a ModelAudit finding.
 CVE_2024_5480_PATTERNS = [
     r"torch\.distributed\.rpc.*eval",  # RPC framework with eval
     r"torch\.distributed\.rpc.*exec",  # RPC framework with exec
@@ -395,7 +394,7 @@ CVE_2024_48063_PATTERNS = [
 
 # Combined CVE patterns for efficient scanning
 # Used by scanners to detect CVE-specific exploitation attempts
-CVE_COMBINED_PATTERNS = {
+CVE_COMBINED_PATTERNS: dict[str, dict[str, Any]] = {
     "CVE-2020-13092": {
         "patterns": CVE_2020_13092_PATTERNS,
         "description": "scikit-learn joblib.load deserialization vulnerability",
@@ -410,7 +409,7 @@ CVE_COMBINED_PATTERNS = {
         "description": "joblib NumpyArrayWrapper deserialization vulnerability",
         "severity": "HIGH",
         "cwe": "CWE-502",  # Deserialization of Untrusted Data
-        "cvss": 8.1,  # High severity
+        "cvss": 7.5,  # CISA-ADP, CVSS 3.1
         "affected_versions": "joblib v1.4.2",
         "remediation": "Update joblib, validate cache integrity, avoid untrusted NumpyArrayWrapper data",
     },
@@ -419,7 +418,7 @@ CVE_COMBINED_PATTERNS = {
         "description": "PyTorch checkpoint deserialization bypass via weights_only restricted unpickler",
         "severity": "HIGH",
         "cwe": "CWE-502",  # Deserialization of Untrusted Data
-        "cvss": 8.8,  # High severity
+        "cvss": 8.8,  # GitHub CNA, CVSS 3.1
         "affected_versions": "PyTorch < 2.10.0",
         "remediation": (
             "Update to PyTorch 2.10.0+, use SafeTensors format, "
@@ -440,15 +439,13 @@ CVE_COMBINED_PATTERNS = {
     },
     "CVE-2024-5480": {
         "patterns": CVE_2024_5480_PATTERNS,
-        "description": "PyTorch torch.distributed.rpc arbitrary function execution via PythonUDF",
+        "cve_status": "REJECTED",
+        "description": "PyTorch torch.distributed.rpc references alongside code execution indicators",
         "severity": "CRITICAL",
-        "cwe": "CWE-94",  # Improper Control of Generation of Code ('Code Injection')
-        "cvss": 10.0,
-        "affected_versions": "PyTorch < 2.2.3",
-        "remediation": (
-            "Update to PyTorch 2.2.3+, restrict RPC access to trusted nodes only, "
-            "never expose torch.distributed.rpc endpoints to untrusted networks"
-        ),
+        "cwe": "CWE-94",
+        "cvss": None,
+        "affected_versions": None,
+        "remediation": "Restrict torch.distributed.rpc access to trusted nodes on trusted networks.",
     },
     "CVE-2024-48063": {
         "patterns": CVE_2024_48063_PATTERNS,

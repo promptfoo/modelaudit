@@ -27,7 +27,8 @@ from ..scanner_results import INCONCLUSIVE_SCAN_OUTCOME, mark_inconclusive_scan_
 from ..utils import is_absolute_archive_path, is_critical_system_path, sanitize_archive_path
 from ..utils.file.detection import _normalize_archive_member_name
 from ..utils.helpers.assets import asset_from_scan_result
-from ._archive_locations import DEFAULT_CRITICAL_SYSTEM_PATHS, rewrite_extracted_member_location
+from ._archive_config import archive_member_config
+from ._archive_locations import DEFAULT_CRITICAL_SYSTEM_PATHS, rewrite_extracted_member
 from .archive_member_security import (
     _CTYPES_LIBRARY_LOADER_INSTANCE_ROOT,
     _CTYPES_LIBRARY_LOADER_TYPE_ALIASES,
@@ -4307,11 +4308,8 @@ class TorchServeMarScanner(BaseScanner):
                         rule_code=executable_rule_code,
                     )
 
-                nested_config = dict(self.config)
+                nested_config = archive_member_config(self.config, temp_path, member_name, current_depth)
                 nested_config["_mar_depth"] = current_depth + 1
-                nested_config["_archive_depth"] = current_depth + 1
-                # Extracted members are deleted below, so their temporary paths cannot be reused as cache keys.
-                nested_config["cache_enabled"] = False
                 file_result = core.scan_file(temp_path, nested_config)
                 self._rewrite_scan_locations(
                     file_result=file_result,
@@ -4775,10 +4773,10 @@ class TorchServeMarScanner(BaseScanner):
         archive_location = f"{archive_path}:{member_name}"
 
         for issue in file_result.issues:
-            issue.location = rewrite_extracted_member_location(issue.location, temp_path, archive_location)
             issue.details = dict(issue.details or {})
+            rewrite_extracted_member(issue, temp_path, archive_location)
             issue.details.setdefault("mar_entry", member_name)
         for check in file_result.checks:
-            check.location = rewrite_extracted_member_location(check.location, temp_path, archive_location)
             check.details = dict(check.details or {})
+            rewrite_extracted_member(check, temp_path, archive_location)
             check.details.setdefault("mar_entry", member_name)

@@ -1,0 +1,1 @@
+Detect Hugging Face access tokens and longer OpenAI project keys containing `-` and `_`. Keep pickle framing out of credential evidence and preserve the original local context of embedded secret findings.

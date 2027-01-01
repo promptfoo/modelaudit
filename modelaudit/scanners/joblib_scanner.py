@@ -1062,25 +1062,32 @@ class JoblibScanner(BaseScanner):
         _record_cve_attributions(result, cve_attributions)
         for attr in cve_attributions:
             severity = IssueSeverity.CRITICAL if attr.severity == "CRITICAL" else IssueSeverity.WARNING
-
+            details = attr.to_dict()
+            del details["severity"]  # Joblib maps HIGH to a warning.
+            if attr.cve_status == "REJECTED":
+                name = f"Joblib Pattern Detection: {attr.label}"
+                message = f"{attr.label}: {attr.description}"
+                rule_code = PickleScanner._rule_code_for_cve_attribution(attr.patterns_matched)
+                why = f"{attr.label} is a historical reference. {attr.remediation}"
+            else:
+                del details["description"]
+                name = f"CVE Detection: {attr.label}"
+                message = f"Detected {attr.label}: {attr.description}"
+                rule_code = None
+                why = (
+                    f"This file contains patterns associated with {attr.cve_id}, "
+                    f"a {attr.severity.lower()} vulnerability affecting {attr.affected_versions}. "
+                    f"Remediation: {attr.remediation}"
+                )
             result.add_check(
-                name=f"CVE Detection: {attr.cve_id}",
+                name=name,
                 passed=False,
-                message=f"Detected {attr.cve_id}: {attr.description}",
+                message=message,
                 severity=severity,
                 location=context,
-                details={
-                    "cve_id": attr.cve_id,
-                    "cvss": attr.cvss,
-                    "cwe": attr.cwe,
-                    "affected_versions": attr.affected_versions,
-                    "confidence": attr.confidence,
-                    "patterns_matched": attr.patterns_matched.copy(),
-                    "remediation": attr.remediation,
-                },
-                why=f"This file contains patterns associated with {attr.cve_id}, "
-                f"a {attr.severity.lower()} vulnerability affecting {attr.affected_versions}. "
-                f"Remediation: {attr.remediation}",
+                details=details,
+                rule_code=rule_code,
+                why=why,
             )
 
     def _scan_for_joblib_specific_threats(self, data: bytes, result: ScanResult, context: str) -> None:

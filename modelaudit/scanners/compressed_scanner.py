@@ -27,8 +27,8 @@ from ..utils.file.detection import (
 )
 from ..utils.file.handlers import private_scan_directory
 from ..utils.tokenizer_audit import tokenizer_audit_scope
-from ._archive_config import get_archive_depth
-from ._archive_locations import rewrite_extracted_member_location
+from ._archive_config import archive_member_config, get_archive_depth
+from ._archive_locations import rewrite_extracted_member
 from ._archive_outcomes import member_scan_incomplete
 from .archive_dispatch import _merge_composed_scan_result
 from .archive_member_security import scan_archive_member_for_known_risks
@@ -597,10 +597,7 @@ class CompressedScanner(BaseScanner):
     def _rewrite_inner_locations(inner_result: ScanResult, temp_path: str, provenance: str) -> None:
         findings: Iterator[Issue | Check] = chain(inner_result.issues, inner_result.checks)
         for finding in findings:
-            finding.location = rewrite_extracted_member_location(
-                finding.location, temp_path, provenance, preserve_non_delimited_suffix=False
-            )
-
+            rewrite_extracted_member(finding, temp_path, provenance, preserve_non_delimited_suffix=False)
             if finding.details:
                 finding.details["compressed_wrapper"] = provenance
             else:
@@ -622,6 +619,7 @@ class CompressedScanner(BaseScanner):
         *,
         path: str,
         security_name: str,
+        display_name: str,
         provenance: str,
         temp_path: str,
         member_temp_paths: list[str],
@@ -639,7 +637,8 @@ class CompressedScanner(BaseScanner):
             scan_archive_member_for_known_risks(
                 archive_kind="compressed",
                 archive_path=path,
-                member_name=security_name,
+                member_name=display_name,
+                analysis_name=security_name,
                 tmp_path=current,
                 total_size=decompressed_bytes if aggregate else self.get_file_size(current),
                 result=result,
@@ -729,7 +728,19 @@ class CompressedScanner(BaseScanner):
         result: ScanResult,
     ) -> None:
         """Route bounded decompressed output and merge every reachable finding."""
-        nested_config = dict(self.config)
+        # Keep the staged name for routing and security checks, even if extraction changed the suffix.
+        wrapper_name = compressed_wrapper_name(path, self.config)
+        wrapper = Path(wrapper_name)
+        logical = Path(self.config.get("_archive_member_names", {}).get(wrapper_name, wrapper_name))
+        if self._expected_codec_for_path(wrapper_name):
+            security_name = wrapper.stem
+            display_name = inner_display = logical.stem
+        else:
+            security_name = wrapper.name
+            display_name = logical.name
+            inner_display = f"{display_name}.inner"
+
+        nested_config = archive_member_config(self.config, security_name, display_name, depth)
         nested_config.pop(COMPRESSED_WRAPPER_NAME_CONFIG_KEY, None)
         nested_config.pop(ALLOW_SAFETENSORS_NONMEMBER_TRAILING_CONFIG_KEY, None)
         nested_config.pop(ALLOW_ZERO_PADDING_TRAILING_CONFIG_KEY, None)
@@ -737,16 +748,6 @@ class CompressedScanner(BaseScanner):
         nested_config.pop(COMPRESSED_PREFIX_OWNERSHIP_CONFIG_KEY, None)
         nested_config.pop(PRESERVE_LIMITED_PREFIX_PAYLOAD_CONFIG_KEY, None)
         nested_config["_compressed_depth"] = depth + 1
-        nested_config["_archive_depth"] = depth + 1
-        # Extracted temp paths are removed after this scan and cannot yield reusable cache entries.
-        nested_config["cache_enabled"] = False
-        wrapper_name = compressed_wrapper_name(path, self.config)
-        wrapper = Path(wrapper_name)
-        if self._expected_codec_for_path(wrapper_name):
-            security_name = inner_display = wrapper.stem
-        else:
-            security_name = wrapper.name
-            inner_display = f"{security_name}.inner"
         inner_result = self._scan_decompressed_file(temp_path, security_name, nested_config)
 
         provenance = f"{path} -> {inner_display}"
@@ -754,6 +755,7 @@ class CompressedScanner(BaseScanner):
         self._scan_decompressed_payload_security(
             path=path,
             security_name=security_name,
+            display_name=display_name,
             provenance=provenance,
             temp_path=temp_path,
             member_temp_paths=member_temp_paths,

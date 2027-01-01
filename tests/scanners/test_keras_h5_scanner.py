@@ -276,14 +276,14 @@ def test_keras_h5_scanner_detects_cve_2026_1669_external_link(tmp_path: Path) ->
     """Vulnerable Keras versions should warn on HDF5 ExternalLink weights."""
     model_path = create_h5_with_external_link(tmp_path, keras_version="3.13.1")
 
-    scanner = KerasH5Scanner()
-    result = scanner.scan(str(model_path))
+    result = KerasH5Scanner().scan(str(model_path))
 
-    cve_issues = [issue for issue in result.issues if issue.details.get("cve_id") == "CVE-2026-1669"]
-    assert len(cve_issues) == 1
-    assert cve_issues[0].severity == IssueSeverity.WARNING
-    assert cve_issues[0].details["keras_version"] == "3.13.1"
-    assert cve_issues[0].details["external_references"] == [
+    [issue] = [i for i in result.issues if i.details.get("cve_id") == "CVE-2026-1669"]
+    assert issue.severity == IssueSeverity.WARNING
+    assert issue.details["cvss"] == 7.1
+    assert "CVE-2026-1669 (CVSS 7.1)" in (issue.why or "")
+    assert issue.details["keras_version"] == "3.13.1"
+    assert issue.details["external_references"] == [
         {
             "kind": "ExternalLink",
             "hdf5_path": "/model_weights/dense/linked_kernel",

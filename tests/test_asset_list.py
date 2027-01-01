@@ -36,7 +36,8 @@ def test_cli_inventory_attributes_metadata_to_files_and_archive_members(tmp_path
     with zipfile.ZipFile(packed, "w") as archive:
         archive.writestr("optimizer.safetensors", optimizer)
         archive.writestr("config.json", '{"model_type":"nested","head_dim":8}')
-        archive.writestr("model_state.pkl", pickle.dumps({"model_state": {"layer1": np.array([1, 2, 3])}}))
+        # Protocol 5 uses _frombuffer and still exercises attribution of the dtype warning.
+        archive.writestr("model_state.pkl", pickle.dumps({"model_state": {"layer1": np.arange(3)}}, protocol=5))
         archive.writestr("README.txt", "Model documentation")
 
     result = CliRunner().invoke(cli, ["scan", "--format", "json", "--no-cache", str(tmp_path)])

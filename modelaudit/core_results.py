@@ -315,7 +315,12 @@ def append_scan_records(
         if isinstance(issue_dict, dict):
             if fill_directory_defaults:
                 apply_defaults(issue_dict)
-            results.issues.append(Issue(**issue_dict))
+            finding = Issue(**issue_dict)
+            if finding.location and finding.location.startswith(f"{file_path}:"):
+                entry = finding.location.removeprefix(f"{file_path}:")
+                if ":" in entry:
+                    finding.details["archive_entry"] = entry
+            results.issues.append(finding)
 
     if fill_directory_defaults and not hasattr(file_result, "checks"):
         return

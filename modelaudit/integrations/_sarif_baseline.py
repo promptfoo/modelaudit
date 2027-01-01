@@ -6,6 +6,7 @@ import math
 import re
 from pathlib import Path, PureWindowsPath
 from typing import Any
+from urllib.parse import quote
 
 from modelaudit.utils._path_hardening import read_metadata_bytes
 from modelaudit.utils.helpers.json_limits import unique_keys, validate_json_structural_limits
@@ -21,10 +22,25 @@ def _digest(value: object) -> bytes:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).digest()
 
 
-def result_key(result: dict[str, Any]) -> ResultKey:
+def result_key(result: dict[str, Any], prior_locations: set[bytes] | None = None) -> ResultKey:
     content = {k: v for k, v in result.items() if k not in {"baselineState", "ruleIndex"}}
+    locations = content["locations"]
+    match locations:
+        case [{"physicalLocation": physical, "logicalLocations": [{"fullyQualifiedName": str(name)}]} as location]:
+            # A member's line still distinguishes occurrences, even though it isn't a region of the archive.
+            properties = result.get("properties")
+            if isinstance(properties, dict) and "line" in properties and "region" not in physical:
+                region = {"startLine": properties["line"], "startColumn": properties.get("column", 1)}
+                physical = {**physical, "region": region}
+                locations = [{**location, "physicalLocation": physical}]
+            # Older reports used the entire logical name as the URI. Prefer a matching modern location.
+            if prior_locations is not None and _digest(locations) not in prior_locations:
+                uri = quote(Path(name).as_posix(), safe="/", errors="backslashreplace")
+                artifact = {**physical["artifactLocation"], "uri": uri}
+                locations = [{"physicalLocation": {**physical, "artifactLocation": artifact}}]
+            content["locations"] = locations
     fingerprint = result["partialFingerprints"]["primaryLocationLineHash"]
-    identity = (result["ruleId"], _digest(result["locations"]), result["level"], fingerprint)
+    identity = (result["ruleId"], _digest(locations), result["level"], fingerprint)
     return _digest(content), identity
 
 

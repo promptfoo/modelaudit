@@ -523,10 +523,6 @@ class PyTorchZipScanner(BaseScanner):
     CVE_2022_45907_ID: ClassVar[str] = "CVE-2022-45907"
     CVE_2022_45907_FIX_VERSION: ClassVar[str] = "1.13.1"
 
-    # CVE-2024-5480 constants
-    CVE_2024_5480_ID: ClassVar[str] = "CVE-2024-5480"
-    CVE_2024_5480_FIX_VERSION: ClassVar[str] = "2.2.3"
-
     # CVE-2024-48063 constants
     CVE_2024_48063_ID: ClassVar[str] = "CVE-2024-48063"
     CVE_2024_48063_FIX_VERSION: ClassVar[str] = "2.5.0"
@@ -571,17 +567,6 @@ class PyTorchZipScanner(BaseScanner):
                 "CVE-2022-45907 (CVSS 9.8) allows arbitrary code execution via crafted type "
                 "annotations processed by torch.jit.annotations.parse_type_line, which passes "
                 "user-controlled strings to Python's eval()."
-            ),
-        ),
-        _PyTorchVersionCveMetadata(
-            cve_id=CVE_2024_5480_ID,
-            fix_version=CVE_2024_5480_FIX_VERSION,
-            advisory=CVE_COMBINED_PATTERNS[CVE_2024_5480_ID],
-            vulnerable_message_suffix="(RPC framework arbitrary function execution via PythonUDF)",
-            why=(
-                "CVE-2024-5480 (CVSS 10.0) allows remote code execution because "
-                "torch.distributed.rpc does not validate function calls, enabling an "
-                "attacker to send eval/exec as PythonUDF payloads."
             ),
         ),
         _PyTorchVersionCveMetadata(

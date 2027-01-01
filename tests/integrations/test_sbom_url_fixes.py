@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import time
+import zipfile
 from collections import ChainMap, UserDict, UserString
 from collections.abc import Iterator
 from contextlib import nullcontext
@@ -32,7 +33,7 @@ from modelaudit.models import (
     create_initial_audit_result,
 )
 from modelaudit.scanners.base import Issue, IssueSeverity
-from tests.helpers.file_creators import create_malicious_pickle
+from tests.helpers.file_creators import create_malicious_pickle, create_mock_pytorch_zip
 from tests.helpers.file_creators import (
     write_hf_cachedir_tag as _write_hf_cachedir_tag,
 )
@@ -1127,6 +1128,29 @@ def test_sbom_scores_findings_located_inside_the_file(tmp_path: Path, legacy: bo
     assert finding.location == f"{malicious} (pos 28)"
     assert _sbom_property_values([str(malicious)], scanned, legacy, "risk_score") == {str(malicious): "5"}
 
+    signed = "https://bucket.s3.amazonaws.com/model.pkl?token=synthetic"
+    scanned = _scan_sbom_stream(malicious.read_bytes(), signed)
+    scores = {signed: "5", "https://bucket.s3.amazonaws.com/model.pkl (pos 28)": "0"}
+    assert _sbom_property_values(list(scores), scanned, legacy, "risk_score") == scores
+
+    bundle = tmp_path / "bundle.zip"
+    with zipfile.ZipFile(bundle, "w") as z:
+        z.write(malicious, "weights.pkl")
+        z.writestr("entry.py", "eval('1+1')")
+    outer = tmp_path / "outer.mar"
+    with zipfile.ZipFile(outer, "w") as z:
+        z.writestr("MAR-INF/MANIFEST.json", '{"model":{"handler":"handler.py","serializedFile":"bundle.zip"}}')
+        z.writestr("handler.py", "def handle(data, context): return data")
+        z.write(bundle, bundle.name)
+    checkpoint = create_mock_pytorch_zip(tmp_path / "m.pt", malicious=True)
+    Path(finding.location).write_bytes(b"benign")
+    scanned = scan_model_directory_or_file(str(tmp_path), cache_enabled=False)
+    # Supply literal member names without creating filenames containing colons on Windows.
+    members = [f"{bundle}:weights.pkl", f"{bundle}:entry.py", f"{checkpoint}:data.pkl", f"{outer}:bundle.zip"]
+    scores = {str(malicious): "5", finding.location: "0", str(bundle): "7", str(checkpoint): "5", str(outer): "10"}
+    scores.update(dict.fromkeys(members, "0"))
+    assert _sbom_property_values([str(tmp_path), *members], scanned, legacy, "risk_score") == scores
+
     # The names of other files can start with the name of this one.
     archive, bare, other = "s3://example/a.zip", "s3://example/model", "s3://example/model (1).pkl"
     locations = [f"{archive}:data.pkl (pos 3)", f"{archive} (nested raw pickle at pos 9) (pos 4)", f"{other} (pos 1)"]
@@ -1146,14 +1170,21 @@ def test_sbom_scores_findings_located_inside_the_file(tmp_path: Path, legacy: bo
 def test_sbom_scores_only_the_most_specific_source(legacy: bool, suffix: str) -> None:
     source = "s3://example/model.pkl"
     other = source + suffix
-    result = _scan_result(
-        issues=[
-            Issue(message="exact", location=other, severity=IssueSeverity.CRITICAL),
-            Issue(message="position", location=other + " (pos 3)", severity=IssueSeverity.WARNING),
-            Issue(message="original", location=source + " (pos 7)", severity=IssueSeverity.INFO),
+    unrelated = "s3://example/other.pkl"
+    # Each finding has its own source even if the displayed locations are identical.
+    issues = [
+        Issue(message="test", location=location, severity=severity, details=details)
+        for location, severity, details in [
+            (other, IssueSeverity.CRITICAL, {}),
+            (other + " (pos 3)", IssueSeverity.WARNING, {}),
+            (source + " (pos 7)", IssueSeverity.INFO, {}),
+            (other, IssueSeverity.CRITICAL, {"archive_entry": "stale", "pickle_source": source}),
+            (other + ":entry.py", IssueSeverity.INFO, {"archive_entry": "entry.py", "pickle_source": source}),
+            (other, IssueSeverity.INFO, {"pickle_source": unrelated}),
         ]
-    )
-    assert _sbom_property_values([source, other], result, legacy, "risk_score") == {source: "1", other: "7"}
+    ]
+    scores = {source: "6", other: "9", unrelated: "0"}
+    assert _sbom_property_values(list(scores), _scan_result(issues=issues), legacy, "risk_score") == scores
 
 
 @pytest.mark.parametrize("legacy", [False, True])

@@ -517,6 +517,33 @@ def test_scan_safe_pickle_uses_rust_engine_and_preserves_integrity_metadata(tmp_
     assert not [issue for issue in result.issues if issue.severity in {IssueSeverity.WARNING, IssueSeverity.CRITICAL}]
 
 
+def test_numpy_model_pickle_preserves_dangerous_globals(tmp_path: Path) -> None:
+    np = pytest.importorskip("numpy")
+    model = {"coef_": np.zeros((3, 4)), "intercept_": np.ones(3, dtype="float32"), "classes_": np.arange(3)}
+    path = tmp_path / "numpy_model.pkl"
+    path.write_bytes(pickle.dumps(model, protocol=4))
+    clean = scan_model_directory_or_file(str(path), cache_scan_results=False)
+    assert determine_exit_code(clean) == 0
+    assert not any(issue.rule_code == "NON_ALLOWLISTED_GLOBAL" for issue in clean.issues)
+
+    path.write_bytes(pickle.dumps({**model, "unsafe": eval}, protocol=4))
+    mixed = scan_model_directory_or_file(str(path), cache_scan_results=False)
+    assert determine_exit_code(mixed) == 1
+    assert any(
+        issue.severity == IssueSeverity.CRITICAL and issue.details.get("import_reference") == "builtins.eval"
+        for issue in mixed.issues
+    )
+
+
+@pytest.mark.parametrize("protocol", [2, 4])
+def test_numpy_object_array_does_not_merge_distinct_byte_keys(protocol: int) -> None:
+    np = pytest.importorskip("numpy")
+    # Dropping the first value would make the entire array look inert.
+    array = np.array([{b"a": list, b"b": None}], dtype=object)
+    report = picklescan_api.scan_bytes(pickle.dumps(array, protocol=protocol))
+    assert any(f.details.get("name") == "_reconstruct" for f in report.findings)
+
+
 def test_scan_directory_reports_operational_error_without_critical_issue(tmp_path: Path) -> None:
     result = PickleScanner().scan(str(tmp_path))
 
@@ -741,6 +768,33 @@ def test_pickle_raw_network_detector_exception_marks_scan_inconclusive(
     )
 
 
+@pytest.mark.parametrize("protocol", [2, 4])
+@pytest.mark.parametrize("prefix", ["nano_", "xrb_"])
+def test_pickle_nano_address_requires_valid_checksum(tmp_path: Path, protocol: int, prefix: str) -> None:
+    address = prefix + "3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
+    path = tmp_path / "metadata.pkl"
+    for value in (address, address[:-1] + "4", " " + address, " " + address + "x"):
+        data = pickle.dumps({"donate": value}, protocol=protocol)
+        path.write_bytes(data)
+        # Cut both space-prefixed values after the address. Only a complete operand proves its boundary.
+        limit = data.index(address.encode()) + len(address) if value.startswith(" ") else len(data)
+        result = PickleScanner({"pickle_expensive_raw_scan_limit_bytes": limit}).scan(str(path))
+        matches = [i.details for i in result.issues if i.details.get("secret_type") == "Nano Address"]
+        assert [(f["redacted_value"], f["position"]) for f in matches] == (
+            [(address, data.index(address.encode()))] if value.strip() == address else []
+        )
+
+
+@pytest.mark.parametrize("size", [None, -1])
+@pytest.mark.parametrize("stream", [io.BytesIO, NonSeekableBytesIO])
+def test_pickle_unknown_size_nano_requires_eof(size: int | None, stream: type[io.BytesIO]) -> None:
+    data = b"N.\nnano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
+    for suffix in (b"", b"x"):
+        scanner = PickleScanner({"pickle_expensive_raw_scan_limit_bytes": len(data)})
+        result = scanner.scan_stream(stream(data + suffix), size, source="unknown.pkl")
+        assert any(i.details.get("secret_type") == "Nano Address" for i in result.issues) == (not suffix)
+
+
 def test_expensive_raw_prefilters_skip_plain_key_substrings(tmp_path: Path) -> None:
     path = tmp_path / "plain-key.pkl"
     path.write_bytes(pickle.dumps({"key": "value"}, protocol=4))
@@ -826,6 +880,74 @@ def test_expensive_raw_prefilters_skip_realistic_torch_state_dict_names(tmp_path
     assert result.metadata["pickle_raw_text_detector_skipped"] is True
     assert result.metadata["pickle_cve_raw_detector_skipped"] is True
     assert not result.issues
+
+
+@pytest.mark.parametrize("protocol", [2, 4])
+def test_hugging_face_token_alone_reaches_the_secret_detector(tmp_path: Path, protocol: int) -> None:
+    token = "hf_" + "aB3dE6gH9k" * 3 + "Lm4N"
+    path = tmp_path / "config.pkl"
+    path.write_bytes(pickle.dumps({"hf": token, "format": "v1"}, protocol=protocol))
+
+    result = PickleScanner().scan(str(path))
+
+    assert result.metadata.get("pickle_secrets_raw_detector_skipped") is None
+    assert any("Hugging Face Token" in issue.message for issue in result.issues)
+
+
+@pytest.mark.parametrize(("stream", "size"), [(io.BytesIO, None), (NonSeekableBytesIO, -1)])
+def test_unknown_size_stream_credentials_require_eof(stream: type[io.BytesIO], size: int | None) -> None:
+    for rule, data in (
+        ("S707", b"N.\nAuthorization: Bearer 8bf64a2c-4ac8-43e1-8a4b-8cf49df0850a"),
+        ("S708", b"N.\nhf_" + b"aB3dE6gH9k" * 3 + b"Lm4N"),
+    ):
+        for suffix in (b"", b"x"):
+            scanner = PickleScanner({"pickle_expensive_raw_scan_limit_bytes": len(data)})
+            result = scanner.scan_stream(stream(data + suffix), size)
+            assert any(i.rule_code == rule for i in result.issues) == (not suffix)
+
+
+@pytest.mark.parametrize("stream_type", [io.BytesIO, NonSeekableBytesIO])
+def test_interrupted_stream_read_does_not_prove_eof(
+    stream_type: type[io.BytesIO], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = b"N.\nhf_" + b"aB3dE6gH9k" * 3 + b"Lm4N"
+    stream = stream_type(data + b"x")
+    scanner = PickleScanner()
+    if stream.seekable():
+        # The next byte is temporarily unavailable, even on the integrity pass.
+        read = stream.read
+        monkeypatch.setattr(stream, "read", lambda n: read(min(n, len(data))) if stream.tell() == 0 else None)
+    else:
+        monkeypatch.setattr(pickle_scanner, "_RAW_READ_CHUNK_BYTES", len(data))
+        monkeypatch.setattr(scanner, "_check_timeout", lambda allow_partial=False: stream.tell() == len(data))
+
+    result = scanner.scan_stream(stream, None)
+    assert not any(i.rule_code == "S708" for i in result.issues)
+    assert result.metadata["file_hashes_complete"] is False
+    assert result.metadata["scan_outcome"] == INCONCLUSIVE_SCAN_OUTCOME
+
+
+def test_unknown_size_stream_keeps_observed_eof_when_hash_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    data = b"N.\nAuthorization: Bearer 8bf64a2c-4ac8-43e1-8a4b-8cf49df0850a"
+    scanner = PickleScanner()
+    monkeypatch.setattr(scanner, "_add_seekable_stream_integrity_check", lambda *_: None)
+    result = scanner.scan_stream(io.BytesIO(data), None)
+    assert [i.details["position"] for i in result.issues if i.rule_code == "S707"] == [18]
+
+
+@pytest.mark.parametrize("budget", ["pickle_expensive_raw_scan_limit_bytes", "pickle_root_raw_scan_limit_bytes"])
+@pytest.mark.parametrize("protocol", [1, 2, 4])
+def test_hf_token_requires_a_known_end_in_pickle_windows(tmp_path: Path, protocol: int, budget: str) -> None:
+    token = "hf_" + "aB3dE6gH9k" * 3 + "Lm4N"
+    path = tmp_path / "metadata.pkl"
+    for value in (token + "Z", token):
+        data = pickle.dumps({"hf": value, "rest": "x" * 1200}, protocol=protocol)
+        path.write_bytes(data)
+        # Stop at the apparent boundary, then inside the following literal.
+        for limit in (data.index(token.encode()) + len(token), 120):
+            result = PickleScanner({budget: limit}).scan(str(path))
+            matches = [i.details["redacted_value"] for i in result.issues if i.rule_code == "S708"]
+            assert matches == ([token] if value == token else [])
 
 
 def test_raw_prefilters_skip_review_style_state_dict_without_detector_seeds(tmp_path: Path) -> None:
@@ -1947,15 +2069,15 @@ def test_hex_token_seed_gate_reuses_lowered_token() -> None:
     assert CountingBytes.lower_calls == 1
 
 
-def test_scan_stream_detects_pem_private_key_after_seed_tightening() -> None:
-    payload = pickle.dumps(
-        {"pem": "-----BEGIN RSA PRIVATE KEY-----\nabc123\n-----END RSA PRIVATE KEY-----"},
-        protocol=4,
-    )
+@pytest.mark.parametrize("label", ["RSA PRIVATE KEY", "PRIVATE KEY", "ENCRYPTED PRIVATE KEY"])
+def test_scan_stream_detects_pem_private_key(label: str) -> None:
+    payload = pickle.dumps({"pem": f"-----BEGIN {label}-----\nabc123\n-----END {label}-----"}, protocol=4)
 
     result = PickleScanner().scan_stream(io.BytesIO(payload), len(payload), source="pem-secret.pkl")
 
-    assert any(issue.rule_code == "S703" and "Private Key" in str(issue.details) for issue in result.issues)
+    (issue,) = result.issues
+    assert (issue.rule_code, issue.severity) == ("S703", IssueSeverity.CRITICAL)
+    assert issue.details["secret_type"] == ("RSA Private Key" if label == "RSA PRIVATE KEY" else "PKCS#8 Private Key")
 
 
 def test_scan_stream_hashes_seekable_stream_past_raw_scan_window() -> None:
