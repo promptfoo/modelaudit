@@ -355,7 +355,8 @@ def _fingerprint(issue: Issue, identity: Issue, severity: IssueSeverity) -> str:
         occurrence = readme_adjusted_occurrence(identity.details)
         if isinstance(occurrence, int):
             material += f"\x1f{occurrence}"
-    return hashlib.sha256(material.encode()).hexdigest()[:16]
+    # TAR members and POSIX files can have names that are not valid UTF-8.
+    return hashlib.sha256(material.encode(errors="surrogatepass")).hexdigest()[:16]
 
 
 def _annotate_baseline(results: list[dict[str, Any]], issues: list[Issue], baseline: SarifBaseline) -> None:
