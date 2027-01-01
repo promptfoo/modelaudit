@@ -1248,17 +1248,13 @@ class TestSecretsDetector:
 
     @pytest.mark.parametrize("label", ["PRIVATE KEY", "ENCRYPTED PRIVATE KEY"])
     def test_detect_pkcs8_private_keys(self, label: str) -> None:
-        """PKCS#8 headers carry no algorithm name, unlike the RSA, EC and DSA ones."""
-        pem = f"-----BEGIN {label}-----\nMC4CAQAwBQYDK2VwBCIEIJ\n-----END {label}-----\n"
-        findings = [f for f in SecretsDetector().scan_text(pem) if f.get("secret_type") == "PKCS#8 Private Key"]
-
-        assert [(f["severity"], f["position"]) for f in findings] == [("CRITICAL", 0)]
+        (finding,) = SecretsDetector().scan_text(f"-----BEGIN {label}-----")
+        assert finding["secret_type"] == "PKCS#8 Private Key"
+        assert (finding["severity"], finding["position"]) == ("CRITICAL", 0)
 
     @pytest.mark.parametrize("label", ["PUBLIC KEY", "CERTIFICATE"])
     def test_public_pem_blocks_are_not_private_keys(self, label: str) -> None:
-        findings = SecretsDetector().scan_text(f"-----BEGIN {label}-----\nMCowBQYDK2VwAyEA\n-----END {label}-----\n")
-
-        assert not any("Private Key" in str(f.get("secret_type")) for f in findings)
+        assert SecretsDetector().scan_text(f"-----BEGIN {label}-----\nMCowBQYDK2VwAyEA\n-----END {label}-----\n") == []
 
     @pytest.mark.parametrize(("size", "positions"), [(1_048_575, [0]), (1_048_576, [])])
     def test_entropy_scan_size_limit_does_not_hide_explicit_credentials(self, size: int, positions: list[int]) -> None:
