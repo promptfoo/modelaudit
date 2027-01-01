@@ -840,6 +840,18 @@ def test_hugging_face_token_alone_reaches_the_secret_detector(tmp_path: Path, pr
     assert any("Hugging Face Token" in issue.message for issue in result.issues)
 
 
+@pytest.mark.parametrize(("stream", "size"), [(io.BytesIO, None), (NonSeekableBytesIO, -1)])
+def test_unknown_size_stream_credentials_require_eof(stream: type[io.BytesIO], size: int | None) -> None:
+    for rule, data in (
+        ("S707", b"N.\nAuthorization: Bearer 8bf64a2c-4ac8-43e1-8a4b-8cf49df0850a"),
+        ("S708", b"N.\nhf_" + b"aB3dE6gH9k" * 3 + b"Lm4N"),
+    ):
+        for suffix in (b"", b"x"):
+            scanner = PickleScanner({"pickle_expensive_raw_scan_limit_bytes": len(data)})
+            result = scanner.scan_stream(stream(data + suffix), size)
+            assert any(i.rule_code == rule for i in result.issues) == (not suffix)
+
+
 @pytest.mark.parametrize("budget", ["pickle_expensive_raw_scan_limit_bytes", "pickle_root_raw_scan_limit_bytes"])
 @pytest.mark.parametrize("protocol", [1, 2, 4])
 def test_hf_token_requires_a_known_end_in_pickle_windows(tmp_path: Path, protocol: int, budget: str) -> None:
