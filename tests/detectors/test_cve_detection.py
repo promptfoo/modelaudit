@@ -188,6 +188,12 @@ def test_joblib_reports_cves_and_embedded_pickle_rules(tmp_path: Path) -> None:
         i.details.get("cve_id") for i in result.issues if i.rule_code == "S101" and i.severity == IssueSeverity.CRITICAL
     } >= {_SKLEARN_CVE, _WRAPPER_CVE}
 
+    # The embedded pickle scan only sees the lower-risk wrapper in the prefix.
+    path.write_bytes(zlib.compress(pickle.dumps("read_array pickle.load" + " " * 64 + "sklearn os.system")))
+    bounded = JoblibScanner(config={"pickle_root_raw_scan_limit_bytes": 64}).scan(str(path))
+    assert any(c.rule_code == "S115" and c.details["cve_id"] == _WRAPPER_CVE for c in bounded.checks)
+    assert bounded.metadata["cve_risk_score"] == pytest.approx(0.98)
+
 
 @pytest.mark.parametrize(
     ("content", "cve_id", "severity", "cvss", "description", "evidence"),

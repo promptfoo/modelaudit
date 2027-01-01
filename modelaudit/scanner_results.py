@@ -876,6 +876,8 @@ class ScanResult:
                 continue
             if key == MEMBER_FILE_HASHES_TOTAL_METADATA_KEY and isinstance(value, int) and not isinstance(value, bool):
                 continue
+            if key == "cve_risk_score" and isinstance(self.metadata.get(key), float) and isinstance(value, float):
+                value = max(self.metadata[key], value)
             if key in self.metadata and isinstance(self.metadata[key], dict) and isinstance(value, dict):
                 self.metadata[key].update(value)
             else:
