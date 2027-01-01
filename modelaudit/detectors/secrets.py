@@ -9,11 +9,11 @@ Part of ModelAudit's critical security validation suite.
 import base64
 import binascii
 import codecs
-import contextlib
 import hashlib
 import logging
 import math
 import re
+from contextlib import suppress
 from typing import Any
 
 from modelaudit.detectors._metadata import pickle_literal_spans
@@ -1869,7 +1869,7 @@ def _base64_literal_bytes(data: bytes, start: int, end: int, decoded: bytes) -> 
     # Check adjacent quanta without adding them to the evidence.
     if b"hf_" not in decoded or not (token := re.search(HUGGING_FACE_TOKEN_PATTERN, _binary_literal_text(decoded))):
         return decoded
-    with contextlib.suppress(binascii.Error):
+    with suppress(binascii.Error):
         if token.start() == 0 and start >= 4:
             before = data[max(0, start - 6) : start].rstrip(b"\r\n")[-4:]
             if not before.endswith(b"=") and base64.b64decode(before, validate=True)[-1:].isalnum():
