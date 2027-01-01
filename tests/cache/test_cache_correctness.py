@@ -4823,39 +4823,25 @@ def test_cached_scan_skips_persisting_scan_timed_out_messages(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    file_path = _make_cacheable_file(tmp_path)
-    cache_dir = tmp_path / "cache"
-    config = {"cache_enabled": True, "cache_dir": str(cache_dir)}
-    calls = {"count": 0}
-    cache_manager = get_cache_manager(str(cache_dir), enabled=True)
-    assert cache_manager.cache is not None
-    scope_cache_ancestor_identity_to_tree(cache_manager.cache, tmp_path, monkeypatch)
-    pre_scan_identities = [cache_manager.cache.capture_file_identity(str(file_path)) for _ in range(2)]
+    cache = get_cache_manager(str(tmp_path / "cache"), enabled=True).cache
+    assert cache is not None
+    scope_cache_ancestor_identity_to_tree(cache, tmp_path, monkeypatch)
+    capture = cache.capture_file_identity
+    identities: list[AncestorIdentity] = []
 
-    def get_cached_result_with_identity(*_args: Any, **_kwargs: Any) -> tuple[dict[str, Any] | None, Any]:
-        return None, pre_scan_identities.pop(0)
+    def record_identity(file_path: str) -> scan_results_cache_module.ScannedFileIdentity:
+        identity = capture(file_path)
+        identities.append(identity[-1])
+        return identity
 
-    monkeypatch.setattr(cache_manager, "get_cached_result_with_identity", get_cached_result_with_identity)
-    released = _record_identity_releases(monkeypatch, cache_manager.cache)
+    monkeypatch.setattr(cache, "capture_file_identity", record_identity)
+    released = _record_identity_releases(monkeypatch, cache)
 
-    @cached_scan()
-    def scan(path: str, config: dict[str, Any] | None = None) -> dict[str, Any]:
-        calls["count"] += 1
-        return {
-            "checks": [],
-            "issues": [{"message": "Scan timed out: metadata helper exceeded limit", "severity": "warning"}],
-            "timeout_count": calls["count"],
-        }
-
-    first = scan(str(file_path), config)
-    second = scan(str(file_path), config)
-
-    assert first["timeout_count"] == 1
-    assert second["timeout_count"] == 2
-    assert calls["count"] == 2
-    assert pre_scan_identities == []
-    assert cache_manager.get_stats()["total_entries"] == 0
-    assert len(released) == 2
+    issue = {"message": "Scan timed out: metadata helper exceeded limit", "severity": "warning"}
+    _assert_dict_result_cacheability(tmp_path, {"issues": [issue]}, cacheable=False)
+    assert len(identities) == 2
+    for identity in identities:
+        assert sum(item is identity for item in released) == 1
 
 
 def test_cached_scan_persists_deterministic_validation_findings(tmp_path: Path) -> None:
