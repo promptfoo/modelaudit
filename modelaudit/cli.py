@@ -31,6 +31,7 @@ import unicodedata
 from collections import Counter
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass, field, replace
+from math import isfinite
 from pathlib import Path, PureWindowsPath
 from typing import Any, TypedDict, TypeGuard, cast
 
@@ -4315,7 +4316,7 @@ def metadata(
         metadata = extractor.extract(path, security_only=security_only, allow_deserialization=trust_loaders)
 
         if output_format == "json":
-            output_text = json.dumps(metadata, indent=2)
+            output_text = json.dumps(_json_metadata(metadata), indent=2, allow_nan=False)
         elif output_format == "yaml":
             try:
                 import yaml
@@ -4323,7 +4324,7 @@ def metadata(
                 output_text = yaml.dump(metadata, default_flow_style=False, sort_keys=False)
             except ImportError:
                 click.secho("Warning: PyYAML not installed, falling back to JSON", fg="yellow", err=True)
-                output_text = json.dumps(metadata, indent=2)
+                output_text = json.dumps(_json_metadata(metadata), indent=2, allow_nan=False)
         else:  # table format
             output_text = _format_metadata_table(metadata, table_limit=table_limit)
 
@@ -4338,6 +4339,14 @@ def metadata(
     except Exception as e:
         click.secho(f"Error extracting metadata: {_display_error(e, path)}", fg="red")
         sys.exit(1)
+
+
+def _json_metadata(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _json_metadata(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_json_metadata(item) for item in value]
+    return None if isinstance(value, float) and not isfinite(value) else value
 
 
 def _format_metadata_table(metadata: dict[str, Any], table_limit: int = 10) -> str:
