@@ -1947,9 +1947,10 @@ def test_hex_token_seed_gate_reuses_lowered_token() -> None:
     assert CountingBytes.lower_calls == 1
 
 
-def test_scan_stream_detects_pem_private_key_after_seed_tightening() -> None:
+@pytest.mark.parametrize("label", ["RSA PRIVATE KEY", "PRIVATE KEY", "ENCRYPTED PRIVATE KEY"])
+def test_scan_stream_detects_pem_private_key_after_seed_tightening(label: str) -> None:
     payload = pickle.dumps(
-        {"pem": "-----BEGIN RSA PRIVATE KEY-----\nabc123\n-----END RSA PRIVATE KEY-----"},
+        {"pem": f"-----BEGIN {label}-----\nabc123\n-----END {label}-----"},
         protocol=4,
     )
 
