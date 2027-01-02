@@ -14019,6 +14019,7 @@ class JITScriptDetector:
         assigned: dict[ast.Call, str] = {}
         reads: set[str] = set()
         uses = PeerUses(reads) if package_has_peers else None
+        root = peer[0].partition("/")[2].partition("/")[0].removesuffix(".py") if peer else None
         peer_nodes: list[tuple[ast.AST, bool]] = []
         exports = package_has_peers
         stack = [(iter((tree,)), 0, peer is not None)]
@@ -14065,6 +14066,17 @@ class JITScriptDetector:
                     if isinstance(node.ctx, ast.Load) and (link_peer or peer is None):
                         reads.add(name)
                     exports |= name in {"__all__", "__builtins__", "__import__", "globals", "locals", "vars", "getattr"}
+                case ast.Import() | ast.ImportFrom() if link_peer and not uses:
+                    # A singleton can import itself via its package or a relative import.
+                    exports = True
+                    if isinstance(node, ast.ImportFrom):
+                        linked = bool(node.level) or (node.module or "").partition(".")[0] == root
+                    else:
+                        linked = len(node.names) <= remaining and any(
+                            a.name.partition(".")[0] == root for a in node.names
+                        )
+                    if linked:
+                        uses = PeerUses(reads, star_filter=None)
                 case ast.Import() | ast.ImportFrom() | ast.Attribute():
                     exports = True
             if link_peer and isinstance(

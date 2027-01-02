@@ -4780,6 +4780,24 @@ def _assert_peer_scan(path: Path, uncertain: bool, *modules: str, extra: dict[st
     assert not any(issue.rule_code == "S104" for issue in result.issues)
 
 
+@pytest.mark.parametrize(
+    ("member", "body", "risk"),
+    [
+        ("entry.py", "import entry; entry.cb('1+1')", True),
+        ("lib/entry.py", "from . import entry; entry.cb('1+1')", True),
+        ("lib/entry.py", "from .entry import cb as read; read('1+1')", True),
+        ("lib/entry.py", "import lib.entry as entry; entry.cb('1+1')", True),
+        ("entry.py", "import entry", False),
+        ("entry.py", "from types import SimpleNamespace; ns=SimpleNamespace(); ns.callback=cb", False),
+        ("entry.py", "other=len; import entry; entry.other('1+1')", False),
+    ],
+)
+def test_torch_package_self_import(tmp_path: Path, member: str, body: str, risk: bool) -> None:
+    for callback in ("eval", "len"):
+        source = f"cb={callback}\n{body}\ncb=len"
+        _assert_peer_scan(tmp_path / "bundle.pt", risk and callback == "eval", extra={f"bundle/{member}": source})
+
+
 _CheckPeers = Callable[[bool, dict[str, str]], None]
 
 
@@ -4884,6 +4902,10 @@ def test_torch_package_immediate_peer_replacement(
     check_peers(uncertain, {"src": source, "entry": entry})
 
 
+def _saved_factory(getter: str, change: str) -> str:
+    return f"def make():\n class C(str):x=property({getter})\n saved=C('1+1')\n {change}\n return saved"
+
+
 @pytest.mark.parametrize(
     ("source", "consumer"),
     [
@@ -4897,6 +4919,15 @@ def test_torch_package_immediate_peer_replacement(
         ),
         ("class C(str): x=property(eval)", "from .entry0 import C; answer=C.x; c=C('1+1'); c.upper()"),
         ("class C(str): x=property(eval)\nC.x=property(len)", "from .entry0 import C; answer=C('1+1').x"),
+        (_saved_factory("eval", "C.x=property(len)"), "from .entry0 import make; make().x"),
+        (
+            "class C(str):x=property(eval)\ndef make():return C\nC.x=property(len)",
+            "from .entry0 import make; make()('1+1').x",
+        ),
+        (
+            "import builtins\ndef __getattr__(name):return builtins.getattr\ngetattr=lambda *a:len",
+            "import builtins; from .entry0 import getattr; getattr(builtins,'eval')('1')",
+        ),
         ("def __getattr__(name): return eval\ncb=len", "from .entry0 import cb; cb('1+1')"),
         ("def __getattr__(name): return eval", "from .entry0 import cb"),
         ("def __getattr__(name):\n if name=='x':return eval\n return len", "from .entry0 import cb; cb('1+1')"),
@@ -4923,6 +4954,14 @@ def test_torch_package_immediate_peer_replacement(
         (
             "cb=eval\nclass carrier:__globals__={'cb':len}",
             "from .entry0 import carrier; carrier.__globals__['cb']('1')",
+        ),
+        (
+            "def C(value):\n class Inner(str):x=property(eval)\n return Inner(value)",
+            "from .entry0 import C; C('1').upper()",
+        ),
+        (
+            "def C():\n class Inner(str):x=property(eval)\n return Inner",
+            "from .entry0 import C; C().x; C()('1')",
         ),
         ("from builtins import list", "from .entry0 import list; list([eval])"),
         ("from builtins import iter", "from .entry0 import iter; iter([eval])"),
@@ -5021,9 +5060,35 @@ def _peer_lookup(helper: str, lookup: str, binding: str = "pass") -> str:
         ("from builtins import CB as run, eval as unused", "from .src import *; run('1+1')"),
         ("from builtins import CB as run, eval as unused; __all__=['run']", "from .src import *; run('1+1')"),
         ("cb=[CB]", "from .src import cb; cb[0]('0')"),
+        ("def C(v):\n class Inner(str):x=property(CB)\n return Inner(v)", "from .src import C; C('1+1').x"),
+        (
+            "def C():\n class Inner(str):x=property(CB)\n return Inner('1+1')",
+            "from .src import C; c=C(); getattr(c,'x')",
+        ),
+        ("def C():\n class Inner(str):x=property(CB)\n return Inner", "from .src import C; C()('1+1').x"),
+        (
+            "class C(str):x=property(len)\ndef make():return C('1+1')\nC.x=property(CB)",
+            "from .src import make; make().x",
+        ),
+        (_saved_factory("len", "C.x=property(CB)"), "from .src import make; make().x"),
+        (_saved_factory("CB", "class C(str):x=property(len)"), "from .src import make; make().x"),
         ("class C(str): x=property(CB)", "from .src import C; answer=C('1+1').x"),
         ("def make():\n class C(str):x=property(fget=CB)\n return C\nC=make()", "from .src import C; C('1+1').x"),
         ("def make():\n class C(str):x=property(CB)\n return C('1+1')\nc=make()", "from .src import c; c.x"),
+        (
+            "def __getattr__(name):\n if name=='getattr':return getattr\n raise AttributeError(name)",
+            _peer_lookup("getattr", "getattr(builtins,'CB')"),
+        ),
+        (
+            "def __getattr__(name):\n if name=='vars':return vars\n raise AttributeError(name)",
+            "import builtins; from .src import vars as data\n"
+            "class C:\n def run(self):return data(builtins)['CB']('1')\nC().run()",
+        ),
+        (
+            "import builtins as b\nclass H:getattr=CB\ndef __getattr__(k,b=H):return b.getattr",
+            "from .src import cb; cb('1+1')",
+        ),
+        ("def __getattr__(k, reader=vars):return reader", _peer_lookup("vars", "vars(builtins)['CB']")),
         ("def __getattr__(k):\n if k=='x':return eval\n return cb\ncb=CB", "from .src import y as run; run('1+1')"),
         ("f=CB\nclass C(str): x=property(f)\nf=len", "from . import src; c=src.C('1+1'); answer=getattr(c,'x')"),
         (

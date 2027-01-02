@@ -60,9 +60,9 @@ class _Slot:
 
 @dataclass(eq=False, slots=True)
 class _Wildcard:
-    module: str | None
+    module: str
     waiting: list[_Slot] = field(default_factory=list)
-    accepts: Callable[[str], bool] | None = None
+    lookup: Callable[[str], bool | PeerRisk | None] | None = None
 
 
 def _public(name: str) -> bool:
@@ -76,7 +76,7 @@ class PeerProperty:
 
 @dataclass(frozen=True, slots=True)
 class PeerFactory:
-    result: PeerRisk | PeerProperty = PeerRisk.RETURNED
+    result: PeerRisk | PeerProperty | PeerFactory = PeerRisk.RETURNED
 
 
 # A function carries the slot of its defining namespace through reexports.
@@ -90,7 +90,7 @@ class PeerUses:
 
     reads: set[str]
     star_filter: Callable[[str], bool] | None = _public
-    fallback: Callable[[str], bool] | None = None
+    fallback: Callable[[str], PeerRisk | None] | None = None
     replaced: ast.alias | None = None
     exposed_method: bool = False
     callback_reads: int = 0
@@ -133,6 +133,7 @@ class PackageImports:
     """Connect exact imports, reexports and attribute reads within one archive root."""
 
     members: Collection[str] | None = None
+    has_peers: bool = True
     _modules: dict[tuple[str, str], _Slot] = field(default_factory=lambda: defaultdict(_Slot))
     _loads: dict[tuple[str, str], _Slot] = field(default_factory=lambda: defaultdict(_Slot))
     _stars: dict[tuple[str, str], _Wildcard] = field(default_factory=dict)
@@ -150,7 +151,7 @@ class PackageImports:
         package = path.rpartition("/")[0].replace("/", ".")
         absolute = path.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
         star = self._stars.setdefault((root, absolute), _Wildcard(absolute))
-        star.accepts = uses.star_filter or (lambda _: True)
+        star.lookup = uses.star_filter or (lambda _: True)
         pending: list[tuple[_Slot, _Value]] = [(slot, star) for slot in star.waiting]
         star.waiting.clear()
 
@@ -181,7 +182,7 @@ class PackageImports:
         if uses.fallback:
             # Module __getattr__ provides missing attributes, including ones
             # requested by a peer scanned before the defining module.
-            pending.append((self._modules[root, absolute], _Wildcard(None, accepts=uses.fallback)))
+            pending.append((self._modules[root, absolute], _Wildcard(absolute, lookup=uses.fallback)))
         for name, export in exports:
             pending.append((symbol(absolute, name), export))
             if export is uses.function_globals:
@@ -253,7 +254,7 @@ class PackageImports:
                         if self.members is not None and not (
                             f"{prefix}.py" in self.members or f"{prefix}/__init__.py" in self.members
                         ):
-                            wildcard.accepts = _public
+                            wildcard.lookup = _public
                         if exported:
                             pending.append((self._modules[root, absolute], wildcard))
                         if not reserve(len(uses.reads)):
@@ -286,15 +287,15 @@ class PackageImports:
             # The exporter can occur later in the archive. Apply its policy
             # identically to local reads and to names requested by reexports.
             if isinstance(value, _Wildcard):
-                if value.accepts is None:
+                if value.lookup is None:
                     value.waiting.append(slot)
                     continue
                 for name, projected in slot.attributes.items():
-                    if value.accepts(name):
-                        if value.module is None:
-                            pending.append((projected, PeerRisk.CALLBACK))
-                        else:
-                            connect(symbol(value.module, name), projected)
+                    route = value.lookup(name)
+                    if isinstance(route, PeerRisk):
+                        pending.append((projected, route))
+                    elif route:
+                        connect(symbol(value.module, name), projected)
                 slot.values.add(value)
                 continue
             slot.values.add(value)

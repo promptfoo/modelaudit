@@ -587,6 +587,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._inferred_children: dict[int, dict[object, int]] = {}
         self._literal_children: dict[int, dict[object, int]] = {}
         self._peer_literals: dict[int, ast.List | ast.Tuple] = {}
+        self._peer_instances: dict[int, tuple[ast.Call, int]] = {}
         self._referenced_children: set[int] = set()
         self._nested_writes: set[int] = set()
         self.mutable_mapping_identities: set[int] = set()
@@ -603,6 +604,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._subclasses: dict[int, dict[int, set[str]]] = {}
         self._uncertain_descriptors: set[str] = set()
         self._builtin_getters: dict[str, str] = {}
+        self._peer_getters: dict[str, ast.expr | tuple[PeerFactory, ...]] = {}
         self._descriptor_getters: dict[str, _FunctionAliasSummary] = {}
         self.return_binding_stack: list[list[_BuiltinAliasBinding]] = []
         self.yield_binding_stack: list[list[_BuiltinAliasBinding]] = []
@@ -3527,13 +3529,60 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if bound and fid in self._builtin_getters:
                     yield self._builtin_getters[fid]
 
-    def _missing_export(self, summary: _FunctionAliasSummary, risky: bool) -> Callable[[str], bool] | None:
+    def _returned_getters(self, value: ast.expr | None, *, invoked: bool) -> tuple[int | None, _MethodMap] | None:
+        # Capture installed getters while the callee still owns their bindings.
+        owner = value.func if isinstance(value, ast.Call) else value
+        if not isinstance(owner, ast.Name) or not (self._is_class_name(owner) or self._is_tracked_instance(owner)):
+            return None
+        if not self._reserve_index_work(sum(map(len, self.attribute_function_names))):
+            return None
+        methods = self._resolve_attribute_function_summaries(owner)
+        if (
+            invoked
+            and self.limits is not None
+            and any(
+                binding and binding[0] and any(fid.startswith("property:") for fid, _ in targets)
+                for _, binding, targets in methods.values()
+            )
+        ):
+            self.limits.add(_UNRESOLVED_PROPERTY_REASON)
+        if self._builtin_getters and (fields := {k: m for k, m in methods.items() if any(self._property_builtins(m))}):
+            return self._class_identity(owner) if value is owner else None, fields
+        return None
+
+    @staticmethod
+    def _peer_property(field: str, is_class: bool) -> PeerFactory | PeerProperty:
+        # A returned class still needs construction before a field read.
+        prop = PeerProperty(field)
+        return PeerFactory(prop) if is_class else prop
+
+    def _factory_getters(self, value: ast.expr) -> tuple[PeerFactory, ...]:
+        # A later descriptor assignment affects saved instances, but
+        # replacing the class name does not change an existing object.
+        if isinstance(value, ast.Name) and (
+            saved := self.container_identity_scopes[-1].get(f"<constructor:{value.id}>")
+        ):
+            call, declaration = self._peer_instances[saved]
+            if self._class_identity(call.func) == declaration:
+                value = call
+        if self._builtin_getters and (getters := self._returned_getters(value, invoked=False)):
+            cls, fields = getters
+            return tuple(
+                PeerFactory(self._peer_property(path[0], cls is not None)) for path in fields if len(path) == 1
+            )
+        return ()
+
+    def _missing_export(self, summary: _FunctionAliasSummary, risky: bool) -> Callable[[str], PeerRisk | None] | None:
         # PEP 562 runs only on a missing attribute. Resolve simple name
         # dispatch against the final globals, retaining the function summary
         # for unproven branches. Never invoke code from the package.
+        def identity(callback: bool, helper: str | None) -> PeerRisk | None:
+            return PeerRisk.CALLBACK if callback else PEER_HELPERS.get(helper or "")
+
         defined = self.defined_names[0]
         fn = self.function_nodes.get(summary[2][0][0]) if len(summary[2]) == 1 else None
-        keys: dict[str, bool] = {}
+        fallback = identity(risky, summary[1][6] if summary[1] else None)
+        keys: dict[str, PeerRisk | None] = {}
         if (
             isinstance(fn, ast.FunctionDef)
             and not fn.decorator_list
@@ -3563,29 +3612,37 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         case ast.Return(value=value):
                             key = None
                         case ast.Raise():
-                            risky = False
+                            fallback = None
                             break
                         case _:
                             break
                     if isinstance(value, ast.Name) and value.id == params[0].arg:
-                        target = False  # The requested attribute name is a string.
+                        target = None  # The requested attribute name is a string.
                     elif isinstance(value, ast.Name) and value.id in defaults:
                         saved = defaults[value.id]
-                        target = bool(saved[0][0]) if saved else risky
+                        target = identity(bool(saved[0][0]), saved[0][6]) if saved else fallback
+                    elif (
+                        isinstance(value, ast.Attribute)
+                        and isinstance(value.value, ast.Name)
+                        and (value.value.id == params[0].arg or value.value.id in defaults)
+                    ):
+                        # A parameter can shadow a module alias in the hook's scope.
+                        target = fallback
                     elif isinstance(value, ast.Name) or (
                         isinstance(value, ast.Attribute) and isinstance(value.value, ast.Name)
                     ):
-                        target = bool(self._resolve_builtin(value)) or (
-                            risky and self._resolve_builtin_helper(value) not in _SCALAR_SHADOWS
-                        )
+                        helper = self._resolve_builtin_helper(value)
+                        target = identity(bool(self._resolve_builtin(value)), helper)
+                        if target is None and risky and helper not in _SCALAR_SHADOWS:
+                            target = PeerRisk.CALLBACK
                     else:
                         break
                     if key is None:
-                        risky = target
+                        fallback = target
                         break
                     keys.setdefault(key, target)
-        if risky or any(keys.values()):
-            return lambda name: name not in defined and keys.get(name, risky)
+        if fallback or any(keys.values()):
+            return lambda name: None if name in defined else keys.get(name, fallback)
         return None
 
     def peer_exports(self) -> Iterator[tuple[str, PeerExport]]:
@@ -3601,11 +3658,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if name.startswith(self._ATTRIBUTE_FUNCTION_MARKER):
                     if any(self._property_builtins(summary)):
                         owner, _, field = name.removeprefix(self._ATTRIBUTE_FUNCTION_MARKER).partition("\0")
-                        prop = PeerProperty(field)
-                        yield owner, PeerFactory(prop) if self._class_marker(owner) in markers else prop
+                        yield owner, self._peer_property(field, self._class_marker(owner) in markers)
                     continue
                 self.peer_uses.namespaces.add(self.peer_uses.function_globals)
                 yield name, self.peer_uses.function_globals
+                if self._builtin_getters and self._reserve_index_work(len(summary[2])):
+                    for fid, _ in summary[2]:
+                        factories = self._peer_getters.get(fid)
+                        if isinstance(factories, ast.expr):
+                            factories = self._factory_getters(factories)
+                        if factories and self._reserve_index_work(len(factories)):
+                            for factory in factories:
+                                yield name, factory
                 returned = summary[1][0] if summary[1] else None
                 if len(summary[2]) == 1 and (source := self._getter_globals.get(summary[2][0][0])):
                     returned = self.alias_scopes[0].get(source.id, source.id)
@@ -3712,6 +3776,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.function_summary_scopes[scope_index][name] = None
         self.container_identity_scopes[scope_index][name] = container_identity
         self.container_identity_scopes[scope_index].pop(f"<rebound:{name}>", None)
+        constructor = f"<constructor:{name}>"
+        if constructor in self.container_identity_scopes[scope_index]:
+            self.container_identity_scopes[scope_index][constructor] = None
         markers = self.builtins_module_aliases[scope_index]
         for marker in (
             self._FUNCTOOLS_MODULE_MARKER,
@@ -4657,6 +4724,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     scope_index=scope_index,
                 )
 
+            if self.peer_uses and isinstance(rhs, ast.Call):
+                cls = self._class_identity(rhs.func)
+                if cls is not None and cls != _AMBIGUOUS_CLASS:
+                    self.container_identity_scopes[scope_index][f"<constructor:{target.id}>"] = id(rhs)
+                    self._peer_instances[id(rhs)] = rhs, cls
             if resolved.class_alias:
                 marker = self._class_marker(target.id)
                 self.container_identity_scopes[scope_index][marker] = resolved.class_alias
@@ -5820,11 +5892,19 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             )
         self.return_binding_stack.append([])
         self.yield_binding_stack.append([])
-        self._visit_statements(node.body)
+        terminal = self._visit_statements(node.body)
         return_bindings = self.return_binding_stack.pop()
         if len(return_bindings) > 1 and not (len(node.body) == 1 and isinstance(node.body[0], ast.Return)):
             self._ambiguous_returns.add(function_id)
         yield_bindings = self.yield_binding_stack.pop()
+        if self.peer_uses and not yield_bindings and isinstance(terminal, ast.Return) and terminal.value:
+            value = terminal.value
+            owner = value.func if isinstance(value, ast.Call) else value
+            if isinstance(owner, ast.Name):
+                # Local classes expire here. Globals remain live until the export.
+                self._peer_getters[function_id] = (
+                    self._factory_getters(value) if owner.id in self.defined_names[-1] else value
+                )
         return_binding = (
             self._iterable_binding(yield_bindings) if yield_bindings else self._merge_bindings(return_bindings)
         )
@@ -6337,27 +6417,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     or (isinstance(node.func, ast.Attribute) and not self._explicit_function(node.func))
                 ):
                     self._guard_method_writes(function_id)
-                owner = returned.func if isinstance(returned, ast.Call) else returned
-                if (
-                    isinstance(owner, ast.Name)
-                    and (self._is_class_name(owner) or self._is_tracked_instance(owner))
-                    and self._reserve_index_work(sum(map(len, self.attribute_function_names)))
+                if (getters := self._returned_getters(returned, invoked=True)) and (
+                    saved := self._evaluated_calls[-2].get(node)
                 ):
-                    # Retain the installed getters as the callee frame expires.
-                    # A class still requires construction before a field read.
-                    returned_methods = self._resolve_attribute_function_summaries(owner)
-                    if (
-                        self._builtin_getters
-                        and (saved := self._evaluated_calls[-2].get(node))
-                        and (fields := {k: m for k, m in returned_methods.items() if any(self._property_builtins(m))})
-                    ):
-                        returned_class = self._class_identity(owner) if returned is owner else None
-                        saved.returned_getters = returned_class, fields
-                    if self.limits is not None and any(
-                        binding and binding[0] and any(fid.startswith("property:") for fid, _ in targets)
-                        for _, binding, targets in returned_methods.values()
-                    ):
-                        self.limits.add(_UNRESOLVED_PROPERTY_REASON)
+                    saved.returned_getters = getters
                 # Retain a fresh list or a live alias before the callee scope
                 # disappears. Return summaries alone store only the slots.
                 if (

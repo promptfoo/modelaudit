@@ -6208,7 +6208,7 @@ def high_risk_python_calls_in_tree(
     if builtin_limits is not None:
         from ..detectors.jit_script import DANGEROUS_BUILTINS, JITScriptDetector
 
-        package_has_peers = package_has_peers or peer is not None
+        package_has_peers = package_has_peers or (peer is not None and peer[1].has_peers)
         names = JITScriptDetector._package_builtin_calls_in_tree(
             tree, builtin_limits, package_has_peers=package_has_peers, peer=peer
         )
