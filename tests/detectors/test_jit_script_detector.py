@@ -14144,6 +14144,7 @@ def test_early_return_publishes_writes_without_changing_the_continuation(branch:
 @pytest.mark.parametrize(
     "program",
     [
+        "def reset():global cb;cb=len\ntry:1/0;reset()\nfinally:",
         "def change(flag):\n global cb\n match flag:\n  case 1:return\n cb=len\nchange(1)\n",
         "def change(flag):\n global cb\n while True:\n  if flag:break\n  else:cb=len;return\nchange(True)\n",
         *[
@@ -14266,6 +14267,10 @@ def test_method_binds_declared_decorator_alias(decorator: str, params: str, owne
     )
 
 
+def test_annotation_call_uses_class_scope() -> None:
+    _assert_writer_callbacks("sink=OTHER\nclass C:\n sink=VALUE\n def f(self, x:sink('0')):pass")
+
+
 def test_annotations_publish_writes_on_first_evaluation() -> None:
     setup = _GLOBAL_GETTER + "def change():global cb;cb=VALUE;return int\ndef f(x:change()):pass\n"
     reset = "cb=OTHER\n" if sys.version_info >= (3, 14) else ""
@@ -14273,6 +14278,27 @@ def test_annotations_publish_writes_on_first_evaluation() -> None:
     _assert_writer_callbacks(
         setup.replace("cb=VALUE", "cb=OTHER") + "f.__annotations__;cb=VALUE;f.__annotations__;Box().child('0')"
     )
+    if sys.version_info >= (3, 14):
+        _assert_writer_callbacks("cb=VALUE\ndef change():global cb;cb=OTHER\ndef f(x:change()):pass\ncb('0')")
+        for declaration in ("def f(x:change()):pass", "class f:x:change()"):
+            source = _GLOBAL_GETTER + f"def change():global cb;cb=VALUE;return int\n{declaration}\ncb=OTHER\n"
+            _assert_writer_callbacks(source + "f.__annotations__;Box().child('0')")
+            for replacement in ("__annotations__={}", "__annotate__=None"):
+                replaced = source.replace("cb=VALUE", "cb=OTHER").replace("cb=OTHER\n", "cb=VALUE\n")
+                _assert_writer_callbacks(replaced + f"f.{replacement};f.__annotations__;Box().child('0')")
+
+
+@pytest.mark.parametrize("call", ["sorted([1],key=key)", "min((1,),key=key)", "max(1,2,key=key)"])
+def test_key_callback_can_write_outer_container(call: str) -> None:
+    setup = "q=[eval]\n" + _box_getter("q[0]") + "def key(n):q[0]=VALUE;return n\nq[0]=OTHER\n"
+    _assert_writer_callbacks(setup + call + ";Box().child('0')", method=True)
+
+
+@pytest.mark.parametrize("decorator", ["", "@classmethod\n "])
+def test_class_subscription_uses_selected_writer(decorator: str) -> None:
+    setup = _GLOBAL_GETTER + f"class C:\n {decorator}def __class_getitem__(cls,k):global cb;cb=VALUE\ncb=OTHER\n"
+    for read in ("C[1]", "C[(C:=None)]", "C.__class_getitem__(1)"):
+        _assert_writer_callbacks(setup + read + ";Box().child('0')", unresolved=True)
 
 
 def test_augmented_subscript_evaluates_receiver_before_rhs() -> None:

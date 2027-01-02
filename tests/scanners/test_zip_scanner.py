@@ -3948,7 +3948,7 @@ def test_torch_package_python_aliases(tmp_path: Path, source: str, expected: set
     _assert_package_findings(tmp_path, source, expected)
 
 
-def _assert_package_findings(tmp_path: Path, source: str, expected: set[str]) -> None:
+def _assert_package_findings(tmp_path: Path, source: str, expected: set[str]) -> set[str]:
     path = tmp_path / "renamed.pt"
     _write_torch_package(path, source)
     result = core.scan_model_directory_or_file(str(path), cache_enabled=False)
@@ -3957,6 +3957,7 @@ def _assert_package_findings(tmp_path: Path, source: str, expected: set[str]) ->
     assert {issue.rule_code for issue in findings} == expected
     assert all(issue.location == f"{path}:bundle/lib/entry0.py" for issue in findings)
     assert core.determine_exit_code(result) == (1 if expected else 0)
+    return {reason for check in result.checks for reason in check.details.get("reasons", [])}
 
 
 def _torch_box(callback: str, default: str = "") -> str:
@@ -4115,11 +4116,16 @@ def test_torch_package_reflected_method_reads_globals_at_invocation(during: str,
     _assert_package_calls(source, {"eval"} if unsafe else set())
 
 
+@pytest.mark.parametrize("during", ["sorted([C()], key=C.run)", "import builtins; builtins.min([C()], key=C.run)"])
+def test_torch_package_key_method_reads_temporary_global(tmp_path: Path, during: str) -> None:
+    source = f"eval=len\nclass C:\n def run(self): return eval('1+1')\ndel eval\n{during}\neval=len"
+    assert _assert_package_findings(tmp_path, source, {"S104"}) == {"jit_unresolved_method"}
+    assert not _assert_package_findings(tmp_path, source.replace("del eval", "eval=len"), set())
+
+
 @pytest.mark.parametrize(
     ("during", "uncertain"),
     [
-        ("sorted([C()], key=C.run)", True),
-        ("import builtins; builtins.min([C()], key=C.run)", True),
         ("[C()].sort(key=C.run)", True),
         ("items=[C()]; list(map(C.run, items))", True),
         ("sorted([], key=C.run)", False),
