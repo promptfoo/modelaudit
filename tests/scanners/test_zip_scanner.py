@@ -4152,10 +4152,21 @@ def test_torch_package_reflected_method_reads_globals_at_invocation(during: str,
     _assert_package_calls(source, {"eval"} if unsafe else set())
 
 
-@pytest.mark.parametrize("during", ["sorted([C()], key=C.run)", "import builtins; builtins.min([C()], key=C.run)"])
-def test_torch_package_key_method_reads_temporary_global(tmp_path: Path, during: str) -> None:
+@pytest.mark.parametrize(
+    ("during", "unknown"),
+    [
+        ("sorted([C()], key=C.run)", True),
+        ("import builtins; builtins.min([C()], key=C.run)", True),
+        ("fn=vars(C)['run']; fn((fn:=len))", False),
+        ("vars(C)['run'](C())", False),
+        ("methods=vars(C); methods['run'](None)", False),
+        ("fn=C.__dict__['run']; fn(None)", False),
+        ("c=C(); fn=C.__dict__['run']; fn(c)", False),
+    ],
+)
+def test_torch_package_method_reads_temporary_global(tmp_path: Path, during: str, unknown: bool) -> None:
     source = f"eval=len\nclass C:\n def run(self): return eval('1+1')\ndel eval\n{during}\neval=len"
-    assert _assert_package_findings(tmp_path, source, {"S104"}) == {"jit_unresolved_method"}
+    assert _assert_package_findings(tmp_path, source, {"S104"}) == ({"jit_unresolved_method"} if unknown else set())
     assert not _assert_package_findings(tmp_path, source.replace("del eval", "eval=len"), set())
 
 
@@ -4173,11 +4184,6 @@ def test_torch_package_key_method_reads_temporary_global(tmp_path: Path, during:
         # A saved bound method may still invoke the original implementation.
         ("c=C(); C.run=lambda self: 3; getattr(c, 'run')()", True),
         ("c=C(); saved=c.run; C.run=lambda self: 3; c.run=saved; getattr(c, 'run')()", True),
-        ("fn=vars(C)['run']; fn((fn:=len))", True),
-        ("vars(C)['run'](C())", True),
-        ("methods=vars(C); methods['run'](None)", True),
-        ("fn=C.__dict__['run']; fn(None)", True),
-        ("c=C(); fn=C.__dict__['run']; fn(c)", True),
         ("fn=vars(C)['run']; eval=len; fn(C())", False),
         ("vars(C); [len][0]('x')", False),
     ],
@@ -4212,7 +4218,7 @@ def test_torch_package_temporary_resolver_can_expose_a_builtin(expose: str) -> N
     source = (
         _RESOLVER_READER + f"{expose}\nvars(C)['run'](C())\nfrom builtins import getattr\ngetattr=lambda obj,key:len"
     )
-    _assert_unresolved_method(source)
+    _assert_package_calls(source, {"eval"})
     _assert_package_calls(source.replace("vars(C)['run'](C())", "vars(C)['run']"), set())
     _assert_package_calls(source.replace("'eval'", "'len'").rsplit("\n", 1)[0], set())
 
@@ -4223,7 +4229,7 @@ def test_torch_package_conditional_resolver_survives_branch_merge() -> None:
         + "if globals().get('flag', True): from builtins import getattr\nelse: getattr=lambda obj,key:len\n"
         "vars(C)['run'](C())\ngetattr=lambda obj,key:len"
     )
-    _assert_unresolved_method(source)
+    _assert_package_calls(source, {"eval"})
 
 
 @pytest.mark.parametrize("call", ["getattr(C(), 'run')()", "C().run()"])
@@ -4345,6 +4351,10 @@ def test_torch_package_method_reads_globally_rebound_object() -> None:
     [
         ("def run(self, cb=[eval][0]): return cb('1+1')", "getattr(C(), 'run')(eval)"),
         ("def run(self, cb=[eval][0]): return cb('1+1')", "getattr(C, 'run')(C(), eval)"),
+        ("def run(self, cb=[eval][0]): return cb('1+1')", "vars(C)['run'](C(), eval)"),
+        ("def run(self, cb=[eval][0]): return cb('1+1')", "C.__dict__['run'](C(), eval)"),
+        ("def run(self, cb=len): return cb('1+1')", "ns=vars(C); saved=ns['run']; saved(C(), cb=eval)"),
+        ("def run(self, cb=len): return cb('1+1')", "vars(C)['run'].__call__(C(), eval)"),
         ("def run(self, cb=len): return cb('1+1')", "saved=getattr(C, 'run'); saved(C(), cb=eval)"),
         ("@classmethod\n def run(cls, cb=len): return cb('1+1')", "getattr(C, 'run')(eval)"),
         ("@staticmethod\n def run(cb=len): return cb('1+1')", "getattr(C, 'run')(eval)"),
@@ -5021,6 +5031,9 @@ def _saved_factory(getter: str, change: str) -> str:
             "def C():\n class Inner(str):x=property(eval)\n return Inner",
             "from .entry0 import C; C().x; C()('1')",
         ),
+        ("from operator import call", "from .entry0 import call; call(str, eval)"),
+        ("from functools import partial", "from .entry0 import partial; f=partial(eval,'1'); f=len; f('1')"),
+        ("from functools import reduce", "from .entry0 import reduce; reduce(eval,['1'])"),
         ("from builtins import list", "from .entry0 import list; list([eval])"),
         ("from builtins import iter", "from .entry0 import iter; iter([eval])"),
         ("from builtins import enumerate,zip", "from .entry0 import enumerate,zip; enumerate([eval]); zip([eval])"),
@@ -5298,6 +5311,9 @@ def _peer_lookup(helper: str, lookup: str, binding: str = "pass") -> str:
         ("import builtins as b; g=b.getattr", "from .src import b,g; g(b,'CB')('0')"),
         ("import builtins as b; g=b.getattr", "from .src import b,g; key='CB'; g(b,key)('0')"),
         ("from builtins import list", "from .src import list; callbacks=list([CB])"),
+        ("from operator import call", "from .src import call; call(CB,'1+1')"),
+        ("from functools import reduce", "from .src import reduce; reduce(CB,['1+1',{}])"),
+        ("import functools; f=functools.partial", "from .src import f; run=f(CB,'1+1'); run()"),
         ("from builtins import sorted as f", "from .src import f; f(['1'],key=CB)"),
         ("import builtins as b", "from .src import b; b.min(['1'],key=CB)"),
         ("from builtins import max as f", "from .src import f; f(['1'],key=CB)"),

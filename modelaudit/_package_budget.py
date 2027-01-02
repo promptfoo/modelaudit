@@ -23,6 +23,9 @@ class PeerRisk(Enum):
     OBJECT = auto()
     NAMESPACE = auto()
     CONTAINER = auto()
+    CALL = auto()
+    REDUCE = auto()
+    PARTIAL = auto()
     LAZY = auto()
     KEY = auto()
     PROPERTY = auto()
@@ -31,6 +34,11 @@ class PeerRisk(Enum):
 CALLBACK_BUILTINS = {
     **dict.fromkeys(("map", "filter"), PeerRisk.LAZY),
     **dict.fromkeys(("min", "max", "sorted"), PeerRisk.KEY),
+}
+PEER_INVOKERS = {
+    "operator.call": PeerRisk.CALL,
+    "functools.partial": PeerRisk.PARTIAL,
+    "functools.reduce": PeerRisk.REDUCE,
 }
 PEER_HELPERS = {
     "getattr": PeerRisk.LOOKUP,
@@ -109,6 +117,10 @@ class PeerUses:
         while isinstance(node, (ast.NamedExpr, ast.Await)):
             node = node.target if isinstance(node, ast.NamedExpr) else node.value
         return self.slots[node.id if isinstance(node, ast.Name) else node]
+
+    def partial_callback(self, node: ast.Call) -> None:
+        result = _Slot(values={PeerRisk.RETURNED})
+        self.slot(node.func).when[PeerRisk.PARTIAL].append((result, self.slot(node)))
 
     def project(
         self,

@@ -3958,34 +3958,23 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         )
         return bool(module_roots) and not self._module_attribute_helper_has_canonical_dispatch(module_roots)
 
-    def _tracked_module_attribute_load_dispatch_is_uncertain(self, node: ast.Attribute) -> bool:
-        owner_names = self._resolve_reference_names(node.value)
-        module_roots = frozenset(
-            owner_name for owner_name in owner_names or frozenset() if owner_name in _TRACKED_STATIC_MODULE_ROOTS
-        )
-        return bool(module_roots) and not self._module_attribute_helper_has_canonical_dispatch(module_roots)
+    def _uncertain_module_dispatch(self, owner: ast.AST) -> bool:
+        names = self._resolve_reference_names(owner)
+        roots = _TRACKED_STATIC_MODULE_ROOTS.intersection(names or ())
+        return bool(roots) and not self._module_attribute_helper_has_canonical_dispatch(roots)
 
     def _visit_truth_test(self, node: ast.AST) -> bool:
         self.visit(node)
-        return self._invalidate_noncanonical_module_protocol_use(
-            node, inert_loader_dispatch_references=_LOADER_TRUTH_HOOKS
-        )
+        return self._invalidate_protocol_effects(node, _LOADER_TRUTH_HOOKS)
 
-    def _invalidate_noncanonical_module_protocol_use(
-        self, node: ast.AST, *, inert_loader_dispatch_references: frozenset[str] = frozenset()
-    ) -> bool:
-        if inert_loader_dispatch_references:
-            self._invalidate_noncanonical_statically_inert_loader_dispatch(node, inert_loader_dispatch_references)
-        resolved_names = self._resolve_reference_names(node)
-        module_roots = frozenset(
-            resolved_name
-            for resolved_name in resolved_names or frozenset()
-            if resolved_name in _TRACKED_STATIC_MODULE_ROOTS
-        )
-        if module_roots and not self._module_attribute_helper_has_canonical_dispatch(module_roots):
+    def _invalidate_protocol_effects(self, node: ast.AST, hooks: frozenset[str] = frozenset()) -> bool:
+        # Check the loader first. Its hooks can invalidate the module aliases used below.
+        if hooks:
+            self._invalidate_noncanonical_statically_inert_loader_dispatch(node, hooks)
+        uncertain = self._uncertain_module_dispatch(node)
+        if uncertain:
             self._invalidate_unknown_callable_side_effects()
-            return True
-        return False
+        return uncertain
 
     def _shadow_binding_target(self, target: ast.AST) -> None:
         for name in _binding_names(target):
@@ -4041,9 +4030,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
     def _invalidate_unpacking_target_value(self, target: ast.AST, value: ast.AST) -> None:
         if not isinstance(target, (ast.Tuple, ast.List)):
             return
-        self._invalidate_noncanonical_module_protocol_use(
-            value, inert_loader_dispatch_references=_LOADER_ITERATION_HOOKS
-        )
+        self._invalidate_protocol_effects(value, _LOADER_ITERATION_HOOKS)
         if isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
             for target_element, value_element in zip(target.elts, value.elts, strict=True):
                 self._invalidate_unpacking_target_value(target_element, value_element)
@@ -4257,9 +4244,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         if not isinstance(node, ast.Lambda):
             for decorator in node.decorator_list:
                 self.visit(decorator)
-                self._invalidate_noncanonical_module_protocol_use(
-                    decorator, inert_loader_dispatch_references=_LOADER_CALL_HOOKS
-                )
+                self._invalidate_protocol_effects(decorator, _LOADER_CALL_HOOKS)
         args = node.args
         for default in [*args.defaults, *args.kw_defaults]:
             if default is not None:
@@ -5109,12 +5094,10 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         )
         for decorator in node.decorator_list:
             self.visit(decorator)
-            self._invalidate_noncanonical_module_protocol_use(
-                decorator, inert_loader_dispatch_references=_LOADER_CALL_HOOKS
-            )
+            self._invalidate_protocol_effects(decorator, _LOADER_CALL_HOOKS)
         for base in node.bases:
             self.visit(base)
-            self._invalidate_noncanonical_module_protocol_use(base, inert_loader_dispatch_references=_LOADER_MRO_HOOKS)
+            self._invalidate_protocol_effects(base, _LOADER_MRO_HOOKS)
         for keyword in node.keywords:
             self.visit(keyword)
             dispatch_references = (
@@ -5122,9 +5105,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                 if keyword.arg == "metaclass"
                 else (_LOADER_MAPPING_EXPANSION_HOOKS if keyword.arg is None else frozenset())
             )
-            self._invalidate_noncanonical_module_protocol_use(
-                keyword.value, inert_loader_dispatch_references=dispatch_references
-            )
+            self._invalidate_protocol_effects(keyword.value, dispatch_references)
         class_scope = self._visit_class_scope(node.body)
         self._known_class_names.add(node.name)
         self._class_identity_aliases[node.name] = frozenset({node.name})
@@ -5151,9 +5132,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
     def visit_Match(self, node: ast.Match) -> None:
         self.visit(node.subject)
         if any(self._match_pattern_uses_subject_protocol(case.pattern) for case in node.cases):
-            self._invalidate_noncanonical_module_protocol_use(
-                node.subject, inert_loader_dispatch_references=_LOADER_MATCH_HOOKS
-            )
+            self._invalidate_protocol_effects(node.subject, _LOADER_MATCH_HOOKS)
         branch_scopes: list[_AliasScope] = []
         for case in node.cases:
             self.visit(case.pattern)
@@ -5174,10 +5153,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         if not generators:
             return
         self.visit(generators[0].iter)
-        self._invalidate_noncanonical_module_protocol_use(
-            generators[0].iter,
-            inert_loader_dispatch_references=_LOADER_ITERATION_HOOKS,
-        )
+        self._invalidate_protocol_effects(generators[0].iter, _LOADER_ITERATION_HOOKS)
         if self._literal_iter_truth(generators[0].iter) is False:
             return
         outer_scope_index = len(self.alias_scopes) - 1
@@ -5194,10 +5170,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                 self._visit_truth_test(condition)
             for generator in remaining_generators:
                 self.visit(generator.iter)
-                self._invalidate_noncanonical_module_protocol_use(
-                    generator.iter,
-                    inert_loader_dispatch_references=_LOADER_ITERATION_HOOKS,
-                )
+                self._invalidate_protocol_effects(generator.iter, _LOADER_ITERATION_HOOKS)
                 self._invalidate_iterated_unpacking_target(generator.target, generator.iter)
                 self._bind_comprehension_target(generator.target, generator.iter)
                 self.visit(generator.target)
@@ -5206,10 +5179,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             for result_node in result_nodes:
                 self.visit(result_node)
                 if any(result_node is hashed_result_node for hashed_result_node in hashed_result_nodes):
-                    self._invalidate_noncanonical_module_protocol_use(
-                        result_node,
-                        inert_loader_dispatch_references=_LOADER_HASH_HOOKS,
-                    )
+                    self._invalidate_protocol_effects(result_node, _LOADER_HASH_HOOKS)
         finally:
             self._non_module_scope_depth -= 1
             has_unknown_side_effects = self._comprehension_unknown_side_effects.pop()
@@ -5234,30 +5204,20 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         for key, value in zip(node.keys, node.values, strict=True):
             if key is not None:
                 self.visit(key)
-                self._invalidate_noncanonical_module_protocol_use(
-                    key, inert_loader_dispatch_references=_LOADER_HASH_HOOKS
-                )
+                self._invalidate_protocol_effects(key, _LOADER_HASH_HOOKS)
             self.visit(value)
             if key is None:
-                self._invalidate_noncanonical_module_protocol_use(
-                    value,
-                    inert_loader_dispatch_references=_LOADER_MAPPING_EXPANSION_HOOKS,
-                )
+                self._invalidate_protocol_effects(value, _LOADER_MAPPING_EXPANSION_HOOKS)
 
     def visit_Set(self, node: ast.Set) -> None:
         for element in node.elts:
             self.visit(element)
-            self._invalidate_noncanonical_module_protocol_use(
-                element, inert_loader_dispatch_references=_LOADER_HASH_HOOKS
-            )
+            self._invalidate_protocol_effects(element, _LOADER_HASH_HOOKS)
 
     def visit_Starred(self, node: ast.Starred) -> None:
         self.visit(node.value)
         if isinstance(node.ctx, ast.Load):
-            self._invalidate_noncanonical_module_protocol_use(
-                node.value,
-                inert_loader_dispatch_references=_LOADER_ITERATION_HOOKS,
-            )
+            self._invalidate_protocol_effects(node.value, _LOADER_ITERATION_HOOKS)
 
     def visit_Assign(self, node: ast.Assign) -> None:
         self.visit(node.value)
@@ -5279,12 +5239,8 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
         self.visit(node.value)
         dispatch_references = _LOADER_AUGMENTED_HOOKS.get(type(node.op), frozenset())
-        self._invalidate_noncanonical_module_protocol_use(
-            node.target, inert_loader_dispatch_references=dispatch_references
-        )
-        self._invalidate_noncanonical_module_protocol_use(
-            node.value, inert_loader_dispatch_references=dispatch_references
-        )
+        for operand in (node.target, node.value):
+            self._invalidate_protocol_effects(operand, dispatch_references)
         if isinstance(node.op, ast.BitOr):
             roots = _resolve_namespace_mapping_roots(node.target, self.alias_scopes, self._locals_alias)
             updates = _resolve_static_updates(node.value, namespace=True)
@@ -5390,9 +5346,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         dispatch_references = (
             _LOADER_ASYNC_ITERATION_HOOKS if isinstance(node, ast.AsyncFor) else _LOADER_ITERATION_HOOKS
         )
-        self._invalidate_noncanonical_module_protocol_use(
-            node.iter, inert_loader_dispatch_references=dispatch_references
-        )
+        self._invalidate_protocol_effects(node.iter, dispatch_references)
         iter_truth = self._literal_iter_truth(node.iter)
         if iter_truth is False:
             for statement in node.orelse:
@@ -5426,11 +5380,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         for statement in node.orelse:
             self.visit(statement)
 
-    def visit_For(self, node: ast.For) -> None:
-        self._visit_loop(node)
-
-    def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
-        self._visit_loop(node)
+    visit_For = visit_AsyncFor = _visit_loop
 
     def visit_While(self, node: ast.While) -> None:
         self._visit_truth_test(node.test)
@@ -5481,9 +5431,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             self.visit(value)
             if index == len(node.values) - 1:
                 return
-            self._invalidate_noncanonical_module_protocol_use(
-                value, inert_loader_dispatch_references=_LOADER_TRUTH_HOOKS
-            )
+            self._invalidate_protocol_effects(value, _LOADER_TRUTH_HOOKS)
             truth_value = _statically_known_truth_value(value, self.alias_scopes)
             short_circuits = (isinstance(node.op, ast.Or) and truth_value is True) or (
                 isinstance(node.op, ast.And) and truth_value is False
@@ -5504,20 +5452,14 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             self._visit_truth_test(node.operand)
             return
         self.visit(node.operand)
-        self._invalidate_noncanonical_module_protocol_use(
-            node.operand, inert_loader_dispatch_references=_LOADER_UNARY_HOOKS.get(type(node.op), frozenset())
-        )
+        self._invalidate_protocol_effects(node.operand, _LOADER_UNARY_HOOKS.get(type(node.op), frozenset()))
 
     def visit_BinOp(self, node: ast.BinOp) -> None:
         self.visit(node.left)
         self.visit(node.right)
         dispatch_references = _LOADER_BINARY_HOOKS.get(type(node.op), frozenset())
-        self._invalidate_noncanonical_module_protocol_use(
-            node.left, inert_loader_dispatch_references=dispatch_references
-        )
-        self._invalidate_noncanonical_module_protocol_use(
-            node.right, inert_loader_dispatch_references=dispatch_references
-        )
+        for operand in (node.left, node.right):
+            self._invalidate_protocol_effects(operand, dispatch_references)
 
     def visit_Compare(self, node: ast.Compare) -> None:
         self.visit(node.left)
@@ -5526,41 +5468,29 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             self.visit(comparator)
             if not isinstance(operator, (ast.Is, ast.IsNot)):
                 dispatch_references = _LOADER_COMPARISON_HOOKS.get(type(operator), frozenset())
-                self._invalidate_noncanonical_module_protocol_use(
-                    left, inert_loader_dispatch_references=dispatch_references
-                )
-                self._invalidate_noncanonical_module_protocol_use(
-                    comparator, inert_loader_dispatch_references=dispatch_references
-                )
+                for operand in (left, comparator):
+                    self._invalidate_protocol_effects(operand, dispatch_references)
             left = comparator
 
     def visit_FormattedValue(self, node: ast.FormattedValue) -> None:
         self.visit(node.value)
-        self._invalidate_noncanonical_module_protocol_use(
-            node.value, inert_loader_dispatch_references=_LOADER_FORMAT_HOOKS
-        )
+        self._invalidate_protocol_effects(node.value, _LOADER_FORMAT_HOOKS)
         if node.format_spec is not None:
             self.visit(node.format_spec)
 
     def visit_Await(self, node: ast.Await) -> None:
         self.visit(node.value)
-        self._invalidate_noncanonical_module_protocol_use(
-            node.value, inert_loader_dispatch_references=_LOADER_AWAIT_HOOKS
-        )
+        self._invalidate_protocol_effects(node.value, _LOADER_AWAIT_HOOKS)
 
     def visit_YieldFrom(self, node: ast.YieldFrom) -> None:
         self.visit(node.value)
-        self._invalidate_noncanonical_module_protocol_use(
-            node.value, inert_loader_dispatch_references=_LOADER_ITERATION_HOOKS
-        )
+        self._invalidate_protocol_effects(node.value, _LOADER_ITERATION_HOOKS)
 
     def visit_Slice(self, node: ast.Slice) -> None:
         for value in (node.lower, node.upper, node.step):
             if value is not None:
                 self.visit(value)
-                self._invalidate_noncanonical_module_protocol_use(
-                    value, inert_loader_dispatch_references=_LOADER_INDEX_HOOKS
-                )
+                self._invalidate_protocol_effects(value, _LOADER_INDEX_HOOKS)
 
     def visit_Assert(self, node: ast.Assert) -> None:
         self._visit_truth_test(node.test)
@@ -5593,9 +5523,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             dispatch_references = (
                 _LOADER_ASYNC_CONTEXT_HOOKS if isinstance(node, ast.AsyncWith) else _LOADER_CONTEXT_HOOKS
             )
-            self._invalidate_noncanonical_module_protocol_use(
-                item.context_expr, inert_loader_dispatch_references=dispatch_references
-            )
+            self._invalidate_protocol_effects(item.context_expr, dispatch_references)
             if item.optional_vars is not None:
                 bound_value: ast.AST | None = None
                 has_bound_value = False
@@ -5621,11 +5549,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         for statement in node.body:
             self.visit(statement)
 
-    def visit_With(self, node: ast.With) -> None:
-        self._visit_with(node)
-
-    def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
-        self._visit_with(node)
+    visit_With = visit_AsyncWith = _visit_with
 
     def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
         if node.type is not None:
@@ -5706,10 +5630,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
         for keyword in node.keywords:
             self.visit(keyword.value)
             if keyword.arg is None:
-                self._invalidate_noncanonical_module_protocol_use(
-                    keyword.value,
-                    inert_loader_dispatch_references=_LOADER_MAPPING_EXPANSION_HOOKS,
-                )
+                self._invalidate_protocol_effects(keyword.value, _LOADER_MAPPING_EXPANSION_HOOKS)
         if self._is_statically_inert_loader_construction(
             node
         ) and not self._statically_inert_loader_dispatch_is_canonical(_LOADER_CONSTRUCTION_HOOKS):
@@ -5791,10 +5712,8 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
             else (_LOADER_ITEM_STORE_HOOKS if isinstance(node.ctx, ast.Store) else _LOADER_ITEM_DELETE_HOOKS)
         )
         self._invalidate_noncanonical_statically_inert_loader_dispatch(node.value, dispatch_references)
-        self._invalidate_noncanonical_module_protocol_use(node.value)
-        self._invalidate_noncanonical_module_protocol_use(
-            node.slice, inert_loader_dispatch_references=_LOADER_INDEX_HOOKS
-        )
+        self._invalidate_protocol_effects(node.value)
+        self._invalidate_protocol_effects(node.slice, _LOADER_INDEX_HOOKS)
         if isinstance(node.ctx, ast.Load):
             resolved_names = self._resolve_reference_names(node)
             if resolved_names is not None:
@@ -5823,9 +5742,7 @@ class _HighRiskPythonCallVisitor(ast.NodeVisitor):
                 else _LOADER_ATTRIBUTE_HOOKS
             )
             self._invalidate_noncanonical_statically_inert_loader_dispatch(node.value, dispatch_references)
-            if self._noncanonical_module_namespace_roots(
-                node
-            ) or self._tracked_module_attribute_load_dispatch_is_uncertain(node):
+            if self._noncanonical_module_namespace_roots(node) or self._uncertain_module_dispatch(node.value):
                 self._invalidate_unknown_callable_side_effects()
             resolved_names = self._resolve_reference_names(node)
             if resolved_names is not None:
