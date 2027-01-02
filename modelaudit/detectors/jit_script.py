@@ -14062,7 +14062,7 @@ class JITScriptDetector:
                 case ast.Assign(targets=[ast.Name(id=name)], value=ast.Call() as call) if not depth:
                     assigned[call] = name
                 case ast.Name(id=name):
-                    if isinstance(node.ctx, ast.Load):
+                    if isinstance(node.ctx, ast.Load) and (link_peer or peer is None):
                         reads.add(name)
                     exports |= name in {"__all__", "__builtins__", "__import__", "globals", "locals", "vars", "getattr"}
                 case ast.Import() | ast.ImportFrom() | ast.Attribute():
@@ -14072,7 +14072,7 @@ class JITScriptDetector:
             ):
                 peer_nodes.append((node, depth == int(isinstance(node, ast.FunctionDef))))
             if link_peer and isinstance(node, ast.If) and isinstance(node.test, ast.Constant):
-                # Charge both branches, but never link peer imports on a dead path.
+                # Charge both branches. Only reachable imports and reads supply peer evidence.
                 stack.append((iter(node.orelse), depth, not node.test.value))
                 stack.append((iter(node.body), depth, bool(node.test.value)))
                 stack.append((iter((node.test,)), depth, link_peer))

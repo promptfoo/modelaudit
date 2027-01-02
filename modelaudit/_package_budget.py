@@ -21,6 +21,7 @@ class PeerRisk(Enum):
     FACTORY = auto()
     RETURNED = auto()
     LOOKUP = auto()
+    OBJECT = auto()
     NAMESPACE = auto()
     CONTAINER = auto()
     LAZY = auto()
@@ -34,6 +35,7 @@ CALLBACK_BUILTINS = {
 }
 PEER_HELPERS = {
     "getattr": PeerRisk.LOOKUP,
+    "object": PeerRisk.OBJECT,
     "vars": PeerRisk.NAMESPACE,
     "property": PeerRisk.PROPERTY,
     **CALLBACK_BUILTINS,
@@ -298,6 +300,8 @@ class PackageImports:
                     connect(source, destination)
             if isinstance(value, PeerRisk):
                 matched |= value in slot.risks
+                if value is PeerRisk.OBJECT and (lookup := slot.attributes.get("__getattribute__")):
+                    pending.append((lookup, PeerRisk.LOOKUP))
             elif not isinstance(value, tuple):
                 for name, projected in slot.attributes.items():
                     # Keep a saved reader's receiver and any ordinary module

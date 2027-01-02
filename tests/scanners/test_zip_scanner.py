@@ -4886,6 +4886,8 @@ def test_torch_package_immediate_peer_replacement(
         ("_cb=eval", "_cb=len; from .entry0 import *; _cb('1')"),
         ("def get():yield eval", "from .entry0 import get; (lambda cb: None)(next(get())); (lambda cb: cb('1'))(len)"),
         ("cb=eval\ndef get():return cb\ncb=len", "from .entry0 import get; get()('1')"),
+        ("cb=eval", "from .entry0 import cb\nif False:cb('1')"),
+        ("cb=eval", "from .entry0 import *\nif True:pass\nelse:cb('1')"),
         ("cb=eval", "cb=len\nif False:from .entry0 import cb\nanswer=cb('x')"),
         ("cb=eval", "cb=len\nif True:pass\nelse:from .entry0 import cb\nanswer=cb('x')"),
         ("cb=eval", "from . import entry0; getattr=lambda *a:len; getattr(entry0,'cb')('1')"),
@@ -5016,6 +5018,9 @@ def _peer_lookup(helper: str, lookup: str, binding: str = "pass") -> str:
         ("cb=CB\ndef carrier():pass", "from .src import carrier; carrier.__globals__['cb']('1')"),
         ("cb=CB\ndef carrier():pass", "from . import src; src.carrier.__globals__.get('cb')('1')"),
         ("import builtins", "from .src import builtins; builtins.__getattribute__('CB')('1')"),
+        ("from builtins import object", _peer_lookup("object", "object.__getattribute__(builtins,'CB')")),
+        ("from builtins import object as o", _peer_lookup("o", "read(builtins,'CB')", "read=o.__getattribute__")),
+        ("cb=CB", "from .src import cb\nif False:pass\nelse:cb('1')"),
         ("from builtins import iter", _peer_lookup("iter", "iter([CB]).__next__()")),
         ("from builtins import next", _peer_lookup("next", "next(iter([CB]))")),
         ("from builtins import reversed", _peer_lookup("reversed", "next(reversed([CB]))")),
@@ -5178,12 +5183,18 @@ def test_torch_package_imported_iterator_can_be_consumed(tmp_path: Path) -> None
     )
 
 
-def _scan_limited_package(path: Path, source: str, reason: str) -> ScanResult:
-    _write_torch_package(path, source)
+def _scan_limited_package(path: Path, *modules: str, reason: str) -> ScanResult:
+    _write_torch_package(path, *modules)
     result = ZipScanner().scan(str(path))
     assert not result.success
     assert any(reason in check.details.get("reasons", []) for check in result.checks)
     return result
+
+
+def test_torch_package_charges_dead_peer_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("modelaudit.detectors.jit_script._MAX_PACKAGE_MODULE_NODES", 20)
+    entry = "from .entry0 import cb\nif False:\n" + " cb('1')\n" * 8
+    _scan_limited_package(tmp_path / "bundle.pt", "cb=eval", entry, reason="torch_package_ast_limit")
 
 
 def test_torch_package_bounds_scalar_aliases_without_losing_generic_findings(
@@ -5196,7 +5207,7 @@ def test_torch_package_bounds_scalar_aliases_without_losing_generic_findings(
 
     monkeypatch.setattr(_DangerousBuiltinCallVisitor, "visit_Module", unexpected)
     source = "x=eval\n" + "".join(f"x{i}=x\n" for i in range(1000)) + "eval('0')"
-    result = _scan_limited_package(tmp_path / "bundle.pt", source, "torch_package_ast_limit")
+    result = _scan_limited_package(tmp_path / "bundle.pt", source, reason="torch_package_ast_limit")
     assert any(issue.rule_code == "S104" for issue in result.issues)
 
 
@@ -5261,13 +5272,13 @@ def test_nested_torch_packages_share_outer_archive_budget(
 def test_torch_package_limits_string_products_before_expansion(tmp_path: Path, join: str) -> None:
     choices = " if flag else ".join(repr(str(i)) for i in range(8))
     source = f"a = {choices}\nx = {join}\neval('0')"
-    result = _scan_limited_package(tmp_path / "bundle.pt", source, "torch_package_string_limit")
+    result = _scan_limited_package(tmp_path / "bundle.pt", source, reason="torch_package_string_limit")
     assert any(issue.rule_code == "S104" for issue in result.issues)
 
 
 def test_torch_package_limits_copied_string_characters(tmp_path: Path) -> None:
     source = "a = " + repr("z" * 100_000) + "\ndef sink(*args): return args\nsink(" + "a," * 150 + ")"
-    _scan_limited_package(tmp_path / "bundle.pt", source, "torch_package_string_limit")
+    _scan_limited_package(tmp_path / "bundle.pt", source, reason="torch_package_string_limit")
 
 
 def test_torch_package_budget_covers_a_scan_and_resets_for_the_next(
