@@ -46,35 +46,42 @@ from modelaudit_picklescan import PickleReport, SafetyVerdict, ScanStatus, Sever
 
 
 def test_reciprocal_numpy_imports_preserve_call_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    for name, peer in (("left", "right"), ("right", "left")):
-        (tmp_path / f"{name}.py").write_text(
-            f"from numpy.{peer} import Box as Peer\n"
+    pairs = (("numpy.left", "numpy.right"), ("numpy.right", "numpy.left"))
+    sources = {name: tmp_path / f"{name}.py" for name, _ in pairs}
+    monkeypatch.setattr(call_graph, "_resolve_module_source", sources.get)
+    for name, peer in pairs:
+        sources[name].write_text(
             "class Box:\n    def consume(self, data): return eval(data)\n"
-            "def run(data):\n"
-            "    obj = Peer()\n"
-            "    return obj.consume(data)\n",
+            f"from {peer} import Box as Peer\n"
+            "def run(data):\n    obj = Peer()\n    return obj.consume(data)\n",
             encoding="utf-8",
         )
-    resolve = call_graph._resolve_module_source
 
-    def resolve_fixture(module_name: str) -> Path | None:
-        if module_name in {"numpy.left", "numpy.right"}:
-            return tmp_path / f"{module_name.split('.')[-1]}.py"
-        return resolve(module_name)
-
-    monkeypatch.setattr(call_graph, "_resolve_module_source", resolve_fixture)
     with _ClearedCallGraphCaches():
-        for name, peer in (("left", "right"), ("right", "left")):
-            assert call_graph._find_sink_path(f"numpy.{name}.run") == (
-                f"numpy.{name}.run",
-                f"numpy.{peer}.Box.consume",
-                "builtins.eval",
-            )
+        for name, peer in pairs:
+            start = f"{name}.run"
+            assert call_graph._find_sink_path(start) == (start, f"{peer}.Box.consume", "builtins.eval")
 
 
-def test_native_numpy_wrapfunc_preserves_controlled_dispatch() -> None:
-    native = "numpy._core._multiarray_umath._wrapfunc"
-    assert call_graph._find_sink_path(native) == (native, "builtins.getattr.__call__")
+def test_native_numpy_wrapfunc_preserves_controlled_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    module = "numpy._core._multiarray_umath"
+    native = f"{module}._wrapfunc"
+    source = tmp_path / "proxy.py"
+    source.write_text(f"from {module} import _wrapfunc\nalias = _wrapfunc\n", encoding="utf-8")
+    monkeypatch.setattr(call_graph, "_resolve_module_source", {"proxy": source}.get)
+    with _ClearedCallGraphCaches():
+        for name in (native, "proxy.alias"):
+            assert call_graph._find_sink_path(name) == (name, "builtins.getattr.__call__")
+        assert call_graph._find_sink_path(f"ordinary.{native}") is None
+
+    for owner, code in (
+        (module, "from builtins import eval as _wrapfunc"),
+        ("numpy._core", "class _multiarray_umath:\n    @staticmethod\n    def _wrapfunc(data): return eval(data)"),
+    ):
+        source.write_text(code, encoding="utf-8")
+        monkeypatch.setattr(call_graph, "_resolve_module_source", {owner: source}.get)
+        with _ClearedCallGraphCaches():
+            assert call_graph._find_sink_path(native) == (native, "builtins.eval")
 
 
 def test_inherited_members_resolve_without_binding_or_testing_their_owner() -> None:

@@ -1842,8 +1842,6 @@ _SUBPROCESS_DISPATCH_SUFFIXES = (
     ".subprocess.run",
 )
 _STATIC_IMPORT_REFERENCE_ALIAS_SUFFIXES = {
-    # NumPy 2.6 moved the same dynamic method dispatch from Python into this extension.
-    "numpy._core._multiarray_umath._wrapfunc": _CONTROLLED_GETATTR_DISPATCH_SINK,
     "six.moves.builtins.__import__": "builtins.__import__",
     "six.moves.builtins.__lazy_import__": "builtins.__lazy_import__",
     "six.moves.builtins.compile": "builtins.compile",
@@ -7138,6 +7136,12 @@ def _resolve_alias_function_target(alias_target: str) -> str | None:
 
 
 def _static_import_reference_alias(function_name: str) -> str | None:
+    # NumPy 2.6 moved _wrapfunc into an extension. Prefer source when available.
+    if function_name == "numpy._core._multiarray_umath._wrapfunc":
+        module, name = _split_source_qualified_name(function_name)
+        exports = _wildcard_export_summary(module) if module else None
+        if "." in name and (exports is None or name.partition(".")[0] not in exports.direct_names):
+            return _CONTROLLED_GETATTR_DISPATCH_SINK
     for suffix, target in _STATIC_IMPORT_REFERENCE_ALIAS_SUFFIXES.items():
         if function_name == suffix or function_name.endswith(f".{suffix}"):
             return target
@@ -7849,17 +7853,13 @@ def _analyze_module(module_name: str) -> _ModuleAnalysis | None:
         and _typing_uses_reviewed_annotationlib_proxy(context)
     ):
         aliases["_lazy_annotationlib"] = "annotationlib"
-    # NumPy 2.6 re-exports functions through mutually importing modules
-    # (fromnumeric and einsumfunc). Cache the class index before resolving
-    # those calls. Other modules retain their eager analysis.
-    collect_calls = partial(
-        _collect_function_calls, scope, context.is_package, local_class_targets, local_class_entrypoints
-    )
+    # Cache NumPy's class index before following calls between fromnumeric and einsumfunc.
+    collect = partial(_collect_function_calls, scope, context.is_package, local_class_targets, local_class_entrypoints)
     return _ModuleAnalysis(
         aliases=aliases,
         direct_names=export_summary.direct_names,
         class_entrypoints=local_class_entrypoints,
-        _calls=collect_calls if module_name.startswith("numpy.") else collect_calls(),
+        _calls=collect if module_name.startswith("numpy.") else collect(),
     )
 
 
@@ -9083,6 +9083,8 @@ def _assignment_alias_value(
     if _refers_to_local_class(resolved, module_name, local_class_targets) or _is_alias_sink(resolved):
         return resolved
     alias_target = _static_import_reference_alias(resolved) or resolved
+    if alias_target == _CONTROLLED_GETATTR_DISPATCH_SINK:
+        return resolved
     if module_name == "typing_extensions" and alias_target == "typing.get_type_hints":
         return resolved
     if alias_target.startswith(f"{module_name}."):
