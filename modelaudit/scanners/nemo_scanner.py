@@ -15,6 +15,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, BinaryIO, ClassVar, cast
 
+from .._package_budget import package_work_scope
 from ..core_results import (
     OPERATIONAL_ERROR_REASON_METADATA_KEY,
     mark_operational_scan_error,
@@ -1051,6 +1052,7 @@ class NemoScanner(BaseScanner):
             if issue.details.get("scan_outcome_reason") == "nemo_archive_integrity_incomplete":
                 issue.severity = IssueSeverity.INFO
 
+    @package_work_scope()
     def scan(self, path: str) -> ScanResult:
         budget_scanner = TarScanner(config=dict(self.config))
         with _tar_shared_scan_budget_scope(

@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 else:
     _py7zr = None
 
+from .._package_budget import package_work_scope
 from ..utils import sanitize_archive_path
 from ..utils.file.detection import _looks_like_proto0_or_1_pickle, detect_format_from_magic_bytes
 from ..utils.tokenizer_audit import tokenizer_audit_scope
@@ -455,6 +456,7 @@ class SevenZipScanner(BaseScanner):
         raise ValueError("7z metadata exceeds the entry limit")
 
     @tokenizer_audit_scope()
+    @package_work_scope()
     def scan(self, path: str) -> ScanResult:
         """Scan a 7-Zip archive file"""
         self._reported_member_metadata_gaps.clear()

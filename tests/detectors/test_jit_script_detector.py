@@ -76,10 +76,14 @@ def _callback_variants(source: str) -> Iterator[tuple[str, set[str]]]:
         yield source.replace("VALUE", value).replace("OTHER", other), {value} & {"eval"}
 
 
-def _assert_writer_callbacks(source: str, *, unresolved: bool = False, limits: set[str] | None = None) -> None:
+def _assert_writer_callbacks(
+    source: str, *, unresolved: bool = False, method: bool = False, limits: set[str] | None = None
+) -> None:
     """Limits apply to both controls. An unresolved writer adds a warning only for eval."""
     for program, calls in _callback_variants(source):
         expected = _UNRESOLVED_PROPERTY if unresolved and calls else limits or set()
+        if method and calls:
+            expected = expected | {"jit_unresolved_method"}
         assert _analyze_aliases(program) == (calls, expected)
 
 
@@ -110,6 +114,152 @@ def test_alternative_callees_share_argument_evaluation_but_not_mutations(
     )
     findings = JITScriptDetector().scan_model(source.encode(), "pytorch", "payload.bin")
     assert any(f.builtin == "eval" and f.severity == "CRITICAL" for f in findings) is expected
+
+
+_EVAL_BOX = "class Box:\n    def run(self): return eval('1+1')\n"
+
+
+def _assert_script_risk(source: str, expected: bool) -> None:
+    findings = JITScriptDetector().scan_model(source.encode(), "pytorch", "model.pt")
+    assert any(f.severity == "CRITICAL" for f in findings) is expected, findings
+
+
+@pytest.mark.parametrize(
+    ("prefix", "after", "risk"),
+    [
+        ("eval = len", "", False),
+        ("cb = len; eval = len", "", False),
+        ("exec = len; eval = len", "", False),
+        ("saved = eval; eval = len", "", False),
+        ("saved = eval; eval = len", "saved('1+1')", True),
+        ("eval = len; saved = eval", "saved('1+1')", False),
+        ("saved = eval; eval = len; saved = eval", "saved('1+1')", False),
+        ("saved = eval\neval = len", "", False),
+        ("len = eval; eval = len", "", True),
+        ("eval = eval", "", True),
+        ("eval = len", "del eval", True),
+        ("eval=len", "globals().pop('eval')", True),
+        ("eval=len", "del globals()['eval']", True),
+    ],
+)
+@pytest.mark.parametrize("call", ["", "answer=Box().run()"])
+def test_class_snippets_keep_module_bindings(prefix: str, after: str, risk: bool, call: str) -> None:
+    _assert_script_risk(f"{prefix}\n{_EVAL_BOX}{after}\n{call}\n", risk)
+
+
+@pytest.mark.parametrize("restore", [True, False])
+@pytest.mark.parametrize("call", ["getattr(Box(),'run')()", "vars(Box)['run'](Box())", "make().run()"])
+def test_class_snippets_check_shadow_at_invocation(restore: bool, call: str) -> None:
+    factory = "def make():return Box()\n" if "make" in call else ""
+    reset = "eval=len\n" if restore else ""
+    _assert_script_risk(f"eval=len\n{_EVAL_BOX}{factory}del eval\n{reset}answer={call}\neval=len", not restore)
+
+
+@pytest.mark.parametrize("prefix", ["", "del eval", "globals().pop('eval')"])
+def test_class_snippets_preserve_method_scope_in_simple_wrapper(prefix: str) -> None:
+    source = (
+        f"saved=eval\neval=len\n{_EVAL_BOX}"
+        f"def f():\n    eval={'len' if prefix else 'saved'}\n    return getattr(Box(),'run')()\n"
+        f"{prefix}\nanswer=f()\neval=len"
+    )
+    _assert_script_risk(source, bool(prefix))
+
+
+@pytest.mark.parametrize(
+    "calls",
+    [
+        "class Box:\n def run(self):return eval('1+1')\nsorted([Box()], key=Box.run)",
+        "class Box:\n def __str__(self):return str(eval('1+1'))\nint(str(Box()))",
+        "class Box:\n def run(self):return eval('1+1')\n __len__=run\nlen(Box())",
+        "class Box:\n def run(self,cb):return cb('1+1')\ngetattr(Box(),'run')(eval)",
+        "class Box:\n def run(self):return eval('1+1')\nvars(Box)['run'](Box())",
+        "def make():\n class Box:\n  def run(self):\n   def f():\n    global eval\n"
+        "    return eval('1+1')\n   return f()\n return Box()\nmake().run()",
+    ],
+)
+def test_class_snippets_keep_closed_module_bindings(calls: str) -> None:
+    for prefix, risk in (("eval=len", False), ("eval=len; del eval", True), ("eval=len; globals().pop('eval')", True)):
+        _assert_script_risk(f"{prefix}\n{calls}", risk)
+
+
+@pytest.mark.parametrize("target", ["exc", "eval"])
+@pytest.mark.parametrize("handler", ["except", "except*", "break", "continue", "raise"])
+def test_exception_cleanup_can_remove_a_builtin_shadow(target: str, handler: str) -> None:
+    body = (
+        f"for _ in [0]:\n try:1/0\n except Exception as {target}:{handler}\n finally:Box().run()"
+        if handler in {"break", "continue", "raise"}
+        else f"try:1/0\n{handler} Exception as {target}:pass\nBox().run()"
+    )
+    source = f"eval=len\nclass Box:\n def run(self):return eval('1+1')\n{body}\neval=len"
+    from modelaudit.scanners.archive_member_security import high_risk_python_calls_in_source
+
+    _assert_script_risk(source, target == "eval")
+    limits: set[str] = set()
+    calls = high_risk_python_calls_in_source(source.encode(), builtin_limits=limits)
+    assert {(c.name, c.rule_code) for c in calls} == ({("eval", "S104")} if target == "eval" else set())
+    assert not limits
+
+
+@pytest.mark.parametrize("change", ["", "del eval", "globals().pop('eval')"])
+def test_generator_snippets_keep_stable_builtin_shadows(change: str) -> None:
+    source = f"eval=len\ndef values():yield eval('1+1')\ng=values()\n{change}\nnext(g)\neval=len"
+    _assert_script_risk(source, bool(change))
+
+
+@pytest.mark.parametrize("writer", ["from builtins import len as fn", "from builtins import eval as fn"])
+def test_embedded_builtin_map_requires_a_stable_writer(writer: str) -> None:
+    source = (
+        writer + "\n__builtins__={'eval':len}\nclass C:\n"
+        " def install(self):__builtins__['eval']=fn\n"
+        " def run(self):return __builtins__['eval']('1+1')\n"
+        "c=C()\nvars(C)['install'](c)\n[c][0].run()"
+    )
+    _assert_script_risk(source, "eval" in writer)
+
+
+@pytest.mark.parametrize("exposed", [False, True])
+@pytest.mark.parametrize(
+    ("source", "change"),
+    [
+        (
+            "eval=len\nclass C:\n @property\n def payload(self):return eval('1+1')\n{}\nC().payload\neval=len",
+            "del eval",
+        ),
+        (
+            "eval=len\nclass C:\n @property\n def payload(self):return sorted(['1+1','10'],key=eval)[1]\n"
+            "{}\nC().payload\neval=len",
+            "del eval",
+        ),
+        (
+            "eval=len\nclass C:\n def enable(self):global eval; from builtins import len as eval{}\n"
+            " def run(self):return eval('1+1')\nc=C()\nc.enable()\nc.run()",
+            "; from builtins import eval",
+        ),
+        *[
+            (
+                "__builtins__={{'eval':len}}\nclass C:\n def run(self):" + lookup + "('1+1')\n"
+                "{}\nvars(C)['run'](C())\n__builtins__['eval']=len",
+                "__builtins__['eval']=eval",
+            )
+            for lookup in (
+                "return __builtins__['eval']",
+                "return __builtins__.get('eval')",
+                "d=__builtins__;return d['eval']",
+            )
+        ],
+    ],
+)
+def test_methods_reading_temporarily_exposed_builtins(source: str, change: str, exposed: bool) -> None:
+    from modelaudit.scanners.archive_member_security import high_risk_python_calls_in_source
+
+    program = source.format(change if exposed else "")
+    limits: set[str] = set()
+    calls = high_risk_python_calls_in_source(program.encode(), builtin_limits=limits)
+    if exposed:
+        assert any(call.name == "eval" for call in calls) or "jit_unresolved_method" in limits
+    else:
+        assert not calls and not limits
+    _assert_script_risk(program, exposed)
 
 
 def test_alternative_callees_charge_nested_argument_work_before_replay(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -9345,7 +9495,7 @@ class TestJITScriptDetector:
     @pytest.mark.parametrize("call", ["args=[q];change(*args)", "kw={'arg':q};change(**kw)"])
     def test_unpacked_call_preserves_child_identity(self, call: str) -> None:
         setup = "q=[eval]\n" + _box_getter("q[0]") + "q[0]=OTHER\ndef change(arg):arg[0]=VALUE\n"
-        _assert_writer_callbacks(setup + call + ";Box().child('0')")
+        _assert_writer_callbacks(setup + call + ";Box().child('0')", method=True)
 
     @pytest.mark.parametrize("read", ["list(view)[0]", "next(iter(view))"])
     def test_saved_mapping_view_observes_replacements_not_rebindings(self, read: str) -> None:
@@ -10393,7 +10543,7 @@ class TestJITScriptDetector:
     def test_nonlocal_write_is_visible_only_to_the_getter_sharing_its_cell(self) -> None:
         setup = "def outer():\n" + indent(_GLOBAL_GETTER, " ") + " cb=len\n"
         run = " def run():nonlocal cb;cb=VALUE;return Box().child('1')\n return run()"
-        _assert_writer_callbacks(setup + run + "\nouter()")
+        _assert_writer_callbacks(setup + run + "\nouter()", method=True)
         other_cell = setup + " def nested(cb):\n" + indent(run, " ") + "\n return nested(len)\nouter()"
         assert _analyze_aliases(other_cell.replace("VALUE", "eval")) == (set(), set())
 
@@ -10482,7 +10632,7 @@ class TestJITScriptDetector:
         source = _GLOBAL_GETTER + f"cb=OTHER\n{change}\nBox().child('1')"
         if writer != "class_global":
             source = "def run():\n" + indent(source, " ") + "\nrun()"
-        _assert_writer_callbacks(source)
+        _assert_writer_callbacks(source, method=writer != "class_global")
 
     def test_escaped_cell_writer_cannot_replace_a_different_callers_cell(self) -> None:
         source = (
@@ -10546,7 +10696,9 @@ class TestJITScriptDetector:
         writer = "def change():q[0]=VALUE\n"
         setup = "q=[eval]\n" + _box_getter("q[0]")
         prefix = writer + setup if early else setup + writer
-        _assert_writer_callbacks(prefix + "q[0]=OTHER\ndef run(q):change();return Box().child('0')\nrun([len])")
+        _assert_writer_callbacks(
+            prefix + "q[0]=OTHER\ndef run(q):change();return Box().child('0')\nrun([len])", method=True
+        )
 
     @pytest.mark.parametrize("marker", ["cb: change()", "class C: marker: change() = 1"])
     def test_variable_annotation_may_write_a_live_getter_global(self, marker: str) -> None:
@@ -10874,7 +11026,7 @@ class TestJITScriptDetector:
             "def outer():\n cb=eval\n class Box:\n  def __init__(self): nonlocal cb; cb=VALUE\n"
             "  @property\n  def child(self):return cb\n cb=len\n return Box().child('1')\nouter()"
         )
-        _assert_writer_callbacks(source, unresolved=True)
+        _assert_writer_callbacks(source, unresolved=True, method=True)
 
     @pytest.mark.parametrize(
         ("param", "replacement"),
@@ -14212,7 +14364,7 @@ def test_annotations_publish_writes_on_first_evaluation() -> None:
 @pytest.mark.parametrize("call", ["sorted([1],key=key)", "min((1,),key=key)", "max(1,2,key=key)"])
 def test_key_callback_can_write_outer_container(call: str) -> None:
     setup = "q=[eval]\n" + _box_getter("q[0]") + "def key(n):q[0]=VALUE;return n\nq[0]=OTHER\n"
-    _assert_writer_callbacks(setup + call + ";Box().child('0')")
+    _assert_writer_callbacks(setup + call + ";Box().child('0')", method=True)
 
 
 @pytest.mark.parametrize("decorator", ["", "@classmethod\n "])
@@ -14344,9 +14496,14 @@ def test_super_can_visit_a_sibling_of_an_explicit_receiver() -> None:
 def test_property_deletion_and_augmented_read_publish_writes(write: str) -> None:
     owner = _GLOBAL_GETTER + "class C:\n @property\n def field(self):"
     for delete in ("del c.field", "delattr(c,'field')"):
-        _assert_writer_callbacks(
+        source = (
             owner + f"return 0\n @field.deleter\n def field(self):{write}\nc=C();cb=OTHER;{delete};Box().child('0')"
         )
+        for program, calls in _callback_variants(source):
+            # A namespace write can expose the earlier eval before the reset.
+            limits = {"jit_unresolved_method"} if not calls and write.startswith("globals()") else set()
+            assert _analyze_aliases(program) == (calls, limits)
+            assert _analyze_aliases(program.replace("eval", "len")) == (set(), set())
     _assert_writer_callbacks(
         owner + f"{write};return 0\nc=C();cb=len\ntry:c.field+=1\nexcept AttributeError:pass\nBox().child('0')",
         unresolved=True,
@@ -14372,7 +14529,9 @@ def test_context_exits_publish_writes_in_reverse_order(managers: str) -> None:
         "class C:\n def __enter__(self):pass\n def __exit__(self,*args):q[0]=source\n"
         "class D(C):\n def __exit__(self,*args):q[0]=other\n"
     )
-    _assert_writer_callbacks(setup + f"source=VALUE;other=q[0]=OTHER\nwith {managers}:pass\nBox().child('0')")
+    _assert_writer_callbacks(
+        setup + f"source=VALUE;other=q[0]=OTHER\nwith {managers}:pass\nBox().child('0')", method=True
+    )
 
 
 def test_exit_keeps_bound_receiver_when_manager_is_rebound() -> None:
@@ -14381,7 +14540,7 @@ def test_exit_keeps_bound_receiver_when_manager_is_rebound() -> None:
         "class C:\n def __enter__(self):pass\n def __exit__(self,*a):self.change()\n"
         " def change(self):q[0]=source\nclass D:\n def change(self):pass\n"
     )
-    _assert_writer_callbacks(setup + "source=VALUE;q[0]=OTHER;m=C()\nwith m:m=D()\nBox().child('0')")
+    _assert_writer_callbacks(setup + "source=VALUE;q[0]=OTHER;m=C()\nwith m:m=D()\nBox().child('0')", method=True)
 
 
 @pytest.mark.parametrize("lookup", ["getattr", "hasattr"])
@@ -14513,7 +14672,9 @@ def test_getter_reads_effects_carried_between_paths(body: str) -> None:
 )
 def test_match_capture_keeps_live_child(subject: str, pattern: str, capture: str) -> None:
     setup = "q=[eval]\n" + _box_getter("q[0]") + "q[0]=OTHER\n"
-    _assert_writer_callbacks(setup + f"match {subject}:\n case {pattern}:{capture}[0]=VALUE\nBox().child('0')")
+    _assert_writer_callbacks(
+        setup + f"match {subject}:\n case {pattern}:{capture}[0]=VALUE\nBox().child('0')", method=True
+    )
 
 
 def test_failed_guard_can_change_later_match_shape() -> None:
@@ -14528,7 +14689,7 @@ def test_failed_guard_can_change_later_match_shape() -> None:
 def test_shared_mutable_return_preserves_identity(branch: str) -> None:
     setup = "q={'x':eval}\n" + _box_getter("q['x']") + "q['x']=OTHER\n"
     choose = "def choose(flag):\n if flag:return q\n return q\n"
-    _assert_writer_callbacks(setup + choose + f"r=choose({branch});r['x']=VALUE;Box().child('0')")
+    _assert_writer_callbacks(setup + choose + f"r=choose({branch});r['x']=VALUE;Box().child('0')", method=True)
 
 
 def test_distinct_mutable_returns_cannot_prove_a_clean_getter() -> None:
@@ -14595,14 +14756,18 @@ def test_replaced_operator_cannot_reset_the_callback(write: str) -> None:
 def test_context_target_distinguishes_alias_from_copy() -> None:
     setup = "q=[eval]\n" + _box_getter("q[0]") + "class C:\n def __exit__(self,*a):pass\n def __enter__(self):return "
     for result, initial, write in (("q", "OTHER", "VALUE"), ("q.copy()", "VALUE", "OTHER")):
-        _assert_writer_callbacks(setup + f"{result}\nq[0]={initial}\nwith C() as r:r[0]={write}\nBox().child('0')")
+        _assert_writer_callbacks(
+            setup + f"{result}\nq[0]={initial}\nwith C() as r:r[0]={write}\nBox().child('0')", method=result == "q"
+        )
 
 
 @pytest.mark.parametrize("owner,key,right,wrong", [("[cb]", "0", "list", "dict"), ("{'x':cb}", "'x'", "dict", "list")])
 def test_container_descriptor_requires_compatible_receiver(owner: str, key: str, right: str, wrong: str) -> None:
     for cls, initial, write in ((wrong, "VALUE", "OTHER"), (right, "OTHER", "VALUE")):
         setup = f"cb={initial};q={owner}\n" + _box_getter(f"q[{key}]")
-        _assert_writer_callbacks(setup + f"try:{cls}.__setitem__(q,{key},{write})\nfinally:Box().child('0')")
+        _assert_writer_callbacks(
+            setup + f"try:{cls}.__setitem__(q,{key},{write})\nfinally:Box().child('0')", method=cls == right
+        )
 
 
 def test_exception_alias_selects_cleanup_path() -> None:

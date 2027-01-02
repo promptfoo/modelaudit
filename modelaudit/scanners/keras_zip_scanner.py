@@ -18,6 +18,7 @@ from modelaudit_picklescan.zip_reader import open_member
 
 from modelaudit.detectors.network_comm import redact_url_for_finding
 
+from .._package_budget import package_work_scope
 from ..config.explanations import (
     CVE_2026_1669_DETAILS,
     get_cve_2025_8747_explanation,
@@ -681,6 +682,7 @@ class KerasZipScanner(BaseKerasScanner):
             # failing fallback must not replace that explicit outcome.
             return
 
+    @package_work_scope()
     def scan(self, path: str) -> ScanResult:
         """Scan a ZIP-based Keras model file for suspicious configurations"""
         # Initialize context for this file
