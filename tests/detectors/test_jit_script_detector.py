@@ -14422,6 +14422,17 @@ def test_exception_alias_selects_cleanup_path() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "setup,target",
+    [("cb=VALUE", "cb"), ("q=[VALUE]", "q[0]"), ("q={0:VALUE}", "q[0]"), ("class C:pass\nq=C();q.cb=VALUE", "q.cb")],
+)
+def test_uncertain_handler_cannot_clear_a_callback_before_cleanup(setup: str, target: str) -> None:
+    source = setup + "\n" + _box_getter(target)
+    source += f"E=(TypeError,IndexError)\ntry:raise ValueError()\nexcept E:{target}=len\nfinally:Box().child('0')"
+    for program, calls in _callback_variants(source):
+        assert _analyze_aliases(program) == (set(), {"jit_inferred_alias_write"} if calls else set())
+
+
 def test_recursive_writer_reports_skipped_effects() -> None:
     setup = _GLOBAL_GETTER + "cb=other=len\ndef f(n):\n global cb,other\n cb=other;other=VALUE\n if n:f(n-1)\n"
     for program, calls in _callback_variants(setup):

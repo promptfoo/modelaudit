@@ -158,6 +158,13 @@ class _BuiltinAliasState(NamedTuple):
         size += sum(len(slots) for scope in self.containers for slots in scope.values())
         return size + sum(len(slots) for scope in self.container_functions for slots in scope.values())
 
+    def has_builtin_alias(self) -> bool:
+        return (
+            any(any(scope.values()) for scope in self.aliases)
+            or any(any(scope.values()) for scope in self.attributes)
+            or any(any(slots.values()) for scope in self.containers for slots in scope.values())
+        )
+
     def copy(self) -> "_BuiltinAliasState":
         # Published containers are immutable snapshots shared across branches.
         return _BuiltinAliasState._make([scope.copy() for scope in scopes] for scopes in self)
@@ -6947,7 +6954,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                             handler.type
                             and node.finalbody
                             and self._reserve_index_work(entry.size())
-                            and any(any(scope.values()) for scope in entry.aliases)
+                            and entry.has_builtin_alias()
                         ):
                             # An unresolved handler can skip a reset before cleanup.
                             self._mark_incomplete(_INFERRED_WRITE_REASON)
