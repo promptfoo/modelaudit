@@ -1,0 +1,1 @@
+Embedded Python scans now track shared lists and tuples through explicit `__getitem__` calls and simple properties, including changes to callbacks after a read. Uncertain reads or writes that could hide a callback may report incomplete coverage. Previously cached scans will run again.

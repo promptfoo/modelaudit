@@ -25,7 +25,10 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
 
 from modelaudit.detectors._jit_builtins import (
     _BUILTINS_MODULE_NAMES,
+    _INDIRECT_GETITEM_REASON,
+    _INFERRED_WRITE_REASON,
     _SEQUENCE_LIMIT_REASON,
+    _UNRESOLVED_PROPERTY_REASON,
     _BuiltinWork,
     _ClassInstanceBuiltinVisitor,
     _DangerousBuiltinCallVisitor,
@@ -545,10 +548,15 @@ def _candidate_embedded_python_snippets(
     for priority_offset in priority_offsets[: _MAX_PRIORITY_EMBEDDED_PYTHON_SNIPPETS + 1]:
         stop = bisect_right(all_start_offsets, priority_offset)
         priority_starts.update(all_start_offsets[max(0, stop - 2) : stop])
+    # A leading alias can supply the global read by a later property. Keep
+    # that context when doing so cannot displace another snippet.
+    prefix = None
+    if not include_full_source and 0 < len(all_start_offsets) <= _MAX_DEFAULT_EMBEDDED_PYTHON_SNIPPETS:
+        prefix = all_start_offsets[0]
     start_offsets: list[int] = []
     for start in all_start_offsets:
         if start not in priority_starts:
-            if _is_redundant_forwarding_source_start(bounded, start):
+            if start != prefix and _is_redundant_forwarding_source_start(bounded, start):
                 continue
             if priority_offsets and start > priority_offsets[0]:
                 line_end = bounded.find(b"\n", start)
@@ -14308,6 +14316,33 @@ class JITScriptDetector:
             if builtin not in reported_builtins:
                 report_builtin(builtin, code_str)
 
+        if _INFERRED_WRITE_REASON in builtin_limits:
+            findings.append(
+                _embedded_python_analysis_incomplete_finding(
+                    framework=framework,
+                    context=context,
+                    reason=_INFERRED_WRITE_REASON,
+                    message="A dangerous callback may still be reachable after a write through an inferred alias",
+                )
+            )
+        if _UNRESOLVED_PROPERTY_REASON in builtin_limits:
+            findings.append(
+                _embedded_python_analysis_incomplete_finding(
+                    framework=framework,
+                    context=context,
+                    reason=_UNRESOLVED_PROPERTY_REASON,
+                    message="Embedded Python analysis could not resolve an attribute read or function metadata",
+                )
+            )
+        if _INDIRECT_GETITEM_REASON in builtin_limits:
+            findings.append(
+                _embedded_python_analysis_incomplete_finding(
+                    framework=framework,
+                    context=context,
+                    reason=_INDIRECT_GETITEM_REASON,
+                    message="Embedded Python analysis cannot track indirect __getitem__ reads of nested containers",
+                )
+            )
         if _SEQUENCE_LIMIT_REASON in builtin_limits:
             findings.append(
                 _embedded_python_analysis_incomplete_finding(
