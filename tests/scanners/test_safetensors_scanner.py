@@ -432,18 +432,25 @@ def test_cached_directory_preserves_each_safetensors_shard(tmp_path: Path, monke
                 assert entry["file_hashes"]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def test_safetensors_raised_limits_still_check_late_tensor(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "limits",
+    [
+        {"max_safetensors_tensors": 4_097},
+        {"max_safetensors_tensors": 30_000, "max_safetensors_json_tokens": 210_000},
+    ],
+)
+def test_safetensors_raised_limits_still_check_late_tensor(tmp_path: Path, limits: dict[str, Any]) -> None:
     path = tmp_path / "many.safetensors"
-    count = 4_097
+    count = limits["max_safetensors_tensors"]
     header = {f"t{i}": {"dtype": "U8", "shape": [1], "data_offsets": [i, i + 1]} for i in range(count)}
     write_raw_safetensors(path, header, bytes(count))
-    result = scan_model_directory_or_file(str(path), max_safetensors_tensors=count, cache_enabled=False)
+    result = scan_model_directory_or_file(str(path), cache_enabled=False, **limits)
     assert result.success
     assert result.file_metadata[str(path)]["analysis"]["status"] == "full"
 
     header[f"t{count - 1}"]["data_offsets"] = [count - 1, count + 1]
     write_raw_safetensors(path, header, bytes(count))
-    result = scan_model_directory_or_file(str(path), max_safetensors_tensors=count, cache_enabled=False)
+    result = scan_model_directory_or_file(str(path), cache_enabled=False, **limits)
     assert result.file_metadata[str(path)]["analysis"]["status"] != "full"
     assert determine_exit_code(result) == 1
     assert any(
@@ -495,9 +502,9 @@ def test_safetensors_limits_preserve_validation_and_cache_isolation(
     ("key", "value"),
     [
         ("max_safetensors_tensors", 0),
-        ("max_safetensors_tensors", 16_385),
+        ("max_safetensors_tensors", 250_001),
         ("max_safetensors_json_tokens", True),
-        ("max_safetensors_json_tokens", 200_001),
+        ("max_safetensors_json_tokens", 2_000_001),
     ],
 )
 def test_safetensors_rejects_invalid_validation_limits(key: str, value: int) -> None:
