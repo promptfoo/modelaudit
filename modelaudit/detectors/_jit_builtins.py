@@ -509,6 +509,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.yield_binding_stack: list[list[_BuiltinAliasBinding]] = []
         self.active_function_calls: set[str] = set()
         self._lazy_values: dict[str, tuple[list[ast.expr], int, object]] = {}
+        self._class_annotations: list[ast.expr] = []
         self.deferred_annotations = False
         self.function_nodes: dict[str, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda] = {}
         self.lambda_summaries: dict[int, _FunctionAliasSummary] = {}
@@ -616,6 +617,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if (
                 index != innermost
                 and self.scope_kinds[index] == "class"
+                and not (index == innermost - 1 and self.scope_kinds[-1] == "annotation")
                 and root not in self.global_name_scopes[index]
                 and root not in self._nonlocal_names.get(index, {})
             ):
@@ -3074,6 +3076,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return key, _CallBindings({}, return_identity=pair, returned_sequence=slots)
 
     def visit_Subscript(self, node: ast.Subscript) -> None:
+        if isinstance(node.ctx, ast.Load) and self._is_class_name(node.value):
+            hook = ast.Attribute(value=node.value, attr="__class_getitem__", ctx=ast.Load())
+            if summary := self._function_summary_for_node(hook):
+                # Select the class before the index can rebind its name.
+                call = ast.Call(func=hook, args=[node.slice], keywords=[], lineno=0)
+                self._call_arguments(call)
+                self._analyze_function_call(call, summary=summary)
+                return
         if isinstance(node.value, (ast.List, ast.Tuple)) and not _starred_sequence(node.value):
             _, key = self._constant_container_key(node.slice)
             if isinstance(key, int) and -len(node.value.elts) <= key < len(node.value.elts):
@@ -3502,6 +3512,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _written_attribute(self, target: ast.Attribute, helper: str | None = None) -> tuple[str, ...] | None:
         owner = target.value
+        if self._lazy_values and target.attr in {"__annotations__", "__annotate__"}:
+            # Replacing the mapping or its producer suppresses the original thunk.
+            key = self._lazy_key(owner, annotations=True)
+            if key in self._lazy_values and self._snapshot_definition_write(0):
+                self.defined_names[0].add(key)
         if target.attr == "__code__" or target.attr in self._MUTABLE_METADATA:
             function = owner.value if isinstance(owner, ast.Attribute) and owner.attr == "fget" else owner
             if isinstance(function, ast.Attribute) and function is not owner:
@@ -4838,8 +4853,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _statement_may_raise_before_completion(self, statement: ast.stmt) -> bool:
         match statement:
-            case ast.Pass() | ast.Nonlocal() | ast.Global() | ast.Expr(value=ast.Constant()):
+            case ast.Pass() | ast.Nonlocal() | ast.Global():
                 return False
+            case ast.Expr(value=value):
+                return not self._simple_value(value)
             case ast.Assign(targets=targets, value=value) if all(isinstance(t, ast.Name) for t in targets):
                 return not self._simple_value(value)
         return True
@@ -4933,8 +4950,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         else:
             self.visit(node.target)
         if self.scope_kinds[-1] in {"module", "class"} and not self.deferred_annotations:
-            # Eager annotations run after the store. Lazy annotations can
-            # leave the same callback untouched until a later read.
+            if sys.version_info >= (3, 14) and self.scope_kinds[-1] == "class" and node.simple:
+                self._class_annotations.append(node.annotation)
+            # Keep possible effects of a class or module namespace read.
             self._visit_optional(node.annotation)
 
     def _extend_sequence(self, target: ast.AST, value: ast.AST) -> bool:
@@ -5231,12 +5249,19 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 annotations[name] = self._binding_from_expression(annotation)
             if deferred:
                 self._defer_values(f"annotations:{function_id}", deferred)
+                # Inspect possible calls now, but publish writes only on a later read.
+                self._push_scope("annotation")
+                self._start_definition()
+                for annotation in deferred:
+                    self.visit(annotation)
+                self._finish_definition()
         if self.scope_kinds[-1] == "class":
             parent = next(i for i in reversed(range(len(self.scope_kinds))) if self.scope_kinds[i] != "class")
             self._declared_methods[parent][node] = self._method_scopes[-1][2]
             # Descriptor selection precedes defaults and later class-body rebinding.
             outer = decorators[0] if decorators else None
-            self._method_offsets[node] = {"staticmethod": 0, "classmethod": 1}.get(outer or "", _BIND_ON_INSTANCE)
+            default = 1 if not decorators and node.name == "__class_getitem__" else _BIND_ON_INSTANCE
+            self._method_offsets[node] = {"staticmethod": 0, "classmethod": 1}.get(outer or "", default)
             match node.decorator_list:
                 case [ast.Attribute(value=owner, attr=("setter" | "deleter") as kind)]:
                     prop = self._function_summary_for_node(owner)
@@ -5713,9 +5738,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._restore_alias_state(original, same_call=True)
             default_bindings = self._argument_default_bindings(function_node.args)
             if (
-                call_args
-                and hasattr(node, "lineno")
-                and not call_args.may_bind(function_node.args, positional_offset, default_bindings)
+                hasattr(node, "lineno")
+                and (actual := self._evaluated_calls[-1].get(node))
+                and not actual.may_bind(function_node.args, positional_offset, default_bindings)
             ):
                 continue
             self._push_function_scope(function_node, default_bindings, call=node, positional_offset=positional_offset)
@@ -6158,11 +6183,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         )
         # super() starts with the defining class's bases, before its overrides.
         bases = methods.copy() if methods and self._reserve_index_work(len(methods)) else None
+        outer, self._class_annotations = self._class_annotations, []
         self._push_scope(kind="class")
         self._method_scopes[-1] = (*self._method_scopes[-1][:2], bases)
         bindings = _ScopeBindings(node.body)
         self._declare_writes(node, bindings, capture=True)
         self._visit_statements(node.body)
+        if self._class_annotations:
+            self._defer_values(f"annotations:{id(node)}", self._class_annotations)
+        self._class_annotations = outer
         self._publish_writes()
         class_aliases = {
             name: builtin
@@ -6685,10 +6714,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         original = self._snapshot_alias_state()
         entries = []
         paths: list[tuple[_BuiltinAliasState, ast.stmt | None]] = []
+        early = None
         for statement in node.body:
-            before = None
-            if node.handlers and self._statement_may_raise_before_completion(statement):
-                before = self._snapshot_alias_state()
+            may_raise = self._statement_may_raise_before_completion(statement)
+            before = self._snapshot_alias_state() if node.handlers and may_raise else None
             # A return or raise operand can fail between writes, before a reset.
             prior = self._optional_mutation
             self._optional_mutation |= bool(node.handlers) and isinstance(statement, (ast.Return, ast.Raise))
@@ -6706,6 +6735,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 entries.append((entry, args))
             if terminal is not None:
                 break
+            # An exception can skip later statements but still execute finally.
+            if not node.handlers and may_raise and statement is not node.body[-1]:
+                early = self._optional_effects(early) if early else self._snapshot_alias_state()
+        if early and early != self._alias_state():
+            paths.append((early, ast.Raise()))
         if not isinstance(terminal, ast.Raise) or not node.handlers:
             terminal = terminal or self._visit_statements(node.orelse)
             paths.append((self._snapshot_alias_state(), terminal))
@@ -7153,11 +7187,21 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     visit_Tuple = visit_Set = visit_Dict = visit_List
 
-    def _analyze_callback_calls(self, node: ast.Call, invoker: str, consumed: bool) -> None:
-        callback = node.args[0]
-        self.visit(callback)
-        summary = self._function_summary_for_node(callback)
-        calls = self._callback_arguments(node, invoker) if summary is not None else []
+    def _analyze_callback_calls(
+        self, node: ast.Call, invoker: str, consumed: bool, *, key: ast.expr | None = None
+    ) -> None:
+        callback = key or node.args[0]
+        summary = None
+        limit = self._MAX_CONSTANT_STRING_CANDIDATES
+        if key:
+            multiple = len(node.args) > 1
+            source = node.args[0]
+            items = node.args[: limit + 1] if multiple else self._literal_iterable_elements(source, limit + 1)
+            calls = [[item] for item in items or ()]
+        else:
+            self.visit(callback)
+            summary = self._function_summary_for_node(callback)
+            calls = self._callback_arguments(node, invoker) if summary else []
         # enumerate and zip return synthetic tuples. Watch their source
         # slots while the ordinary visitor evaluates each wrapper exactly once.
         needed = set()
@@ -7179,12 +7223,37 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         previous = self._capture_callback_slot
         self._capture_callback_slot = capture if calls else previous
         try:
-            for argument in node.args[1:]:
+            for argument in node.args if key else node.args[1:]:
                 capture(argument)
         finally:
             self._capture_callback_slot = previous
+        if key and items is None:
+            source = self._named_list(source, capture=True)
         for keyword in node.keywords:
             self.visit(keyword.value)
+            if keyword.value is key:
+                summary = self._function_summary_for_node(key)
+        if not summary:
+            return
+        if key:
+            allowed = {"key"} if multiple else {"key", "reverse" if invoker == "sorted" else "default"}
+            if (multiple and invoker == "sorted") or any(k.arg and k.arg not in allowed for k in node.keywords):
+                return
+            opaque = any(
+                k.arg is None and not (isinstance(k.value, ast.Dict) and not k.value.keys) for k in node.keywords
+            )
+            if opaque and not self._choose_sequence_branch(node):
+                return
+            if items is None:
+                source = self._named_list(source)
+                length = self._sequence_expression_length(source)
+                count = min(limit + 1, length) if length is not None else int(self._choose_sequence_branch(source))
+                calls = [
+                    [ast.Subscript(value=source, slice=ast.Constant(value=i), ctx=ast.Load())] for i in range(count)
+                ]
+            if len(calls) > limit:
+                self._report_work_limit()
+                calls = calls[:limit]
 
         def value(item: ast.expr) -> _BuiltinAliasBinding:
             if item in bindings:
@@ -7202,6 +7271,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 index: references[id(item)] for index, item in enumerate(args) if id(item) in references
             }
             call = ast.Call(func=callback, args=args, keywords=[])
+            if key:
+                ast.copy_location(call, node)
             self._evaluated_calls[-1][call] = _CallBindings(refs, (values, {}))
             self._analyze_function_call(call, summary=summary, lazy=invoker in {"map", "filter"} and not consumed)
 
@@ -7492,17 +7563,20 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     _NAMESPACE_ESCAPES = frozenset({"__builtins__", "__globals__", "f_builtins", "f_globals", "f_locals"})
     _INSTANCE_ESCAPES = frozenset({"__dict__", "__delattr__", "__setattr__"})
 
+    def _lazy_key(self, owner: ast.expr, *, annotations: bool) -> str:
+        source = owner.values[0] if isinstance(owner, ast.BoolOp) and isinstance(owner.op, ast.Or) else owner
+        if annotations and (identity := self._class_identity(source)) is not None:
+            return f"annotations:{identity}"
+        summary = self._function_summary_for_node(source)
+        if not summary or len(summary[2]) != 1:
+            self._mark_incomplete(_UNRESOLVED_PROPERTY_REASON)
+            return ""
+        key = summary[2][0][0]
+        return f"annotations:{key}" if annotations else key
+
     def _escaped_container_method(self, owner: ast.expr, methods: set[str]) -> None:
         if self._lazy_values and methods & self._LAZY_READS:
-            # Alias objects are truthy. Reuse callable summaries to track their
-            # deferred evaluations through local bindings and container reads.
-            source = owner.values[0] if isinstance(owner, ast.BoolOp) and isinstance(owner.op, ast.Or) else owner
-            summary = self._function_summary_for_node(source)
-            key = summary[2][0][0] if summary and len(summary[2]) == 1 else ""
-            if not key:
-                self._mark_incomplete(_UNRESOLVED_PROPERTY_REASON)
-            elif "__annotations__" in methods:
-                key = f"annotations:{key}"
+            key = self._lazy_key(owner, annotations="__annotations__" in methods)
             if key in self._lazy_values and key not in self.defined_names[0]:
                 values, frame, token = self._lazy_values[key]
                 if self._cell_frames.get(frame) is not token:
@@ -8311,6 +8385,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._constructor_call_instance_bindings(node)
         elif invoker in {"map", "filter", "functools.reduce"} and len(node.args) >= 2:
             self._analyze_callback_calls(node, invoker, consumed)
+        elif (
+            invoker in {"max", "min", "sorted"}
+            and node.args
+            and (sort_key := next((kw.value for kw in node.keywords if kw.arg == "key"), None))
+        ):
+            self._analyze_callback_calls(node, invoker, consumed, key=sort_key)
         elif node not in self._evaluated_calls[-1]:
             single = len(node.args) == 1 and not node.keywords
             eager = single and selected_helper in self._FULL_CONSUMERS
