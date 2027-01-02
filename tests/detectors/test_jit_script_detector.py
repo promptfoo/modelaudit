@@ -14287,6 +14287,9 @@ def test_annotations_publish_writes_on_first_evaluation() -> None:
     )
     if sys.version_info >= (3, 14):
         _assert_writer_callbacks("cb=VALUE\ndef change():global cb;cb=OTHER\ndef f(x:change()):pass\ncb('0')")
+        preserved = setup.replace("cb=VALUE", "cb=OTHER") + "cb=VALUE\n"
+        for args in ("None, 0", "default=None"):
+            _assert_writer_callbacks(preserved + f"try:getattr(f,'__annotations__',{args})\nfinally:Box().child('0')")
         for declaration in ("def f(x:change()):pass", "class f:x:change()"):
             source = _GLOBAL_GETTER + f"def change():global cb;cb=VALUE;return int\n{declaration}\ncb=OTHER\n"
             _assert_writer_callbacks(source + "f.__annotations__;Box().child('0')")
@@ -14553,3 +14556,36 @@ def test_getter_observes_the_selected_container_after_a_write(setup: str) -> Non
 def test_replaced_operator_cannot_reset_the_callback(write: str) -> None:
     setup = "import operator as op;alias=op;alias.setitem=lambda *args:None;q=[VALUE];"
     _assert_writer_callbacks(setup + f"{write}(q,0,len);q[0]('0')", limits={"jit_inferred_alias_write"})
+
+
+def test_context_target_distinguishes_alias_from_copy() -> None:
+    setup = "q=[eval]\n" + _box_getter("q[0]") + "class C:\n def __exit__(self,*a):pass\n def __enter__(self):return "
+    for result, initial, write in (("q", "OTHER", "VALUE"), ("q.copy()", "VALUE", "OTHER")):
+        _assert_writer_callbacks(
+            setup + f"{result}\nq[0]={initial}\nwith C() as r:r[0]={write}\nBox().child('0')", method=result == "q"
+        )
+
+
+@pytest.mark.parametrize("owner,key,right,wrong", [("[cb]", "0", "list", "dict"), ("{'x':cb}", "'x'", "dict", "list")])
+def test_container_descriptor_requires_compatible_receiver(owner: str, key: str, right: str, wrong: str) -> None:
+    for cls, initial, write in ((wrong, "VALUE", "OTHER"), (right, "OTHER", "VALUE")):
+        setup = f"cb={initial};q={owner}\n" + _box_getter(f"q[{key}]")
+        _assert_writer_callbacks(
+            setup + f"try:{cls}.__setitem__(q,{key},{write})\nfinally:Box().child('0')", method=cls == right
+        )
+
+
+def test_exception_alias_selects_cleanup_path() -> None:
+    for kind, initial, write in (("TypeError", "VALUE", "OTHER"), ("ValueError", "OTHER", "VALUE")):
+        _assert_writer_callbacks(
+            _GLOBAL_GETTER
+            + f"cb={initial};E={kind}\ntry:raise ValueError()\nexcept E:cb={write}\nfinally:Box().child('0')"
+        )
+
+
+def test_recursive_writer_reports_skipped_effects() -> None:
+    setup = _GLOBAL_GETTER + "cb=other=len\ndef f(n):\n global cb,other\n cb=other;other=VALUE\n if n:f(n-1)\n"
+    for program, calls in _callback_variants(setup):
+        assert _analyze_aliases(program + "f(0);Box().child('0')") == (set(), set())
+        limits = {"jit_inferred_alias_write"} if calls else set()
+        assert _analyze_aliases(program + "f(1);Box().child('0')") == (set(), limits)

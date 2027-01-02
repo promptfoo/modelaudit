@@ -703,6 +703,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._bind_call_arguments(
                 arguments, *evaluated.arguments, evaluated.references, positional_offset=positional_offset
             )
+            # A skipped recursive writer is uncertain only if its guard can run.
+            if hasattr(call, "lineno") and not evaluated.uncertain_unpack:
+                params = (arguments.posonlyargs + arguments.args)[positional_offset:]
+                named = {a.arg for a in arguments.args + arguments.kwonlyargs}
+                values = {kw.arg: kw.value for kw in call.keywords if kw.arg in named}
+                for arg, value in zip(params, call.args, strict=False):
+                    if isinstance(value, ast.Starred):
+                        break
+                    values[arg.arg] = value
+                for name, value in values.items():
+                    if name and isinstance(value, ast.Constant) and not value.value:
+                        self.defined_names[-1].add(f"<false:{name}>")
         if unresolved and not unresolved <= self.defined_names[-1]:
             # Explicit arguments override the default and need no fallback.
             self._report_work_limit()
@@ -3820,6 +3832,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         constructor = f"<constructor:{name}>"
         if constructor in self.container_identity_scopes[scope_index]:
             self.container_identity_scopes[scope_index][constructor] = None
+        exception = f"<exception:{name}>"
+        if exception in self.container_identity_scopes[scope_index]:
+            self.container_identity_scopes[scope_index][exception] = None
         markers = self.builtins_module_aliases[scope_index]
         for marker in (
             self._FUNCTOOLS_MODULE_MARKER,
@@ -3841,6 +3856,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             markers.update(constant_string_prefix + value for value in constant_strings)
         if resolver_marker:
             markers.add(resolver_marker + name)
+        self.defined_names[scope_index].discard(f"<false:{name}>")
         if callback_invoker is not None:
             markers.add(callback + callback_invoker)
         for prefix, value in ((helper, builtin_helper), (operator, operator_helper)):
@@ -4793,6 +4809,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 if cls is not None and cls != _AMBIGUOUS_CLASS:
                     self.container_identity_scopes[scope_index][f"<constructor:{target.id}>"] = id(rhs)
                     self._peer_instances[id(rhs)] = rhs, cls
+            if isinstance(rhs, ast.Name) and helper and (kind := self._exception_type(rhs)):
+                self.container_identity_scopes[scope_index][f"<exception:{target.id}>"] = id(kind)
             if resolved.class_alias:
                 marker = self._class_marker(target.id)
                 self.container_identity_scopes[scope_index][marker] = resolved.class_alias
@@ -6433,7 +6451,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         for function_id, positional_offset in functions:
             reflected = function_id.startswith("reflected:")
             function_id = function_id.removeprefix("reflected:")
-            if function_id in self.active_function_calls or f"<metadata:{function_id}>" in self._replaced_properties:
+            if function_id in self.active_function_calls:
+                writes = self._method_writes.get(function_id)
+                if writes and self._reserve_index_work(len(writes)):
+                    values, keywords = call_args.arguments if call_args and call_args.arguments else ([], {})
+                    if any(self._lookup_alias(name) for name in writes) or any(
+                        value[0] for value in chain(values, keywords.values())
+                    ):
+                        self._mark_incomplete(_INFERRED_WRITE_REASON)
+                continue
+            if f"<metadata:{function_id}>" in self._replaced_properties:
                 continue
             function_node = self.function_nodes.get(function_id)
             if function_node is None:
@@ -7262,6 +7289,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _visit_condition(self, test: ast.expr) -> bool | None:
         self.visit(test)
+        if isinstance(test, ast.Name) and f"<false:{test.id}>" in self.defined_names[-1]:
+            return False
         if self._immediate_test and self._immediate_test[0] is test:
             return self._immediate_test[1]
         if self._sequence_branch and test in self._sequence_conditions:
@@ -7671,7 +7700,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             exits.add(self._constant_truth(returned.value) if returned and returned.value else None)
             if item.optional_vars is not None:
                 binding = self._binding_from_expression(enter_call)
-                self._apply_binding_to_target(item.optional_vars, binding if any(binding) else None)
+                result = binding if any(binding) else None
+                self._apply_binding_to_target(item.optional_vars, result, identity=entry.return_identity)
         else:
             terminal = self._visit_statements(node.body)
         if isinstance(terminal, ast.Raise):
@@ -7698,9 +7728,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return merged
 
     def _exception_type(self, expr: ast.expr | None) -> type[BaseException] | None:
-        if not isinstance(expr, ast.Name) or not self._is_unshadowed_name(expr.id):
+        if not isinstance(expr, ast.Name) or not (helper := self._resolve_builtin_helper(expr)):
             return None
-        kind = vars(builtins).get(expr.id)
+        kind = vars(builtins).get(helper)
+        for index in self._visible_scope_indexes(expr.id):
+            if self.container_identity_scopes[index].get(f"<exception:{expr.id}>") != id(kind):
+                return None
         return kind if isinstance(kind, type) and issubclass(kind, BaseException) else None
 
     def _exception_types(self, stmt: ast.stmt, group: bool) -> set[type[BaseException]] | None:
@@ -7800,6 +7833,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                             continue
                         remaining -= matched
                     else:
+                        if (
+                            handler.type
+                            and node.finalbody
+                            and self._reserve_index_work(entry.size())
+                            and any(any(scope.values()) for scope in entry.aliases)
+                        ):
+                            # An unresolved handler can skip a reset before cleanup.
+                            self._mark_incomplete(_INFERRED_WRITE_REASON)
                         remaining = None
                 if handler.name is not None:
                     self._bind_name(handler.name, None)
@@ -8067,6 +8108,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     initial_comprehension_state, [initial_comprehension_state, self._alias_state()]
                 )
             self._pop_scope()
+
+    def _invalid_call(self, node: ast.Call) -> None:
+        # The operands ran, but the operation cannot perform a write.
+        self._evaluated_calls[-1].setdefault(node, _CallBindings({})).raised = ast.Raise()
 
     def visit_Expr(self, node: ast.Expr) -> ast.Raise | None:
         if isinstance(node.value, ast.GeneratorExp):
@@ -8794,7 +8839,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         )
         if container_identity is None:
             return
-        if container_identity in self.mutable_mapping_identities and any(isinstance(a, ast.Starred) for a in args):
+        mapping = container_identity in self.mutable_mapping_identities
+        if (descriptor == "list" and mapping) or (
+            descriptor == "dict" and container_identity in self.mutable_sequence_identities
+        ):
+            self._invalid_call(original)
+            return
+        if mapping and any(isinstance(a, ast.Starred) for a in args):
             if method in self._MAPPING_WRITES:
                 self._invalidate_mapping(container_identity)
             return
@@ -9728,15 +9779,24 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self.peer_uses.slot(node.func).risks.add(PeerRisk.CONTAINER)
         if unknown:
             self._unknown_calls += 1
-        if len(node.args) >= 2 and selected_helper == "getattr":
+        if selected_helper in {"getattr", "hasattr"} and len(node.args) >= 2:
+            get = selected_helper == "getattr"
+            too_many = len(node.args) > (3 if get else 2) and not any(isinstance(a, ast.Starred) for a in node.args)
+            if too_many or any(kw.arg for kw in node.keywords):
+                self._invalid_call(node)
+                return
             owner = node.args[0]
             names = self._constant_strings(node.args[1])
-            self._escaped_container_method(owner, names)
+            lazy_read = self._lazy_values and names & self._LAZY_READS
+            if lazy_read and any(not isinstance(kw.value, ast.Dict) or kw.value.keys for kw in node.keywords):
+                self._mark_incomplete(_INFERRED_WRITE_REASON)
+            if get or lazy_read:
+                self._escaped_container_method(owner, names)
             # Save the bound callable at lookup. Its globals are read only
             # when it is invoked, through the ordinary bounded call path.
-            if len(names) == 1 and (method := self._reflected_method(owner, next(iter(names)))):
+            if get and len(names) == 1 and (method := self._reflected_method(owner, next(iter(names)))):
                 self._evaluated_callables[-1][node] = _EvaluatedCallable(self._resolve_builtin(node), method)
-            if self._method_writes or self._builtin_getters:
+            if get and (self._method_writes or self._builtin_getters):
                 for name in names:
                     target = ast.Attribute(value=owner, attr=name, ctx=ast.Load())
                     if summary := self._function_summary_for_node(target):
@@ -9754,13 +9814,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         else:
                             for fid, _ in summary[2]:
                                 self._guard_method_writes(fid, implicit=True)
-        elif (
-            selected_helper == "hasattr"
-            and self._lazy_values
-            and len(node.args) == 2
-            and self._LAZY_READS & (names := self._constant_strings(node.args[1]))
-        ):
-            self._escaped_container_method(node.args[0], names)
         self._capture_namespace_accessor(node, invoker)
         if constructor is not None:
             self._guard_implicit_writers(constructor)
