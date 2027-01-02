@@ -24,7 +24,7 @@ from collections.abc import Callable, Container, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from functools import lru_cache, partial
+from functools import cached_property, lru_cache, partial
 from importlib.machinery import (
     BYTECODE_SUFFIXES,
     EXTENSION_SUFFIXES,
@@ -2004,8 +2004,12 @@ class UnanalyzedCallGraphReference:
 class _ModuleAnalysis:
     aliases: dict[str, str]
     direct_names: frozenset[str]
-    calls_by_function: dict[str, tuple[str, ...]]
     class_entrypoints: dict[str, tuple[str, ...]]
+    _calls: dict[str, tuple[str, ...]] | Callable[[], dict[str, tuple[str, ...]]]
+
+    @cached_property
+    def calls_by_function(self) -> dict[str, tuple[str, ...]]:
+        return self._calls() if callable(self._calls) else self._calls
 
 
 @dataclass(frozen=True)
@@ -7132,6 +7136,12 @@ def _resolve_alias_function_target(alias_target: str) -> str | None:
 
 
 def _static_import_reference_alias(function_name: str) -> str | None:
+    # NumPy 2.6 moved _wrapfunc into an extension. Prefer source when available.
+    if function_name == "numpy._core._multiarray_umath._wrapfunc":
+        module, name = _split_source_qualified_name(function_name)
+        exports = _wildcard_export_summary(module) if module else None
+        if "." in name and (exports is None or name.partition(".")[0] not in exports.direct_names):
+            return _CONTROLLED_GETATTR_DISPATCH_SINK
     for suffix, target in _STATIC_IMPORT_REFERENCE_ALIAS_SUFFIXES.items():
         if function_name == suffix or function_name.endswith(f".{suffix}"):
             return target
@@ -7843,12 +7853,13 @@ def _analyze_module(module_name: str) -> _ModuleAnalysis | None:
         and _typing_uses_reviewed_annotationlib_proxy(context)
     ):
         aliases["_lazy_annotationlib"] = "annotationlib"
-    calls_by_function = _collect_function_calls(scope, context.is_package, local_class_targets, local_class_entrypoints)
+    # Cache NumPy's class index before following calls between fromnumeric and einsumfunc.
+    collect = partial(_collect_function_calls, scope, context.is_package, local_class_targets, local_class_entrypoints)
     return _ModuleAnalysis(
         aliases=aliases,
         direct_names=export_summary.direct_names,
-        calls_by_function=calls_by_function,
         class_entrypoints=local_class_entrypoints,
+        _calls=collect if module_name.startswith("numpy.") else collect(),
     )
 
 
@@ -9072,6 +9083,8 @@ def _assignment_alias_value(
     if _refers_to_local_class(resolved, module_name, local_class_targets) or _is_alias_sink(resolved):
         return resolved
     alias_target = _static_import_reference_alias(resolved) or resolved
+    if alias_target == _CONTROLLED_GETATTR_DISPATCH_SINK:
+        return resolved
     if module_name == "typing_extensions" and alias_target == "typing.get_type_hints":
         return resolved
     if alias_target.startswith(f"{module_name}."):
