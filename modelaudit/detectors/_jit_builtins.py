@@ -4018,24 +4018,21 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._apply_binding_to_target(target, merged)
 
     def _assignment_items(self, target: ast.AST, value: ast.AST) -> Iterator[tuple[ast.AST, ast.AST]]:
-        if (
-            not isinstance(target, (ast.Tuple, ast.List))
-            or not isinstance(value, (ast.Tuple, ast.List))
-            or _starred_sequence(value)
-        ):
-            yield target, value
-            return
-        values = value.elts
-        cursor = 0
-        for index, item in enumerate(target.elts):
-            if isinstance(item, ast.Starred):
-                end = max(index, len(values) - (len(target.elts) - index - 1))
-                yield item.value, ast.List(elts=values[index:end], ctx=ast.Load())
-                cursor = end
-            else:
-                element = values[cursor] if cursor < len(values) else ast.Constant(value=None)
-                cursor += 1
-                yield from self._assignment_items(item, element)
+        if isinstance(target, (ast.Tuple, ast.List)):
+            items = value.elts if isinstance(value, (ast.Tuple, ast.List)) and not _starred_sequence(value) else None
+            n = len(target.elts)
+            size = len(items) if items is not None else self._sequence_expression_length(value)
+            star = next((i for i, t in enumerate(target.elts) if isinstance(t, ast.Starred)), None)
+            if size is not None and (size != n if star is None else size < n - 1):
+                target = ast.Raise()
+            elif items is not None:
+                if star is not None:
+                    end = star + len(items) - n + 1
+                    items = [*items[:star], ast.List(elts=items[star:end], ctx=ast.Load()), *items[end:]]
+                for item, expr in zip(target.elts, items, strict=True):
+                    yield from self._assignment_items(item.value if isinstance(item, ast.Starred) else item, expr)
+                return
+        yield target, value
 
     def _assignment_value(self, value: ast.AST) -> _AssignmentValue:
         binding = self._binding_from_expression(value)
@@ -4122,6 +4119,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if saved.identity is not None and (index or isinstance(item, ast.Subscript)):
                 self._argument_contents.setdefault(saved.identity, (saved.binding[2], saved.binding[3]))
         for index, (target, expr) in enumerate(items):
+            if isinstance(target, ast.Raise):
+                return target
             resolved = values[expr]
             item = self._subscript_destination(target) if isinstance(target, ast.Subscript) else target
             # A failed store skips later targets but retains the RHS and
@@ -6489,7 +6488,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         terminal = destinations.get(type(None), paths[0][1])
         writer = self.global_name_scopes[-1] or self._nonlocal_names.get(len(self.scope_kinds) - 1)
         cleanup = isinstance(branch, (ast.Try, ast.TryStar)) and branch.finalbody
-        if len(destinations) > 1 and (cleanup or (writer and self.active_function_calls)):
+        loop_exit = destinations.keys() & {ast.Break, ast.Continue}
+        if len(destinations) > 1 and (loop_exit or cleanup or (writer and self.active_function_calls)):
             if len(destinations) > 2:
                 self._report_work_limit()
             if self._choose_sequence_branch(branch):
@@ -6573,14 +6573,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             builtins_module=self._is_builtins_namespace(subject),
         )
 
-    @staticmethod
-    def _match_case_is_irrefutable(case: ast.match_case, guard_truth: bool | None) -> bool:
-        return (
-            (case.guard is None or guard_truth is True)
-            and isinstance(case.pattern, ast.MatchAs)
-            and case.pattern.pattern is None
-        )
-
     def visit_Match(self, node: ast.Match) -> ast.stmt | None:
         self.visit(node.subject)
         original = self._snapshot_alias_state()
@@ -6589,7 +6581,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._restore_alias_state(original)
             self.visit(case.pattern)
             self._bind_match_pattern(case.pattern, node.subject)
-            guard_truth = None
+            guard_truth: bool | None = True
             if case.guard is not None:
                 self.visit(case.guard)
                 guard_truth = self._constant_truth(case.guard)
@@ -6599,7 +6591,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if terminal is not None and not self._reserve_index_work(self._alias_state().size()):
                 break
             paths.append((self._snapshot_alias_state(), terminal))
-            if self._match_case_is_irrefutable(case, guard_truth):
+            if guard_truth and isinstance(case.pattern, ast.MatchAs) and case.pattern.pattern is None:
                 break
         else:
             paths.append((original, None))
@@ -8217,12 +8209,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 return True
         self._invalidate_namespace_descriptor(name)
         if bind and name is not None and not self._module_receiver(name):
-            self._apply_binding(
-                name,
-                self._binding_from_expression(value),
-                scope_index=0,
-                container_identity=self._container_expression_identity(value),
-            )
+            binding = self._binding_from_expression(value)
+            identity = self._container_expression_identity(value)
+            self._apply_binding(name, binding, scope_index=0, container_identity=identity)
         return False
 
     def _guard_namespace_lookup(self, key: ast.expr) -> None:
@@ -8233,12 +8222,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
 
     def _bind_namespace_call(self, node: ast.Call, was_namespace: bool, helper: str | None = None) -> bool:
         func, args = node.func, node.args
-        if (
-            isinstance(func, ast.Attribute)
-            and args
-            and func.attr in self._KEY_READS
-            and self._is_module_namespace(func.value)
-        ):
+        namespace = isinstance(func, ast.Attribute) and self._is_module_namespace(func.value)
+        if namespace and isinstance(func, ast.Attribute) and args and func.attr in self._KEY_READS:
             self._guard_namespace_lookup(args[0])
         candidates = chain(args, (kw.value for kw in node.keywords))
         if any(self._is_module_namespace(arg) for arg in candidates):
@@ -8248,17 +8233,29 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._invalidate_namespace_descriptor(None)
         if not isinstance(func, ast.Attribute) or func.attr not in self._NAMESPACE_WRITES:
             return False
-        if was_namespace != self._is_module_namespace(func.value):
+        if was_namespace != namespace:
             # A later argument rebound the receiver of the selected method.
             self._invalidate_namespace_descriptor(None)
             return True
         if not was_namespace:
             self._guard_escaped_dictionary(func.value)
             return False
-        if not self._optional_mutation:
+        optional = self._optional_mutation
+        if func.attr == "update":
+            if sum(not isinstance(arg, ast.Starred) for arg in args) > 1:
+                return True
+            optional |= any(
+                isinstance(arg, ast.Starred) and self._sequence_expression_length(arg.value) != 0 for arg in args
+            )
+            seen: set[object] = set()
+            for kw in node.keywords:
+                keys, known = self._mapping_changes(ast.Call(func=func, args=[], keywords=[kw]))
+                if not seen.isdisjoint(keys) or not all(isinstance(k, str) for k in keys):
+                    return True
+                seen.update(keys)
+                optional |= not known
+        if not optional:
             return self._mutate_namespace(node, func)
-        # The condition may skip this entire update. Preserve both bindings,
-        # including callable and container aliases in a multi-key update.
         state = self._alias_state()
         if self.work.index_limited or not self._reserve_index_work(2 * state.size()):
             self._report_work_limit()
@@ -8273,18 +8270,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if func.attr in {"__setitem__", "__setattr__"} and len(args) == 2:
             if func.attr == "__setattr__" and not self._is_builtins_module(owner):
                 return True
-            if (
-                func.attr == "__setitem__"
-                and self.active_function_calls
-                and not self._definition_scopes
-                and self._is_runtime_namespace(owner)
-                and self._constant_string(args[0]) not in self._NAMESPACE_DESCRIPTORS
-            ):
-                self._bind_target(
-                    ast.Subscript(value=owner, slice=args[0], ctx=ast.Store()), self._binding_from_expression(args[1])
-                )
+            name = self._constant_string(args[0])
+            active = self.active_function_calls and not self._definition_scopes
+            direct = func.attr == "__setitem__" and active and self._is_runtime_namespace(owner)
+            if direct and name not in self._NAMESPACE_DESCRIPTORS:
+                target = ast.Subscript(value=owner, slice=args[0], ctx=ast.Store())
+                self._bind_target(target, self._binding_from_expression(args[1]))
                 return True
-            return self._namespace_write(owner, self._constant_string(args[0]), args[1])
+            return self._namespace_write(owner, name, args[1])
         if func.attr in {"pop", "__delitem__"} and args:
             name = self._constant_string(args[0])
             if self._bind_namespace_value(owner, name, None):
