@@ -4902,6 +4902,18 @@ def test_torch_package_immediate_peer_replacement(
     check_peers(uncertain, {"src": source, "entry": entry})
 
 
+_NAMESPACE_HOOK = (
+    "import builtins as b\ndef __getattr__(name):\n if name=='builtins':return b\n raise AttributeError(name)"
+)
+
+
+def _lookup_default(call: str, signature: str = "lookup=getattr", *, peer: str = "src", key: str = "CB") -> str:
+    return (
+        f"import builtins;from .{peer} import getattr\nclass C:\n def run(self):\n"
+        f"  def f({signature}):return lookup(builtins,'{key}')('1+1')\n  return {call}\nC().run()"
+    )
+
+
 def _saved_factory(getter: str, change: str) -> str:
     return f"def make():\n class C(str):x=property({getter})\n saved=C('1+1')\n {change}\n return saved"
 
@@ -4916,6 +4928,24 @@ def _saved_factory(getter: str, change: str) -> str:
         (
             "from builtins import eval as cb",
             "from . import entry0; lookup=getattr; lookup=lambda *args: len; answer=lookup(entry0, 'cb')('1+1')",
+        ),
+        (
+            _NAMESPACE_HOOK + "\nclass builtins:eval=len",
+            "from .entry0 import builtins;builtins.eval('1')",
+        ),
+        *[
+            ("from builtins import getattr", _lookup_default(call, peer="entry0", key="eval"))
+            for call in (
+                "f(lambda *a:len)",
+                "f(lookup=lambda *a:len)",
+                "f(*(lambda *a:len,))",
+                "f(**{'lookup':lambda *a:len})",
+            )
+        ],
+        (
+            "def carrier(a=len,cb=eval, *, text=len, other=eval):return 7",
+            "from .entry0 import carrier;carrier();carrier.__defaults__[1];carrier.__kwdefaults__['other'];"
+            "carrier.__defaults__[0]('1');carrier.__kwdefaults__['text']('1')",
         ),
         ("class C(str): x=property(eval)", "from .entry0 import C; answer=C.x; c=C('1+1'); c.upper()"),
         ("class C(str): x=property(eval)\nC.x=property(len)", "from .entry0 import C; answer=C('1+1').x"),
@@ -5072,6 +5102,17 @@ def _peer_lookup(helper: str, lookup: str, binding: str = "pass") -> str:
         ),
         (_saved_factory("len", "C.x=property(CB)"), "from .src import make; make().x"),
         (_saved_factory("CB", "class C(str):x=property(len)"), "from .src import make; make().x"),
+        ("from builtins import getattr", _lookup_default("f()")),
+        ("from builtins import getattr", _lookup_default("f()", "*, lookup=getattr")),
+        (
+            _NAMESPACE_HOOK,
+            "from .src import builtins\nclass C:\n def run(self):return builtins.CB('1+1')\nC().run()",
+        ),
+        ("def carrier(cb=CB):pass", "from .src import carrier; carrier.__defaults__[0]('1')"),
+        ("def carrier(a=len,cb=CB):return 7", "from .src import carrier;carrier.__defaults__[1]('1+1')"),
+        ("import builtins as b\ndef carrier(ns=b):pass", "from .src import carrier;carrier.__defaults__[0].CB('1')"),
+        ("def carrier(cb=CB):pass", "from .src import carrier as c; read=c.__defaults__[-1]; read('1')"),
+        ("def carrier(*, a=len,cb=CB):return 7", "from . import src; d=src.carrier.__kwdefaults__; d['cb']('1')"),
         ("class C(str): x=property(CB)", "from .src import C; answer=C('1+1').x"),
         ("def make():\n class C(str):x=property(fget=CB)\n return C\nC=make()", "from .src import C; C('1+1').x"),
         ("def make():\n class C(str):x=property(CB)\n return C('1+1')\nc=make()", "from .src import c; c.x"),

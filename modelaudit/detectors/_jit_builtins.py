@@ -11,9 +11,10 @@ from typing import NamedTuple, TypeGuard, TypeVar, cast
 from modelaudit._package_budget import (
     CALLBACK_BUILTINS,
     PEER_HELPERS,
+    PeerAttribute,
+    PeerBinding,
     PeerExport,
     PeerFactory,
-    PeerProperty,
     PeerRisk,
     PeerUses,
 )
@@ -84,6 +85,7 @@ class _CallBindings:
     shallow_copy: bool = False
     uncertain_unpack: bool = False
     raised: ast.Raise | None = None
+    sources: dict[int | str, ast.AST] = field(default_factory=dict)
 
     def may_bind(self, args: ast.arguments, offset: int, defaults: dict[str, _DefaultArgumentBinding | None]) -> bool:
         if self.uncertain_unpack:
@@ -266,10 +268,17 @@ _UNRESOLVED_PROPERTY_REASON = "jit_unresolved_property"
 _INFERRED_WRITE_REASON = "jit_inferred_alias_write"
 
 
-def _visit_callable_defaults(self: ast.NodeVisitor, node: ast.Lambda | ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-    for default in [*node.args.defaults, *node.args.kw_defaults]:
+def _parameter_defaults(arguments: ast.arguments) -> Iterator[tuple[str, ast.expr]]:
+    positional = arguments.posonlyargs + arguments.args
+    parameters = positional[len(positional) - len(arguments.defaults) :] + arguments.kwonlyargs
+    for param, default in zip(parameters, chain(arguments.defaults, arguments.kw_defaults), strict=True):
         if default is not None:
-            self.visit(default)
+            yield param.arg, default
+
+
+def _visit_callable_defaults(self: ast.NodeVisitor, node: ast.Lambda | ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+    for _, default in _parameter_defaults(node.args):
+        self.visit(default)
 
 
 def _selected_expression(expr: ast.expr) -> ast.expr:
@@ -680,16 +689,17 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._apply_binding(name, live, scope_index=-1, container_identity=container_identity)
 
         if call is not None and evaluated.arguments is not None:
-            if self.peer_uses:
-                parameters = (arguments.posonlyargs + arguments.args)[positional_offset:]
-                for param, value in zip(parameters, call.args, strict=False):
-                    if isinstance(value, ast.Starred):
-                        break
-                    if param.arg in bindings.reads:
-                        self.peer_uses.aliases.add((value, param.arg, False))
-                for keyword in call.keywords:
-                    if keyword.arg and keyword.arg in bindings.reads:
-                        self.peer_uses.aliases.add((keyword.value, keyword.arg, False))
+            if self.peer_uses and self._reserve_index_work(len(default_bindings) + len(evaluated.sources)):
+                # Select defaults only for omitted arguments, after unpacking.
+                supplied, keywords = evaluated.arguments
+                parameters = arguments.posonlyargs + arguments.args
+                selected: dict[str, ast.AST | None] = dict(_parameter_defaults(arguments))
+                for index, param in enumerate(parameters[: positional_offset + len(supplied)], -positional_offset):
+                    selected[param.arg] = evaluated.sources.get(index)
+                selected.update((name, evaluated.sources.get(name)) for name in keywords)
+                for name, source in selected.items():
+                    if source is not None and name in bindings.reads:
+                        self.peer_uses.aliases.add((source, name, False))
             self._bind_call_arguments(
                 arguments, *evaluated.arguments, evaluated.references, positional_offset=positional_offset
             )
@@ -3551,9 +3561,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return None
 
     @staticmethod
-    def _peer_property(field: str, is_class: bool) -> PeerFactory | PeerProperty:
+    def _peer_property(field: str, is_class: bool) -> PeerFactory | PeerAttribute:
         # A returned class still needs construction before a field read.
-        prop = PeerProperty(field)
+        prop = PeerAttribute(field)
         return PeerFactory(prop) if is_class else prop
 
     def _factory_getters(self, value: ast.expr) -> tuple[PeerFactory, ...]:
@@ -3572,17 +3582,31 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             )
         return ()
 
-    def _missing_export(self, summary: _FunctionAliasSummary, risky: bool) -> Callable[[str], PeerRisk | None] | None:
+    def _peer_identity(
+        self, source: _BuiltinAliasBinding | ast.expr | None, dangerous: frozenset[str]
+    ) -> PeerBinding | None:
+        if isinstance(source, ast.expr):
+            builtin = self._resolve_builtin(source)
+            namespace = self._is_builtins_namespace(source)
+            helper = self._resolve_builtin_helper(source)
+        elif source:
+            builtin, namespace, helper = source[0], source[1], source[6]
+        else:
+            return None
+        if builtin:
+            return PeerRisk.CALLBACK
+        return dangerous if namespace else PEER_HELPERS.get(helper or "")
+
+    def _missing_export(
+        self, summary: _FunctionAliasSummary, risky: bool, dangerous: frozenset[str]
+    ) -> Callable[[str], PeerBinding | None] | None:
         # PEP 562 runs only on a missing attribute. Resolve simple name
         # dispatch against the final globals, retaining the function summary
         # for unproven branches. Never invoke code from the package.
-        def identity(callback: bool, helper: str | None) -> PeerRisk | None:
-            return PeerRisk.CALLBACK if callback else PEER_HELPERS.get(helper or "")
-
         defined = self.defined_names[0]
         fn = self.function_nodes.get(summary[2][0][0]) if len(summary[2]) == 1 else None
-        fallback = identity(risky, summary[1][6] if summary[1] else None)
-        keys: dict[str, PeerRisk | None] = {}
+        fallback = PeerRisk.CALLBACK if risky else self._peer_identity(summary[1], dangerous)
+        keys: dict[str, PeerBinding | None] = {}
         if (
             isinstance(fn, ast.FunctionDef)
             and not fn.decorator_list
@@ -3594,10 +3618,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 and len(params) == 1 + len(fn.args.defaults)
                 and not (fn.args.vararg or fn.args.kwarg or fn.args.kwonlyargs)
             ):
-                defaults = {
-                    param.arg: self._captured_defaults.get(value)
-                    for param, value in zip(params[1:], fn.args.defaults, strict=True)
-                }
+                defaults = {name: self._captured_defaults.get(value) for name, value in _parameter_defaults(fn.args)}
                 key: str | None
                 for stmt in fn.body:
                     match stmt:
@@ -3620,7 +3641,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                         target = None  # The requested attribute name is a string.
                     elif isinstance(value, ast.Name) and value.id in defaults:
                         saved = defaults[value.id]
-                        target = identity(bool(saved[0][0]), saved[0][6]) if saved else fallback
+                        target = self._peer_identity(saved[0], dangerous) if saved else fallback
                     elif (
                         isinstance(value, ast.Attribute)
                         and isinstance(value.value, ast.Name)
@@ -3631,9 +3652,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     elif isinstance(value, ast.Name) or (
                         isinstance(value, ast.Attribute) and isinstance(value.value, ast.Name)
                     ):
-                        helper = self._resolve_builtin_helper(value)
-                        target = identity(bool(self._resolve_builtin(value)), helper)
-                        if target is None and risky and helper not in _SCALAR_SHADOWS:
+                        target = self._peer_identity(value, dangerous)
+                        if target is None and risky and self._resolve_builtin_helper(value) not in _SCALAR_SHADOWS:
                             target = PeerRisk.CALLBACK
                     else:
                         break
@@ -3644,6 +3664,25 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if fallback or any(keys.values()):
             return lambda name: None if name in defined else keys.get(name, fallback)
         return None
+
+    def _peer_defaults(self, fid: str, dangerous: frozenset[str]) -> Iterator[PeerAttribute]:
+        if not (fn := self.function_nodes.get(fid)):
+            return
+        args = fn.args
+        size = len(args.defaults)
+        if not (size or args.kw_defaults) or not self._reserve_index_work(
+            len(args.args) + len(args.posonlyargs) + len(args.kwonlyargs)
+        ):
+            return
+        for i, (name, expr) in enumerate(_parameter_defaults(args)):
+            saved = self._captured_defaults.get(expr)
+            if saved and (value := self._peer_identity(saved[0], dangerous)):
+                # Reading a default alone does not invoke it.
+                if value is PeerRisk.CALLBACK:
+                    value = PeerRisk.RETURNED
+                field = "__defaults__" if i < size else "__kwdefaults__"
+                for key in (str(i), str(i - size)) if i < size else (name,):
+                    yield PeerAttribute(field, PeerAttribute(key, value))
 
     def peer_exports(self) -> Iterator[tuple[str, PeerExport]]:
         """Export only live bindings. A container can carry the same callback as a scalar."""
@@ -3662,8 +3701,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     continue
                 self.peer_uses.namespaces.add(self.peer_uses.function_globals)
                 yield name, self.peer_uses.function_globals
-                if self._builtin_getters and self._reserve_index_work(len(summary[2])):
+                if self._reserve_index_work(len(summary[2])):
                     for fid, _ in summary[2]:
+                        for default in self._peer_defaults(fid, dangerous):
+                            yield name, default
                         factories = self._peer_getters.get(fid)
                         if isinstance(factories, ast.expr):
                             factories = self._factory_getters(factories)
@@ -3675,7 +3716,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     returned = self.alias_scopes[0].get(source.id, source.id)
                 risky = returned in dangerous or bool(summary[1] and self._has_callback(summary[1][2]))
                 if name == "__getattr__":
-                    self.peer_uses.fallback = self._missing_export(summary, risky)
+                    self.peer_uses.fallback = self._missing_export(summary, risky, dangerous)
                 if risky:
                     yield name, PeerFactory()
             if name in markers:
@@ -5757,25 +5798,21 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._resolving_arguments.add(arguments)
         bindings: dict[str, _DefaultArgumentBinding | None] = {}
         try:
-            positional = arguments.posonlyargs + arguments.args
-            parameters = positional[len(positional) - len(arguments.defaults) :] + arguments.kwonlyargs
-            for param, default in zip(parameters, chain(arguments.defaults, arguments.kw_defaults), strict=True):
-                if default is None:
-                    continue
+            for name, default in _parameter_defaults(arguments):
                 if defining:
                     self.visit(default)
                 elif default in self._conflicting_defaults or default in self._captured_defaults:
-                    bindings[param.arg] = self._captured_defaults.get(default)
+                    bindings[name] = self._captured_defaults.get(default)
                     continue
                 binding = self._binding_from_expression(default)
                 identity = self._container_expression_identity(default)
-                bindings[param.arg] = binding, identity
+                bindings[name] = binding, identity
                 if defining:
                     self._capture_default(default, binding, identity)
                     if self.scope_kinds[-1] == "class" and not isinstance(default, ast.Constant):
                         saved = self._captured_defaults.get(default)
                         if saved is None or (saved[1] is None and not any(saved[0])):
-                            self._uncaptured_defaults.setdefault(arguments, set()).add(param.arg)
+                            self._uncaptured_defaults.setdefault(arguments, set()).add(name)
             return bindings
         finally:
             self._resolving_arguments.remove(arguments)
@@ -5784,7 +5821,11 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if default in self._conflicting_defaults:
             return
         tracked = self.scope_kinds[-1] == "class" or binding[0] or binding[6] in _PYTHON_BUILTIN_NAMES or binding[8]
-        scalar = tracked and identity is None and not (binding[2] or binding[3] or binding[5])
+        scalar = (
+            (tracked or (self.peer_uses and binding[1]))
+            and identity is None
+            and not (binding[2] or binding[3] or binding[5])
+        )
         previous = self._captured_defaults.pop(default, None)
         if previous is not None and (
             previous[1] != identity or (identity is None and not (scalar and previous[0] == binding))
@@ -6127,9 +6168,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._argument_contents[identity] = aliases, functions
         return aliases, functions
 
-    def _argument_binding(
-        self, node: ast.AST, references: dict[int | str, int], key: int | str
-    ) -> _BuiltinAliasBinding:
+    def _argument_binding(self, node: ast.AST, call: _CallBindings, key: int | str) -> _BuiltinAliasBinding:
+        if self.peer_uses and self._reserve_index_work(1):
+            call.sources[key] = node
+        references = call.references
         binding = self._binding_from_expression(node)
         while isinstance(node, ast.IfExp) and (truth := self._constant_truth(node.test)) is not None:
             node = node.body if truth else node.orelse
@@ -6141,8 +6183,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript, ast.List, ast.Tuple, ast.Dict, ast.BoolOp)):
             identity = self._container_expression_identity(node)
         else:
-            call = self._evaluated_calls[-1].get(node)
-            identity = call.return_identity if call is not None else None
+            saved = self._evaluated_calls[-1].get(node)
+            identity = saved.return_identity if saved is not None else None
         if identity is not None:
             if isinstance(node, (ast.List, ast.Tuple, ast.Dict)) and (
                 children := self._literal_argument_references(node)
@@ -6188,7 +6230,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         bindings: list[_BuiltinAliasBinding] = []
         # Synthetic decorator and callback calls reuse already visited expressions.
         call = self._evaluated_calls[-1].setdefault(node, _CallBindings({}))
-        references = call.references
         evaluate = hasattr(node, "lineno")
         remaining = iter(node.args)
         for argument in remaining:
@@ -6197,16 +6238,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 for element in argument.value.elts:
                     if evaluate:
                         self.visit(element)
-                    bindings.append(self._argument_binding(element, references, len(bindings)))
+                    bindings.append(self._argument_binding(element, call, len(bindings)))
                 continue
             if evaluate:
                 self.visit(argument)
             if not isinstance(argument, ast.Starred):
-                bindings.append(self._argument_binding(argument, references, len(bindings)))
+                bindings.append(self._argument_binding(argument, call, len(bindings)))
                 continue
             elements = self._literal_iterable_elements(argument.value)
             if elements is not None:
-                bindings.extend(self._argument_binding(element, references, len(bindings)) for element in elements)
+                bindings.extend(self._argument_binding(element, call, len(bindings)) for element in elements)
                 continue
             aliases = self._resolve_builtin_container(argument.value)
             functions = self._resolve_function_container(argument.value)
@@ -6231,7 +6272,6 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _expanded_keyword_bindings(self, node: ast.Call) -> dict[str, _BuiltinAliasBinding]:
         bindings: dict[str, _BuiltinAliasBinding] = {}
         call = self._evaluated_calls[-1].setdefault(node, _CallBindings({}))
-        references = call.references
         evaluate = hasattr(node, "lineno")
         for keyword in node.keywords:
             if keyword.arg is None and isinstance(keyword.value, ast.Dict):
@@ -6246,13 +6286,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     call.uncertain_unpack |= key is None or (key in bindings and key not in local_keys)
                     if key is not None:
                         local_keys.add(key)
-                        bindings[key] = self._argument_binding(value_node, references, key)
+                        bindings[key] = self._argument_binding(value_node, call, key)
                 continue
             if evaluate:
                 self.visit(keyword.value)
             if keyword.arg is not None:
                 call.uncertain_unpack |= keyword.arg in bindings
-                bindings[keyword.arg] = self._argument_binding(keyword.value, references, keyword.arg)
+                bindings[keyword.arg] = self._argument_binding(keyword.value, call, keyword.arg)
                 continue
             identity = (
                 self._lookup_container_identity(keyword.value.id) if isinstance(keyword.value, ast.Name) else None
@@ -8237,12 +8277,13 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             else:
                 needed.add(item)
         bindings: dict[ast.expr, _BuiltinAliasBinding] = {}
-        references: dict[int | str, int] = {}
+        captured = _CallBindings({})
+        references = captured.references
 
         def capture(item: ast.expr) -> None:
             self.visit(item)
             if item in needed:
-                bindings[item] = self._argument_binding(item, references, id(item))
+                bindings[item] = self._argument_binding(item, captured, id(item))
 
         previous = self._capture_callback_slot
         self._capture_callback_slot = capture if calls else previous
@@ -8297,7 +8338,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             call = ast.Call(func=callback, args=args, keywords=[])
             if key:
                 ast.copy_location(call, node)
-            self._evaluated_calls[-1][call] = _CallBindings(refs, (values, {}))
+            self._evaluated_calls[-1][call] = _CallBindings(refs, (values, {}), sources=dict(enumerate(args)))
             self._analyze_function_call(call, summary=summary, lazy=invoker in {"map", "filter"} and not consumed)
         return bool(calls)
 
@@ -9406,6 +9447,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if not uses:
             return
         keys = None if key is None else self._constant_strings(key)
+        if key is not None and not keys:
+            _, index = self._constant_container_key(key)
+            if isinstance(index, int) and index.bit_length() <= 32:
+                keys = {str(int(index))}
         if keys is not None and (not keys or not self._reserve_index_work(len(keys))):
             return
         builtins = None

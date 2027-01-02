@@ -58,11 +58,14 @@ class _Slot:
     when: dict[PeerRisk | str, list[tuple[_Slot, _Slot]]] = field(default_factory=lambda: defaultdict(list))
 
 
+PeerBinding = PeerRisk | frozenset[str]
+
+
 @dataclass(eq=False, slots=True)
 class _Wildcard:
     module: str
     waiting: list[_Slot] = field(default_factory=list)
-    lookup: Callable[[str], bool | PeerRisk | None] | None = None
+    lookup: Callable[[str], bool | PeerBinding | None] | None = None
 
 
 def _public(name: str) -> bool:
@@ -70,17 +73,18 @@ def _public(name: str) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
-class PeerProperty:
+class PeerAttribute:
     name: str
+    value: PeerBinding | PeerAttribute | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class PeerFactory:
-    result: PeerRisk | PeerProperty | PeerFactory = PeerRisk.RETURNED
+    result: PeerRisk | PeerAttribute | PeerFactory = PeerRisk.RETURNED
 
 
 # A function carries the slot of its defining namespace through reexports.
-PeerExport = frozenset[str] | PeerRisk | _Slot | PeerFactory | PeerProperty
+PeerExport = PeerBinding | _Slot | PeerFactory | PeerAttribute
 _Value = str | _Wildcard | PeerExport | tuple[_Slot, str, PeerExport]
 
 
@@ -90,7 +94,7 @@ class PeerUses:
 
     reads: set[str]
     star_filter: Callable[[str], bool] | None = _public
-    fallback: Callable[[str], PeerRisk | None] | None = None
+    fallback: Callable[[str], PeerBinding | None] | None = None
     replaced: ast.alias | None = None
     exposed_method: bool = False
     callback_reads: int = 0
@@ -292,7 +296,7 @@ class PackageImports:
                     continue
                 for name, projected in slot.attributes.items():
                     route = value.lookup(name)
-                    if isinstance(route, PeerRisk):
+                    if isinstance(route, (PeerRisk, frozenset)):
                         pending.append((projected, route))
                     elif route:
                         connect(symbol(value.module, name), projected)
@@ -316,8 +320,12 @@ class PackageImports:
                 if not reserve(len(slot.results)):
                     return matched
                 pending.extend((result, value.result) for result in slot.results)
-            elif isinstance(value, PeerProperty):
-                matched |= value.name in slot.attributes
+            elif isinstance(value, PeerAttribute):
+                if target := slot.attributes.get(value.name):
+                    if value.value is None:  # Reading a property invokes its getter.
+                        matched = True
+                    else:
+                        pending.append((target, value.value))
             elif isinstance(value, PeerRisk):
                 matched |= value in slot.risks
                 if value is PeerRisk.OBJECT and (lookup := slot.attributes.get("__getattribute__")):
