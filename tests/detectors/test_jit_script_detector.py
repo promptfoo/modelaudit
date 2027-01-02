@@ -10721,6 +10721,11 @@ class TestJITScriptDetector:
     def test_namespace_update_captures_values_before_later_writes(self, args: str) -> None:
         _assert_writer_callbacks(_GLOBAL_GETTER + f"cb=len;v=VALUE;globals().update({args});Box().child('0')")
 
+    @pytest.mark.parametrize("args", ["{'cb':OTHER},0", "cb=OTHER,**{'cb':OTHER}"])
+    def test_invalid_namespace_update_preserves_getter(self, args: str) -> None:
+        setup = _GLOBAL_GETTER.replace("eval", "VALUE")
+        _assert_writer_callbacks(setup + f"try:globals().update({args})\nfinally:Box().child('0')")
+
     def test_namespace_update_preserves_selected_receivers(self) -> None:
         source = _GLOBAL_GETTER + "cb=len;ns=globals();ns.update(cb=eval,x=(ns:={}))\nBox().child('0')"
         assert _analyze_aliases(source) == (set(), _UNRESOLVED_PROPERTY)
@@ -14145,6 +14150,8 @@ def test_early_return_publishes_writes_without_changing_the_continuation(branch:
     "program",
     [
         "def reset():global cb;cb=len\ntry:1/0;reset()\nfinally:",
+        *[f"cb=len\nfor i in [1]:\n if i:cb=VALUE;{end}\n cb=len\n" for end in ("break", "continue")],
+        *[f"try:{store}\nfinally:" for store in ("cb,x=[len]", "cb,x=[len,0,1]", "cb,*x,z=[len]")],
         "def change(flag):\n global cb\n match flag:\n  case 1:return\n cb=len\nchange(1)\n",
         "def change(flag):\n global cb\n while True:\n  if flag:break\n  else:cb=len;return\nchange(True)\n",
         *[
@@ -14452,3 +14459,54 @@ def test_loop_keeps_all_possible_writers(values: str) -> None:
         _GLOBAL_GETTER
         + f"def safe():pass\ndef change():global cb;cb=VALUE\ncb=len\nfor f in {values}:f()\nBox().child('0')"
     )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "match 1:\n case _ if (cb:=VALUE) and False:cb=OTHER\n case _:pass",
+        "match 1:\n case _ if (cb:=VALUE) and False:cb=OTHER",
+        "cb=VALUE\nmatch 1:\n case 2 if (cb:=OTHER) and False:pass\n case _:pass",
+        "other=OTHER\nfor i in (0,1):cb=other;other=VALUE",
+        "cb=len\nfor f in (len,VALUE):\n if f is VALUE:cb=f;break",
+        "cb=len\nfor f in (VALUE,len):\n if f is len:continue\n cb=f",
+        "other=OTHER;steps=[0,1]\nfor i in steps:cb=other;other=VALUE",
+        "other=VALUE;steps=[0]\nfor i in steps:cb=other;other=OTHER",
+        "other=OTHER\nfor i in range(2):\n for cb in (other,):other=VALUE",
+        "other=third=OTHER\nfor i in [0,1,2]:cb=other;other=third;third=VALUE",
+    ],
+)
+def test_getter_reads_effects_carried_between_paths(body: str) -> None:
+    _assert_writer_callbacks(_GLOBAL_GETTER + f"cb=OTHER\n{body}\nBox().child('0')")
+
+
+def test_unknown_loop_length_preserves_incomplete_callback_flow() -> None:
+    source = _GLOBAL_GETTER + "cb=other=len\nfor i in steps:cb=other;other=VALUE\nBox().child('0')"
+    for program, calls in _callback_variants(source):
+        assert _analyze_aliases(program) == (set(), {"jit_inferred_alias_write"} if calls else set())
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        *["q=[[VALUE]]\n" + _box_getter("q[0][0]") + f"q{op}" for op in ("+=(q:=[[OTHER]])", "*=(q:=2)")],
+        *[
+            "q=[eval]\n" + _box_getter("q[0]") + f"q[0]=OTHER;{write}(q,0,VALUE)"
+            for write in ("from operator import setitem;setitem", "import operator as op;put=op.setitem;op=None;put")
+        ],
+    ],
+)
+def test_getter_observes_the_selected_container_after_a_write(setup: str) -> None:
+    source = setup + ";Box().child('0')"
+    for program, calls in _callback_variants(source):
+        assert _analyze_aliases(program)[0] == calls
+        findings = JITScriptDetector().scan_model(program.encode(), "pytorch", "archive/code/model.py")
+        assert {f.builtin for f in findings if f.builtin} == calls
+    benign = source.replace("VALUE", "len").replace("OTHER", "len").replace("eval", "len")
+    assert _analyze_aliases(benign) == (set(), set())
+
+
+@pytest.mark.parametrize("write", ["op.setitem", "from operator import setitem;setitem"])
+def test_replaced_operator_cannot_reset_the_callback(write: str) -> None:
+    setup = "import operator as op;alias=op;alias.setitem=lambda *args:None;q=[VALUE];"
+    _assert_writer_callbacks(setup + f"{write}(q,0,len);q[0]('0')", limits={"jit_inferred_alias_write"})
