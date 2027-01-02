@@ -18,7 +18,6 @@ if TYPE_CHECKING:
 
 class PeerRisk(Enum):
     CALLBACK = auto()
-    FACTORY = auto()
     RETURNED = auto()
     LOOKUP = auto()
     OBJECT = auto()
@@ -51,6 +50,7 @@ class _Slot:
     # Strings name peer modules. Frozen sets describe the builtin namespace.
     reader: _Slot | None = None
     values: set[_Value] = field(default_factory=set)
+    results: set[_Slot] = field(default_factory=set)
     copies: set[_Slot] = field(default_factory=set)
     attributes: dict[str, _Slot] = field(default_factory=dict)
     risks: set[PeerRisk] = field(default_factory=set)
@@ -60,7 +60,7 @@ class _Slot:
 
 @dataclass(eq=False, slots=True)
 class _Wildcard:
-    module: str
+    module: str | None
     waiting: list[_Slot] = field(default_factory=list)
     accepts: Callable[[str], bool] | None = None
 
@@ -69,8 +69,18 @@ def _public(name: str) -> bool:
     return not name.startswith("_")
 
 
+@dataclass(frozen=True, slots=True)
+class PeerProperty:
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
+class PeerFactory:
+    result: PeerRisk | PeerProperty = PeerRisk.RETURNED
+
+
 # A function carries the slot of its defining namespace through reexports.
-PeerExport = frozenset[str] | PeerRisk | _Slot
+PeerExport = frozenset[str] | PeerRisk | _Slot | PeerFactory | PeerProperty
 _Value = str | _Wildcard | PeerExport | tuple[_Slot, str, PeerExport]
 
 
@@ -80,6 +90,7 @@ class PeerUses:
 
     reads: set[str]
     star_filter: Callable[[str], bool] | None = _public
+    fallback: Callable[[str], bool] | None = None
     replaced: ast.alias | None = None
     exposed_method: bool = False
     callback_reads: int = 0
@@ -167,6 +178,10 @@ class PackageImports:
             parent, _, name = child.rpartition(".")
             pending.append((symbol(parent, name), child))
             child = parent
+        if uses.fallback:
+            # Module __getattr__ provides missing attributes, including ones
+            # requested by a peer scanned before the defining module.
+            pending.append((self._modules[root, absolute], _Wildcard(None, accepts=uses.fallback)))
         for name, export in exports:
             pending.append((symbol(absolute, name), export))
             if export is uses.function_globals:
@@ -192,14 +207,9 @@ class PackageImports:
                             case ast.Import(names=[alias]) | ast.ImportFrom(names=[alias]):
                                 unread.add(alias)
         importer = self._loads[root, absolute]
-        callback = _Slot(values={PeerRisk.RETURNED})
         for stmt, exported in nodes:
-            if isinstance(stmt, ast.Call):
-                callee = uses.slot(stmt.func)
-                # Only the result of calling a factory is a dangerous callback.
-                callee.when[PeerRisk.FACTORY].append((callback, uses.slot(stmt)))
-                if uses.exposed_method:
-                    callee.risks.add(PeerRisk.PROPERTY)
+            if uses.exposed_method and isinstance(stmt, ast.Call):
+                uses.slot(stmt.func).risks.add(PeerRisk.PROPERTY)
             elif uses.exposed_method and isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 for decorator in stmt.decorator_list:
                     uses.slot(decorator).risks.add(PeerRisk.PROPERTY)
@@ -281,7 +291,10 @@ class PackageImports:
                     continue
                 for name, projected in slot.attributes.items():
                     if value.accepts(name):
-                        connect(symbol(value.module, name), projected)
+                        if value.module is None:
+                            pending.append((projected, PeerRisk.CALLBACK))
+                        else:
+                            connect(symbol(value.module, name), projected)
                 slot.values.add(value)
                 continue
             slot.values.add(value)
@@ -298,7 +311,13 @@ class PackageImports:
             if isinstance(value, (PeerRisk, str)):
                 for source, destination in slot.when.pop(value, ()):
                     connect(source, destination)
-            if isinstance(value, PeerRisk):
+            if isinstance(value, PeerFactory):
+                if not reserve(len(slot.results)):
+                    return matched
+                pending.extend((result, value.result) for result in slot.results)
+            elif isinstance(value, PeerProperty):
+                matched |= value.name in slot.attributes
+            elif isinstance(value, PeerRisk):
                 matched |= value in slot.risks
                 if value is PeerRisk.OBJECT and (lookup := slot.attributes.get("__getattribute__")):
                     pending.append((lookup, PeerRisk.LOOKUP))
