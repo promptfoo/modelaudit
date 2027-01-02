@@ -14435,6 +14435,50 @@ def test_getter_reads_effects_carried_between_paths(body: str) -> None:
     _assert_writer_callbacks(_GLOBAL_GETTER + f"cb=OTHER\n{body}\nBox().child('0')")
 
 
+@pytest.mark.parametrize(
+    ("subject", "pattern", "capture"),
+    [
+        ("q", "r", "r"),
+        ("[q]", "[r]", "r"),
+        ("[0,q]", "[_,*tail]", "tail[0]"),
+        ("{'slot':[q]}", "{'slot':[r]}", "r"),
+        ("{'slot':q}", "{**rest}", "rest['slot']"),
+    ],
+)
+def test_match_capture_keeps_live_child(subject: str, pattern: str, capture: str) -> None:
+    setup = "q=[eval]\n" + _box_getter("q[0]") + "q[0]=OTHER\n"
+    _assert_writer_callbacks(setup + f"match {subject}:\n case {pattern}:{capture}[0]=VALUE\nBox().child('0')")
+
+
+def test_failed_guard_can_change_later_match_shape() -> None:
+    source = (
+        "q=[[VALUE]];orig=q[0]\nmatch q:\n case r if q.append([len]) and False:pass\n case [r]:r[0]=len\norig[0]('1')"
+    )
+    for program, calls in _callback_variants(source):
+        assert _analyze_aliases(program)[0] == calls
+
+
+@pytest.mark.parametrize("branch", ["True", "False", "int(1)"])
+def test_shared_mutable_return_preserves_identity(branch: str) -> None:
+    setup = "q={'x':eval}\n" + _box_getter("q['x']") + "q['x']=OTHER\n"
+    choose = "def choose(flag):\n if flag:return q\n return q\n"
+    _assert_writer_callbacks(setup + choose + f"r=choose({branch});r['x']=VALUE;Box().child('0')")
+
+
+def test_distinct_mutable_returns_cannot_prove_a_clean_getter() -> None:
+    setup = "q={'x':eval}\n" + _box_getter("q['x']") + "q['x']=len\n"
+    choose = "def choose(flag):\n if flag:return q\n return {'x':len}\n"
+    assert _analyze_aliases(setup + choose + "r=choose(True);r['x']=eval;Box().child('0')")[1] == {
+        "jit_sequence_work_limit"
+    }
+
+
+@pytest.mark.parametrize(("method", "call"), [("__bool__", "bool(c)"), ("__len__", "bool(c)"), ("__len__", "len(c)")])
+def test_builtin_protocol_publishes_receiver_write(method: str, call: str) -> None:
+    source = f"class C:\n def {method}(self):self.cb=VALUE;return True\nc=C();c.cb=eval\n"
+    _assert_writer_callbacks(source + _box_getter("c.cb") + f"c.cb=len;{call};Box().child('0')")
+
+
 def test_unknown_loop_length_preserves_incomplete_callback_flow() -> None:
     source = _GLOBAL_GETTER + "cb=other=len\nfor i in steps:cb=other;other=VALUE\nBox().child('0')"
     for program, calls in _callback_variants(source):
@@ -14455,6 +14499,13 @@ def test_unknown_loop_length_preserves_incomplete_callback_flow() -> None:
                 "child=operator.getitem(q,0)",
                 "get=operator.getitem;child=get(q,0)",
                 "child=operator.getitem(*(q,0))",
+                "child=next(iter(q))",
+                "it=iter;take=next;child=take(it(q),None)",
+                "child=iter(q).__next__()",
+                "child=next(reversed([[],q[0]]))",
+                "child=next(reversed(q),None)",
+                "child=next(iter([q[0],[]]))",
+                "saved=q;child=next(iter(q),(q:=[[OTHER]]));q=saved",
             )
         ],
     ],
