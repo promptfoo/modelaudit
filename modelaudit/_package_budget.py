@@ -106,8 +106,8 @@ class PeerUses:
     aliases: set[tuple[ast.AST, str, bool]] = field(default_factory=set)
 
     def slot(self, node: ast.AST | str) -> _Slot:
-        if isinstance(node, ast.NamedExpr):
-            node = node.target
+        while isinstance(node, (ast.NamedExpr, ast.Await)):
+            node = node.target if isinstance(node, ast.NamedExpr) else node.value
         return self.slots[node.id if isinstance(node, ast.Name) else node]
 
     def project(

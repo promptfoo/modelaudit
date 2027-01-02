@@ -5029,6 +5029,15 @@ def _saved_factory(getter: str, change: str) -> str:
             "import builtins;from .entry0 import getattr; (lambda g:g(builtins,'eval')('1'))(getattr)",
         ),
         (
+            "async def get():return eval",
+            "import asyncio;from .entry0 import get\nasync def run():await get()\nasyncio.run(run())",
+        ),
+        (
+            "from builtins import getattr",
+            "import builtins;from .entry0 import getattr\ndef f():\n def getattr(*a):return len\n return getattr\n"
+            "f()(builtins,'eval')('1')",
+        ),
+        (
             "from builtins import map, sorted",
             "from .entry0 import map, sorted; list(map(str,[eval])); sorted([eval],key=id)",
         ),
@@ -5208,6 +5217,15 @@ def _peer_lookup(helper: str, lookup: str, binding: str = "pass") -> str:
         ),
         ("def __getattr__(name):return CB", "from . import src; src.cb('1+1')"),
         ("def get():return CB", "from .src import get; answer=get()('1+1')"),
+        (
+            "async def get():return CB",
+            "import asyncio;from .src import get\nasync def run():cb=await get();return cb('1+1')\nasyncio.run(run())",
+        ),
+        (
+            "from builtins import getattr",
+            "import builtins;from .src import getattr\nclass C:\n def run(self):\n  def f():return getattr\n"
+            "  return f()(builtins,'CB')('1+1')\nC().run()",
+        ),
         ("def get():yield CB", "from .src import get; next(get())('1+1')"),
         ("def get():yield from (CB,)", "from .src import get; f=get().__next__(); f('1')"),
         ("def get():yield CB", "from .src import get\nfor f in get(): f('1')"),
