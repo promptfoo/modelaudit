@@ -276,10 +276,8 @@ class _ScopeBindings(ast.NodeVisitor):
         self.local_names: set[str] = set()
         self.global_names: set[str] = set()
         self.nonlocal_names: set[str] = set()
-        # Loop replay only treats explicit stores, deletions and definitions as rebindings.
-        self.stores: set[str] = set()
         self.yields = False
-        self.has_break = False
+        self.exits: set[ast.stmt] = set()
         self.reads: set[str] = set()
         for node in nodes:
             self.visit(node)
@@ -291,29 +289,29 @@ class _ScopeBindings(ast.NodeVisitor):
 
     visit_YieldFrom = visit_Yield
 
-    def visit_Break(self, node: ast.Break) -> None:
-        self.has_break = True
+    def visit_Break(self, node: ast.Break | ast.Continue | ast.Raise | ast.Return) -> None:
+        self.exits.add(node)
+        self.generic_visit(node)
+
+    visit_Continue = visit_Return = visit_Raise = visit_Break
 
     def visit_For(self, node: ast.For | ast.AsyncFor | ast.While) -> None:
-        # Nested loops can rebind our target, but their breaks belong to them.
-        outer_break = self.has_break
+        # Break and continue affect only the innermost loop.
+        outer, self.exits = self.exits, set()
         self.generic_visit(node)
-        self.has_break = outer_break
+        outer.update(stmt for stmt in self.exits if isinstance(stmt, (ast.Raise, ast.Return)))
+        self.exits = outer
 
     visit_AsyncFor = visit_While = visit_For
 
-    def _store(self, name: str) -> None:
-        self.local_names.add(name)
-        self.stores.add(name)
-
     def visit_Name(self, node: ast.Name) -> None:
         if isinstance(node.ctx, (ast.Store, ast.Del)):
-            self._store(node.id)
+            self.local_names.add(node.id)
         else:
             self.reads.add(node.id)
 
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        self._store(node.name)
+        self.local_names.add(node.name)
         for decorator in node.decorator_list:
             self.visit(decorator)
         for _name, annotation in _function_annotations(node):
@@ -323,7 +321,7 @@ class _ScopeBindings(ast.NodeVisitor):
     visit_AsyncFunctionDef = visit_FunctionDef
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        self._store(node.name)
+        self.local_names.add(node.name)
         for base in node.bases:
             self.visit(base)
         for keyword in node.keywords:
@@ -396,6 +394,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     # Store import identities with scoped aliases so branch snapshots preserve them.
     _FUNCTOOLS_MODULE_MARKER = "__modelaudit_functools_module__:"
     _FUNCTOOLS_PARTIAL_MARKER = "__modelaudit_functools_partial__:"
+    _OPERATOR_HELPERS = frozenset({"attrgetter", "getitem", "methodcaller", "setitem"})
     _OPERATOR_MODULE_MARKER = "__modelaudit_operator_module__:"
     _OPERATOR_HELPER_MARKER = "__modelaudit_operator_helper__:"
     _CONSTANT_STRING_MARKER = "__modelaudit_constant_string__:"
@@ -822,6 +821,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             marker_prefix = self._operator_helper_marker_prefix(node.id)
             for index in self._visible_scope_indexes(node.id):
                 aliases = self.builtins_module_aliases[index]
+                if self._OPERATOR_MODULE_MARKER + node.id in aliases:
+                    return "operator"
                 if marker_prefix + "globals()" in aliases:
                     if (
                         f"<namespace:{node.id}>" in self.defined_names[index]
@@ -844,10 +845,14 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 return f"{owner}.__getitem__"
         if (
             isinstance(node, ast.Attribute)
-            and node.attr in {"attrgetter", "getitem", "methodcaller"}
+            and node.attr in self._OPERATOR_HELPERS
             and isinstance(node.value, ast.Name)
-            and self._has_binding_marker(node.value.id, self._OPERATOR_MODULE_MARKER)
+            and self._resolve_operator_helper(node.value) == "operator"
+            and not self._lookup_attribute_alias(node)[0]
         ):
+            if f"operator.{node.attr}" in self._uncertain_descriptors:
+                self._mark_incomplete(_INFERRED_WRITE_REASON)
+                return None
             return node.attr
         return None
 
@@ -1761,6 +1766,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 identity in self.mutable_sequence_identities
                 or identity in self.mutable_mapping_identities
                 or identity in self._literal_children
+                or (isinstance(node, ast.Name) and self._sequence_expression_length(node) is not None)
             ):
                 if not self._track_nested_write(identity):
                     return node
@@ -3467,6 +3473,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             (len(key) == 2 and self._is_builtins_module_name(key[0])) or key[-2:] == ("__self__", key[-1])
         ):
             self._uncertain_descriptors.add(key[-1])
+        if len(key) == 2 and key[1] == "setitem":
+            owner = ast.Name(id=key[0], ctx=ast.Load())
+            if self._resolve_operator_helper(owner) == "operator":
+                self._uncertain_descriptors.add("operator.setitem")
         self.attribute_alias_scopes[scope_index][key] = builtin
         synthetic_name = self._attribute_container_name(key)
         self.container_alias_scopes[scope_index][synthetic_name] = (
@@ -4530,11 +4540,15 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self.builtins_module_aliases = [
             set().union(*(v.modules[i] for v in variants)) for i in range(len(original.modules))
         ]
-        if self._descriptor_getters:
-            for scope, markers in enumerate(self.builtins_module_aliases):
-                for variant in variants:
-                    if any("\0property:" in marker for marker in markers - variant.modules[scope]):
+        for scope, markers in enumerate(self.builtins_module_aliases):
+            for variant in variants:
+                for marker in markers - variant.modules[scope]:
+                    if self._descriptor_getters and "\0property:" in marker:
                         self._uncertain_descriptors.add("property")
+                    if marker.startswith(self._OPERATOR_MODULE_MARKER) or (
+                        marker.startswith(self._OPERATOR_HELPER_MARKER) and marker.endswith(("\0setitem", "\0operator"))
+                    ):
+                        self._uncertain_descriptors.add("setitem")
         self.defined_names = [set.intersection(*(v.defined[i] for v in variants)) for i in range(len(original.defined))]
         self.container_alias_scopes = _merge_scopes(
             original.containers,
@@ -4919,7 +4933,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 )
                 if node.module == "functools" and alias.name == "partial":
                     self.builtins_module_aliases[-1].add(f"{self._FUNCTOOLS_PARTIAL_MARKER}{local_name}")
-                if node.module == "operator" and alias.name in {"attrgetter", "getitem", "methodcaller"}:
+                if node.module == "operator" and alias.name in self._OPERATOR_HELPERS:
+                    if f"operator.{alias.name}" in self._uncertain_descriptors:
+                        self._mark_incomplete(_INFERRED_WRITE_REASON)
+                        continue
                     self.builtins_module_aliases[-1].add(
                         f"{self._operator_helper_marker_prefix(local_name)}{alias.name}"
                     )
@@ -4980,10 +4997,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if container_identity in self.mutable_sequence_identities:
                 self._report_work_limit()
             return False
-        bindings = self._sequence_slots(
-            self._lookup_container_alias(target.id),
-            self._lookup_container_functions(target.id),
-        )
+        aliases = self._lookup_container_alias(target.id)
+        bindings = self._sequence_slots(aliases, self._lookup_container_functions(target.id))
         length = bindings.length
         children = self._child_ids(container_identity)
         added = self._child_ids(self._container_expression_identity(value), read=True)
@@ -5000,6 +5015,27 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._write_augmented_sequence(target, container_identity, sequence_binding[2], sequence_binding[3], parts)
         return True
 
+    def _repeat_sequence(self, target: ast.expr, value: ast.expr) -> bool:
+        if not isinstance(target, ast.Name):
+            return False
+        identity = self._mutation_identity(target.id, list_only=False)
+        current = self._lookup_container_alias(target.id)
+        length = self._sequence_container_length(current)
+        if identity is None or (identity not in self.mutable_sequence_identities and length is None):
+            return False
+        known, count = self._constant_container_key(value)
+        if not known or not isinstance(count, int):
+            self._report_work_limit()
+            return False
+        aliases = self._repeat_sequence_container(current, count)
+        functions = self._repeat_sequence_container(self._lookup_container_functions(target.id), count)
+        # Keep known callbacks if expansion hit the analysis limit.
+        if aliases or functions or isinstance(aliases, _UntrackedSequence):
+            children = self._child_ids(identity)
+            parts = [(children, range(length), max(count, 0))] if children and length is not None else []
+            self._write_augmented_sequence(target, identity, aliases, functions, parts)
+        return True
+
     def _write_augmented_sequence(
         self,
         target: ast.Name,
@@ -5013,71 +5049,44 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 self._reposition_children(identity, parts)
         else:
             # Tuple operators rebind only the target.
-            self._bind_target(
-                target,
-                self._sequence_contents(aliases, functions),
-                container_identity=self._indexed_identity(parts),
-            )
+            binding = self._sequence_contents(aliases, functions)
+            self._bind_target(target, binding, container_identity=self._indexed_identity(parts))
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
         destination = node.target
         if isinstance(destination, ast.Subscript):
             destination = self._subscript_destination(destination)
+            if isinstance(destination.slice, ast.Slice):
+                self.visit(node.value)
+                if self._container_expression_identity(destination.value) in self.mutable_sequence_identities:
+                    self._report_work_limit()
+                return
         elif isinstance(destination, ast.Attribute):
             self.visit(destination.value)
             if getter := self._property_summary(destination):
                 self._analyze_function_call(ast.Call(func=destination, args=[], keywords=[]), summary=getter)
             if self._property_accessors:
                 self._capture_callable(destination, destination)
-        if isinstance(node.op, ast.BitOr):
-            receiver = self._named_list(destination, capture=True)
-            if self._container_expression_identity(receiver) in self.mutable_mapping_identities:
-                # |= selects the object before evaluating updates, then assigns
-                # that same object back even if the RHS replaced its slot.
-                self._visit_mapping_argument(node.value)
-                receiver = self._named_list(receiver)
-                self._bind_container_call(
-                    ast.Call(
-                        func=ast.Attribute(value=receiver, attr="update", ctx=ast.Load()),
-                        args=[node.value],
-                        keywords=[],
-                    )
-                )
-                if receiver is not destination:
-                    self._assign_value(destination, self._assignment_value(receiver), -1)
-                return
-        self.visit(node.value)
-        if isinstance(destination, ast.Subscript) and isinstance(destination.slice, ast.Slice):
-            if self._container_expression_identity(destination.value) in self.mutable_sequence_identities:
-                self._report_work_limit()
-            return
-        target = self._named_list(destination)
-        if isinstance(node.op, ast.Add) and self._extend_sequence(target, node.value):
-            return
-        if (
-            isinstance(node.op, ast.Mult)
-            and isinstance(target, ast.Name)
-            and (identity := self._mutation_identity(target.id, list_only=False)) is not None
-            and (
-                identity in self.mutable_sequence_identities
-                or self._sequence_container_length(self._lookup_container_alias(target.id)) is not None
-            )
+
+        # Augmented assignment loads before the RHS, then stores back even
+        # if evaluating the RHS rebound the destination.
+        receiver = self._named_list(destination, capture=True)
+        loaded = self._container_expression_identity(receiver)
+        mapping = isinstance(node.op, ast.BitOr) and loaded in self.mutable_mapping_identities
+        visit_rhs = self._visit_mapping_argument if mapping else self.visit
+        visit_rhs(node.value)
+        target = self._named_list(receiver)
+        if mapping:
+            update = ast.Attribute(value=target, attr="update", ctx=ast.Load())
+            self._bind_container_call(ast.Call(func=update, args=[node.value], keywords=[]))
+        elif (loaded is None and self._container_expression_identity(target) is not None) or not (
+            (isinstance(node.op, ast.Add) and self._extend_sequence(target, node.value))
+            or (isinstance(node.op, ast.Mult) and self._repeat_sequence(target, node.value))
         ):
-            known, count = self._constant_container_key(node.value)
-            if known and isinstance(count, int):
-                aliases = self._repeat_sequence_container(self._lookup_container_alias(target.id), count)
-                functions = self._repeat_sequence_container(self._lookup_container_functions(target.id), count)
-                # Keep known callbacks if expansion hit the analysis limit.
-                if aliases or functions or isinstance(aliases, _UntrackedSequence):
-                    children = self._child_ids(identity)
-                    length = (
-                        self._sequence_container_length(self._lookup_container_alias(target.id)) if children else None
-                    )
-                    parts = [(children, range(length), max(count, 0))] if length is not None else []
-                    self._write_augmented_sequence(target, identity, aliases, functions, parts)
-                return
-            self._report_work_limit()
-        self._bind_target(target, None, receiver_visited=True)
+            self._bind_target(target, None, receiver_visited=True)
+            return
+        if target is not destination:
+            self._assign_value(destination, self._assignment_value(target), -1)
 
     def _capture_callable(self, node: ast.expr, value: ast.expr) -> None:
         # Later operands and arguments may rebind the selected name.
@@ -6322,6 +6331,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if self._sequence_branch and test in self._sequence_conditions:
             # Repeated calls can take different branches at the same site.
             self._report_work_limit()
+        if isinstance(test, ast.BoolOp):
+            last = self._constant_truth(test.values[-1])
+            if last is isinstance(test.op, ast.Or):
+                return last  # Both short-circuiting and reaching the last operand agree.
         if isinstance(test, ast.NamedExpr):
             value = test.value
             if isinstance(value, (ast.List, ast.Tuple)) or (isinstance(value, ast.Dict) and None not in value.keys):
@@ -6565,57 +6578,90 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             if name is not None:
                 self._bind_name(name, None)
 
-    def _bind_match_pattern(self, pattern: ast.pattern, subject: ast.AST) -> None:
-        self._bind_match_pattern_from_aliases(
-            pattern,
-            self._resolve_builtin(subject),
-            self._resolve_builtin_container(subject),
-            builtins_module=self._is_builtins_namespace(subject),
-        )
-
     def visit_Match(self, node: ast.Match) -> ast.stmt | None:
         self.visit(node.subject)
-        original = self._snapshot_alias_state()
+        subject = self._binding_from_expression(node.subject)
+        pending = original = self._snapshot_alias_state()
         paths: list[tuple[_BuiltinAliasState, ast.stmt | None]] = []
         for case in node.cases:
-            self._restore_alias_state(original)
-            self.visit(case.pattern)
-            self._bind_match_pattern(case.pattern, node.subject)
-            guard_truth: bool | None = True
-            if case.guard is not None:
-                self.visit(case.guard)
-                guard_truth = self._constant_truth(case.guard)
-                if guard_truth is False:
+            self._restore_alias_state(pending)
+            pattern = case.pattern
+            matched = isinstance(pattern, ast.MatchAs) and pattern.pattern is None
+            if (
+                isinstance(node.subject, ast.Constant)
+                and isinstance(pattern, ast.MatchValue)
+                and isinstance(pattern.value, ast.Constant)
+            ):
+                if node.subject.value != pattern.value.value:
+                    continue
+                matched = True
+            self.visit(pattern)
+            self._bind_match_pattern_from_aliases(pattern, subject[0], subject[2], builtins_module=subject[1])
+            guard = self._visit_condition(case.guard) if case.guard else True
+            if guard is not True:
+                if not self._reserve_index_work(self._alias_state().size()):
+                    break
+                # A failed guard keeps its writes. A failed pattern skips the guard.
+                pending = self._snapshot_alias_state() if matched else self._optional_effects(pending)
+                if guard is False:
                     continue
             terminal = self._visit_statements(case.body)
-            if terminal is not None and not self._reserve_index_work(self._alias_state().size()):
+            if not self._reserve_index_work(self._alias_state().size()):
                 break
             paths.append((self._snapshot_alias_state(), terminal))
-            if guard_truth and isinstance(case.pattern, ast.MatchAs) and case.pattern.pattern is None:
+            if matched and guard:
                 break
         else:
-            paths.append((original, None))
+            paths.append((pending, None))
         return self._join_paths(node, original, paths)
 
-    def _refine_known_loop_exit_target(
-        self, node: ast.For | ast.AsyncFor, terminal: ast.stmt | None, bindings: _ScopeBindings
-    ) -> None:
-        if any(
-            isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store) and item.id in bindings.stores
-            for item in ast.walk(node.target)
-        ):
-            return
-        elements = self._literal_iterable_elements(node.iter)
-        if not elements or not isinstance(node.iter, (ast.List, ast.Tuple)):
-            return
-        if isinstance(terminal, ast.Break) or not bindings.has_break:
-            value = elements[0] if isinstance(terminal, ast.Break) else elements[-1]
-            self._bind_targets_from_value((node.target,), value)
-
     def _visit_loop(self, node: ast.For | ast.AsyncFor | ast.While) -> ast.stmt | None:
+        bindings = _ScopeBindings(node.body)
         if isinstance(node, ast.While):
             truth = self._visit_condition(node.test)
         else:
+            items = self._literal_iterable_elements(node.iter) if isinstance(node.iter, (ast.List, ast.Tuple)) else None
+            width = len(items) if items is not None else self._primitive_iterable_length(node.iter)
+            # A named list has a stable length only while the body cannot mutate it.
+            if isinstance(node.iter, ast.Name) and not any(map(self._statement_may_raise_before_completion, node.body)):
+                width = self._sequence_expression_length(node.iter)
+            # A conditional exit may select different iterations on each path.
+            if (width or 0) > 1 and bindings.exits.difference(node.body):
+                width = None
+            if (
+                width is not None
+                and isinstance(node, ast.For)
+                and isinstance(node.target, (ast.Name, ast.Tuple, ast.List))
+                and self._reserve_index_work(width * (self._alias_state().size() + sum(1 for _ in ast.walk(node))))
+            ):
+                # Freeze the iterable before any iteration changes a later binding.
+                self._visit_mapping_argument(node.iter)
+                if items is None:
+                    items = [
+                        ast.Subscript(value=node.iter, slice=ast.Constant(value=i), ctx=ast.Load())
+                        if isinstance(node.iter, ast.Name)
+                        else ast.Constant(value=None)
+                        for i in range(width)
+                    ]
+                values = [
+                    [
+                        (target, self._assignment_value(expr))
+                        for target, expr in self._assignment_items(node.target, item)
+                    ]
+                    for item in items
+                ]
+                for row in values:
+                    self._evaluated_callables[-1].clear()
+                    for target, value in row:
+                        if isinstance(target, ast.Raise):
+                            return target
+                        self._assign_value(target, value, -1)
+                    end = self._visit_statements(node.body)
+                    if isinstance(end, ast.Break):
+                        return None
+                    if isinstance(end, (ast.Raise, ast.Return)):
+                        return end
+                return self._visit_statements(node.orelse)
             self.visit(node.iter)
             truth = self._constant_iterable_truth(node.iter)
         if truth is False:
@@ -6625,14 +6671,18 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if not isinstance(node, ast.While):
             self._bind_loop_target_from_iterable(node.target, node.iter)
         terminal = self._visit_statements(node.body)
-        bindings = None if isinstance(terminal, (ast.Return, ast.Raise)) else _ScopeBindings(node.body)
-        if bindings and not isinstance(node, ast.While):
-            self._refine_known_loop_exit_target(node, terminal, bindings)
         body = self._snapshot_alias_state()
         paths: list[tuple[_BuiltinAliasState, ast.stmt | None]] = []
-        if bindings is None:
+        if not isinstance(terminal, (ast.Break, ast.Return, ast.Raise)):
+            # An unknown number of iterations can feed a changed callback back into the body.
+            for name in bindings.reads & bindings.local_names:
+                alias = body.aliases[-1].get(name)
+                if alias in self.dangerous_builtins and alias != original.aliases[-1].get(name):
+                    self._mark_incomplete(_INFERRED_WRITE_REASON)
+                    break
+        if isinstance(terminal, (ast.Return, ast.Raise)):
             paths.append((body, terminal))
-        elif bindings.has_break:
+        elif any(isinstance(stmt, ast.Break) for stmt in bindings.exits):
             paths.append((body, None))
         # A break bypasses else. A possibly empty loop can reach it directly.
         normal = [original] if truth is None else []
@@ -8316,6 +8366,20 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # Resolve callbacks from a helper's live return, before visiting
         # arguments. Builtin accessors like popitem still read before removal.
         receiver = node.func
+        # operator.setitem selects the same receiver, key and value as a bound indexed write.
+        if isinstance(receiver, (ast.Name, ast.Attribute)) and self._resolve_operator_helper(receiver) == "setitem":
+            args = node.args
+            match args:
+                case [ast.Starred(value=ast.List(elts=packed) | ast.Tuple(elts=packed))]:
+                    args = packed
+            opaque = any(
+                kw.arg is None and not (isinstance(kw.value, ast.Dict) and not kw.value.keys) for kw in node.keywords
+            )
+            if "setitem" in self._uncertain_descriptors or opaque or any(isinstance(arg, ast.Starred) for arg in args):
+                self._mark_incomplete(_INFERRED_WRITE_REASON)
+            elif len(args) == 3 and not any(kw.arg for kw in node.keywords):
+                receiver = ast.Attribute(value=args[0], attr="__setitem__", ctx=ast.Load())
+                node = ast.copy_location(ast.Call(func=receiver, args=args[1:], keywords=[]), node)
         while isinstance(receiver, (ast.Subscript, ast.Await)):
             receiver = receiver.value
             while (
