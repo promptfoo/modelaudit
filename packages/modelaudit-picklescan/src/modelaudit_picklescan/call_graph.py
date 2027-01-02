@@ -24,7 +24,7 @@ from collections.abc import Callable, Container, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from functools import lru_cache, partial
+from functools import cached_property, lru_cache, partial
 from importlib.machinery import (
     BYTECODE_SUFFIXES,
     EXTENSION_SUFFIXES,
@@ -1842,6 +1842,8 @@ _SUBPROCESS_DISPATCH_SUFFIXES = (
     ".subprocess.run",
 )
 _STATIC_IMPORT_REFERENCE_ALIAS_SUFFIXES = {
+    # NumPy 2.6 moved the same dynamic method dispatch from Python into this extension.
+    "numpy._core._multiarray_umath._wrapfunc": _CONTROLLED_GETATTR_DISPATCH_SINK,
     "six.moves.builtins.__import__": "builtins.__import__",
     "six.moves.builtins.__lazy_import__": "builtins.__lazy_import__",
     "six.moves.builtins.compile": "builtins.compile",
@@ -2004,8 +2006,15 @@ class UnanalyzedCallGraphReference:
 class _ModuleAnalysis:
     aliases: dict[str, str]
     direct_names: frozenset[str]
-    calls_by_function: dict[str, tuple[str, ...]]
     class_entrypoints: dict[str, tuple[str, ...]]
+    scope: _ClassScope
+    is_package: bool
+
+    @cached_property
+    def calls_by_function(self) -> dict[str, tuple[str, ...]]:
+        # Constructor lookup can follow imports back into this module. Finish indexing
+        # class names and aliases before walking function bodies.
+        return _collect_function_calls(self.scope, self.is_package, set(self.class_entrypoints), self.class_entrypoints)
 
 
 @dataclass(frozen=True)
@@ -7125,10 +7134,29 @@ def _is_alias_sink(name: str) -> bool:
     return _rce_sink(name) is not None or _file_open_sink(name) is not None or _file_write_sink(name) is not None
 
 
+_ACTIVE_ALIASES: ContextVar[tuple[tuple[str, str], ...]] = ContextVar("_ACTIVE_ALIASES", default=())
+
+
+@contextmanager
+def _resolving_alias(kind: str, target: str) -> Iterator[None]:
+    # Keep recursive lookups local to this scan. An unresolved cycle is incomplete
+    # analysis and the scanner must report it.
+    active = _ACTIVE_ALIASES.get()
+    key = (kind, target)
+    if key in active or len(active) >= _MAX_ASSIGNMENT_ALIASES:
+        raise _CallGraphAnalysisLimitError("cyclic or excessively deep import alias chain")
+    token = _ACTIVE_ALIASES.set((*active, key))
+    try:
+        yield
+    finally:
+        _ACTIVE_ALIASES.reset(token)
+
+
 def _resolve_alias_function_target(alias_target: str) -> str | None:
     if _is_alias_sink(alias_target):
         return alias_target
-    return _resolve_function_target(alias_target)
+    with _resolving_alias("function", alias_target):
+        return _resolve_function_target(alias_target)
 
 
 def _static_import_reference_alias(function_name: str) -> str | None:
@@ -7188,6 +7216,11 @@ def _wildcard_export_summary(module_name: str) -> _WildcardExportSummary | None:
 @_register_source_sensitive_cache
 @lru_cache(maxsize=4096)
 def _resolve_class_target(function_name: str) -> str | None:
+    with _resolving_alias("class", function_name):
+        return _resolve_class_target_inner(function_name)
+
+
+def _resolve_class_target_inner(function_name: str) -> str | None:
     module_name, qualified_name = _split_function_name(function_name)
     if module_name is None:
         return None
@@ -7843,11 +7876,11 @@ def _analyze_module(module_name: str) -> _ModuleAnalysis | None:
         and _typing_uses_reviewed_annotationlib_proxy(context)
     ):
         aliases["_lazy_annotationlib"] = "annotationlib"
-    calls_by_function = _collect_function_calls(scope, context.is_package, local_class_targets, local_class_entrypoints)
     return _ModuleAnalysis(
         aliases=aliases,
         direct_names=export_summary.direct_names,
-        calls_by_function=calls_by_function,
+        scope=scope,
+        is_package=context.is_package,
         class_entrypoints=local_class_entrypoints,
     )
 

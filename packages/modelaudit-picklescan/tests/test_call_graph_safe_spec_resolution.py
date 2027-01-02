@@ -45,6 +45,45 @@ import modelaudit_picklescan.call_graph as call_graph
 from modelaudit_picklescan import PickleReport, SafetyVerdict, ScanStatus, Severity
 
 
+def test_reciprocal_constructor_imports_preserve_call_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name, peer in (("left", "right"), ("right", "left")):
+        (tmp_path / f"{name}.py").write_text(
+            f"from {peer} import Box as Peer\n"
+            "class Box:\n    def consume(self, data): return eval(data)\n"
+            "def run(data):\n"
+            "    obj = Peer()\n"
+            "    return obj.consume(data)\n",
+            encoding="utf-8",
+        )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with _ClearedCallGraphCaches():
+        for name, peer in (("left", "right"), ("right", "left")):
+            assert call_graph._find_sink_path(f"{name}.run") == (
+                f"{name}.run",
+                f"{peer}.Box.consume",
+                "builtins.eval",
+            )
+
+
+def test_imported_class_alias_cycle_terminates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "left.py").write_text("from right import Box\n", encoding="utf-8")
+    (tmp_path / "right.py").write_text("from left import Box\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with _ClearedCallGraphCaches():
+        for resolve in (
+            call_graph._resolve_class_target,
+            call_graph._call_graph_entrypoints,
+            call_graph._find_sink_path,
+        ):
+            with pytest.raises(call_graph._CallGraphAnalysisLimitError, match="import alias chain"):
+                resolve("left.Box")
+
+
+def test_native_numpy_wrapfunc_preserves_controlled_dispatch() -> None:
+    native = "numpy._core._multiarray_umath._wrapfunc"
+    assert call_graph._find_sink_path(native) == (native, "builtins.getattr.__call__")
+
+
 def test_inherited_members_resolve_without_binding_or_testing_their_owner() -> None:
     class Owner(type):
         def __bool__(cls) -> bool:
