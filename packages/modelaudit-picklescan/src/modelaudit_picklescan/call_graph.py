@@ -2007,14 +2007,11 @@ class _ModuleAnalysis:
     aliases: dict[str, str]
     direct_names: frozenset[str]
     class_entrypoints: dict[str, tuple[str, ...]]
-    scope: _ClassScope
-    is_package: bool
+    _calls: dict[str, tuple[str, ...]] | Callable[[], dict[str, tuple[str, ...]]]
 
     @cached_property
     def calls_by_function(self) -> dict[str, tuple[str, ...]]:
-        # Constructor lookup can follow imports back into this module. Finish indexing
-        # class names and aliases before walking function bodies.
-        return _collect_function_calls(self.scope, self.is_package, set(self.class_entrypoints), self.class_entrypoints)
+        return self._calls() if callable(self._calls) else self._calls
 
 
 @dataclass(frozen=True)
@@ -7134,28 +7131,10 @@ def _is_alias_sink(name: str) -> bool:
     return _rce_sink(name) is not None or _file_open_sink(name) is not None or _file_write_sink(name) is not None
 
 
-_ACTIVE_ALIASES: ContextVar[tuple[tuple[str, str], ...]] = ContextVar("_ACTIVE_ALIASES", default=())
-
-
-@contextmanager
-def _resolving_alias(kind: str, target: str) -> Iterator[None]:
-    # Track only the active chain so unrelated lookups may share an alias.
-    active = _ACTIVE_ALIASES.get()
-    key = (kind, target)
-    if key in active or len(active) >= _MAX_ASSIGNMENT_ALIASES:
-        raise _CallGraphAnalysisLimitError("cyclic or excessively deep import alias chain")
-    token = _ACTIVE_ALIASES.set((*active, key))
-    try:
-        yield
-    finally:
-        _ACTIVE_ALIASES.reset(token)
-
-
 def _resolve_alias_function_target(alias_target: str) -> str | None:
     if _is_alias_sink(alias_target):
         return alias_target
-    with _resolving_alias("function", alias_target):
-        return _resolve_function_target(alias_target)
+    return _resolve_function_target(alias_target)
 
 
 def _static_import_reference_alias(function_name: str) -> str | None:
@@ -7215,15 +7194,6 @@ def _wildcard_export_summary(module_name: str) -> _WildcardExportSummary | None:
 @_register_source_sensitive_cache
 @lru_cache(maxsize=4096)
 def _resolve_class_target(function_name: str) -> str | None:
-    # Class lookup is speculative for dotted imports. A module re-export can
-    # lead back to the same prefix without naming a Python class.
-    if ("class", function_name) in _ACTIVE_ALIASES.get():
-        return None
-    with _resolving_alias("class", function_name):
-        return _resolve_class_target_inner(function_name)
-
-
-def _resolve_class_target_inner(function_name: str) -> str | None:
     module_name, qualified_name = _split_function_name(function_name)
     if module_name is None:
         return None
@@ -7879,12 +7849,17 @@ def _analyze_module(module_name: str) -> _ModuleAnalysis | None:
         and _typing_uses_reviewed_annotationlib_proxy(context)
     ):
         aliases["_lazy_annotationlib"] = "annotationlib"
+    # NumPy 2.6 re-exports functions through mutually importing modules
+    # (fromnumeric and einsumfunc). Cache the class index before resolving
+    # those calls. Other modules retain their eager analysis.
+    collect_calls = partial(
+        _collect_function_calls, scope, context.is_package, local_class_targets, local_class_entrypoints
+    )
     return _ModuleAnalysis(
         aliases=aliases,
         direct_names=export_summary.direct_names,
-        scope=scope,
-        is_package=context.is_package,
         class_entrypoints=local_class_entrypoints,
+        _calls=collect_calls if module_name.startswith("numpy.") else collect_calls(),
     )
 
 

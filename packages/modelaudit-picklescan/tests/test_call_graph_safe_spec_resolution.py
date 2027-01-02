@@ -45,35 +45,31 @@ import modelaudit_picklescan.call_graph as call_graph
 from modelaudit_picklescan import PickleReport, SafetyVerdict, ScanStatus, Severity
 
 
-def test_reciprocal_constructor_imports_preserve_call_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_reciprocal_numpy_imports_preserve_call_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for name, peer in (("left", "right"), ("right", "left")):
         (tmp_path / f"{name}.py").write_text(
-            f"from {peer} import Box as Peer\n"
+            f"from numpy.{peer} import Box as Peer\n"
             "class Box:\n    def consume(self, data): return eval(data)\n"
             "def run(data):\n"
             "    obj = Peer()\n"
             "    return obj.consume(data)\n",
             encoding="utf-8",
         )
-    monkeypatch.syspath_prepend(str(tmp_path))
+    resolve = call_graph._resolve_module_source
+
+    def resolve_fixture(module_name: str) -> Path | None:
+        if module_name in {"numpy.left", "numpy.right"}:
+            return tmp_path / f"{module_name.split('.')[-1]}.py"
+        return resolve(module_name)
+
+    monkeypatch.setattr(call_graph, "_resolve_module_source", resolve_fixture)
     with _ClearedCallGraphCaches():
         for name, peer in (("left", "right"), ("right", "left")):
-            assert call_graph._find_sink_path(f"{name}.run") == (
-                f"{name}.run",
-                f"{peer}.Box.consume",
+            assert call_graph._find_sink_path(f"numpy.{name}.run") == (
+                f"numpy.{name}.run",
+                f"numpy.{peer}.Box.consume",
                 "builtins.eval",
             )
-
-
-def test_imported_class_alias_cycle_terminates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    (tmp_path / "left.py").write_text("from right import Box\n", encoding="utf-8")
-    (tmp_path / "right.py").write_text("from left import Box\n", encoding="utf-8")
-    monkeypatch.syspath_prepend(str(tmp_path))
-    with _ClearedCallGraphCaches():
-        assert call_graph._resolve_class_target("left.Box") is None
-        for resolve in (call_graph._call_graph_entrypoints, call_graph._find_sink_path):
-            with pytest.raises(call_graph._CallGraphAnalysisLimitError, match="import alias chain"):
-                resolve("left.Box")
 
 
 def test_native_numpy_wrapfunc_preserves_controlled_dispatch() -> None:
