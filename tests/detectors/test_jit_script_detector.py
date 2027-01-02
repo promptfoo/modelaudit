@@ -9337,6 +9337,42 @@ class TestJITScriptDetector:
             assert _analyze_aliases(program + "; q.popitem(); q['run']('0')") == (calls, set())
             assert _analyze_aliases(program + "; pair = q.popitem(); pair[1]('0')") == ({"eval"} - calls, set())
 
+    @pytest.mark.parametrize("access", ["(q|{})['x']", "next(iter(q.values()))", "list(q.values())[0]"])
+    def test_mapping_projection_preserves_child_identity(self, access: str) -> None:
+        setup = "q={'x':[eval],'a':[len]}\n" + _box_getter("q['x'][0]") + "q['x'][0]=OTHER\n"
+        _assert_writer_callbacks(setup + f"r={access};r[0]=VALUE;Box().child('0')")
+
+    @pytest.mark.parametrize("call", ["args=[q];change(*args)", "kw={'arg':q};change(**kw)"])
+    def test_unpacked_call_preserves_child_identity(self, call: str) -> None:
+        setup = "q=[eval]\n" + _box_getter("q[0]") + "q[0]=OTHER\ndef change(arg):arg[0]=VALUE\n"
+        _assert_writer_callbacks(setup + call + ";Box().child('0')")
+
+    @pytest.mark.parametrize("read", ["list(view)[0]", "next(iter(view))"])
+    def test_saved_mapping_view_observes_replacements_not_rebindings(self, read: str) -> None:
+        setup = "q={'x':[OTHER]};view=q.values();q['x']=[OTHER];old=q;q={'x':[OTHER]}\n"
+        for program, calls in _callback_variants(setup + f"r={read};r[0]=VALUE\n"):
+            assert _analyze_aliases(program + "old['x'][0]('0')") == (calls, set())
+            assert _analyze_aliases(program + "q['x'][0]('0')") == ({"eval"} - calls, set())
+
+    @pytest.mark.parametrize("source", ["q.values()", "view", "[q['x']]"])
+    def test_saved_iterator_keeps_only_unambiguous_children(self, source: str) -> None:
+        for program, calls in _callback_variants(
+            f"q={{'x':[OTHER]}};view=q.values();it=iter({source});s=it;r=next(s);r[0]=VALUE;q['x'][0]('0')"
+        ):
+            assert _analyze_aliases(program) == (calls, set())
+
+    @pytest.mark.parametrize("read", ["next(it)", "next(iter(it))", "list(it)[0]", "tuple(it)[0]"])
+    def test_advanced_iterator_cannot_reset_the_wrong_child(self, read: str) -> None:
+        setup = "q={'x':[eval],'y':[len]};it=iter(q.values());next(it);"
+        calls, limits = _analyze_aliases(setup + f"r={read};r[0]=len;q['x'][0]('0')")
+        assert "eval" in calls
+        assert "jit_indirect_getitem" in limits
+
+    def test_exhausted_iterator_keeps_pre_write_state_for_cleanup(self) -> None:
+        source = "q=[[eval]];it=iter(q);next(it)\ntry:next(it)[0]=len\nfinally:q[0][0]('0')"
+        calls, limits = _analyze_aliases(source)
+        assert (calls, limits) == ({"eval"}, set())
+
     def test_reinserted_mapping_key_is_last(self) -> None:
         setup = "q = {'run': len, 'last': len}; del q['run']; q.update(run=eval); pair = dict.popitem(q)"
         for target, expected in (("pair[1]", {"eval"}), ("q['last']", set())):
@@ -11884,8 +11920,8 @@ class TestJITScriptDetector:
         visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
         visitor.visit(ast.parse(source))
         shared = visitor._lookup_container_alias("q")
-        summary = visitor._lookup_function_summary("a")[1]
-        assert summary is not None and summary is visitor._lookup_function_summary("b")[1]
+        summary = visitor._lookup_function_summary("a")
+        assert summary is not None and summary is visitor._lookup_function_summary("b")
         assert summary[1] is not None and summary[1][2] is shared
         arguments = next(call.arguments for call in visitor.scopes[0].calls.values() if call.arguments)
         assert len(arguments[0]) == 3
@@ -14327,6 +14363,36 @@ def test_each_factory_result_caches_its_own_value() -> None:
         source = setup + f"{declaration}\n return T\na=make();a.{attr};"
         _assert_writer_callbacks(source + f"cb=OTHER;b=make();b.{attr};Box().child('0')")
         _assert_writer_callbacks(source.replace("VALUE", "OTHER") + f"cb=VALUE;b=make();a.{attr};Box().child('0')")
+
+
+@pytest.mark.parametrize("managers", ["C()", "C(), D()"])
+def test_context_exits_publish_writes_in_reverse_order(managers: str) -> None:
+    setup = "q=[eval]\n" + _box_getter("q[0]")
+    setup += (
+        "class C:\n def __enter__(self):pass\n def __exit__(self,*args):q[0]=source\n"
+        "class D(C):\n def __exit__(self,*args):q[0]=other\n"
+    )
+    _assert_writer_callbacks(setup + f"source=VALUE;other=q[0]=OTHER\nwith {managers}:pass\nBox().child('0')")
+
+
+def test_exit_keeps_bound_receiver_when_manager_is_rebound() -> None:
+    setup = "q=[eval]\n" + _box_getter("q[0]")
+    setup += (
+        "class C:\n def __enter__(self):pass\n def __exit__(self,*a):self.change()\n"
+        " def change(self):q[0]=source\nclass D:\n def change(self):pass\n"
+    )
+    _assert_writer_callbacks(setup + "source=VALUE;q[0]=OTHER;m=C()\nwith m:m=D()\nBox().child('0')")
+
+
+@pytest.mark.parametrize("lookup", ["getattr", "hasattr"])
+def test_discarded_property_lookup_publishes_writes(lookup: str) -> None:
+    setup = _GLOBAL_GETTER + "class C:\n @property\n def field(self):global cb;cb=VALUE;return 0\n"
+    _assert_writer_callbacks(setup + f"c=C();cb=OTHER;{lookup}(c,'field');Box().child('0')")
+
+
+@pytest.mark.parametrize("read", ["getattr(b,'child')('0')", "f=getattr(b,'child');cb=OTHER;f('0')"])
+def test_getattr_captures_live_property_value(read: str) -> None:
+    _assert_writer_callbacks(_GLOBAL_GETTER + f"b=Box();cb=VALUE;{read}")
 
 
 @pytest.mark.parametrize("prefix", ["", "async "])
