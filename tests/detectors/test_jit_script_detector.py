@@ -49,6 +49,21 @@ def _analyze_aliases(source: str) -> tuple[set[str], set[str]]:
     return calls, limits
 
 
+@pytest.mark.parametrize("left,right", [("vars", "len"), ("len", "vars")])
+def test_ambiguous_helper_selection_cannot_scan_clean(left: str, right: str) -> None:
+    source = f"import builtins as b\nif b: h={left}\nelse: h={right}\nh(b)['eval']('1')"
+    assert _analyze_aliases(source) == ({"eval"}, set())
+    assert _analyze_aliases(source.replace("len", "getattr")) == (set(), {"jit_inferred_alias_write"})
+    assert _analyze_aliases(source.replace("h(b)", "h=vars;h(b)")) == ({"eval"}, set())
+
+
+def test_joined_scalar_helpers_need_no_write_warning() -> None:
+    assert _analyze_aliases("if flag: h=len\nelse: h=str\nh('1')") == (set(), set())
+    assert _analyze_aliases("if flag: h=len\nelse: h=eval\nh('1')") == ({"eval"}, set())
+    source = "E=ValueError\nif flag: E=TypeError\ntry: raise ValueError()\nexcept E: pass"
+    assert _analyze_aliases(source) == (set(), set())
+
+
 def _assert_reversed_pair(setup: str, receiver: str, *, limits: set[str] | None = None) -> None:
     """Reversing [eval, len] must leave only the second slot callable as eval."""
     for index, calls in enumerate((set(), {"eval"})):
@@ -220,8 +235,8 @@ def test_scalar_lookups_share_indexed_sequence_snapshots(items: str, read: str, 
     visitor.visit(ast.parse(f"def safe(fn): pass\ndef call(fn): fn('0')\nq = {items}"))
     aliases = Meter(visitor._lookup_container_alias("q"))
     functions = Meter(visitor._lookup_container_functions("q"))
-    visitor.container_alias_scopes[0]["q"] = aliases
-    visitor.container_function_scopes[0]["q"] = functions
+    visitor.state[0].containers["q"] = aliases
+    visitor.state[0].functions["q"] = functions
     visitor.visit(ast.parse((read + "\n") * 40))
     assert not visitor.findings
     visitor.visit(ast.parse(invoke))
@@ -9023,7 +9038,7 @@ class TestJITScriptDetector:
         source += "\n".join(f"q{i} = make()" for i in range(32))
         visitor.visit(ast.parse(source))
         retained = {
-            id(slots): len(slots) for name, slots in visitor.container_alias_scopes[0].items() if name.startswith("q")
+            id(slots): len(slots) for name, slots in visitor.state[0].containers.items() if name.startswith("q")
         }
         assert sum(retained.values()) <= 32 + 4  # Plus one shared definition snapshot.
         assert visitor.limits == {"jit_sequence_work_limit"}
@@ -11160,7 +11175,7 @@ class TestJITScriptDetector:
         visitor.work.index_entries = 64
         source = "q = []\n" + "".join(f"alias{i} = type(q)\n" for i in range(32))
         visitor.visit(ast.parse(source + "eval(payload)"))
-        assert len(visitor.builtins_module_aliases[0]) <= 11
+        assert len(visitor.state[0].modules) <= 11
         assert limits == {"jit_sequence_work_limit"}
         assert visitor.findings == {"eval"}
 
@@ -11180,7 +11195,7 @@ class TestJITScriptDetector:
         visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=set())
         visitor.visit(ast.parse("r = [[len]]; r.reverse()\n" * 256))
         assert visitor.limits == {"jit_sequence_work_limit"}
-        assert len(visitor.container_identity_scopes[0]) <= 129
+        assert len(visitor.state[0].identities) <= 129
 
     def test_sequence_write_without_identity_keeps_local_slots_and_warns(self) -> None:
         setup = "def make():\n    if flag: return [eval, len]\n    return [len, len]\nq = make()"
@@ -11476,7 +11491,7 @@ class TestJITScriptDetector:
         assert any(f.builtin == "eval" for f in detector.scan_model(source.encode(), "pytorch", "payload.bin"))
         control = detector.scan_model(source.replace("p[0]", "p[1]").encode(), "pytorch", "payload.bin")
         assert not any(f.builtin == "eval" for f in control)
-        assert any(f.type == "analysis_incomplete" for f in control)
+        assert not any(f.type == "analysis_incomplete" for f in control)
 
     def test_plain_forward_sum_keeps_complete_coverage(self) -> None:
         total = " + ".join(f"self.w{i}(x)" for i in range(32))
@@ -11812,19 +11827,16 @@ class TestJITScriptDetector:
         assert expansions == depth
 
     @pytest.mark.parametrize(
-        "prefix",
+        ("prefix", "limits"),
         [
-            "def h(k=3): return k\ndef h(k=h()): return k\npad=h()",
-            "def f(f): return f\n" + "f(" * 195 + "0" + ")" * 195,
+            ("def h(k=3): return k\ndef h(k=h()): return k\npad=h()", set()),
+            ("def f(f): return f\n" + "f(" * 195 + "0" + ")" * 195, {"jit_sequence_work_limit"}),
         ],
         ids=["rebound-default", "nested-arguments"],
     )
-    def test_deep_call_analysis_preserves_later_findings(self, prefix: str) -> None:
+    def test_deep_call_analysis_preserves_later_findings(self, prefix: str, limits: set[str]) -> None:
         for callback in ("eval", "len"):
-            assert _analyze_aliases(f"{prefix}\n{callback}(v)") == (
-                {"eval"} if callback == "eval" else set(),
-                {"jit_sequence_work_limit"},
-            )
+            assert _analyze_aliases(f"{prefix}\n{callback}(v)") == ({callback} & {"eval"}, limits)
 
     @pytest.mark.parametrize(
         "prefix",
@@ -11860,7 +11872,7 @@ class TestJITScriptDetector:
             assert len(shared) == 32
             assert all(visitor._lookup_container_alias(name) is shared for name in names)
             assert visitor._lookup_attribute_container(("obj", "y")) is shared
-            assert visitor._snapshot_alias_state().containers[0]["q"] is shared
+            assert visitor.state.copy()[0].containers["q"] is shared
             assert visitor.findings == ({"eval"} if index == 0 else set())
             assert not limits
 
@@ -11875,7 +11887,7 @@ class TestJITScriptDetector:
         summary = visitor._lookup_function_summary("a")[1]
         assert summary is not None and summary is visitor._lookup_function_summary("b")[1]
         assert summary[1] is not None and summary[1][2] is shared
-        arguments = next(call.arguments for call in visitor._evaluated_calls[0].values() if call.arguments)
+        arguments = next(call.arguments for call in visitor.scopes[0].calls.values() if call.arguments)
         assert len(arguments[0]) == 3
         assert all(arg[2] is shared for arg in arguments[0])
         assert visitor.findings == {"eval"}
@@ -11908,7 +11920,7 @@ class TestJITScriptDetector:
             limits: set[str] = set()
             visitor = _DangerousBuiltinCallVisitor({"eval"}, limits=limits)
             visitor.visit(ast.parse(prefix + f"{callback}(v)"))
-            assert sum(map(len, visitor.container_alias_scopes[0].values())) <= 33  # Includes the literal outer slot.
+            assert sum(map(len, visitor.state[0].containers.values())) <= 33  # Includes the literal outer slot.
             assert limits == {"jit_sequence_work_limit"}
             assert visitor.findings == ({"eval"} if callback == "eval" else set())
 
@@ -13998,6 +14010,21 @@ def test_early_return_publishes_writes_without_changing_the_continuation(branch:
     "program",
     [
         "def reset():global cb;cb=len\ntry:1/0;reset()\nfinally:",
+        "def reset():global cb;1/0;cb=len\ntry:reset()\nfinally:",
+        "def change():global cb;cb=VALUE;1/0;cb=len\ncb=len\ntry:change()\nfinally:",
+        "def reset(f):global cb;cb=len;return f\ntry:\n @reset\n @0\n def f():pass\nfinally:",
+        *[
+            f"def reset():global cb;cb=len\ntry:\n {definition}\nfinally:"
+            for definition in (
+                "def f(x=[][0],y=reset()):pass",
+                "f=lambda x=[][0],y=reset():0",
+                "class C([][0],reset()):pass",
+            )
+        ],
+        "src=OTHER\ndef read():return src\nsrc=VALUE;cb=read()\n",
+        "def reset(f):global cb;cb=VALUE;return f\n"
+        "def keep(f):return f\ncb=OTHER\ntry:\n @reset\n @keep\n class C:pass\nfinally:",
+        "def set_callback():global cb;cb=VALUE;1/0\ncb=OTHER\ntry:set_callback()\nfinally:",
         *[f"cb=len\nfor i in [1]:\n if i:cb=VALUE;{end}\n cb=len\n" for end in ("break", "continue")],
         *[f"try:{store}\nfinally:" for store in ("cb,x=[len]", "cb,x=[len,0,1]", "cb,*x,z=[len]")],
         "def change(flag):\n global cb\n match flag:\n  case 1:return\n cb=len\nchange(1)\n",
@@ -14316,6 +14343,53 @@ def test_failed_context_entry_skips_body_before_finally(prefix: str) -> None:
         manager = setup.replace("raise ValueError", "pass")
         shadow = "def fake():raise ValueError\nm=M();m.__enter__=fake\n"
         _assert_writer_callbacks(manager + shadow + "cb=OTHER\nwith m:cb=VALUE\ncb('0')")
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "c[0]=0",
+        "match c:\n case C(field=_):pass",
+        "match c:\n case C(_):pass",
+        "operator.methodcaller('change')(c)",
+        "invoke=operator.methodcaller('change');invoke(c)",
+    ],
+)
+def test_implicit_and_explicit_reads_publish_method_writes(operation: str) -> None:
+    setup = (
+        "import operator\nclass C:\n __match_args__=('field',)\n def change(self,*args):global cb;cb=VALUE\n"
+        " @property\n def __setitem__(self):return self.change\n @property\n def field(self):self.change()\n"
+        "c=C();cb=len\n"
+    )
+    _assert_writer_callbacks(setup + operation + "\ncb('0')")
+
+
+def test_saved_methodcaller_keeps_live_container_arguments() -> None:
+    _assert_writer_callbacks(
+        "import operator\nclass C:\n def change(self,items):global cb;cb=items[0]\n"
+        "c=C();cb=len;q=[OTHER];invoke=operator.methodcaller('change',q)\nq[0]=VALUE;invoke(c);cb('0')"
+    )
+
+
+@pytest.mark.parametrize("extra", [",0", ",value=0", ",*[0]", ",**{'value':0}"])
+def test_failed_setattr_cannot_run_a_setter(extra: str) -> None:
+    _assert_writer_callbacks(
+        "class C:\n @property\n def field(self):return 0\n @field.setter\n def field(self,x):global cb;cb=len\n"
+        f"c=C();cb=VALUE\ntry:setattr(c,'field',0{extra})\nfinally:cb('0')"
+    )
+
+
+def test_overridden_setattr_does_not_replace_getter_defaults() -> None:
+    _assert_writer_callbacks(
+        "class Box:\n @property\n def child(self,cb=VALUE):return cb\nBox.child.fget.__setattr__=lambda *a:None\n"
+        "Box.child.fget.__setattr__('__defaults__',(OTHER,))\nBox().child('0')"
+    )
+
+
+def test_reduce_forwards_only_the_returned_accumulator() -> None:
+    source = "from functools import reduce\nq=[len]\ndef f(a,x):a[0]=x;return a\nreduce(f,[len,len,VALUE],q)\nq[0]('0')"
+    _assert_writer_callbacks(source)
+    assert _analyze_aliases(source.replace("VALUE", "eval").replace("return a", "return a.copy()"))[0] == set()
 
 
 def test_operator_setitem_bypasses_instance_attribute() -> None:
