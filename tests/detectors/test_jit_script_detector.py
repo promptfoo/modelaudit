@@ -14288,12 +14288,43 @@ def test_property_deletion_and_augmented_read_publish_writes(write: str) -> None
 
 
 @pytest.mark.skipif(not hasattr(ast, "TypeAlias"), reason="PEP 695")
-def test_each_alias_instance_caches_its_own_value() -> None:
-    setup = _GLOBAL_GETTER + (
-        "def write():global cb;cb=VALUE;return int\ndef make():\n type T=write()\n return T\na=make();a.__value__;"
+def test_each_factory_result_caches_its_own_value() -> None:
+    setup = _GLOBAL_GETTER + "def write():global cb;cb=VALUE;return int\ndef make():\n "
+    declarations = {"type T=write()": "__value__"}
+    if sys.version_info >= (3, 14):
+        declarations["def T(x:write()):pass"] = "__annotations__"
+    for declaration, attr in declarations.items():
+        source = setup + f"{declaration}\n return T\na=make();a.{attr};"
+        _assert_writer_callbacks(source + f"cb=OTHER;b=make();b.{attr};Box().child('0')")
+        _assert_writer_callbacks(source.replace("VALUE", "OTHER") + f"cb=VALUE;b=make();a.{attr};Box().child('0')")
+
+
+@pytest.mark.parametrize("prefix", ["", "async "])
+def test_failed_context_entry_skips_body_before_finally(prefix: str) -> None:
+    a = "a" if prefix else ""
+    setup = (
+        f"class M:\n {prefix}def __{a}enter__(self):raise ValueError\n {prefix}def __{a}exit__(self,*a):return True\n"
     )
-    _assert_writer_callbacks(setup + "cb=OTHER;b=make();b.__value__;Box().child('0')")
-    _assert_writer_callbacks(setup.replace("VALUE", "OTHER") + "cb=VALUE;a.__value__;Box().child('0')")
+    body = f"cb=VALUE\ntry:\n {prefix}with M():cb=OTHER\nfinally:cb('0')"
+    if prefix:
+        body = "async def run():\n" + indent(body, " ")
+    _assert_writer_callbacks(setup + body)
+    if not prefix:
+        manager = setup.replace("raise ValueError", "pass")
+        shadow = "def fake():raise ValueError\nm=M();m.__enter__=fake\n"
+        _assert_writer_callbacks(manager + shadow + "cb=OTHER\nwith m:cb=VALUE\ncb('0')")
+
+
+def test_operator_setitem_bypasses_instance_attribute() -> None:
+    setup = (
+        "import operator\nclass C:\n def __setitem__(self,k,v):pass\n"
+        "def reset(k,v):global cb;cb=OTHER\nc=C();c.__setitem__=reset;"
+    )
+    for call in ("operator.setitem", "put=operator.setitem;put"):
+        _assert_writer_callbacks(f"cb=VALUE\n{setup}{call}(c,0,0);cb('0')")
+        writer = setup.replace("pass", "global cb;cb=v")
+        _assert_writer_callbacks(f"cb=OTHER\n{writer}{call}(c,0,VALUE);cb('0')")
+    _assert_writer_callbacks("cb=OTHER\n" + setup.replace("OTHER", "VALUE") + "c.__setitem__(0,0);cb('0')")
 
 
 @pytest.mark.parametrize("values", ["(safe,change)", "[change,safe]"])
@@ -14317,6 +14348,10 @@ def test_loop_keeps_all_possible_writers(values: str) -> None:
         "other=VALUE;steps=[0]\nfor i in steps:cb=other;other=OTHER",
         "other=OTHER\nfor i in range(2):\n for cb in (other,):other=VALUE",
         "other=third=OTHER\nfor i in [0,1,2]:cb=other;other=third;third=VALUE",
+        "steps=[len,OTHER]\nfor cb in steps:steps[1]=VALUE",
+        "steps=[len,OTHER];a=steps\nfor cb in steps:steps=[OTHER];a[1]=VALUE",
+        "other=OTHER;[(cb:=other,other:=VALUE) for i in (0,1)]",
+        "other=third=OTHER;[(cb:=other,other:=third,third:=VALUE) for i in range(3)]",
     ],
 )
 def test_getter_reads_effects_carried_between_paths(body: str) -> None:
@@ -14336,6 +14371,14 @@ def test_unknown_loop_length_preserves_incomplete_callback_flow() -> None:
         *[
             "q=[eval]\n" + _box_getter("q[0]") + f"q[0]=OTHER;{write}(q,0,VALUE)"
             for write in ("from operator import setitem;setitem", "import operator as op;put=op.setitem;op=None;put")
+        ],
+        *[
+            "import operator;q=[[eval]]\n" + _box_getter("q[0][0]") + f"q[0][0]=OTHER;{read};child[0]=VALUE"
+            for read in (
+                "child=operator.getitem(q,0)",
+                "get=operator.getitem;child=get(q,0)",
+                "child=operator.getitem(*(q,0))",
+            )
         ],
     ],
 )
