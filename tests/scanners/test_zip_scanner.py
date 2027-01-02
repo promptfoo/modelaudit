@@ -4875,6 +4875,10 @@ def test_torch_package_immediate_peer_replacement(
         ),
         ("filter(eval, ['0'])", "from . import entry0"),
         ("def get():return eval", "from .entry0 import get; get(); f=get(); str(f); f=len; f('1')"),
+        ("def get():yield eval", "from .entry0 import get; get(); next(get()); f=next(get()); f=len; f('1')"),
+        ("__all__=[];cb=eval", "cb=len; from .entry0 import *; cb('1')"),
+        ("_cb=eval", "_cb=len; from .entry0 import *; _cb('1')"),
+        ("def get():yield eval", "from .entry0 import get; (lambda cb: None)(next(get())); (lambda cb: cb('1'))(len)"),
         ("cb=eval\ndef get():return cb\ncb=len", "from .entry0 import get; get()('1')"),
         ("cb=eval", "cb=len\nif False:from .entry0 import cb\nanswer=cb('x')"),
         ("cb=eval", "cb=len\nif True:pass\nelse:from .entry0 import cb\nanswer=cb('x')"),
@@ -4893,6 +4897,11 @@ def test_torch_package_immediate_peer_replacement(
         ),
         ("from builtins import list", "from .entry0 import list; list([eval])"),
         ("from builtins import iter", "from .entry0 import iter; iter([eval])"),
+        ("from builtins import enumerate,zip", "from .entry0 import enumerate,zip; enumerate([eval]); zip([eval])"),
+        (
+            "def getattr(*args):return len",
+            "import builtins;from .entry0 import getattr; (lambda g:g(builtins,'eval')('1'))(getattr)",
+        ),
         (
             "from builtins import map, sorted",
             "from .entry0 import map, sorted; list(map(str,[eval])); sorted([eval],key=id)",
@@ -4947,6 +4956,12 @@ def test_torch_package_reexported_builtin_module(
     "modules",
     [
         {"src": "from builtins import CB as reader", "sub/entry": "from ..src import reader as eval; eval('1+1')"},
+        {"pack/src": "cb=CB", "entry": "import lib.pack.src; from .pack import *; src.cb('1')"},
+        {
+            "src": "__all__=[];cb=eval",
+            "relay": "cb=CB; from .src import *",
+            "entry": "from .relay import cb; cb('1')",
+        },
         {
             "src": "from .relay import *; from builtins import CB as run, eval as unused",
             "relay": "from .src import *",
@@ -4978,6 +4993,12 @@ def _peer_lookup(helper: str, lookup: str, binding: str = "pass") -> str:
         ("from builtins import CB as run, eval as unused; __all__=['run']", "from .src import *; run('1+1')"),
         ("cb=[CB]", "from .src import cb; cb[0]('0')"),
         ("def get():return CB", "from .src import get; answer=get()('1+1')"),
+        ("def get():yield CB", "from .src import get; next(get())('1+1')"),
+        ("def get():yield from (CB,)", "from .src import get; f=get().__next__(); f('1')"),
+        ("def get():yield CB", "from .src import get\nfor f in get(): f('1')"),
+        ("__all__=('_cb',);_cb=CB", "from .src import *; _cb('1')"),
+        ("__all__=[];__all__.append('_cb');_cb=CB", "from .src import *; _cb('1')"),
+        ("__all__=[];cb=CB", "from .src import cb; cb('1')"),
         ("def get():return CB", "from . import src; f=src.get(); answer=f('1+1')"),
         ("cb=len\ndef get():return cb\ncb=CB", "from .src import get; f=get()\nif len([]):f=len\nanswer=f('1')"),
         ("cb=CB", "if False:pass\nelse:from .src import cb\nanswer=cb('1+1')"),
@@ -4992,6 +5013,22 @@ def _peer_lookup(helper: str, lookup: str, binding: str = "pass") -> str:
         ("from builtins import iter", _peer_lookup("iter", "iter([CB]).__next__()")),
         ("from builtins import next", _peer_lookup("next", "next(iter([CB]))")),
         ("from builtins import reversed", _peer_lookup("reversed", "next(reversed([CB]))")),
+        *[
+            (
+                f"from builtins import {helper}",
+                f"from .src import {helper}\nclass C:\n def run(self):\n  for _,cb in {expr}:return cb('1')\nC().run()",
+            )
+            for helper, expr in (("enumerate", "enumerate([CB])"), ("zip", "zip([0],[CB])"))
+        ],
+        (
+            "from builtins import getattr",
+            "import builtins; from .src import getattr\nclass C:\n def run(self):\n"
+            "  f=lambda lookup: lookup(builtins,'CB')('1'); return f(getattr)\nC().run()",
+        ),
+        (
+            "from builtins import getattr",
+            _peer_lookup("getattr", "f(lookup=getattr)", "def f(lookup):return lookup(builtins,'CB')"),
+        ),
         *[
             ("cb=CB", f"from . import src\n{binding}\ngetattr(src,'cb')('1')")
             for binding in (

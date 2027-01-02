@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 from collections import defaultdict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -37,7 +37,10 @@ PEER_HELPERS = {
     "vars": PeerRisk.NAMESPACE,
     "property": PeerRisk.PROPERTY,
     **CALLBACK_BUILTINS,
-    **dict.fromkeys(("list", "tuple", "set", "dict", "iter", "next", "reversed", "staticmethod"), PeerRisk.CONTAINER),
+    **dict.fromkeys(
+        ("list", "tuple", "set", "dict", "iter", "next", "reversed", "enumerate", "zip", "staticmethod"),
+        PeerRisk.CONTAINER,
+    ),
 }
 
 
@@ -53,9 +56,20 @@ class _Slot:
     when: dict[PeerRisk | str, list[tuple[_Slot, _Slot]]] = field(default_factory=lambda: defaultdict(list))
 
 
+@dataclass(eq=False, slots=True)
+class _Wildcard:
+    module: str
+    waiting: list[_Slot] = field(default_factory=list)
+    accepts: Callable[[str], bool] | None = None
+
+
+def _public(name: str) -> bool:
+    return not name.startswith("_")
+
+
 # A function carries the slot of its defining namespace through reexports.
 PeerExport = frozenset[str] | PeerRisk | _Slot
-_Value = str | PeerExport | tuple[_Slot, str, PeerExport]
+_Value = str | _Wildcard | PeerExport | tuple[_Slot, str, PeerExport]
 
 
 @dataclass
@@ -63,6 +77,7 @@ class PeerUses:
     """Build local edges while the visitor still knows the aliases at each use."""
 
     reads: set[str]
+    star_filter: Callable[[str], bool] | None = _public
     replaced: ast.alias | None = None
     exposed_method: bool = False
     callback_reads: int = 0
@@ -104,8 +119,10 @@ class PeerUses:
 class PackageImports:
     """Connect exact imports, reexports and attribute reads within one archive root."""
 
+    members: Collection[str] | None = None
     _modules: dict[tuple[str, str], _Slot] = field(default_factory=lambda: defaultdict(_Slot))
     _loads: dict[tuple[str, str], _Slot] = field(default_factory=lambda: defaultdict(_Slot))
+    _stars: dict[tuple[str, str], _Wildcard] = field(default_factory=dict)
 
     def record(
         self,
@@ -119,7 +136,10 @@ class PackageImports:
         root, _, path = member.partition("/")
         package = path.rpartition("/")[0].replace("/", ".")
         absolute = path.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
-        pending: list[tuple[_Slot, _Value]] = []
+        star = self._stars.setdefault((root, absolute), _Wildcard(absolute))
+        star.accepts = uses.star_filter or (lambda _: True)
+        pending: list[tuple[_Slot, _Value]] = [(slot, star) for slot in star.waiting]
+        star.waiting.clear()
 
         def symbol(module: str, name: str) -> _Slot:
             owner = self._modules[root, module]
@@ -215,14 +235,18 @@ class PackageImports:
                     if alias in unread:
                         continue
                     if alias.name == "*":
-                        # __all__ can expose even private names. Project local
-                        # reads and any names requested by downstream peers.
+                        wildcard = self._stars.setdefault((root, module), _Wildcard(module))
+                        # A namespace package has no source to finish the projection.
+                        prefix = f"{root}/{module.replace('.', '/')}"
+                        if self.members is not None and not (
+                            f"{prefix}.py" in self.members or f"{prefix}/__init__.py" in self.members
+                        ):
+                            wildcard.accepts = _public
                         if exported:
-                            pending.append((self._modules[root, absolute], module))
+                            pending.append((self._modules[root, absolute], wildcard))
                         if not reserve(len(uses.reads)):
                             return False
-                        for name in uses.reads:
-                            connect(symbol(module, name), uses.slot(name))
+                        pending.append((_Slot(attributes={name: uses.slot(name) for name in uses.reads}), wildcard))
                         continue
                     name = alias.asname or alias.name.partition(".")[0]
                     if isinstance(stmt, ast.Import):
@@ -247,6 +271,17 @@ class PackageImports:
                 continue
             if not reserve(1 + len(slot.copies) + len(slot.attributes)):
                 return matched
+            # The exporter can occur later in the archive. Apply its policy
+            # identically to local reads and to names requested by reexports.
+            if isinstance(value, _Wildcard):
+                if value.accepts is None:
+                    value.waiting.append(slot)
+                    continue
+                for name, projected in slot.attributes.items():
+                    if value.accepts(name):
+                        connect(symbol(value.module, name), projected)
+                slot.values.add(value)
+                continue
             slot.values.add(value)
             # Resolve a transient export only on the loading path that can
             # observe it. A later, unrelated reader sees the final value.

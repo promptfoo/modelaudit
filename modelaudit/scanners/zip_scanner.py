@@ -1923,7 +1923,7 @@ class ZipScanner(BaseArchiveScanner):
                 and not name.startswith(f"{root}/.data/")
             }
             module_counts = Counter(package_modules.values())
-            peers = {root: PackageImports() for root, count in module_counts.items() if count > 1}
+            peers = {root: PackageImports(package_modules) for root, count in module_counts.items() if count > 1}
 
             # Scan each file in the archive
             extracted_uncompressed_size = 0

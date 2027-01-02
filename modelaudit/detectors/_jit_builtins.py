@@ -667,6 +667,16 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             self._apply_binding(name, live, scope_index=-1, container_identity=container_identity)
 
         if call is not None and evaluated.arguments is not None:
+            if self.peer_uses:
+                parameters = (arguments.posonlyargs + arguments.args)[positional_offset:]
+                for param, value in zip(parameters, call.args, strict=False):
+                    if isinstance(value, ast.Starred):
+                        break
+                    if param.arg in bindings.reads:
+                        self.peer_uses.aliases.add((value, param.arg, False))
+                for keyword in call.keywords:
+                    if keyword.arg and keyword.arg in bindings.reads:
+                        self.peer_uses.aliases.add((keyword.value, keyword.arg, False))
             self._bind_call_arguments(
                 arguments, *evaluated.arguments, evaluated.references, positional_offset=positional_offset
             )
@@ -3488,7 +3498,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                 returned = summary[1][0] if summary[1] else None
                 if len(summary[2]) == 1 and (source := self._getter_globals.get(summary[2][0][0])):
                     returned = self.alias_scopes[0].get(source.id, source.id)
-                if returned in dangerous:
+                if returned in dangerous or (summary[1] and self._has_callback(summary[1][2])):
                     yield name, PeerRisk.FACTORY
             if name in markers:
                 yield name, dangerous
@@ -4539,6 +4549,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         self._bind_target_from_container_candidates(target, [self._binding_from_expression(value) for value in values])
 
     def _bind_loop_target_from_iterable(self, target: ast.AST, iterable: ast.AST) -> None:
+        if self.peer_uses and isinstance(target, ast.Name):
+            self.peer_uses.aliases.add((iterable, target.id, False))
         if (
             isinstance(iterable, ast.Call)
             and self._is_builtin_helper(iterable.func, "enumerate")
@@ -9030,7 +9042,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     self._peer_lookup(node, args[0], args[1])
                 if args and (func.attr in self._MAPPING_READS or func.attr == "pop"):
                     self._peer_lookup(node, func.value, args[0])
-                if not args and func.attr == "copy":
+                if not args and func.attr in {"copy", "__next__"}:
                     self.peer_uses.slot(func.value).copies.add(self.peer_uses.slot(node))
             if not args and self._is_module_namespace(node):
                 self.peer_uses.namespaces.add(self.peer_uses.slot(node))
@@ -9085,6 +9097,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if descriptor_builtin := self._function_type_descriptor_builtin(node):
             self.findings.add(descriptor_builtin)
         selected_helper = self._resolve_builtin_helper(node.func)
+        if self.peer_uses and selected_helper in {"iter", "next"} and node.args:
+            self.peer_uses.slot(node.args[0]).copies.add(self.peer_uses.slot(node))
         invoker = None if node is self._inert_invoker else self._resolve_callback_invoker(node.func)
         if invoker in {"map", "filter"} and node in self.discarded_calls:
             # Creating a lazy iterator evaluates arguments but never calls its callback.

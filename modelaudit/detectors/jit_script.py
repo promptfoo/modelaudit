@@ -14018,6 +14018,7 @@ class JITScriptDetector:
         unused: set[ast.Call] = set()
         assigned: dict[ast.Call, str] = {}
         reads: set[str] = set()
+        uses = PeerUses(reads) if package_has_peers else None
         peer_nodes: list[tuple[ast.AST, bool]] = []
         exports = package_has_peers
         stack = [(iter((tree,)), 0, peer is not None)]
@@ -14036,6 +14037,25 @@ class JITScriptDetector:
                 return set()
             remaining -= cost
             work.package_nodes += cost
+            # Only narrow star imports in plain modules. Dynamic exports and
+            # imports that could observe a partially loaded module stay open.
+            if uses and uses.star_filter is not None and len(stack) == 2:
+                match node:
+                    case ast.Assign(
+                        targets=[ast.Name(id="__all__")], value=ast.List(elts=items) | ast.Tuple(elts=items)
+                    ) if len(items) <= remaining:
+                        strings = [i.value for i in items if isinstance(i, ast.Constant) and isinstance(i.value, str)]
+                        uses.star_filter = set(strings).__contains__ if len(strings) == len(items) else None
+                    case ast.Assign(targets=[ast.Name(id=name)], value=ast.Name() | ast.Constant()) if (
+                        name != "__all__"
+                    ):
+                        pass
+                    case ast.ImportFrom(module="builtins", level=0, names=names) if len(names) <= remaining and all(
+                        (a.asname or a.name) not in {"*", "__all__"} for a in names
+                    ):
+                        pass
+                    case _:
+                        uses.star_filter = None
             match node:
                 case ast.Expr(value=ast.Call() as call):
                     unused.add(call)
@@ -14064,8 +14084,7 @@ class JITScriptDetector:
             unused.update(call for call, name in assigned.items() if name not in reads)
         isolated = not (limits or package_has_peers)
         visitor = _DangerousBuiltinCallVisitor(set(DANGEROUS_BUILTINS), limits=limits, work=work)
-        if package_has_peers:
-            visitor.peer_uses = PeerUses(reads)
+        visitor.peer_uses = uses
         visitor.discarded_calls = unused
         try:
             visitor.visit(tree)
@@ -14075,11 +14094,9 @@ class JITScriptDetector:
         # if none of its possible targets can carry a dangerous builtin.
         if isolated and limits == {_UNRESOLVED_PROPERTY_REASON} and _closed_property_callbacks(tree):
             limits.remove(_UNRESOLVED_PROPERTY_REASON)
-        if peer and visitor.peer_uses and isinstance(tree, ast.Module):
+        if peer and uses and isinstance(tree, ast.Module):
             member, links = peer
-            if links.record(
-                member, peer_nodes, visitor.peer_uses, set(visitor.peer_exports()), visitor._reserve_index_work
-            ):
+            if links.record(member, peer_nodes, uses, set(visitor.peer_exports()), visitor._reserve_index_work):
                 limits.add(_UNRESOLVED_METHOD_REASON)
         return visitor.findings
 
