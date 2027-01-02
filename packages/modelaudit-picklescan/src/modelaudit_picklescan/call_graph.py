@@ -7139,8 +7139,7 @@ _ACTIVE_ALIASES: ContextVar[tuple[tuple[str, str], ...]] = ContextVar("_ACTIVE_A
 
 @contextmanager
 def _resolving_alias(kind: str, target: str) -> Iterator[None]:
-    # Keep recursive lookups local to this scan. An unresolved cycle is incomplete
-    # analysis and the scanner must report it.
+    # Track only the active chain so unrelated lookups may share an alias.
     active = _ACTIVE_ALIASES.get()
     key = (kind, target)
     if key in active or len(active) >= _MAX_ASSIGNMENT_ALIASES:
@@ -7216,6 +7215,10 @@ def _wildcard_export_summary(module_name: str) -> _WildcardExportSummary | None:
 @_register_source_sensitive_cache
 @lru_cache(maxsize=4096)
 def _resolve_class_target(function_name: str) -> str | None:
+    # Class lookup is speculative for dotted imports. A module re-export can
+    # lead back to the same prefix without naming a Python class.
+    if ("class", function_name) in _ACTIVE_ALIASES.get():
+        return None
     with _resolving_alias("class", function_name):
         return _resolve_class_target_inner(function_name)
 

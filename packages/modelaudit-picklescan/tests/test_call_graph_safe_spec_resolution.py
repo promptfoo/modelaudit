@@ -70,11 +70,8 @@ def test_imported_class_alias_cycle_terminates(tmp_path: Path, monkeypatch: pyte
     (tmp_path / "right.py").write_text("from left import Box\n", encoding="utf-8")
     monkeypatch.syspath_prepend(str(tmp_path))
     with _ClearedCallGraphCaches():
-        for resolve in (
-            call_graph._resolve_class_target,
-            call_graph._call_graph_entrypoints,
-            call_graph._find_sink_path,
-        ):
+        assert call_graph._resolve_class_target("left.Box") is None
+        for resolve in (call_graph._call_graph_entrypoints, call_graph._find_sink_path):
             with pytest.raises(call_graph._CallGraphAnalysisLimitError, match="import alias chain"):
                 resolve("left.Box")
 
