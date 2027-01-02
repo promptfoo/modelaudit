@@ -21,6 +21,7 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar
 
 from modelaudit._package_budget import PackageImports, PeerUses, package_work
@@ -2595,26 +2596,27 @@ def _priority_alias_usage_lines(
             for start, end in spans
         )
 
-    def helper_attribute_write(
-        tree: ast.Module | None, blocked_descriptors: set[str], *, evaluate_annotations: bool = True
-    ) -> tuple[str, bool, bool] | None:
-        return _builtin_helper_attribute_write_state(
-            tree,
+    writes = _BuiltinWrites(
+        modules=builtins_alias_names,
+        descriptors=builtin_dict_descriptor_aliases,
+        blocked=shadowed_descriptor_names,
+        descriptor_writers=builtin_dict_descriptor_setitem_aliases,
+        mapping=_late_builtins_mapping_predicate(
             builtins_alias_names,
             builtin_dict_mapping_aliases,
-            uncertain_builtin_dict_mapping_aliases,
-            builtin_dict_mapping_update_aliases,
-            uncertain_builtin_dict_mapping_update_aliases,
-            builtin_dict_mapping_setitem_aliases,
-            uncertain_builtin_dict_mapping_setitem_aliases,
-            builtin_dict_descriptor_aliases,
-            blocked_descriptors,
-            shadowed_builtin_helper_names,
-            uncertain_builtin_helper_names,
             canonical_builtin_helper_aliases,
-            uncertain_canonical_builtin_helper_aliases,
-            evaluate_annotations=evaluate_annotations,
-        )
+            shadowed_builtin_helper_names,
+        ),
+        uncertain_mappings=uncertain_builtin_dict_mapping_aliases,
+        updates=builtin_dict_mapping_update_aliases,
+        uncertain_updates=uncertain_builtin_dict_mapping_update_aliases,
+        setitems=builtin_dict_mapping_setitem_aliases,
+        uncertain_setitems=uncertain_builtin_dict_mapping_setitem_aliases,
+        shadowed=shadowed_builtin_helper_names,
+        uncertain=uncertain_builtin_helper_names,
+        canonical=canonical_builtin_helper_aliases,
+        uncertain_aliases=uncertain_canonical_builtin_helper_aliases,
+    )
 
     def apply_helper_write(write: tuple[str, bool, bool], guard: bool | None) -> None:
         helper, restores_helper, uncertain = write
@@ -2637,24 +2639,6 @@ def _priority_alias_usage_lines(
                 shadowed_builtin_helper_names.update(names)
                 for name in names:
                     canonical_builtin_helper_aliases.pop(name, None)
-
-    def dict_attribute_write(statement: bytes) -> tuple[bool, bool] | None:
-        return _builtin_dict_attribute_write_state(
-            statement,
-            builtins_alias_names,
-            builtin_dict_descriptor_aliases,
-            shadowed_descriptor_names,
-            builtin_dict_mapping_aliases,
-            uncertain_builtin_dict_mapping_aliases,
-            builtin_dict_mapping_update_aliases,
-            uncertain_builtin_dict_mapping_update_aliases,
-            builtin_dict_mapping_setitem_aliases,
-            uncertain_builtin_dict_mapping_setitem_aliases,
-            builtin_dict_descriptor_setitem_aliases,
-            shadowed_builtin_helper_names,
-            canonical_builtin_helper_aliases,
-            uncertain_canonical_builtin_helper_aliases,
-        )
 
     def apply_dict_write(write: tuple[bool, bool], guard: bool | None) -> None:
         restores_builtin, uncertain = write
@@ -3049,10 +3033,10 @@ def _priority_alias_usage_lines(
                 in_context=True,
             )
         context_tree = _parse_replay_statement(structural_context_line)
-        context_helper_write = helper_attribute_write(context_tree, shadowed_descriptor_names)
+        context_helper_write = writes.helper_write(context_tree, shadowed_descriptor_names)
         if context_helper_write is not None and not context_is_scoped and context_guard_value is not False:
             apply_helper_write(context_helper_write, context_guard_value)
-        context_descriptor_write = dict_attribute_write(structural_context_line)
+        context_descriptor_write = writes.dict_write(structural_context_line)
         if context_descriptor_write is not None and not context_is_scoped and context_guard_value is not False:
             apply_dict_write(context_descriptor_write, context_guard_value)
         context_defined_names = _deterministically_executed_defined_names(context_tree)
@@ -3347,7 +3331,7 @@ def _priority_alias_usage_lines(
                     ):
                         typed_member_descriptor_delete_aliases.add(name)
                     bind_vars_delete_alias(typed_member_statement)
-            pre_helper_write = helper_attribute_write(
+            pre_helper_write = writes.helper_write(
                 typed_member_tree,
                 shadowed_descriptor_names | uncertain_descriptor_names,
                 evaluate_annotations=not deferred_annotations,
@@ -4154,7 +4138,7 @@ def _priority_alias_usage_lines(
                     or b"__setitem__" in descriptor_code_line
                     or calls_saved_descriptor_mutator
                 ):
-                    descriptor_write = dict_attribute_write(descriptor_statement)
+                    descriptor_write = writes.dict_write(descriptor_statement)
                     if descriptor_write is not None and not _is_nested_late_state_statement(
                         candidate, line_start, line, enclosing_headers
                     ):
@@ -4169,7 +4153,7 @@ def _priority_alias_usage_lines(
                         apply_dict_write(
                             descriptor_write, None if potentially_conditional_mapping_write else descriptor_guard
                         )
-                helper_write = helper_attribute_write(
+                helper_write = writes.helper_write(
                     _parse_replay_statement(descriptor_statement),
                     shadowed_descriptor_names | uncertain_descriptor_names,
                 )
@@ -6357,322 +6341,181 @@ def _simple_late_assignment_value_reference(statement: bytes) -> str | None:
     return None
 
 
-def _builtin_dict_attribute_write_state(
-    line: bytes,
-    builtins_alias_names: set[str],
-    builtin_dict_descriptor_aliases: set[str],
-    shadowed_descriptor_names: set[str],
-    builtin_dict_mapping_aliases: set[str],
-    uncertain_builtin_dict_mapping_aliases: set[str],
-    builtin_dict_mapping_update_aliases: set[str],
-    uncertain_builtin_dict_mapping_update_aliases: set[str],
-    builtin_dict_mapping_setitem_aliases: set[str],
-    uncertain_builtin_dict_mapping_setitem_aliases: set[str],
-    builtin_dict_descriptor_setitem_aliases: set[str],
-    shadowed_builtin_helper_names: set[str],
-    canonical_builtin_helper_aliases: dict[str, str],
-    uncertain_canonical_builtin_helper_aliases: set[str],
-) -> tuple[bool, bool] | None:
-    tree = _parse_dedented_statement(line.lstrip(b"\x00\xff"))
-    if tree is None:
-        return None
+_BuiltinWrite = tuple[str, ast.AST | None, bool]
 
-    def resolves_builtin_descriptor(value: ast.AST) -> bool:
-        reference = _simple_reference_name(value)
-        return reference in builtin_dict_descriptor_aliases or (
-            reference is not None
-            and reference.endswith(".dict")
-            and reference.removesuffix(".dict") in builtins_alias_names
-            and "builtins.dict" not in shadowed_descriptor_names
+
+@dataclass
+class _BuiltinWrites:
+    """Decode writes to the live builtin namespace from attributes, mappings and aliases."""
+
+    modules: set[str]
+    descriptors: set[str]
+    blocked: set[str]
+    descriptor_writers: set[str]
+    mapping: Callable[[ast.AST], bool]
+    uncertain_mappings: set[str]
+    updates: set[str]
+    uncertain_updates: set[str]
+    setitems: set[str]
+    uncertain_setitems: set[str]
+    shadowed: set[str]
+    uncertain: set[str]
+    canonical: dict[str, str]
+    uncertain_aliases: set[str]
+
+    def _uncertain(self, ref: str | None, name: str) -> bool:
+        return (
+            ref in self.uncertain
+            or ref in self.uncertain_aliases
+            or ("." in (ref or "") and f"builtins.{name}" in self.uncertain)
         )
 
-    is_builtins_mapping = _late_builtins_mapping_predicate(
-        builtins_alias_names,
-        builtin_dict_mapping_aliases,
-        canonical_builtin_helper_aliases,
-        shadowed_builtin_helper_names,
-    )
+    def _uncertain_mapping(self, node: ast.AST, helper: bool) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in self.uncertain_mappings
+        if not isinstance(node, ast.Call):
+            return False
+        ref = _simple_reference_name(node.func)
+        return self._uncertain(ref, "vars") if helper else ref in self.uncertain_aliases
 
-    def mapping_is_uncertain(node: ast.AST) -> bool:
-        helper_reference = _simple_reference_name(node.func) if isinstance(node, ast.Call) else None
-        return (isinstance(node, ast.Name) and node.id in uncertain_builtin_dict_mapping_aliases) or (
-            isinstance(node, ast.Call) and helper_reference in uncertain_canonical_builtin_helper_aliases
-        )
-
-    for statement in _deterministically_executed_statements(tree.body):
-        targets: tuple[ast.AST, ...] = ()
+    def _assignments(self, stmt: ast.stmt, *, helper: bool) -> Iterator[_BuiltinWrite]:
         value: ast.AST | None = None
-        if isinstance(statement, ast.Assign):
-            targets = tuple(statement.targets)
-            value = statement.value
-        elif isinstance(statement, ast.AnnAssign):
-            targets = (statement.target,)
-            value = statement.value
-        if value is not None:
-            for target in targets:
-                is_attribute_target = (
-                    isinstance(target, ast.Attribute)
-                    and target.attr == "dict"
-                    and isinstance(target.value, ast.Name)
-                    and target.value.id in builtins_alias_names
-                )
-                is_mapping_target = (
-                    isinstance(target, ast.Subscript)
-                    and _static_getattr_member_name(target.slice) == "dict"
-                    and is_builtins_mapping(target.value)
-                )
-                if not (is_attribute_target or is_mapping_target):
-                    continue
-                uncertain_write = isinstance(target, ast.Subscript) and mapping_is_uncertain(target.value)
-                return resolves_builtin_descriptor(value), uncertain_write
-        for node in ast.walk(statement):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
-                continue
-            if (
-                node.func.attr == "__setitem__"
-                and is_builtins_mapping(node.func.value)
-                and len(node.args) >= 2
-                and _static_getattr_member_name(node.args[0]) == "dict"
+        targets: Iterable[ast.AST]
+        match stmt:
+            case ast.Assign(targets=targets, value=value):
+                pass
+            case ast.AnnAssign(target=annotated, value=ast.expr() as value):
+                targets = (annotated,)
+            case ast.AugAssign(op=ast.BitOr(), target=owner, value=ast.Dict() as items) if helper and self.mapping(
+                owner
             ):
-                return resolves_builtin_descriptor(node.args[1]), mapping_is_uncertain(node.func.value)
-            descriptor_name = _static_builtin_dict_descriptor_name(
-                node.func.value,
-                builtins_alias_names,
-                builtin_dict_descriptor_aliases,
-                shadowed_builtin_helper_names,
-                canonical_builtin_helper_aliases,
-            )
-            is_descriptor_setitem = (
-                node.func.attr == "__setitem__"
-                and descriptor_name is not None
-                and descriptor_name not in shadowed_descriptor_names
-                and len(node.args) >= 3
-                and is_builtins_mapping(node.args[0])
-                and _static_getattr_member_name(node.args[1]) == "dict"
-            )
-            if is_descriptor_setitem:
-                return resolves_builtin_descriptor(node.args[2]), mapping_is_uncertain(node.args[0])
-            is_mapping_update = node.func.attr == "update" and is_builtins_mapping(node.func.value)
-            if not is_mapping_update:
-                continue
-            for name, update_value in _late_builtin_update_items(node.keywords, node.args):
-                if name == "dict":
-                    return resolves_builtin_descriptor(update_value), mapping_is_uncertain(node.func.value)
-        for node in ast.walk(statement):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
-                continue
-            if node.func.id in builtin_dict_mapping_setitem_aliases:
-                if len(node.args) >= 2 and _static_getattr_member_name(node.args[0]) == "dict":
-                    return (
-                        resolves_builtin_descriptor(node.args[1]),
-                        node.func.id in uncertain_builtin_dict_mapping_setitem_aliases,
-                    )
-            elif node.func.id in builtin_dict_descriptor_setitem_aliases:
+                for name, _ in _literal_mapping_items(items):
+                    yield name, None, self._uncertain_mapping(owner, helper)
+                return
+            case ast.For() | ast.AsyncFor() if helper and _static_late_iter_truth(stmt.iter) is not False:
+                targets = (stmt.target,)
+            case ast.With() | ast.AsyncWith() if helper:
+                targets = (item.optional_vars for item in stmt.items if item.optional_vars is not None)
+            case _:
+                return
+        for target in targets:
+            unpack = helper and (value is None or isinstance(target, (ast.Tuple, ast.List)))
+            for dest in ast.walk(target) if unpack else (target,):
+                direct = None if unpack else value
+                match dest:
+                    case ast.Attribute(value=ast.Name(id=module), attr=name) if module in self.modules:
+                        yield name, direct, False
+                    case ast.Subscript(value=mapping, slice=key) if self.mapping(mapping):
+                        if (member := _static_getattr_member_name(key)) is not None:
+                            yield member, direct, self._uncertain_mapping(mapping, helper)
+
+    @staticmethod
+    def _setitem(args: list[ast.expr], uncertain: bool) -> Iterator[_BuiltinWrite]:
+        if len(args) >= 2 and (member := _static_getattr_member_name(args[0])) is not None:
+            yield member, args[1], uncertain
+
+    @staticmethod
+    def _update(call: ast.Call, args: list[ast.expr], uncertain: bool) -> Iterator[_BuiltinWrite]:
+        for member, value in _late_builtin_update_items(call.keywords, args):
+            yield member, value, uncertain
+
+    def _calls(self, source: list[ast.Call] | ast.stmt, blocked: set[str], *, helper: bool) -> Iterator[_BuiltinWrite]:
+        def calls() -> Iterable[ast.Call]:
+            if isinstance(source, ast.stmt):
+                return (node for node in ast.walk(source) if isinstance(node, ast.Call))
+            return source
+
+        # Direct calls take precedence over saved mutators within an expression.
+        for call in calls():
+            func, args = call.func, call.args
+            if helper and len(args) >= 3 and isinstance(args[0], ast.Name) and args[0].id in self.modules:
+                ref = _simple_reference_name(func)
                 if (
-                    len(node.args) >= 3
-                    and is_builtins_mapping(node.args[0])
-                    and _static_getattr_member_name(node.args[1]) == "dict"
+                    _canonical_builtin_helper(ref, self.canonical, self.shadowed) == "setattr"
+                    and (member := _static_getattr_member_name(args[1])) is not None
                 ):
-                    return resolves_builtin_descriptor(node.args[2]), mapping_is_uncertain(node.args[0])
-            elif node.func.id in builtin_dict_mapping_update_aliases:
-                for name, update_value in _late_builtin_update_items(node.keywords, node.args):
-                    if name == "dict":
-                        return (
-                            resolves_builtin_descriptor(update_value),
-                            node.func.id in uncertain_builtin_dict_mapping_update_aliases,
-                        )
-    return None
+                    yield member, args[2], self._uncertain(ref, "setattr")
+            if not isinstance(func, ast.Attribute) or func.attr not in {"__setitem__", "update"}:
+                continue
+            owner = func.value
+            if self.mapping(owner):
+                if func.attr == "update":
+                    yield from self._update(call, args, self._uncertain_mapping(owner, helper))
+                    continue
+                yield from self._setitem(args, self._uncertain_mapping(owner, helper))
+                if helper:
+                    continue
+            if not args or not self.mapping(args[0]):
+                continue
+            if helper:
+                descriptor = _simple_reference_name(owner)
+                if descriptor not in self.descriptors:
+                    continue
+            else:
+                descriptor = _static_builtin_dict_descriptor_name(
+                    owner, self.modules, self.descriptors, self.shadowed, self.canonical
+                )
+            if descriptor is None or descriptor in blocked:
+                continue
+            uncertain = self._uncertain_mapping(args[0], helper)
+            if func.attr == "__setitem__":
+                yield from self._setitem(args[1:], uncertain)
+            elif helper:
+                yield from self._update(call, args[1:], uncertain)
+        for call in calls():
+            if not isinstance(call.func, ast.Name):
+                continue
+            name, args = call.func.id, call.args
+            if name in self.setitems:
+                yield from self._setitem(args, name in self.uncertain_setitems)
+            elif not helper and name in self.descriptor_writers:
+                if len(args) >= 3 and self.mapping(args[0]):
+                    yield from self._setitem(args[1:], self._uncertain_mapping(args[0], False))
+            elif name in self.updates:
+                yield from self._update(call, args, name in self.uncertain_updates)
 
-
-def _builtin_helper_attribute_write_state(
-    tree: ast.Module | None,
-    builtins_alias_names: set[str],
-    builtin_dict_mapping_aliases: set[str],
-    uncertain_builtin_dict_mapping_aliases: set[str],
-    builtin_dict_mapping_update_aliases: set[str],
-    uncertain_builtin_dict_mapping_update_aliases: set[str],
-    builtin_dict_mapping_setitem_aliases: set[str],
-    uncertain_builtin_dict_mapping_setitem_aliases: set[str],
-    builtin_dict_descriptor_aliases: set[str],
-    shadowed_descriptor_names: set[str],
-    shadowed_builtin_helper_names: set[str],
-    uncertain_builtin_helper_names: set[str],
-    canonical_builtin_helper_aliases: dict[str, str],
-    uncertain_canonical_builtin_helper_aliases: set[str],
-    *,
-    evaluate_annotations: bool = True,
-) -> tuple[str, bool, bool] | None:
-    if tree is None:
+    def dict_write(self, line: bytes) -> tuple[bool, bool] | None:
+        tree = _parse_dedented_statement(line.lstrip(b"\x00\xff"))
+        if tree is None:
+            return None
+        for stmt in _deterministically_executed_statements(tree.body):
+            for name, value, uncertain in chain(
+                self._assignments(stmt, helper=False), self._calls(stmt, self.blocked, helper=False)
+            ):
+                if name == "dict" and value is not None:
+                    ref = _simple_reference_name(value)
+                    restores = ref in self.descriptors or (
+                        ref is not None
+                        and ref.endswith(".dict")
+                        and ref.removesuffix(".dict") in self.modules
+                        and "builtins.dict" not in self.blocked
+                    )
+                    return restores, uncertain
         return None
 
-    def helper_name(node: ast.AST) -> str | None:
-        name = _static_getattr_member_name(node)
-        return name if name in _BUILTIN_HELPER_NAMES else None
-
-    is_builtins_mapping = _late_builtins_mapping_predicate(
-        builtins_alias_names,
-        builtin_dict_mapping_aliases,
-        canonical_builtin_helper_aliases,
-        shadowed_builtin_helper_names,
-    )
-
-    def reference_is_uncertain(reference: str | None, helper_name: str) -> bool:
-        return reference in uncertain_builtin_helper_names | uncertain_canonical_builtin_helper_aliases or (
-            "." in (reference or "") and f"builtins.{helper_name}" in uncertain_builtin_helper_names
-        )
-
-    def mapping_is_uncertain(node: ast.AST) -> bool:
-        helper_reference = _simple_reference_name(node.func) if isinstance(node, ast.Call) else None
-        return (isinstance(node, ast.Name) and node.id in uncertain_builtin_dict_mapping_aliases) or (
-            isinstance(node, ast.Call) and reference_is_uncertain(helper_reference, "vars")
-        )
-
-    def is_canonical_helper(value: ast.AST, target_helper: str) -> tuple[bool, bool]:
-        reference = _simple_reference_name(value)
-        if (
-            _canonical_builtin_helper(reference, canonical_builtin_helper_aliases, shadowed_builtin_helper_names)
-            != target_helper
-        ):
-            return False, False
-        return True, reference_is_uncertain(reference, target_helper)
-
-    def write_result(
-        target_helper: str, value: ast.AST | None = None, *, operation_is_uncertain: bool = False
-    ) -> tuple[str, bool, bool]:
-        if value is None:
-            return target_helper, False, operation_is_uncertain
-        restores_helper, value_is_uncertain = is_canonical_helper(value, target_helper)
-        return target_helper, restores_helper, operation_is_uncertain or value_is_uncertain
-
-    executed = _deterministically_executed_statements(tree.body)
-    for executed_statement in executed:
-        if (
-            isinstance(executed_statement, ast.AugAssign)
-            and isinstance(executed_statement.op, ast.BitOr)
-            and is_builtins_mapping(executed_statement.target)
-            and isinstance(executed_statement.value, ast.Dict)
-        ):
-            for key in executed_statement.value.keys:
-                if key is not None and (updated_helper := helper_name(key)) is not None:
-                    return write_result(
-                        updated_helper, operation_is_uncertain=mapping_is_uncertain(executed_statement.target)
-                    )
-        assigned: ast.expr | None = None
-        if isinstance(executed_statement, (ast.Assign, ast.AnnAssign)) and executed_statement.value is not None:
-            assigned = executed_statement.value
-            targets = (
-                executed_statement.targets
-                if isinstance(executed_statement, ast.Assign)
-                else [executed_statement.target]
+    def helper_write(
+        self, tree: ast.Module | None, blocked: set[str], *, evaluate_annotations: bool = True
+    ) -> tuple[str, bool, bool] | None:
+        if tree is None:
+            return None
+        executed = _deterministically_executed_statements(tree.body)
+        # Only executed assignments can establish a replacement. A reference
+        # reached via a call is evidence only if its expression runs.
+        assignments = (write for stmt in executed for write in self._assignments(stmt, helper=True))
+        calls = (
+            write
+            for stmt in executed
+            for expr in _deterministically_evaluated_statement_expressions(
+                stmt, evaluate_annotations=evaluate_annotations
             )
-        elif (
-            isinstance(executed_statement, (ast.For, ast.AsyncFor))
-            and _static_late_iter_truth(executed_statement.iter) is not False
-        ):
-            targets = [executed_statement.target]
-        elif isinstance(executed_statement, (ast.With, ast.AsyncWith)):
-            targets = [item.optional_vars for item in executed_statement.items if item.optional_vars is not None]
-        else:
-            continue
-
-        for target in targets:
-            # Only a direct assignment can prove the original helper was restored.
-            direct_value = None if isinstance(target, (ast.Tuple, ast.List)) else assigned
-            for item_target in (target,) if direct_value is not None else ast.walk(target):
-                if (
-                    isinstance(item_target, ast.Attribute)
-                    and item_target.attr in _BUILTIN_HELPER_NAMES
-                    and isinstance(item_target.value, ast.Name)
-                    and item_target.value.id in builtins_alias_names
-                ):
-                    return write_result(item_target.attr, direct_value)
-                if (
-                    isinstance(item_target, ast.Subscript)
-                    and is_builtins_mapping(item_target.value)
-                    and (updated_helper := helper_name(item_target.slice)) is not None
-                ):
-                    return write_result(
-                        updated_helper,
-                        direct_value,
-                        operation_is_uncertain=mapping_is_uncertain(item_target.value),
-                    )
-    for statement_node in executed:
-        for value in _deterministically_evaluated_statement_expressions(
-            statement_node, evaluate_annotations=evaluate_annotations
-        ):
-            calls = _deterministically_executed_expression_calls(value)
-            for call in calls:
-                helper_reference = _simple_reference_name(call.func)
-                if (
-                    _canonical_builtin_helper(
-                        helper_reference, canonical_builtin_helper_aliases, shadowed_builtin_helper_names
-                    )
-                    == "setattr"
-                    and len(call.args) >= 3
-                    and isinstance(call.args[0], ast.Name)
-                    and call.args[0].id in builtins_alias_names
-                    and (target_helper := helper_name(call.args[1])) is not None
-                ):
-                    return write_result(
-                        target_helper,
-                        call.args[2],
-                        operation_is_uncertain=reference_is_uncertain(helper_reference, "setattr"),
-                    )
-                if not isinstance(call.func, ast.Attribute):
-                    mapping_method = None
-                    mapping_arguments = call.args
-                    mapping_operation_is_uncertain = False
-                else:
-                    mapping_method = call.func.attr
-                    mapping_arguments = call.args
-                    targets_mapping = is_builtins_mapping(call.func.value)
-                    mapping_operation_is_uncertain = mapping_is_uncertain(call.func.value)
-                    descriptor_reference = _simple_reference_name(call.func.value)
-                    if (
-                        not targets_mapping
-                        and descriptor_reference in builtin_dict_descriptor_aliases
-                        and descriptor_reference not in shadowed_descriptor_names
-                        and call.args
-                        and is_builtins_mapping(call.args[0])
-                    ):
-                        targets_mapping = True
-                        mapping_arguments = call.args[1:]
-                        mapping_operation_is_uncertain = mapping_is_uncertain(call.args[0])
-                    if not targets_mapping:
-                        mapping_method = None
-                if (
-                    mapping_method == "__setitem__"
-                    and len(mapping_arguments) >= 2
-                    and (target_helper := helper_name(mapping_arguments[0])) is not None
-                ):
-                    return write_result(
-                        target_helper, mapping_arguments[1], operation_is_uncertain=mapping_operation_is_uncertain
-                    )
-                if mapping_method != "update":
-                    continue
-                for target_helper, update_value in _late_builtin_update_items(call.keywords, mapping_arguments):
-                    if target_helper in _BUILTIN_HELPER_NAMES:
-                        return write_result(
-                            target_helper, update_value, operation_is_uncertain=mapping_operation_is_uncertain
-                        )
-            for call in calls:
-                if not isinstance(call.func, ast.Name):
-                    continue
-                if call.func.id in builtin_dict_mapping_setitem_aliases:
-                    if len(call.args) >= 2 and (target_helper := helper_name(call.args[0])) is not None:
-                        return write_result(
-                            target_helper,
-                            call.args[1],
-                            operation_is_uncertain=call.func.id in uncertain_builtin_dict_mapping_setitem_aliases,
-                        )
-                elif call.func.id in builtin_dict_mapping_update_aliases:
-                    mapping_operation_is_uncertain = call.func.id in uncertain_builtin_dict_mapping_update_aliases
-                    for target_helper, update_value in _late_builtin_update_items(call.keywords, call.args):
-                        if target_helper in _BUILTIN_HELPER_NAMES:
-                            return write_result(
-                                target_helper, update_value, operation_is_uncertain=mapping_operation_is_uncertain
-                            )
-    return None
+            for write in self._calls(_deterministically_executed_expression_calls(expr), blocked, helper=True)
+        )
+        for name, value, uncertain in chain(assignments, calls):
+            if name in _BUILTIN_HELPER_NAMES:
+                ref = _simple_reference_name(value) if value is not None else None
+                restores = value is not None and _canonical_builtin_helper(ref, self.canonical, self.shadowed) == name
+                return name, restores, uncertain or (restores and self._uncertain(ref, name))
+        return None
 
 
 def _statement_uses_uncertain_builtin_helper(statement: bytes, uncertain_builtin_helper_names: set[str]) -> bool:
@@ -14108,7 +13951,7 @@ class JITScriptDetector:
             limits.remove(_UNRESOLVED_PROPERTY_REASON)
         if peer and uses and isinstance(tree, ast.Module):
             member, links = peer
-            if links.record(member, peer_nodes, uses, set(visitor.peer_exports()), visitor._reserve_index_work):
+            if links.record(member, peer_nodes, uses, set(visitor.peer_exports()), visitor._charge_index):
                 limits.add(_UNRESOLVED_METHOD_REASON)
         return visitor.findings
 

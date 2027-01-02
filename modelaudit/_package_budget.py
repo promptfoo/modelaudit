@@ -193,24 +193,24 @@ class PackageImports:
                 pending.append((uses.slot(name), export))
         for name in uses.reads:
             uses.slot(name).risks.add(PeerRisk.CALLBACK)
-        for expr, name, exported in uses.aliases:
-            source = uses.slot(expr)
+
+        def bind(source: _Slot, name: str, exported: bool) -> None:
             connect(source, uses.slot(name))
             if exported:
                 connect(source, symbol(absolute, name))
 
+        for expr, name, exported in uses.aliases:
+            bind(uses.slot(expr), name, exported)
+
+        # Only suppress an unused, function-local import when no frame is exposed.
         unread: set[ast.alias] = set()
-        # A private, unused import cannot feed a sibling method's local.
-        # Keep partial imports, captured frames and all implicit reads.
-        if not any(isinstance(stmt, ast.Attribute) and stmt.attr == "f_locals" for stmt, _ in nodes):
+        if not any(isinstance(n, ast.Attribute) and n.attr == "f_locals" for n, _ in nodes):
             for stmt, top_level in nodes:
                 match stmt:
-                    case ast.FunctionDef(name=name, decorator_list=[], body=[statement]) if (
-                        top_level and name not in uses.reads
-                    ):
-                        match statement:
-                            case ast.Import(names=[alias]) | ast.ImportFrom(names=[alias]):
-                                unread.add(alias)
+                    case ast.FunctionDef(
+                        name=name, decorator_list=[], body=[ast.Import(names=[alias]) | ast.ImportFrom(names=[alias])]
+                    ) if top_level and name not in uses.reads:
+                        unread.add(alias)
         importer = self._loads[root, absolute]
         for stmt, exported in nodes:
             if uses.exposed_method and isinstance(stmt, ast.Call):
@@ -220,61 +220,56 @@ class PackageImports:
                     uses.slot(decorator).risks.add(PeerRisk.PROPERTY)
             if isinstance(stmt, ast.Attribute) and isinstance(stmt.ctx, ast.Load):
                 uses.project(stmt, stmt.value, {stmt.attr})
-            elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
-                module = ""
-                if isinstance(stmt, ast.ImportFrom):
-                    module = stmt.module or ""
-                    if stmt.level:
-                        if not reserve(len(package) + stmt.level):
-                            return False
-                        try:
-                            module = resolve_name("." * stmt.level + module, package)
-                        except ImportError:
-                            continue
-                # Only publish an intermediate binding if a dependency can
-                # import this module back. Use the same queue as helper lookups.
-                targets = {module} if module else set()
-                if not reserve((1 + len(module)) * len(stmt.names)):
+            if not isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                continue
+            module, level = (stmt.module or "", stmt.level) if isinstance(stmt, ast.ImportFrom) else ("", 0)
+            if level:
+                if not reserve(len(package) + level):
                     return False
-                targets.update(f"{module}.{a.name}" if module else a.name for a in stmt.names)
-                partial = uses.partial[stmt] - exports
-                if not reserve(len(targets) * len(partial)):
-                    return False
-                for imported in targets:
-                    dependency = self._loads[root, imported]
-                    connect(importer, dependency)
-                    if partial:
-                        pending.append((dependency, imported))
-                        for name, risk in partial:
-                            export = symbol(absolute, name)
-                            pending.append((export, (export, imported, risk)))
-                for alias in stmt.names:
-                    if alias in unread:
-                        continue
-                    if alias.name == "*":
-                        wildcard = self._stars.setdefault((root, module), _Wildcard(module))
-                        # A namespace package has no source to finish the projection.
-                        prefix = f"{root}/{module.replace('.', '/')}"
-                        if self.members is not None and not (
-                            f"{prefix}.py" in self.members or f"{prefix}/__init__.py" in self.members
-                        ):
-                            wildcard.lookup = _public
-                        if exported:
-                            pending.append((self._modules[root, absolute], wildcard))
-                        if not reserve(len(uses.reads)):
-                            return False
-                        pending.append((_Slot(attributes={name: uses.slot(name) for name in uses.reads}), wildcard))
-                        continue
-                    name = alias.asname or alias.name.partition(".")[0]
-                    if isinstance(stmt, ast.Import):
-                        source = _Slot(values={alias.name if alias.asname else name})
-                    else:
-                        source = symbol(module, alias.name)
-                    if alias is not uses.replaced:
-                        connect(source, uses.slot(name))
-                        if exported:
-                            connect(source, symbol(absolute, name))
-
+                try:
+                    module = resolve_name("." * level + module, package)
+                except ImportError:
+                    continue
+            # Only circular readers can observe bindings from a partial import.
+            if not reserve((1 + len(module)) * len(stmt.names)):
+                return False
+            targets = {module} if module else set()
+            targets.update(f"{module}.{a.name}" if module else a.name for a in stmt.names)
+            partial = uses.partial[stmt] - exports
+            if not reserve(len(targets) * len(partial)):
+                return False
+            for imported in targets:
+                dependency = self._loads[root, imported]
+                connect(importer, dependency)
+                if partial:
+                    pending.append((dependency, imported))
+                    for name, risk in partial:
+                        export = symbol(absolute, name)
+                        pending.append((export, (export, imported, risk)))
+            for alias in stmt.names:
+                if alias in unread:
+                    continue
+                if alias.name == "*":
+                    wildcard = self._stars.setdefault((root, module), _Wildcard(module))
+                    # Namespace packages have no source to finish the projection.
+                    prefix = f"{root}/{module.replace('.', '/')}"
+                    if self.members is not None and not (
+                        f"{prefix}.py" in self.members or f"{prefix}/__init__.py" in self.members
+                    ):
+                        wildcard.lookup = _public
+                    if exported:
+                        pending.append((self._modules[root, absolute], wildcard))
+                    if not reserve(len(uses.reads)):
+                        return False
+                    pending.append((_Slot(attributes={name: uses.slot(name) for name in uses.reads}), wildcard))
+                    continue
+                name = alias.asname or alias.name.partition(".")[0]
+                if isinstance(stmt, ast.Import):
+                    source = _Slot(values={alias.name if alias.asname else name})
+                else:
+                    source = symbol(module, alias.name)
+                if alias is not uses.replaced:
+                    bind(source, name, exported)
         for local in uses.slots.values():
             local.reader = importer
         pending.extend((ns, absolute) for ns in uses.namespaces)
@@ -288,19 +283,9 @@ class PackageImports:
                 continue
             if not reserve(1 + len(slot.copies) + len(slot.attributes)):
                 return matched
-            # The exporter can occur later in the archive. Apply its policy
-            # identically to local reads and to names requested by reexports.
-            if isinstance(value, _Wildcard):
-                if value.lookup is None:
-                    value.waiting.append(slot)
-                    continue
-                for name, projected in slot.attributes.items():
-                    route = value.lookup(name)
-                    if isinstance(route, (PeerRisk, frozenset)):
-                        pending.append((projected, route))
-                    elif route:
-                        connect(symbol(value.module, name), projected)
-                slot.values.add(value)
+            # Apply star imports and missing-name hooks to the same slots as explicit reads.
+            if isinstance(value, _Wildcard) and value.lookup is None:
+                value.waiting.append(slot)
                 continue
             slot.values.add(value)
             # Resolve a transient export only on the loading path that can
@@ -312,7 +297,8 @@ class PackageImports:
                 else:
                     slot.reader.when[required].append((_Slot(values={risk}), slot))
                 continue
-            pending.extend((target, value) for target in slot.copies)
+            if not isinstance(value, _Wildcard):
+                pending.extend((target, value) for target in slot.copies)
             if isinstance(value, (PeerRisk, str)):
                 for source, destination in slot.when.pop(value, ()):
                     connect(source, destination)
@@ -332,19 +318,26 @@ class PackageImports:
                     pending.append((lookup, PeerRisk.LOOKUP))
             elif not isinstance(value, tuple):
                 for name, projected in slot.attributes.items():
-                    # Keep a saved reader's receiver and any ordinary module
-                    # export with the same name.
-                    if name == "__getattribute__" or (name == "__dict__" and not isinstance(value, _Slot)):
+                    # Keep saved readers alongside ordinary exports of the same name.
+                    if not isinstance(value, _Wildcard) and (
+                        name == "__getattribute__" or (name == "__dict__" and not isinstance(value, _Slot))
+                    ):
                         pending.append((projected, value))
                     if isinstance(value, _Slot):
                         if name == "__globals__":
                             connect(value, projected)
                     elif isinstance(value, str):
                         connect(symbol(value, name), projected)
-                    elif name in value:
-                        pending.append((projected, PeerRisk.CALLBACK))
-                    elif name in PEER_HELPERS:
-                        pending.append((projected, PEER_HELPERS[name]))
+                    elif isinstance(value, frozenset):
+                        selected = PeerRisk.CALLBACK if name in value else PEER_HELPERS.get(name)
+                        if selected:
+                            pending.append((projected, selected))
+                    elif value.lookup:
+                        route = value.lookup(name)
+                        if route is True:
+                            connect(symbol(value.module, name), projected)
+                        elif isinstance(route, (PeerRisk, frozenset)):
+                            pending.append((projected, route))
         return matched
 
 

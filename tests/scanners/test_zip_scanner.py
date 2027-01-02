@@ -1571,6 +1571,18 @@ def test_operator_itemgetter_preserves_literal_key_in_expansion(key: str) -> Non
     _assert_python_call(source, "S101", "os.system")
 
 
+def test_itemgetter_keeps_sequence_indexes_distinct_from_equal_floats() -> None:
+    # The branches can appear in either order. An equal float is not a legal list index.
+    for index in range(10):
+        source = (
+            "import os, operator\n"
+            f"pick = operator.itemgetter({index}, 1) if int('1') else operator.itemgetter({index}.0, 1)\n"
+            f"pick([{', '.join(['len'] * index + ['os.system', 'len'])}])[0]('x')"
+        )
+        _assert_python_call(source, "S101", "os.system")
+        assert not high_risk_python_calls_in_source(source.replace("os.system", "len").encode())
+
+
 def test_python_analysis_handles_sparse_sequence_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
     def bounded_range(*args: int) -> range:
         indices = range(*args)
@@ -4947,6 +4959,22 @@ def _saved_factory(getter: str, change: str) -> str:
             "from .entry0 import carrier;carrier();carrier.__defaults__[1];carrier.__kwdefaults__['other'];"
             "carrier.__defaults__[0]('1');carrier.__kwdefaults__['text']('1')",
         ),
+        (
+            "def carrier(x:eval)->len:pass",
+            "from .entry0 import carrier; carrier.__annotations__['x']; carrier.__annotations__['return']('1')",
+        ),
+        (
+            "def carrier(x:eval):pass\nother=carrier; other.__annotations__['x']=len",
+            "from .entry0 import carrier; carrier.__annotations__['x']('1')",
+        ),
+        (
+            "def make(a,cb):\n def f():return cb,a\n return f\ncarrier=make(len,eval)",
+            "from .entry0 import carrier as f; f.__closure__[1].cell_contents; f.__closure__[0].cell_contents('1')",
+        ),
+        (
+            "def make(cb):\n def f():return cb\n cb=len\n return f\ncarrier=make(eval)",
+            "from .entry0 import carrier; carrier.__closure__[0].cell_contents('1')",
+        ),
         ("class C(str): x=property(eval)", "from .entry0 import C; answer=C.x; c=C('1+1'); c.upper()"),
         ("class C(str): x=property(eval)\nC.x=property(len)", "from .entry0 import C; answer=C('1+1').x"),
         (_saved_factory("eval", "C.x=property(len)"), "from .entry0 import make; make().x"),
@@ -5108,6 +5136,48 @@ def _peer_lookup(helper: str, lookup: str, binding: str = "pass") -> str:
             _NAMESPACE_HOOK,
             "from .src import builtins\nclass C:\n def run(self):return builtins.CB('1+1')\nC().run()",
         ),
+        (
+            "def carrier(x:len):pass\nalias=carrier; alias.__annotations__={'x':CB}",
+            "from .src import carrier; carrier.__annotations__['x']('1')",
+        ),
+        (
+            "def make(cb):return lambda:lambda:cb\ndef proxy(f):return f\ncarrier=proxy(make(CB))",
+            "from .src import carrier; carrier.__closure__[0].cell_contents('1')",
+        ),
+        (
+            "import builtins as b\ndef carrier(x:b):pass",
+            "from .src import carrier; carrier.__annotations__['x'].CB('1')",
+        ),
+        (
+            "def make(cb):\n def f():return cb\n return f,42\ncarrier,unused=make(CB)",
+            "from .src import carrier; carrier.__closure__[0].cell_contents('1')",
+        ),
+        (
+            "def make(v):return lambda:v\ncarrier=make([len,CB])",
+            "from .src import carrier; carrier.__closure__[0].cell_contents[-1]('1')",
+        ),
+        ("def carrier(x:CB):pass", "from .src import carrier; carrier.__annotations__['x']('1')"),
+        ("def fn()->CB:pass\ncarrier=fn", "from . import src; f=src.carrier.__annotations__['return']; f('1')"),
+        (
+            "def carrier(x:len):pass\nd=carrier.__annotations__; d['x']=CB",
+            "from .src import carrier as f; f.__annotations__['x']('1')",
+        ),
+        (
+            "def make(cb):\n def f(x:cb):pass\n return f\ncarrier=make(CB)",
+            "from .src import carrier; carrier.__annotations__['x']('1')",
+        ),
+        (
+            "def make():\n cb=CB\n def f():return cb\n return f\ncarrier=make()",
+            "from .src import carrier; carrier.__closure__[0].cell_contents('1')",
+        ),
+        (
+            "def make(cb):return lambda:cb\ncarrier=make(CB); unused=make(len)",
+            "from .src import carrier; cell=carrier.__closure__[-1]; cell.cell_contents('1')",
+        ),
+        (
+            "def make(a,cb):\n def f():return cb,a\n cb=CB\n return f\ncarrier=make(len,len)",
+            "from . import src; read=src.carrier.__closure__[1].cell_contents; read('1')",
+        ),
         ("def carrier(cb=CB):pass", "from .src import carrier; carrier.__defaults__[0]('1')"),
         ("def carrier(a=len,cb=CB):return 7", "from .src import carrier;carrier.__defaults__[1]('1+1')"),
         ("import builtins as b\ndef carrier(ns=b):pass", "from .src import carrier;carrier.__defaults__[0].CB('1')"),
@@ -5248,6 +5318,16 @@ def test_torch_package_reader_outside_cycle(check_peers: _CheckPeers, relay: str
 def test_torch_package_ignores_unrelated_python_when_counting_peers(tmp_path: Path, extra: str) -> None:
     source = "cb=eval\nclass C:\n def reset(self):global cb;cb=len\nf=C().reset; f(); cb('1')"
     _assert_peer_scan(tmp_path / "bundle.pt", False, source, extra={extra: "pass"})
+
+
+def test_torch_package_large_metadata_key(check_peers: _CheckPeers) -> None:
+    key = hex(1 << 14600)  # Decimal conversion would exceed Python's default limit.
+    for callback, use in (("eval", ""), ("eval", "('1')"), ("len", "('1')")):
+        field = f"carrier.__annotations__[{key}]"
+        source = f"def carrier():pass\n{field}={callback}"
+        check_peers(
+            callback == "eval" and bool(use), {"src": source, "entry": f"from .src import carrier; {field}{use}"}
+        )
 
 
 def test_torch_package_reexports_stay_in_the_archive_root() -> None:
