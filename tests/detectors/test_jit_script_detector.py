@@ -14149,7 +14149,7 @@ def test_early_return_publishes_writes_without_changing_the_continuation(branch:
         "def change(flag):\n global cb\n while True:\n  if flag:break\n  else:cb=len;return\nchange(True)\n",
         *[
             f"def reset(required):global cb;cb=len\ntry:reset({args})\nfinally:"
-            for args in ("", "1,2", "extra=1", "1,required=2", "*[*(1,2)]")
+            for args in ("", "1,2", "extra=1", "1,required=2", "*[*(1,2)]", "[][0]", "required=1/0")
         ],
     ],
 )
@@ -14299,6 +14299,23 @@ def test_class_subscription_uses_selected_writer(decorator: str) -> None:
     setup = _GLOBAL_GETTER + f"class C:\n {decorator}def __class_getitem__(cls,k):global cb;cb=VALUE\ncb=OTHER\n"
     for read in ("C[1]", "C[(C:=None)]", "C.__class_getitem__(1)"):
         _assert_writer_callbacks(setup + read + ";Box().child('0')", unresolved=True)
+
+
+@pytest.mark.parametrize("store", ["setattr(globals(),'cb',OTHER)", "ns.cb=OTHER", "ns.__setattr__('cb',OTHER)"])
+def test_namespace_dict_rejects_attribute_store(store: str) -> None:
+    _assert_writer_callbacks(f"cb=VALUE;ns=globals()\ntry:{store}\nfinally:cb('0')")
+
+
+@pytest.mark.parametrize("container, key", [("[item]", "0"), ("{'x':item}", "'x'")])
+def test_subscript_selects_receiver_before_rebinding_key(container: str, key: str) -> None:
+    setup = "p=[eval]\n" + _box_getter("p[0]") + "p[0]=OTHER;q=[OTHER];"
+    owner, replacement = (container.replace("item", name) for name in ("p", "q"))
+    source = setup + f"root={owner};r=root[(root:={replacement}) and {key}];r[0]=VALUE;"
+    for program, calls in _callback_variants(source):
+        found, limits = _analyze_aliases(program + "Box().child('0')")
+        assert found == calls
+        assert calls or not limits
+        assert _analyze_aliases(program + "q[0]('0')")[0] == {"eval"} - calls
 
 
 def test_augmented_subscript_evaluates_receiver_before_rhs() -> None:

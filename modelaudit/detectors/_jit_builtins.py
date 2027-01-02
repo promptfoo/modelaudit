@@ -140,6 +140,7 @@ class _EvaluatedCallable(NamedTuple):
     strings: set[str] | None = None
     namespace: bool = False
     class_alias: int | None = None
+    selected: ast.expr | None = None
 
 
 class _AssignmentValue(NamedTuple):
@@ -2442,6 +2443,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return self._retain_derived_entries({path: tuple(sorted(functions)) for path, functions in merged.items()})
 
     def _constant_container_key(self, node: ast.AST) -> tuple[bool, object]:
+        if (saved := self._evaluated_callables[-1].get(node)) and saved.selected is not None:
+            node = saved.selected
         if isinstance(node, ast.Constant):
             try:
                 hash(node.value)
@@ -3217,7 +3220,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
                     self.peer_uses.slot(node.value.elts[key]).copies.add(self.peer_uses.slot(node))
                 self._literal_slot(node, node.value.elts, key)
                 return
-        self.generic_visit(node)
+        self.visit(node.value)
+        if isinstance(node.ctx, ast.Load) and not isinstance(node.slice, ast.Constant):
+            self._snapshot_literal_entry(node.value)
+        self.visit(node.slice)
         if not isinstance(node.ctx, ast.Load):
             return
         if self._is_module_namespace(node.value):
@@ -4491,6 +4497,9 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
             )
             return
         if isinstance(target, (ast.Subscript, ast.Attribute)) and self._is_module_namespace(target.value):
+            # Module dictionaries only accept item writes, even through setattr.
+            if isinstance(target, ast.Attribute) and not self._is_builtins_module(target.value):
+                return
             name = target.attr if isinstance(target, ast.Attribute) else self._constant_string(target.slice)
             if self._bind_namespace_value(target.value, name, resolved):
                 return
@@ -5228,6 +5237,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         return None
 
     def _simple_value(self, value: ast.expr) -> bool:
+        if isinstance(value, (ast.List, ast.Tuple)):
+            return all(map(self._simple_value, value.elts))
+        if isinstance(value, ast.Dict):
+            return all(isinstance(k, ast.Constant) for k in value.keys) and all(map(self._simple_value, value.values))
         return isinstance(value, ast.Constant) or (
             isinstance(value, ast.Name) and self._is_guaranteed_resolvable_name(value.id)
         )
@@ -5467,6 +5480,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         # Later operands and arguments may rebind the selected name.
         if summary := self._function_summary_for_node(value):
             self._evaluated_callables[-1][node] = _EvaluatedCallable(self._resolve_builtin(value), summary)
+        elif isinstance(value, (ast.Constant, ast.UnaryOp)):
+            self._evaluated_callables[-1][node] = _EvaluatedCallable(None, None, selected=value)
 
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
         prior = self._resolve_builtin(node.target) if self._optional_mutation else None
@@ -6117,9 +6132,12 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         )
         # An explicit receiver can introduce a sibling into super()'s lookup.
         optional |= unbound and (not methods or any(("<unknown-base>", 0) in m[2] for m in methods.values()))
-        simple = call_args and all(
-            self._simple_value(arg) for arg in chain(node.args, (kw.value for kw in node.keywords))
+        simple = (self._in_try or call_args) and all(
+            self._simple_value(arg.value if isinstance(arg, ast.Starred) else arg)
+            for arg in chain(node.args, (kw.value for kw in node.keywords))
         )
+        # A failed argument skips the body but still reaches cleanup.
+        optional |= bool(self._in_try and not simple)
         if optional or len(functions) > 1:
             # All possible callees start after the same argument effects.
             arguments = (call_args or self._call_arguments(node)).arguments
@@ -6982,6 +7000,10 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         if self._sequence_branch and test in self._sequence_conditions:
             # Repeated calls can take different branches at the same site.
             self._report_work_limit()
+        if isinstance(test, ast.NamedExpr):
+            value = test.value
+            if isinstance(value, (ast.List, ast.Tuple)) or (isinstance(value, ast.Dict) and None not in value.keys):
+                return self._constant_iterable_truth(value)
         return self._constant_truth(test)
 
     def _arm_can_write(self, node: ast.AST) -> bool:
@@ -8967,7 +8989,7 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
         candidates = chain(args, (kw.value for kw in node.keywords))
         if any(self._is_module_namespace(arg) for arg in candidates):
             if helper == "setattr" and len(args) == 3 and self._is_module_namespace(args[0]):
-                return self._namespace_write(args[0], self._constant_string(args[1]), args[2])
+                return False  # Use the ordinary attribute store.
             if helper not in {"len", "print", "dict", "list", "tuple", "type", "isinstance", "getattr"}:
                 self._invalidate_namespace_descriptor(None)
         if not isinstance(func, ast.Attribute) or func.attr not in self._NAMESPACE_WRITES:
@@ -8995,6 +9017,8 @@ class _DangerousBuiltinCallVisitor(ast.NodeVisitor):
     def _mutate_namespace(self, node: ast.Call, func: ast.Attribute) -> bool:
         owner, args = func.value, node.args
         if func.attr in {"__setitem__", "__setattr__"} and len(args) == 2:
+            if func.attr == "__setattr__" and not self._is_builtins_module(owner):
+                return True
             if (
                 func.attr == "__setitem__"
                 and self.active_function_calls
