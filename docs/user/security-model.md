@@ -126,12 +126,14 @@ can prevent a one-to-one mapping. A completed shard can still have
 
 ### SafeTensors validation budgets
 
-The Python API accepts `max_safetensors_tensors` (default 4,096, maximum 16,384)
-and `max_safetensors_json_tokens` (default 100,000, maximum 200,000) as positive
-integer keyword arguments. Increasing either budget can increase peak memory and
-CPU use. The JSON token limit applies before decoding. The reported count is the
-first value over the limit, so it may be smaller than the total. The independent
-header byte and nesting limits still apply.
+The Python API accepts `max_safetensors_tensors` (default 4,096, maximum
+250,000) and `max_safetensors_json_tokens` (default 100,000, maximum 2,000,000)
+as positive integer keyword arguments. Some quantized models store more than
+100,000 tensors in one file and need higher values than the defaults. Increasing
+either budget can increase peak memory and CPU use. The JSON token limit applies
+before decoding. The reported count is the first value over the limit, so it may
+be smaller than the total. The independent header byte and nesting limits still
+apply.
 
 ## Recommended usage pattern
 

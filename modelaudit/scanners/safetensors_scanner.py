@@ -56,10 +56,13 @@ _REMOTE_HEADER_ONLY_CONFIG_KEY = "_safetensors_header_only_remote"
 _REMOTE_HEADER_BYTES_SCANNED_CONFIG_KEY = "_safetensors_remote_header_bytes_scanned"
 _REMOTE_HEADER_INTEGRITY_CONFIG_KEY = "_safetensors_remote_header_integrity"
 _MAX_SAFETENSORS_TENSORS = 4096
+_MAX_SAFETENSORS_TENSORS_CEILING = 250_000
 _MAX_REPORTED_TENSOR_NAMES = 1024
 _MAX_REPORTED_TENSOR_FINDINGS = 20
 _MAX_REPORTED_METADATA_FINDINGS = 20
 _MAX_SAFETENSORS_JSON_TOKENS = 100_000
+# A tensor entry has 6 tokens plus one per dimension.
+_MAX_SAFETENSORS_JSON_TOKENS_CEILING = 8 * _MAX_SAFETENSORS_TENSORS_CEILING
 _SAFETENSORS_NAME_PREVIEW_MAX_UTF8_BYTES = 256
 _SAFETENSORS_NAME_PREVIEW_DIGEST_HEX_CHARS = 12
 _SAFETENSORS_NAME_UTF8_CHUNK_CHARS = 64 * 1024
@@ -472,9 +475,11 @@ class SafeTensorsScanner(BaseScanner):
 
     def __init__(self, config: dict[str, Any] | None = None) -> None:
         super().__init__(config)
-        self.max_tensors = self._validation_limit("max_safetensors_tensors", _MAX_SAFETENSORS_TENSORS, 16_384)
+        self.max_tensors = self._validation_limit(
+            "max_safetensors_tensors", _MAX_SAFETENSORS_TENSORS, _MAX_SAFETENSORS_TENSORS_CEILING
+        )
         self.max_json_tokens = self._validation_limit(
-            "max_safetensors_json_tokens", _MAX_SAFETENSORS_JSON_TOKENS, 200_000
+            "max_safetensors_json_tokens", _MAX_SAFETENSORS_JSON_TOKENS, _MAX_SAFETENSORS_JSON_TOKENS_CEILING
         )
 
     @staticmethod
